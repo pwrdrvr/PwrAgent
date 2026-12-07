@@ -1106,6 +1106,14 @@ export class McpConnectionGatewayService {
     }
   }
 
+  /** Local discovery observations only. Inspection must not acquire the broker lease or probe a provider. */
+  peekConnectionDiscovery(matches: (connection: McpConnectionRecord) => boolean): "missing" | "untested" | "ready" | "failed" {
+    const states = this.registry.list().filter(matches).map(({ id }) => this.discoveryHealth.get(id)?.state ?? "untested");
+    if (!states.length || !this.gatewayEnabled()) return "missing";
+    if (states.includes("ready")) return "ready";
+    return states.includes("untested") ? "untested" : "failed";
+  }
+
   async listConnections(
     options: { cachedLocalStatus?: boolean; sandboxerStatusMaxAgeMs?: number } = {},
   ): Promise<McpConnectionStatus[]> {

@@ -3,8 +3,12 @@ import { rm } from "node:fs/promises";
 import type { WebContents } from "electron";
 import { afterEach, expect, it } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
-import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
+import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
+import type { FactoryWorkflowLibrarySnapshot } from "@pwragent/shared/factory-workflow";
+import { handleFactoryProjectSetup, type FactoryProjectSetupPorts } from "../factory/factory-agent-tools-service";
+import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryConditionalMergeCoordinator } from "../factory/factory-conditional-merge-coordinator";
 import {
   publishOperatorFocus,
@@ -181,4 +185,76 @@ it("keeps durable conditional merge gate writes bounded with zero commits on unc
     writes,
     note: "Arming conditional merge gate, turn completion, 5 unchanged pending observations (0 commits), and CI-failure abort with Decision card",
   });
+});
+
+it("inspects project setup without writes and enrolls once in dry run", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-setup-");
+  const db = StateDb.open(dbPath);
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  const loop = createFactoryDeliveryLoopRuntime({ store, leaseHeld: () => true });
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    loop.stop();
+    db.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const policy = parseFactoryPolicy([
+    "---", "autopilot: {mode: enforce, daily_spend_usd: 500}",
+    "seats: {agent_approval_counts: true}", "intake: {linear_team: TEAM}",
+    "workflow:", "  name: Shared", "  steps: [{id: commit, kind: commit}]", "---", "Review changes.",
+  ].join("\n"), { ref: "refs/remotes/origin/trunk", commitOid: BASE_SHA, found: true });
+  let library: FactoryWorkflowLibrarySnapshot = { workflows: [], snippets: [], assignments: {} };
+  const ports: FactoryProjectSetupPorts = {
+    readRegisteredPolicy: async () => policy,
+    readLibrary: () => library,
+    saveLibrary: async (updated) => (library = updated),
+    listSkills: async () => [],
+    linearDiscovery: () => "ready",
+    readLoopConfig: (key) => store.readConfig(key),
+    enroll: async ({ projectKey, linearTeamKey }) => (await loop.command({ action: "enroll", projectKey, linearTeamKey })).config,
+  };
+  const inspect = () => handleFactoryProjectSetup(ports, { operation: "read_factory_project_setup", context: {}, args: { projectKey: PROJECT_KEY } });
+  const enroll = () => handleFactoryProjectSetup(ports, { operation: "configure_factory_project_workflow", context: {},
+    args: { action: "enroll_dry_run", projectKey: PROJECT_KEY, linearTeamKey: "TEAM" } });
+  const { writes } = await measureSqliteWrites(async () => {
+    expect(await inspect()).toMatchObject({ ok: true, data: {
+      policy: { status: "present", ref: "refs/remotes/origin/trunk", seats: { agentApprovalCounts: false } },
+      workflow: { workflowName: "Shared" }, profileWorkflow: { workflowId: "pr-early" },
+      tracker: { ready: true, linearTeamKey: "TEAM" }, deliveryLoop: { enrolled: false, mode: "dry_run" },
+    } });
+  });
+  expect(writes.commits).toBe(0);
+  expectSqliteWriteBudget({ scenario: "factory-project-setup-read", writes, note: "Inspect default-branch policy, profile and delivery-loop configuration" });
+
+  const enrolled = await measureSqliteWrites(async () => {
+    expect(await enroll()).toMatchObject({ ok: true, data: { deliveryLoop: { enrolled: true, mode: "dry_run" } } });
+  });
+  expect(enrolled.writes.commits).toBe(1);
+  expectSqliteWriteBudget({ scenario: "factory-project-setup-enroll", writes: enrolled.writes, note: "First explicit dry-run enrollment" });
+
+  const repeated = await measureSqliteWrites(async () => {
+    await enroll();
+    const result = await handleFactoryProjectSetup(ports, {
+      operation: "configure_factory_project_workflow", context: {},
+      args: { action: "assign_workflow", projectKey: PROJECT_KEY, workflowId: "pr-late",
+        steps: [{ id: "review", kind: "review", label: "Local review", gate: "pause" }] },
+    });
+    expect(result).toMatchObject({ ok: true, data: {
+      profileWorkflow: { workflowId: "pr-late", steps: expect.arrayContaining([expect.objectContaining({ id: "review", gate: "pause" })]) },
+      workflow: { source: "repo", workflowName: "Shared" },
+    } });
+    expect(await inspect()).toMatchObject({ ok: true, data: { deliveryLoop: { mode: "dry_run" } } });
+  });
+  expect(repeated.writes.commits).toBe(0);
+  const current = store.readConfig(PROJECT_KEY)!;
+  store.saveConfig({ ...current, mode: "live" });
+  const live = await measureSqliteWrites(async () => {
+    expect(await enroll()).toMatchObject({ ok: false, error: { code: "policy_blocked" } });
+    expect(store.readConfig(PROJECT_KEY)?.mode).toBe("live");
+  });
+  expect(live.writes.commits).toBe(0);
 });

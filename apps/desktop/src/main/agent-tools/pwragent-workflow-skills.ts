@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import factoryProjectSetup from "./skills/factory-project-setup/SKILL.md?raw";
 import waitingOnWork from "./skills/waiting-on-work/SKILL.md?raw";
 import toolGuide from "./skills/tool-guide/SKILL.md?raw";
 import outpostSecurityResearch from "./skills/outpost-security-research/SKILL.md?raw";
@@ -84,6 +85,8 @@ function bundledSkill(source: string, supportingFiles: readonly BundledSkillFile
   };
 }
 
+const FACTORY_PROJECT_SETUP_SKILL = bundledSkill(factoryProjectSetup);
+
 const WORKFLOW_SKILLS = [
   bundledSkill(waitingOnWork),
   bundledSkill(toolGuide),
@@ -104,6 +107,7 @@ const OUTPOST_SECURITY_RESEARCH_SKILL = bundledSkill(outpostSecurityResearch, [
 export const PWRAGENT_WORKFLOW_SKILLS = [
   ...WORKFLOW_SKILLS,
   OUTPOST_SECURITY_RESEARCH_SKILL,
+  FACTORY_PROJECT_SETUP_SKILL,
 ];
 
 /**
@@ -111,7 +115,7 @@ export const PWRAGENT_WORKFLOW_SKILLS = [
  * not this MCP server, so it gets these as files under an extra skill root.
  * The workflow skills already reach it through `read_tool_guide`.
  */
-export const PWRAGENT_CODEX_SKILLS = [OUTPOST_SECURITY_RESEARCH_SKILL];
+export const PWRAGENT_CODEX_SKILLS = [OUTPOST_SECURITY_RESEARCH_SKILL, FACTORY_PROJECT_SETUP_SKILL];
 
 // Tools-only clients can still load the same authored guidance. Keep the
 // read_tool_guide response envelope and both its text and structured surfaces.

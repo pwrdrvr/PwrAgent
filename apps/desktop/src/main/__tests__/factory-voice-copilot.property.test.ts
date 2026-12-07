@@ -1388,3 +1388,25 @@ describe("Factory Voice scaling probes (linear O(n) work)", () => {
     }
   });
 });
+
+it("accepts project setup only for workflow assignments and dry-run enrollment", async () => {
+  const handler = vi.fn(() => ({ ok: true as const, data: {} }));
+  const router = buildPwrAgentFactoryToolRouter(handler);
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom({ mode: "live" }, { autoMerge: true }, { dailySpendUsd: 100 }, { standing: true }),
+    async (unsafe) => {
+      handler.mockClear();
+      const call = (args: Parameters<typeof router.handleDynamicToolCall>[0]["call"]["arguments"]) => router.handleDynamicToolCall({
+        backend: "codex",
+        call: { callId: "setup", threadId: "voice", turnId: "turn", namespace: "pwragent",
+          tool: "configure_factory_project_workflow", arguments: args },
+      });
+      const safe = { projectKey: SAMPLE_PROJECT.key, action: "enroll_dry_run" };
+      expect((await call(safe)).success).toBe(true);
+      expect((await call({ ...safe, ...unsafe })).success).toBe(false);
+      expect((await call({ projectKey: SAMPLE_PROJECT.key, workflowId: "pr-late", action: "assign_workflow",
+        steps: [{ id: "review", label: "Review", kind: "review", gate: "pause", ...unsafe }] })).success).toBe(false);
+      expect(handler).toHaveBeenCalledTimes(1);
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});

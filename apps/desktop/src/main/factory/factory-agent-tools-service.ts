@@ -2,6 +2,7 @@ import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
 import type {
   AssessFactoryPrToolArgs,
+  ConfigureFactoryProjectWorkflowArgs,
   FactoryMergeMethod,
   FactoryUiCommandInput,
   FocusFactoryItemToolArgs,
@@ -51,6 +52,13 @@ import {
   toReviewCoverageSummary,
 } from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
+import {
+  allFactoryWorkflows, normalizeWorkflowSteps, resolveEffectiveProjectWorkflow, resolvePromptSnippet,
+  type FactoryProjectSkill, type FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
+import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { configureFactoryProjectWorkflowSchema } from "../agent-tools/pwragent-factory-agent-tools";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import {
   FACTORY_PR_PRESET,
@@ -90,7 +98,91 @@ export interface FactoryDispatchThreadResult {
   queueEntryId?: string;
 }
 
+export interface FactoryProjectSetupPorts {
+  readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
+  readLibrary(): FactoryWorkflowLibrarySnapshot;
+  saveLibrary(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
+  listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
+  readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
+  enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
+  linearDiscovery(): "missing" | "untested" | "ready" | "failed";
+}
+
+export async function handleFactoryProjectSetup(
+  ports: FactoryProjectSetupPorts,
+  request: PwrAgentFactoryRequest<"read_factory_project_setup" | "configure_factory_project_workflow">,
+): Promise<PwrAgentFactoryResponse> {
+  const { projectKey } = request.args;
+  // The owner resolves a registered, tracked directory before any project path
+  // reaches skill discovery or the delivery loop.
+  const { policy, warnings } = await ports.readRegisteredPolicy(projectKey);
+  const library = ports.readLibrary();
+  if (request.operation === "read_factory_project_setup") {
+    const projectSkills = await ports.listSkills(projectKey);
+    const discovery = ports.linearDiscovery();
+    const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
+    const linearTeamKey = config.linearTeamKey ?? policy.intake.linearTeam;
+    const { ref, commitOid, path, found } = policy.source;
+    return { ok: true, data: {
+      projectKey,
+      policy: {
+        path, ref, commitOid, found, warnings,
+        status: /^0+$/.test(commitOid) ? "unresolved" : found ? "present" : "missing",
+        autopilot: policy.autopilot,
+        intake: policy.intake,
+        verify: policy.verify,
+        review: policy.review,
+        seats: policy.seats,
+        riskRouting: policy.riskRouting,
+        instructions: policy.instructionsMarkdown?.slice(0, 1024),
+        repoWorkflows: policy.repoWorkflows?.map((document) => ({ name: document.name, path: document.path })),
+      },
+      workflow: resolveEffectiveProjectWorkflow(projectKey, library, policy.workflow),
+      profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, library),
+      presets: allFactoryWorkflows(library.workflows),
+      snippets: library.snippets.filter((snippet) => snippet.scope === "profile" || snippet.scope === projectKey),
+      projectSkills,
+      deliveryLoop: { ...config, linearTeamKey },
+      tracker: {
+        provider: "linear",
+        discovery,
+        linearTeamKey,
+        linearProjectId: config.linearProjectId,
+        ready: discovery === "ready" && Boolean(linearTeamKey),
+      },
+    } };
+  }
+
+  const parsed = configureFactoryProjectWorkflowSchema.safeParse(request.args);
+  if (!parsed.success) return { ok: false, error: { code: "invalid_arguments", message: parsed.error.message } };
+  const args = parsed.data;
+  if (args.action === "enroll_dry_run") {
+    const current = ports.readLoopConfig(projectKey);
+    if (current?.mode === "live") {
+      return { ok: false, error: { code: "policy_blocked", message: "Change live enrollment from the Factory operator controls." } };
+    }
+    const alreadyEnrolled = current?.enrolled && (!args.linearTeamKey || args.linearTeamKey === current.linearTeamKey)
+      && (!args.linearProjectId || args.linearProjectId === current.linearProjectId);
+    return { ok: true, data: { projectKey, deliveryLoop: alreadyEnrolled ? current : await ports.enroll(args) } };
+  }
+
+  const preset = allFactoryWorkflows(library.workflows).find((workflow) => workflow.id === args.workflowId);
+  if (!preset) return { ok: false, error: { code: "not_found", message: "Unknown profile workflow preset." } };
+  const missing = args.steps?.find((step) => step.snippetId && !resolvePromptSnippet(step.snippetId, projectKey, library.snippets));
+  if (missing) return { ok: false, error: { code: "not_found", message: `Unknown prompt snippet for step ${missing.id}.` } };
+  const assignment = {
+    workflowId: preset.id,
+    ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
+  };
+  const saved = await ports.saveLibrary({ ...library, assignments: { ...library.assignments, [projectKey]: assignment } });
+  return { ok: true, data: {
+    projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved),
+    workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow),
+  } };
+}
+
 export interface FactoryAgentToolsDeps {
+  projectSetup?: FactoryProjectSetupPorts;
   listProjects: () => Promise<FactoryProjectOption[]>;
   readProject: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   readFocus: () => { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
@@ -1570,6 +1662,10 @@ export function createFactoryAgentToolsHandler(
   return async (request: PwrAgentFactoryRequest): Promise<PwrAgentFactoryResponse> => {
     try {
       switch (request.operation) {
+        case "read_factory_project_setup":
+        case "configure_factory_project_workflow":
+          if (!deps.projectSetup) return { ok: false, error: { code: "provider_unavailable", message: "Factory setup requires an active owner profile." } };
+          return await handleFactoryProjectSetup(deps.projectSetup, request);
         case "read_factory_state":
           return await handleReadState(request.args, request.context.now);
         case "read_factory_pr_evidence":

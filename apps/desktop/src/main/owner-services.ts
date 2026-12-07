@@ -1585,18 +1585,6 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     }));
   }
-  factoryConditionalMergeRef = wireOwnerFactoryTools({
-    host,
-    registry,
-    service,
-    settings,
-    federationRuntime,
-    decisionHandler,
-    factoryAutopilot,
-    factoryAutopilotLanding: factoryAutopilotLandingRef,
-    recordTerminalPrLifecycle,
-    ownerSubscriptions,
-  }).conditionalMerge;
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -2255,6 +2243,20 @@ wireOwnerRendererEvents();
     }
     return runtime;
   })() : undefined;
+  factoryConditionalMergeRef = wireOwnerFactoryTools({
+    host,
+    registry,
+    service,
+    settings,
+    federationRuntime,
+    decisionHandler,
+    factoryAutopilot,
+    deliveryLoop: factoryDeliveryLoop,
+    mcpGateway,
+    factoryAutopilotLanding: factoryAutopilotLandingRef,
+    recordTerminalPrLifecycle,
+    ownerSubscriptions,
+  }).conditionalMerge;
   return {
     isRunning, registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,

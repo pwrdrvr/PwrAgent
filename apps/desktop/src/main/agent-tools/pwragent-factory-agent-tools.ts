@@ -1,3 +1,8 @@
+import { z } from "zod";
+import {
+  FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES,
+  MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
+} from "@pwragent/shared/factory-workflow";
 import {
   FACTORY_ADVANCE_DIRECTIONS,
   FACTORY_MERGE_METHODS,
@@ -53,7 +58,57 @@ export function buildPwrAgentFactoryToolRouter(
   );
 }
 
+const setupProjectKey = z.string().startsWith("directory:").min("directory:".length + 1).max(2048);
+const setupRead = z.strictObject({ projectKey: setupProjectKey });
+const stepId = z.string().trim().min(1).max(128);
+const setupStep = z.strictObject({
+  id: stepId,
+  kind: z.enum(FACTORY_WORKFLOW_STEP_KINDS),
+  label: z.string().trim().min(1).max(MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH),
+  gate: z.enum(FACTORY_WORKFLOW_GATES),
+  badge: z.string().max(MAX_FACTORY_WORKFLOW_BADGE_LENGTH).optional(),
+  enabled: z.boolean().optional(),
+  when: z.enum(["always", "logic"]).optional(),
+  text: z.string().max(MAX_FACTORY_PROMPT_TEXT_LENGTH).optional(),
+  snippetId: stepId.optional(),
+  autoCommitIdleMin: z.int().min(5).max(60).nullable().optional(),
+  resolveFindings: z.boolean().optional(),
+  fixRounds: z.int().min(1).max(3).optional(),
+  draft: z.boolean().optional(),
+}).refine((step) => step.kind === "open_pr" ? step.gate !== "pause" : step.gate !== "ask", "Invalid gate for step kind")
+  .refine((step) => step.text === undefined || step.snippetId === undefined, "Choose inline text or a snippet");
+
+// Keep the advertised top-level schema an object for Codex. Validate the
+// action-specific shape again at the owner boundary before applying changes.
+const assignWorkflow = setupRead.extend({
+  action: z.literal("assign_workflow"),
+  workflowId: stepId,
+  steps: z.array(setupStep).min(1).max(128)
+    .refine((steps) => new Set(steps.map((step) => step.id)).size === steps.length, "Step ids must be unique")
+    .refine((steps) => ["commit", "open_pr"].every((kind) => {
+      const required = steps.filter((step) => step.kind === kind);
+      return required.length <= 1 && required[0]?.enabled !== false
+        && (required.length > 0 || !steps.some((step) => step.id === kind));
+    }), "Use at most one enabled commit and open_pr step and reserve their default ids when omitted")
+    .optional(),
+});
+const enrollDryRun = setupRead.extend({
+  action: z.literal("enroll_dry_run"),
+  linearTeamKey: stepId.max(64).optional(),
+  linearProjectId: stepId.optional(),
+});
+export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("action", [assignWorkflow, enrollDryRun]);
+const setupInputSchema = z.toJSONSchema(setupRead);
+const configureInputSchema = z.toJSONSchema(setupRead.extend({
+  action: z.enum(["assign_workflow", "enroll_dry_run"]),
+  workflowId: assignWorkflow.shape.workflowId.optional(),
+  steps: assignWorkflow.shape.steps,
+  linearTeamKey: enrollDryRun.shape.linearTeamKey,
+  linearProjectId: enrollDryRun.shape.linearProjectId,
+}));
+
 const READ_ONLY_OPERATIONS = new Set<PwrAgentFactoryOperationName>([
+  "read_factory_project_setup",
   "read_factory_state",
   "read_factory_pr_evidence",
   "assess_factory_pr",
@@ -97,6 +152,10 @@ export function buildPwrAgentFactoryToolDefinitions(
 
 function descriptionForOperation(operation: PwrAgentFactoryOperationName): string {
   switch (operation) {
+    case "read_factory_project_setup":
+      return "Inspect the local project's default-branch Factory policy, workflows, skills, delivery loop and tracker readiness.";
+    case "configure_factory_project_workflow":
+      return "Assign a profile workflow by workflowId with optional replacement steps, or enroll the project in dry_run. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
       return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
     case "read_factory_pr_evidence":
@@ -116,6 +175,10 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
 
 function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Record<string, unknown> {
   switch (operation) {
+    case "read_factory_project_setup":
+      return setupInputSchema;
+    case "configure_factory_project_workflow":
+      return configureInputSchema;
     case "read_factory_state":
       return {
         type: "object",
@@ -278,6 +341,12 @@ function parseArgs(
   if (!obj) return { error: "Tool arguments must be an object." };
 
   switch (operation) {
+    case "read_factory_project_setup":
+    case "configure_factory_project_workflow": {
+      const schema = operation === "read_factory_project_setup" ? setupRead : configureFactoryProjectWorkflowSchema;
+      const result = schema.safeParse(obj);
+      return result.success ? { args: result.data } : { error: result.error.message };
+    }
     case "read_factory_state": {
       const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "includeTodos", "includeBacklog", "refresh", "limit"]);
       if (unknown) return { error: unknown };
