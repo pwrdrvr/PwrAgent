@@ -1,4 +1,5 @@
 import type { AppServerThreadActivityDetail, AppServerThreadOutputFile } from "@pwragent/shared/contracts/normalized-app-server";
+import { resourceOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { CLAUDE_MCP_GATEWAY_TOOL } from "./claude-permissions";
 
 type ClaudeOutputSource = AppServerThreadActivityDetail["outputSource"];
@@ -42,18 +43,7 @@ function nonempty(value: unknown): string | undefined {
 
 export function claudeResourceFiles(source: ClaudeOutputSource, links: unknown): AppServerThreadOutputFile[] {
   if (!source || source === "project_write" || !Array.isArray(links)) return [];
-  const files: AppServerThreadOutputFile[] = [];
-  const seen = new Set<string>();
-  for (const link of links) {
-    const name = nonempty(link?.name);
-    const uri = nonempty(link?.uri);
-    if (!name || !uri || !URL.canParse(uri) || seen.has(uri)) continue;
-    seen.add(uri);
-    const title = nonempty(link.title);
-    const mimeType = nonempty(link.mimeType);
-    files.push({ kind: "resource", ...source, uri, name, ...(title ? { title } : {}), ...(mimeType ? { mimeType } : {}) });
-  }
-  return files;
+  return resourceOutputFiles(source, links);
 }
 
 export function claudeResultFiles(source: ClaudeOutputSource, result: unknown): AppServerThreadOutputFile[] {

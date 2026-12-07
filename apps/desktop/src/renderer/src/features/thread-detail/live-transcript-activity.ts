@@ -1,4 +1,5 @@
-import { isThreadOutputFile, outputFileKey } from "./thread-output-files";
+import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
+import { isThreadOutputFile, mergeOutputFiles } from "./thread-output-files";
 import {
   buildSubAgentActivityDetail,
   isSubAgentActivityDetail,
@@ -817,8 +818,11 @@ export function buildLiveToolDetails(
     && typeof artifactRecord.change === "string"
       ? artifactRecord as AppServerThreadActivityDetail["artifact"]
       : undefined;
-  const outputFiles = itemType === "dynamictoolcall" && Array.isArray(item.outputFiles)
-    ? item.outputFiles.filter(isThreadOutputFile) : undefined;
+  const outputFiles = itemType === "mcptoolcall"
+    ? codexMcpOutputFiles(item)
+    : itemType === "dynamictoolcall" && Array.isArray(item.outputFiles)
+      ? item.outputFiles.filter(isThreadOutputFile)
+      : undefined;
   const artifactUrl = itemType === "dynamictoolcall" ? readString(item, "artifactUrl") : undefined;
   const usesDedicatedArtifactRow = Boolean(artifact && artifact.change !== "touched");
   const commandDetail =
@@ -909,32 +913,41 @@ export function buildMcpProgressDetail(
   };
 }
 
-/** Apply a file-bearing completion to its original call, preserving the hydrated invocation and siblings. */
+/** Keep the hydrated invocation when a late result adds files to the same call. */
 export function mergeDetailOutputFiles(
-  row: AppServerThreadActivityEntry,
+  previous: AppServerThreadActivityDetail,
   detail: AppServerThreadActivityDetail,
-  index = row.details.findIndex(
-    (item) => item.id === detail.id || item.id === `${detail.id}-1`,
-  ),
-) {
-  if (!detail.outputFiles?.length || detail.status !== "completed") return row;
-  if (index < 0) return row;
-  const previous = row.details[index]!;
-  if (previous.status === "failed" || previous.status === "cancelled") return row;
-  const files = new Map(previous.outputFiles?.map((file) => [outputFileKey(file), file]));
-  const initialSize = files.size;
-  for (const file of detail.outputFiles) {
-    const key = outputFileKey(file);
-    if (!files.has(key)) files.set(key, file);
-  }
-  if (files.size === initialSize && previous.status === "completed") return row;
-  const details = row.details.slice();
+): AppServerThreadActivityDetail {
+  if (!detail.outputFiles?.length || detail.status !== "completed"
+    || previous.status === "failed" || previous.status === "cancelled") return previous;
+  const outputFiles = mergeOutputFiles(previous.outputFiles, detail.outputFiles);
+  if (outputFiles === previous.outputFiles && previous.status === "completed") return previous;
   const command = previous.command && detail.command?.output !== undefined
     ? { ...previous.command, output: detail.command.output }
     : previous.command ?? detail.command;
-  details[index] = { ...previous, status: detail.status, outputFiles: [...files.values()],
+  return { ...previous, status: detail.status, outputFiles,
     ...(command ? { command } : {}), ...(detail.images?.length ? { images: detail.images } : {}) };
-  return { ...row, details, status: summarizeActivityStatus(details) };
+}
+
+/** A reopened group can acknowledge many live calls together. Index and copy its details at most once. */
+export function reconcileActivityOutputFiles(
+  row: AppServerThreadActivityEntry,
+  updates: AppServerThreadActivityDetail[],
+  merged: Set<AppServerThreadActivityDetail>,
+): AppServerThreadActivityEntry {
+  const positions = new Map(row.details.map((detail, i) => [detail.id, i]));
+  let details = row.details;
+  for (const update of updates) {
+    const position = positions.get(update.id) ?? positions.get(`${update.id}-1`);
+    if (position === undefined) continue;
+    const previous = details[position]!;
+    const revised = mergeDetailOutputFiles(previous, update);
+    if (revised === previous) continue;
+    if (details === row.details) details = details.slice();
+    details[position] = revised;
+    merged.add(update);
+  }
+  return details === row.details ? row : { ...row, details, status: summarizeActivityStatus(details) };
 }
 
 export function isTerminalActivityStatus(
@@ -1183,17 +1196,7 @@ export function mergeCoalescedActivityDetails(
           detail.command && incoming.command
             ? mergeCommandDetail(detail.command, incoming.command)
             : detail.command;
-        let outputFiles = detail.outputFiles;
-        if (incoming.outputFiles?.length) {
-          const files = new Map(detail.outputFiles?.map((file) => [outputFileKey(file), file]));
-          for (const file of incoming.outputFiles) {
-            const key = outputFileKey(file);
-            if (!files.has(key)) {
-              files.set(key, file);
-            }
-          }
-          outputFiles = [...files.values()];
-        }
+        const outputFiles = mergeOutputFiles(detail.outputFiles, incoming.outputFiles);
         let images = detail.images;
         if (incoming.images?.length) {
           const seen = new Set(detail.images?.map((image) => image.url));
@@ -1364,7 +1367,7 @@ export function mergeActivityDetails(
       const guardianReview = detail.guardianReview ?? existing?.guardianReview;
       const imageGeneration = detail.imageGeneration ?? existing?.imageGeneration;
       const fileDiff = detail.fileDiff ?? existing?.fileDiff;
-      const outputFiles = detail.outputFiles ?? existing?.outputFiles;
+      const outputFiles = mergeOutputFiles(existing?.outputFiles, detail.outputFiles);
       const images = detail.images ?? existing?.images;
       const label = incomingRegressesStatus
         ? (existing?.label && !isGenericActivityDetailLabel(existing.label)

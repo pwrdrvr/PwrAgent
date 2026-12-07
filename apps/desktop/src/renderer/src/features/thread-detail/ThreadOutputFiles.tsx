@@ -40,7 +40,7 @@ function outputFileRow(file: AppServerThreadOutputFile) {
     resource,
     location,
     url: httpsArtifactUrl(resource?.uri),
-    meta: [resource?.server ?? "Claude Projects", resource?.title, location].filter(Boolean).join(" · "),
+    meta: [resource?.server ?? "Claude Projects", resource?.environmentId, resource?.title, location].filter(Boolean).join(" · "),
   };
 }
 

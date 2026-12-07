@@ -107,7 +107,7 @@ import {
   isTerminalActivityStatus,
   mergeActivityDetails,
   mergeCoalescedActivityDetails,
-  mergeDetailOutputFiles,
+  reconcileActivityOutputFiles,
   parseFileChangeOutput,
   readRendererSequence,
   stripActivityActionIndexSuffix,
@@ -2463,7 +2463,7 @@ function pruneOptimisticEntries(
   };
   // A parked call can finish after its group was hydrated. Keep its original slot.
   const mergedFileDetails = new Set<AppServerThreadActivityDetail>();
-  const fileRevisions = new Map<string, AppServerThreadActivityEntry>();
+  const updatesByRow = new Map<AppServerThreadActivityEntry, AppServerThreadActivityDetail[]>();
   for (const entry of optimisticEntries) {
     if (entry.type !== "activity") continue;
     for (const detail of entry.details) {
@@ -2473,13 +2473,15 @@ function pruneOptimisticEntries(
         ?? replayIndex.byDetailId.get(`${detail.id}-1`)
       )?.find((row) => row.turn?.id === entry.turn?.id);
       if (!match) continue;
-      const row = fileRevisions.get(match.id) ?? match;
-      const revised = mergeDetailOutputFiles(row, detail);
-      if (revised !== row) {
-        fileRevisions.set(row.id, revised);
-        mergedFileDetails.add(detail);
-      }
+      const updates = updatesByRow.get(match);
+      if (updates) updates.push(detail);
+      else updatesByRow.set(match, [detail]);
     }
+  }
+  const fileRevisions: AppServerThreadActivityEntry[] = [];
+  for (const [row, updates] of updatesByRow) {
+    const revised = reconcileActivityOutputFiles(row, updates, mergedFileDetails);
+    if (revised !== row) fileRevisions.push(revised);
   }
   const retained = optimisticEntries.map((entry) => {
     if (entry.type !== "activity" || !entry.id.startsWith("live-tools-")) {
@@ -2606,7 +2608,7 @@ function pruneOptimisticEntries(
     }
     return true;
   });
-  return fileRevisions.size ? [...retained, ...fileRevisions.values()] : retained;
+  return fileRevisions.length ? [...retained, ...fileRevisions] : retained;
 }
 
 const completedReplayToolDetailCache = new WeakMap<AppServerThreadEntry[], Map<string, Set<string>>>();

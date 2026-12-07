@@ -1255,6 +1255,8 @@ export type AppServerThreadArtifactRef = AppServerThreadArtifactDetail & {
 
 export type AppServerResourceOwner = {
   server: string;
+  /** Environment on the originating native Codex MCP call. */
+  environmentId?: string;
   /** Distinguishes server-local resources when the upstream owner cannot be verified. */
   sourceKey?: string;
   /** Older transcripts used the requested gateway connection as a deduplication key. */

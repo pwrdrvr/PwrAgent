@@ -64,6 +64,7 @@ import {
   subAgentActivitySummaryParts,
   subAgentTargetLabel,
 } from "@pwragent/shared/subagent-activity";
+import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { formatCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
 import {
@@ -3929,14 +3930,14 @@ function reviewDisplayText(item: Record<string, unknown>): string | undefined {
 function pushActivityDetail(
   details: AppServerThreadActivityDetail[],
   detailsByKey: Map<string, AppServerThreadActivityDetail>,
-  detail: AppServerThreadActivityDetail
+  detail: AppServerThreadActivityDetail,
+  keyByCall = false,
 ): void {
+  // A late MCP result must still be able to find its own call among identical labels.
   const key = JSON.stringify(
-    detail.images?.length
-      ? ["image", detail.id]
-      : detail.browserUse
-        ? ["browserUse", detail.id]
-        : ["label", detail.label],
+    keyByCall || detail.images?.length || detail.browserUse
+      ? ["call", detail.id]
+      : ["label", detail.label],
   );
   const existing = detailsByKey.get(key);
   if (existing) {
@@ -5699,6 +5700,7 @@ function summarizeActivityItems(
         pickString(item, ["query"]) ??
         pickString(args ?? {}, ["query", "q"]);
       const explicitTitle = pickString(args ?? {}, ["title"]);
+      const outputFiles = normalizedItemType === "mcptoolcall" ? codexMcpOutputFiles(item) : undefined;
       const mcpCommandDetail =
         normalizedItemType === "mcptoolcall" && toolName
           ? buildMcpToolCommandDetail({ item, toolName, elapsedMs })
@@ -5740,12 +5742,13 @@ function summarizeActivityItems(
           query ? `: ${query}` : "",
         ].join(""),
         ...(images.length > 0 ? { images } : {}),
+        ...(outputFiles?.length ? { outputFiles } : {}),
         ...(mcpCommandDetail || dynamicCommandDetail
           ? { command: mcpCommandDetail ?? dynamicCommandDetail }
           : {}),
         ...(browserUse ? { browserUse } : {}),
         status: itemStatus
-      });
+      }, normalizedItemType === "mcptoolcall");
     }
   }
 

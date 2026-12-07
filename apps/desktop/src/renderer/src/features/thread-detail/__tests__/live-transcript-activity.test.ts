@@ -11,6 +11,7 @@ import {
   mergeActivityDetails,
   mergeCoalescedActivityDetails,
   mergeCommandDetail,
+  reconcileActivityOutputFiles,
   summarizeLiveActivity,
 } from "../live-transcript-activity";
 
@@ -1517,4 +1518,16 @@ it("mergeActivityDetails does not regress a terminal detail back to in_progress 
   expect(merged[0]?.outputFiles).toEqual([
     { kind: "projectDocument", documentId: "doc-1", name: "report.md" },
   ]);
+});
+
+it("reconciles every file in a reopened activity with one pass over its call IDs", () => {
+  let idReads = 0;
+  const updates = Array.from({ length: 64 }, (_, i) => buildLiveToolDetails({
+    type: "mcpToolCall", id: String(i), server: "reports", status: "completed",
+    result: { content: [{ type: "resource_link", uri: `reports:${i}`, name: String(i) }] },
+  })[0]!);
+  const details = updates.map((detail) => ({ ...detail, get id() { idReads++; return detail.id; } }));
+  const row = { type: "activity" as const, id: "activity-0", summary: "Reports", details };
+  expect(reconcileActivityOutputFiles(row, updates, new Set())).toBe(row);
+  expect(idReads).toBeLessThanOrEqual(details.length);
 });

@@ -10,6 +10,7 @@ export function isThreadOutputFile(value: unknown): value is AppServerThreadOutp
   return file.kind === "projectDocument"
     ? typeof file.documentId === "string" && Boolean(file.documentId)
     : file.kind === "resource" && typeof file.uri === "string" && typeof file.server === "string"
+      && (file.environmentId === undefined || typeof file.environmentId === "string")
       && (file.connectionId === undefined || typeof file.connectionId === "string")
       && (file.sourceKey === undefined || typeof file.sourceKey === "string")
       && (file.title === undefined || typeof file.title === "string");
@@ -17,8 +18,24 @@ export function isThreadOutputFile(value: unknown): value is AppServerThreadOutp
 
 export function outputFileKey(file: AppServerThreadOutputFile): string {
   return file.kind === "resource"
-    ? JSON.stringify([file.kind, file.server, file.sourceKey ?? file.connectionId, file.uri])
+    ? JSON.stringify([file.kind, file.server, file.environmentId, file.sourceKey ?? file.connectionId, file.uri])
     : JSON.stringify([file.kind, file.documentId]);
+}
+
+export function mergeOutputFiles(
+  current: AppServerThreadOutputFile[] | undefined,
+  incoming: AppServerThreadOutputFile[] | undefined,
+): AppServerThreadOutputFile[] | undefined {
+  if (!incoming?.length || incoming === current) return current;
+  if (!current?.length && incoming.length === 1) return incoming;
+  const files = new Map(current?.map((file) => [outputFileKey(file), file]));
+  const originalSize = files.size;
+  for (const file of incoming) {
+    const key = outputFileKey(file);
+    if (!files.has(key)) files.set(key, file);
+  }
+  if (!originalSize && files.size === incoming.length) return incoming;
+  return files.size === originalSize ? current : [...files.values()];
 }
 
 export function hasOutputFiles(entry: AppServerThreadEntry): boolean {
