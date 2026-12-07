@@ -40633,6 +40633,14 @@ ul.transcript-message__list > li::marker {
   max-height: min(44vh, 420px);
 }
 
+/* Every section of the body (rows, verification, Boat sandboxes, states,
+   footer) lines its text up with the header title's 10px inset. Paid once
+   here rather than per section, so a section added later cannot sit 2px
+   off the rows above it. */
+.mcp-access-panel > .live-work-rail__body {
+  padding-inline: 10px;
+}
+
 /* Both MCP panels open over the transcript's black canvas, and the rail's
    `--border-subtle` edge on `--bg-panel-elevated` (#101010 on #000) barely
    separated the panel from the page behind it. */
@@ -40672,8 +40680,7 @@ ul.transcript-message__list > li::marker {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  /* 2px inline lines each name up with the header title's 10px inset. */
-  padding: 6px 2px;
+  padding: 6px 0;
 }
 
 .mcp-access-panel__row + .mcp-access-panel__row {
@@ -40856,9 +40863,8 @@ ul.transcript-message__list > li::marker {
   align-items: center;
   justify-content: space-between;
   gap: 8px 10px;
-  /* The body's 8px gap is the air above the rule; the 2px inline padding
-     keeps the sentence and button on the rows' text edges. */
-  padding: 8px 2px 0;
+  /* The body's 8px gap is the air above the rule. */
+  padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -40908,8 +40914,9 @@ ul.transcript-message__list > li::marker {
   cursor: pointer;
 }
 
+/* Hover is neutral (UI-THEME); accent belongs to focus and selection. */
 .mcp-inventory-panel__reload:hover:not(:disabled) {
-  border-color: var(--accent-border);
+  border-color: var(--border-strong);
   color: var(--text-primary);
 }
 

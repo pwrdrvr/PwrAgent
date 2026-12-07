@@ -83,9 +83,10 @@ describe("PwrAgent MCPs panel placement", () => {
   });
 
   it("does not push the panel off the transcript in a thread", () => {
-    // In a thread the transcript takes the slack; an auto margin on the
-    // panel would split it with nothing and change nothing, but the rule is
-    // the launchpad's, and the panel's own spacing should hold here.
+    // The auto margin is the launchpad's alone. In a thread the panel can
+    // sit above a terminal, a banner or a recovery slot rather than the
+    // composer itself, and an auto margin there would split the column's
+    // slack with the transcript and float the panel mid-column.
     mount(`
       <div class="thread-view__primary">
         <div class="transcript-panel"></div>
@@ -111,7 +112,11 @@ describe("PwrAgent MCPs panel rows", () => {
     expect(rowRules.length).toBeGreaterThan(0);
     for (const rule of rowRules) {
       expect(
-        declares(rule.body, /border(?:-left|-right|-bottom)?(?:-width|-style|-color)?|background(?:-color)?|border-radius/),
+        // Any edge but the top hairline, any fill, any rounding.
+        declares(
+          rule.body,
+          /border(?:-(?:left|right|bottom|inline|block|block-end|inline-start|inline-end))?(?:-width|-style|-color)?|background(?:-color|-image)?|border-radius|outline|box-shadow/,
+        ),
         `${rule.selectors.join(", ")} { ${rule.body.trim()} }`,
       ).toBe(false);
     }
@@ -126,9 +131,12 @@ describe("PwrAgent MCPs panel rows", () => {
     const dismissRules = rulesFor(".mcp-inventory-panel__dismiss");
     expect(dismissRules.length).toBeGreaterThan(0);
     for (const rule of dismissRules) {
-      expect(rule.body, rule.selectors.join(", ")).not.toMatch(/var\(--bg-input\)/);
-      // A visible edge is the well again; `border: 0` is the only border.
-      expect(rule.body, rule.selectors.join(", ")).not.toMatch(/(?:^|;)\s*border:(?!\s*0;)/);
+      const label = rule.selectors.join(", ");
+      // A fill is the well again; `transparent` is the only background.
+      expect(rule.body, label).not.toMatch(/(?:^|;)\s*background(?:-color)?:(?!\s*transparent;)/);
+      // So is a visible edge; `border: 0` is the only border.
+      expect(rule.body, label).not.toMatch(/(?:^|;)\s*border:(?!\s*0;)/);
+      expect(declares(rule.body, /border(?:-(?:top|right|bottom|left|inline|block))?-(?:width|style|color)|box-shadow/), label).toBe(false);
     }
   });
 });
