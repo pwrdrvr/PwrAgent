@@ -53,7 +53,7 @@ export function TranscriptAudioAttachment({ part, read }: {
             : "Playback unavailable"}
         </span> : null}
       </span>
-      {!unavailable ? <button type="button" className="button button--subtle" disabled={state === "loading"}
+      {!unavailable ? <button type="button" className="button button--ghost" disabled={state === "loading"}
         onClick={() => void toggle()}>
         {state === "playing" ? "Pause audio" : state === "loading" ? "Loading audio…" : "Play audio"}
       </button> : null}

@@ -91,6 +91,7 @@ export type GatewayThreadSeed = {
    * its threads active.
    */
   threadStatus?: "active" | "idle";
+  replay?: AppServerReadThreadResponse["replay"];
   /**
    * Serve a large, genuinely paged transcript for this thread instead of
    * the one-line default. Entries are generated on demand from the
@@ -255,6 +256,7 @@ function fakeOwnerBackends(
  */
 export async function startInProcessFederationGateway(params: {
   threads: GatewayThreadSeed[];
+  readTranscriptAudio?: FederationBackendOperations["readTranscriptAudio"];
   directories?: GatewayDirectorySeed[];
   instanceLabel?: string;
   /**
@@ -430,6 +432,7 @@ export async function startInProcessFederationGateway(params: {
   const launchpads = new Map<string, EnsureDirectoryLaunchpadResponse>();
   const startupOperations = new LaunchpadCreationOperations();
   const backend = {
+    readTranscriptAudio: params.readTranscriptAudio,
     async manageLaunchpadCreation(request: LaunchpadCreationRequest, sourceInstanceId?: string) {
       calls.push({ method: "manageLaunchpadCreation", params: request });
       return startupOperations.manage(request, sourceInstanceId);
@@ -491,6 +494,9 @@ export async function startInProcessFederationGateway(params: {
     ): Promise<AppServerReadThreadResponse> {
       calls.push({ method: "readThread", params: request });
       const thread = threads.find((entry) => entry.id === request.threadId);
+      if (thread?.replay) return {
+        backend: thread.source ?? request.backend ?? "codex", threadId: thread.id, fetchedAt: Date.now(), replay: thread.replay,
+      };
       const transcript = thread?.transcript;
       if (transcript) {
         return servePagedTranscript({ request, transcript });

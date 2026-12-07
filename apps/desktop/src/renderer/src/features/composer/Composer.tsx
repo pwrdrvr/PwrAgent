@@ -14680,7 +14680,7 @@ function useComposerController(props: ComposerProps) {
               <FileCodeIcon size={13} aria-hidden="true" />
               <span className="composer__file-attachment-label">
                 {attachment.label}
-                {backendKind === "codex" && codexAudioAttachmentLabel(
+                {(props.launchpad?.backend ?? props.thread?.source) === "codex" && codexAudioAttachmentLabel(
                   attachment.label, attachment.originalInput?.mimeType, selectedModelOption?.supportsAudio,
                 )}
               </span>

@@ -11,6 +11,7 @@ function audioMime(header: Buffer): string | undefined {
   const form = header.toString("latin1", 8, 12);
   if (tag === "RIFF" && form === "WAVE") return "audio/wav";
   if (tag === "FORM" && (form === "AIFF" || form === "AIFC")) return "audio/aiff";
+  if (header.readUInt32BE(0) === 0x1a45dfa3 && header.includes(Buffer.from([0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d]))) return "audio/webm";
   if (tag === "fLaC") return "audio/flac";
   if (tag === "OggS") return "audio/ogg";
   if (header.toString("latin1", 4, 8) === "ftyp" && form.startsWith("M4A")) return "audio/mp4";
@@ -35,7 +36,7 @@ export async function readRetainedTranscriptAudio(request: { path: string }): Pr
     if (!info.isFile() || info.size < 12 || info.size > MAX_PLAYBACK_BYTES) {
       throw new Error("Audio playback requires a retained clip of at most 8 MiB.");
     }
-    const header = Buffer.alloc(12);
+    const header = Buffer.alloc(Math.min(info.size, 128));
     const first = await file.read(header, 0, header.length, 0);
     const mime = first.bytesRead === header.length ? audioMime(header) : undefined;
     if (!mime) throw new Error("Unsupported audio format.");

@@ -5295,7 +5295,7 @@ function codexModelProviderTableEdits(
     provider: provider.id, base_url: provider.baseUrl, model: model.id,
     ...(model.label === undefined ? {} : { label: model.label }),
     ...(model.contextWindow === undefined ? {} : { context_window: model.contextWindow }),
-    ...(model.supportsAudio ? { supports_audio: true } : {}),
+    ...(model.supportsAudio === undefined ? {} : { supports_audio: model.supportsAudio }),
     ...(model.supportsImage === undefined ? {} : { supports_image: model.supportsImage }),
     ...(model.reasoningEfforts === undefined ? {} : { reasoning_efforts: model.reasoningEfforts }),
     ...(model.defaultReasoningEffort === undefined ? {} : { default_reasoning_effort: model.defaultReasoningEffort }),

@@ -29,6 +29,12 @@ function sent(...parts: NonNullable<Extract<AppServerThreadEntry, { type: "messa
 }
 
 describe("retained paths for older messages", () => {
+  it("never resolves an opaque audio ID by a coincidental retained filename", async () => {
+    await storeThreadAsset(owner, Buffer.from("unrelated clip"), "Audio.wav");
+    const entries = [sent({ type: "file", name: "Audio.wav", audio: { fileId: "file-opaque" } })];
+    expect(await withRetainedFilePaths(entries, owner)).toEqual(entries);
+  });
+
   it("fills in the path of the one retained copy with the part's name and size", async () => {
     const resume = await storeThreadAsset(owner, Buffer.from("%PDF-resume"), "Resume.pdf");
     await storeThreadAsset(owner, Buffer.from("%PDF-other"), "Other.pdf");

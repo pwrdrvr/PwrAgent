@@ -65,7 +65,7 @@ function modelDescriptor(model: CodexProviderCatalogModel, provider: CodexModelP
     auto_compact_token_limit: Math.floor(contextWindow * 0.75),
     experimental_supported_tools: [],
     ...(model.supportsImage === undefined && !model.supportsAudio ? {} : {
-      input_modalities: ["text", ...(model.supportsImage ? ["image"] : []), ...(model.supportsAudio ? ["audio"] : [])],
+      input_modalities: ["text", ...(model.supportsImage !== false ? ["image"] : []), ...(model.supportsAudio ? ["audio"] : [])],
     }),
     supports_search_tool: model.supportsSearchTool === true,
   };

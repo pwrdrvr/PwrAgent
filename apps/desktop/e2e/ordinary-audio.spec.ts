@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { extractThreadReplayFromReadResult } from "@pwragent/owner-core/codex-app-server/client";
 import { expect, test } from "./fixtures/electron-test";
+import { startInProcessFederationGateway } from "./fixtures/federation-gateway";
 import { launchElectronApp } from "./fixtures/electron-app";
 
 test("plays a retained Codex clip and labels a file-ID-only clip on cold replay", async () => {
@@ -49,5 +50,56 @@ test("plays a retained Codex clip and labels a file-ID-only clip on cold replay"
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("plays an owner-only clip across a remote viewer connection", async () => {
+  const ownerPath = "/owner-only/clip.wav";
+  const readPaths: string[] = [];
+  const id = "remote-audio";
+  const title = "Remote audio fixture";
+  const gateway = await startInProcessFederationGateway({
+    threads: [{ id, title, updatedAt: Date.now(), pinnedRank: "p", replay: extractThreadReplayFromReadResult({
+      thread: { id, turns: [{ id: "turn", status: "completed", items: [
+        { type: "userMessage", id: "audio", content: [
+          { type: "localAudio", path: ownerPath }, { type: "audio", fileId: "file-remote" },
+        ] },
+      ] }] },
+    }) }],
+    readTranscriptAudio: async ({ path: requested }) => {
+      readPaths.push(requested);
+      if (requested !== ownerPath) throw new Error("Unknown fixture clip");
+      const bytes = await readFile(path.join(import.meta.dirname, "../src/main/__tests__/fixtures/audio/clip.wav"));
+      return `data:audio/wav;base64,${bytes.toString("base64")}`;
+    },
+  });
+  let app: Awaited<ReturnType<typeof launchElectronApp>> | undefined;
+  try {
+    app = await launchElectronApp({
+      fixturePath: path.join(import.meta.dirname, "fixtures/live-agent-messages/replay.fixture.json"),
+      secretStorage: "memory",
+    });
+    const { window, electronApp } = app;
+    await window.getByRole("button", { name: "Open settings" }).click();
+    await window.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Federation", exact: true }).click();
+    await window.getByLabel("Import invite").fill(gateway.invite);
+    await window.getByRole("button", { name: "Import invite" }).click();
+    await gateway.waitForConnection(30_000);
+    const remoteWindow = electronApp.waitForEvent("window");
+    await window.getByRole("button", { name: "Browse remote threads" }).click();
+    const remote = await remoteWindow;
+    await remote.locator(".thread-row__title", { hasText: title }).first().click();
+    const transcript = remote.getByRole("region", { name: "Transcript" });
+    await expect(transcript.getByText("Playback unavailable · File ID file-remote")).toBeVisible();
+    expect(readPaths).toEqual([]);
+    await transcript.getByRole("button", { name: "Play audio", exact: true }).click();
+    await expect.poll(() => transcript.locator("audio[src]").evaluate((audio: HTMLAudioElement) => audio.ended)).toBe(true);
+    expect(readPaths).toEqual([ownerPath]);
+  } finally {
+    try {
+      await app?.close();
+    } finally {
+      await gateway.close();
+    }
   }
 });

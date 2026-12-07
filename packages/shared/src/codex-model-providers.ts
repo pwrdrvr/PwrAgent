@@ -418,8 +418,7 @@ function validateProviderModelMetadata(value: unknown, label: string): CodexProv
     const model = entry as Record<string, unknown>;
     const parsed = parseCodexProviderCatalogModel({
       id: model.id, display_name: model.label,
-      input_modalities: model.supportsImage === undefined && model.supportsAudio !== true ? undefined
-        : ["text", ...(model.supportsImage ? ["image"] : []), ...(model.supportsAudio ? ["audio"] : [])],
+      input_modalities: model.supportsImage === undefined ? undefined : model.supportsImage ? ["text", "image"] : ["text"],
       context_window: model.contextWindow, supported_reasoning_efforts: model.reasoningEfforts, default_reasoning_effort: model.defaultReasoningEffort,
     });
     if (!parsed || seen.has(parsed.id)) throw new Error(`${label}.modelMetadata needs distinct valid model ids.`);
@@ -430,6 +429,7 @@ function validateProviderModelMetadata(value: unknown, label: string): CodexProv
     if (model.supportsAudio !== undefined && typeof model.supportsAudio !== "boolean") throw new Error(`${label}.modelMetadata audio support must be a boolean.`);
     seen.add(parsed.id);
     return { ...parsed, ...(model.supportsSearchTool === undefined ? {} : { supportsSearchTool: model.supportsSearchTool as boolean }),
+      ...(model.supportsAudio === undefined ? {} : { supportsAudio: model.supportsAudio }),
       ...(model.supportsPortableDiscovery === undefined ? {} : { supportsPortableDiscovery: model.supportsPortableDiscovery as boolean }) };
   });
 }

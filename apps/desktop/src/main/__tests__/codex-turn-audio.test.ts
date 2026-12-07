@@ -24,6 +24,11 @@ it("sends audio only on affirmative capability and keeps ordinary file mentions"
     { type: "audio", url: `data:audio/wav;base64,${file.data}` },
     { type: "mention", name: doc.name, path: doc.path },
   ]);
+  // Codex advertises audio at the model level but omits unsupported local formats.
+  const flac = { ...local, path: "/owner/clip.flac", name: "clip.flac", mimeType: "audio/flac" };
+  const fallbackFormat = await prepareCodexUserInput({ supportsAudio: true, input: [flac] });
+  expect(fallbackFormat.at(-1)).toEqual({ type: "mention", path: flac.path, name: flac.name });
+
   for (const supportsAudio of [false, undefined]) {
     const fallback = await prepareCodexUserInput({ supportsAudio, input: [local, doc] });
     expect(fallback.map((item) => item.type)).toEqual(["text", "mention", "mention"]);
