@@ -2476,6 +2476,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           fetchLinearPastedImages={desktopApi?.fetchLinearPastedImages}
           getPathForFile={desktopApi?.getPathForFile}
           imagesSupported={imagesSupported}
+          codexAudioSupported={thread.source === "codex" ? selectedModelOption?.supportsAudio === true : undefined}
           imagesUnsupportedLabel={imagesUnsupportedLabel}
           key={reviewComposerKey}
           mentionSources={mentionSources}

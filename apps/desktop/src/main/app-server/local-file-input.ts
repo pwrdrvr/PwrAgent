@@ -146,7 +146,11 @@ async function inspectLocalFile(
     return { item: cleanItem, previewBytes: 0 };
   }
   const inspectedPath = inspected.path;
-  const knownType = knownLocalFileType(cleanItem.path);
+  // WebM is shared by video and audio. Preserve the picker declaration only for this ambiguous extension.
+  const webmType = path.extname(cleanItem.path).toLowerCase() === ".webm"
+    ? item.mimeType?.split(";", 1)[0]?.trim().toLowerCase() : undefined;
+  const knownType = webmType === "audio/webm" || webmType === "video/webm"
+    ? { mimeType: webmType, text: false } : knownLocalFileType(cleanItem.path);
   try {
     const handle = await open(inspectedPath, "r");
     try {

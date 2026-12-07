@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { ReplayConversationMessages } from "./replay-conversation-messages";
 import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
 import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
+import { codexAudioFilePart, codexTurnAudioMime } from "@pwragent/shared/codex-audio";
 import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { isAgentMemoryContext, stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
@@ -71,7 +72,7 @@ import {
   subAgentTargetLabel,
 } from "@pwragent/shared/subagent-activity";
 import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
-import { formatCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
+import { formatCodexProviderModelId, parseCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
 import {
   isLegacyPwrSnapMediaUrl,
@@ -3312,6 +3313,9 @@ function extractStructuredMessageParts(value: unknown): AppServerThreadMessagePa
     }
     return text ? [{ type: "text", text }] : [];
   }
+
+  const audio = codexAudioFilePart(record);
+  if (audio) return [audio];
 
   const imagePart = buildImagePartFromUrl(
     pickString(record, [
@@ -6981,6 +6985,7 @@ function extractModelOptions(value: unknown): BackendModelOption[] {
           "supportsSteering",
           "supports_steering",
         ]),
+        ...(Array.isArray(inputModalities) && inputModalities.includes("audio") ? { supportsAudio: true } : {}),
         // Prefer explicit capabilities, including a text-only modality list.
         // Older servers without either retain the known Spark exclusion.
         supportsImage:
@@ -7145,7 +7150,7 @@ function parseConsumedCodexModelListResponse(
     }
 
     const unsupportedModalities = [...new Set(entry.inputModalities.filter(
-      (modality) => modality !== "text" && modality !== "image",
+      (modality) => modality !== "text" && modality !== "image" && modality !== "audio",
     ))];
     if (unsupportedModalities.length > 0) {
       logger.warn("model/list ignored unsupported input modalities", {
@@ -7194,6 +7199,7 @@ function extractGeneratedModelOptions(
         supportsFast:
           serviceTierIds.includes("priority")
           || additionalSpeedTiers.includes("fast"),
+        ...(model.inputModalities.includes("audio") ? { supportsAudio: true } : {}),
         supportsImage: model.inputModalities.includes("image"),
       },
     ];
@@ -8368,8 +8374,13 @@ function toCodexUserInput(
   };
 }
 
+function audioMimeForTurnInput(input: AppServerFileInputItem | AppServerLocalFileInputItem): string | undefined {
+  return codexTurnAudioMime(input.type === "file" ? input.name : input.path, input.mimeType);
+}
+
 /** Exported for its round-trip property test. */
 export async function prepareCodexUserInput(params: {
+  supportsAudio?: boolean;
   input: AppServerTurnInputItem[];
   onInputTextPrepared?: (text: string | undefined) => void;
 }): Promise<CodexUserInput[]> {
@@ -8377,6 +8388,15 @@ export async function prepareCodexUserInput(params: {
   const fileReferences: string[] = [];
 
   for (const input of params.input) {
+    if (params.supportsAudio && (input.type === "file" || input.type === "localFile")) {
+      const mimeType = audioMimeForTurnInput(input);
+      if (mimeType) {
+        prepared.push(input.type === "localFile"
+          ? { type: "localAudio", path: input.path }
+          : { type: "audio", url: `data:${mimeType};base64,${input.data}` });
+        continue;
+      }
+    }
     if (input.type === "localFile") {
       const name = input.name?.trim() || path.basename(input.path);
       fileReferences.push(
@@ -9086,13 +9106,13 @@ export class CodexAppServerClient {
   private holdProvisionalAgentText = true;
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
-  private availableHelperModels: BackendModelOption[] = [];
+  private modelCatalog: BackendModelOption[] = [];
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
   private readonly realtimeDisconnectListeners = new Set<() => void>();
   /** A `model/list` completed, so an empty catalog really is empty. */
-  private helperModelsRead = false;
-  /** The first helper turn's catalog read, shared by turns that start with it. */
-  private helperModelsReading: Promise<unknown> | null = null;
+  private hasReadModelCatalog = false;
+  /** Concurrent turns share the first catalog request for this app-server. */
+  private initialModelCatalogRead: Promise<unknown> | null = null;
   /** Skipped helper models already logged since the last catalog read. */
   private readonly helperModelWarnings = new Set<string>();
   private readonly notificationListeners = new Set<
@@ -10393,8 +10413,8 @@ export class CodexAppServerClient {
     this.initializeResult = null;
     this.holdProvisionalAgentText = true;
     this.threadGoalSupport = "unknown";
-    this.availableHelperModels = [];
-    this.helperModelsRead = false;
+    this.modelCatalog = [];
+    this.hasReadModelCatalog = false;
     this.warnedHelperGlobalInstructionSource = false;
     this.rejectHelperTurnWaiters(helperTurnError);
     this.invalidateThreadListings();
@@ -12197,26 +12217,12 @@ export class CodexAppServerClient {
     model?: string;
     reasoningEffort?: string;
   }): Promise<HelperModelResolution> {
-    // A completed read that offered nothing stays read; only a failed or
-    // missing read is retried, and concurrent helper turns share one.
-    if (!this.helperModelsRead) {
-      this.helperModelsReading ??= this.listModels()
-        .catch((error: unknown) => {
-          this.host.logger.warn("model/list for helper model failed", {
-            helper: params.helper,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        })
-        .finally(() => {
-          this.helperModelsReading = null;
-        });
-      await this.helperModelsReading;
-    }
+    await this.ensureModelCatalog();
     const resolution = resolveHelperModel({
       helper: params.helper,
       settings: this.options.readHelperModelSettings?.(),
-      models: this.availableHelperModels,
-      catalogRead: this.helperModelsRead,
+      models: this.modelCatalog,
+      catalogRead: this.hasReadModelCatalog,
       requestedModel: params.model,
       requestedReasoningEffort: params.reasoningEffort,
     });
@@ -12237,6 +12243,27 @@ export class CodexAppServerClient {
     return resolution;
   }
 
+  private async ensureModelCatalog(): Promise<void> {
+    // A successful empty catalog is authoritative. A failed read can be retried.
+    if (this.hasReadModelCatalog) return;
+    this.initialModelCatalogRead ??= this.listModels()
+      .catch((error: unknown) => {
+        this.host.logger.warn("model/list for turn input failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => { this.initialModelCatalogRead = null; });
+    await this.initialModelCatalogRead;
+  }
+
+  private async supportsTurnAudio(input: AppServerTurnInputItem[], model: string | undefined): Promise<boolean> {
+    if (!model || !input.some((item) => (item.type === "file" || item.type === "localFile")
+      && audioMimeForTurnInput(item))) return false;
+    await this.ensureModelCatalog();
+    const upstreamModel = parseCodexProviderModelId(model).model;
+    return this.modelCatalog.some((entry) => entry.id === upstreamModel && entry.supportsAudio === true);
+  }
+
   async listModels(
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<BackendModelOption[]> {
@@ -12255,8 +12282,8 @@ export class CodexAppServerClient {
     if (usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)) {
       const parsedResult = parseConsumedCodexModelListResponse(result, this.host.logger);
       const models = extractGeneratedModelOptions(parsedResult);
-      this.availableHelperModels = models;
-      this.helperModelsRead = true;
+      this.modelCatalog = models;
+      this.hasReadModelCatalog = true;
       this.helperModelWarnings.clear();
       this.host.logger.info("model/list", {
         durationMs: Math.round(performance.now() - startedAt),
@@ -12269,8 +12296,8 @@ export class CodexAppServerClient {
     }
 
     const models = extractModelOptions(result);
-    this.availableHelperModels = models;
-    this.helperModelsRead = true;
+    this.modelCatalog = models;
+    this.hasReadModelCatalog = true;
     this.helperModelWarnings.clear();
     this.host.logger.info("model/list", {
       durationMs: Math.round(performance.now() - startedAt),
@@ -13627,48 +13654,49 @@ export class CodexAppServerClient {
           });
     }
 
+    const resumedModel = extractStringProperty(resumeResult, "model");
+    const payload = buildTurnStartPayload(
+      {
+        threadId: params.threadId,
+        clientUserMessageId: params.clientUserMessageId,
+        additionalContext: params.additionalContext,
+        input: [],
+        parentTurnId: params.parentTurnId,
+        rootTurnId: params.rootTurnId,
+        cwd: params.cwd,
+        model: params.model,
+        reasoningEffort: params.reasoningEffort,
+        reasoningSummary: params.reasoningSummary,
+        serviceTier: params.serviceTier,
+        fastMode: params.fastMode,
+        approvalPolicy: params.approvalPolicy,
+        approvalsReviewer: params.approvalsReviewer,
+        sandbox: params.sandbox,
+        sandboxPolicy: this.buildSandboxPolicy(params.sandbox, params.cwd),
+        collaborationMode: params.collaborationMode,
+        collaborationFallbackModel: params.model?.trim() || resumedModel,
+        collaborationFallbackReasoningEffort: extractStringProperty(
+          resumeResult,
+          "reasoningEffort",
+          "reasoning_effort"
+        ),
+      },
+      this.getProtocolCompatibility(),
+    );
     const codexInput = await prepareCodexUserInput({
+      supportsAudio: await this.supportsTurnAudio(params.input, payload.model ?? resumedModel),
       input: params.input,
       onInputTextPrepared: params.onInputTextPrepared,
     });
+    payload.input = params.agentMemoryContext
+      ? [...codexInput, { type: "text", text: params.agentMemoryContext, text_elements: [] }]
+      : codexInput;
     if (restoreFactoryConfig) this.factoryConfiguredThreads.delete(params.threadId);
     params.onFactoryBuilderConfigReplaced?.();
     const result = await requestWithFallbacks({
       client: connection,
       methods: ["turn/start"],
-      payloads: [
-        buildTurnStartPayload(
-          {
-            threadId: params.threadId,
-            clientUserMessageId: params.clientUserMessageId,
-            additionalContext: params.additionalContext,
-            input: params.agentMemoryContext
-              ? [...codexInput, { type: "text", text: params.agentMemoryContext, text_elements: [] }]
-              : codexInput,
-            parentTurnId: params.parentTurnId,
-            rootTurnId: params.rootTurnId,
-            cwd: params.cwd,
-            model: params.model,
-            reasoningEffort: params.reasoningEffort,
-            reasoningSummary: params.reasoningSummary,
-            serviceTier: params.serviceTier,
-            fastMode: params.fastMode,
-            approvalPolicy: params.approvalPolicy,
-            approvalsReviewer: params.approvalsReviewer,
-            sandbox: params.sandbox,
-            sandboxPolicy: this.buildSandboxPolicy(params.sandbox, params.cwd),
-            collaborationMode: params.collaborationMode,
-            collaborationFallbackModel:
-              params.model?.trim() || extractStringProperty(resumeResult, "model"),
-            collaborationFallbackReasoningEffort: extractStringProperty(
-              resumeResult,
-              "reasoningEffort",
-              "reasoning_effort"
-            ),
-          },
-          this.getProtocolCompatibility(),
-        ),
-      ],
+      payloads: [payload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     });
 
@@ -14644,7 +14672,7 @@ export class CodexAppServerClient {
       ? (method, submit) => method === "turn/steer" ? admit(submit) : submit()
       : undefined);
 
-    await requestWithFallbacks({
+    const resumeResult = await requestWithFallbacks({
       client: connection,
       methods: ["thread/resume"],
       payloads: buildThreadResumePayloads(
@@ -14657,6 +14685,7 @@ export class CodexAppServerClient {
     }).catch(() => undefined);
 
     const codexInput = await prepareCodexUserInput({
+      supportsAudio: await this.supportsTurnAudio(params.input, extractStringProperty(resumeResult, "model")),
       input: params.input,
       onInputTextPrepared: params.onInputTextPrepared,
     });

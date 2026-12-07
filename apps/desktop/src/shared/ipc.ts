@@ -846,6 +846,7 @@ export const NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL =
 export const NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL =
   "navigation:render-composer-pdf-preview";
 /** Cover image for a PDF the owner retained when it was sent in a turn. */
+export const NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL = "navigation:read-transcript-audio";
 export const NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL =
   "navigation:render-transcript-pdf-cover";
 /** Open a retained sent PDF in the default app; never an arbitrary path. */

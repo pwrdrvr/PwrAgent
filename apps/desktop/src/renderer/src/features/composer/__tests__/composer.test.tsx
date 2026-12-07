@@ -29613,7 +29613,10 @@ describe("Composer", () => {
     });
   });
 
-  it("attaches a dropped non-image file as a path-only reference and appends it to the sent text", async () => {
+  it.each([
+    { name: "notes.txt", mimeType: "text/plain", label: "notes.txt" },
+    { name: "clip.wav", mimeType: "audio/wav", label: "clip.wav · File reference (audio input unavailable)" },
+  ])("labels a dropped $name and sends it as a file reference without native model support", async ({ name, mimeType, label }) => {
     (window as unknown as { __pwragentHomeDir?: string }).__pwragentHomeDir =
       "/Users/fixture-user";
     try {
@@ -29622,7 +29625,7 @@ describe("Composer", () => {
         threadId: "thread-1",
         turnId: "turn-1",
       }));
-      const notesFile = new File(["notes"], "notes.txt", { type: "text/plain" });
+      const file = new File(["fixture"], name, { type: mimeType });
 
       render(
         <Composer
@@ -29650,12 +29653,12 @@ describe("Composer", () => {
         dataTransfer: {
           files: [],
           items: [
-            { kind: "file", type: "text/plain", getAsFile: () => notesFile },
+            { kind: "file", type: mimeType, getAsFile: () => file },
           ],
         },
       });
 
-      expect(await screen.findByText("notes.txt")).toBeInTheDocument();
+      expect(await screen.findByText(label)).toBeInTheDocument();
       expect(normalizeImageFile).not.toHaveBeenCalled();
 
       await clickButton("Send");
@@ -29666,12 +29669,12 @@ describe("Composer", () => {
             input: [
               {
                 type: "text",
-                text: "Look at this\n\n[@notes.txt](~/notes/notes.txt)",
+                text: `Look at this\n\n[@${name}](~/notes/${name})`,
               },
               {
                 type: "localFile",
-                name: "notes.txt",
-                path: "/Users/fixture-user/notes/notes.txt",
+                name,
+                path: `/Users/fixture-user/notes/${name}`,
               },
             ],
           })
@@ -29679,7 +29682,7 @@ describe("Composer", () => {
       });
       // The submitted draft clears, and the file pill clears with it.
       await waitFor(() =>
-        expect(screen.queryByText("notes.txt")).not.toBeInTheDocument()
+        expect(screen.queryByText(label)).not.toBeInTheDocument()
       );
     } finally {
       delete (window as unknown as { __pwragentHomeDir?: string })

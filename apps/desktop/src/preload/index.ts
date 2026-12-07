@@ -375,6 +375,7 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
   OpenTranscriptPdfRequest,
@@ -1422,6 +1423,7 @@ import {
   NAVIGATION_PICK_REFERENCE_FROM_DISK_CHANNEL,
   NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL,
   NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
+  NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL,
   NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL,
   NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL,
   NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL,
@@ -4046,6 +4048,8 @@ const desktopApi = Object.freeze({
       NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
       request,
     ),
+  readTranscriptAudio: async (request: ReadTranscriptAudioRequest): Promise<string> =>
+    await ipcRenderer.invoke(NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL, request),
   renderTranscriptPdfCover: async (
     request: RenderTranscriptPdfCoverRequest,
   ): Promise<RenderTranscriptPdfCoverResponse> =>

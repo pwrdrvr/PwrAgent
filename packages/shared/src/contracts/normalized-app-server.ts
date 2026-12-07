@@ -1022,6 +1022,8 @@ export type AppServerThreadImagePart = {
 };
 
 export type AppServerThreadFilePart = {
+  /** Native Codex audio source. A file ID alone has no playback endpoint. */
+  audio?: { url?: string; fileId?: string };
   type: "file";
   name: string;
   mimeType?: string;

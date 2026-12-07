@@ -1,3 +1,4 @@
+import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
 import {
   useCallback,
@@ -133,6 +134,8 @@ export type CompactComposerProps = {
    * explicit `false` gates paste, drop, and send.
    */
   imagesSupported?: boolean;
+  /** Absent for non-Codex composers. */
+  codexAudioSupported?: boolean;
   /** Model/runtime label used in the image-capability feedback. */
   imagesUnsupportedLabel?: string;
   /**
@@ -846,6 +849,9 @@ export function CompactComposer(props: CompactComposerProps) {
             <span className="compact-composer__file" key={attachment.id}>
               <span className="compact-composer__file-label">
                 {attachment.label}
+                {props.codexAudioSupported !== undefined && codexAudioAttachmentLabel(
+                  attachment.label, attachment.originalInput?.mimeType, props.codexAudioSupported,
+                )}
               </span>
               <button
                 aria-label={`Remove ${attachment.label}`}

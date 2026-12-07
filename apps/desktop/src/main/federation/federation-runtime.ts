@@ -1,3 +1,4 @@
+import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
 import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
@@ -8752,6 +8753,7 @@ function localBackendOperations(
     async readTranscriptImage(request) {
       return await readTranscriptImageProtocolRequest(request.url);
     },
+    readTranscriptAudio: readRetainedTranscriptAudio,
     async renderTranscriptPdfCover(request) {
       return await renderRetainedTranscriptPdfCover(request);
     },

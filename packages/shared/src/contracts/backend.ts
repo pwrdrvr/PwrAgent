@@ -281,6 +281,8 @@ export type BackendModelOption = {
    * the runtime capability.
    */
   supportsImage?: boolean;
+  /** True only when the ordinary-turn catalog explicitly advertises audio. */
+  supportsAudio?: boolean;
 };
 
 /**

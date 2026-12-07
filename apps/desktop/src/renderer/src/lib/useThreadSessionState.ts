@@ -1,3 +1,4 @@
+import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
 import { appendAssistantText } from "./assistant-text-stream";
@@ -6951,6 +6952,8 @@ export function messageContentFromUserItem(item: Record<string, unknown>): {
           ? undefined
           : { type: "text", text: record.text };
       }
+      const audio = codexAudioFilePart(record);
+      if (audio) return audio;
       if (record.type === "mention") {
         return codexMentionFilePart(record, fileReferenceMimeTypes);
       }
