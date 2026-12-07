@@ -1746,3 +1746,61 @@ for (const useWindow of [false, true]) {
     expect(hit, "Copy under the last segment is clickable").toBe(true);
   });
 }
+
+// Shrunk from the action-row model search. A message split around a wide
+// table draws one article per segment and its row sits under the last one;
+// hovering any segment must show it. Both failed before useSegmentReveal:
+// the row keyed on its own article's hover, and your rewind and copy sat
+// under the first segment.
+const SPLIT_TABLE = [
+  "| Harness | Executable | Install | First run |",
+  "|---|---|---|---|",
+  "| Alpha | `alpha` | Shell installer | Browser sign-in |",
+].join("\n");
+
+for (const useWindow of [false, true]) {
+  test(`a split commentary in an open work group shows its Copy from its first segment${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate(({ useWindow, table }) => {
+      const turn = { id: "turn-work", status: "completed" as const, startedAt: 1_000, completedAt: 9_000 };
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "ask", role: "user", text: "Check the harnesses.", turn, createdAt: 1_000 },
+        { type: "message", id: "note", role: "assistant", phase: "commentary", text: `Comparing them.\n\n${table}\n\nAlpha needs a browser.`, turn, createdAt: 2_000 },
+        { type: "activity", id: "check", turn, summary: "Ran the check", status: "completed", details: [] },
+        { type: "message", id: "done", role: "assistant", phase: "final", text: "Done.", turn, createdAt: 3_000 },
+      ], { height: 560, useWindow });
+    }, { useWindow, table: SPLIT_TABLE });
+    await page.locator(".transcript-work-phase-group__toggle[aria-expanded='false']").click();
+    const segments = page.locator(".transcript-work-phase-group article.transcript-message");
+    await expect(segments).toHaveCount(3);
+    const row = segments.last().locator(":scope > .transcript-message__answer-actions");
+    await page.mouse.move(1_500, 1_500);
+    await expect(row).toHaveCSS("opacity", "0");
+    await segments.first().hover({ position: { x: 30, y: 8 } });
+    await expect(row).toHaveCSS("opacity", "1");
+    // Only this message's row: the final answer after the group stays hidden.
+    await expect(page.locator('[data-entry-id="done"] .transcript-message__answer-actions')).toHaveCSS("opacity", "0");
+  });
+
+  test(`your message split around a wide table keeps rewind and copy under its last segment${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate(({ useWindow, table }) => {
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "paste", role: "user", text: `Here is the matrix.\n\n${table}\n\nWhich one should we pick?`, createdAt: 1_000 },
+        { type: "message", id: "reply", role: "assistant", phase: "final", text: "Alpha.", createdAt: 2_000 },
+      ], { height: 560, useWindow });
+    }, { useWindow, table: SPLIT_TABLE });
+    const segments = page.locator('[data-entry-id="paste"] article.transcript-message');
+    await expect(segments).toHaveCount(3);
+    await expect(segments.first().locator(".transcript-message__controls")).toHaveCount(0);
+    const copy = segments.last().locator(":scope > .transcript-message__controls [aria-label='Copy message']");
+    await expect(copy).toHaveCount(1);
+    const bubble = (await segments.last().boundingBox())!;
+    const copyBox = (await copy.boundingBox())!;
+    expect(copyBox.y, "Copy sits under the last segment").toBeGreaterThanOrEqual(bubble.y + bubble.height);
+    await page.mouse.move(1_500, 1_500);
+    await expect(copy).toHaveCSS("opacity", "0");
+    await segments.first().hover({ position: { x: 30, y: 8 } });
+    await expect(copy).toHaveCSS("opacity", "1");
+  });
+}

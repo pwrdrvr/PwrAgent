@@ -328,6 +328,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   // line, clear of the controls a table, code block or quote keeps at its top
   // corner.
   const plainAnswer = props.message.role === "assistant" && !props.message.origin;
+  const segmentReveal = useSegmentReveal(messageSegments.length);
 
   if (origin?.systemReason === "stack-notice" && origin.stackNotice) {
     return <StackNoticeCard notice={origin.stackNotice} />;
@@ -988,6 +989,9 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   // A message you typed tucks its time into its last line.
   const tuckedAt = onYourSide && !props.message.origin ? props.message.createdAt : undefined;
   const lastIndex = messageSegments.length - 1;
+  // A message on your side split around a wide table keeps rewind and copy
+  // under its last segment, as an answer keeps its row.
+  const splitControls = onYourSide && lastIndex > 0;
 
   return (
     <>
@@ -1024,6 +1028,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               .filter(Boolean)
               .join(" ")}
             key={`${props.message.id}:${index}`}
+            {...((plainAnswer || onYourSide) && lastIndex > 0 ? segmentReveal(index) : undefined)}
           >
             {renderMessageHeader({
               continuation: index > 0,
@@ -1036,8 +1041,17 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               threadLinks,
               text: messageCopyText,
               time: tuckedAt ? "tucked" : undefined,
+              controlsHere: !splitControls,
             })}
             {withTuckedTime(index === lastIndex ? tuckedAt : undefined, text)}
+            {index === lastIndex && splitControls
+              ? renderOutsideControls({
+                  desktopApi: props.desktopApi,
+                  message: props.message,
+                  rewind,
+                  text: messageCopyText,
+                })
+              : null}
             {index === lastIndex && plainAnswer
               ? renderAnswerActions({
                   desktopApi: props.desktopApi,
@@ -1053,6 +1067,55 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
 }
 
 TranscriptMessage.displayName = "TranscriptMessage";
+
+/**
+ * A message split around a wide table draws one article per segment, and
+ * only the last carries the action row (an answer's copy and time, or your
+ * rewind and copy). While any segment is hovered or focused, the last one
+ * gets `data-segment-active`, so the row shows from every segment, in the
+ * main list and inside a work group alike. It is a DOM attribute rather than
+ * state: hovering must not re-render the message's Markdown. A segment that
+ * unmounts while hovered sends no leave, so its ref callback clears it.
+ */
+function useSegmentReveal(count: number) {
+  const segments = useRef<Array<HTMLElement | null>>([]);
+  const active = useRef(new Set<string>());
+  return useMemo(() => {
+    const sync = () => {
+      const last = segments.current[count - 1];
+      if (!last) return;
+      if (active.current.size > 0) {
+        last.dataset.segmentActive = "true";
+      } else {
+        delete last.dataset.segmentActive;
+      }
+    };
+    const set = (key: string, on: boolean) => {
+      if (on) active.current.add(key);
+      else active.current.delete(key);
+      sync();
+    };
+    return (index: number) => ({
+      ref: (element: HTMLElement | null) => {
+        segments.current[index] = element;
+        if (!element) {
+          active.current.delete(`hover:${index}`);
+          active.current.delete(`focus:${index}`);
+        }
+        sync();
+      },
+      onPointerEnter: () => set(`hover:${index}`, true),
+      onPointerLeave: () => set(`hover:${index}`, false),
+      onFocus: () => set(`focus:${index}`, true),
+      onBlur: (event: FocusEvent<HTMLElement>) => {
+        const next = event.relatedTarget;
+        if (!(next instanceof Node && event.currentTarget.contains(next))) {
+          set(`focus:${index}`, false);
+        }
+      },
+    });
+  }, [count]);
+}
 
 export type MessagePartSegment =
   | { type: "linear"; layout: LinearPasteLayout }
@@ -1486,6 +1549,11 @@ function renderMessageHeader(params: {
   threadLinks: ReturnType<typeof useThreadLinks>;
   /** Thread chip label before the link resolves; defaults to the source thread title. */
   threadTitle?: string;
+  /**
+   * Your side only: false when the caller puts rewind and copy under a
+   * later segment of the same message.
+   */
+  controlsHere?: boolean;
   text: string;
   /**
    * Where the time goes on your side: at the end of the header (default),
@@ -1506,7 +1574,7 @@ function renderMessageHeader(params: {
       </span>
     );
   }
-  const outsideControls = params.side === "user"
+  const outsideControls = params.side === "user" && params.controlsHere !== false
     ? renderOutsideControls(params)
     : null;
   // A message you typed here needs no label: the bubble says it is yours.

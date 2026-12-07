@@ -34871,7 +34871,9 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
    a pinned row at opacity 0 still took the pointer over the text beneath
    it, and on touch, where it always shows, it would cover that text for
    good. An answer split around a wide table keeps the row under its last
-   segment, and hovering or focusing any segment of the entry shows it. */
+   segment, and hovering or focusing any segment shows it: the segments mark
+   the last one `data-segment-active` (useAnswerSegmentReveal), in the main
+   list and inside a work group alike. */
 .transcript-message:has(> .transcript-message__answer-actions) {
   padding-bottom: 0;
   margin-bottom: -4px;
@@ -34896,8 +34898,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 .transcript-message:hover > .transcript-message__answer-actions,
 .transcript-message:focus-within > .transcript-message__answer-actions,
-.transcript-list__item:hover > .transcript-message > .transcript-message__answer-actions,
-.transcript-list__item:focus-within > .transcript-message > .transcript-message__answer-actions,
+.transcript-message[data-segment-active] > .transcript-message__answer-actions,
 .transcript-message__answer-actions:has(> [data-copied="true"]) {
   position: sticky;
   opacity: 1;
@@ -35083,7 +35084,8 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 .transcript-message:hover > .transcript-message__controls > .transcript-message__time,
-.transcript-message:focus-within > .transcript-message__controls > .transcript-message__time {
+.transcript-message:focus-within > .transcript-message__controls > .transcript-message__time,
+.transcript-message[data-segment-active] > .transcript-message__controls > .transcript-message__time {
   opacity: 1;
 }
 
@@ -35353,6 +35355,7 @@ a.transcript-message__messaging-origin:focus-visible {
 
 .transcript-message:hover .transcript-copy-button--message,
 .transcript-message:focus-within .transcript-copy-button--message,
+.transcript-message[data-segment-active] > .transcript-message__controls > .transcript-copy-button--message,
 .transcript-copy-button--message[data-copied="true"],
 .transcript-rewind-button[aria-expanded="true"] {
   opacity: 1;
