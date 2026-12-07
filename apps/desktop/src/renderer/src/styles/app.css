@@ -18792,6 +18792,34 @@ button.stack-display__thread,
   outline: none;
 }
 
+/* Save as prompt, from a message on your side of the transcript. */
+.settings-confirm-dialog.save-prompt-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+}
+
+.save-prompt-dialog__field {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-confirm-dialog p.save-prompt-dialog__hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+
+.settings-input.save-prompt-dialog__body {
+  height: auto;
+  min-height: 120px;
+  padding-block: 8px;
+  resize: vertical;
+}
+
 .agent-preset-dialog .select-trigger.settings-select {
   padding-inline: 10px;
   background-image: none;
@@ -60707,6 +60735,64 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__autocomplete-option--hidden {
   cursor: default;
+}
+
+/* The `/` picker: a tab strip (Commands, Prompts) over its own scroller,
+   laid out like the skills picker so the strip never scrolls away. */
+.composer__autocomplete--slash {
+  overflow: hidden;
+}
+
+.composer__slash-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 12px;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.composer__slash-tablist {
+  display: flex;
+  gap: 4px;
+}
+
+.composer__slash-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.composer__slash-tab:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.composer__slash-tab.is-active {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.composer__slash-tab-count {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.composer__slash-tabs-hint {
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .skill-profile-editor {

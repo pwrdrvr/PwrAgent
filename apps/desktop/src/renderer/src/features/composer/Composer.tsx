@@ -520,6 +520,14 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
+import type { SavedPrompt } from "@pwragent/shared/saved-prompts";
+import {
+  slashCommandMatchesText,
+  type SlashCommandSuggestion,
+} from "./slash-command-suggestions";
+import { SlashPickerEmptyTab, SlashPickerTabs } from "./SlashPickerTabs";
+import { slashPickerKeyAction } from "./slash-picker-tabs";
+import { useSlashPickerSources } from "./useSlashPickerSources";
 import {
   ComposerDictationButton,
   ComposerDictationFeedback,
@@ -1135,17 +1143,6 @@ type ModelOption = NonNullable<
   NonNullable<BackendSummary["launchpadOptions"]>["models"]
 >[number];
 
-type SlashCommandSuggestion = {
-  aliases?: string[];
-  argumentHint?: string;
-  description: string;
-  id: string;
-  insertText: string;
-  label: string;
-  skill?: AppServerSkillSummary;
-  source: "provider" | "pwragent";
-  sourceLabel: string;
-};
 
 type ReviewTargetChoice = AppServerReviewTarget["type"];
 
@@ -1313,17 +1310,6 @@ function providerCommandToSlashSuggestion(
     source: "provider",
     sourceLabel,
   };
-}
-
-function slashCommandMatchesText(
-  command: SlashCommandSuggestion,
-  normalizedText: string,
-  match: "exact" | "prefix",
-): boolean {
-  const matches = (name: string): boolean => match === "exact"
-    ? name.toLowerCase() === normalizedText
-    : name.toLowerCase().startsWith(normalizedText);
-  return matches(command.label) || (command.aliases ?? []).some((alias) => matches(`/${alias}`));
 }
 
 const REVIEW_TARGET_OPTIONS: Array<{
@@ -6345,31 +6331,16 @@ function useComposerController(props: ComposerProps) {
     supportsForkCommand,
     supportsSubthreadCommand,
   ]);
-  const filteredSlashCommands = useMemo(() => {
-    if (!slashTrigger) {
-      return [];
-    }
-
-    const query = slashTrigger.query.toLowerCase();
-    const typed = `/${query}`;
-    const exact: SlashCommandSuggestion[] = [];
-    const prefixes: SlashCommandSuggestion[] = [];
-    const descriptions: SlashCommandSuggestion[] = [];
-    for (const command of slashCommandSuggestions) {
-      if (slashCommandMatchesText(command, typed, "exact")) {
-        exact.push(command);
-      } else if (slashCommandMatchesText(command, typed, "prefix")) {
-        prefixes.push(command);
-      } else if (command.description.toLowerCase().includes(query)) {
-        descriptions.push(command);
-      }
-    }
-    return [...exact, ...prefixes, ...descriptions];
-  }, [slashCommandSuggestions, slashTrigger?.query]);
-  const selectedSlashIndex = selectedSlashId === undefined
-    ? -1
-    : filteredSlashCommands.findIndex((command) => command.id === selectedSlashId);
-  const activeSlashIndex = Math.max(0, selectedSlashIndex);
+  const slashPicker = useSlashPickerSources(
+    slashCommandSuggestions,
+    slashTrigger?.query,
+    selectedSlashId,
+    props,
+    filesystemFederationTarget?.scope === "remote",
+  );
+  const filteredSlashCommands = slashPicker.options;
+  const selectedSlashIndex = slashPicker.selectedIndex;
+  const activeSlashIndex = slashPicker.activeIndex;
   const filteredDirectoryRefs = useMemo(() => {
     if (!directoryRefTrigger) {
       return [];
@@ -6433,6 +6404,7 @@ function useComposerController(props: ComposerProps) {
     skillListboxId,
     skillTrigger: trigger,
     slashCount: filteredSlashCommands.length,
+    slashAvailableCount: slashPicker.availableCount,
     slashListboxId,
     slashTrigger,
   });
@@ -10899,8 +10871,61 @@ function useComposerController(props: ComposerProps) {
     });
   };
 
+  /**
+   * Put a saved prompt's text where the typed `/query` was. Text after the
+   * query stays, chips included. The prompt's own chips come back through
+   * the same hydration a restored draft uses, so a `$skill` saved in one
+   * worktree finds the same skill in another by name. Nothing is sent.
+   */
+  const applySavedPrompt = (prompt: SavedPrompt): void => {
+    if (!inputRef.current) return;
+    const selectionStart = Math.min(inputRef.current.selectionStart ?? draft.length, draft.length);
+    const selectionEnd = Math.min(inputRef.current.selectionEnd ?? selectionStart, draft.length);
+    const trigger = findSlashCommandTrigger(draft, selectionStart);
+    if (!trigger) return;
+    const afterStart = Math.max(trigger.end, selectionEnd);
+    const after = draft.slice(afterStart);
+    const canonicalAfter = serializeDraftWithSkillTokens(
+      after,
+      skillTokens
+        .filter((token) => token.index >= afterStart)
+        .map((token) => ({ ...token, index: token.index - afterStart })),
+    );
+    const canonicalNext = `${prompt.body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
+    const hydrated = hydrateComposerDraft(canonicalNext, props.skills, threadLinks, pullRequestLinks);
+    const caret = hydrated.draft.length - after.length;
+    pendingProgrammaticComposerChangeRef.current = {
+      expectedDraft: hydrated.draft,
+      expectedSkillTokensSignature: getComposerSkillTokensSignature(hydrated.skillTokens),
+      staleDraft: draft,
+      staleSkillTokensSignature: getComposerSkillTokensSignature(skillTokens),
+    };
+    // A prompt that itself starts with a command (`/code-review …`) would
+    // reopen the picker around the inserted text.
+    const lingeringTrigger = findSlashCommandTrigger(hydrated.draft, caret);
+    flushSync(() => {
+      setComposerDraftFromCanonical(canonicalNext);
+      setSelectedSlashId(undefined);
+      setDismissedAutocompleteKey(
+        lingeringTrigger
+          ? `slash:${lingeringTrigger.start}:${lingeringTrigger.end}:/${lingeringTrigger.query}`
+          : undefined,
+      );
+    });
+    requestAnimationFrame(() => {
+      if (inputRef.current?.value !== hydrated.draft) return;
+      inputRef.current.focus();
+      inputRef.current.setSelectionRange(caret, caret);
+    });
+  };
+
   const applySlashCommand = (command: SlashCommandSuggestion): void => {
     if (!inputRef.current) {
+      return;
+    }
+
+    if (command.savedPrompt) {
+      applySavedPrompt(command.savedPrompt);
       return;
     }
 
@@ -13122,6 +13147,9 @@ function useComposerController(props: ComposerProps) {
         localHandoffStrategy === "fresh-from-base" && !freshBaseRef.trim());
 
     const immediateSlashAction = (command: SlashCommandSuggestion): (() => void) | undefined => {
+      // A saved prompt only fills the draft, whatever its name: one called
+      // `compact` must not compact the thread, which is matched by name.
+      if (command.savedPrompt) return undefined;
       if (runOpensReviewPanel(command)) {
         return enterReviewComposer;
       }
@@ -13472,6 +13500,27 @@ function useComposerController(props: ComposerProps) {
         || event.keyCode === 229
       ) {
         return;
+      }
+
+      // The `/` picker's arrows switch tabs before anything else reads them,
+      // and an empty tab keeps Enter from sending the bare `/`.
+      if (autocompleteKind === "slash") {
+        const action = slashPickerKeyAction({
+          event,
+          query: slashTrigger?.query ?? "",
+          atEnd: (inputRef.current?.selectionEnd ?? draft.length)
+            >= (inputRef.current?.value ?? draft).length,
+          tab: slashPicker.tab,
+          tabHasOptions: hasAutocompleteOptions,
+        });
+        if (action) {
+          event.preventDefault();
+          if (action.type === "switch") {
+            slashPicker.setChosenTab(action.tab);
+            setSelectedSlashId(undefined);
+          }
+          return;
+        }
       }
 
       // An open autocomplete keeps Enter and Escape for its own options.
@@ -15277,67 +15326,81 @@ function useComposerController(props: ComposerProps) {
         </div>
       ) : autocompleteKind === "slash" ? (
         <div
-          className={`composer__autocomplete composer__autocomplete--${autocompleteLayout.placement}`}
+          className={`composer__autocomplete composer__autocomplete--slash composer__autocomplete--${autocompleteLayout.placement}`}
           ref={autocompleteListRef}
-          role="listbox"
-          aria-label="Commands"
-          id={slashListboxId}
           style={{ maxHeight: autocompleteLayout.maxHeight }}
         >
-          {filteredSlashCommands.map((command, index) => (
-            <button
-              key={command.id}
-              id={`${slashListboxId}-option-${index}`}
-              ref={(node) => {
-                autocompleteOptionRefs.current[index] = node;
-              }}
-              aria-describedby={command.skill ? skillOriginCard.describedBy(command.skill) : undefined}
-              aria-keyshortcuts={command.skill ? "Shift+F10" : undefined}
-              aria-selected={index === activeSlashIndex}
-              className={`composer__autocomplete-option${index === activeSlashIndex ? " is-active" : ""}`}
-              role="option"
-              tabIndex={index === activeSlashIndex ? 0 : -1}
-              type="button"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                applySlashCommand(command);
-              }}
-              onClick={() => {
-                applySlashCommand(command);
-              }}
-              onFocus={() => {
-                setSelectedSlashId(command.id);
-              }}
-              onKeyDown={handleAutocompleteKeyDown}
-            >
-              <span className="composer__autocomplete-title">
-                <HighlightedAutocompleteLabel
-                  label={command.label}
-                  query={slashTrigger ? `/${slashTrigger.query}` : "/"}
-                />
-                {command.argumentHint ? (
-                  <span className="composer__autocomplete-argument-hint">
-                    {command.argumentHint}
-                  </span>
-                ) : null}
-                {command.skill?.origin ? (
-                  <SkillOriginChip
-                    origin={command.skill.origin}
-                    {...skillOriginCard.chipHandlers(command.skill)}
+          <SlashPickerTabs
+            activeTab={slashPicker.tab}
+            counts={slashPicker.counts}
+            listboxId={slashListboxId}
+            onChoose={(tab) => {
+              slashPicker.setChosenTab(tab);
+              setSelectedSlashId(undefined);
+            }}
+          />
+          {filteredSlashCommands.length === 0 ? <SlashPickerEmptyTab tab={slashPicker.tab} /> : null}
+          <div
+            className="composer__skill-picker-options"
+            role="listbox"
+            aria-label={slashPicker.tab === "prompts" ? "Saved prompts" : "Commands"}
+            id={slashListboxId}
+          >
+            {filteredSlashCommands.map((command, index) => (
+              <button
+                key={command.id}
+                id={`${slashListboxId}-option-${index}`}
+                ref={(node) => {
+                  autocompleteOptionRefs.current[index] = node;
+                }}
+                aria-describedby={command.skill ? skillOriginCard.describedBy(command.skill) : undefined}
+                aria-keyshortcuts={command.skill ? "Shift+F10" : undefined}
+                aria-selected={index === activeSlashIndex}
+                className={`composer__autocomplete-option${index === activeSlashIndex ? " is-active" : ""}`}
+                role="option"
+                tabIndex={index === activeSlashIndex ? 0 : -1}
+                type="button"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  applySlashCommand(command);
+                }}
+                onClick={() => {
+                  applySlashCommand(command);
+                }}
+                onFocus={() => {
+                  setSelectedSlashId(command.id);
+                }}
+                onKeyDown={handleAutocompleteKeyDown}
+              >
+                <span className="composer__autocomplete-title">
+                  <HighlightedAutocompleteLabel
+                    label={command.label}
+                    query={slashTrigger ? `/${slashTrigger.query}` : "/"}
                   />
-                ) : (
-                  <span
-                    className={`composer__autocomplete-source composer__autocomplete-source--${command.source}`}
-                  >
-                    {command.sourceLabel}
-                  </span>
-                )}
-              </span>
-              <span className="composer__autocomplete-meta">
-                {command.description}
-              </span>
-            </button>
-          ))}
+                  {command.argumentHint ? (
+                    <span className="composer__autocomplete-argument-hint">
+                      {command.argumentHint}
+                    </span>
+                  ) : null}
+                  {command.skill?.origin ? (
+                    <SkillOriginChip
+                      origin={command.skill.origin}
+                      {...skillOriginCard.chipHandlers(command.skill)}
+                    />
+                  ) : (
+                    <span
+                      className={`composer__autocomplete-source composer__autocomplete-source--${command.source}`}
+                    >
+                      {command.sourceLabel}
+                    </span>
+                  )}
+                </span>
+                <span className="composer__autocomplete-meta">
+                  {command.description}
+                </span>
+              </button>
+            ))}
+          </div>
         </div>
       ) : autocompleteKind === "directories" ? (
         <div

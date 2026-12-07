@@ -43,6 +43,7 @@ import type { LinearPasteLayout } from "@pwragent/shared/linear-paste";
 import type { StackNotice, ThreadCorrespondenceState } from "@pwragent/shared/contracts/thread-system-messages";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import { HistoryIcon } from "../../icons/HistoryIcon";
+import { SavePromptButton } from "../saved-prompts/SavePrompt";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import {
@@ -1777,6 +1778,8 @@ function renderOutsideControls(params: {
         <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
       ) : null}
       {renderMessageButtons(params)}
+      {/* A combined delivery is several senders' messages, not one prompt. */}
+      {params.message.origin?.deliveredMessages?.length ? null : <SavePromptButton text={params.text} />}
     </span>
   );
 }

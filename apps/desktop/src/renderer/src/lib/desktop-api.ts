@@ -1,4 +1,10 @@
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import type {
+  SavedPrompt,
+  SavedPromptSaveRequest,
+  SavedPromptsListRequest,
+  SavedPromptsListResult,
+} from "@pwragent/shared/saved-prompts";
 import { subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
@@ -2668,6 +2674,16 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   writeKeybindings?: (
     request: KeybindingWriteRequest,
   ) => Promise<KeybindingsSnapshot>;
+  /**
+   * Saved prompts for the composer's `/` picker: the operator's own, from
+   * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
+   */
+  listSavedPrompts?: (
+    request: SavedPromptsListRequest,
+  ) => Promise<SavedPromptsListResult>;
+  saveSavedPrompt?: (
+    request: SavedPromptSaveRequest,
+  ) => Promise<SavedPrompt>;
   /** Main → renderer push when the file changes, from any profile's window. */
   onKeybindingsChanged?: (
     callback: (snapshot: KeybindingsSnapshot) => void,

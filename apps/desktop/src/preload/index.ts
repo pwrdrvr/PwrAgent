@@ -253,7 +253,15 @@ import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
+  SAVED_PROMPTS_LIST_CHANNEL,
+  SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
+import type {
+  SavedPrompt,
+  SavedPromptSaveRequest,
+  SavedPromptsListRequest,
+  SavedPromptsListResult,
+} from "@pwragent/shared/saved-prompts";
 import type {
   KeybindingWriteRequest,
   KeybindingsSnapshot,
@@ -2625,6 +2633,14 @@ const desktopApi = Object.freeze({
     request: KeybindingWriteRequest,
   ): Promise<KeybindingsSnapshot> =>
     await ipcRenderer.invoke(KEYBINDINGS_WRITE_CHANNEL, request),
+  listSavedPrompts: async (
+    request: SavedPromptsListRequest,
+  ): Promise<SavedPromptsListResult> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_LIST_CHANNEL, request),
+  saveSavedPrompt: async (
+    request: SavedPromptSaveRequest,
+  ): Promise<SavedPrompt> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_SAVE_CHANNEL, request),
   onKeybindingsChanged: (
     callback: (snapshot: KeybindingsSnapshot) => void,
   ): (() => void) => {
