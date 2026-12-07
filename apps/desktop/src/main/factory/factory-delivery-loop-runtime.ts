@@ -311,6 +311,7 @@ function toStoredDeliveryLoopConfig(
   next: FactoryDeliveryLoopConfig,
   stored: FactoryDeliveryLoopConfig | undefined,
   explicit: ReadonlySet<PolicyDerivedDeliveryLoopKey>,
+  cleared: ReadonlySet<PolicyDerivedDeliveryLoopKey> = new Set(),
 ): FactoryDeliveryLoopConfig {
   const persisted: FactoryDeliveryLoopConfig = {
     ...next,
@@ -320,7 +321,7 @@ function toStoredDeliveryLoopConfig(
     releaseLabel: stored?.releaseLabel ?? defaultFactoryDeliveryLoopConfig(next.projectKey, { now: 0 }).releaseLabel,
   };
   for (const key of POLICY_DERIVED_DELIVERY_LOOP_KEYS) {
-    if (explicit.has(key) || stored?.[key] !== undefined) continue;
+    if (!cleared.has(key) && (explicit.has(key) || stored?.[key] !== undefined)) continue;
     delete persisted[key];
   }
   return persisted;
@@ -330,15 +331,21 @@ function resolveDeliveryLoopConfigSources(
   stored: FactoryDeliveryLoopConfig | undefined,
   policy: FactoryPolicy | undefined,
 ): FactoryDeliveryLoopConfigSources {
+  // Where each setting comes from once the stored profile choice is cleared.
+  const trackersFallback = policy?.intake.trackers !== undefined
+    ? (policy.intake.trackersSource ?? "repo")
+    : "default";
+  const redMainFallback = policy?.intake.redMainSource ?? "default";
+  const trackersStored = stored?.enabledTrackers !== undefined;
+  const redMainStored = stored?.redMainEnabled !== undefined;
+  const overridesRepo = {
+    trackers: trackersStored && trackersFallback === "repo",
+    redMain: redMainStored && redMainFallback === "repo",
+  };
   return {
-    trackers: stored?.enabledTrackers !== undefined
-      ? "profile"
-      : policy?.intake.trackers !== undefined
-        ? (policy.intake.trackersSource ?? "repo")
-        : "default",
-    redMain: stored?.redMainEnabled !== undefined
-      ? "profile"
-      : policy?.intake.redMainSource ?? "default",
+    trackers: trackersStored ? "profile" : trackersFallback,
+    redMain: redMainStored ? "profile" : redMainFallback,
+    ...(overridesRepo.trackers || overridesRepo.redMain ? { overridesRepo } : {}),
   };
 }
 
@@ -987,11 +994,22 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       return {
         action: "set_trackers",
         projectKey,
-        ...(input.enabledTrackers !== undefined
-          ? { enabledTrackers: parseEnabledTrackers(input.enabledTrackers) }
+        ...(input.enabledTrackers === null
+          ? { enabledTrackers: null }
+          : input.enabledTrackers !== undefined
+            ? { enabledTrackers: parseEnabledTrackers(input.enabledTrackers) }
+            : {}),
+        ...(input.redMainEnabled === null || typeof input.redMainEnabled === "boolean"
+          ? { redMainEnabled: input.redMainEnabled }
           : {}),
-        ...(typeof input.redMainEnabled === "boolean" ? { redMainEnabled: input.redMainEnabled } : {}),
       };
+    case "set_linear_team": {
+      const linearTeamKey = optionalText(input.linearTeamKey, 64);
+      if (!linearTeamKey) {
+        throw new Error("set_linear_team requires a 'linearTeamKey' field.");
+      }
+      return { action: "set_linear_team", projectKey, linearTeamKey };
+    }
     case "set_enrolled":
       if (typeof input.enrolled !== "boolean") {
         throw new Error("set_enrolled requires a boolean 'enrolled' field.");
@@ -2479,6 +2497,7 @@ export function createFactoryDeliveryLoopRuntime(
     const updatedAt = now();
     let nextConfig: FactoryDeliveryLoopConfig = current;
     const explicitPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
+    const clearedPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
 
     switch (cmd.action) {
       case "enroll":
@@ -2495,17 +2514,38 @@ export function createFactoryDeliveryLoopRuntime(
           updatedAt,
         };
         break;
-      case "set_trackers":
-        if (cmd.enabledTrackers !== undefined) explicitPolicyKeys.add("enabledTrackers");
-        if (cmd.redMainEnabled !== undefined) explicitPolicyKeys.add("redMainEnabled");
-        nextConfig = {
-          ...current,
-          ...(cmd.enabledTrackers !== undefined
-            ? { enabledTrackers: normalizeEnabledTrackers(cmd.enabledTrackers) }
-            : {}),
-          ...(cmd.redMainEnabled !== undefined ? { redMainEnabled: cmd.redMainEnabled } : {}),
-          updatedAt,
-        };
+      case "set_trackers": {
+        nextConfig = { ...current, updatedAt };
+        if (cmd.enabledTrackers === null) {
+          // Clear the profile choice: the effective value falls back to the
+          // repo `.pwragent/FACTORY.md` (or config.toml) policy, else default.
+          clearedPolicyKeys.add("enabledTrackers");
+          const policyTrackers = currentPolicy?.intake.trackers !== undefined
+            ? normalizeEnabledTrackers(currentPolicy.intake.trackers)
+            : undefined;
+          delete nextConfig.enabledTrackers;
+          if (policyTrackers !== undefined) nextConfig.enabledTrackers = policyTrackers;
+        } else if (cmd.enabledTrackers !== undefined) {
+          explicitPolicyKeys.add("enabledTrackers");
+          nextConfig.enabledTrackers = normalizeEnabledTrackers(cmd.enabledTrackers);
+        }
+        if (cmd.redMainEnabled === null) {
+          clearedPolicyKeys.add("redMainEnabled");
+          delete nextConfig.redMainEnabled;
+          if (currentPolicy?.intake.redMain !== undefined) {
+            nextConfig.redMainEnabled = currentPolicy.intake.redMain;
+          }
+        } else if (cmd.redMainEnabled !== undefined) {
+          explicitPolicyKeys.add("redMainEnabled");
+          nextConfig.redMainEnabled = cmd.redMainEnabled;
+        }
+        lastSyncedIssuesByProject.delete(cmd.projectKey);
+        break;
+      }
+      case "set_linear_team":
+        explicitPolicyKeys.add("linearTeamKey");
+        // Unlike enroll, a team change never touches enrollment or mode.
+        nextConfig = { ...current, linearTeamKey: cmd.linearTeamKey, updatedAt };
         lastSyncedIssuesByProject.delete(cmd.projectKey);
         break;
       case "set_enrolled":
@@ -2724,11 +2764,21 @@ export function createFactoryDeliveryLoopRuntime(
       && cmd.action !== "transition_local_item"
       && cmd.action !== "record_operator_reply"
     ) {
-      const persisted = toStoredDeliveryLoopConfig(nextConfig, storedConfig, explicitPolicyKeys);
+      const persisted = toStoredDeliveryLoopConfig(
+        nextConfig,
+        storedConfig,
+        explicitPolicyKeys,
+        clearedPolicyKeys,
+      );
       store.saveConfig(persisted);
       nextSources = resolveDeliveryLoopConfigSources(persisted, currentPolicy);
     }
-    if (cmd.action === "enroll" || cmd.action === "set_enrolled" || cmd.action === "set_mode") {
+    if (
+      cmd.action === "enroll"
+      || cmd.action === "set_enrolled"
+      || cmd.action === "set_mode"
+      || cmd.action === "set_linear_team"
+    ) {
       enrollmentChanged(cmd.projectKey, nextConfig.enrolled);
     }
     const storedIssues = store.listIssues(cmd.projectKey);

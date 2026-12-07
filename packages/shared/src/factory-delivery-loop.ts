@@ -234,6 +234,15 @@ export type FactoryDeliveryLoopConfigSource = "profile" | "repo" | "default";
 export interface FactoryDeliveryLoopConfigSources {
   trackers: FactoryDeliveryLoopConfigSource;
   redMain: FactoryDeliveryLoopConfigSource;
+  /**
+   * Present when the Delivery loop's stored profile choice overrides a value
+   * the repository's `.pwragent/FACTORY.md` declares. `set_trackers` with
+   * `null` for that setting clears the override, and the repo value applies.
+   */
+  overridesRepo?: {
+    trackers: boolean;
+    redMain: boolean;
+  };
 }
 
 export interface FactoryDeliveryLoopConfig {
@@ -640,9 +649,20 @@ export type FactoryDeliveryLoopCommand =
   | {
     action: "set_trackers";
     projectKey: string;
-    /** Omit to leave the tracker selection (and its provenance) unchanged. */
-    enabledTrackers?: FactoryTrackerKind[];
-    redMainEnabled?: boolean;
+    /**
+     * Omit to leave the tracker selection (and its provenance) unchanged.
+     * `null` clears the profile choice so the repository or built-in default
+     * applies again.
+     */
+    enabledTrackers?: FactoryTrackerKind[] | null;
+    /** Omit to leave red-main intake unchanged; `null` clears the profile choice. */
+    redMainEnabled?: boolean | null;
+  }
+  | {
+    /** Changes only the Linear team; enrollment and mode stay as they are. */
+    action: "set_linear_team";
+    projectKey: string;
+    linearTeamKey: string;
   }
   | {
     action: "set_mode";

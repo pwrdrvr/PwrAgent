@@ -6,6 +6,7 @@ import type {
   FactoryDeliveryLoopCommand,
   FactoryDeliveryLoopConfig,
   FactoryDeliveryLoopIssueInput,
+  FactoryDeliveryLoopSnapshot,
   FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
@@ -83,6 +84,31 @@ function expectedTrackers(intake: RepoIntake): FactoryTrackerKind[] | undefined 
   return (["local", "github", "linear"] as const).filter((kind) => intake.trackers!.includes(kind));
 }
 
+/** Oracle: a stored profile choice overrides the repo only where FACTORY.md declares that setting. */
+function expectedOverridesRepo(
+  intake: RepoIntake,
+  stored: { trackers: boolean; redMain: boolean },
+): { overridesRepo?: { trackers: boolean; redMain: boolean } } {
+  const overridesRepo = {
+    trackers: stored.trackers && intake.trackers !== undefined,
+    redMain: stored.redMain && intake.redMain !== undefined,
+  };
+  return overridesRepo.trackers || overridesRepo.redMain ? { overridesRepo } : {};
+}
+
+function createRuntime(readPolicy: () => ParsedFactoryPolicy, options?: { live?: boolean }) {
+  const store = createMemoryStore();
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    readRepoPolicy: async () => readPolicy(),
+    now: () => ++clock,
+    ...(options?.live ? { ports: { dispatchTask: async () => undefined } } : {}),
+  });
+  return { store, runtime };
+}
+
 describe("Delivery loop config provenance (PWR-242)", () => {
   it("never freezes repo .pwragent/FACTORY.md intake defaults into the profile after unrelated commands", async () => {
     await fc.assert(
@@ -153,7 +179,12 @@ describe("Delivery loop config provenance (PWR-242)", () => {
             enabledTrackers: chosen,
             redMainEnabled: redMain,
           });
-          expect(set.configSources).toEqual({ trackers: "profile", redMain: "profile" });
+          const bothStored = { trackers: true, redMain: true };
+          expect(set.configSources).toEqual({
+            trackers: "profile",
+            redMain: "profile",
+            ...expectedOverridesRepo(before, bothStored),
+          });
           for (const command of commands) {
             await runtime.command(command);
           }
@@ -162,7 +193,11 @@ describe("Delivery loop config provenance (PWR-242)", () => {
           const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
           expect(snapshot.config.enabledTrackers).toEqual(expectedTrackers({ trackers: chosen }));
           expect(snapshot.config.redMainEnabled).toBe(redMain);
-          expect(snapshot.configSources).toEqual({ trackers: "profile", redMain: "profile" });
+          expect(snapshot.configSources).toEqual({
+            trackers: "profile",
+            redMain: "profile",
+            ...expectedOverridesRepo(after, bothStored),
+          });
         },
       ),
       { numRuns: 40 },
@@ -196,7 +231,11 @@ describe("Delivery loop config provenance (PWR-242)", () => {
       now: () => 1_790_000_000_000,
     });
     const toggled = await runtime.command({ action: "set_trackers", projectKey: PROJECT_KEY, redMainEnabled: false });
-    expect(toggled.configSources).toEqual({ trackers: "repo", redMain: "profile" });
+    expect(toggled.configSources).toEqual({
+      trackers: "repo",
+      redMain: "profile",
+      overridesRepo: { trackers: false, redMain: true },
+    });
     current = repoPolicy({ trackers: ["local", "github"], redMain: true });
     const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
     expect(snapshot.config.enabledTrackers).toEqual(["local", "github"]);
@@ -223,5 +262,157 @@ describe("Delivery loop config provenance (PWR-242)", () => {
     label = "factory-v2";
     const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
     expect(snapshot.config.releaseLabel).toBe("factory-v2");
+  });
+
+  it("clearing a profile choice with null hands each cleared setting back to FACTORY.md for good", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        repoIntake,
+        repoIntake,
+        trackerSubset,
+        fc.boolean(),
+        fc.record({ trackers: fc.boolean(), redMain: fc.boolean() }),
+        fc.array(unrelatedCommand, { maxLength: 4 }),
+        async (before, after, chosen, redMain, clear, commands) => {
+          let current = repoPolicy(before);
+          const { store, runtime } = createRuntime(() => current);
+          await runtime.command({
+            action: "set_trackers",
+            projectKey: PROJECT_KEY,
+            enabledTrackers: chosen,
+            redMainEnabled: redMain,
+          });
+          for (const command of commands) {
+            await runtime.command(command);
+          }
+
+          const reset = await runtime.command({
+            action: "set_trackers",
+            projectKey: PROJECT_KEY,
+            ...(clear.trackers ? { enabledTrackers: null } : {}),
+            ...(clear.redMain ? { redMainEnabled: null } : {}),
+          });
+          // Rule: a cleared setting is gone from the stored profile config; the other stays.
+          const stored = store.configs.get(PROJECT_KEY);
+          expect(stored?.enabledTrackers).toEqual(clear.trackers ? undefined : expectedTrackers({ trackers: chosen }));
+          expect(stored?.redMainEnabled).toBe(clear.redMain ? undefined : redMain);
+          const kept = { trackers: !clear.trackers, redMain: !clear.redMain };
+          expect(reset.configSources).toEqual({
+            trackers: clear.trackers ? (before.trackers ? "repo" : "default") : "profile",
+            redMain: clear.redMain ? (before.redMain !== undefined ? "repo" : "default") : "profile",
+            ...expectedOverridesRepo(before, kept),
+          });
+          if (clear.trackers) expect(reset.config.enabledTrackers).toEqual(expectedTrackers(before));
+          if (clear.redMain) expect(reset.config.redMainEnabled).toBe(before.redMain ?? false);
+
+          // Rule: later FACTORY.md edits apply to every cleared setting.
+          current = repoPolicy(after);
+          const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+          expect(snapshot.config.enabledTrackers).toEqual(
+            clear.trackers ? expectedTrackers(after) : expectedTrackers({ trackers: chosen }),
+          );
+          expect(snapshot.config.redMainEnabled).toBe(clear.redMain ? (after.redMain ?? false) : redMain);
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+
+  it("example: Reset to repo defaults after toggling a chip follows the next FACTORY.md edit", async () => {
+    let current = repoPolicy({ trackers: ["github"], redMain: true });
+    const { store, runtime } = createRuntime(() => current);
+    await runtime.command({ action: "set_trackers", projectKey: PROJECT_KEY, enabledTrackers: ["local"] });
+    await runtime.command({ action: "set_trackers", projectKey: PROJECT_KEY, redMainEnabled: false });
+    const reset = await runtime.command({
+      action: "set_trackers",
+      projectKey: PROJECT_KEY,
+      enabledTrackers: null,
+      redMainEnabled: null,
+    });
+    expect(reset.configSources).toEqual({ trackers: "repo", redMain: "repo" });
+    expect(store.configs.get(PROJECT_KEY)).not.toHaveProperty("enabledTrackers");
+    expect(store.configs.get(PROJECT_KEY)).not.toHaveProperty("redMainEnabled");
+    current = repoPolicy({ trackers: ["local", "linear"], redMain: false });
+    const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+    expect(snapshot.config.enabledTrackers).toEqual(["local", "linear"]);
+    expect(snapshot.config.redMainEnabled).toBe(false);
+  });
+
+  type LoopModel = { enrolled: boolean; mode: "dry_run" | "live"; team: string };
+  type LoopStep =
+    | { kind: "enroll" }
+    | { kind: "set_enrolled"; enrolled: boolean }
+    | { kind: "set_mode"; mode: "dry_run" | "live" }
+    | { kind: "set_linear_team"; team: string };
+  const loopStep: fc.Arbitrary<LoopStep> = fc.oneof(
+    fc.constant<LoopStep>({ kind: "enroll" }),
+    fc.boolean().map<LoopStep>((enrolled) => ({ kind: "set_enrolled", enrolled })),
+    fc.constantFrom<"dry_run" | "live">("dry_run", "live").map<LoopStep>((mode) => ({ kind: "set_mode", mode })),
+    fc.constantFrom("PWR", "LAB", "OPS").map<LoopStep>((team) => ({ kind: "set_linear_team", team })),
+  );
+
+  it("changing the Linear team never changes enrollment or mode (model)", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(loopStep, { minLength: 1, maxLength: 10 }), async (steps) => {
+        const { runtime } = createRuntime(() => repoPolicy({ linearTeam: "PWR" }), { live: true });
+        const model: LoopModel = { enrolled: false, mode: "dry_run", team: "PWR" };
+        for (const step of steps) {
+          if (step.kind === "set_mode" && step.mode === "live" && !model.enrolled) {
+            await expect(
+              runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" }),
+            ).rejects.toThrow();
+            continue;
+          }
+          let snapshot: FactoryDeliveryLoopSnapshot;
+          switch (step.kind) {
+            case "enroll":
+              snapshot = await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+              model.enrolled = true;
+              model.mode = "dry_run";
+              break;
+            case "set_enrolled":
+              snapshot = await runtime.command({ action: "set_enrolled", projectKey: PROJECT_KEY, enrolled: step.enrolled });
+              if (step.enrolled && !model.enrolled) model.mode = "dry_run";
+              model.enrolled = step.enrolled;
+              break;
+            case "set_mode":
+              snapshot = await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: step.mode });
+              model.mode = step.mode;
+              break;
+            case "set_linear_team":
+              snapshot = await runtime.command({
+                action: "set_linear_team",
+                projectKey: PROJECT_KEY,
+                linearTeamKey: step.team,
+              });
+              model.team = step.team;
+              break;
+          }
+          expect({
+            enrolled: snapshot.config.enrolled,
+            mode: snapshot.config.mode,
+            team: snapshot.config.linearTeamKey,
+          }).toEqual(model);
+        }
+        const reread = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+        expect({
+          enrolled: reread.config.enrolled,
+          mode: reread.config.mode,
+          team: reread.config.linearTeamKey,
+        }).toEqual(model);
+      }),
+      { numRuns: 40 },
+    );
+  });
+
+  it("counterexample: a Live loop stays Live when the operator picks another Linear team", async () => {
+    const { store, runtime } = createRuntime(() => repoPolicy({ linearTeam: "PWR" }), { live: true });
+    await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+    await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+    const changed = await runtime.command({ action: "set_linear_team", projectKey: PROJECT_KEY, linearTeamKey: "LAB" });
+    expect(changed.config.mode).toBe("live");
+    expect(changed.config.enrolled).toBe(true);
+    expect(changed.config.linearTeamKey).toBe("LAB");
+    expect(store.configs.get(PROJECT_KEY)?.linearTeamKey).toBe("LAB");
   });
 });
