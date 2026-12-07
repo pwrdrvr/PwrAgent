@@ -711,6 +711,32 @@ export type RemoveCodexMcpServerResponse = {
   removed: true;
 };
 
+export type ReadMcpAppRequest = {
+  backend: "codex";
+  federationTarget?: FederationTarget;
+  threadId: ThreadIdentifier;
+  turnId: string;
+  itemId: string;
+};
+
+export type ReadMcpAppResponse = {
+  /** Identifies the invocation and registration that supplied this document. */
+  binding: string;
+  server: string;
+  tool: string;
+  resourceUri: string;
+  network?: { resourceDomains: string[]; connectDomains: string[] };
+  html: string;
+  arguments: unknown;
+  result: unknown;
+};
+
+export type CallMcpAppToolRequest = ReadMcpAppRequest & {
+  binding: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+};
+
 export type ListThreadMcpServersRequest = {
   backend: AppServerBackendKind;
   federationTarget?: FederationTarget;
@@ -1580,6 +1606,9 @@ export type RenderComposerPdfPreviewResponse =
       width: number;
     };
 
+/** Load a retained audio clip from its owner on a playback gesture. */
+export type ReadTranscriptAudioRequest = { path: string; federationTarget?: FederationTarget };
+
 /** Page one of a sent PDF that the owner retained in the thread's assets. */
 export type RenderTranscriptPdfCoverRequest = {
   path: string;
@@ -1611,6 +1640,8 @@ export type OpenTranscriptPdfResponse = {
 /** The whole of a sent PDF that the owner retained in the thread's assets. */
 export type ReadTranscriptPdfRequest = {
   path: string;
+  /** The instance that owns the thread, and so the retained copy. */
+  federationTarget?: FederationTarget;
 };
 
 /**
@@ -1740,6 +1771,8 @@ export type AgentEvent = {
   navigationDirectoryScope?: { version: 1; directoryKeys: string[] };
   /** Forge-confirmed status key aliases for the local renderer. Never federated. */
   navigationPullRequestKeyAliases?: string[];
+  /** Internal owner-local navigation notice that must not be broadcast to remote Federation peers. */
+  federationLocalOnly?: true;
   /** Navigable owner of a stream notice, captured before a private helper is finalized. */
   errorNoticeContext?: {
     backend: AppServerBackendKind;

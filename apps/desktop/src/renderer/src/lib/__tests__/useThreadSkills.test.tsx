@@ -124,7 +124,7 @@ describe("useThreadSkills", () => {
       );
 
       await act(async () => {
-        await result.current.ensureLoaded();
+        await result.current.ensureLoaded({ includeCommands: true });
       });
 
       expect(listSkills).toHaveBeenCalledWith({
@@ -176,8 +176,14 @@ describe("useThreadSkills", () => {
 
     expect(listSkills).toHaveBeenCalledWith({
       backend: "acp:grok",
+      catalog: "skills",
       cwd: "/Users/fixture-user/pwrdrvr/PwrAgent",
       cwds: ["/Users/fixture-user/pwrdrvr/PwrAgent"],
+    });
+    await act(async () => { await result.current.ensureLoaded({ force: true }); });
+    expect(listSkills).toHaveBeenLastCalledWith({
+      backend: "acp:grok", catalog: "skills", refresh: true,
+      cwd: "/Users/fixture-user/pwrdrvr/PwrAgent", cwds: ["/Users/fixture-user/pwrdrvr/PwrAgent"],
     });
   });
 

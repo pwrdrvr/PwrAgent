@@ -1,3 +1,4 @@
+import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
 import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
@@ -65,6 +66,7 @@ import { getMainLogger } from "../log";
 import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { withRetainedFilePaths } from "../app-server/retained-file-paths";
+import { claudeMcpToolNames, claudeOutputSource, claudeResourceFiles, claudeResultFiles } from "./claude-output-files";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
 import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, isClaudeMachOExecutable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
@@ -74,6 +76,7 @@ import {
   CLAUDE_EXIT_PLAN_TOOL, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
   threadExecutionModeForClaudePermission,
 } from "./claude-permissions";
+import { ClaudeChecklist, isClaudeChecklistPlan, isClaudeChecklistTool, type ChecklistTool, type ClaudeChecklistDelta, type ClaudeChecklistPlan } from "./claude-checklist";
 import { createClaudeElicitationHandler } from "./claude-elicitation";
 import { runClaudeExcerptQuery, type ClaudeExcerptRequest } from "./claude-excerpt-query";
 import { applyClaudeDefaultContextWindow, claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus, resolveClaudeWireModel } from "./claude-models";
@@ -105,7 +108,7 @@ import { ClaudeSessionWakeTracker, claudeSessionWakeHooks } from "./claude-sessi
 import { claudeTokenMiserHooks } from "./claude-token-miser-hooks";
 import { claudeSelfStartedTurn, claudeSelfStartedTurnHooks, type ClaudeSelfStartedTurn } from "./claude-self-started-turns";
 import {
-  ClaudeTaskTracker, claudeTaskRow, isClaudeSubAgentTask, type ClaudeSubAgentCard, type ClaudeTaskSettlement,
+  ClaudeTaskTracker, claudeTaskRow, isClaudeSubAgentTask, type ClaudeSubAgentCard,
 } from "./claude-tasks";
 import {
   CLAUDE_ARTIFACT_TOOLS, CLAUDE_TODO_TOOL, claudeArtifactAction, claudeArtifactResult, claudeArtifactShowsOutput,
@@ -167,6 +170,8 @@ export type ClaudeBackendOptions = {
   planLimits?: PlanLimitStore;
   /** Overrides CLAUDE_TASK_FOLLOW_UP_GRACE_MS. */
   taskFollowUpGraceMs?: number;
+  /** Maximum wait for a CLI to finish its output after stdin closes. */
+  exitNoticeDrainMs?: number;
   /** Maximum wait for launch-time MCP configuration. */
   mcpStartupTimeoutMs?: number;
   /** Overrides CLAUDE_LIVE_USAGE_INTERVAL_MS. */
@@ -478,10 +483,10 @@ type RunningTurn = {
   startedAt: number;
   entries: Map<string, AppServerThreadEntry>;
   /**
-   * A hash of each entry as it was last saved. The turn's end saves only the
-   * entries that changed since, then one record of the turn's status.
+   * Last persisted revision of each row. The turn's end writes changed rows
+   * and one record with the final turn status.
    */
-  savedEntries: Map<string, string>;
+  savedEntries: Map<string, string | ClaudeChecklistPlan>;
   started?: boolean;
   /** Claude began this turn itself, answering a settled task. */
   followUp?: boolean;
@@ -503,6 +508,8 @@ type RunningTurn = {
   streamMessageId: string;
   /** Tracks live and reconciled thinking/redacted_thinking blocks for this turn. */
   reasoning: ClaudeTurnReasoningTracker;
+  checklist?: ClaudeChecklist;
+  pendingChecklistCalls: Map<string, ChecklistTool>;
   /** ReportFindings calls the CLI has not yet accepted, by tool-use id. */
   pendingReports: Map<string, { report: ClaudeFindingsReport; model?: string; input: unknown }>;
   /** Some successful tools update existing state without adding transcript entries. */
@@ -510,7 +517,7 @@ type RunningTurn = {
   /** Each successful file edit's diff, in order: the turn's live diff. */
   fileDiffs: string[];
   /** Each artifact tool call's action, by tool-use id: its result carries the page's link. */
-  artifactCalls: Map<string, string>;
+  artifactCalls: Map<string, { action: string; input: Record<string, unknown> }>;
   /** Only top-level REPL calls may expose their direct tools here. */
   codeToolUseIds: Set<string>;
   ending?: boolean;
@@ -619,9 +626,14 @@ type LiveSession = {
   /** Re-reads the wakes when the soonest one stops holding the session. */
   wakeExpiryTimer?: ReturnType<typeof setTimeout>;
   /** Tool rows a task may still settle, with the desktop turn that shows them. */
-  toolRows: Map<string, { entry: AppServerThreadActivityEntry; turnId: string }>;
+  toolRows: Map<string, {
+    entry: AppServerThreadActivityEntry; turnId: string; toolName: string;
+    taskRun?: { taskId: string; runId: string };
+  }>;
   /** Tool calls answered with a background placeholder and not yet settled. */
   launchedToolUseIds: Set<string>;
+  /** Web calls still loading after the CLI yielded to a user message. */
+  detachedToolUseIds: Set<string>;
   /** The Claude session this process resumed; a fork resumes its source's. */
   resumed?: { sdkSessionId: string; fork: boolean };
   /** Set at the first native init; a follow-up turn's init repeats it. */
@@ -730,7 +742,9 @@ function claudePromptUuid(turn: RunningTurn): NonNullable<SDKUserMessage["uuid"]
 }
 
 /** An entry's saved content, apart from the status its turn's end record supplies. */
-function claudeSavedEntryHash(entry: AppServerThreadEntry): string {
+function claudeSavedEntryVersion(entry: AppServerThreadEntry): string | ClaudeChecklistPlan {
+  // Each checklist revision replaces the row. Only its turn metadata can change in place.
+  if (isClaudeChecklistPlan(entry)) return entry;
   return createHash("sha256").update(JSON.stringify({ ...entry, turn: entry.turn?.id })).digest("base64");
 }
 
@@ -753,7 +767,7 @@ function claudeTurn(threadId: string, authSequence: number, session?: ClaudeSess
       }
       if (!turn.savedEntries.has(id)) unsavedStreamedIds.add(id);
     }),
-    pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
+    pendingChecklistCalls: new Map(), pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
     artifactCalls: new Map(), codeToolUseIds: new Set(), lastResultSeq: 0,
     usageBaseline: session?.modelUsage, needsUsageBaseline: Boolean(session?.sdkSessionId) && !session?.modelUsage,
     ...(followUp ? { followUp, started: true } : {}),
@@ -1297,6 +1311,7 @@ export class ClaudeBackend {
         linkedDirectories: params.linkedDirectories ?? [{ id: params.cwd, kind: "local", label: path.basename(params.cwd), path: params.cwd }],
       },
       forkFromSdkSessionId,
+      ...(source.resetSessionIds ? { resetSessionIds: source.resetSessionIds } : {}),
       // A pending rewind point is where the source's conversation continues.
       ...(source.resumeSessionAt ? { resumeSessionAt: source.resumeSessionAt } : {}),
       ...(source.contextWindow ? { contextWindow: source.contextWindow } : {}),
@@ -1324,6 +1339,48 @@ export class ClaudeBackend {
   /** Keep plan distinct for callers that must refuse writes rather than ask. */
   livePermissionMode(threadId: string): Options["permissionMode"] {
     return this.sessions.get(threadId)?.config.permissionMode;
+  }
+
+  /** Resolve a Claude model alias (such as `opus`, `opus[1m]`, or `opus[200k]`) via the live SDK catalog. */
+  resolveKnownModel(model: string | undefined): string | undefined {
+    const trimmed = model?.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.includes(",")) {
+      const resolvedParts = trimmed
+        .split(",")
+        .map((part) => this.resolveKnownModel(part))
+        .filter((part): part is string => Boolean(part));
+      return resolvedParts.length > 0 ? resolvedParts.join(", ") : undefined;
+    }
+    let current = trimmed;
+    const visited = new Set<string>();
+    while (visited.size < 8) {
+      const normalized = current.trim();
+      if (!normalized) return undefined;
+      const lower = normalized.toLowerCase();
+      if (visited.has(lower)) break;
+      visited.add(lower);
+      const bare = normalized.replace(/\[(?:1m|200k)\]$/i, "").trim();
+      const next = this.sdkCatalogResolutions?.get(lower)
+        ?? (bare ? this.sdkCatalogResolutions?.get(bare.toLowerCase()) : undefined);
+      const nextTrimmed = next?.trim();
+      if (!nextTrimmed || visited.has(nextTrimmed.toLowerCase())) {
+        current = nextTrimmed || normalized;
+        break;
+      }
+      current = nextTrimmed;
+    }
+    const finalModel = current.replace(/\[(?:1m|200k)\]$/i, "").trim();
+    if (!finalModel || finalModel.toLowerCase() === "default") return undefined;
+    return finalModel;
+  }
+
+  /** The resolved model for an active Claude session, used before its first usage row lands. */
+  liveResolvedModel(threadId: string): string | undefined {
+    const live = this.sessions.get(threadId);
+    if (!live) return undefined;
+    const explicit = live.config.model ?? live.session.thread.model;
+    return this.resolveKnownModel(explicit?.trim() || "default");
   }
 
   /** See `ClaudeSessionStore.changeToken`. */
@@ -1499,6 +1556,7 @@ export class ClaudeBackend {
     // before a fork, lives under that earlier session.
     const sessionIds = [...new Set([
       session.sdkSessionId,
+      ...session.resetSessionIds ?? [],
       ...(session.sessionRestarts ?? []).map((restart) => restart.previousSdkSessionId).reverse(),
       session.forkFromSdkSessionId,
     ].filter((id): id is string => Boolean(id)))];
@@ -1546,7 +1604,7 @@ export class ClaudeBackend {
     if (live?.turn || (live?.sessionState !== undefined && live.sessionState !== "idle")) {
       throw new Error("Interrupt the active Claude turn before archiving.");
     }
-    if (live && (!archived || live.tasks.active().length > 0 || !live.sessionWakes.hasPending())) {
+    if (live && (!archived || this.hasRunningTasks(live) || !live.sessionWakes.hasPending())) {
       throw new Error("Stop Claude's background tasks before archiving.");
     }
     // Only Claude's own scheduled wakes keep this process; archiving ends them.
@@ -1571,7 +1629,7 @@ export class ClaudeBackend {
     if (live?.turn || (!live && this.starting.has(threadId))) {
       throw new Error("Wait for the active Claude turn to finish before moving this thread.");
     }
-    if (live && live.tasks.active().length > 0) {
+    if (live && this.hasRunningTasks(live)) {
       throw new Error("Stop Claude's background tasks before moving this thread.");
     }
   }
@@ -1709,7 +1767,7 @@ export class ClaudeBackend {
       const current: LiveSession = live = {
         session, controller, input: new ClaudeInputStream(), inputWrites: Promise.resolve(),
         config: this.resolveTurnConfig(params, session), turn, lastTurnId: turn.turnId, onClosed: [],
-        tasks: new ClaudeTaskTracker(), publishedTasks: [], publishedTaskKey: "[]", recordedSubAgentKeys: new Map(), publishedActivities: new Map(), toolRows: new Map(), launchedToolUseIds: new Set(),
+        tasks: new ClaudeTaskTracker(), publishedTasks: [], publishedTaskKey: "[]", recordedSubAgentKeys: new Map(), publishedActivities: new Map(), toolRows: new Map(), launchedToolUseIds: new Set(), detachedToolUseIds: new Set(),
         sessionWakes: new ClaudeSessionWakeTracker(), publishedWakeKey: "[]",
         messageSeq: 0, lastResultSeq: 0, lastActivitySeq: 0, lastNotificationSeq: 0, heldSelfStarts: 0,
         wake: claudeWakeSignal(), stderr: "",
@@ -1761,7 +1819,7 @@ export class ClaudeBackend {
       // taken, so the next session gets its own.
       // An ephemeral session has no file to resume, so each launch starts fresh.
       // A deleted session's id may still be Claude's: never reuse it.
-      const freshSdkSessionId = session.rewinds?.length || session.sessionRestarts?.length || session.ephemeral
+      const freshSdkSessionId = session.rewinds?.length || session.sessionRestarts?.length || session.awaitingResetInit || session.ephemeral
         ? randomUUID() : threadId;
       const resumedSdkSessionId = session.ephemeral ? undefined : session.sdkSessionId ?? session.forkFromSdkSessionId;
       if (resumedSdkSessionId) current.resumed = { sdkSessionId: resumedSdkSessionId, fork: !session.sdkSessionId };
@@ -1832,6 +1890,9 @@ export class ClaudeBackend {
             params.readAgentMemory,
           ),
           claudeTokenMiserHooks(this.options.tokenMiser ? {
+            isAutoPermissionMode: () => current.config.permissionMode === "auto",
+            hasPendingBashSlot: (toolUseId) =>
+              this.options.tokenMiser?.getOriginalBashCommand(threadId, toolUseId) !== undefined,
             prepareBashCommand: async (request) => {
               const turnId = current.turn?.turnId;
               if (!turnId) return undefined;
@@ -2240,11 +2301,11 @@ export class ClaudeBackend {
         );
       }
     }
-    // Hash before the write: a change made while it runs is saved again at the turn's end.
-    const hashes = batch.map((entry) => [entry.id, claudeSavedEntryHash(entry)] as const);
+    // Capture versions before the write so changes during it are saved at turn end.
+    const versions = batch.map((entry) => [entry.id, claudeSavedEntryVersion(entry)] as const);
     await this.store.append(threadId, batch);
-    for (const [id, hash] of hashes) {
-      turn.savedEntries.set(id, hash);
+    for (const [id, version] of versions) {
+      turn.savedEntries.set(id, version);
       turn.unsavedStreamedIds.delete(id);
     }
   }
@@ -2262,7 +2323,7 @@ export class ClaudeBackend {
    * streaming when the turn ended, or an entry changed after its last save.
    */
   private unsavedTurnEntries(turn: RunningTurn): AppServerThreadEntry[] {
-    return [...turn.entries.values()].filter((entry) => turn.savedEntries.get(entry.id) !== claudeSavedEntryHash(entry));
+    return [...turn.entries.values()].filter((entry) => turn.savedEntries.get(entry.id) !== claudeSavedEntryVersion(entry));
   }
 
   private async emit(notification: AgentEvent["notification"]): Promise<void> {
@@ -2360,6 +2421,8 @@ export class ClaudeBackend {
     const threadId = session.thread.id;
     let failure: string | undefined;
     const iterator = live.query![Symbol.asyncIterator]();
+    let drain = false;
+    let pendingExitRead: Promise<IteratorResult<SDKMessage, void>> | undefined;
     try {
       for (;;) {
         const pending = iterator.next();
@@ -2374,9 +2437,23 @@ export class ClaudeBackend {
           if (live.turn?.abandoned) await this.endTurn(live, live.turn);
           if (!live.turn && this.sessionSettled(live)) break;
         }
-        if (step === CLAUDE_WAKE || step.done) break;
+        if (step === CLAUDE_WAKE) {
+          drain = true;
+          pendingExitRead = pending;
+          break;
+        }
+        if (step.done) break;
         const message = step.value;
         live.messageSeq += 1;
+        if (message.type === "system" && message.subtype === "elicitation_complete") {
+          if (typeof message.mcp_server_name === "string" && message.mcp_server_name
+            && typeof message.elicitation_id === "string" && message.elicitation_id) {
+            await this.emit({ method: "mcpServer/elicitation/complete", params: {
+              threadId, serverName: message.mcp_server_name, elicitationId: message.elicitation_id,
+            } });
+          }
+          continue;
+        }
         const topLevel = (message.type === "assistant" || message.type === "stream_event") && !message.parent_tool_use_id;
         // Claude answers a settled task with a native turn of its own. With no
         // desktop turn open, that native turn gets one. A prompt a lock held
@@ -2389,6 +2466,41 @@ export class ClaudeBackend {
         if (turn && message.type === "assistant" && !message.parent_tool_use_id && message.error) {
           const detail = message.message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
           turn.resultFailure = detail.trim() || `Claude reported an API error (${message.error}).`;
+        }
+        if (message.type === "conversation_reset") {
+          // The reset names a UI conversation. The old envelope ID and the
+          // new conversation ID can both differ from the next SDK session ID.
+          live.resumed = undefined;
+          await this.closeOrphanedTaskRows(live, true, live.detachedToolUseIds);
+          for (const id of live.detachedToolUseIds) live.toolRows.delete(id);
+          live.detachedToolUseIds.clear();
+          await live.contextRefresh?.promise;
+          live.contextWindow = undefined;
+          if (turn) {
+            turn.usageBaseline = undefined;
+            turn.needsUsageBaseline = false;
+          }
+          const reset = (metadata: ClaudeSession) => {
+            // Sub-agent transcripts stay with their parent SDK sessions.
+            // These IDs are read-only history, including a reset before init.
+            metadata.resetSessionIds = [...new Set([
+              metadata.sdkSessionId, message.session_id, metadata.forkFromSdkSessionId, ...metadata.resetSessionIds ?? [],
+            ].filter((id): id is string => Boolean(id)))];
+            metadata.awaitingResetInit = true;
+            delete metadata.sdkSessionId;
+            delete metadata.forkFromSdkSessionId;
+            delete metadata.resumeSessionAt;
+            delete metadata.sdkSessionDir;
+            delete metadata.primerPending;
+            delete metadata.contextWindow;
+            delete metadata.modelUsage;
+          };
+          reset(session);
+          await this.store.withMetadataMutation(threadId, async () => {
+            const metadata = await this.store.read(threadId);
+            reset(metadata);
+            await this.store.save(metadata);
+          });
         }
         if (message.type === "system" && message.subtype === "init") {
           live.lastActivitySeq = live.messageSeq;
@@ -2403,6 +2515,7 @@ export class ClaudeBackend {
             // A new session's file is written under this query's cwd.
             const newSession = session.sdkSessionId !== message.session_id;
             session.sdkSessionId = message.session_id;
+            delete session.awaitingResetInit;
             // The query resumed at a rewind's point; later resumes follow
             // the branch it now writes.
             session.resumeSessionAt = undefined;
@@ -2411,6 +2524,7 @@ export class ClaudeBackend {
             const current = await this.store.withMetadataMutation(threadId, async () => {
               const metadata = await this.store.read(threadId);
               metadata.sdkSessionId = message.session_id;
+              delete metadata.awaitingResetInit;
               delete metadata.resumeSessionAt;
               delete metadata.forkFromSdkSessionId;
               // The new session now holds the primer; later turns resume it.
@@ -2502,6 +2616,7 @@ export class ClaudeBackend {
         // turn's account must not wait past its own end.
         if (message.type === "result") live.accountChecked.resolve();
         if (turn) await this.consumeCompleteMessage(message, live, turn);
+        if (message.type === "user") await this.consumeToolResults(message, live, turn);
         await this.consumeNotice(message, live, turn, turn?.streamMessageId ?? "");
         // This banner can stop execution without a result on an open input
         // stream. Do not wait for another message to end the desktop turn.
@@ -2553,18 +2668,58 @@ export class ClaudeBackend {
         if (live.turn) {
           if (this.turnSettled(live, live.turn)) {
             // Nothing left to keep the process for: end the turn with it.
-            if (this.sessionSettled(live, true)) break;
+            if (this.sessionSettled(live, true)) {
+              drain = true;
+              break;
+            }
             await this.endTurn(live, live.turn);
           }
-        } else if (this.sessionSettled(live)) break;
+        } else if (this.sessionSettled(live)) {
+          drain = true;
+          break;
+        }
         this.armFollowUpGrace(live);
       }
+      live.closing = true;
       const turn = live.turn;
       if (turn?.started && !live.controller.signal.aborted) failure = await this.turnFailure(live, turn);
+      if (drain && !live.controller.signal.aborted && !live.released) {
+        await this.drainExitNotices(live, iterator, pendingExitRead);
+      }
     } catch (error) {
       failure ??= claudeExceptionMessage(error, live.stderr);
     } finally {
       await this.finishSession(live, failure);
+    }
+  }
+
+  /** The CLI flushes session_writes_lost at exit, after its final result.
+   * Close stdin after the last control read, then allow stdout to reach EOF.
+   * Bound teardown for an unresponsive CLI. Exit diagnostics cannot revise
+   * a result we already accepted.
+   */
+  private async drainExitNotices(
+    live: LiveSession, iterator: AsyncIterator<SDKMessage>, pending?: Promise<IteratorResult<SDKMessage>>,
+  ): Promise<void> {
+    live.input.close();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), this.options.exitNoticeDrainMs ?? 2_000);
+    });
+    try {
+      for (;;) {
+        // A grace wake leaves next() in flight. It owns the first exit frame.
+        const step = await Promise.race([pending ?? iterator.next(), deadline]);
+        pending = undefined;
+        if (!step || step.done) return;
+        if (step.value.type === "system" && step.value.subtype === "session_writes_lost") {
+          await this.consumeNotice(step.value, live, live.turn, "");
+        }
+      }
+    } catch (error) {
+      claudeBackendLog.warn("Could not drain Claude exit diagnostics", { threadId: live.session.thread.id, error });
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -2576,6 +2731,7 @@ export class ClaudeBackend {
   private async holdSelfStartedTurn(live: LiveSession, input: UserPromptSubmitHookInput): Promise<boolean> {
     const hold = this.options.holdSelfStartedTurn;
     if (live.closing) return false;
+    if (input.source === "system") await this.consumeDetachedNotification(live, input.prompt);
     // An init can open the follow-up turn before this asks. Until Claude
     // writes into it, that turn is still the prompt's own.
     const openFollowUp = live.turn?.followUp === true && live.turn.entries.size === 0;
@@ -2615,6 +2771,22 @@ export class ClaudeBackend {
       threadId, source: selfStarted.source,
     });
     return true;
+  }
+
+  /** The CLI can deliver a detached result as a machine-injected task
+   * notification instead of another tool_result. Only read the envelope on
+   * that delivery path, and only for a call this process saw detach.
+   */
+  private async consumeDetachedNotification(live: LiveSession, text: string): Promise<void> {
+    if (!live.detachedToolUseIds.size) return;
+    const header = /^<task-notification>\n<tool-use-id>([^<>\n]+)<\/tool-use-id>\n<task-type>tool_call<\/task-type>\n<status>(completed|failed)<\/status>\n/.exec(text);
+    if (!header || !live.detachedToolUseIds.has(header[1])) return;
+    const start = text.indexOf("\n<result>\n", header[0].length);
+    const end = text.lastIndexOf("\n</result>");
+    const status = header[2] === "completed" ? "completed" : "failed";
+    const output = start !== -1 && end > start ? text.slice(start + "\n<result>\n".length, end) : `Tool call ${status}.`;
+    live.lastNotificationSeq = live.messageSeq;
+    await this.settleTaskToolCall(live, header[1], status, output);
   }
 
   /** Claude answers a settled task on its own; the desktop shows that as a turn. */
@@ -2659,16 +2831,20 @@ export class ClaudeBackend {
     return live.lastNotificationSeq < live.lastResultSeq || live.followUpWaivedAt === live.messageSeq;
   }
 
+  private hasRunningTasks(live: LiveSession): boolean {
+    return live.detachedToolUseIds.size > 0 || live.tasks.active().length > 0;
+  }
+
   /** Ending the process would end work: a running task, or a wake Claude scheduled. */
   private processHoldsWork(live: LiveSession): boolean {
-    return live.tasks.active().length > 0 || live.sessionWakes.hasPending();
+    return this.hasRunningTasks(live) || live.sessionWakes.hasPending();
   }
 
   /** Bound the wait for a follow-up Claude may not run. */
   private armFollowUpGrace(live: LiveSession): void {
     if (live.followUpTimer) clearTimeout(live.followUpTimer);
     live.followUpTimer = undefined;
-    if (live.turn || live.tasks.active().length > 0) return;
+    if (live.turn || this.hasRunningTasks(live)) return;
     if (live.lastNotificationSeq < live.lastResultSeq) return;
     if (live.sessionState !== undefined && live.sessionState !== "idle") return;
     const armedAt = live.messageSeq;
@@ -2777,16 +2953,19 @@ export class ClaudeBackend {
   }
 
   /** A task the query took down with it did not complete. */
-  private async closeOrphanedTaskRows(live: LiveSession, cancelled: boolean): Promise<void> {
+  private async closeOrphanedTaskRows(
+    live: LiveSession, cancelled: boolean,
+    toolIds = new Set([...live.tasks.runningToolUseIds(), ...live.launchedToolUseIds, ...live.detachedToolUseIds]),
+  ): Promise<void> {
     const threadId = live.session.thread.id;
-    for (const id of new Set([...live.tasks.runningToolUseIds(), ...live.launchedToolUseIds])) {
+    for (const id of toolIds) {
       const row = live.toolRows.get(id);
       if (!row || row.entry.status !== "in_progress") continue;
       row.entry.status = cancelled ? "cancelled" : "failed";
-      // The open turn saves its own rows as it ends.
-      if (row.turnId === live.turn?.turnId) continue;
+      row.entry.details = row.entry.details.map((detail) => ({ ...detail, status: row.entry.status }));
       try {
-        await this.store.append(threadId, [row.entry]);
+        if (row.turnId === live.turn?.turnId) await this.appendTurnEntries(threadId, live.turn, [row.entry]);
+        else await this.store.append(threadId, [row.entry]);
         await this.emit({ method: "item/completed", params: { threadId, turnId: row.turnId, item: claudeActivityItem(row.entry) } });
       } catch (error) {
         claudeBackendLog.warn("Could not close a Claude task row", { threadId, itemId: id, error });
@@ -2823,8 +3002,10 @@ export class ClaudeBackend {
     }
     if (live.turn === turn) live.turn = undefined;
     // A task row outlives its turn only while its task runs.
-    const running = new Set([...live.tasks.runningToolUseIds(), ...live.launchedToolUseIds]);
-    for (const id of live.toolRows.keys()) if (!running.has(id)) live.toolRows.delete(id);
+    const running = live.tasks.runningToolUseIds();
+    for (const id of live.toolRows.keys()) {
+      if (!running.has(id) && !live.launchedToolUseIds.has(id) && !live.detachedToolUseIds.has(id)) live.toolRows.delete(id);
+    }
     try {
       await release?.();
       for (const notification of settledReasoning.notifications) await this.emit(notification);
@@ -2954,13 +3135,30 @@ export class ClaudeBackend {
     if (message.type !== "system") return;
     const before = live.tasks.active();
     const { settled } = live.tasks.apply(message);
+    // The tracker follows the newest run. Keep the run identity with its
+    // tool row so a late terminal receipt can finish that row on any turn.
+    if ((message.subtype === "task_started" || message.subtype === "task_progress")
+      && message.run_id && message.tool_use_id) {
+      const row = live.toolRows.get(message.tool_use_id);
+      if (row && (!row.taskRun || (row.taskRun.taskId === message.task_id && row.taskRun.runId < message.run_id))) {
+        row.taskRun = { taskId: message.task_id, runId: message.run_id };
+      }
+    }
     // Claude answers a task that ends with a native turn. Its terminal
     // task_updated arrives before the notification, and either can be first.
     const active = new Set(live.tasks.active().map((task) => task.taskId));
     if (before.some((task) => !active.has(task.taskId)) || (settled && !settled.task.ambient)) {
       live.lastNotificationSeq = live.messageSeq;
     }
-    if (settled) await this.settleTaskToolCall(live, settled);
+    if (message.subtype !== "task_notification") return;
+    const toolUseId = settled?.task.toolUseId ?? message.tool_use_id;
+    if (!toolUseId) return;
+    if (!settled) {
+      const owner = live.toolRows.get(toolUseId)?.taskRun;
+      if (!owner || owner.taskId !== message.task_id || owner.runId !== message.run_id) return;
+    }
+    const status = message.status === "completed" ? "completed" : message.status === "stopped" ? "cancelled" : "failed";
+    await this.settleTaskToolCall(live, toolUseId, status, message.summary, message.resource_links);
   }
 
   /**
@@ -3004,7 +3202,7 @@ export class ClaudeBackend {
    */
   private async recordSubAgents(live: LiveSession): Promise<void> {
     if (!this.options.recordSubAgents) return;
-    const changed = live.tasks.subAgentCards().flatMap((card) => {
+    const changed = live.tasks.takeChangedSubAgentCards().flatMap((card) => {
       const key = JSON.stringify(card);
       return live.recordedSubAgentKeys.get(card.monitorId) === key ? [] : [{ card, key }];
     });
@@ -3015,6 +3213,7 @@ export class ClaudeBackend {
       });
       for (const { card, key } of changed) live.recordedSubAgentKeys.set(card.monitorId, key);
     } catch (error) {
+      live.tasks.retrySubAgentCards(changed.map(({ card }) => card));
       // A card is a view of the task; the task itself goes on.
       claudeBackendLog.warn("Could not record Claude sub-agents", { threadId: live.session.thread.id, error });
     }
@@ -3061,13 +3260,24 @@ export class ClaudeBackend {
    * tool row stays running until the task's notification settles it, which
    * can be after the turn that made the call has ended.
    */
-  private async settleTaskToolCall(live: LiveSession, { task, summary }: ClaudeTaskSettlement): Promise<void> {
-    if (task.toolUseId) live.launchedToolUseIds.delete(task.toolUseId);
-    const row = task.toolUseId ? live.toolRows.get(task.toolUseId) : undefined;
-    if (!row || row.entry.status !== "in_progress") return;
-    const { entry } = row;
+  private async settleTaskToolCall(
+    live: LiveSession, toolUseId: string, status: "completed" | "cancelled" | "failed", summary: string, links?: unknown,
+  ): Promise<void> {
+    live.launchedToolUseIds.delete(toolUseId);
+    live.detachedToolUseIds.delete(toolUseId);
     const threadId = live.session.thread.id;
-    entry.status = task.status === "completed" ? "completed" : task.status === "stopped" ? "cancelled" : "failed";
+    let row: { entry: AppServerThreadActivityEntry; turnId: string } | undefined = live.toolRows.get(toolUseId);
+    // The owning call may already be archived when its files arrive.
+    if (!row && status === "completed" && Array.isArray(links) && links.length) {
+      const saved = (await this.store.transcript(threadId)).entryById(toolUseId);
+      if (saved?.type === "activity" && saved.turn) row = { entry: { ...saved }, turnId: saved.turn.id };
+    }
+    if (!row) return;
+    const { entry } = row;
+    const files = status === "completed" ? claudeResourceFiles(entry.details[0]?.outputSource, links) : [];
+    if (entry.status !== "in_progress"
+      && (entry.status !== "completed" || !files.length || entry.details[0]?.outputFiles?.length)) return;
+    entry.status = status;
     const command = claudeShellCommand(entry.details[0]);
     const toolCall = entry.details[0].command?.source === "tool" ? entry.details[0].command : undefined;
     const outputId = `${entry.id}:output`;
@@ -3082,10 +3292,11 @@ export class ClaudeBackend {
         ...entry.details[0], status: entry.status, command: { ...toolCall, ...(output ? { output } : {}) },
       }, ...entry.details.slice(1)];
     } else {
-      entry.details = [...entry.details.filter((detail) => detail.id !== outputId), {
-        id: outputId, kind: entry.details[0].kind, label: `${entry.summary} output`, markdown: output, status: entry.status,
+      entry.details = [...entry.details.filter((detail) => detail.id !== outputId).map((detail) => ({ ...detail, status })), {
+        id: outputId, kind: entry.details[0].kind, label: `${entry.summary} output`, markdown: output, status,
       }];
     }
+    if (files.length) entry.details[0] = { ...entry.details[0], outputFiles: files };
     if (live.turn && row.turnId === live.turn.turnId) {
       await this.appendTurnEntries(threadId, live.turn, [entry]);
     } else {
@@ -3654,6 +3865,7 @@ export class ClaudeBackend {
           }
         }
       }
+      const mcpToolNames = claudeMcpToolNames(message);
       for (const block of message.message.content) {
         if (block.type !== "tool_use") continue;
         const report = block.name === CLAUDE_REPORT_FINDINGS_TOOL ? parseClaudeFindingsReport(block.input) : undefined;
@@ -3664,11 +3876,12 @@ export class ClaudeBackend {
           turn.pendingReports.set(block.id, { report, model: message.message.model, input: block.input });
           continue;
         }
+        if (isClaudeChecklistTool(block.name)) turn.pendingChecklistCalls.set(block.id, block.name);
         // The checklist is the turn's plan, which the transcript and the
         // live work rail show as one card. An emptied list keeps a tool row.
         const steps = block.name === CLAUDE_TODO_TOOL ? claudeTodoSteps(block.input) : undefined;
         if (steps?.length) {
-          await this.publishPlan(live, turn, steps);
+          await this.publishPlan(live, turn, { steps });
           continue;
         }
         // A plan turn's proposal is a plan card, like Codex's, not a tool row.
@@ -3693,10 +3906,14 @@ export class ClaudeBackend {
             : { type: "activity" as const, id: block.id, summary: detail!.label, status: "in_progress" as const, details: [detail!] }),
           createdAt: Date.now(), turn: { id: turnId },
         };
+        const source = claudeOutputSource(block.name, input, mcpToolNames?.get(block.id));
+        if (source) activity.details[0].outputSource = source;
         turn.entries.set(block.id, activity);
-        if (CLAUDE_ARTIFACT_TOOLS.has(block.name)) turn.artifactCalls.set(block.id, claudeArtifactAction(block.name, input));
+        if (CLAUDE_ARTIFACT_TOOLS.has(block.name)) {
+          turn.artifactCalls.set(block.id, { action: claudeArtifactAction(block.name, input), input });
+        }
         // A task this call starts can outlive the turn.
-        live.toolRows.set(block.id, { entry: activity, turnId });
+        live.toolRows.set(block.id, { entry: activity, turnId, toolName: block.name });
         await this.appendTurnEntries(threadId, turn, [activity]);
         const item = {
           id: block.id, status: "in_progress",
@@ -3707,100 +3924,191 @@ export class ClaudeBackend {
         await this.emit({ method: "item/started", params: { threadId, turnId, item } });
       }
     }
-    if (message.type === "user" && Array.isArray(message.message.content)) {
-      for (const block of message.message.content) {
-        if (block.type !== "tool_result") continue;
-        const pendingReport = turn.pendingReports.get(block.tool_use_id);
-        if (pendingReport) {
-          turn.pendingReports.delete(block.tool_use_id);
-          if (!block.is_error) {
-            await this.reportFindings({
-              threadId, turnId, turn, toolUseId: block.tool_use_id,
-              report: pendingReport.report, model: pendingReport.model,
-            });
-            turn.hasCompletedToolActivity = true;
-            continue;
-          }
-          // A rejected report stays visible as the failed tool call it was.
-          const detail = claudeToolCallDetail({
-            id: block.tool_use_id, name: CLAUDE_REPORT_FINDINGS_TOOL,
-            input: pendingReport.input as Record<string, unknown>, status: "in_progress",
-          });
-          turn.entries.set(block.tool_use_id, {
-            type: "activity", id: block.tool_use_id, summary: detail.label, status: "in_progress",
-            details: [detail], createdAt: Date.now(), turn: { id: turnId },
-          });
+  }
+
+  private async consumeToolResults(message: SDKUserMessage, live: LiveSession, turn: RunningTurn | undefined): Promise<void> {
+    const threadId = live.session.thread.id;
+    const content = message.message.content;
+    if (live.detachedToolUseIds.size && message.origin?.kind === "task-notification" && !message.origin.subkind) {
+      if (typeof content === "string") await this.consumeDetachedNotification(live, content);
+      else {
+        for (const block of content) {
+          if (block.type === "text") await this.consumeDetachedNotification(live, block.text);
         }
-        const entry = turn.entries.get(block.tool_use_id);
-        if (entry?.type !== "activity") continue;
-        // A background launch answers with a placeholder. The task's
-        // notification completes the row.
-        const launchedTask = !block.is_error
-          && (live.tasks.isBackgroundToolUse(block.tool_use_id) || claudeBackgroundLaunch(message.tool_use_result));
-        if (launchedTask) live.launchedToolUseIds.add(block.tool_use_id);
-        else live.tasks.settleForeground(block.tool_use_id);
-        entry.status = block.is_error ? "failed" : launchedTask ? "in_progress" : "completed";
-        // An image block is drawn on the row, never shown as its base64.
-        const { text: output, images } = claudeToolResultContent(block.content, entry.summary);
-        const command = claudeShellCommand(entry.details[0]);
-        const toolCall = entry.details[0].command?.source === "tool" ? entry.details[0] : undefined;
-        // A successful publish links to its page, and a successful edit shows
-        // its diff, instead of the tool's acknowledgement.
-        const artifactAction = turn.artifactCalls.get(block.tool_use_id);
-        const artifact = artifactAction !== undefined && !block.is_error
-          ? claudeArtifactResult(entry.details[0], artifactAction, message.tool_use_result) : undefined;
-        // An artifact result written for the model stays out of the row.
-        const hideOutput = artifactAction !== undefined && !block.is_error
-          && !claudeArtifactShowsOutput(artifactAction, message.tool_use_result);
-        const edit = entry.details[0].kind === "write" && !block.is_error && artifactAction === undefined
-          ? claudeFileDiff(message.tool_use_result, live.session.cwd) : undefined;
-        if (artifact) entry.summary = artifact.label;
-        // The invocation was recorded while the call ran; it takes the call's final status.
-        entry.details = [{ ...artifact ?? entry.details[0], status: entry.status }, ...entry.details.slice(1)];
-        if (command !== undefined) {
-          const details = claudeCommandActivity({ id: entry.id, command, status: entry.status, output }).details;
-          entry.details = images.length ? [{ ...details[0], images }, ...details.slice(1)] : details;
-        } else if (toolCall?.command) {
-          entry.details = [{
-            ...toolCall, status: entry.status,
-            command: { ...toolCall.command, ...(output ? { output } : {}) },
-            ...(images.length ? { images } : {}),
-          }, ...entry.details.slice(1)];
-        } else if (edit) {
-          entry.details = [{ ...entry.details[0], status: entry.status, fileDiff: edit.fileDiff }];
-          if (edit.diff) {
-            turn.fileDiffs.push(edit.diff);
-            await this.emit({ method: "turn/diff/updated", params: { threadId, turnId, diff: claudeTurnDiff(turn.fileDiffs) } });
-          }
-        } else if (!hideOutput) {
-          // Keep the invocation when updating generic tools, too.
-          const outputId = `${entry.id}:output`;
-          entry.details = [...entry.details.filter((detail) => detail.id !== outputId), {
-            id: outputId, kind: entry.details[0].kind, label: `${entry.summary} output`,
-            ...(output || !images.length ? { markdown: output } : {}),
-            ...(images.length ? { images } : {}),
-            status: entry.status,
+      }
+    }
+    if (!Array.isArray(content)) return;
+    const results = content.filter((block) => block.type === "tool_result");
+    // The SDK metadata belongs to the envelope. A batched result has no unique owner.
+    const singleToolResult = results.length === 1 ? message.tool_use_result : undefined;
+    for (const block of results) {
+      const row = live.toolRows.get(block.tool_use_id);
+      const detached = live.detachedToolUseIds.has(block.tool_use_id);
+      const webCall = row?.toolName === "WebFetch" || row?.toolName === "WebSearch";
+      // A task notification can finish a call before its launch receipt arrives.
+      // Its terminal output and item/completed event already belong to this row.
+      if ((!turn && !detached) || (row && row.entry.status !== "in_progress")) continue;
+      if (!block.is_error && webCall
+        && (message.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall === true) {
+        // The invocation already shows as running. The placeholder has no output.
+        live.detachedToolUseIds.add(block.tool_use_id);
+        continue;
+      }
+      const turnId = detached && row ? row.turnId : turn?.turnId;
+      if (!turnId) continue;
+      const pendingReport = turn?.pendingReports.get(block.tool_use_id);
+      if (turn && pendingReport) {
+        turn.pendingReports.delete(block.tool_use_id);
+        if (!block.is_error) {
+          await this.reportFindings({
+            threadId, turnId, turn, toolUseId: block.tool_use_id,
+            report: pendingReport.report, model: pendingReport.model,
+          });
+          turn.hasCompletedToolActivity = true;
+          continue;
+        }
+        // A rejected report stays visible as the failed tool call it was.
+        const detail = claudeToolCallDetail({
+          id: block.tool_use_id, name: CLAUDE_REPORT_FINDINGS_TOOL,
+          input: pendingReport.input as Record<string, unknown>, status: "in_progress",
+        });
+        turn.entries.set(block.tool_use_id, {
+          type: "activity", id: block.tool_use_id, summary: detail.label, status: "in_progress",
+          details: [detail], createdAt: Date.now(), turn: { id: turnId },
+        });
+      }
+      const entry = detached ? row?.entry : turn?.entries.get(block.tool_use_id);
+      if (entry?.type !== "activity") continue;
+      // A background launch answers with a placeholder. The task's
+      // notification completes the row.
+      // A task start can also precede its tool row. Bind it at the launch
+      // result using the same lookup that recognizes a background call.
+      const background = !detached && !block.is_error ? live.tasks.backgroundTaskForToolUse(block.tool_use_id) : undefined;
+      if (row && background?.runId) row.taskRun = { taskId: background.taskId, runId: background.runId };
+      const launchedTask = !detached && !block.is_error
+        && (background !== undefined || claudeBackgroundLaunch(message.tool_use_result));
+      if (launchedTask) live.launchedToolUseIds.add(block.tool_use_id);
+      else if (!detached) live.tasks.settleForeground(block.tool_use_id);
+      entry.status = block.is_error ? "failed" : launchedTask ? "in_progress" : "completed";
+      const checklistTool = !detached && turn?.pendingChecklistCalls.get(block.tool_use_id);
+      if (turn && checklistTool) {
+        turn.pendingChecklistCalls.delete(block.tool_use_id);
+        if (singleToolResult !== undefined && !block.is_error && !launchedTask) {
+          const listId = live.titleEnv?.CLAUDE_CODE_TASK_LIST_ID || live.session.sdkSessionId || threadId;
+          turn.checklist ??= new ClaudeChecklist((await this.store.transcript(threadId)).checklist(listId));
+          const change = turn.checklist.apply(checklistTool, singleToolResult);
+          if (change) await this.publishPlan(live, turn, turn.checklist.plan(listId), change === "snapshot" ? undefined : change);
+        }
+      }
+      // An image block is drawn on the row, never shown as its base64.
+      const { text: output, images } = claudeToolResultContent(block.content, entry.summary);
+      const command = claudeShellCommand(entry.details[0]);
+      const toolCall = entry.details[0].command?.source === "tool" ? entry.details[0] : undefined;
+      // A successful publish links to its page, and a successful edit shows
+      // its diff, instead of the tool's acknowledgement.
+      const artifactCall = turn?.artifactCalls.get(block.tool_use_id);
+      const artifactAction = artifactCall?.action;
+      const artifact = artifactCall !== undefined && !block.is_error
+        ? claudeArtifactResult(entry.details[0], artifactCall.action, message.tool_use_result, artifactCall.input) : undefined;
+      // An artifact result written for the model stays out of the row.
+      const hideOutput = artifactAction !== undefined && !block.is_error
+        && !claudeArtifactShowsOutput(artifactAction, message.tool_use_result);
+      const edit = entry.details[0].kind === "write" && !block.is_error && artifactAction === undefined
+        ? claudeFileDiff(message.tool_use_result, live.session.cwd) : undefined;
+      if (artifact) {
+        entry.summary = artifact.label;
+        if (artifact.artifact) {
+          entry.artifacts = [{
+            ...artifact.artifact,
+            ...(typeof entry.createdAt === "number" ? { touchedAt: entry.createdAt } : {}),
           }];
         }
+      }
+      // The invocation was recorded while the call ran; it takes the call's final status.
+      entry.details = [{ ...artifact ?? entry.details[0], status: entry.status }, ...entry.details.slice(1)];
+      if (command !== undefined) {
+        const details = claudeCommandActivity({ id: entry.id, command, status: entry.status, output }).details;
+        entry.details = images.length ? [{ ...details[0], images }, ...details.slice(1)] : details;
+      } else if (toolCall?.command) {
+        entry.details = [{
+          ...toolCall, status: entry.status,
+          command: { ...toolCall.command, ...(output ? { output } : {}) },
+          ...(images.length ? { images } : {}),
+        }, ...entry.details.slice(1)];
+      } else if (edit) {
+        entry.details = [{ ...entry.details[0], status: entry.status, fileDiff: edit.fileDiff }];
+        if (turn && edit.diff) {
+          turn.fileDiffs.push(edit.diff);
+          await this.emit({ method: "turn/diff/updated", params: { threadId, turnId, diff: claudeTurnDiff(turn.fileDiffs) } });
+        }
+      } else if (!hideOutput) {
+        // Keep the invocation when updating generic tools, too.
+        const outputId = `${entry.id}:output`;
+        entry.details = [...entry.details.filter((detail) => detail.id !== outputId), {
+          id: outputId, kind: entry.details[0].kind, label: `${entry.summary} output`,
+          ...(output || !images.length ? { markdown: output } : {}),
+          ...(images.length ? { images } : {}),
+          status: entry.status,
+        }];
+      }
+      const files = !block.is_error && !launchedTask ? claudeResultFiles(entry.details[0].outputSource, singleToolResult) : [];
+      if (files.length) entry.details[0] = { ...entry.details[0], outputFiles: files };
+      if (detached) {
+        live.detachedToolUseIds.delete(entry.id);
+        live.lastNotificationSeq = live.messageSeq;
+      }
+      if (turn && turn.turnId === turnId) {
         await this.appendTurnEntries(threadId, turn, [entry]);
         turn.hasCompletedToolActivity = true;
-        if (launchedTask) continue;
-        await this.emit({ method: "item/completed", params: { threadId, turnId, item: claudeActivityItem(entry, output, images) } });
+      } else {
+        await this.store.append(threadId, [entry]);
+        live.toolRows.delete(entry.id);
       }
+      if (launchedTask) continue;
+      await this.emit({
+        method: "item/completed",
+        params: { threadId, turnId, item: claudeActivityItem(entry, hideOutput ? undefined : output, images) },
+      });
     }
   }
 
-  /** Each TodoWrite call replaces the turn's plan. */
-  private async publishPlan(live: LiveSession, turn: RunningTurn, steps: AppServerThreadPlanStep[]): Promise<void> {
+  private async publishPlan(
+    live: LiveSession, turn: RunningTurn,
+    plan: { steps: AppServerThreadPlanStep[]; claudeChecklist?: ClaudeChecklistPlan["claudeChecklist"] },
+    delta?: ClaudeChecklistDelta,
+  ): Promise<void> {
     const threadId = live.session.thread.id;
     const id = `plan:${turn.turnId}`;
     const previous = turn.entries.get(id);
     const entry: AppServerThreadPlanEntry = {
-      type: "plan", id, createdAt: previous?.createdAt ?? Date.now(), steps, turn: { id: turn.turnId },
+      type: "plan", id, createdAt: previous?.createdAt ?? Date.now(), ...plan, turn: { id: turn.turnId },
     };
+    const { claudeChecklist } = plan;
+    const saved = turn.savedEntries.get(id);
+    const nativePlan = typeof saved === "object" && saved === previous
+      && saved.claudeChecklist.listId === claudeChecklist?.listId ? saved : undefined;
+    // Whole-list results can confirm the last update. A delta already identifies a change.
+    if (!delta && nativePlan && claudeChecklist && nativePlan.steps.length === plan.steps.length
+      && plan.steps.every((step, index) => step.step === nativePlan.steps[index].step
+        && step.status === nativePlan.steps[index].status
+        && claudeChecklist.taskIds[index] === nativePlan.claudeChecklist.taskIds[index])) return;
     turn.entries.set(id, entry);
-    await this.appendTurnEntries(threadId, turn, [entry]);
-    await this.emit({ method: "turn/plan/updated", params: { threadId, turnId: turn.turnId, plan: { steps } } });
+    if (delta && nativePlan) {
+      await this.store.appendChecklistDelta(threadId, { type: "pwragent_checklist_delta", id, change: delta });
+      turn.savedEntries.set(id, claudeSavedEntryVersion(entry));
+    } else {
+      await this.appendTurnEntries(threadId, turn, [entry]);
+    }
+    if (claudeChecklist) {
+      if (nativePlan && delta) {
+        const append = plan.steps.length > nativePlan.steps.length;
+        const index = append ? nativePlan.steps.length : nativePlan.claudeChecklist.taskIds.indexOf(delta.taskId);
+        markPlanSteps(plan.steps, nativePlan.steps, { index, remove: append ? 0 : 1 });
+      } else {
+        markPlanSteps(plan.steps);
+      }
+    }
+    await this.emit({ method: "turn/plan/updated", params: { threadId, turnId: turn.turnId, plan: { steps: plan.steps } } });
   }
 
   /** The plan a plan-mode turn proposes, shown for the operator to accept by replying. */
@@ -3822,22 +4130,42 @@ export class ClaudeBackend {
    * stay in the thread's history.
    */
   private async consumeNotice(message: SDKMessage, live: LiveSession, turn: RunningTurn | undefined, streamMessageId: string): Promise<void> {
-    if (message.type !== "system" && message.type !== "assistant" && message.type !== "stream_event") return;
+    if (message.type !== "system" && message.type !== "assistant" && message.type !== "stream_event" && message.type !== "conversation_reset") return;
     const threadId = live.session.thread.id;
-    const warn = async (text: string) => {
-      await this.emit({ method: "warning", params: { threadId, message: text, presentation: "activity-only" } });
+    // A warning that is also recorded carries its stored row, so the live
+    // transcript shows that row and a later read replaces it in place.
+    const warn = async (text: string, entry?: AppServerThreadActivityEntry) => {
+      await this.emit({ method: "warning", params: {
+        threadId, message: text, presentation: "activity-only", ...(entry ? { entry } : {}),
+      } });
     };
-    const record = async (summary: string, label: string, tone?: "warning", noticeId: string = message.uuid) => {
-      if (!turn) return;
+    const noticeEntry = (summary: string, label: string, tone?: "warning", noticeId: string = message.uuid) => {
       const id = `notice:${noticeId}`;
       const entry: AppServerThreadActivityEntry = {
         type: "activity", id, summary, status: "completed", ...(tone ? { tone } : {}),
         details: [{ id: `${id}:detail`, kind: "read", label, status: "completed" }],
-        createdAt: turn.entries.get(id)?.createdAt ?? Date.now(), turn: { id: turn.turnId },
+        createdAt: turn?.entries.get(id)?.createdAt ?? Date.now(), turn: { id: turn?.turnId ?? live.lastTurnId },
       };
-      turn.entries.set(id, entry);
-      await this.appendTurnEntries(threadId, turn, [entry]);
+      return entry;
     };
+    const store = async (entry: AppServerThreadActivityEntry) => {
+      if (turn) {
+        await this.appendTurnEntries(threadId, turn, [entry]);
+        turn.entries.set(entry.id, entry);
+      } else {
+        await this.store.append(threadId, [entry]);
+      }
+    };
+    const record = async (summary: string, label: string, tone?: "warning", noticeId?: string) => {
+      const entry = noticeEntry(summary, label, tone, noticeId);
+      await store(entry);
+      return entry;
+    };
+    if (message.type === "conversation_reset") {
+      const text = "Claude reset its conversation. Earlier messages remain in this thread’s history.";
+      await warn(text, await record("Claude reset the conversation", text));
+      return;
+    }
     if (message.type === "assistant" || message.type === "stream_event") {
       // An intermediate response limit can trigger the CLI's automatic
       // continuation. Only the final result decides the turn's outcome.
@@ -3847,8 +4175,7 @@ export class ClaudeBackend {
       const noticeId = `output-limit:${limitedMessageId}`;
       if (!message.parent_tool_use_id && limitedMessageId && !turn?.entries.has(`notice:${noticeId}`)) {
         const text = "Claude reached the output token limit. Waiting for Claude to continue or report a final result.";
-        await record("Reached output token limit", text, "warning", noticeId);
-        await warn(text);
+        await warn(text, await record("Reached output token limit", text, "warning", noticeId));
       }
       return;
     }
@@ -3874,7 +4201,35 @@ export class ClaudeBackend {
         await this.emit({ method: "thread/compacted", params: { threadId, itemId } });
         return;
       }
+      case "init": {
+        if (!message.plugin_errors?.length) return;
+        const errors = message.plugin_errors.map((error) => {
+          const name = error.plugin.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 200);
+          return `${name}: ${error.message.trim() || error.type}`;
+        });
+        const text = `Claude reported plugin load errors:\n${errors.join("\n")}`;
+        await warn(text, await record("Claude plugin load errors", text, "warning"));
+        return;
+      }
+      case "session_writes_lost": {
+        const what = message.lost.map((kind) => kind === "global_config" ? "global configuration" : kind).join(" and ");
+        const sessions = message.transcript_session_ids?.join(", ");
+        const text = `Claude could not save ${what} (${message.error_code}).`
+          + (sessions ? ` Resuming these sessions may omit messages: ${sessions}.` : "");
+        // Warn before saving: the save can fail for the same reason.
+        const entry = noticeEntry("Claude could not save session data", text, "warning");
+        await warn(text, entry);
+        await store(entry).catch((error: unknown) => {
+          claudeBackendLog.warn("Could not persist Claude's write-loss warning", { threadId, error });
+        });
+        return;
+      }
       case "status":
+        if (message.compact_result === "failed") {
+          const text = `Claude could not compact the conversation.${message.compact_error ? ` ${message.compact_error}` : ""}`;
+          await warn(text, await record("Claude compaction failed", text, "warning"));
+          return;
+        }
         if (message.status === "compacting") await warn("Claude is compacting the conversation.");
         return;
       case "api_retry": {
@@ -3896,21 +4251,20 @@ export class ClaudeBackend {
         // Recovery banners can explain an otherwise silent output-limit retry.
         // They are plain text; feature tags are not a stable control protocol.
         const noticeId = message.tool_use_id ? `informational:tool:${message.tool_use_id}` : message.uuid;
-        await record(text, text, message.level === "warning" || message.prevent_continuation ? "warning" : undefined, noticeId);
-        await warn(text);
+        await warn(text, await record(
+          text, text, message.level === "warning" || message.prevent_continuation ? "warning" : undefined, noticeId,
+        ));
         return;
       }
       case "model_refusal_fallback": {
         const text = message.content.trim()
           || `${message.original_model} declined the request; Claude used ${message.fallback_model} instead.`;
-        await record(`Switched to ${message.fallback_model}`, text, "warning");
-        await warn(text);
+        await warn(text, await record(`Switched to ${message.fallback_model}`, text, "warning"));
         return;
       }
       case "model_refusal_no_fallback": {
         const text = message.content.trim() || `${message.original_model} declined the request.`;
-        await record("Model declined the request", text, "warning");
-        await warn(text);
+        await warn(text, await record("Model declined the request", text, "warning"));
         return;
       }
       case "notification":
@@ -4185,7 +4539,7 @@ export class ClaudeBackend {
     if (live?.turn || (!live && this.starting.has(threadId))) {
       throw new Error("Wait for the active Claude turn to finish before rewinding.");
     }
-    if (live && live.tasks.active().length > 0) throw new Error("Stop Claude's background tasks before rewinding.");
+    if (live && this.hasRunningTasks(live)) throw new Error("Stop Claude's background tasks before rewinding.");
   }
 
   /**
@@ -4575,6 +4929,9 @@ function claudeActivityItem(entry: AppServerThreadActivityEntry, output?: string
     ...(detail?.kind === "read" && detail.path
       ? { commandAction: "read" as const, arguments: { file_path: detail.path } }
       : args ? { arguments: args } : {}),
+    ...(detail?.url ? { artifactUrl: detail.url } : {}),
+    ...(detail?.artifact ? { artifact: detail.artifact } : {}),
+    ...(detail?.outputFiles ? { outputFiles: detail.outputFiles } : {}),
     ...(contentItems.length ? { contentItems } : {}),
   };
 }

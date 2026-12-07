@@ -24,13 +24,7 @@ import {
 import { ThreadChip } from "./ThreadChip";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
-
-const LAUNCHED_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-});
+import { TranscriptTime } from "./TranscriptTime";
 
 export type TranscriptLaunchedTodoProps = {
   applications?: DesktopApplicationsSnapshot;
@@ -42,6 +36,7 @@ export type TranscriptLaunchedTodoProps = {
     | "readMarkdownFile"
     | "readThread"
   >;
+  directoryPaths?: readonly string[];
   fileViewerContext?: MarkdownFileViewerContext;
   skills?: AppServerSkillSummary[];
   threadLinkSource?: ThreadLinkSource;
@@ -131,17 +126,6 @@ export const TranscriptLaunchedTodo = memo(function TranscriptLaunchedTodo(
     [onOpenStartedThread, threadLinks, todoForFallbackOpen],
   );
 
-  const formattedTime = useMemo(() => {
-    if (!presentation || presentation.launchedAt <= 0) {
-      return undefined;
-    }
-    const iso = new Date(presentation.launchedAt).toISOString();
-    return {
-      iso,
-      label: LAUNCHED_TIME_FORMATTER.format(presentation.launchedAt),
-    };
-  }, [presentation]);
-
   if (!record || !presentation || !chipLink) {
     return null;
   }
@@ -206,14 +190,8 @@ export const TranscriptLaunchedTodo = memo(function TranscriptLaunchedTodo(
             label="Copy launched thread"
             text={presentation.copyText}
           />
-          {formattedTime ? (
-            <time
-              className="transcript-activity__time tooltip-target"
-              dateTime={formattedTime.iso}
-              data-tooltip={formattedTime.iso}
-            >
-              {formattedTime.label}
-            </time>
+          {presentation.launchedAt > 0 ? (
+            <TranscriptTime className="transcript-activity__time" timestamp={presentation.launchedAt} />
           ) : null}
         </span>
       </header>
@@ -285,6 +263,7 @@ export const TranscriptLaunchedTodo = memo(function TranscriptLaunchedTodo(
               <ThreadMarkdown
                 applications={props.applications}
                 desktopApi={props.desktopApi}
+                directoryPaths={props.directoryPaths}
                 fileViewerContext={props.fileViewerContext}
                 skills={props.skills}
                 text={presentation.prompt}

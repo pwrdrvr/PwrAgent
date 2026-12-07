@@ -260,6 +260,123 @@ describe("directory enrichment invalidation", () => {
     expect((await enrich(repo)).observedGitBranch).toBe("main");
   });
 
+  it("skips Git for a dangling worktree link across listings and resumes when its owner returns", async () => {
+    const run = await initializeRealGit();
+    const worktree = path.join(root, "linked");
+    await run(["-C", repo, "worktree", "add", "-b", "feature/repair", worktree]);
+    const moved = path.join(root, "moved-repo");
+    await fs.rename(repo, moved);
+    const enrich = createExpiredEnricher();
+    const cwd = path.join(worktree, "sub");
+    await fs.mkdir(cwd);
+    for (const caller of ["thread-list", "selected-thread", "verified-directory-list"] as const) {
+      const result = await enrich(cwd, caller);
+      expect(result.observedGitBranch).toBeUndefined();
+      expect(result.linkedDirectories).toMatchObject([{
+        path: repo.replace(/\\/g, "/"), worktreePath: worktree.replace(/\\/g, "/"), kind: "worktree",
+      }]);
+    }
+    expect(git).not.toHaveBeenCalled();
+    await fs.rename(moved, repo);
+    expect((await enrich(cwd, "thread-list")).observedGitBranch).toBe("feature/repair");
+    expect(git).toHaveBeenCalled();
+  });
+
+  it("checks Git discovery overrides even after observing a dangling worktree link", async () => {
+    const worktree = path.join(root, "linked");
+    await fs.mkdir(worktree);
+    await fs.writeFile(path.join(worktree, ".git"), `gitdir: ${path.join(repo, ".git", "worktrees", "missing")}\n`);
+    const enrich = createExpiredEnricher();
+    expect((await enrich(worktree)).observedGitBranch).toBeUndefined();
+    vi.stubEnv("GIT_DIR", path.join(repo, ".git"));
+    try {
+      expect((await enrich(worktree)).observedGitBranch).toBe("main");
+      expect(git).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    git.mockClear();
+    expect((await enrich(worktree)).observedGitBranch).toBeUndefined();
+    expect(git).not.toHaveBeenCalled();
+  });
+
+  it.each(["file", "missing HEAD"])("skips Git for an unusable worktree admin (%s) until repair", async (damage) => {
+    const run = await initializeRealGit();
+    const cwd = path.join(root, "linked");
+    await run(["-C", repo, "worktree", "add", "-b", "feature/repair", cwd]);
+    const admin = (await run(["-C", cwd, "rev-parse", "--absolute-git-dir"])).trim();
+    const target = damage === "file" ? admin : path.join(admin, "HEAD");
+    const backup = path.join(root, "backup");
+    const enrich = createExpiredEnricher();
+    const live = await enrich(cwd);
+    await fs.rename(target, backup);
+    if (damage === "file") await fs.writeFile(target, "");
+    await expect(run(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])).rejects.toThrow();
+    git.mockClear();
+    for (const caller of ["thread-list", "verified-directory-list"] as const) {
+      expect(await enrich(cwd, caller)).toEqual({ linkedDirectories: live.linkedDirectories });
+    }
+    expect(git).not.toHaveBeenCalled();
+    if (damage === "file") await fs.unlink(target);
+    await fs.rename(backup, target);
+    expect(await enrich(cwd)).toEqual(live);
+  });
+
+  it("respects Git discovery overrides after warming a healthy worktree", async () => {
+    const run = await initializeRealGit();
+    const cwd = path.join(root, "linked");
+    await run(["-C", repo, "worktree", "add", "-b", "feature/original", cwd]);
+    const enrich = createExpiredEnricher();
+    const live = await enrich(cwd);
+    const other = path.join(root, "other");
+    await run(["clone", "--local", repo, other]);
+    vi.stubEnv("GIT_DIR", path.join(other, ".git"));
+    vi.stubEnv("GIT_WORK_TREE", other);
+    try {
+      const branch = (await run(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])).trim();
+      const toplevel = (await run(["-C", cwd, "rev-parse", "--show-toplevel"])).trim();
+      expect(await enrich(cwd)).toMatchObject({
+        observedGitBranch: branch, linkedDirectories: [{ path: toplevel.replace(/\\/g, "/"), kind: "local" }],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(await enrich(cwd)).toEqual(live);
+  });
+
+  it.skipIf(process.platform === "win32")("lets Git resolve a worktree HEAD symlink into the common refs", async () => {
+    const run = await initializeRealGit();
+    const cwd = path.join(root, "linked");
+    await run(["-C", repo, "worktree", "add", "-b", "feature/symbolic", cwd]);
+    const admin = (await run(["-C", cwd, "rev-parse", "--absolute-git-dir"])).trim();
+    const head = path.join(admin, "HEAD");
+    await fs.unlink(head);
+    await fs.symlink("refs/heads/feature/symbolic", head);
+    await expect(fs.stat(head)).rejects.toMatchObject({ code: "ENOENT" });
+    const branch = (await run(["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    expect((await createExpiredEnricher()(cwd)).observedGitBranch).toBe(branch);
+  });
+
+  it.runIf(process.platform === "linux")("keeps Git's branch when a live worktree admin name contains invalid UTF-8", async () => {
+    const run = await initializeRealGit();
+    const worktree = path.join(root, "linked");
+    await run(["-C", repo, "worktree", "add", "-b", "feature/raw-bytes", worktree]);
+    const admin = (await run(["-C", worktree, "rev-parse", "--absolute-git-dir"])).trim();
+    const rawAdmin = Buffer.concat([Buffer.from(admin), Buffer.from([0xff])]);
+    await fs.rename(admin, rawAdmin);
+    const marker = path.join(worktree, ".git");
+    const enrich = createExpiredEnricher();
+    // A literal U+FFFD names a different, genuinely absent directory.
+    await fs.writeFile(marker, `gitdir: ${admin}\uFFFD\n`);
+    expect((await enrich(worktree, "thread-list")).observedGitBranch).toBeUndefined();
+    expect(git).not.toHaveBeenCalled();
+
+    await fs.writeFile(marker, Buffer.concat([Buffer.from("gitdir: "), rawAdmin, Buffer.from("\n")]));
+    const expectedBranch = (await run(["-C", worktree, "rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    const result = await enrich(worktree, "thread-list");
+    expect(result.observedGitBranch).toBe(expectedBranch);
+  });
+
   it("discovers a new nested repository without expiring the outer mapping", async () => {
     const nested = path.join(repo, "nested");
     await fs.mkdir(nested);

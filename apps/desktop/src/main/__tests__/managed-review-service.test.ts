@@ -97,6 +97,7 @@ function createReviewHarness(options: {
     flushQueuedAgentChange: async () => { await step("flushQueuedAgentChange"); },
     flushQueuedExecutionModeIfPresent: async () => { await step("flushQueuedExecutionModeIfPresent"); },
     resolveTokenMiserEnabledForOverride: () => false,
+    resolveCodexTokenMiserEnabledForOverride: () => false,
     resolveThreadEnvironmentCwd: async () => { await step("resolveThreadEnvironmentCwd"); return undefined; },
     getClient: () => client,
     threadStarts: { admit: async <T>(_identity: unknown, start: () => Promise<T>) => await start() },
@@ -709,5 +710,25 @@ describe("ManagedReviewService pending review starts", () => {
         },
       },
     });
+  });
+
+  it("registers Token Miser retrieval tools for stock Codex v2 reviews without enabling legacy fork config", async () => {
+    const harness = createReviewHarness();
+    const prepareRuntime = vi.fn(async () => {});
+    const buildConfig = vi.fn(async () => undefined);
+    const buildDynamicTools = vi.fn(async () => undefined);
+    Object.assign(harness.host, {
+      resolveTokenMiserEnabledForOverride: () => false,
+      resolveCodexTokenMiserEnabledForOverride: () => true,
+      prepareTokenMiserRuntime: prepareRuntime,
+      buildSupportedCodexTokenMiserConfig: buildConfig,
+      buildSupportedCodexDynamicToolsRefresh: buildDynamicTools,
+    });
+
+    await harness.service.startReview(REVIEW_REQUEST);
+
+    expect(prepareRuntime).toHaveBeenCalledTimes(1);
+    expect(buildConfig).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
+    expect(buildDynamicTools).toHaveBeenCalledWith(expect.objectContaining({ tokenMiserEnabled: true }));
   });
 });

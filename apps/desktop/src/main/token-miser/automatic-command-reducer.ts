@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   estimateTokenCount,
   takeUtf8Prefix,
+  takeUtf8Suffix,
   tokenMiserProviderModelVisibleCapBytes,
   utf8ByteLength,
   type TokenMiserHelperUsage,
@@ -15,6 +16,8 @@ import {
 } from "./token-miser-output-cache.js";
 import {
   AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+  AUTOMATIC_HELPER_TIMEOUT_MS,
+  GATE_TIMEOUT_MS,
   type BoundedCommandHelper,
 } from "./bounded-command-helper.js";
 import type { TokenMiserStagedObject, TokenMiserStore } from "./token-miser-store.js";
@@ -22,7 +25,7 @@ import { getMainLogger } from "../log.js";
 
 const tokenMiserAutoLog = getMainLogger("pwragent:token-miser");
 
-export type AutomaticCommandBackend = "acp:antigravity" | "claude";
+export type AutomaticCommandBackend = "acp:antigravity" | "claude" | "codex";
 
 export type AutomaticCommandEligibility =
   | { eligible: true; shellMode: "subshell" | "brace" }
@@ -33,8 +36,15 @@ export const AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES = 10_240;
 
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
+const MAX_REMEMBERED_ORIGINAL_COMMANDS = 512;
 const DEFAULT_SLOT_TTL_MS = 2 * 60 * 60_000; // 2 hours: never unlink files under live long-running commands
-const DEFAULT_MAX_WAIT_ITERATIONS = 640; // 640 * 25ms = 16s fail-open ceiling (covers 3s decision + 10s helper)
+const WRAPPER_POLL_INTERVAL_MS = 25;
+const WRAPPER_WAIT_HEADROOM_MS = 3_000;
+// Fail-open ceiling: covers decision gate + automatic helper + headroom (3s + 30s + 3s = 36s).
+export const DEFAULT_MAX_WAIT_ITERATIONS = Math.ceil(
+  (GATE_TIMEOUT_MS + AUTOMATIC_HELPER_TIMEOUT_MS + WRAPPER_WAIT_HEADROOM_MS)
+  / WRAPPER_POLL_INTERVAL_MS,
+);
 const DEFAULT_DIGEST_TARGET_BYTES = 2_400;
 const OVER_CAP_DIGEST_TARGET_BYTES = 3_200;
 const MIN_NET_SAVINGS_BYTES = 1_536;
@@ -69,6 +79,7 @@ export function classifyAutomaticCommandEligibility(params: {
   backend: AutomaticCommandBackend;
   isDaemon?: boolean;
   runInBackground?: boolean;
+  tty?: boolean;
   platform?: NodeJS.Platform;
 }): AutomaticCommandEligibility {
   if ((params.platform ?? process.platform) === "win32") {
@@ -76,6 +87,9 @@ export function classifyAutomaticCommandEligibility(params: {
   }
   if (params.isDaemon || params.runInBackground) {
     return { eligible: false, reason: "background_or_daemon" };
+  }
+  if (params.tty) {
+    return { eligible: false, reason: "interactive_tty" };
   }
   const trimmed = params.command.trim();
   if (!trimmed || trimmed.length > MAX_WRAPPABLE_COMMAND_LENGTH || trimmed.includes("\0")) {
@@ -120,6 +134,41 @@ export function classifyAutomaticCommandEligibility(params: {
   return { eligible: true, shellMode: "subshell" };
 }
 
+/**
+ * Eligibility check for unwrapped Bash outputs reduced in PostToolUse (such as
+ * Claude Code `auto` mode, where PreToolUse command rewriting is skipped to
+ * avoid conflicting with the server-side auto-mode permission classifier).
+ * Unlike PreToolUse wrapping, PostToolUse runs after native execution so
+ * shell-wrapper limitations (Windows, brace-unsafe mutations, trailing
+ * backslash) do not apply, while protected/literal file reads, explicit v2
+ * captures, interactive commands, and background jobs remain excluded.
+ */
+function isEligibleForPostToolBashReduction(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > MAX_WRAPPABLE_COMMAND_LENGTH || trimmed.includes("\0")) {
+    return false;
+  }
+  if (trimmed.includes("pwragent-tm-") || trimmed.includes("pwragent-capture-")) {
+    return false;
+  }
+  if (INTERACTIVE_COMMAND_PATTERN.test(trimmed)) {
+    return false;
+  }
+  if (BACKGROUND_AMPERSAND_PATTERN.test(trimmed)) {
+    return false;
+  }
+  if (containsProtectedFileRead(trimmed)) {
+    return false;
+  }
+  if (LITERAL_FILE_READ_PATTERN.test(trimmed)) {
+    return false;
+  }
+  if (SHELL_STATE_ONLY_PATTERN.test(trimmed) && !/[;&|\n]/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
 export function isInspectionCommand(command: string): boolean {
   const trimmed = command.trim();
   if (!trimmed) return false;
@@ -156,44 +205,80 @@ export function buildAutomaticCommandWrapper(params: {
   const done = quotePosix(params.donePath);
   const resp = quotePosix(params.respPath);
   const ready = quotePosix(params.readyPath);
-  const openGroup = params.shellMode === "brace" ? "{ " : "( ";
-  const closeGroup = params.shellMode === "brace" ? "}" : ")";
+  if (params.shellMode === "brace") {
+    return [
+      `{ ${params.command}`,
+      `} >| ${out} 2>&1`,
+      "__tm_rc=$?",
+      `__tm_sz=$(command wc -c < ${out} 2>/dev/null | command tr -d '[:space:]')`,
+      `if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt ${threshold} ]; then`,
+      `  printf '%s\\n' "$__tm_rc" >| ${done}`,
+      "  __tm_i=0",
+      `  while [ ! -s ${ready} ] && [ "$__tm_i" -lt ${maxWait} ]; do`,
+      "    command sleep 0.025 2>/dev/null || command sleep 1",
+      "    __tm_i=$((__tm_i + 1))",
+      "  done",
+      `  if [ -s ${resp} ]; then`,
+      `    command cat ${resp}`,
+      "  else",
+      `    command cat ${out}`,
+      "  fi",
+      "else",
+      `  command cat ${out}`,
+      "fi",
+      '(exit "$__tm_rc")',
+    ].join("\n");
+  }
+  // Subshell mode probes temp-file writability before redirecting so commands
+  // running inside read-only or restricted sandboxes (such as Codex's
+  // read-only sandbox) fail open cleanly with untouched stdout/stderr and
+  // exact exit status without duplicating the original command text.
   return [
-    `${openGroup}${params.command}`,
-    `${closeGroup} >| ${out} 2>&1`,
+    "__tm_w=0",
+    `if ( : >> ${out} && : >> ${done} ) 2>/dev/null; then`,
+    "  __tm_w=1",
+    "fi",
+    `( if [ "$__tm_w" -eq 1 ]; then exec >| ${out} 2>&1; fi`,
+    params.command,
+    ")",
     "__tm_rc=$?",
-    `__tm_sz=$(command wc -c < ${out} 2>/dev/null | command tr -d '[:space:]')`,
-    `if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt ${threshold} ]; then`,
-    `  printf '%s\\n' "$__tm_rc" >| ${done}`,
-    "  __tm_i=0",
-    `  while [ ! -s ${ready} ] && [ "$__tm_i" -lt ${maxWait} ]; do`,
-    "    command sleep 0.025 2>/dev/null || command sleep 1",
-    "    __tm_i=$((__tm_i + 1))",
-    "  done",
-    `  if [ -s ${resp} ]; then`,
-    `    command cat ${resp}`,
+    'if [ "$__tm_w" -eq 1 ]; then',
+    `  __tm_sz=$(command wc -c < ${out} 2>/dev/null | command tr -d '[:space:]')`,
+    `  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt ${threshold} ]; then`,
+    `    printf '%s\\n' "$__tm_rc" >| ${done}`,
+    "    __tm_i=0",
+    `    while [ ! -s ${ready} ] && [ "$__tm_i" -lt ${maxWait} ]; do`,
+    "      command sleep 0.025 2>/dev/null || command sleep 1",
+    "      __tm_i=$((__tm_i + 1))",
+    "    done",
+    `    if [ -s ${resp} ]; then`,
+    `      command cat ${resp}`,
+    "    else",
+    `      command cat ${out}`,
+    "    fi",
     "  else",
     `    command cat ${out}`,
     "  fi",
-    "else",
-    `  command cat ${out}`,
     "fi",
     '(exit "$__tm_rc")',
   ].join("\n");
 }
 
-export function buildDeterministicCommandDigest(params: {
-  command: string;
-  exitCode?: number;
-  output: string;
-  originalBytes?: number;
-  handle: string;
-  providerCapBytes: number;
-  maxDigestBytes?: number;
-  minNetSavingsBytes?: number;
-  minReductionRatio?: number;
-  prefixNote?: string;
-}): {
+type ExtractedCommandDigest = {
+  totalLines: number;
+  totalRepeatedLines: number;
+  head: string[];
+  diffHeaders: string[];
+  failures: string[];
+  summaries: string[];
+  tail: string[];
+  usefulDetails: string[];
+  zeroTests: boolean;
+  sample: string;
+  detail: string;
+};
+
+type DeterministicCommandDigest = {
   text: string;
   summary: string;
   usefulDetails: string[];
@@ -204,28 +289,15 @@ export function buildDeterministicCommandDigest(params: {
   zeroTests: boolean;
   sample: string;
   detail: string;
-} | undefined {
-  const originalBytes = params.originalBytes ?? utf8ByteLength(params.output);
-  const effectiveBaselineBytes = Math.min(originalBytes, params.providerCapBytes);
-  const minNetSavings = params.minNetSavingsBytes ?? MIN_NET_SAVINGS_BYTES;
-  const minReductionRatio = params.minReductionRatio ?? MIN_REDUCTION_RATIO;
-  const maxBySavings = Math.max(0, effectiveBaselineBytes - minNetSavings);
-  const maxByRatio = Math.floor(effectiveBaselineBytes * (1 - minReductionRatio));
-  const maxDigestBytes = Math.min(
-    params.maxDigestBytes ?? DEFAULT_DIGEST_TARGET_BYTES,
-    maxBySavings,
-    maxByRatio,
-  );
-  if (maxDigestBytes < 320) {
-    return undefined;
-  }
+};
 
-  const rawLines = params.output.split(/\r?\n/u);
+function extractCommandDigestData(command: string, output: string): ExtractedCommandDigest {
+  const rawLines = output.split(/\r?\n/u);
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
     rawLines.pop();
   }
   const totalLines = rawLines.length;
-  const isDiff = /^\s*git\s+diff\b/.test(params.command);
+  const isDiff = /^\s*git\s+diff\b/.test(command);
   const head: string[] = [];
   const diffHeaders: string[] = [];
   const failures: string[] = [];
@@ -239,8 +311,13 @@ export function buildDeterministicCommandDigest(params: {
   let totalRepeatedLines = 0;
   let lastNorm = "";
 
-  const cleanLine = (raw: string): string =>
-    raw.includes("\u001b") ? raw.replace(ANSI_ESCAPE_PATTERN, "") : raw;
+  const cleanLine = (raw: string): string => {
+    if (!raw.includes("\u001b")) {
+      return raw;
+    }
+    const bounded = raw.length > 4_096 ? sliceUtf16Safe(raw, 4_096) : raw;
+    return bounded.replace(ANSI_ESCAPE_PATTERN, "");
+  };
 
   for (let i = 0; i < rawLines.length; i++) {
     const raw = rawLines[i]!;
@@ -329,50 +406,6 @@ export function buildDeterministicCommandDigest(params: {
   }
   tail.reverse();
 
-  const commandLabel = takeUtf8Prefix(params.command.replace(/\s+/g, " ").trim(), 160);
-  const exitText = params.exitCode !== undefined ? ` exited ${params.exitCode}` : "";
-  const noiseNote = totalRepeatedLines >= 20
-    ? ` (${totalRepeatedLines.toLocaleString("en-US")} repetitive lines collapsed)`
-    : "";
-  const header = `[Token Miser] ${commandLabel}${exitText} — ${totalLines.toLocaleString("en-US")} lines, ${originalBytes.toLocaleString("en-US")} bytes${noiseNote}.`;
-  const footer = `Output reference: ${params.handle} (use read_token_miser_output or search_token_miser_output with objectId "${params.handle}" for exact lines)`;
-
-  const sections: string[] = [];
-  if (params.prefixNote?.trim()) {
-    sections.push(params.prefixNote.trim());
-  }
-  if (failures.length > 0) {
-    sections.push(`Errors / failures:\n${failures.join("\n")}`);
-  }
-  if (summaries.length > 0) {
-    sections.push(`Summary lines:\n${summaries.join("\n")}`);
-  }
-  if (diffHeaders.length > 0) {
-    sections.push(`Changed hunks:\n${diffHeaders.join("\n")}`);
-  }
-  if (head.length > 0) {
-    sections.push(`Head:\n${head.join("\n")}`);
-  }
-  if (tail.length > 0) {
-    sections.push(`Tail:\n${tail.join("\n")}`);
-  }
-
-  const fixedOverhead = utf8ByteLength(header) + utf8ByteLength(footer) + 4;
-  const bodyBudget = maxDigestBytes - fixedOverhead;
-  if (bodyBudget < 120) {
-    return undefined;
-  }
-
-  const body = assembleBoundedSections(sections, bodyBudget);
-  const text = `${header}\n\n${body}\n\n${footer}`;
-  const replacementBytes = utf8ByteLength(text);
-  if (replacementBytes > effectiveBaselineBytes - minNetSavings || replacementBytes > maxByRatio) {
-    return undefined;
-  }
-
-  const summary = params.prefixNote?.trim()
-    ? takeUtf8Prefix(params.prefixNote.trim(), 320)
-    : `${commandLabel}${exitText}: ${totalLines} lines (${originalBytes} bytes) reduced to ${replacementBytes} bytes.`;
   const usefulDetails = [
     ...failures.slice(0, 4),
     ...summaries.slice(0, 2),
@@ -395,17 +428,138 @@ export function buildDeterministicCommandDigest(params: {
   );
 
   return {
-    text,
-    summary,
-    usefulDetails,
-    originalBytes,
-    replacementBytes,
     totalLines,
-    repeatedLines: totalRepeatedLines,
+    totalRepeatedLines,
+    head,
+    diffHeaders,
+    failures,
+    summaries,
+    tail,
+    usefulDetails,
     zeroTests,
     sample,
     detail,
   };
+}
+
+function formatCommandDigestData(
+  extracted: ExtractedCommandDigest,
+  params: {
+    command: string;
+    exitCode?: number;
+    originalBytes: number;
+    handle: string;
+    providerCapBytes: number;
+    maxDigestBytes?: number;
+    minNetSavingsBytes?: number;
+    minReductionRatio?: number;
+    prefixNote?: string;
+  },
+): DeterministicCommandDigest | undefined {
+  const effectiveBaselineBytes = Math.min(params.originalBytes, params.providerCapBytes);
+  const minNetSavings = params.minNetSavingsBytes ?? MIN_NET_SAVINGS_BYTES;
+  const minReductionRatio = params.minReductionRatio ?? MIN_REDUCTION_RATIO;
+  const maxBySavings = Math.max(0, effectiveBaselineBytes - minNetSavings);
+  const maxByRatio = Math.floor(effectiveBaselineBytes * (1 - minReductionRatio));
+  const maxDigestBytes = Math.min(
+    params.maxDigestBytes ?? DEFAULT_DIGEST_TARGET_BYTES,
+    maxBySavings,
+    maxByRatio,
+  );
+  if (maxDigestBytes < 320) {
+    return undefined;
+  }
+
+  const commandLabel = takeUtf8Prefix(params.command.replace(/\s+/g, " ").trim(), 160);
+  const exitText = params.exitCode !== undefined ? ` exited ${params.exitCode}` : "";
+  const noiseNote = extracted.totalRepeatedLines >= 20
+    ? ` (${extracted.totalRepeatedLines.toLocaleString("en-US")} repetitive lines collapsed)`
+    : "";
+  const header = `[Token Miser] ${commandLabel}${exitText} — ${extracted.totalLines.toLocaleString("en-US")} lines, ${params.originalBytes.toLocaleString("en-US")} bytes${noiseNote}.`;
+  const footer = `Output reference: ${params.handle} (use read_token_miser_output or search_token_miser_output with objectId "${params.handle}" for exact lines)`;
+
+  const sections: string[] = [];
+  if (params.prefixNote?.trim()) {
+    sections.push(params.prefixNote.trim());
+  }
+  if (extracted.failures.length > 0) {
+    sections.push(`Errors / failures:\n${extracted.failures.join("\n")}`);
+  }
+  if (extracted.summaries.length > 0) {
+    sections.push(`Summary lines:\n${extracted.summaries.join("\n")}`);
+  }
+  if (extracted.diffHeaders.length > 0) {
+    sections.push(`Changed hunks:\n${extracted.diffHeaders.join("\n")}`);
+  }
+  if (extracted.head.length > 0) {
+    sections.push(`Head:\n${extracted.head.join("\n")}`);
+  }
+  if (extracted.tail.length > 0) {
+    sections.push(`Tail:\n${extracted.tail.join("\n")}`);
+  }
+
+  const fixedOverhead = utf8ByteLength(header) + utf8ByteLength(footer) + 4;
+  const bodyBudget = maxDigestBytes - fixedOverhead;
+  if (bodyBudget < 120) {
+    return undefined;
+  }
+
+  const body = assembleBoundedSections(sections, bodyBudget);
+  const text = `${header}\n\n${body}\n\n${footer}`;
+  const replacementBytes = utf8ByteLength(text);
+  if (replacementBytes > effectiveBaselineBytes - minNetSavings || replacementBytes > maxByRatio) {
+    return undefined;
+  }
+
+  const summary = params.prefixNote?.trim()
+    ? takeUtf8Prefix(params.prefixNote.trim(), 320)
+    : `${commandLabel}${exitText}: ${extracted.totalLines} lines (${params.originalBytes} bytes) reduced to ${replacementBytes} bytes.`;
+
+  return {
+    text,
+    summary,
+    usefulDetails: extracted.usefulDetails,
+    originalBytes: params.originalBytes,
+    replacementBytes,
+    totalLines: extracted.totalLines,
+    repeatedLines: extracted.totalRepeatedLines,
+    zeroTests: extracted.zeroTests,
+    sample: extracted.sample,
+    detail: extracted.detail,
+  };
+}
+
+export function buildDeterministicCommandDigest(params: {
+  command: string;
+  exitCode?: number;
+  output: string;
+  originalBytes?: number;
+  handle: string;
+  providerCapBytes: number;
+  maxDigestBytes?: number;
+  minNetSavingsBytes?: number;
+  minReductionRatio?: number;
+  prefixNote?: string;
+}): DeterministicCommandDigest | undefined {
+  const originalBytes = params.originalBytes ?? utf8ByteLength(params.output);
+  const effectiveBaselineBytes = Math.min(originalBytes, params.providerCapBytes);
+  const minNetSavings = params.minNetSavingsBytes ?? MIN_NET_SAVINGS_BYTES;
+  const minReductionRatio = params.minReductionRatio ?? MIN_REDUCTION_RATIO;
+  const maxBySavings = Math.max(0, effectiveBaselineBytes - minNetSavings);
+  const maxByRatio = Math.floor(effectiveBaselineBytes * (1 - minReductionRatio));
+  const maxDigestBytes = Math.min(
+    params.maxDigestBytes ?? DEFAULT_DIGEST_TARGET_BYTES,
+    maxBySavings,
+    maxByRatio,
+  );
+  if (maxDigestBytes < 320) {
+    return undefined;
+  }
+  const extracted = extractCommandDigestData(params.command, params.output);
+  return formatCommandDigestData(extracted, {
+    ...params,
+    originalBytes,
+  });
 }
 
 type ActiveSlot = {
@@ -443,6 +597,10 @@ export type AutomaticCommandTokenMiserOptions = {
     model?: string;
     serviceTier?: string;
   } | undefined>;
+  getParentCumulativeInputTokens?: (
+    backend: AutomaticCommandBackend,
+    threadId: string,
+  ) => number | undefined;
   resolveHelper?: (params: {
     backend: AutomaticCommandBackend;
     threadId: string;
@@ -454,8 +612,22 @@ export type AutomaticCommandTokenMiserOptions = {
   slotTtlMs?: number;
 };
 
+type InFlightPostToolUse = {
+  backend: AutomaticCommandBackend;
+  threadId: string;
+  turnId: string;
+  abortController: AbortController;
+};
+
 export class AutomaticCommandTokenMiser {
   private readonly slots = new Map<string, ActiveSlot>();
+  private readonly inFlightPostToolUse = new Set<InFlightPostToolUse>();
+  private readonly rememberedOriginalCommands = new Map<string, {
+    backend: AutomaticCommandBackend;
+    threadId: string;
+    turnId: string;
+    command: string;
+  }>();
   private closed = false;
   private nextSweepAt = 0;
   private sweep?: Promise<void>;
@@ -480,7 +652,27 @@ export class AutomaticCommandTokenMiser {
     threadId: string,
     toolUseId: string,
   ): string | undefined {
-    return this.slots.get(this.slotKey(backend, threadId, toolUseId))?.originalCommand;
+    const key = this.slotKey(backend, threadId, toolUseId);
+    return this.slots.get(key)?.originalCommand
+      ?? this.rememberedOriginalCommands.get(key)?.command;
+  }
+
+  private rememberOriginalCommand(
+    key: string,
+    entry: {
+      backend: AutomaticCommandBackend;
+      threadId: string;
+      turnId: string;
+      command: string;
+    },
+  ): void {
+    this.rememberedOriginalCommands.delete(key);
+    this.rememberedOriginalCommands.set(key, entry);
+    while (this.rememberedOriginalCommands.size > MAX_REMEMBERED_ORIGINAL_COMMANDS) {
+      const oldestKey = this.rememberedOriginalCommands.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.rememberedOriginalCommands.delete(oldestKey);
+    }
   }
 
   async prepareCommand(params: {
@@ -492,6 +684,7 @@ export class AutomaticCommandTokenMiser {
     command: string;
     isDaemon?: boolean;
     runInBackground?: boolean;
+    tty?: boolean;
   }): Promise<{ wrappedCommand: string; originalCommand: string; slotId: string } | undefined> {
     if (this.closed || !params.threadId || !params.turnId || !params.toolUseId) {
       return undefined;
@@ -501,6 +694,7 @@ export class AutomaticCommandTokenMiser {
       backend: params.backend,
       isDaemon: params.isDaemon,
       runInBackground: params.runInBackground,
+      tty: params.tty,
       platform: this.options.platform,
     });
     if (!eligibility.eligible) {
@@ -577,11 +771,19 @@ export class AutomaticCommandTokenMiser {
     };
 
     slot.ttlTimer = setTimeout(() => {
-      void this.disposeSlot(key, slot, true);
+      if (!slot.confirming) {
+        void this.disposeSlot(key, slot, true);
+      }
     }, this.slotTtlMs);
     slot.ttlTimer.unref?.();
 
     this.slots.set(key, slot);
+    this.rememberOriginalCommand(key, {
+      backend: params.backend,
+      threadId: params.threadId,
+      turnId: params.turnId,
+      command: params.command,
+    });
     this.schedulePoll(key, slot);
 
     return {
@@ -657,10 +859,10 @@ export class AutomaticCommandTokenMiser {
       }
 
       const handle = this.options.store.issueOutputHandle();
-      const baseDigest = buildDeterministicCommandDigest({
+      const extracted = extractCommandDigestData(slot.originalCommand, rawText);
+      const baseDigest = formatCommandDigestData(extracted, {
         command: slot.originalCommand,
         exitCode,
-        output: rawText,
         originalBytes,
         handle,
         providerCapBytes,
@@ -728,6 +930,10 @@ export class AutomaticCommandTokenMiser {
           const visibleCharacters = Math.min(originalBytes, providerCapBytes);
           const passSummary = decision.summary?.trim()
             || "Passed through unchanged after model evaluation.";
+          const parentCumulativeInputTokens = this.options.getParentCumulativeInputTokens?.(
+            slot.backend,
+            slot.threadId,
+          );
           const stagedPass = await this.options.store.stage({
             backend: slot.backend,
             threadId: slot.threadId,
@@ -740,6 +946,7 @@ export class AutomaticCommandTokenMiser {
             replacementCharacters: visibleCharacters,
             summary: { summary: passSummary, usefulDetails: [] },
             disposition: "passed_through",
+            ...(parentCumulativeInputTokens !== undefined ? { parentCumulativeInputTokens } : {}),
             ...(helperUsage ? { helperUsage } : {}),
             ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
             ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
@@ -764,10 +971,9 @@ export class AutomaticCommandTokenMiser {
         unbilledHelperUsage = decision?.recordStandaloneUsage;
         const prefixNote = decision?.summary ?? decision?.note;
         if (prefixNote) {
-          const enrichedDigest = buildDeterministicCommandDigest({
+          const enrichedDigest = formatCommandDigestData(extracted, {
             command: slot.originalCommand,
             exitCode,
-            output: rawText,
             originalBytes,
             handle,
             providerCapBytes,
@@ -792,6 +998,10 @@ export class AutomaticCommandTokenMiser {
         return;
       }
 
+      const parentCumulativeInputTokens = this.options.getParentCumulativeInputTokens?.(
+        slot.backend,
+        slot.threadId,
+      );
       const staged = await this.options.store.stage({
         handle,
         backend: slot.backend,
@@ -808,6 +1018,7 @@ export class AutomaticCommandTokenMiser {
           usefulDetails: digest.usefulDetails,
         },
         disposition: "summarized",
+        ...(parentCumulativeInputTokens !== undefined ? { parentCumulativeInputTokens } : {}),
         ...(helperUsage ? { helperUsage } : {}),
         ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
         ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
@@ -864,6 +1075,7 @@ export class AutomaticCommandTokenMiser {
     toolUseId: string;
     output?: string;
     rejected?: boolean;
+    deferIfOutputMissing?: boolean;
   }): Promise<boolean> {
     const key = this.slotKey(params.backend, params.threadId, params.toolUseId);
     const slot = this.slots.get(key);
@@ -876,6 +1088,20 @@ export class AutomaticCommandTokenMiser {
     }
     const staged = slot.staged;
     const handle = slot.handle;
+    // On Codex, item/completed can arrive before PostToolUse without
+    // aggregatedOutput. Leave an active staged slot intact for PostToolUse
+    // rather than prematurely discarding it; endTurn still cleans up orphans.
+    if (
+      params.deferIfOutputMissing
+      && !params.rejected
+      && params.output === undefined
+      && staged
+      && slot.passThrough !== true
+      && !slot.closed
+    ) {
+      slot.confirming = false;
+      return false;
+    }
     const confirmed = Boolean(
       !params.rejected
       && staged
@@ -916,8 +1142,9 @@ export class AutomaticCommandTokenMiser {
   }
 
   /**
-   * Reduces oversized output from a non-Bash Claude tool (such as Grep or Glob)
-   * directly inside PostToolUse before model delivery.
+   * Reduces oversized output directly inside PostToolUse before model delivery,
+   * covering Grep/Glob and unwrapped Claude Bash commands (e.g. in `auto`
+   * permission mode where PreToolUse input rewriting is skipped).
    */
   async reducePostToolUseOutput(params: {
     backend: AutomaticCommandBackend;
@@ -933,168 +1160,204 @@ export class AutomaticCommandTokenMiser {
       || !params.threadId
       || !params.turnId
       || !params.toolUseId
-      || utf8ByteLength(params.output) <= this.thresholdBytes
     ) {
       return undefined;
     }
-    if (!await this.options.isEnabledForThread(params.backend, params.threadId).catch(() => false)) {
-      return undefined;
-    }
     const originalBytes = utf8ByteLength(params.output);
-    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.backend);
-    const handle = this.options.store.issueOutputHandle();
-    const baseDigest = buildDeterministicCommandDigest({
-      command: params.commandLabel,
-      output: params.output,
-      originalBytes,
-      handle,
-      providerCapBytes,
-    });
-    if (!baseDigest) {
+    if (originalBytes <= this.thresholdBytes) {
       return undefined;
     }
-    let digest = baseDigest;
-    let helperUsage: TokenMiserHelperUsage | undefined;
-    let standaloneUsage: (() => Promise<void>) | undefined;
-    const helper = this.options.resolveHelper?.({
+    if (params.toolName === "Bash" && !isEligibleForPostToolBashReduction(params.commandLabel)) {
+      return undefined;
+    }
+    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.backend);
+    if (params.toolName === "Bash") {
+      const inspectionPassCapBytes = Math.min(providerCapBytes, AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES);
+      if (isInspectionCommand(params.commandLabel) && originalBytes <= inspectionPassCapBytes) {
+        return undefined;
+      }
+    }
+    const inFlight: InFlightPostToolUse = {
       backend: params.backend,
       threadId: params.threadId,
       turnId: params.turnId,
-    });
-    if (helper?.evaluateAutomatic) {
-      const controller = new AbortController();
-      const helperInput = buildAutomaticHelperInput({
-        output: params.output,
-        digestDetail: baseDigest.detail,
-        maxBytes: AUTOMATIC_HELPER_INPUT_MAX_BYTES,
-      });
-      const decision = await helper.evaluateAutomatic(
-        {
-          command: params.commandLabel,
-          exitCode: 0,
-          bytes: originalBytes,
-          lines: baseDigest.totalLines,
-          repeatedLines: baseDigest.repeatedLines,
-          zeroTests: baseDigest.zeroTests,
-          sample: baseDigest.sample,
-          detail: baseDigest.detail,
-          helperInput,
-          providerCapBytes,
-        },
-        controller.signal,
-      ).catch(() => undefined);
-      if (decision?.action === "pass_through") {
-        const parentModel = await this.options.resolveParentModel?.(
-          params.backend,
-          params.threadId,
-        ).catch(() => undefined);
-        let committedMeta: TokenMiserObjectMetadata | undefined;
-        try {
-          const visibleCharacters = Math.min(originalBytes, providerCapBytes);
-          const stagedPass = await this.options.store.stage({
-            backend: params.backend,
-            threadId: params.threadId,
-            turnId: params.turnId,
-            toolUseId: params.toolUseId,
-            toolName: params.toolName,
-            output: "",
-            baselineCharacters: originalBytes,
-            baselineParentTokenCap: estimateTokenCount(providerCapBytes),
-            replacementCharacters: visibleCharacters,
-            summary: {
-              summary: decision.summary?.trim() || "Passed through unchanged after model evaluation.",
-              usefulDetails: [],
-            },
-            disposition: "passed_through",
-            ...(decision.helperUsage ? { helperUsage: decision.helperUsage } : {}),
-            ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
-            ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
-          });
-          await stagedPass.commit();
-          committedMeta = stagedPass.metadata;
-        } catch {
-          await decision.recordStandaloneUsage?.().catch(() => undefined);
-        }
-        if (committedMeta) {
-          try {
-            await this.options.onInterceptionStored?.(committedMeta);
-          } catch (error) {
-            tokenMiserAutoLog.warn("Token Miser post-commit callback failed", {
-              backend: params.backend,
-              threadId: params.threadId,
-              objectId: committedMeta.objectId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
+      abortController: new AbortController(),
+    };
+    this.inFlightPostToolUse.add(inFlight);
+    let standaloneUsage: (() => Promise<void>) | undefined;
+    try {
+      if (!await this.options.isEnabledForThread(params.backend, params.threadId).catch(() => false)) {
         return undefined;
       }
-      helperUsage = decision?.helperUsage;
-      standaloneUsage = decision?.recordStandaloneUsage;
-      const prefixNote = decision?.summary ?? decision?.note;
-      if (prefixNote) {
-        const enrichedDigest = buildDeterministicCommandDigest({
-          command: params.commandLabel,
-          output: params.output,
-          originalBytes,
-          handle,
-          providerCapBytes,
-          maxDigestBytes: originalBytes > providerCapBytes
-            ? OVER_CAP_DIGEST_TARGET_BYTES
-            : undefined,
-          prefixNote,
-        });
-        if (enrichedDigest) {
-          digest = enrichedDigest;
-        }
+      if (this.closed || inFlight.abortController.signal.aborted) {
+        return undefined;
       }
-    }
-    const parentModel = await this.options.resolveParentModel?.(
-      params.backend,
-      params.threadId,
-    ).catch(() => undefined);
-    let committedMeta: TokenMiserObjectMetadata | undefined;
-    try {
-      const storedText = originalBytes > MAX_STORED_ORIGINAL_BYTES
-        ? takeUtf8Prefix(params.output, MAX_STORED_ORIGINAL_BYTES)
-        : params.output;
-      const staged = await this.options.store.stage({
+      const boundedOutput = boundTextHeadTailUtf8(params.output, originalBytes, MAX_STORED_ORIGINAL_BYTES);
+      const handle = this.options.store.issueOutputHandle();
+      const extracted = extractCommandDigestData(params.commandLabel, boundedOutput);
+      const baseDigest = formatCommandDigestData(extracted, {
+        command: params.commandLabel,
+        originalBytes,
         handle,
+        providerCapBytes,
+      });
+      if (!baseDigest) {
+        return undefined;
+      }
+      let digest = baseDigest;
+      let helperUsage: TokenMiserHelperUsage | undefined;
+      const helper = this.options.resolveHelper?.({
         backend: params.backend,
         threadId: params.threadId,
         turnId: params.turnId,
-        toolUseId: params.toolUseId,
-        toolName: params.toolName,
-        output: storedText,
-        baselineCharacters: originalBytes,
-        baselineParentTokenCap: estimateTokenCount(providerCapBytes),
-        replacementCharacters: digest.replacementBytes,
-        summary: {
-          summary: digest.summary,
-          usefulDetails: digest.usefulDetails,
-        },
-        disposition: "summarized",
-        ...(helperUsage ? { helperUsage } : {}),
-        ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
-        ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
       });
-      await staged.commit();
-      committedMeta = staged.metadata;
-    } catch {
-      await standaloneUsage?.().catch(() => undefined);
-      return undefined;
+      if (helper?.evaluateAutomatic && !this.closed && !inFlight.abortController.signal.aborted) {
+        const helperInput = buildAutomaticHelperInput({
+          output: boundedOutput,
+          digestDetail: baseDigest.detail,
+          maxBytes: AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+        });
+        const decision = await helper.evaluateAutomatic(
+          {
+            command: params.commandLabel,
+            exitCode: 0,
+            bytes: originalBytes,
+            lines: baseDigest.totalLines,
+            repeatedLines: baseDigest.repeatedLines,
+            zeroTests: baseDigest.zeroTests,
+            sample: baseDigest.sample,
+            detail: baseDigest.detail,
+            helperInput,
+            providerCapBytes,
+          },
+          inFlight.abortController.signal,
+        ).catch(() => undefined);
+        if (this.closed || inFlight.abortController.signal.aborted) {
+          await decision?.recordStandaloneUsage?.().catch(() => undefined);
+          return undefined;
+        }
+        if (decision?.action === "pass_through") {
+          const parentModel = await this.options.resolveParentModel?.(
+            params.backend,
+            params.threadId,
+          ).catch(() => undefined);
+          if (this.closed || inFlight.abortController.signal.aborted) {
+            await decision.recordStandaloneUsage?.().catch(() => undefined);
+            return undefined;
+          }
+          let committedMeta: TokenMiserObjectMetadata | undefined;
+          try {
+            const visibleCharacters = Math.min(originalBytes, providerCapBytes);
+            const stagedPass = await this.options.store.stage({
+              backend: params.backend,
+              threadId: params.threadId,
+              turnId: params.turnId,
+              toolUseId: params.toolUseId,
+              toolName: params.toolName,
+              output: "",
+              baselineCharacters: originalBytes,
+              baselineParentTokenCap: estimateTokenCount(providerCapBytes),
+              replacementCharacters: visibleCharacters,
+              summary: {
+                summary: decision.summary?.trim() || "Passed through unchanged after model evaluation.",
+                usefulDetails: [],
+              },
+              disposition: "passed_through",
+              ...(decision.helperUsage ? { helperUsage: decision.helperUsage } : {}),
+              ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
+              ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
+            });
+            await stagedPass.commit();
+            committedMeta = stagedPass.metadata;
+          } catch {
+            await decision.recordStandaloneUsage?.().catch(() => undefined);
+          }
+          if (committedMeta) {
+            try {
+              await this.options.onInterceptionStored?.(committedMeta);
+            } catch (error) {
+              tokenMiserAutoLog.warn("Token Miser post-commit callback failed", {
+                backend: params.backend,
+                threadId: params.threadId,
+                objectId: committedMeta.objectId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+          return undefined;
+        }
+        helperUsage = decision?.helperUsage;
+        standaloneUsage = decision?.recordStandaloneUsage;
+        const prefixNote = decision?.summary ?? decision?.note;
+        if (prefixNote) {
+          const enrichedDigest = formatCommandDigestData(extracted, {
+            command: params.commandLabel,
+            originalBytes,
+            handle,
+            providerCapBytes,
+            maxDigestBytes: originalBytes > providerCapBytes
+              ? OVER_CAP_DIGEST_TARGET_BYTES
+              : undefined,
+            prefixNote,
+          });
+          if (enrichedDigest) {
+            digest = enrichedDigest;
+          }
+        }
+      }
+      const parentModel = await this.options.resolveParentModel?.(
+        params.backend,
+        params.threadId,
+      ).catch(() => undefined);
+      if (this.closed || inFlight.abortController.signal.aborted) {
+        await standaloneUsage?.().catch(() => undefined);
+        standaloneUsage = undefined;
+        return undefined;
+      }
+      let committedMeta: TokenMiserObjectMetadata | undefined;
+      try {
+        const staged = await this.options.store.stage({
+          handle,
+          backend: params.backend,
+          threadId: params.threadId,
+          turnId: params.turnId,
+          toolUseId: params.toolUseId,
+          toolName: params.toolName,
+          output: boundedOutput,
+          baselineCharacters: originalBytes,
+          baselineParentTokenCap: estimateTokenCount(providerCapBytes),
+          replacementCharacters: digest.replacementBytes,
+          summary: {
+            summary: digest.summary,
+            usefulDetails: digest.usefulDetails,
+          },
+          disposition: "summarized",
+          ...(helperUsage ? { helperUsage } : {}),
+          ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
+          ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
+        });
+        await staged.commit();
+        committedMeta = staged.metadata;
+        standaloneUsage = undefined;
+      } catch {
+        await standaloneUsage?.().catch(() => undefined);
+        standaloneUsage = undefined;
+        return undefined;
+      }
+      try {
+        await this.options.onInterceptionStored?.(committedMeta);
+      } catch (error) {
+        tokenMiserAutoLog.warn("Token Miser post-commit callback failed", {
+          backend: params.backend,
+          threadId: params.threadId,
+          objectId: committedMeta.objectId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return digest.text;
+    } finally {
+      this.inFlightPostToolUse.delete(inFlight);
     }
-    try {
-      await this.options.onInterceptionStored?.(committedMeta);
-    } catch (error) {
-      tokenMiserAutoLog.warn("Token Miser post-commit callback failed", {
-        backend: params.backend,
-        threadId: params.threadId,
-        objectId: committedMeta.objectId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    return digest.text;
   }
 
   async discardToolCall(
@@ -1110,11 +1373,65 @@ export class AutomaticCommandTokenMiser {
     await this.disposeSlot(key, slot, true);
   }
 
+  hasActiveSlot(
+    backend: AutomaticCommandBackend,
+    threadId: string,
+    toolUseId: string,
+  ): boolean {
+    const slot = this.slots.get(this.slotKey(backend, threadId, toolUseId));
+    return Boolean(slot && !slot.confirming);
+  }
+
+  hasTurnWork(
+    backend: AutomaticCommandBackend,
+    threadId: string,
+    turnId?: string,
+  ): boolean {
+    for (const entry of this.inFlightPostToolUse) {
+      if (
+        entry.backend === backend
+        && entry.threadId === threadId
+        && (turnId === undefined || entry.turnId === turnId)
+      ) {
+        return true;
+      }
+    }
+    for (const slot of this.slots.values()) {
+      if (
+        !slot.confirming
+        && slot.backend === backend
+        && slot.threadId === threadId
+        && (turnId === undefined || slot.turnId === turnId)
+      ) {
+        return true;
+      }
+    }
+    for (const remembered of this.rememberedOriginalCommands.values()) {
+      if (
+        remembered.backend === backend
+        && remembered.threadId === threadId
+        && (turnId === undefined || remembered.turnId === turnId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async endTurn(
     backend: AutomaticCommandBackend,
     threadId: string,
     turnId?: string,
   ): Promise<void> {
+    for (const entry of this.inFlightPostToolUse) {
+      if (
+        entry.backend === backend
+        && entry.threadId === threadId
+        && (turnId === undefined || entry.turnId === turnId)
+      ) {
+        entry.abortController.abort();
+      }
+    }
     const matching: Array<[string, ActiveSlot]> = [];
     for (const entry of this.slots.entries()) {
       const slot = entry[1];
@@ -1128,12 +1445,25 @@ export class AutomaticCommandTokenMiser {
       }
     }
     await Promise.all(matching.map(([key, slot]) => this.disposeSlot(key, slot, true)));
+    for (const [key, remembered] of this.rememberedOriginalCommands.entries()) {
+      if (
+        remembered.backend === backend
+        && remembered.threadId === threadId
+        && (turnId === undefined || remembered.turnId === turnId)
+      ) {
+        this.rememberedOriginalCommands.delete(key);
+      }
+    }
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const entry of this.inFlightPostToolUse) {
+      entry.abortController.abort();
+    }
     const all = [...this.slots.entries()];
     await Promise.all(all.map(([key, slot]) => this.disposeSlot(key, slot, true)));
+    this.rememberedOriginalCommands.clear();
   }
 
   private async disposeSlot(key: string, slot: ActiveSlot, discardStaged: boolean): Promise<void> {
@@ -1363,35 +1693,66 @@ async function readBoundedTextFile(
   }
 }
 
+function boundTextHeadTailUtf8(text: string, totalBytes: number, maxBytes: number): string {
+  if (totalBytes <= maxBytes) {
+    return text;
+  }
+  const headBytes = Math.floor(maxBytes * 0.25);
+  const tailBytes = maxBytes - headBytes;
+  const headText = takeUtf8Prefix(text, headBytes);
+  const tailText = takeUtf8Suffix(text, tailBytes);
+  const omitted = Math.max(0, totalBytes - utf8ByteLength(headText) - utf8ByteLength(tailText));
+  return `${headText}\n[... ${omitted.toLocaleString("en-US")} bytes omitted from in-memory capture ...]\n${tailText}`;
+}
+
 export function buildAutomaticHelperInput(params: {
   output: string;
   digestDetail?: string;
   maxBytes?: number;
 }): string {
   const maxBytes = Math.max(512, Math.floor(params.maxBytes ?? AUTOMATIC_HELPER_INPUT_MAX_BYTES));
-  const cleaned = params.output.includes("\u001b")
-    ? params.output.replace(ANSI_ESCAPE_PATTERN, "")
-    : params.output;
-  const cleanedBuf = Buffer.from(cleaned, "utf8");
-  if (cleanedBuf.length <= maxBytes) {
-    return cleaned;
+  const rawBytes = utf8ByteLength(params.output);
+  if (rawBytes <= maxBytes) {
+    return params.output.includes("\u001b")
+      ? params.output.replace(ANSI_ESCAPE_PATTERN, "")
+      : params.output;
   }
   const detailHeader = params.digestDetail?.trim()
     ? `Extracted diagnostics:\n${takeUtf8Prefix(params.digestDetail.trim(), Math.min(4_096, Math.floor(maxBytes / 6)))}\n\nRaw output excerpt:\n`
     : "";
-  const detailBytes = Buffer.byteLength(detailHeader, "utf8");
+  const detailBytes = utf8ByteLength(detailHeader);
   const separatorReserve = 96;
   const remaining = Math.max(256, maxBytes - detailBytes - separatorReserve);
   const headBudget = Math.floor(remaining * 0.55);
   const tailBudget = Math.max(128, remaining - headBudget);
-  const headSlice = trimIncompleteTrailingUtf8(cleanedBuf.subarray(0, headBudget));
-  const tailSlice = trimLeadingUtf8Continuations(
-    cleanedBuf.subarray(Math.max(headSlice.length, cleanedBuf.length - tailBudget)),
-  );
-  const omitted = Math.max(0, cleanedBuf.length - headSlice.length - tailSlice.length);
+  const stripBounded = (slice: string): string =>
+    slice.includes("\u001b") ? slice.replace(ANSI_ESCAPE_PATTERN, "") : slice;
+  // For inputs within 2x maxBytes, clean directly so ANSI-heavy outputs that
+  // shrink under maxBytes return whole without overlapping head/tail slices.
+  if (rawBytes <= maxBytes * 2) {
+    const cleaned = stripBounded(params.output);
+    const cleanedBytes = utf8ByteLength(cleaned);
+    if (cleanedBytes <= maxBytes) {
+      return cleaned;
+    }
+    const headText = takeUtf8Prefix(cleaned, headBudget);
+    const tailText = takeUtf8Suffix(cleaned, tailBudget);
+    const omitted = Math.max(0, cleanedBytes - utf8ByteLength(headText) - utf8ByteLength(tailText));
+    const marker = `\n[... ${omitted.toLocaleString("en-US")} bytes omitted from middle ...]\n`;
+    return takeUtf8Prefix(`${detailHeader}${headText}${marker}${tailText}`, maxBytes);
+  }
+  // Above 2x maxBytes, headBudget*2 + tailBudget*2 < rawBytes so windows cannot
+  // overlap; slice only bounded ends instead of ANSI-stripping multi-MB text.
+  const headRaw = takeUtf8Prefix(params.output, headBudget * 2);
+  const tailRaw = takeUtf8Suffix(params.output, tailBudget * 2);
+  const headText = takeUtf8Prefix(stripBounded(headRaw), headBudget);
+  const tailText = takeUtf8Suffix(stripBounded(tailRaw), tailBudget);
+  const headUsedBytes = utf8ByteLength(headText);
+  const tailUsedBytes = utf8ByteLength(tailText);
+  const omitted = Math.max(0, rawBytes - headUsedBytes - tailUsedBytes);
   const marker = `\n[... ${omitted.toLocaleString("en-US")} bytes omitted from middle ...]\n`;
   return takeUtf8Prefix(
-    `${detailHeader}${headSlice.toString("utf8")}${marker}${tailSlice.toString("utf8")}`,
+    `${detailHeader}${headText}${marker}${tailText}`,
     maxBytes,
   );
 }

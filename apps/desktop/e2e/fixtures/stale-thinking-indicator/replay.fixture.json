@@ -27,6 +27,19 @@
       "method": "thread/list",
       "result": [
         {
+          "id": "thread-baseline-idle",
+          "title": "Baseline idle thread",
+          "titleSource": "explicit",
+          "summary": "Selected baseline thread while observing stale thinking replay",
+          "source": "codex",
+          "executionMode": "default",
+          "linkedDirectories": [],
+          "inbox": {
+            "inInbox": false
+          },
+          "updatedAt": 1777572422000
+        },
+        {
           "id": "019dde61-c9d6-70d2-9023-28669e27a63b",
           "title": "Stale thinking replay",
           "titleSource": "explicit",
@@ -40,6 +53,35 @@
           "updatedAt": 1777572421000
         }
       ]
+    },
+    {
+      "id": "thread-read-baseline",
+      "kind": "response",
+      "method": "thread/read",
+      "threadId": "thread-baseline-idle",
+      "result": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "baseline-message-1",
+            "role": "assistant",
+            "text": "Baseline idle thread is ready."
+          }
+        ],
+        "messages": [
+          {
+            "id": "baseline-message-1",
+            "role": "assistant",
+            "text": "Baseline idle thread is ready."
+          }
+        ],
+        "lastAssistantMessage": "Baseline idle thread is ready.",
+        "pagination": {
+          "supportsPagination": false,
+          "hasPreviousPage": false
+        },
+        "threadStatus": "idle"
+      }
     },
     {
       "id": "status-active-1",
@@ -144,6 +186,7 @@
       "id": "thread-read-idle-captured",
       "kind": "response",
       "method": "thread/read",
+      "threadId": "019dde61-c9d6-70d2-9023-28669e27a63b",
       "result": {
         "entries": [
           {

@@ -242,8 +242,18 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
     backend: AppServerBackendKind;
     threadId: string;
   }): { backend: AppServerBackendKind; threadId: string; turnId: string } | undefined;
+  resolveCodexTokenMiserEnabledForOverride(threadOverride: boolean | undefined): boolean;
   resolveTokenMiserEnabledForOverride(threadOverride: boolean | undefined): boolean;
   scheduleQueuedAgentChange(threadId: string): void;
+  onReviewSubAgentCardPersisted?(params: {
+    parentBackend: AppServerBackendKind;
+    parentThreadId: string;
+    monitorId: string;
+    monitorUsage?: ThreadSubAgentSummary["monitorUsage"];
+  }): void;
+  flushReviewSubAgentUsage?(params: {
+    monitorId: string;
+  }): Promise<void>;
 }
 
 /**
@@ -852,7 +862,8 @@ export class ManagedReviewService {
     let checkoutRoot: string | undefined;
     let codexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let reviewContext: AppServerReviewContext | undefined;
-    let tokenMiserEnabled = false;
+    let legacyTokenMiserEnabled = false;
+    let codexTokenMiserEnabled = false;
     try {
       if (params.backend === "codex" && !pinnedBranchReview) {
         await this.host().flushQueuedAgentChange(params.threadId, true);
@@ -865,10 +876,11 @@ export class ManagedReviewService {
           })
         : undefined;
       if (reviewBackend === "codex" && !pinnedBranchReview) {
-        tokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(
-          params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined,
-        );
-        if (tokenMiserEnabled) {
+        const threadOverride = params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined;
+        legacyTokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(threadOverride);
+        codexTokenMiserEnabled = legacyTokenMiserEnabled
+          || this.host().resolveCodexTokenMiserEnabledForOverride(threadOverride);
+        if (codexTokenMiserEnabled) {
           await this.host().prepareTokenMiserRuntime();
         }
       }
@@ -1000,17 +1012,17 @@ export class ManagedReviewService {
         const tokenMiserConfig =
           await this.host().buildSupportedCodexTokenMiserConfig({
             client,
-            enabled: tokenMiserEnabled,
+            enabled: legacyTokenMiserEnabled,
           });
         const dynamicTools =
           await this.host().buildSupportedCodexDynamicToolsRefresh({
             client,
             threadId: params.threadId,
-            tokenMiserEnabled,
+            tokenMiserEnabled: codexTokenMiserEnabled,
             codexAgentToolsMcp: overlay?.codexAgentToolsMcp,
           });
         const agentToolsMcpConfig = overlay?.codexAgentToolsMcp
-          ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, tokenMiserEnabled)
+          ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, codexTokenMiserEnabled)
           : undefined;
         const config = mergeCodexThreadConfigs(tokenMiserConfig, agentToolsMcpConfig);
         const startReview = client.startReview.bind(client);
@@ -1049,7 +1061,8 @@ export class ManagedReviewService {
             pinnedBranchReview,
             target: params.target,
             terminals,
-            tokenMiserEnabled,
+            tokenMiserEnabled: legacyTokenMiserEnabled,
+            codexTokenMiserEnabled,
           })
         : params.backend === "codex"
           ? await this.host().withCodexThreadClient(params.threadId, startWithClient)
@@ -1225,6 +1238,7 @@ export class ManagedReviewService {
     target: StartReviewRequest["target"];
     terminals: ReviewStartOwner;
     tokenMiserEnabled: boolean;
+    codexTokenMiserEnabled?: boolean;
   }): Promise<{ threadId: string; reviewThreadId: string; turnId: string }> {
     // Only a same-provider review can inherit the parent's live session state;
     // another provider's agent runtime and execution mode do not transfer.
@@ -1326,7 +1340,7 @@ export class ManagedReviewService {
         client,
         enabled: params.tokenMiserEnabled,
       });
-    const tokenMiserDynamicTools = params.tokenMiserEnabled
+    const tokenMiserDynamicTools = (params.codexTokenMiserEnabled ?? params.tokenMiserEnabled)
       ? buildCodexTokenMiserDynamicToolSpecs(this.host().tokenMiserStore, this.host().tokenMiserService?.focused)
       : [];
     const candidateLedger = localMemberRole() !== "contained";
@@ -2228,7 +2242,16 @@ export class ManagedReviewService {
     const reviewKey = buildReviewSubAgentKey(record.backend, record.reviewThreadId, record.turnId);
     // One card write at a time per review, each reading what the last one
     // wrote, so a write without a status keeps a terminal's.
-    await this.reviewCardWrites.run(reviewKey, async () => await this.writeReviewSubAgentCard(record, patch));
+    const persistedUsage = await this.reviewCardWrites.run(
+      reviewKey,
+      async () => await this.writeReviewSubAgentCard(record, patch),
+    );
+    this.host().onReviewSubAgentCardPersisted?.({
+      parentBackend: record.parentBackend,
+      parentThreadId: record.parentThreadId,
+      monitorId: reviewSubAgentId(record.turnId),
+      monitorUsage: persistedUsage,
+    });
     this.host().invalidateThreadListCache(record.parentBackend);
     const correlatedTurnId =
       record.mode === "native"
@@ -2255,7 +2278,7 @@ export class ManagedReviewService {
   private async writeReviewSubAgentCard(
     record: ReviewSubAgentRecord,
     patch: ReviewSubAgentCardPatch,
-  ): Promise<void> {
+  ): Promise<ThreadSubAgentSummary["monitorUsage"]> {
     const monitorId = reviewSubAgentId(record.turnId);
     const existing = await this.context.stores.subAgents.getThreadSubAgent({
       backend: record.parentBackend,
@@ -2312,6 +2335,7 @@ export class ManagedReviewService {
       threadId: record.parentThreadId,
       subAgent,
     });
+    return subAgent.monitorUsage;
   }
 
   /**
@@ -2328,7 +2352,7 @@ export class ManagedReviewService {
     usage: ThreadSubAgentSummary["monitorUsage"];
   }): Promise<boolean> {
     const reviewKey = buildReviewSubAgentKey(params.reviewBackend, params.reviewThreadId, params.turnId);
-    const persisted = await this.reviewCardWrites.run(reviewKey, async () => {
+    const persistedMonitorId = await this.reviewCardWrites.run(reviewKey, async () => {
       const store = this.context.stores.subAgents;
       // The keyed card first; otherwise a review card that names this child
       // turn. Gate cards are never review cards, so they are not read.
@@ -2347,7 +2371,7 @@ export class ManagedReviewService {
           && subAgent.monitorTurnId === params.turnId,
       );
       if (!existing) {
-        return false;
+        return undefined;
       }
       await store.upsertThreadSubAgent({
         backend: params.backend,
@@ -2358,11 +2382,17 @@ export class ManagedReviewService {
           updatedAt: Date.now(),
         },
       });
-      return true;
+      return existing.monitorId;
     });
-    if (!persisted) {
+    if (!persistedMonitorId) {
       return false;
     }
+    this.host().onReviewSubAgentCardPersisted?.({
+      parentBackend: params.backend,
+      parentThreadId: params.parentThreadId,
+      monitorId: persistedMonitorId,
+      monitorUsage: params.usage,
+    });
     this.host().invalidateThreadListCache(params.backend);
     await this.context.emit({
       backend: params.backend,
@@ -2397,10 +2427,7 @@ export class ManagedReviewService {
         status: "success",
         updatedAt: completedAt,
       });
-      return;
-    }
-
-    if (params.method === "turn/cancelled") {
+    } else if (params.method === "turn/cancelled") {
       await this.persistReviewSubAgent(record, {
         completedAt,
         lastMessage: "Review cancelled.",
@@ -2408,15 +2435,17 @@ export class ManagedReviewService {
         status: "cancelled",
         updatedAt: completedAt,
       });
-      return;
+    } else {
+      await this.persistReviewSubAgent(record, {
+        completedAt,
+        lastMessage: "Review failed.",
+        outcome: "failure",
+        status: "failed",
+        updatedAt: completedAt,
+      });
     }
-
-    await this.persistReviewSubAgent(record, {
-      completedAt,
-      lastMessage: "Review failed.",
-      outcome: "failure",
-      status: "failed",
-      updatedAt: completedAt,
+    await this.host().flushReviewSubAgentUsage?.({
+      monitorId: reviewSubAgentId(record.turnId),
     });
   }
 

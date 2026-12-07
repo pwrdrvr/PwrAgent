@@ -30,6 +30,7 @@ function makeStubLocalOps(localTodos: ThreadTodo[] = []) {
     readReviewAutoFix: vi.fn(() => ({ status: { armedTurnIds: [], runs: {} } })),
     disarmReviewAutoFix: vi.fn(() => ({ disarmed: true, status: { armedTurnIds: [], runs: {} } })),
     resolveTodo: vi.fn(() => ({ todo: {} as never })),
+    resolveTodosBatch: vi.fn(() => ({ todos: [] })),
     runAction: vi.fn(async () => ({ todo: {} as never })),
     listProjects: vi.fn(async () => ({ projects: [] })),
     setItemChecked: vi.fn(() => ({ todo: {} as never })),

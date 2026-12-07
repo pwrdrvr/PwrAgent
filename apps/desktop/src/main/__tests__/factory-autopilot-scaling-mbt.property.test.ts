@@ -1,3 +1,4 @@
+import { createFactoryLinkedThreadReader } from "../factory/factory-linked-threads";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -5,6 +6,10 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryAutopilotStore } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { setDesktopOverlayStoreForTests, resetDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
+import { resolveProjectForgeAutomation } from "@pwragent/shared/project-forge-automation";
+import { initializeDesktopAppServerService, disposeDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import { getProjectForgeAutomationIndex, disposeProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type {
   FactoryAutopilotProjectSnapshot,
@@ -22,8 +27,8 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import {
   createClientAutoMergeCoordinator,
-  resolveLinkedThreadsForPrUrls,
 } from "../factory/factory-autopilot-live-pr";
+import * as gitExecutable from "../app-server/git-executable";
 import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { factoryRows, rowToWalkthroughCandidate } from "../../renderer/src/features/factory/factory-board";
 
@@ -102,20 +107,62 @@ async function openTempDb() {
 }
 
 describe("Factory Autopilot scaling audit probes", () => {
+  it("indexes all eligible overlay attachments once per snapshot, including settled threads", async () => {
+    const { db } = await openTempDb();
+    const overlay = new SqliteOverlayStore(db);
+    setDesktopOverlayStoreForTests(overlay);
+    const service = initializeDesktopAppServerService();
+    cleanups.push(disposeDesktopAppServerService, resetDesktopOverlayStoreForTests);
+    for (const size of [25, 50, 100]) {
+      for (let number = 1; number <= size; number++) {
+        await overlay.setThreadPullRequests({ backend: "codex", threadId: String(number), prs: [{
+          url: `https://github.com/factory/fixture/pull/${number}`, number,
+          provider: "github.com", org: "factory", repo: "fixture", state: "passing",
+        }] });
+      }
+      overlay.setThreadsSettled({ threads: [{ backend: "codex", threadId: "1" }], settled: true, at: 123 });
+      const rows = overlay.listLocalThreadPullRequestAttachments();
+      const scans = vi.spyOn(rows, Symbol.iterator);
+      for (const number of [1, size, size + 1, 1]) {
+        const owner = service.factoryNoticeThread(`https://github.com/factory/fixture/pull/${number}`);
+        expect(owner).toEqual(number <= size ? { backend: "codex", threadId: String(number) } : undefined);
+      }
+      expect(scans).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("allows background Factory requests only while both profile and project permit polling", () => {
+    const service = initializeDesktopAppServerService();
+    cleanups.push(disposeDesktopAppServerService, disposeProjectForgeAutomationIndex);
+    for (const enabled of [false, true]) {
+      service["backgroundPrPollingEnabled"] = enabled;
+      for (const paused of [true, false]) {
+        getProjectForgeAutomationIndex().set(PROJECT_KEY, resolveProjectForgeAutomation({ paused }));
+        expect(service.factoryAllowsBackgroundPolling(PROJECT_KEY)).toBe(enabled && !paused);
+      }
+    }
+  });
+
   it("keeps sync_inventory SQLite listRuns work O(1) calls / O(n) rows across n = 25, 50, 100 PRs (no O(n^2) scan)", async () => {
     const measurements: Array<{ n: number; listRunsCalls: number; listRunsRowsReturned: number }> = [];
 
     for (const n of [25, 50, 100]) {
-      const { db } = await openTempDb();
+      const { db, dir } = await openTempDb();
       const rawStore = new SqliteFactoryAutopilotStore(db);
       const { store, counters } = instrumentStore(rawStore);
       let clock = 1_790_000_000_000;
-      const policy = semiAutoPolicy();
+      await gitExecutable.runGitCommand(dir, ["init", "--template=", "-b", "main"]);
+      await gitExecutable.runGitCommand(dir, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Default branch"]);
+      const gitCalls = vi.spyOn(gitExecutable, "runGitCommand");
+      cleanups.push(() => { gitCalls.mockRestore(); });
+      const candidate = vi.fn(async () => {});
       const runtime = createOwnerFactoryAutopilot({
         store,
         leaseHeld: () => true,
-        resolveProjectDir: async () => "/example/aster",
-        policyReader: { readDefaultBranchPolicy: async () => ({ policy, warnings: [] }) },
+        resolveProjectDir: async () => dir,
+        readLocalPolicy: () => ({ autopilotMode: "semi_auto" }),
+        onClientMergeCandidate: candidate,
         now: () => ++clock,
       });
 
@@ -128,7 +175,8 @@ describe("Factory Autopilot scaling audit probes", () => {
         draft: false,
         firstParty: true,
         lifecycle: "open" as const,
-        checksState: "passed" as const,
+        changedFiles: ["src/cache.ts"], mergeableState: "clean" as const,
+        checksState: "pending" as const,
       }));
 
       // Cold sync seeds the n runs.
@@ -140,10 +188,15 @@ describe("Factory Autopilot scaling audit probes", () => {
         pullRequests: prs,
       });
 
+      for (const run of runtime.engine.listRuns(PROJECT_KEY, n)) {
+        runtime.engine.applyEvent(PROJECT_KEY, run.id, { kind: "client_merge_queued", prNumber: run.prNumber!,
+          prUrl: run.prUrl!, headOid: HEAD_A, armedBy: "operator", at: ++clock });
+      }
+      gitCalls.mockClear();
       // Reset counters and measure steady-state sync_inventory of n PRs against n existing runs.
       counters.listRunsCalls = 0;
       counters.listRunsRowsReturned = 0;
-      await runtime.command({
+      await runtime.syncInventory({
         action: "sync_inventory",
         projectKey: PROJECT_KEY,
         repository: REPO,
@@ -151,6 +204,8 @@ describe("Factory Autopilot scaling audit probes", () => {
         pullRequests: prs,
       });
 
+      expect(gitCalls.mock.calls.map(([, args]) => args[0])).toEqual(["for-each-ref"]);
+      expect(candidate).not.toHaveBeenCalled();
       measurements.push({
         n,
         listRunsCalls: counters.listRunsCalls,
@@ -322,6 +377,9 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
       }) as FactoryRun;
 
       runtime.engine.applyEvent(PROJECT_KEY, run.id, {
+        kind: "pr_observed", prNumber: 601, prUrl, headOid: HEAD_A, changedFiles: ["src/cache.ts"], at: ++clock,
+      });
+      runtime.engine.applyEvent(PROJECT_KEY, run.id, {
         kind: "client_merge_queued",
         prNumber: 601,
         prUrl,
@@ -333,6 +391,8 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
 
       const squashMergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
       const coordinator = createClientAutoMergeCoordinator(runtime.engine, {
+        readLiveState: async () => ({ headOid: HEAD_A, draft: false, lifecycle: "open", mergeableState: "clean",
+          repositoryId: REPO_ID, checksPassedAtHead: true }),
         readGuards: async () => {
           // Simulate a concurrent event mutating the run while readGuards is awaiting.
           if (raceAction === "cancel") {
@@ -436,10 +496,10 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
     }
   });
 
-  it("deduplicates duplicate PR URLs in resolveLinkedThreadsForPrUrls and always prefers unsettled threads over settled ones", () => {
+  it("deduplicates duplicate PR URLs and always prefers unsettled threads over settled ones", () => {
     const prUrl = `https://github.com/${REPO}/pull/801`;
-    const resolved = resolveLinkedThreadsForPrUrls({
-      attachments: [
+    const linked = createFactoryLinkedThreadReader({
+      readAttachments: () => [
         {
           backend: "codex",
           threadId: "thr-unsettled",
@@ -460,7 +520,7 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
       isThreadRunning: (t) => t.threadId === "thr-settled-busy",
     });
 
-    const info: FactoryLinkedThreadInfo | undefined = resolved.byPrUrl[normalizeFactoryPrUrl(prUrl)!];
+    const info: FactoryLinkedThreadInfo | undefined = linked.readSnapshot(REPO, [])[normalizeFactoryPrUrl(prUrl)!];
     expect(info?.threadId).toBe("thr-unsettled");
     expect(info?.openPrCount).toBe(1);
     expect(info?.canCloseAndSettle).toBe(true);
@@ -505,39 +565,39 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
         const terminalMap = new Map<string, "closed" | "merged">();
         const observedEffects: string[] = [];
 
-        const resolveLinked = () =>
-          resolveLinkedThreadsForPrUrls({
-            attachments: [
-              {
-                backend: "codex",
-                threadId: "thr-shared",
-                title: "Shared thread",
-                snoozedUntil: threadSnoozedUntil,
-                settledAt: threadSettledAt,
-                prs: prUrls.map((url, idx) => ({
-                  url,
-                  number: prNumbers[idx],
-                  title: `PR ${prNumbers[idx]}`,
-                  state: "open",
-                  lifecycleState: "open",
-                }) as never),
-              },
-            ],
-            isThreadRunning: () => false,
-            readPrLifecycle: (url) => terminalMap.get(normalizeFactoryPrUrl(url)!),
-          });
+        const linked = createFactoryLinkedThreadReader({
+          readAttachments: () => [
+            {
+              backend: "codex",
+              threadId: "thr-shared",
+              title: "Shared thread",
+              snoozedUntil: threadSnoozedUntil,
+              settledAt: threadSettledAt,
+              prs: prUrls.map((url, idx) => ({
+                url,
+                number: prNumbers[idx],
+                title: `PR ${prNumbers[idx]}`,
+                state: "open",
+                lifecycleState: "open",
+              }) as never),
+            },
+          ],
+          isThreadRunning: () => false,
+          readPrLifecycle: (url) => terminalMap.get(normalizeFactoryPrUrl(url)!),
+        });
 
         const runtime = createOwnerFactoryAutopilot({
           store,
           leaseHeld: () => true,
           resolveProjectDir: async () => "/example/aster",
           policyReader: { readDefaultBranchPolicy: async () => ({ policy, warnings: [] }) },
-          resolveLinkedThreads: () => resolveLinked().byPrUrl,
+          resolveLinkedThreads: linked.readSnapshot,
+          resolveLinkedThreadRefs: linked.readRefs,
           snoozeThread: async ({ snoozedUntil }) => {
             threadSnoozedUntil = snoozedUntil ?? undefined;
           },
           closePrAndSettle: async ({ prUrl, settleThread }) => {
-            const openUrls = resolveLinked().threadOpenPrUrlsByThreadKey.get("codex:thr-shared") ?? [];
+            const openUrls = linked.readOpenPrUrls({ backend: "codex", threadId: "thr-shared" });
             const wasLastOpen = openUrls.length === 1 && normalizeFactoryPrUrl(openUrls[0]) === normalizeFactoryPrUrl(prUrl);
             terminalMap.set(normalizeFactoryPrUrl(prUrl)!, "closed");
             if (settleThread && wasLastOpen && threadSettledAt === undefined) {

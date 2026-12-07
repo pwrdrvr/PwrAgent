@@ -3414,13 +3414,9 @@ describe("AcpBackendAdapter", () => {
       .resolves.toBe(false);
   });
 
-  it("reports Grok model-call usage while a turn is still running", async () => {
-    // Grok Build reports usage only on `response_completed`, a transient
-    // extension update. It was read by nothing, so a long Grok turn produced
-    // no usage event at all until it finished — the reason a managed review's
-    // sub-agent card sat blank for minutes while Codex's showed live spend.
+  async function grokUsageSession(responses: Record<string, unknown> = {}) {
     const backendId = "acp:grok" as AcpBackendId;
-    const transport = new FakeAcpAgentTransport();
+    const transport = new FakeAcpAgentTransport(responses);
     const events: AgentEvent[] = [];
     const sessions: AcpSessionMetadata[] = [];
     const agent: AcpInstalledAgentRecord = {
@@ -3472,6 +3468,60 @@ describe("AcpBackendAdapter", () => {
       executionMode: "full-access",
       acpRuntime: { currentModelId: "grok-4.5-build" },
     });
+    return { adapter, client, session, transport, events };
+  }
+
+  it.each(["background", "scheduled"])("owns the captured %s wake after the operator reply", async (scenario) => {
+    const reply = Promise.withResolvers<unknown>();
+    const { adapter, client, session, transport, events } = await grokUsageSession({ "session/prompt": reply.promise });
+    const id = scenario === "background" ? "task-completed-work" : "subagent-completed-work";
+    try {
+      await client.startPrompt({ sessionId: session.sessionId, prompt: "Arm the test", turnId: "desktop" });
+      const frames = readFileSync(path.join(fixtureDir, "../grok-native-wakes", scenario + ".jsonl"), "utf8")
+        .trim().split("\n").map((line) => JSON.parse(line) as {
+          method: string; params: Record<string, unknown>; result?: unknown;
+        });
+      for (const frame of frames) {
+        if (frame.method === "session/load") break;
+        if (frame.result) {
+          reply.resolve(frame.result);
+          // Deliberately keep reading the batch before the prompt promise runs.
+          continue;
+        }
+        transport.emitNotification(frame.method, frame.params);
+        if (frame.params.runningPromptId === id || JSON.stringify(frame.params).includes(id)
+          || (frame.params.update as { signature?: string } | undefined)?.signature) {
+          transport.emitNotification(frame.method, frame.params);
+        }
+      }
+      await vi.waitFor(() => expect(events.filter(e => e.notification.method === "turn/completed")).toHaveLength(2));
+      const wakeEvents = events.filter(({ notification }) => {
+        const p = notification.params as { turnId?: string; turn?: { id: string } };
+        return (p.turnId ?? p.turn?.id) === id;
+      }).map(e => e.notification);
+      expect(wakeEvents[0]?.method).toBe("turn/started");
+      expect(wakeEvents.at(-1)?.method).toBe("turn/completed");
+      expect(wakeEvents.filter(n => n.method === "item/agentMessage/delta").map(n => (n.params as { delta: string }).delta).join("")).toBe("DONE");
+      const tokens = scenario === "background" ? 19264 : 20313;
+      expect(wakeEvents.filter(n => n.method === "thread/tokenUsage/updated").map(n => n.params)).toMatchObject([
+        { turnId: id, tokenUsage: { last_token_usage: { total_tokens: tokens }, total_token_usage: { total_tokens: tokens } } },
+        { turnId: id, tokenUsage: { last_token_usage: { total_tokens: tokens } } },
+      ]);
+      expect(events.filter(e => e.notification.method === "turn/started")).toHaveLength(1);
+      expect(client.readReplay(session.sessionId).entries.filter(e => e.type === "message" && e.turn?.id === id))
+        .toMatchObject([{ role: "assistant", text: "DONE", turn: { status: "completed" } }]);
+      expect(transport.requests.filter(r => r.method === "session/prompt")).toHaveLength(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("reports Grok model-call usage while a turn is still running", async () => {
+    // Grok Build reports usage only on `response_completed`, a transient
+    // extension update. It was read by nothing, so a long Grok turn produced
+    // no usage event at all until it finished — the reason a managed review's
+    // sub-agent card sat blank for minutes while Codex's showed live spend.
+    const { adapter, client, session, transport, events } = await grokUsageSession();
     client.startPrompt({
       sessionId: session.sessionId,
       prompt: "Review the current checkout against base branch 'main'.",
@@ -4337,6 +4387,75 @@ describe("AcpBackendAdapter", () => {
       expect(adapter.quotaHeldUntil(backend, undefined, "claude-sonnet-5-5")).toBeUndefined();
     } finally {
       await adapter.close();
+    }
+  });
+
+  it("routes Grok startup health to its app thread and publishes one catalog write per wire change", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-grok-wire-"));
+    const db = StateDb.open(path.join(root, "state.db"));
+    const store = new AcpAgentStore(db);
+    const backendId = "acp:grok";
+    store.upsertInstalledAgent({
+      ...buildInstalledAgent(), backendId, registryId: "grok",
+      launchDescriptor: { backendId, registryId: "grok", distributionKind: "local", command: "/fake/grok", args: [], env: {} },
+    });
+    const events: AgentEvent[] = [];
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const transport = new FakeAcpAgentTransport();
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [], acpAgentStore: store,
+      acpSessionStore: {
+        getSession: (_backend, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      createAcpTransport: () => transport, emit: async event => { events.push(event); },
+      handleServerRequest: async () => ({}),
+    });
+    try {
+      const client = await adapter.getClient(backendId);
+      const health = (sessionId: string, status: string) => transport.emitNotification("_x.ai/mcp/server_status", {
+        sessionId, name: "workspace-tools", source: "local", status, reason: "handshake_failed", tools: null,
+      });
+      const request = transport.request.bind(transport);
+      vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+        if (method !== "session/new") return await request(method, params, timeout);
+        health("wire", "initializing");
+        health("wire", "unavailable");
+        health("unrelated", "ready");
+        return { sessionId: "wire" };
+      });
+      await client.startSession({ sessionId: "app", executionMode: "default" });
+      health("wire", "ready");
+      expect(events.flatMap(({ notification }) => notification.method === "mcpServer/startupStatus/updated"
+        ? [[notification.params.threadId, notification.params.name, notification.params.status]] : [])).toEqual([
+        ["app", "workspace-tools", "failed"], ["app", "workspace-tools", "ready"],
+      ]);
+      const { writes } = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 32; i++) transport.emitNotification("_x.ai/models/update", {
+          currentModelId: "grok-b", availableModels: [{ modelId: "grok-b", name: "B" }],
+        });
+      });
+      expect(adapter.getLaunchpadOptions(backendId)?.models?.map(model => model.id)).toEqual(["grok-b"]);
+      expectSqliteWriteBudget({ scenario: "grok-wire-model-catalog", writes,
+        note: "One changed model menu and 31 duplicate Grok pushes. Session setup excluded." });
+      transport.emitNotification("_x.ai/models/update", { availableModels: [{}] });
+      expect(adapter.getLaunchpadOptions(backendId)?.models?.map(model => model.id)).toEqual(["grok-b"]);
+      transport.emitNotification("_x.ai/models/update", { availableModels: [] });
+      expect(adapter.getLaunchpadOptions(backendId)?.models).toEqual([]);
+      transport.emitNotification("_x.ai/task_completed", { sessionId: "wire", update: {
+        sessionUpdate: "task_completed", task_snapshot: { task_id: "bg", description: "Check", exit_code: 7, completed: true },
+      } });
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+        notification: { method: "item/completed", params: {
+          threadId: "app", item: expect.objectContaining({ id: "acp-task:app:bg", status: "failed" }),
+        } },
+      })));
+    } finally {
+      await adapter.close();
+      db.close();
+      await rm(root, { recursive: true, force: true });
+      vi.unstubAllEnvs();
     }
   });
 

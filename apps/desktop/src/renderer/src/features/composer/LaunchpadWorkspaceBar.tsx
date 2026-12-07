@@ -219,6 +219,7 @@ export function LaunchpadWorkspaceBar(
           ariaLabel="Environment"
           busy={props.environmentBusy}
           compact
+          dense
           disabled={props.disabled}
           menuAction={props.environmentMenuAction}
           icon={FileCodeIcon}

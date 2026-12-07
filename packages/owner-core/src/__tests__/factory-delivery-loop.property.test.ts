@@ -1,14 +1,18 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
+  FACTORY_DELIVERY_LOOP_DISPOSITIONS,
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   FACTORY_DELIVERY_STATION_OUTPUT_SCHEMAS,
   FACTORY_DELIVERY_STATIONS,
+  validateDeliveryLoopRunDisposition,
   validateDeliveryStationOutput,
   type FactoryDeliveryLoopAttemptCategory,
   type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopDispositionKind,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopLiveTask,
   type FactoryDeliveryLoopPullRequest,
@@ -17,13 +21,24 @@ import {
   type FactoryDeliveryLoopState,
   type FactoryGitHubAuthorAssociation,
 } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryPolicy, FactoryTriageKind, FactoryTriageRoute, FactoryTriageSensitiveArea } from "@pwragent/shared/factory-autopilot";
+import {
+  classifyIntakeTriageDecision,
+  resolveJevTriageResponse,
+  toDeliveryLoopIntakeTriageRecord,
+  TRIAGE_KINDS,
+  TRIAGE_ROUTES,
+  TRIAGE_SENSITIVE_AREAS,
+} from "../factory-autopilot-triage";
 import {
   applyCompletedTaskClassification,
   classifyDeliveryFailure,
   createPullRequestMatcher,
+  deliveryLoopTaskClassificationId,
   detectBlockingCycles,
   evaluateDeliveryLoopTick,
   evaluateTrustedReviewsAndThreads,
+  extractAndValidateTaskDisposition,
   isTrustedReviewer,
   matchPullRequestForIssue,
   quoteUntrustedCommentAsData,
@@ -409,7 +424,10 @@ describe("factory-delivery-loop property and MBT invariants", () => {
                 const snapInfra = issue.attempts.infra;
                 const snapRefund = issue.attempts.refundedTotal;
                 const res = evaluateDeliveryLoopTick({ config, issues: [issue], now });
-                if (issue.lastCompletedTask && issue.attempts.lastClassifiedTaskId === issue.lastCompletedTask.taskId) {
+                if (
+                  issue.lastCompletedTask
+                  && issue.attempts.lastClassifiedTaskId === deliveryLoopTaskClassificationId(issue.lastCompletedTask)
+                ) {
                   expect(res.actions[0]!.refundApplied).toBeUndefined();
                   expect(res.actions[0]!.nextAttempts.infra).toBe(snapInfra);
                   expect(res.actions[0]!.nextAttempts.refundedTotal).toBe(snapRefund);
@@ -1410,6 +1428,1352 @@ describe("factory-delivery-loop property and MBT invariants", () => {
           for (const issue of issues) {
             expect(matcher(issue)).toBe(naiveMatch(issue, prs));
           }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("cancels live tasks mid-run on terminal, paused, requires_human, blocked, and stuck states while preserving non-terminal worktrees", () => {
+    const cancelStateArb = fc.constantFrom<FactoryDeliveryLoopState>(
+      "done",
+      "canceled",
+      "duplicate",
+      "requires_human",
+      "backlog",
+      "in_progress",
+      "pending_ci",
+      "applying_feedback",
+    );
+    const roleArb = fc.constantFrom<FactoryDeliveryLoopLiveTask["role"]>(
+      "builder",
+      "fixer",
+      "reviewer",
+      "researcher",
+    );
+
+    fc.assert(
+      fc.property(
+        cancelStateArb,
+        roleArb,
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        (state, role, hasBlocker, hasOwningThread, isStuck) => {
+          const now = 1_790_050_000_000;
+          const config = makeConfig({ mode: "live", preflightEnabled: true });
+          const category: FactoryDeliveryLoopLiveTask["category"] = role === "researcher"
+            ? "preflight"
+            : role === "reviewer"
+              ? "reviewer_boot"
+              : role === "builder"
+                ? "implement"
+                : "ci_fix";
+          const ageMs = isStuck ? 260 * 60_000 : 10 * 60_000;
+          const idleMs = isStuck ? 35 * 60_000 : 2 * 60_000;
+          const liveTask: FactoryDeliveryLoopLiveTask = {
+            taskId: `task-${state}-${role}`,
+            role,
+            category,
+            startedAt: now - ageMs,
+            lastUpdatedAt: now - idleMs,
+            status: "running",
+          };
+          const issue = makeIssue({
+            state,
+            preflightStatus: category === "preflight" ? "running" : "posted",
+            blockedBy: hasBlocker ? [{ id: "blk-1", key: "AST-999", state: "in_progress" }] : [],
+            owningThreadId: hasOwningThread ? "thread-owner-1" : undefined,
+            liveTask,
+          });
+
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          const planned = tick.actions[0]!;
+          const isTerminal = FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(state);
+
+          const expectedClassificationId = deliveryLoopTaskClassificationId(liveTask);
+
+          if (isTerminal) {
+            expect(planned.action).toBe("cancel_task");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            const expectedWorktreeCleanup = hasOwningThread || role === "builder" || role === "fixer";
+            expect(planned.cancelTask?.cleanupWorktree).toBe(expectedWorktreeCleanup);
+            expect(planned.nextAttempts.lastClassifiedTaskId).toBe(expectedClassificationId);
+            expect(planned.nextAttempts.infra).toBe(issue.attempts.infra);
+            return;
+          }
+
+          if (state === "requires_human") {
+            expect(planned.action).toBe("cancel_task");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+            expect(planned.nextAttempts.lastClassifiedTaskId).toBe(expectedClassificationId);
+            expect(planned.nextAttempts.infra).toBe(issue.attempts.infra);
+            return;
+          }
+
+          if (state === "backlog") {
+            if (category === "preflight") {
+              expect(planned.action).toBe("wait");
+              expect(planned.cancelTask).toBeUndefined();
+            } else {
+              expect(planned.action).toBe("cancel_task");
+              expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+              expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+              expect(planned.nextAttempts.infra).toBe(issue.attempts.infra);
+            }
+            return;
+          }
+
+          // Active states: blocked non-preflight cancels; stuck escalates WITH cancelTask; otherwise waits.
+          if (hasBlocker && category !== "preflight") {
+            expect(planned.action).toBe("cancel_task");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+          } else if (isStuck) {
+            expect(planned.action).toBe("escalate");
+            expect(planned.nextState).toBe("requires_human");
+            expect(planned.cancelTask?.taskId).toBe(liveTask.taskId);
+            expect(planned.cancelTask?.cleanupWorktree).toBe(false);
+            expect(planned.nextAttempts.lastClassifiedTaskId).toBe(expectedClassificationId);
+          } else {
+            expect(planned.action).toBe("wait");
+            expect(planned.cancelTask).toBeUndefined();
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("reuses owning thread across implement/ci_fix/review_fix/merge_queue_fix, keeps reviewer independent, and settles local merged items", () => {
+    type ReuseStep =
+      | { kind: "tick" }
+      | { kind: "finish_task_open_pr"; headOid: string }
+      | { kind: "finish_task_no_pr" }
+      | { kind: "ci_fail" }
+      | { kind: "ci_pass" }
+      | { kind: "reviewer_verdict"; verdict: "approve" | "request_changes" }
+      | { kind: "trusted_approve" }
+      | { kind: "trusted_request_changes" }
+      | { kind: "merge_queue_conflict" }
+      | { kind: "move_to"; state: FactoryDeliveryLoopState }
+      | { kind: "add_blocker" }
+      | { kind: "clear_blocker" }
+      | { kind: "merge_pr" };
+
+    const stepArb: fc.Arbitrary<ReuseStep> = fc.oneof(
+      fc.constant({ kind: "tick" as const }),
+      fc.record({
+        kind: fc.constant("finish_task_open_pr" as const),
+        headOid: fc.constantFrom("aaaaaaa" + "1".repeat(33), "bbbbbbb" + "2".repeat(33)),
+      }),
+      fc.constant({ kind: "finish_task_no_pr" as const }),
+      fc.constant({ kind: "ci_fail" as const }),
+      fc.constant({ kind: "ci_pass" as const }),
+      fc.record({
+        kind: fc.constant("reviewer_verdict" as const),
+        verdict: fc.constantFrom<"approve" | "request_changes">("approve", "request_changes"),
+      }),
+      fc.constant({ kind: "trusted_approve" as const }),
+      fc.constant({ kind: "trusted_request_changes" as const }),
+      fc.constant({ kind: "merge_queue_conflict" as const }),
+      fc.record({
+        kind: fc.constant("move_to" as const),
+        state: fc.constantFrom<FactoryDeliveryLoopState>("backlog", "todo", "requires_human", "canceled", "done", "duplicate"),
+      }),
+      fc.constant({ kind: "add_blocker" as const }),
+      fc.constant({ kind: "clear_blocker" as const }),
+      fc.constant({ kind: "merge_pr" as const }),
+    );
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"linear" | "local_todo" | "local_brief">("linear", "local_todo", "local_brief"),
+        fc.array(stepArb, { minLength: 5, maxLength: 24, size: "max" }),
+        (source, steps) => {
+          const config = makeConfig({
+            mode: "live",
+            ownerLogins: ["owner-alice"],
+            linearTeamKey: source === "linear" ? "AST" : undefined,
+          });
+          let now = 1_790_000_000_000;
+          let issue = makeIssue({
+            source,
+            state: "todo",
+            preflightStatus: "skipped",
+          });
+          let worktreeCreations = 0;
+          let boundOwningThreadId: string | undefined;
+
+          for (const step of steps) {
+            now += 60_000;
+            switch (step.kind) {
+              case "tick": {
+                const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+                const planned = tick.actions[0]!;
+
+                // Worktree-backed actions MUST reuse the bound owning thread once created.
+                if (
+                  planned.action === "dispatch_implement"
+                  || planned.action === "dispatch_ci_fix"
+                  || planned.action === "dispatch_review_fix"
+                  || planned.action === "dispatch_merge_queue_fix"
+                ) {
+                  if (boundOwningThreadId) {
+                    expect(planned.reuseOwningThreadId).toBe(boundOwningThreadId);
+                  } else {
+                    worktreeCreations += 1;
+                    boundOwningThreadId = `thread-wt-${worktreeCreations}`;
+                  }
+                  expect(worktreeCreations).toBeLessThanOrEqual(1);
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    owningThreadId: boundOwningThreadId,
+                    worktreeCleanedUpAt: undefined,
+                    attempts: planned.nextAttempts,
+                    liveTask: {
+                      taskId: boundOwningThreadId,
+                      role: planned.action === "dispatch_implement" ? "builder" : "fixer",
+                      category: planned.dispatchCategory ?? "implement",
+                      startedAt: now,
+                      lastUpdatedAt: now,
+                      status: "running",
+                      ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
+                    },
+                  };
+                } else if (planned.action === "dispatch_review") {
+                  // Independent reviewer MUST NEVER reuse the builder's owning thread.
+                  expect(planned.reuseOwningThreadId).toBeUndefined();
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                    liveTask: {
+                      taskId: `reviewer-${now}`,
+                      role: "reviewer",
+                      category: "reviewer_boot",
+                      startedAt: now,
+                      lastUpdatedAt: now,
+                      status: "running",
+                      ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
+                    },
+                  };
+                } else if (planned.cancelTask) {
+                  const cleaned = planned.cancelTask.cleanupWorktree;
+                  if (cleaned) {
+                    boundOwningThreadId = undefined;
+                  }
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                    liveTask: undefined,
+                    lastCompletedTask: issue.liveTask
+                      ? {
+                        ...issue.liveTask,
+                        status: "cancelled",
+                        lastUpdatedAt: now,
+                        failureReason: planned.cancelTask.reason,
+                        madeProgress: false,
+                      }
+                      : issue.lastCompletedTask,
+                    owningThreadId: cleaned ? undefined : issue.owningThreadId,
+                    worktreeCleanedUpAt: cleaned ? now : issue.worktreeCleanedUpAt,
+                  };
+                } else if (planned.cleanupWorktreeThreadId) {
+                  expect(planned.cleanupWorktreeThreadId).toBe(issue.owningThreadId);
+                  boundOwningThreadId = undefined;
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                    owningThreadId: undefined,
+                    worktreeCleanedUpAt: now,
+                  };
+                } else {
+                  // For Linear issues, never set Done automatically.
+                  if (source === "linear" && !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(issue.state)) {
+                    expect(planned.nextState).not.toBe("done");
+                  }
+                  issue = {
+                    ...issue,
+                    state: planned.nextState,
+                    attempts: planned.nextAttempts,
+                  };
+                }
+                break;
+              }
+              case "finish_task_open_pr":
+                if (issue.liveTask && issue.liveTask.role !== "reviewer") {
+                  issue = {
+                    ...issue,
+                    liveTask: undefined,
+                    pr: makePr({ headOid: step.headOid, headCommittedAt: now }),
+                  };
+                }
+                break;
+              case "finish_task_no_pr":
+                if (issue.liveTask) {
+                  issue = { ...issue, liveTask: undefined };
+                }
+                break;
+              case "ci_fail":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      checks: [{ name: "unit", status: "completed", conclusion: "failure", isRequired: true }],
+                    },
+                  };
+                }
+                break;
+              case "ci_pass":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      mergeableState: "clean",
+                      checks: [{ name: "unit", status: "completed", conclusion: "success", isRequired: true }],
+                    },
+                  };
+                }
+                break;
+              case "reviewer_verdict":
+                if (issue.liveTask?.role === "reviewer" && issue.pr) {
+                  issue = {
+                    ...issue,
+                    liveTask: undefined,
+                    agentReviewedHeadOid: issue.pr.headOid,
+                    agentReviewVerdict: step.verdict,
+                  };
+                }
+                break;
+              case "trusted_approve":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      reviews: [
+                        ...issue.pr.reviews,
+                        {
+                          id: `rev-${now}`,
+                          authorLogin: "owner-alice",
+                          authorAssociation: "OWNER",
+                          state: "APPROVED",
+                          commitOid: issue.pr.headOid,
+                          body: "LGTM",
+                          submittedAt: now,
+                        },
+                      ],
+                    },
+                  };
+                }
+                break;
+              case "trusted_request_changes":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = {
+                    ...issue,
+                    pr: {
+                      ...issue.pr,
+                      reviews: [
+                        ...issue.pr.reviews,
+                        {
+                          id: `rev-${now}`,
+                          authorLogin: "owner-alice",
+                          authorAssociation: "OWNER",
+                          state: "CHANGES_REQUESTED",
+                          commitOid: issue.pr.headOid,
+                          body: "Please tighten edge case",
+                          submittedAt: now,
+                        },
+                      ],
+                    },
+                  };
+                }
+                break;
+              case "merge_queue_conflict":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = { ...issue, pr: { ...issue.pr, mergeableState: "conflicting" } };
+                }
+                break;
+              case "move_to":
+                if (!FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(issue.state)) {
+                  issue = { ...issue, state: step.state };
+                }
+                break;
+              case "add_blocker":
+                issue = { ...issue, blockedBy: [{ id: "blk-1", key: "AST-999", state: "todo" }] };
+                break;
+              case "clear_blocker":
+                issue = { ...issue, blockedBy: [] };
+                break;
+              case "merge_pr":
+                if (issue.pr && issue.pr.state === "open") {
+                  issue = { ...issue, liveTask: undefined, pr: { ...issue.pr, state: "merged" } };
+                }
+                break;
+            }
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("classifies every failure turn independently on a reused owning thread (same taskId, distinct startedAt/runId)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 6 }),
+        (turns) => {
+          const sharedThreadId = "thread-wt-reused";
+          let attempts = createEmptyDeliveryLoopAttempts();
+          let clock = 1_790_000_000_000;
+
+          for (let i = 0; i < turns; i += 1) {
+            clock += 60_000;
+            attempts = { ...attempts, implement: attempts.implement + 1, total: attempts.total + 1 };
+            const failedTurn: FactoryDeliveryLoopLiveTask = {
+              taskId: sharedThreadId,
+              runId: `${sharedThreadId}@${clock}#${i + 1}`,
+              role: "builder",
+              category: "implement",
+              startedAt: clock,
+              lastUpdatedAt: clock + 15_000,
+              status: "failed",
+              failureReason: "HTTP 429 rate limited",
+              madeProgress: false,
+            };
+            const first = applyCompletedTaskClassification(attempts, failedTurn, clock + 15_000);
+            expect(first.event?.classification).toBe("infra");
+            expect(first.refundApplied?.category).toBe("implement");
+            expect(first.nextAttempts.infra).toBe(i + 1);
+            expect(first.nextAttempts.implement).toBe(0);
+            expect(first.nextAttempts.total).toBe(0);
+            expect(first.nextAttempts.failureLog).toHaveLength(i + 1);
+
+            // Replaying the exact same turn is idempotent.
+            const replay = applyCompletedTaskClassification(first.nextAttempts, failedTurn, clock + 20_000);
+            expect(replay.event).toBeUndefined();
+            expect(replay.nextAttempts.infra).toBe(i + 1);
+            attempts = first.nextAttempts;
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("never arms or retains auto-merge in approved state while open blockers exist", () => {
+    const headOid = "a".repeat(40);
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.constantFrom<"todo" | "in_progress" | "pending_ci" | "requires_human">(
+          "todo",
+          "in_progress",
+          "pending_ci",
+          "requires_human",
+        ),
+        (autoMergeArmed, blockerState) => {
+          const now = 1_790_010_000_000;
+          const config = makeConfig({ mode: "live", ownerLogins: ["owner-alice"] });
+          const issue = makeIssue({
+            state: "approved",
+            blockedBy: [{ id: "blk-1", key: "AST-900", state: blockerState }],
+            agentReviewedHeadOid: headOid,
+            agentReviewVerdict: "approve",
+            pr: makePr({
+              headOid,
+              autoMergeArmed,
+              reviews: [
+                {
+                  id: "rev-1",
+                  authorLogin: "owner-alice",
+                  authorAssociation: "OWNER",
+                  state: "APPROVED",
+                  commitOid: headOid,
+                  body: "LGTM",
+                  submittedAt: now - 10_000,
+                },
+              ],
+            }),
+          });
+
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          const planned = tick.actions[0]!;
+          expect(planned.action).toBe("hold");
+          expect(planned.action).not.toBe("arm_auto_merge");
+          expect(planned.disarmAutoMerge).toBe(autoMergeArmed);
+          if (autoMergeArmed) {
+            expect(planned.autoMergeDisarmed?.prNumber).toBe(issue.pr!.number);
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("disarms auto-merge on open PRs in canceled, duplicate, requires_human, backlog, and any blocked active state", () => {
+    const headOid = "b".repeat(40);
+    const now = 1_790_020_000_000;
+    const config = makeConfig({ mode: "live", ownerLogins: ["owner-alice"] });
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<FactoryDeliveryLoopState>(
+          "canceled",
+          "duplicate",
+          "requires_human",
+          "backlog",
+          "todo",
+          "in_progress",
+          "pending_ci",
+          "ready_for_owner_review",
+          "external_review_required",
+          "applying_feedback",
+          "approved",
+        ),
+        fc.boolean(),
+        fc.boolean(),
+        (state, hasRunningTask, hasOpenBlocker) => {
+          const mustDisarm =
+            state === "canceled"
+            || state === "duplicate"
+            || state === "requires_human"
+            || state === "backlog"
+            || hasOpenBlocker;
+          if (!mustDisarm) return;
+
+          const issue = makeIssue({
+            state,
+            blockedBy: hasOpenBlocker ? [{ id: "blk-1", key: "AST-900", state: "in_progress" }] : [],
+            agentReviewedHeadOid: headOid,
+            agentReviewVerdict: "approve",
+            pr: makePr({
+              headOid,
+              autoMergeArmed: true,
+              reviews: [
+                {
+                  id: "rev-1",
+                  authorLogin: "owner-alice",
+                  authorAssociation: "OWNER",
+                  state: "APPROVED",
+                  commitOid: headOid,
+                  body: "LGTM",
+                  submittedAt: now - 10_000,
+                },
+              ],
+            }),
+            ...(hasRunningTask ? {
+              liveTask: {
+                taskId: "wt-1",
+                runId: "wt-1@1#1",
+                role: "builder" as const,
+                category: "implement" as const,
+                startedAt: now - 60_000,
+                lastUpdatedAt: now - 5_000,
+                status: "running" as const,
+              },
+            } : {}),
+          });
+
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          expect(tick.actions[0]!.disarmAutoMerge).toBe(true);
+          expect(tick.actions[0]!.autoMergeDisarmed?.prNumber).toBe(issue.pr!.number);
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("settles every structured finished-run disposition on the first turn with zero spurious retries", () => {
+    const config = makeConfig({ mode: "live" });
+    const now = 1_790_030_000_000;
+
+    type NonPrKind = Exclude<FactoryDeliveryLoopDispositionKind, "pr_opened">;
+    const buildPayload = (kind: NonPrKind): Record<string, unknown> => {
+      switch (kind) {
+        case "no_change_needed":
+          return { disposition: "no_change_needed", summary: "Already fixed in main", evidence: "Verified test passes at HEAD" };
+        case "duplicate":
+          return { disposition: "duplicate", summary: "Tracked in canonical issue", duplicateOf: "AST-100" };
+        case "blocked_needs_input":
+          return { disposition: "blocked_needs_input", summary: "Need API choice", question: "Should we use v1 or v2 endpoint?" };
+        case "deferred":
+          return { disposition: "deferred", summary: "Waiting on upstream release", resumeCondition: "Resume after SDK 2.0 lands" };
+        case "split_into_subtasks":
+          return {
+            disposition: "split_into_subtasks",
+            summary: "Split migration and UI into two items",
+            subtasks: [{ title: "Add schema migration" }, { title: "Wire desktop view" }],
+          };
+        case "escalated":
+          return { disposition: "escalated", summary: "Policy requires manual security sign-off", failureClass: "functional" };
+      }
+    };
+
+    const expectedStateByKind: Record<NonPrKind, FactoryDeliveryLoopState> = {
+      no_change_needed: "done",
+      duplicate: "duplicate",
+      blocked_needs_input: "input_required",
+      deferred: "deferred",
+      split_into_subtasks: "waiting_on_subtasks",
+      escalated: "requires_human",
+    };
+
+    for (const kind of Object.keys(expectedStateByKind) as NonPrKind[]) {
+      const payload = buildPayload(kind);
+      const completedTask: FactoryDeliveryLoopLiveTask = {
+        taskId: "wt-1",
+        runId: `wt-1@${now - 60_000}#1`,
+        role: "builder",
+        category: "implement",
+        startedAt: now - 60_000,
+        lastUpdatedAt: now - 1_000,
+        status: "completed",
+        output: payload,
+      };
+      const issue = makeIssue({
+        state: "in_progress",
+        owningThreadId: "wt-1",
+        attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+        lastCompletedTask: completedTask,
+      });
+
+      const tick1 = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+      const act1 = tick1.actions[0]!;
+      expect(act1.nextState).toBe(expectedStateByKind[kind]);
+      expect(act1.action.startsWith("dispatch_")).toBe(false);
+      expect(act1.recordedDisposition?.disposition).toBe(kind);
+      expect(act1.nextAttempts.implement).toBe(kind === "escalated" ? 0 : 1);
+
+      // Terminal dispositions clean up worktrees; paused/escalated dispositions preserve worktrees.
+      if (kind === "no_change_needed" || kind === "duplicate") {
+        expect(act1.cleanupWorktreeThreadId).toBe("wt-1");
+      } else {
+        expect(act1.cleanupWorktreeThreadId).toBeUndefined();
+      }
+
+      // Subsequent ticks must NEVER blindly re-dispatch!
+      const settledIssue: FactoryDeliveryLoopIssueInput = {
+        ...issue,
+        state: act1.nextState,
+        attempts: act1.nextAttempts,
+        lastDisposition: act1.recordedDisposition,
+        ...(act1.cleanupWorktreeThreadId ? { owningThreadId: undefined, worktreeCleanedUpAt: now } : {}),
+      };
+      const tick2 = evaluateDeliveryLoopTick({ config, issues: [settledIssue], now: now + 60_000 });
+      expect(tick2.actions[0]!.action.startsWith("dispatch_")).toBe(false);
+      expect(tick2.actions[0]!.nextState).toBe(expectedStateByKind[kind]);
+    }
+  });
+
+  it("enforces owner validation for pr_opened, self-duplicate, open-PR no_change_needed, and malformed dispositions", () => {
+    const config = makeConfig({ mode: "live" });
+    const now = 1_790_031_000_000;
+
+    // 1. Hallucinated pr_opened with NO observed GitHub PR must fail functionally (no infra refund) and fall back to retry.
+    const hallucinatedPrIssue = makeIssue({
+      state: "in_progress",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-fake-pr",
+        runId: "wt-fake-pr@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: now - 30_000,
+        lastUpdatedAt: now - 1_000,
+        status: "completed",
+        output: { disposition: "pr_opened", summary: "Opened PR #999", prNumber: 999 },
+      },
+    });
+    const fakePrTick = evaluateDeliveryLoopTick({ config, issues: [hallucinatedPrIssue], now });
+    expect(fakePrTick.actions[0]!.action).toBe("dispatch_implement");
+    expect(fakePrTick.actions[0]!.nextState).toBe("in_progress");
+    expect(fakePrTick.actions[0]!.failureClassification?.classification).toBe("functional");
+    expect(fakePrTick.actions[0]!.refundApplied).toBeUndefined();
+    expect(fakePrTick.actions[0]!.nextAttempts.implement).toBe(2);
+    expect(fakePrTick.actions[0]!.nextAttempts.infra).toBe(0);
+
+    // 2. Real observed GitHub PR validates pr_opened and advances to pending_ci with enriched PR metadata.
+    const realPr = makePr({ number: 512, headBranch: "factory/ast-228" });
+    const realPrIssue = makeIssue({
+      state: "in_progress",
+      pr: realPr,
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-real-pr",
+        runId: "wt-real-pr@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: now - 30_000,
+        lastUpdatedAt: now - 1_000,
+        status: "completed",
+        output: { disposition: "pr_opened", summary: "Opened PR" },
+      },
+    });
+    const realPrTick = evaluateDeliveryLoopTick({ config, issues: [realPrIssue], now });
+    expect(realPrTick.actions[0]!.action).toBe("transition_state");
+    expect(realPrTick.actions[0]!.nextState).toBe("pending_ci");
+    expect(realPrTick.actions[0]!.recordedDisposition?.disposition).toBe("pr_opened");
+    expect(realPrTick.actions[0]!.recordedDisposition?.prNumber).toBe(512);
+    expect(realPrTick.actions[0]!.recordedDisposition?.headSha).toBe(realPr.headOid);
+
+    // 3. no_change_needed while an open PR exists must escalate rather than closing as Done.
+    const openPrNoChange = makeIssue({
+      state: "in_progress",
+      pr: realPr,
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-nc-pr",
+        runId: "wt-nc-pr@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: now - 30_000,
+        lastUpdatedAt: now - 1_000,
+        status: "completed",
+        output: { disposition: "no_change_needed", summary: "Already fixed", evidence: "See main" },
+      },
+    });
+    const openPrNoChangeTick = evaluateDeliveryLoopTick({ config, issues: [openPrNoChange], now });
+    expect(openPrNoChangeTick.actions[0]!.action).toBe("escalate");
+    expect(openPrNoChangeTick.actions[0]!.nextState).toBe("requires_human");
+
+    // 4. Property: malformed dispositions NEVER settle and ALWAYS fall back functionally with zero infra refund.
+    const malformedArb = fc.constantFrom<Record<string, unknown>>(
+      { disposition: "unknown_kind", summary: "bad" },
+      { disposition: "no_change_needed", summary: "missing evidence" },
+      { disposition: "duplicate", summary: "missing ref" },
+      { disposition: "duplicate", summary: "self ref", duplicateOf: "AST-228" },
+      { disposition: "blocked_needs_input", summary: "missing question" },
+      { disposition: "deferred", summary: "missing resume condition" },
+      { disposition: "split_into_subtasks", summary: "empty subtasks", subtasks: [] },
+      { disposition: "split_into_subtasks", summary: "blank title", subtasks: [{ title: "   " }] },
+      { disposition: "escalated", summary: "bad failureClass", failureClass: "transient" },
+      { disposition: "escalated", summary: "", failureClass: "infra" },
+    );
+
+    fc.assert(
+      fc.property(malformedArb, (badOutput) => {
+        const validated = validateDeliveryLoopRunDisposition(badOutput, { issueId: "iss-228", issueKey: "AST-228" });
+        expect(validated.ok).toBe(false);
+
+        const issue = makeIssue({
+          state: "in_progress",
+          attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+          lastCompletedTask: {
+            taskId: "wt-bad",
+            runId: "wt-bad@1#1",
+            role: "builder",
+            category: "implement",
+            startedAt: now - 10_000,
+            lastUpdatedAt: now - 1_000,
+            status: "completed",
+            output: badOutput,
+          },
+        });
+        const extracted = extractAndValidateTaskDisposition({ task: issue.lastCompletedTask, issue, now });
+        expect(extracted.kind).toBe("invalid");
+
+        const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+        expect(tick.actions[0]!.action).toBe("dispatch_implement");
+        expect(tick.actions[0]!.failureClassification?.classification).toBe("functional");
+        expect(tick.actions[0]!.refundApplied).toBeUndefined();
+        expect(tick.actions[0]!.nextAttempts.infra).toBe(0);
+      }),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("accounts infra vs functional failure classes accurately on explicit escalated dispositions and crashes", () => {
+    const config = makeConfig({ mode: "live" });
+    const now = 1_790_032_000_000;
+
+    for (const failureClass of ["infra", "functional"] as const) {
+      const issue = makeIssue({
+        state: "in_progress",
+        attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 2, total: 2 },
+        lastCompletedTask: {
+          taskId: "wt-esc",
+          runId: `wt-esc@${failureClass}#1`,
+          role: "builder",
+          category: "implement",
+          startedAt: now - 60_000,
+          lastUpdatedAt: now - 1_000,
+          status: "completed",
+          output: {
+            disposition: "escalated",
+            summary: failureClass === "infra" ? "Provider quota exhausted" : "Unsupported legacy schema",
+            failureClass,
+          },
+        },
+      });
+      const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+      const act = tick.actions[0]!;
+      expect(act.action).toBe("escalate");
+      expect(act.nextState).toBe("requires_human");
+      expect(act.failureClassification?.classification).toBe(failureClass);
+      expect(act.nextAttempts.failureLog.at(-1)?.classification).toBe(failureClass);
+      if (failureClass === "infra") {
+        expect(act.refundApplied?.category).toBe("implement");
+        expect(act.nextAttempts.failureLog.at(-1)?.refundedCategory).toBe("implement");
+      } else {
+        expect(act.refundApplied).toBeUndefined();
+        expect(act.nextAttempts.failureLog.at(-1)?.refundedCategory).toBeUndefined();
+      }
+    }
+  });
+
+  it("MBT stateful model: disposition lifecycles, input_required unblocking, subtask settlement, and reused-thread idempotency", () => {
+    type StepOp =
+      | { kind: "complete_disposition"; disposition: Exclude<FactoryDeliveryLoopDispositionKind, "pr_opened"> }
+      | { kind: "complete_invalid" }
+      | { kind: "crash_infra" }
+      | { kind: "idle_tick" }
+      | { kind: "operator_reply" }
+      | { kind: "edit_description" }
+      | { kind: "settle_subtasks" }
+      | { kind: "operator_move_todo" };
+
+    const opArb: fc.Arbitrary<StepOp> = fc.oneof(
+      fc.record({
+        kind: fc.constant("complete_disposition" as const),
+        disposition: fc.constantFrom<Exclude<FactoryDeliveryLoopDispositionKind, "pr_opened">>(
+          "no_change_needed",
+          "duplicate",
+          "blocked_needs_input",
+          "deferred",
+          "split_into_subtasks",
+          "escalated",
+        ),
+      }),
+      fc.constant({ kind: "complete_invalid" as const }),
+      fc.constant({ kind: "crash_infra" as const }),
+      fc.constant({ kind: "idle_tick" as const }),
+      fc.constant({ kind: "operator_reply" as const }),
+      fc.constant({ kind: "edit_description" as const }),
+      fc.constant({ kind: "settle_subtasks" as const }),
+      fc.constant({ kind: "operator_move_todo" as const }),
+    );
+
+    const config = makeConfig({ mode: "live" });
+
+    fc.assert(
+      fc.property(
+        fc.array(opArb, { minLength: 1, maxLength: 18, size: "max" }),
+        (ops) => {
+          let clock = 1_790_040_000_000;
+          let runSeq = 0;
+          let descVersion = 0;
+          let issue = makeIssue({
+            id: "iss-mbt",
+            key: "AST-700",
+            state: "todo",
+            description: "Initial spec v0",
+          });
+          let childIssues: FactoryDeliveryLoopIssueInput[] = [];
+
+          const applyTick = () => {
+            clock += 10_000;
+            const tick = evaluateDeliveryLoopTick({
+              config,
+              issues: [issue, ...childIssues],
+              now: clock,
+            });
+            const act = tick.actions[0]!;
+            const nextState = act.nextState;
+            let nextLiveTask = issue.liveTask;
+            let nextOwningThreadId = issue.owningThreadId;
+            let nextWorktreeCleanedUpAt = issue.worktreeCleanedUpAt;
+            let nextLastDisposition = issue.lastDisposition;
+            let nextBlockedBy = issue.blockedBy;
+
+            if (act.action === "dispatch_implement") {
+              runSeq += 1;
+              const threadId = issue.owningThreadId ?? "wt-mbt-1";
+              nextOwningThreadId = threadId;
+              nextWorktreeCleanedUpAt = undefined;
+              nextLiveTask = {
+                taskId: threadId,
+                runId: `${threadId}@${clock}#${runSeq}`,
+                role: "builder",
+                category: "implement",
+                startedAt: clock,
+                lastUpdatedAt: clock,
+                status: "running",
+              };
+            } else if (act.action === "escalate" || act.cancelTask) {
+              nextLiveTask = undefined;
+            }
+            if (act.cleanupWorktreeThreadId) {
+              nextOwningThreadId = undefined;
+              nextWorktreeCleanedUpAt = clock;
+            }
+            if (act.recordedDisposition) {
+              nextLastDisposition = act.recordedDisposition;
+              if (act.recordedDisposition.disposition === "split_into_subtasks") {
+                const childId = `child-${runSeq}`;
+                const childKey = `AST-700-${runSeq}`;
+                childIssues = [
+                  makeIssue({ id: childId, key: childKey, state: "in_progress" }),
+                ];
+                nextBlockedBy = [{ id: childId, key: childKey, state: "in_progress" }];
+                nextLastDisposition = {
+                  ...act.recordedDisposition,
+                  subtasks: [{ title: "Subtask 1", key: childKey, createdIssueId: childId }],
+                };
+              }
+            } else if (act.clearBlockedDisposition) {
+              nextLastDisposition = undefined;
+            }
+
+            issue = {
+              ...issue,
+              state: nextState,
+              attempts: act.nextAttempts,
+              liveTask: nextLiveTask,
+              owningThreadId: nextOwningThreadId,
+              worktreeCleanedUpAt: nextWorktreeCleanedUpAt,
+              lastDisposition: nextLastDisposition,
+              blockedBy: nextBlockedBy,
+            };
+            return act;
+          };
+
+          // Initial dispatch from todo -> in_progress with liveTask.
+          const firstAct = applyTick();
+          expect(firstAct.action).toBe("dispatch_implement");
+
+          for (const op of ops) {
+            clock += 5_000;
+            if (op.kind === "complete_disposition") {
+              if (!issue.liveTask || issue.liveTask.status !== "running") continue;
+              const payload: Record<string, unknown> = op.disposition === "no_change_needed"
+                ? { disposition: "no_change_needed", summary: "Verified fixed", evidence: "Tests pass" }
+                : op.disposition === "duplicate"
+                  ? { disposition: "duplicate", summary: "Duplicate", duplicateOf: "AST-1" }
+                  : op.disposition === "blocked_needs_input"
+                    ? { disposition: "blocked_needs_input", summary: "Need choice", question: "A or B?" }
+                    : op.disposition === "deferred"
+                      ? { disposition: "deferred", summary: "Wait", resumeCondition: "After v2" }
+                      : op.disposition === "split_into_subtasks"
+                        ? { disposition: "split_into_subtasks", summary: "Split", subtasks: [{ title: "Subtask 1" }] }
+                        : { disposition: "escalated", summary: "Escalated", failureClass: "functional" };
+              issue = {
+                ...issue,
+                lastCompletedTask: {
+                  ...issue.liveTask,
+                  status: "completed",
+                  lastUpdatedAt: clock,
+                  output: payload,
+                },
+                liveTask: undefined,
+              };
+              const act = applyTick();
+              // Must settle on the FIRST turn with zero spurious retries!
+              expect(act.action.startsWith("dispatch_")).toBe(false);
+              if (op.disposition === "deferred" || op.disposition === "blocked_needs_input" || op.disposition === "split_into_subtasks") {
+                expect(issue.owningThreadId).toBe("wt-mbt-1");
+              }
+            } else if (op.kind === "complete_invalid") {
+              if (!issue.liveTask || issue.liveTask.status !== "running") continue;
+              const prevInfra = issue.attempts.infra;
+              const prevResetCount = issue.attempts.resetCount;
+              issue = {
+                ...issue,
+                lastCompletedTask: {
+                  ...issue.liveTask,
+                  status: "completed",
+                  lastUpdatedAt: clock,
+                  output: { disposition: "no_change_needed", summary: "Missing evidence" },
+                },
+                liveTask: undefined,
+              };
+              const act = applyTick();
+              expect(act.failureClassification?.classification).toBe("functional");
+              if (act.action === "escalate") {
+                expect(act.nextAttempts.infra).toBe(0);
+                expect(act.nextAttempts.resetCount).toBe(prevResetCount + 1);
+              } else {
+                expect(act.nextAttempts.infra).toBe(prevInfra);
+              }
+            } else if (op.kind === "crash_infra") {
+              if (!issue.liveTask || issue.liveTask.status !== "running") continue;
+              const prevImplement = issue.attempts.implement;
+              issue = {
+                ...issue,
+                lastCompletedTask: {
+                  ...issue.liveTask,
+                  status: "failed",
+                  lastUpdatedAt: clock,
+                  failureReason: "HTTP 429 rate limit exceeded",
+                  madeProgress: false,
+                },
+                liveTask: undefined,
+              };
+              const act = applyTick();
+              expect(act.failureClassification?.classification).toBe("infra");
+              if (act.action === "dispatch_implement") {
+                // Refunded prior implement attempt, then spent 1 for the new retry => net unchanged.
+                expect(act.nextAttempts.implement).toBe(prevImplement);
+              }
+            } else if (op.kind === "idle_tick") {
+              const stateBefore = issue.state;
+              const act = applyTick();
+              // Paused and terminal states MUST NEVER blindly re-dispatch on idle ticks!
+              if (
+                stateBefore === "input_required"
+                || stateBefore === "deferred"
+                || stateBefore === "waiting_on_subtasks"
+                || stateBefore === "requires_human"
+                || FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(stateBefore)
+              ) {
+                expect(act.action.startsWith("dispatch_")).toBe(false);
+              }
+            } else if (op.kind === "operator_reply") {
+              if (issue.state !== "input_required") continue;
+              issue = { ...issue, operatorReplyAt: clock + 1 };
+              const act = applyTick();
+              expect(act.action).toBe("transition_state");
+              expect(act.nextState).toBe("todo");
+              // Next tick dispatches builder reusing owning thread (when under caps), NEVER re-applying Turn 1's blocked_needs_input!
+              const underCap = issue.attempts.implement < config.caps.implement
+                && issue.attempts.total < config.caps.totalAttempts
+                && issue.attempts.infra < config.caps.infraFailures;
+              const nextAct = applyTick();
+              expect(nextAct.action).toBe(underCap ? "dispatch_implement" : "escalate");
+              if (underCap) {
+                expect(nextAct.reuseOwningThreadId).toBe("wt-mbt-1");
+              }
+            } else if (op.kind === "edit_description") {
+              if (issue.state !== "input_required") continue;
+              descVersion += 1;
+              issue = { ...issue, description: `Updated spec v${descVersion}` };
+              const act = applyTick();
+              expect(act.action).toBe("transition_state");
+              expect(act.nextState).toBe("todo");
+            } else if (op.kind === "settle_subtasks") {
+              if (issue.state !== "waiting_on_subtasks" || childIssues.length === 0) continue;
+              childIssues = childIssues.map((c) => ({ ...c, state: "done" }));
+              const act = applyTick();
+              expect(act.action).toBe("transition_state");
+              expect(act.nextState).toBe("todo");
+            } else if (op.kind === "operator_move_todo") {
+              if (issue.state === "in_progress" || issue.state === "todo" || issue.liveTask) continue;
+              issue = { ...issue, state: "todo", blockedBy: [], lastDisposition: undefined };
+              childIssues = [];
+              const underCap = issue.attempts.implement < config.caps.implement
+                && issue.attempts.total < config.caps.totalAttempts
+                && issue.attempts.infra < config.caps.infraFailures;
+              const act = applyTick();
+              // Re-entering todo after a settled disposition dispatches a fresh turn (or escalates if capped), never replays old disposition!
+              expect(act.action).toBe(underCap ? "dispatch_implement" : "escalate");
+              expect(act.recordedDisposition).toBeUndefined();
+            }
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("Jev intake triage routing settles answer_only, duplicate, spec_needed, and needs-human before spinning up a builder worktree", () => {
+    const now = 1_790_050_000_000;
+    const config = makeConfig({ mode: "live", intakeTriageEnabled: true, specNeededThreshold: 0.7 });
+
+    // 1. Untriaged Todo issue with intakeTriageEnabled MUST dispatch_triage, never dispatch_implement.
+    const untriaged = makeIssue({ id: "iss-t1", key: "AST-801", state: "todo" });
+    const triageTick = evaluateDeliveryLoopTick({ config, issues: [untriaged], now });
+    expect(triageTick.actions[0]!.action).toBe("dispatch_triage");
+    expect(triageTick.actions[0]!.nextState).toBe("todo");
+    expect(triageTick.actions[0]!.nextAttempts.implement).toBe(0);
+
+    // 2. Property over all Jev triage responses: code enforces sensitive override, candidate-only duplicates,
+    //    answer_only, spec_needed, and needs-human before any builder worktree is ever spun up.
+    fc.assert(
+      fc.property(
+        fc.constantFrom<FactoryTriageRoute>(...TRIAGE_ROUTES),
+        fc.constantFrom<FactoryTriageKind>(...TRIAGE_KINDS),
+        fc.constantFrom<FactoryTriageSensitiveArea>(...TRIAGE_SENSITIVE_AREAS),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.constantFrom("none", "AST-100", "AST-INVENTED-999"),
+        fc.boolean(),
+        (rawRoute, kind, sensitive, specNeeded, answerOnly, rawDup, sensitiveForcesHuman) => {
+          const policy = {
+            triage: { specNeededThreshold: 0.7, sensitiveForcesHuman },
+          } as FactoryPolicy;
+          const resolved = resolveJevTriageResponse({
+            answers: {
+              route: { choice: rawRoute },
+              kind: { choice: kind },
+              sensitive: { choice: sensitive },
+              spec_needed: { value: specNeeded },
+              answer_only: { value: answerOnly },
+              duplicate_of: { choice: rawDup },
+            },
+            candidateIds: ["AST-100"],
+            policy,
+            now,
+          });
+          // Jev can NEVER invent a duplicate outside candidateIds!
+          expect(resolved.duplicateOf === "none" || resolved.duplicateOf === "AST-100").toBe(true);
+
+          const decision = classifyIntakeTriageDecision(resolved, { specNeededThreshold: 0.7 });
+          if (sensitiveForcesHuman && sensitive !== "none") {
+            expect(decision.outcome).toBe("needs_human");
+            expect(decision.dispatchBuilder).toBe(false);
+          } else if (resolved.route === "duplicate" && resolved.duplicateOf !== "none") {
+            expect(decision.outcome).toBe("duplicate");
+            expect(decision.targetDeliveryState).toBe("duplicate");
+            expect(decision.dispatchBuilder).toBe(false);
+          } else if (kind === "question" || resolved.answerOnly! >= 0.7) {
+            expect(decision.outcome).toBe("answer_only");
+            expect(decision.label).toBe("answer-only");
+            expect(decision.dispatchBuilder).toBe(false);
+          } else if (resolved.route === "unclear" || resolved.specNeeded >= 0.7) {
+            expect(decision.outcome).toBe("spec_needed");
+            expect(decision.targetDeliveryState).toBe("input_required");
+            expect(decision.dispatchBuilder).toBe(false);
+          } else if (resolved.route === "needs-human" || resolved.route === "duplicate") {
+            expect(decision.outcome).toBe("needs_human");
+            expect(decision.dispatchBuilder).toBe(false);
+          } else {
+            expect(decision.outcome).toBe("agent_ready");
+            expect(decision.dispatchBuilder).toBe(true);
+          }
+
+          // Feed the record into evaluateDeliveryLoopTick: non-agent-ready NEVER dispatches builder!
+          const issue = makeIssue({
+            id: "iss-t2",
+            key: "AST-802",
+            state: "todo",
+            intakeTriage: toDeliveryLoopIntakeTriageRecord(decision, {
+              contentFingerprint: computeDeliveryLoopContentFingerprint(
+                "Retry webhook deliveries with jittered backoff",
+                undefined,
+              ),
+            }),
+          });
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          const act = tick.actions[0]!;
+          if (decision.dispatchBuilder) {
+            expect(act.action).toBe("dispatch_implement");
+            expect(act.triageLabelToApply).toBe("agent-ready");
+          } else {
+            expect(act.action).toBe("transition_state");
+            expect(act.nextState).toBe(decision.targetDeliveryState);
+            expect(act.triageLabelToApply).toBe(decision.label);
+            expect(act.nextAttempts.implement).toBe(0);
+          }
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+
+    // Confirm all 7 canonical dispositions are enumerated.
+    expect(FACTORY_DELIVERY_LOOP_DISPOSITIONS).toHaveLength(7);
+  });
+
+  it("overwrites owner-only disposition metadata and strips createdIssueId from untrusted model output", () => {
+    const config = makeConfig({ mode: "live" });
+    const now = 1_790_080_000_000;
+
+    fc.assert(
+      fc.property(
+        fc.oneof(fc.constant(0), fc.integer({ min: -10_000, max: now - 1 }), fc.integer({ min: now + 1, max: now + 1_000_000 })),
+        fc.string({ minLength: 1, maxLength: 32 }).filter((s) => s.trim().length > 0),
+        fc.string({ minLength: 1, maxLength: 32 }).filter((s) => s.trim().length > 0 && s.trim() !== "iss-spoof-split"),
+        (spoofedRecordedAt, spoofedFingerprint, spoofedChildId) => {
+          const expectedFingerprint = computeDeliveryLoopContentFingerprint("Fix auth race", "Details here");
+
+          // 1. Spoofed blocked_needs_input cannot bypass input_required pause gate.
+          const blockedIssue = makeIssue({
+            id: "iss-spoof-blocked",
+            key: "AST-910",
+            title: "Fix auth race",
+            description: "Details here",
+            state: "in_progress",
+            updatedAt: now - 10_000,
+            operatorReplyAt: now - 5_000,
+            attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+            lastCompletedTask: {
+              taskId: "wt-spoof-1",
+              runId: `wt-spoof-1@${now - 2_000}#1`,
+              role: "builder",
+              category: "implement",
+              startedAt: now - 2_000,
+              lastUpdatedAt: now - 1_000,
+              status: "completed",
+              output: {
+                disposition: "blocked_needs_input",
+                summary: "Need token policy",
+                question: "Short or long TTL?",
+                recordedAt: spoofedRecordedAt,
+                issueUpdatedAtWhenRecorded: 123,
+                issueContentFingerprint: spoofedFingerprint,
+              },
+            },
+          });
+
+          const tick1 = evaluateDeliveryLoopTick({ config, issues: [blockedIssue], now });
+          const act1 = tick1.actions[0]!;
+          expect(act1.nextState).toBe("input_required");
+          expect(act1.recordedDisposition?.recordedAt).toBe(now - 1_000);
+          expect(act1.recordedDisposition?.issueUpdatedAtWhenRecorded).toBe(now - 10_000);
+          expect(act1.recordedDisposition?.issueContentFingerprint).toBe(expectedFingerprint);
+
+          const pausedIssue: FactoryDeliveryLoopIssueInput = {
+            ...blockedIssue,
+            state: "input_required",
+            attempts: act1.nextAttempts,
+            lastDisposition: act1.recordedDisposition,
+          };
+          const tick2 = evaluateDeliveryLoopTick({ config, issues: [pausedIssue], now: now + 60_000 });
+          expect(tick2.actions[0]!.action).toBe("hold");
+          expect(tick2.actions[0]!.nextState).toBe("input_required");
+
+          // 2. Spoofed split_into_subtasks.subtasks[].createdIssueId pointing at a done issue is stripped.
+          const doneIssue = makeIssue({
+            id: spoofedChildId,
+            key: "AST-DONE",
+            state: "done",
+          });
+          const splitIssue = makeIssue({
+            id: "iss-spoof-split",
+            key: "AST-911",
+            title: "Fix auth race",
+            description: "Details here",
+            state: "in_progress",
+            updatedAt: now - 10_000,
+            attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+            lastCompletedTask: {
+              taskId: "wt-spoof-2",
+              runId: `wt-spoof-2@${now - 2_000}#1`,
+              role: "builder",
+              category: "implement",
+              startedAt: now - 2_000,
+              lastUpdatedAt: now - 1_000,
+              status: "completed",
+              output: {
+                disposition: "split_into_subtasks",
+                summary: "Split task",
+                subtasks: [{ title: "Subtask 1", createdIssueId: spoofedChildId }],
+              },
+            },
+          });
+
+          const splitTick1 = evaluateDeliveryLoopTick({ config, issues: [doneIssue, splitIssue], now });
+          const splitAct1 = splitTick1.actions.find((a) => a.issueId === "iss-spoof-split")!;
+          expect(splitAct1.nextState).toBe("waiting_on_subtasks");
+          expect(splitAct1.recordedDisposition?.subtasks?.[0]?.createdIssueId).toBeUndefined();
+
+          const waitingParent: FactoryDeliveryLoopIssueInput = {
+            ...splitIssue,
+            state: "waiting_on_subtasks",
+            attempts: splitAct1.nextAttempts,
+            lastDisposition: splitAct1.recordedDisposition,
+          };
+          const splitTick2 = evaluateDeliveryLoopTick({
+            config,
+            issues: [doneIssue, waitingParent],
+            now: now + 60_000,
+          });
+          const splitAct2 = splitTick2.actions.find((a) => a.issueId === "iss-spoof-split")!;
+          expect(splitAct2.action).toBe("hold");
+          expect(splitAct2.nextState).toBe("waiting_on_subtasks");
+        },
+      ),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("preserves fresh escalated disposition when an infra escalation reaches caps.infraFailures", () => {
+    const config = makeConfig({ mode: "live" });
+    const now = 1_790_090_000_000;
+    const issue = makeIssue({
+      id: "iss-infra-cap",
+      key: "AST-920",
+      state: "in_progress",
+      attempts: {
+        ...createEmptyDeliveryLoopAttempts(),
+        implement: 1,
+        total: 1,
+        infra: config.caps.infraFailures - 1,
+      },
+      lastCompletedTask: {
+        taskId: "wt-infra-cap",
+        runId: `wt-infra-cap@${now - 10_000}#1`,
+        role: "builder",
+        category: "implement",
+        startedAt: now - 10_000,
+        lastUpdatedAt: now - 1_000,
+        status: "completed",
+        output: {
+          disposition: "escalated",
+          summary: "Docker daemon unavailable on host",
+          failureClass: "infra",
+        },
+      },
+    });
+
+    const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+    const act = tick.actions[0]!;
+    expect(act.action).toBe("escalate");
+    expect(act.nextState).toBe("requires_human");
+    expect(act.recordedDisposition).toMatchObject({
+      disposition: "escalated",
+      failureClass: "infra",
+      summary: "Docker daemon unavailable on host",
+    });
+    expect(act.refundApplied?.category).toBe("implement");
+  });
+
+  it("disarms auto-merge on open PRs when intake triage routes a todo item to duplicate, answer_only, spec_needed, or needs_human", () => {
+    const config = makeConfig({ mode: "live", intakeTriageEnabled: true });
+    const now = 1_790_095_000_000;
+    const fp = computeDeliveryLoopContentFingerprint("Fix cache bug", "Details");
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"duplicate" | "answer_only" | "spec_needed" | "needs_human">(
+          "duplicate",
+          "answer_only",
+          "spec_needed",
+          "needs_human",
+        ),
+        (outcome) => {
+          const issue = makeIssue({
+            id: "iss-triage-disarm",
+            key: "AST-930",
+            title: "Fix cache bug",
+            description: "Details",
+            state: "todo",
+            pr: makePr({ number: 42, autoMergeArmed: true }),
+            intakeTriage: {
+              outcome,
+              route: outcome === "duplicate" ? "duplicate" : outcome === "spec_needed" ? "unclear" : "needs-human",
+              kind: outcome === "answer_only" ? "question" : "bug",
+              sensitive: "none",
+              specNeeded: outcome === "spec_needed" ? 0.9 : 0.1,
+              ...(outcome === "duplicate" ? { duplicateOf: "AST-10" } : {}),
+              overriddenBySensitive: false,
+              reason: `Triaged as ${outcome}`,
+              triagedAt: now - 500,
+              contentFingerprint: fp,
+            },
+          });
+
+          const tick = evaluateDeliveryLoopTick({ config, issues: [issue], now });
+          const act = tick.actions[0]!;
+          expect(act.action).toBe("transition_state");
+          expect(act.disarmAutoMerge).toBe(true);
+          expect(act.autoMergeDisarmed?.prNumber).toBe(42);
         },
       ),
       { numRuns: NUM_RUNS },

@@ -378,6 +378,12 @@ results for one second and negative or unconfirmed results for five seconds.
 After that window, filesystem identity decides whether Git needs to run. External
 branch changes therefore become visible on the next admitted read; missing paths
 and failed probes retry after the negative window. No watcher or timer is required.
+When a worktree's `.git` file names a missing `.git/worktrees/<name>`
+directory, a non-directory, or an admin directory with no `HEAD` entry,
+enrichment keeps the inferred repository path and skips Git. Later admitted
+reads detect repairs. Git resolves symbolic `HEAD` entries whose filesystem
+targets are missing. With Git discovery overrides, admitted reads use Git
+to identify both the branch and the checkout.
 `GitDirectoryService` and `GitWorkingStateService` use the same admission primitive
 for their status reads, retaining their three-second default freshness windows.
 
@@ -511,17 +517,19 @@ before Windows link cleanup. `worktree-archive-git.property.test.ts` measures
 the real Git boundary while archiving 201 checkouts and uses Git as the
 registration, branch and snapshot oracle across layouts and late mutations.
 
-Git removal is serialized per common directory. On macOS, a queued archive
-can atomically move a top-level ignored `node_modules` directory into the
-profile's archive dependency trash immediately before Git dispatch, after the
-snapshot ref and final ownership checks. Parking requires the exact directory
-spelling and exclusion from the live index and saved tree. Cross-volume moves
-and full trash queues use Git's in-place removal. Successful Git removal and
-an absent checkout make a parked entry eligible for serial deletion after the
-queue drains. On failure or restart, an unconfirmed entry can be restored to
-the original checkout when its directory identity still matches and the
-destination is vacant. Recovery uses each owner's PID and process start
-signature so a reused PID does not keep old entries indefinitely.
+Git removal is serialized per common directory. On macOS, a queued archive or
+hibernation can atomically move a top-level ignored `node_modules` directory
+into the profile's archive dependency trash immediately before Git dispatch,
+after the snapshot ref and final ownership checks. Parking requires the exact
+directory spelling and exclusion from the live index and saved tree.
+Cross-volume moves and full trash queues use Git's in-place removal. Successful
+Git removal and an absent checkout make a parked entry eligible for deletion:
+bounded background draining keeps large batches from hitting the cap, and
+remaining entries purge serially after the queue drains. On failure or restart,
+an unconfirmed entry can be restored to the original checkout when its
+directory identity still matches and the destination is vacant. Recovery uses
+each owner's PID and process start signature so a reused PID does not keep old
+entries indefinitely.
 
 A bulk archive or startup checkpoint replay beyond the queue's 256 slots
 waits as intents and refills the queue as slots free. Quit checkpoints waiting

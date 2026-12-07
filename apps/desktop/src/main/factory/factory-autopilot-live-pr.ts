@@ -5,32 +5,35 @@ import type {
 } from "@pwragent/owner-core/factory-autopilot-engine";
 import { evaluateClientAutoMergeReadiness } from "@pwragent/owner-core/factory-autopilot-engine";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
-import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type {
   FactoryApprovalRecord,
-  FactoryLinkedThreadInfo,
   FactoryPrMergeableState,
   FactoryReviewComment,
   FactoryRun,
   FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
 import type { LandingRiskJevOverrides } from "@pwragent/shared/factory-landing-risk";
-import { isLastNonTerminalPrOnThread, normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
+import { normalizeGithubMergeableState } from "@pwragent/shared/factory-projection";
+import { isLastNonTerminalPrOnThread } from "@pwragent/shared/factory-walkthrough";
 import type { GithubRequest } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 
 const GITHUB_PR_LIVE_SNAPSHOT_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    id
     pullRequest(number: $number) {
       state
       isDraft
       headRefOid
+      commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+      mergeCommit { oid }
       baseRefOid
       mergeable
       mergeStateStatus
       reviewDecision
+      body
       files(first: 100) {
+        pageInfo { hasNextPage }
         nodes { path }
       }
       latestReviews(first: 50) {
@@ -75,13 +78,18 @@ export type GithubRequestFn = (
 ) => Promise<unknown>;
 
 export interface GithubPrLiveSnapshot {
+  repositoryId?: string;
   lifecycle: "open" | "closed" | "merged";
   draft: boolean;
   headOid?: string;
   baseOid?: string;
+  checksPassedAtHead: boolean;
+  mergeCommitSha?: string;
   mergeableState: FactoryPrMergeableState;
   reviewDecision?: "approved" | "changes_requested" | "review_required";
+  body?: string;
   changedFiles: string[];
+  changedFilesTruncated?: boolean;
   humanApprovals: FactoryApprovalRecord[];
   reviewComments: FactoryReviewComment[];
 }
@@ -90,21 +98,6 @@ export function parseGithubRepositorySlug(repository: string, host = "github.com
   const parts = repository.trim().split("/").filter(Boolean);
   if (parts.length !== 2) return undefined;
   return { provider: "github", host, owner: parts[0]!, repo: parts[1]! };
-}
-
-export function normalizeGithubMergeableState(
-  mergeable?: string | null,
-  mergeStateStatus?: string | null,
-): FactoryPrMergeableState {
-  const m = (mergeable ?? "").toUpperCase();
-  const s = (mergeStateStatus ?? "").toUpperCase();
-  if (m === "CONFLICTING" || s === "DIRTY") return "conflicting";
-  if (s === "CLEAN") return "clean";
-  if (s === "BLOCKED") return "blocked";
-  if (m === "MERGEABLE" && (s === "HAS_HOOKS" || s === "UNSTABLE" || s === "BEHIND" || !s)) {
-    return "mergeable";
-  }
-  return "unknown";
 }
 
 export async function fetchGithubPrLiveSnapshot(params: {
@@ -123,10 +116,11 @@ export async function fetchGithubPrLiveSnapshot(params: {
       variables: { owner: repo.owner, name: repo.repo, number: params.prNumber },
     },
   });
-  const data = (raw as { data?: { repository?: { pullRequest?: Record<string, unknown> | null } | null } } | undefined)?.data;
+  const data = (raw as { data?: { repository?: { id?: unknown; pullRequest?: Record<string, unknown> | null } | null } } | undefined)?.data;
   const pr = data?.repository?.pullRequest;
   if (!pr || typeof pr !== "object") return undefined;
 
+  if (typeof pr.isDraft !== "boolean" || !["OPEN", "CLOSED", "MERGED"].includes(String(pr.state).toUpperCase())) return undefined;
   const stateStr = typeof pr.state === "string" ? pr.state.toUpperCase() : "OPEN";
   const lifecycle: "open" | "closed" | "merged" = stateStr === "MERGED"
     ? "merged"
@@ -135,6 +129,9 @@ export async function fetchGithubPrLiveSnapshot(params: {
       : "open";
   const draft = pr.isDraft === true;
   const headOid = typeof pr.headRefOid === "string" && pr.headRefOid ? pr.headRefOid : undefined;
+  const commits = (pr.commits as { nodes?: Array<{ commit?: { oid?: string; statusCheckRollup?: { state?: string } } }> } | null)?.nodes;
+  const commit = commits?.length === 1 ? commits[0]?.commit : undefined;
+  const checksPassedAtHead = Boolean(headOid && commit?.oid === headOid && commit.statusCheckRollup?.state === "SUCCESS");
   const baseOid = typeof pr.baseRefOid === "string" && pr.baseRefOid ? pr.baseRefOid : undefined;
   const mergeableState = normalizeGithubMergeableState(
     typeof pr.mergeable === "string" ? pr.mergeable : undefined,
@@ -149,10 +146,14 @@ export async function fetchGithubPrLiveSnapshot(params: {
         ? "review_required"
         : undefined;
 
-  const filesNodes = ((pr.files as { nodes?: Array<{ path?: string }> } | undefined)?.nodes ?? []);
+  const filesPage = pr.files as { pageInfo?: { hasNextPage?: boolean }; nodes?: Array<{ path?: string }> } | undefined;
+  const filesNodes = filesPage?.nodes ?? [];
   const changedFiles = filesNodes
     .map((node) => (typeof node?.path === "string" ? node.path : ""))
     .filter(Boolean);
+  const changedFilesTruncated = !Array.isArray(filesPage?.nodes) || filesPage.pageInfo?.hasNextPage !== false
+    || changedFiles.length !== filesNodes.length;
+  const body = typeof pr.body === "string" ? pr.body.slice(0, 65_536) : undefined;
 
   const reviewNodes = ((pr.latestReviews as {
     nodes?: Array<{
@@ -224,13 +225,19 @@ export async function fetchGithubPrLiveSnapshot(params: {
   }
 
   return {
+    ...(typeof data?.repository?.id === "string" ? { repositoryId: data.repository.id } : {}),
     lifecycle,
     draft,
     headOid,
     baseOid,
+    checksPassedAtHead,
     mergeableState,
+    ...(typeof (pr.mergeCommit as { oid?: unknown } | null)?.oid === "string"
+      ? { mergeCommitSha: (pr.mergeCommit as { oid: string }).oid } : {}),
     reviewDecision,
+    ...(body ? { body } : {}),
     changedFiles,
+    ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
     humanApprovals,
     reviewComments,
   };
@@ -334,88 +341,6 @@ function readAnswerValue(raw: unknown): string | undefined {
     if (typeof val === "string") return val.trim().toLowerCase();
   }
   return undefined;
-}
-
-export interface LocalThreadAttachmentRow {
-  backend: AppServerBackendKind;
-  threadId: string;
-  title?: string;
-  snoozedUntil?: number;
-  settledAt?: number;
-  prs: PrSummary[];
-}
-
-export interface ResolvedThreadPrLinks {
-  byPrUrl: Record<string, FactoryLinkedThreadInfo>;
-  threadOpenPrUrlsByThreadKey: Map<string, string[]>;
-}
-
-/**
- * Builds live PR -> linked-thread metadata from local overlay PR attachments,
- * checking live thread busyness and counting non-terminal PRs per thread so
- * `canCloseAndSettle` is true ONLY for the sole remaining open PR on a thread.
- */
-export function resolveLinkedThreadsForPrUrls(params: {
-  attachments: readonly LocalThreadAttachmentRow[];
-  isThreadRunning: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
-  readThreadTitle?: (thread: { backend: AppServerBackendKind; threadId: string }) => string | undefined;
-  readPrLifecycle?: (prUrl: string) => "open" | "closed" | "merged" | undefined;
-}): ResolvedThreadPrLinks {
-  const byPrUrl: Record<string, FactoryLinkedThreadInfo> = {};
-  const threadOpenPrUrlsByThreadKey = new Map<string, string[]>();
-
-  for (const row of params.attachments) {
-    const threadKey = `${row.backend}:${row.threadId}`;
-    const openPrUrls: string[] = [];
-    const seenOpenNormalized = new Set<string>();
-    for (const pr of row.prs) {
-      if (typeof pr?.url !== "string" || !pr.url.trim()) continue;
-      const normalized = normalizeFactoryPrUrl(pr.url);
-      if (!normalized) continue;
-      const liveLifecycle = params.readPrLifecycle?.(pr.url) ?? pr.lifecycleState;
-      const isTerminal = liveLifecycle === "merged" || liveLifecycle === "closed";
-      if (!isTerminal && !seenOpenNormalized.has(normalized)) {
-        seenOpenNormalized.add(normalized);
-        openPrUrls.push(pr.url);
-      }
-    }
-    threadOpenPrUrlsByThreadKey.set(threadKey, openPrUrls);
-
-    const running = params.isThreadRunning({ backend: row.backend, threadId: row.threadId });
-    const title = row.title ?? params.readThreadTitle?.({ backend: row.backend, threadId: row.threadId });
-    const threadRef = buildThreadUrl({ threadId: row.threadId, backend: row.backend });
-
-    for (const pr of row.prs) {
-      if (typeof pr?.url !== "string" || !pr.url.trim()) continue;
-      const normalized = normalizeFactoryPrUrl(pr.url);
-      if (!normalized) continue;
-      const isLastOpen = isLastNonTerminalPrOnThread(pr.url, openPrUrls);
-      const info: FactoryLinkedThreadInfo = {
-        backend: row.backend,
-        threadId: row.threadId,
-        threadRef,
-        ...(title ? { title } : {}),
-        running,
-        ...(row.snoozedUntil !== undefined ? { snoozedUntil: row.snoozedUntil } : {}),
-        ...(row.settledAt !== undefined ? { settledAt: row.settledAt } : {}),
-        openPrCount: openPrUrls.length,
-        canCloseAndSettle: isLastOpen && row.settledAt === undefined && !running,
-      };
-      // Strictly prefer unsettled threads over settled ones; among same settle state, prefer running.
-      const existing = byPrUrl[normalized];
-      const existingSettled = existing?.settledAt !== undefined;
-      const nextSettled = info.settledAt !== undefined;
-      if (
-        !existing
-        || (existingSettled && !nextSettled)
-        || (existingSettled === nextSettled && !existing.running && info.running)
-      ) {
-        byPrUrl[normalized] = info;
-      }
-    }
-  }
-
-  return { byPrUrl, threadOpenPrUrlsByThreadKey };
 }
 
 export interface WalkthroughMessageDispatchPorts {
@@ -560,11 +485,16 @@ export async function executeClosePrAndSettle(
   return { closed: true, settled: true };
 }
 
+export type ClientMergeLiveState = Pick<GithubPrLiveSnapshot,
+  "repositoryId" | "headOid" | "lifecycle" | "draft" | "mergeableState" | "checksPassedAtHead">;
+
 export interface ClientAutoMergeCoordinatorPorts {
+  readLiveState: (run: FactoryRun, prNumber: number) => Promise<ClientMergeLiveState | undefined>;
   readGuards: (run: FactoryRun) => Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
   squashMergePullRequest: (params: {
     run: FactoryRun;
+    live: ClientMergeLiveState;
     prNumber: number;
     prUrl: string;
     headOid: string;
@@ -635,17 +565,30 @@ export function createClientAutoMergeCoordinator(
       const key = `${latest.id}:${decision.headOid}`;
       if (inFlight.has(key)) return;
       inFlight.add(key);
+      let attempting = false;
       try {
+        const live = await ports.readLiveState(latest, decision.prNumber);
+        const current = engine.readRun(latest.projectKey, latest.id);
+        if (!live || !current || current.clientMergeQueue?.status !== "waiting"
+          || current.clientMergeQueue.armedAt !== latest.clientMergeQueue.armedAt
+          || current.prUrl !== latest.prUrl || current.repository !== latest.repository
+          || current.prLifecycle !== "open" || live.lifecycle !== "open" || !live.checksPassedAtHead) return;
+        if (current.source.kind === "manual_pr" && !current.source.repositoryId.includes("/")
+          && live.repositoryId !== current.source.repositoryId) return;
+        const verified = evaluateClientAutoMergeReadiness(current, { ...live, checksState: "passed" }, guards);
+        if (!verified.ready || verified.headOid !== decision.headOid || verified.prUrl !== decision.prUrl) return;
         const merging = engine.applyEvent(latest.projectKey, latest.id, {
           kind: "client_merge_status_updated",
           status: "merging",
           reason: `Squash-merging commit ${decision.headOid.slice(0, 7)}…`,
           at: Date.now(),
         });
+        attempting = true;
         if (merging && ports.onTransition) await ports.onTransition(merging);
 
         const result = await ports.squashMergePullRequest({
           run: merging?.run ?? latest,
+          live,
           prNumber: decision.prNumber,
           prUrl: decision.prUrl,
           headOid: decision.headOid,
@@ -664,6 +607,8 @@ export function createClientAutoMergeCoordinator(
           prNumber: decision.prNumber,
           error: message,
         });
+        const queue = engine.readRun(latest.projectKey, latest.id)?.clientMergeQueue;
+        if (!attempting || queue?.status !== "merging" || queue.armedAt !== latest.clientMergeQueue.armedAt) return;
         const blocked = engine.applyEvent(latest.projectKey, latest.id, {
           kind: "client_merge_status_updated",
           status: "blocked",

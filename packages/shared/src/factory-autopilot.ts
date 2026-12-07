@@ -3,6 +3,7 @@ import type {
   FactoryReviewTier1ProviderPreference,
   FactoryReviewTriageSnapshot,
 } from "./factory-review-triage";
+import type { FactoryWorkflowStep } from "./factory-workflow";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 export const FACTORY_AUTOPILOT_LANES = ["Needs you", "Agents working", "Waiting", "Intake"] as const;
@@ -41,6 +42,7 @@ export interface FactoryLinkedThreadInfo {
   threadId: string;
   threadRef: string;
   title?: string;
+  updatedAt?: number;
   running: boolean;
   snoozedUntil?: number;
   settledAt?: number;
@@ -66,6 +68,9 @@ export type FactoryRiskBand = "low" | "medium" | "high";
 
 export type FactorySeatCount = 0 | 1 | 2;
 
+export const FACTORY_POLICY_PATH = ".pwragent/FACTORY.md" as const;
+export const FACTORY_WORKFLOWS_DIR = ".pwragent/workflows" as const;
+
 export const FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS = [
   "AGENTS.md",
   "**/AGENTS.md",
@@ -73,18 +78,56 @@ export const FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS = [
   "**/CLAUDE.md",
   ".agents/skills/**",
   ".github/workflows/**",
-  ".pwragent/factory.toml",
+  ".pwragent/FACTORY.md",
+  ".pwragent/workflows/**",
 ] as const;
 
 export interface FactoryPolicySource {
   ref: string;
   commitOid: string;
-  path: ".pwragent/factory.toml";
+  path: ".pwragent/FACTORY.md";
   found: boolean;
-  rawToml?: string;
+  rawMarkdown?: string;
+}
+
+export interface FactoryRepoWorkflowDocument {
+  path: string;
+  name: string;
+  description?: string;
+  steps?: FactoryWorkflowStep[];
+  instructionsMarkdown?: string;
+}
+
+export interface FactoryLocalProjectPolicy {
+  autopilotMode?: "off" | "observe" | "semi_auto";
+  /** Profile-local daily spend ceiling in USD; repo .pwragent/FACTORY.md can never raise this. */
+  dailySpendUsd?: number;
+  /** Profile-local max concurrent runs ceiling; repo .pwragent/FACTORY.md can never raise this. */
+  maxConcurrentRuns?: number;
+  /** Profile-local tracker selection override. */
+  enabledTrackers?: Array<"local" | "github" | "linear">;
+  /** Profile-local standing merge authority toggle; repo .pwragent/FACTORY.md can never grant this. */
+  standingMergeAuthority?: boolean;
+  reviewPolicy?: Partial<FactoryPolicy["review"]> & {
+    /** Human approval seats by assessed risk band. A scalar applies to all bands. */
+    requiredReviewers?: FactorySeatCount | Partial<Record<FactoryRiskBand, FactorySeatCount>>;
+  };
+  riskRouting?: FactoryRiskRouting;
+  linearTeam?: string;
+  preferredBackend?: string;
+}
+
+export interface FactoryRiskRouting {
+  allowGithubApprovedReady?: boolean;
+  allowLowRiskFastPath?: boolean;
+  lowRiskMaxLines?: number;
+  lowRiskMaxFiles?: number;
 }
 
 export interface FactoryPolicy {
+  riskRouting?: FactoryRiskRouting;
+  preferredBackend?: string;
+  policySource?: "local" | "repo" | "default";
   source: FactoryPolicySource;
   autopilot: {
     mode: FactoryAutopilotMode;
@@ -95,6 +138,14 @@ export interface FactoryPolicy {
     linearTeam?: string;
     label: string;
     redMain: boolean;
+    /** Optional repo-declared tracker sources (e.g. ["github", "local"]). */
+    trackers?: Array<"local" | "github" | "linear">;
+    /** Set when `trackers` came from the profile (`config.toml`) or the repo file. */
+    trackersSource?: "profile" | "repo";
+    /** Set when the repo file declared `intake.red_main`. */
+    redMainSource?: "repo";
+    /** Optional additional GitHub issue filter labels. */
+    githubLabels?: string[];
   };
   triage: {
     specNeededThreshold: number;
@@ -114,9 +165,9 @@ export interface FactoryPolicy {
     driftThreshold?: number;
     tier1Provider?: FactoryReviewTier1ProviderPreference;
     /**
-     * `[review] coverage`: whether a settled review still covers a moved head
-     * when the change keeps coverage (`substantial`, the default) or only
-     * the exact reviewed commit (`exact_head`). The operator's Settings value
+     * `review.coverage` in `.pwragent/FACTORY.md`: whether a settled review still
+     * covers a moved head when the change keeps coverage (`substantial`, the default)
+     * or only the exact reviewed commit (`exact_head`). The operator's Settings value
      * can only make this stricter.
      */
     coverage?: FactoryReviewCoverageMode;
@@ -126,6 +177,14 @@ export interface FactoryPolicy {
     alwaysHuman: string[];
     agentApprovalCounts: false;
   };
+  workflow?: {
+    name?: string;
+    steps: FactoryWorkflowStep[];
+  };
+  /** Optional Markdown instructions body below `.pwragent/FACTORY.md` YAML frontmatter. */
+  instructionsMarkdown?: string;
+  /** Optional workflow definitions loaded from `.pwragent/workflows/*.md` on the default branch. */
+  repoWorkflows?: FactoryRepoWorkflowDocument[];
 }
 
 export type FactoryRunRole =
@@ -170,6 +229,13 @@ export type FactoryRunSource =
     runId?: string;
     url?: string;
   };
+
+export function factoryRunMatchesRepository(run: FactoryRun, repository: string, repositoryId: string): boolean {
+  if (run.source.kind === "manual_pr" && !run.source.repositoryId.includes("/") && !repositoryId.includes("/")) {
+    return run.source.repositoryId === repositoryId;
+  }
+  return run.repository.toLowerCase() === repository.toLowerCase();
+}
 
 export type FactoryRunStepKind =
   | "attached_pr"
@@ -399,7 +465,7 @@ export interface FactoryRun {
   source: FactoryRunSource;
   title: string;
   referenceLabel: string;
-  /** Policy frozen from the default branch when the run started. */
+  /** Effective policy at run creation. PR observations refresh the live operator mode. */
   policy: FactoryPolicy;
   stage: FactoryAutopilotStage;
   status: FactoryRunStatus;
@@ -411,6 +477,9 @@ export interface FactoryRun {
   prUrl?: string;
   prDraft?: boolean;
   prFirstParty?: boolean;
+  prFilesIncomplete?: boolean;
+  /** Exact head on which all changed files were observed. Legacy rows acquire this on refresh. */
+  prFilesHeadOid?: string;
   prLifecycle?: "open" | "closed" | "merged";
   mergeableState?: FactoryPrMergeableState;
   headOid?: string;
@@ -485,13 +554,15 @@ export interface FactoryAutopilotProjectSnapshot {
   projectKey: string;
   repository?: string;
   policy: FactoryPolicy;
+  policySource?: "local" | "repo" | "default";
+  repoPolicyFound?: boolean;
   policyWarnings: string[];
   todaySpendUsd: number;
   dailySpendCapUsd: number;
   activeRunCount: number;
   maxConcurrentRuns: number;
   runs: FactoryRun[];
-  /** Live linked-thread metadata keyed by normalized PR URL (lower-cased host/owner/repo/pull/number). */
+  /** Live linked threads for the project repository and its runs, keyed by normalized PR URL. */
   linkedThreadsByPrUrl?: Record<string, FactoryLinkedThreadInfo>;
   observeSummary: FactoryObserveSummary;
   observeEntries: FactoryObserveEntry[];
@@ -504,6 +575,8 @@ export interface FactoryAutopilotSyncPrInput {
   url: string;
   headOid?: string;
   baseOid?: string;
+  mergeCommitOid?: string;
+  filesIncomplete?: boolean;
   draft?: boolean;
   firstParty?: boolean;
   lifecycle?: "open" | "closed" | "merged";
@@ -513,7 +586,14 @@ export interface FactoryAutopilotSyncPrInput {
   reviewDecision?: "approved" | "changes_requested" | "review_required";
 }
 
+export type FactoryAutopilotCommandResult<C extends FactoryAutopilotCommand> =
+  C extends { action: "snapshot" | "update_local_policy" } ? FactoryAutopilotProjectSnapshot
+    : C extends { action: "set_project_tracking" } ? { tracked: boolean }
+    : unknown;
+
 export type FactoryAutopilotCommand =
+  | { action: "update_local_policy"; projectKey: string; patch: FactoryLocalProjectPolicy }
+  | { action: "set_project_tracking"; projectKey: string; tracked: boolean }
   | { action: "snapshot"; projectKey: string; repository?: string }
   | {
     action: "sync_inventory";
@@ -589,6 +669,7 @@ export type FactoryAutopilotCommand =
   }
   | {
     action: "assess_risk";
+    filesIncomplete?: boolean;
     projectKey: string;
     runId: string;
     commitOid: string;

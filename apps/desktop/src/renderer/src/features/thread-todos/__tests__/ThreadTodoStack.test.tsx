@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo, ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
@@ -16,6 +16,7 @@ import { copyTextWithHtml } from "../../../lib/copy-text";
 import { ThreadMetaChips } from "../../navigation/ThreadMetaChips";
 import { ThreadTodoStack } from "../ThreadTodoStack";
 import { TodoDispatchProvider } from "../TodoDispatchProvider";
+import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { ThreadTodosPanel } from "../ThreadTodosPanel";
 import { ThreadTodoCountsContext } from "../useThreadTodos";
 import { resetThreadTodoLaunchesForTests } from "../thread-todo-launches";
@@ -1698,5 +1699,72 @@ describe("ThreadTodosPanel group disclosure", () => {
     );
     expect(screen.getByRole("button", { name: /^Reveal thread,/ }).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByRole("heading", { level: 3, name: "Revealed card" })).toBeTruthy();
+  });
+
+  it("clears merge confirmation when viewerCanMerge flips to false and shows merge train running copy", () => {
+    const prUrl = "https://gitlab.com/acme/orbit/-/merge_requests/42";
+    const card = todo({
+      id: "gl-perm",
+      threadId: "thread-gl",
+      kind: "merge",
+      action: { type: "merge_pull_request", pullRequest: prUrl },
+    });
+    const threadWithPr = (overrides: Partial<PrSummary>): NavigationThreadSummary => ({
+      backend: "codex",
+      threadId: "thread-gl",
+      title: "GitLab MR",
+      prs: [{
+        provider: "gitlab.com",
+        org: "acme",
+        repo: "orbit",
+        number: 42,
+        url: prUrl,
+        baseRefName: "main",
+        state: "passing",
+        checkState: "passing",
+        lifecycleState: "open",
+        reviewState: "ready_for_review",
+        mergeState: "mergeable",
+        ...overrides,
+      }],
+    } as unknown as NavigationThreadSummary);
+
+    const view = createView([card]);
+    const { rerender } = render(
+      <PullRequestLinkProvider threads={[threadWithPr({ viewerCanMerge: true })]}>
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Squash merge" }));
+    expect(screen.getByText(/Squash merge this pull request\?/)).toBeTruthy();
+
+    // Permission drops while confirmation is open: confirmation prompt and buttons disappear.
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ viewerCanMerge: false })]}>
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("No merge permission on this repository")).toBeTruthy();
+    expect(screen.queryByText(/Squash merge this pull request\?/)).toBeNull();
+
+    // Permission returns: stale confirmation does not spring back.
+    rerender(
+      <PullRequestLinkProvider threads={[threadWithPr({ viewerCanMerge: true })]}>
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={view} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.queryByText(/Squash merge this pull request\?/)).toBeNull();
+
+    // Merge train running label says "Adding to merge train…".
+    const runningView = createView([card], { runningIds: new Set([card.id]) });
+    rerender(
+      <PullRequestLinkProvider
+        threads={[threadWithPr({ viewerCanMerge: true, mergeQueue: { kind: "merge_train", state: "not_queued" } })]}
+      >
+        <ThreadTodoStack threadKey="codex:thread-gl" todos={[card]} view={runningView} onStartReview={vi.fn()} />
+      </PullRequestLinkProvider>,
+    );
+    expect(screen.getByText("Adding to merge train…")).toBeTruthy();
   });
 });

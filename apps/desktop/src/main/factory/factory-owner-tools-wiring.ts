@@ -14,13 +14,13 @@ import { getMainLogger } from "../log";
 import type { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
 import { readDecisionProvidersReadiness } from "../openai-decisions/decision-provider-targets";
 import type { OwnerHostServices } from "../owner-host";
-import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
-import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
+import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import type { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import {
   createFactoryAgentToolsHandler,
+  resolveFactoryPrReviewCoverage,
   type FactoryDispatchThreadResult,
 } from "./factory-agent-tools-service";
 import type { FactoryAutopilotLanding } from "./factory-autopilot-landing";
@@ -35,6 +35,7 @@ import {
   createFactoryConditionalMergeCoordinator,
   type ConditionalMergeCoordinator,
 } from "./factory-conditional-merge-coordinator";
+import type { EvaluateFactoryReviewCoverage } from "./factory-review-coverage-runtime";
 
 const log = getMainLogger("pwragent:factory-tools");
 
@@ -47,6 +48,7 @@ export interface WireOwnerFactoryToolsOptions {
   decisionHandler: Pick<OpenAIDecisionsService, "invokeFactoryAssessment">;
   factoryAutopilot?: FactoryAutopilotRuntime;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
+  evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
   recordTerminalPrLifecycle: (prUrl: string, lifecycle: "closed" | "merged") => void;
   ownerSubscriptions: Set<() => void>;
 }
@@ -172,6 +174,77 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     ownerSubscriptions,
   } = options;
 
+  const hasServiceCoverageEvaluator = typeof service.evaluateFactoryReviewCoverage === "function";
+  const usingServiceCoverageEvaluator = !options.evaluateReviewCoverage && hasServiceCoverageEvaluator;
+  const evaluateReviewCoverage: EvaluateFactoryReviewCoverage | undefined = options.evaluateReviewCoverage
+    ?? (hasServiceCoverageEvaluator
+      ? (request) => service.evaluateFactoryReviewCoverage(request)
+      : undefined);
+
+  const PROJECT_DIR_MISS_TTL_MS = 30_000;
+  const projectDirByKey = new Map<string, string>();
+  const projectDirMissAt = new Map<string, number>();
+  let inFlightProjectDirLookup: Promise<void> | undefined;
+  const rememberProjectDir = (projectKey: string, projectPath: string): void => {
+    projectDirMissAt.delete(projectKey);
+    if (projectDirByKey.has(projectKey)) projectDirByKey.delete(projectKey);
+    projectDirByKey.set(projectKey, projectPath);
+    while (projectDirByKey.size > 128) {
+      const oldest = projectDirByKey.keys().next().value;
+      if (oldest === undefined) break;
+      projectDirByKey.delete(oldest);
+    }
+  };
+  const rememberProjectDirMiss = (projectKey: string, at: number): void => {
+    if (projectDirMissAt.has(projectKey)) projectDirMissAt.delete(projectKey);
+    projectDirMissAt.set(projectKey, at);
+    while (projectDirMissAt.size > 128) {
+      const oldest = projectDirMissAt.keys().next().value;
+      if (oldest === undefined) break;
+      projectDirMissAt.delete(oldest);
+    }
+  };
+  const resolveProjectDirForCoverage = async (projectKey: string): Promise<string | undefined> => {
+    const cached = projectDirByKey.get(projectKey);
+    if (cached) return cached;
+    if (usingServiceCoverageEvaluator || !evaluateReviewCoverage) return undefined;
+    const missedAt = projectDirMissAt.get(projectKey);
+    if (missedAt !== undefined && Date.now() - missedAt < PROJECT_DIR_MISS_TTL_MS) return undefined;
+    if (!inFlightProjectDirLookup) {
+      inFlightProjectDirLookup = service.listFactoryProjects()
+        .then((projects) => {
+          for (const project of projects) rememberProjectDir(project.key, project.path);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlightProjectDirLookup = undefined;
+        });
+    }
+    await inFlightProjectDirLookup;
+    const resolved = projectDirByKey.get(projectKey);
+    if (!resolved) rememberProjectDirMiss(projectKey, Date.now());
+    return resolved;
+  };
+
+  const hasLiveReviewForPr = (repository: string, prNumber: number): boolean => {
+    if (typeof registry.reviewsInProgress !== "function") return false;
+    const [owner = "", repo = ""] = repository.split("/");
+    for (const live of registry.reviewsInProgress()) {
+      const named = live.context?.pullRequests?.length
+        ? live.context.pullRequests
+        : live.context?.pullRequest ? [live.context.pullRequest] : [];
+      if (named.some((candidate) =>
+        candidate.provider === "github.com"
+        && candidate.org.toLowerCase() === owner.toLowerCase()
+        && candidate.repo.toLowerCase() === repo.toLowerCase()
+        && candidate.number === prNumber
+      )) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const resolveDecisionAuthority = async () => {
     const readiness = await readDecisionProvidersReadiness(settings);
     const ready = readyDecisionProviders(readiness);
@@ -191,15 +264,24 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     linkedThreads: readonly { threadRef: string; instanceId?: string }[];
   }): ThreadReview[] => {
     try {
-      const store = createThreadReviewStorage();
-      const reviews: ThreadReview[] = [];
-      const seen = new Set<string>();
+      const localThreads: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+      const seenThreads = new Set<string>();
       for (const linked of params.linkedThreads) {
         if (linked.instanceId) continue;
         const parsed = parseThreadUrl(linked.threadRef);
         if (!parsed?.backend || !parsed.threadId) continue;
+        const key = `${parsed.backend}:${parsed.threadId}`;
+        if (seenThreads.has(key)) continue;
+        seenThreads.add(key);
+        localThreads.push({ backend: parsed.backend, threadId: parsed.threadId });
+      }
+      if (localThreads.length === 0) return [];
+      const store = createThreadReviewStorage();
+      const reviews: ThreadReview[] = [];
+      const seen = new Set<string>();
+      for (const thread of localThreads) {
         let count = 0;
-        for (const review of store.iterate({ backend: parsed.backend, threadId: parsed.threadId, status: "all" })) {
+        for (const review of store.iterate({ backend: thread.backend, threadId: thread.threadId, status: "all" })) {
           count += 1;
           if (count > 20) break;
           if (seen.has(review.id)) continue;
@@ -246,14 +328,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         summary: `PR #${params.prNumber} head moved from ${params.headOid.slice(0, 7)} to ${live.headOid?.slice(0, 7) ?? "unknown"} before merge.`,
       };
     }
-    const fetcher = new GithubPrFetcher();
-    const result = await fetcher.mergePullRequest({
-      pullRequest: params.prUrl,
-      method: params.method,
-      expectedHeadSha: params.headOid,
-      assertCanMerge: () => {},
-      checkStackOrder: true,
-    });
+    const result = await mergeFactoryGithubHead(params.prUrl, params.headOid, params.method, () => {});
     if (result.queued) {
       return { merged: false, queued: true, summary: result.summary };
     }
@@ -327,48 +402,57 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             checksHeadOid = selectedHead;
           }
 
-          const linkedThreads = prRow?.localState?.threads ?? [
-            { threadRef: gate.threadRef, ...(gate.threadInstanceId ? { instanceId: gate.threadInstanceId } : {}) },
-          ];
+          const boardThreads = prRow?.localState?.threads ?? [];
+          const gateThreadEntry = {
+            threadRef: gate.threadRef,
+            ...(gate.threadInstanceId ? { instanceId: gate.threadInstanceId } : {}),
+          };
+          const linkedThreads = boardThreads.some((entry) => entry.threadRef === gate.threadRef)
+            ? boardThreads
+            : [...boardThreads, gateThreadEntry];
           const reviews = readThreadReviewsForPr({
             repository: gate.repository,
             prNumber: gate.prNumber,
             linkedThreads,
           });
-          let coversHead = false;
-          let openBlockers = 0;
-          if (headOid) {
-            for (const review of reviews) {
-              if (review.couldNotRun) continue;
-              const rHead = review.context?.headCommit?.toLowerCase();
-              const rFixed = review.fixedThroughCommit?.toLowerCase();
-              if (rHead !== headOid && rFixed !== headOid) continue;
-              const open = Math.max(openFindingCount(review), review.items.filter((i) => i.status === "open").length);
-              openBlockers += open;
-              if (open === 0 && review.status === "handled") coversHead = true;
-            }
-            // Also honor owner-ingested Autopilot review verdicts (`run.review`) from separate reviewer threads.
-            if (run.review.lastReviewedHeadOid?.toLowerCase() === headOid) {
-              openBlockers = Math.max(openBlockers, run.review.openBlockers);
-              if (run.review.settled && run.review.openBlockers === 0) {
-                coversHead = true;
-              }
-            }
-            if (prRowHead === headOid && prRow?.localState?.managedReview) {
-              if (prRow.localState.managedReview === "open_findings") {
-                openBlockers = Math.max(openBlockers, prRow.localState.openReviewFindings ?? 1);
-              } else if (prRow.localState.managedReview === "settled" && (prRow.localState.openReviewFindings ?? 0) === 0) {
-                coversHead = true;
-              }
-            }
-            if (live?.humanApprovals.some((a) => a.commitOid.toLowerCase() === headOid)) {
-              coversHead = true;
-            }
-          }
+          const turnDone = gate.status === "waiting_review_and_ci" || turnOutcomeOverride === "completed";
+          const liveReviewRunning = prRow?.localState?.managedReview === "running"
+            || hasLiveReviewForPr(gate.repository, gate.prNumber);
+          const agentRunning = !turnDone || Boolean(prRow?.localState?.agentRunning);
+          const baseOid = (live?.baseOid ?? prRow?.revision?.baseOid ?? selectedEvidence?.revision?.baseOid)?.toLowerCase();
+          const projectDir = await resolveProjectDirForCoverage(gate.projectKey);
+          const coverageResolution = await resolveFactoryPrReviewCoverage({
+            repository: gate.repository,
+            prNumber: gate.prNumber,
+            projectKey: gate.projectKey,
+            ...(projectDir ? { projectDir } : {}),
+            currentHeadSha: headOid,
+            baseSha: baseOid,
+            reviews,
+            run,
+            githubApprovals: (live?.humanApprovals ?? []).map((approval) => ({
+              state: "APPROVED",
+              commitOid: approval.commitOid,
+            })),
+            linkedThreads,
+            agentRunning: agentRunning || liveReviewRunning,
+            liveReviewRunning,
+            boardLocalState: prRow?.localState
+              ? {
+                  headOid: prRowHead,
+                  managedReview: prRow.localState.managedReview,
+                  openReviewFindings: prRow.localState.openReviewFindings,
+                  reviewCoverage: prRow.localState.reviewCoverage,
+                }
+              : undefined,
+            waitForModel: true,
+            evaluateReviewCoverage,
+          });
+          const coversHead = !liveReviewRunning && coverageResolution.coversCurrentHead;
+          const openBlockers = coverageResolution.openBlockers;
 
           const lifecycle = live?.lifecycle ?? prRow?.lifecycle ?? selectedEvidence?.pullRequest.lifecycle;
           const draft = live?.draft ?? prRow?.draft ?? selectedEvidence?.pullRequest.draft;
-          const turnDone = gate.status === "waiting_review_and_ci" || turnOutcomeOverride === "completed";
           const checksReadyForAssessment = Boolean(headOid) && checksHeadOid === headOid && checksState === "passed";
           const readyForRiskAssessment =
             turnDone
@@ -460,6 +544,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             reviewDecision: live?.reviewDecision ?? prRow?.activity?.review,
             independentReviewCoversHead: coversHead,
             openReviewBlockers: openBlockers,
+            liveReviewRunning,
+            agentRunning: !liveReviewRunning && agentRunning,
             changedFiles,
             assessmentImpact,
             riskBand: risk.range.bands[1],
@@ -467,7 +553,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           };
         },
         triggerIndependentReview: async (gate) => {
-          if (!isAppServerBackendKind(gate.threadBackend)) return;
+          if (!isAppServerBackendKind(gate.threadBackend)) return false;
+          if (hasLiveReviewForPr(gate.repository, gate.prNumber)) {
+            return false;
+          }
           if (gate.threadInstanceId) {
             await federationRuntime
               .remoteBackend({ scope: "remote", instanceId: gate.threadInstanceId })
@@ -476,13 +565,14 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
                 threadId: gate.threadId,
                 target: { type: "pullRequest", url: gate.prUrl },
               });
-            return;
+            return true;
           }
           await registry.submitReview({
             backend: gate.threadBackend,
             threadId: gate.threadId,
             target: { type: "pullRequest", url: gate.prUrl },
           });
+          return true;
         },
         mergePullRequest,
         raiseDecisionTodo: async ({ gate, violationKind, reason, targetHeadOid }) => {
@@ -534,7 +624,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   }
 
   const factoryHandler = createFactoryAgentToolsHandler({
-    listProjects: () => service.listFactoryProjects(),
+    listProjects: async () => {
+      const projects = await service.listFactoryProjects();
+      for (const project of projects) rememberProjectDir(project.key, project.path);
+      return projects;
+    },
     readProject: (request) => service.readFactoryProject(request),
     readFocus: () => host.factory?.readFocus() ?? host.starMap.readFocus(),
     sendUiCommand: (command) => host.factory ? host.factory.sendCommand(command) : Promise.resolve(undefined),
@@ -572,6 +666,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       return parseGithubCompareForStaleness(raw);
     },
     readThreadReviewsForPr,
+    hasLiveReviewForPr: ({ repository, prNumber }) => hasLiveReviewForPr(repository, prNumber),
+    evaluateReviewCoverage,
     resolveDecisionAuthority,
     invokeFactoryAssessment: (caller, authority, input) =>
       decisionHandler.invokeFactoryAssessment(

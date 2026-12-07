@@ -221,7 +221,7 @@ export function createFederationAgentToolsHandler(
           request.args.sourceInstanceId,
         );
         const ref = {
-          backend: "codex", threadId: result.threadId,
+          backend: result.backend, threadId: result.threadId,
           ...(result.instanceId !== runtime().localFederationInstanceId() ? { instanceId: result.instanceId } : {}),
         } as const;
         return ok({ ...result, threadLink: buildThreadMarkdownLink({ ...ref, title: "Transferred thread" }) });

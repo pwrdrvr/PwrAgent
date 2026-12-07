@@ -509,3 +509,216 @@ it("applies a GitLab write's Retry-After to queued writes and later reads", asyn
     clock.mockRestore();
   }
 });
+
+describe("GitLab merge permissions, cached project methods, and MR merging", () => {
+  it("reads viewerCanMerge from REST and GraphQL, and caches squash_option per project with zero extra requests", async () => {
+    const projectPath = `${ref.owner}/${ref.repo}`;
+    const projectEndpoint = `projects/${encodeURIComponent(projectPath)}`;
+    const calls: string[] = [];
+    const fetcher = new GitLabPrFetcher({
+      discover: async () => discovery,
+      run: async (_command, args) => {
+        const endpoint = args.at(-1)!;
+        calls.push(endpoint);
+        if (endpoint === projectEndpoint) {
+          return JSON.stringify({ merge_trains_enabled: false, squash_option: "always" });
+        }
+        if (endpoint === "graphql") {
+          const query = args.find((arg) => arg.startsWith("query="))!;
+          expect(query).toContain("userPermissions { canMerge }");
+          return JSON.stringify({
+            data: {
+              project: {
+                mergeRequests: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      iid: "17", webUrl: mr.web_url, state: "opened", title: "MR 17",
+                      draft: false, sourceBranch: "feat-17", targetBranch: "main",
+                      diffHeadSha: "head-17", detailedMergeStatus: "mergeable", conflicts: false,
+                      createdAt: "2026-11-27T12:00:00Z", mergedAt: null, closedAt: null,
+                      userPermissions: { canMerge: false },
+                      headPipeline: { status: "success", sha: "head-17", ref: "feat-17", path: null, project: { id: "gid://gitlab/Project/1" } },
+                    },
+                    {
+                      iid: "18", webUrl: mr.web_url.replace("/17", "/18"), state: "opened", title: "MR 18",
+                      draft: false, sourceBranch: "feat-18", targetBranch: "main",
+                      diffHeadSha: "head-18", detailedMergeStatus: "mergeable", conflicts: false,
+                      createdAt: "2026-11-27T12:00:00Z", mergedAt: null, closedAt: null,
+                      userPermissions: { canMerge: true },
+                      headPipeline: { status: "success", sha: "head-18", ref: "feat-18", path: null, project: { id: "gid://gitlab/Project/1" } },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        if (endpoint === `${projectEndpoint}/merge_requests/17`) {
+          return JSON.stringify({ ...mr, user: { can_merge: false } });
+        }
+        throw new Error(`Unexpected GitLab request: ${endpoint}`);
+      },
+    });
+
+    const polled = await fetcher.pollProject(
+      [ref, { ...ref, number: 18 }],
+      { takeFirstRequestToken: () => true, defer: vi.fn() },
+    );
+    expect(polled.map((pr) => ({ number: pr.number, viewerCanMerge: pr.viewerCanMerge, allowedMergeMethods: pr.allowedMergeMethods }))).toEqual([
+      { number: 17, viewerCanMerge: false, allowedMergeMethods: ["squash"] },
+      { number: 18, viewerCanMerge: true, allowedMergeMethods: ["squash"] },
+    ]);
+
+    const fetched = await fetcher.fetchByRef(ref);
+    expect(fetched.viewerCanMerge).toBe(false);
+    expect(fetched.allowedMergeMethods).toEqual(["squash"]);
+    // The project metadata endpoint ran once across both polled MRs and the REST fetch.
+    expect(calls.filter((endpoint) => endpoint === projectEndpoint)).toHaveLength(1);
+    expect(parseGitLabMr(mr)).not.toHaveProperty("viewerCanMerge");
+  });
+
+  it("merges a GitLab MR directly, refuses rebase and non-writable MRs, and enqueues onto merge trains", async () => {
+    const projectPath = `${ref.owner}/${ref.repo}`;
+    const projectEndpoint = `projects/${encodeURIComponent(projectPath)}`;
+    let mergeTrains = false;
+    let canMerge = true;
+    let pipelineStatus = "success";
+    let trainCar: unknown = null;
+    const writes: Array<{ method: string; endpoint: string }> = [];
+    const fetcher = new GitLabPrFetcher({
+      discover: async () => discovery,
+      run: async (_command, args) => {
+        const endpoint = args.at(-1)!;
+        const method = args[args.indexOf("--method") + 1]!;
+        if (method === "PUT" || method === "POST") {
+          writes.push({ method, endpoint });
+          if (endpoint.endsWith("/merge")) {
+            return `HTTP/1.1 200 OK\r\n\r\n${JSON.stringify({ state: "merged", web_url: mr.web_url })}`;
+          }
+          return `HTTP/1.1 201 Created\r\n\r\n{}`;
+        }
+        if (endpoint === projectEndpoint) {
+          return JSON.stringify({ merge_trains_enabled: mergeTrains });
+        }
+        if (endpoint === `${projectEndpoint}/merge_requests/17`) {
+          return JSON.stringify({
+            ...mr,
+            user: { can_merge: canMerge },
+            head_pipeline: { status: pipelineStatus, sha: mr.sha },
+          });
+        }
+        if (endpoint === `${projectEndpoint}/merge_trains/merge_requests/17`) {
+          if (!trainCar) return "HTTP/1.1 404 Not Found\r\n\r\n{}";
+          return JSON.stringify(trainCar);
+        }
+        throw new Error(`Unexpected GitLab request: ${method} ${endpoint}`);
+      },
+    });
+
+    await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
+      .resolves.toEqual({ mergedUrl: mr.web_url, summary: "Squash-merged !17" });
+    expect(writes).toEqual([{ method: "PUT", endpoint: `${projectEndpoint}/merge_requests/17/merge` }]);
+
+    await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "rebase" }))
+      .rejects.toThrow(/Use merge or squash/);
+
+    canMerge = false;
+    await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
+      .rejects.toThrow(/do not have permission to merge !17/);
+
+    // Merge train project: enqueues directly when pipeline passed, or arms auto-merge while running.
+    canMerge = true;
+    mergeTrains = true;
+    fetcher.invalidate();
+    await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
+      .resolves.toEqual({ queued: true, summary: "Added !17 to the merge train" });
+
+    pipelineStatus = "running";
+    await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
+      .resolves.toEqual({
+        queued: true,
+        summary: "Auto-merge on for !17: GitLab adds it to the merge train when its pipeline passes",
+      });
+
+    trainCar = { status: "merging" };
+    await expect(fetcher.mergeMergeRequest({ pullRequest: mr.web_url, method: "squash" }))
+      .resolves.toMatchObject({ queued: true, summary: expect.stringContaining("already on the merge train") });
+  });
+
+  it("accepts trailing web tab subpaths, follows redirected project paths, and enforces deadline aborts", async () => {
+    const oldProject = "old/group/project";
+    const newProject = "renamed/group/project";
+    const oldPrefix = `projects/${encodeURIComponent(oldProject)}`;
+    const newPrefix = `projects/${encodeURIComponent(newProject)}`;
+    const newUrl = `https://gitlab.com/${newProject}/-/merge_requests/17`;
+    const calls: Array<{ method: string; endpoint: string }> = [];
+    const fetcher = new GitLabPrFetcher({
+      discover: async () => discovery,
+      run: async (_command, args) => {
+        const endpoint = args.at(-1)!;
+        const method = args[args.indexOf("--method") + 1]!;
+        calls.push({ method, endpoint });
+        if (endpoint === `${oldPrefix}/merge_requests/17`) {
+          return JSON.stringify({ ...mr, web_url: newUrl, target_branch: "main", user: { can_merge: true } });
+        }
+        if (endpoint === newPrefix) {
+          return JSON.stringify({ merge_trains_enabled: false });
+        }
+        if (endpoint.startsWith(`${newPrefix}/merge_requests?`)) {
+          return JSON.stringify([]);
+        }
+        if (method === "PUT" && endpoint === `${newPrefix}/merge_requests/17/merge`) {
+          return `HTTP/1.1 200 OK\r\n\r\n${JSON.stringify({ state: "merged", web_url: newUrl })}`;
+        }
+        throw new Error(`Unexpected GitLab request: ${method} ${endpoint}`);
+      },
+    });
+
+    // Trailing /diffs tab subpath is accepted, and redirected web_url routes writes to the new project.
+    await expect(fetcher.mergeMergeRequest({
+      pullRequest: `https://gitlab.com/${oldProject}/-/merge_requests/17/diffs`,
+      method: "merge",
+      checkStackOrder: true,
+    })).resolves.toEqual({ mergedUrl: newUrl, summary: "Merged !17" });
+    expect(calls.some((call) => call.endpoint === newPrefix)).toBe(true);
+    expect(calls.some((call) => call.method === "PUT" && call.endpoint === `${newPrefix}/merge_requests/17/merge`)).toBe(true);
+    expect(calls.some((call) => call.method === "PUT" && call.endpoint.startsWith(oldPrefix))).toBe(false);
+
+    // Non-HTTPS and credential-bearing URLs are still rejected.
+    await expect(fetcher.mergeMergeRequest({
+      pullRequest: `http://gitlab.com/${oldProject}/-/merge_requests/17/diffs`,
+      method: "merge",
+    })).rejects.toThrow(/Could not identify the GitLab merge request/);
+    await expect(fetcher.mergeMergeRequest({
+      pullRequest: `https://user:pass@gitlab.com/${oldProject}/-/merge_requests/17/diffs`,
+      method: "merge",
+    })).rejects.toThrow(/Could not identify the GitLab merge request/);
+
+    // Deadline abort stops a slow project settings read without poisoning the shared cache.
+    const slowProject = Promise.withResolvers<string>();
+    let projectReads = 0;
+    const deadlineFetcher = new GitLabPrFetcher({
+      discover: async () => discovery,
+      run: async (_command, args) => {
+        const endpoint = args.at(-1)!;
+        if (endpoint === `${newPrefix}/merge_requests/17`) {
+          return JSON.stringify({ ...mr, web_url: newUrl, user: { can_merge: true } });
+        }
+        if (endpoint === newPrefix) {
+          projectReads += 1;
+          return await slowProject.promise;
+        }
+        throw new Error(`Unexpected request: ${endpoint}`);
+      },
+    });
+    await expect(deadlineFetcher.mergeMergeRequest({
+      pullRequest: newUrl,
+      method: "squash",
+      deadlineAt: Date.now() + 25,
+    })).rejects.toMatchObject({ code: "timed_out" });
+    slowProject.resolve(JSON.stringify({ merge_trains_enabled: true }));
+    await expect(deadlineFetcher.mergeTrainsEnabled("gitlab.com", newProject)).resolves.toBe(true);
+    expect(projectReads).toBe(1);
+  });
+});

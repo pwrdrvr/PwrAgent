@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
   AppServerReadThreadResponse,
@@ -75,6 +75,31 @@ it("forwards exact group IDs and retains the base row's timestamps and completed
   expect(resolved).toEqual({ ...entry, details: returned.details, detailsRef: undefined });
 });
 
+it("reads the finished sibling on reopen when the owner revises a cached activity", async () => {
+  const { useTranscriptActivityDetails } = await import("../../../lib/useTranscriptActivityDetails");
+  const entry = activity();
+  entry.detailsRef!.itemIds = ["command", "sibling"];
+  const updated = { ...entry, detailsRef: { ...entry.detailsRef!, revision: "sibling-finished" } };
+  const response = (status: "in_progress" | "completed") => {
+    const result = full();
+    const group = result.replay.entries[0] as AppServerThreadActivityEntry;
+    group.details.push({ id: "sibling", kind: "command", label: "Second command", status,
+      command: { displayCommand: "second", output: status === "completed" ? "Final output" : undefined } });
+    return result;
+  };
+  const readThread = vi.fn().mockResolvedValueOnce(response("in_progress")).mockResolvedValueOnce(response("completed"));
+  const { result, rerender } = renderHook(
+    (props) => useTranscriptActivityDetails({ ...props, desktopApi: { readThread } }),
+    { initialProps: { entry, expanded: true } },
+  );
+  await waitFor(() => expect(result.current.entry.details[1]?.status).toBe("in_progress"));
+  rerender({ entry: updated, expanded: false });
+  expect(readThread).toHaveBeenCalledTimes(1);
+  rerender({ entry: updated, expanded: true });
+  await waitFor(() => expect(result.current.entry.details[1]?.command?.output).toBe("Final output"));
+  expect(readThread).toHaveBeenCalledTimes(2);
+});
+
 it("copies the existing activity summary without fetching hidden details", async () => {
   const readThread = vi.fn(async () => full());
   const copyText = vi.fn(async () => undefined);
@@ -126,6 +151,39 @@ it("waits for sustained pointer or focus intent and reuses a prefetched activity
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Ran build" })));
     expect(screen.getByText("Complete build output")).toBeVisible();
     expect(readThread).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows a retry instead of an empty result when a previously omitted command body is missing", async () => {
+  const entry = activity();
+  entry.details[0].command!.outputDeferred = true;
+  const incomplete = full();
+  const row = incomplete.replay.entries[0] as AppServerThreadActivityEntry;
+  row.details[0].command!.output = "";
+  const readThread = vi.fn().mockResolvedValueOnce(incomplete).mockResolvedValue(full());
+  render(<TranscriptActivity entry={entry} expanded desktopApi={{ readThread }} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Saved command output is unavailable");
+  expect(screen.queryByText("No output captured.")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Complete build output")).toBeVisible();
+});
+
+it("waits for expansion before reading native command output even after sustained focus", async () => {
+  vi.useFakeTimers();
+  try {
+    const entry = activity();
+    entry.details[0].command!.outputDeferred = true;
+    const readThread = vi.fn(async () => full());
+    render(<TranscriptActivity entry={entry} desktopApi={{ readThread }} />);
+    const toggle = screen.getByRole("button", { name: "Ran build" });
+    fireEvent.focus(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(readThread).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(toggle));
+    expect(readThread).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Complete build output")).toBeVisible();
   } finally {
     vi.useRealTimers();
   }

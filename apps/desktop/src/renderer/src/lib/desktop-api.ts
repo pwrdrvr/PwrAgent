@@ -1,3 +1,10 @@
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
+import type {
+  FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
+  FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+} from "@pwragent/shared/factory-proof";
 import type {
   UndoThreadPlacementRequest,
   UndoThreadPlacementResponse,
@@ -11,9 +18,20 @@ import type {
   SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
-import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
+import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryListProjectSkillsRequestPayload,
+  FactoryLocalItem,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryProjectSkillsResponse,
+  FactoryReadLocalItemsRequest,
+  FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
 import type { AgentPreset, ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import type { DecisionModelListing, DecisionProviderId, DecisionProvidersReadiness } from "@pwragent/shared/decision-models";
@@ -23,6 +41,10 @@ import type {
   RunWorktreeReflinkRequest,
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
+import type {
+  ReadProjectForgeLinksRequest,
+  ReadProjectForgeLinksResponse,
+} from "@pwragent/shared/contracts/project-forge-links";
 import type {
   CommitAndPushThreadRequest,
   CommitAndPushThreadResponse,
@@ -102,6 +124,8 @@ import type {
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -153,6 +177,10 @@ import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
   RetryThreadHandoffNowRequest,
+  StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
+  ThreadEvacuationIdRequest,
+  ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import type {
@@ -259,6 +287,9 @@ import type {
   LatestCodexConfigWarningResponse,
   ListCodexMcpServersRequest,
   ListCodexMcpServersResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   ReloadCodexMcpServersResponse,
@@ -291,6 +322,7 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
   OpenTranscriptPdfRequest,
@@ -365,6 +397,10 @@ import type {
   AuthorizeMcpConnectionRequest,
   CancelMcpConnectionAuthorizationRequest,
   AuthorizeMcpConnectionResponse,
+  SubmitMcpAuthorizationCallbackRequest,
+  SubmitMcpAuthorizationCallbackResponse,
+  ResolveMcpConnectionIconsRequest,
+  ResolveMcpConnectionIconsResponse,
   CreateMcpConnectionRequest,
   CreateMcpConnectionResponse,
   UpdateMcpConnectionRequest,
@@ -926,6 +962,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   authorizeMcpConnection?: (
     request: AuthorizeMcpConnectionRequest,
   ) => Promise<AuthorizeMcpConnectionResponse>;
+  submitMcpAuthorizationCallback?: (
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ) => Promise<SubmitMcpAuthorizationCallbackResponse>;
   cancelMcpConnectionAuthorization?: (
     request: CancelMcpConnectionAuthorizationRequest,
   ) => Promise<MutateMcpConnectionResponse>;
@@ -941,6 +980,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   probeMcpConnection?: (
     request: ProbeMcpConnectionRequest,
   ) => Promise<ProbeMcpConnectionResponse>;
+  resolveMcpConnectionIcons?: (
+    request?: ResolveMcpConnectionIconsRequest,
+  ) => Promise<ResolveMcpConnectionIconsResponse>;
   /** Start a local command once, read its tools, and stop it. Saves nothing. */
   testMcpStdioConnection?: (
     request: TestMcpStdioConnectionRequest,
@@ -1222,9 +1264,24 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   cancelThreadHandoff?: (request: CancelThreadHandoffRequest) => Promise<void>;
   /** Asks a handoff held by a dropped connection to reconnect now. */
   retryThreadHandoffNow?: (request: RetryThreadHandoffNowRequest) => Promise<void>;
+  /** Stops the source turn a send waits on, and sends a transcript digest instead. */
+  stopThreadHandoffWait?: (request: StopThreadHandoffWaitRequest) => Promise<void>;
   /** Progress of handoffs this window started. Returns an unsubscribe. */
   onThreadHandoffProgress?: (
     callback: (progress: ThreadHandoffProgress) => void,
+  ) => () => void;
+  /** Starts Move Work to Another Machine. Refused while one is running. */
+  startThreadEvacuation?: (request: StartThreadEvacuationRequest) => Promise<ThreadEvacuationSnapshot>;
+  /** Stops what has not reached the receiver. Moved threads stay moved. */
+  cancelThreadEvacuation?: (request: ThreadEvacuationIdRequest) => Promise<void>;
+  retryFailedThreadEvacuation?: (request: ThreadEvacuationIdRequest) => Promise<ThreadEvacuationSnapshot>;
+  /** The current or last run, or null. */
+  readThreadEvacuation?: () => Promise<ThreadEvacuationSnapshot | null>;
+  /** Every change to a run. Returns an unsubscribe. */
+  onThreadEvacuationUpdated?: (callback: (snapshot: ThreadEvacuationSnapshot) => void) => () => void;
+  /** Main asks this window to open Move Work to Another Machine (quit dialog, app menu). */
+  onOpenEvacuation?: (
+    callback: (request: { quitWhenDone?: boolean; targetInstanceId?: string }) => void,
   ) => () => void;
   /**
    * Copy a file from this machine to the owner of a remote thread, for a
@@ -1507,6 +1564,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   compactThread?: (
     request: CompactThreadRequest
   ) => Promise<CompactThreadResponse>;
+  readMcpApp?: (request: ReadMcpAppRequest) => Promise<ReadMcpAppResponse>;
+  callMcpAppTool?: (request: CallMcpAppToolRequest) => Promise<unknown>;
   listThreadMcpServers?: (
     request: ListThreadMcpServersRequest,
   ) => Promise<ListThreadMcpServersResponse>;
@@ -1561,6 +1620,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   resolveThreadTodo?: (
     request: ResolveThreadTodoRequest,
   ) => Promise<ThreadTodoMutationResponse>;
+  resolveThreadTodosBatch?: (
+    request: ResolveThreadTodoBatchRequest,
+  ) => Promise<ResolveThreadTodoBatchResponse>;
   /** Merge or start-thread; start_review runs through the composer instead. */
   runThreadTodoAction?: (
     request: RunThreadTodoActionRequest,
@@ -1618,8 +1680,20 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
   openFactoryWindow?: () => Promise<void>;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
+  mergeFactoryPullRequest?: (request: FactoryMergeRequest) => Promise<FactoryMergeResult>;
+  listFactoryQueueSnoozes?: () => Promise<FactoryQueueSnoozeRecord[]>;
+  snoozeFactoryPullRequest?: (request: FactoryQueueSnoozeRequest) => Promise<FactoryQueueSnoozeRecord>;
+  unsnoozeFactoryPullRequest?: (request: FactoryQueueUnsnoozeRequest) => Promise<{ removed: boolean }>;
+  markFactoryPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
+  readFactoryProjectsBatch?: (request: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
-  factoryAutopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
+  readFactoryLocalItems?: (request: FactoryReadLocalItemsRequest) => Promise<FactoryLocalItem[]>;
+  advanceFactoryLocalStep?: (request: FactoryAdvanceLocalStepRequestPayload) => Promise<FactoryAdvanceLocalStepResultPayload>;
+  openFactoryLocalPullRequest?: (request: FactoryOpenLocalPrRequestPayload) => Promise<FactoryOpenLocalPrResultPayload>;
+  listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
+  readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
+  saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
+  factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   openFactoryThread?: (reference: string) => Promise<void>;
   onFactoryUiCommand?: (
@@ -2240,6 +2314,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readWorktreeImage?: (
     request: ReadWorktreeImageRequest
   ) => Promise<ReadWorktreeImageResponse>;
+  /** A local project's forge pages: its repository and, for a fork, its upstream. */
+  readProjectForgeLinks?: (
+    request: ReadProjectForgeLinksRequest
+  ) => Promise<ReadProjectForgeLinksResponse>;
   /** What the selected Git's `git worktree reflink` offers, for one worktree. */
   readWorktreeReflinkCapabilities?: (
     request: ReadWorktreeReflinkCapabilitiesRequest
@@ -2319,6 +2397,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   renderComposerPdfPreview?: (
     request: RenderComposerPdfPreviewRequest,
   ) => Promise<RenderComposerPdfPreviewResponse>;
+  readTranscriptAudio?: (request: ReadTranscriptAudioRequest) => Promise<string>;
   /** Render page one of a PDF the owner retained when it was sent. */
   renderTranscriptPdfCover?: (
     request: RenderTranscriptPdfCoverRequest,
@@ -2374,6 +2453,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     detail?: Record<string, unknown>,
   ) => void;
   reportRendererError?: (report: RendererErrorReport) => Promise<void>;
+  onAgentEventFrame?: (callback: (frame: PlanStreamFrame) => void) => () => void;
   onAgentEvent?: (callback: (event: AgentEvent) => void) => () => void;
   onPrAutoDispatchBudgetChanged?: (
     callback: (status: PrAutoDispatchBudgetStatus) => void,
@@ -2654,10 +2734,14 @@ const filledDesktopApis = new WeakMap<DesktopApi, DesktopApi>();
  * this window gets rows already filled in from that block. The filled rows
  * share the block's values, so they cost the window no copies.
  */
-function withFilledNavigationPages(api: DesktopApi): DesktopApi {
+function withExpandedTransportData(api: DesktopApi): DesktopApi {
   let filled = filledDesktopApis.get(api);
   if (!filled) {
+    // Expand plan changes after the context bridge and share the result across window listeners.
+    const subscribeFrames = api.onAgentEventFrame;
+    const subscribeEvents = subscribeFrames && subscribeToDecodedAgentEvents(subscribeFrames);
     const member = (key: string | symbol): unknown => {
+      if (key === "onAgentEvent" && subscribeEvents) return subscribeEvents;
       const value: unknown = Reflect.get(api, key);
       return key === "getNavigationQueryPage" && typeof value === "function"
         ? filledNavigationRead(value as NavigationPageRead) : value;
@@ -2703,7 +2787,7 @@ function filledNavigationRead(read: NavigationPageRead): NavigationPageRead {
 
 export function getDesktopApi(): DesktopApi | undefined {
   const api = (window as Window & { pwragent?: DesktopApi }).pwragent;
-  return api && withFilledNavigationPages(api);
+  return api && withExpandedTransportData(api);
 }
 
 export function useDesktopApi(): DesktopApi | undefined {

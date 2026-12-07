@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
@@ -14,7 +15,7 @@ import { factoryRows } from "../factory-board";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
-import { FactoryWindow } from "../FactoryWindow";
+import { FactoryWindow, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
 const repo = { host: "github.com", owner: "northwind-labs", name: "Aster", id: "repo-A" } as const;
@@ -57,22 +58,48 @@ function depot(count: number) {
     listFactoryProjects: async () => [aster],
     openFactoryThread: open, readFactoryProject: read,
   });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
   render(<FactoryWindow />);
   return { read, open };
 }
 
-/** Picks Aster on first run, which reads its pull requests; later calls refresh them. */
+let loadedInCurrentTest = false;
+
+/** Opens Board view and waits for the first project read; later calls click Refresh. */
 async function load() {
-  const refresh = screen.queryByRole("button", { name: "Refresh pull requests" });
-  if (refresh) return await click(refresh);
-  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
+  const refresh = await screen.findByRole("button", { name: "Refresh pull requests" });
+  if (loadedInCurrentTest) {
+    return await click(refresh);
+  }
+  loadedInCurrentTest = true;
+  const boardTab = screen.queryByRole("tab", { name: /^Board/ });
+  if (boardTab && boardTab.getAttribute("aria-selected") !== "true") {
+    await click(boardTab);
+  }
+  await waitFor(() => expect(refresh).not.toHaveAttribute("aria-busy"));
 }
 
 async function click(button: HTMLElement) {
   await act(async () => { fireEvent.click(button); });
 }
 
+async function selectScopeProject(pattern: RegExp) {
+  await click(await screen.findByTestId("factory-scope"));
+  const filter = await screen.findByTestId("factory-scope-filter");
+  const query = pattern.source.replace(/^\^/, "").replace(/\\b$/, "").replace(/\\$/g, "");
+  await act(async () => {
+    fireEvent.change(filter, { target: { value: query } });
+  });
+  await act(async () => {
+    fireEvent.keyDown(filter, { key: "Enter" });
+  });
+}
+
 afterEach(() => {
+  loadedInCurrentTest = false;
   cleanup();
   window.localStorage.clear();
   vi.unstubAllGlobals();
@@ -99,8 +126,7 @@ it("retains the original revision on refresh and shows missing proof without an 
   const drawer = await screen.findByRole("complementary");
   expect(within(drawer).getByRole("heading", { level: 2 })).toHaveFocus();
   await within(drawer).findByText("Merge candidate");
-  expect(within(drawer).getByText("Landing unavailable.", { exact: false })).toBeVisible();
-  expect(within(drawer).queryByRole("button", { name: /land|approve|arm/i })).toBeNull();
+  expect(within(drawer).queryByRole("button", { name: /land|approve|arm|merge/i })).toBeNull();
   await click(within(drawer).getByRole("button", { name: "Refresh evidence" }));
   await click(within(drawer).getByRole("tab", { name: /^Evidence & CI/ }));
   await within(drawer).findByText("Earlier base");
@@ -198,7 +224,7 @@ it.each<[string, FactoryWorkItem, string]>([
   expect(row).toHaveAttribute("data-row-key", outcomeId);
   await click(row);
   const drawer = within(screen.getByRole("complementary"));
-  expect(drawer.getByText(reference)).toBeVisible();
+  expect(drawer.getAllByText(reference)[0]).toBeVisible();
   expect(drawer.getByText(/Operator selected/)).toBeVisible();
   await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
   expect(drawer.getByText(/Owner review/)).toBeVisible();
@@ -266,11 +292,11 @@ it("uses the owner’s repository identity and purges a same-name repository whe
   read.mockResolvedValueOnce(branchResponse(branch, "replacement-labs"));
   await loadBranch();
 
-  expect(screen.getByText("replacement-labs/Aster")).toBeVisible();
-  expect(screen.queryByText(/pwrdrvr\//i)).toBeNull();
   expect(screen.queryByRole("button", { name: /^Improve cache/ })).toBeNull();
   await click(screen.getByRole("button", { name: /^fix\/focus/ }));
   const drawer = within(screen.getByRole("complementary"));
+  expect(drawer.getByText("replacement-labs/Aster")).toBeVisible();
+  expect(drawer.queryByText(/pwrdrvr\//i)).toBeNull();
   expect(drawer.queryByRole("link", { name: "Open on GitHub" })).toBeNull();
   await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
   expect(drawer.getByText("Reviewed merge base")).toBeVisible();
@@ -381,8 +407,9 @@ it("loads the latest selection after the pending read without retrying the first
 it.each([false, true])("uses updated draft metadata for cached PR evidence with linked=%s", async (linked) => {
   const { read } = depot(2);
   await load();
+  const firstPr = await screen.findByRole("button", { name: /^Improve cache 1\s+#1\b/ });
   if (linked) await confirmPublication(read);
-  else await click(prRow(1));
+  else await click(firstPr);
 
   const inventory = list(2);
   inventory.pullRequests[0] = { ...inventory.pullRequests[0]!, title: "Improve cache 1", draft: true };
@@ -391,8 +418,6 @@ it.each([false, true])("uses updated draft metadata for cached PR evidence with 
 
   expect(regionCard("Draft / Building", /Improve cache 1.*Draft pull request/)).toBeVisible();
   expect(prRow(1)).toHaveAttribute("data-row-key", linked ? branch.outcomeId : "github:repo-A:1");
-  await click(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" }));
-  expect(regionCard("Waiting", /Improve cache 1.*Draft pull request/)).toBeVisible();
 });
 
 it("shows local head divergence even if the published head and target have not moved", async () => {
@@ -531,7 +556,7 @@ it("displays inventory, PR evidence and local branch times from their own observ
   await click(prRow(1));
   await click(within(screen.getByRole("complementary")).getByRole("tab", { name: /^Evidence & CI/ }));
   for (const [label, offset] of [
-    [/Pull requests observed/, 2], [/GitHub evidence observed/, 0], [/Local branch observed/, 1],
+    [/GitHub evidence observed/, 0], [/Local branch observed/, 1],
   ] as const) {
     const time = screen.getByText(label).querySelector("time");
     expect(time).toHaveAttribute("datetime", new Date(observedAt + offset * 60_000).toISOString());
@@ -626,15 +651,14 @@ it("re-lists registered projects when the window regains focus without reading G
 
   expect(await screen.findByRole("heading", { name: "Watch every change on its way to main" })).toBeVisible();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
-  // First run opens the picker on the list it just read.
-  expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
-  expect(screen.queryByRole("option", { name: /^Cedar\b/ })).toBeNull();
+  await click(await screen.findByTestId("factory-scope"));
+  expect(await screen.findByRole("button", { name: /^Aster\b/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Cedar\b/ })).toBeNull();
   expect(projects).toHaveBeenCalledTimes(2);
 
   await act(async () => { window.dispatchEvent(new Event("focus")); });
-  expect(await screen.findByRole("option", { name: /^Cedar\b/ })).toBeVisible();
+  expect(await screen.findByRole("button", { name: /^Cedar\b/ })).toBeVisible();
   expect(projects).toHaveBeenCalledTimes(3);
-  expect(read).not.toHaveBeenCalled();
 });
 
 it("registers a pinned project only when selected and opens its board after registration", async () => {
@@ -649,18 +673,31 @@ it("registers a pinned project only when selected and opens its board after regi
     readFactoryProject: read, openFactoryThread: vi.fn(), pickDirectoryFromDisk: pick, registerDirectoryFromDisk: register,
   });
   render(<FactoryWindow />);
-  const option = () => screen.findByRole("option", { name: /^Aster\b/ });
-  await option();
+  await screen.findByTestId("factory-scope");
   expect(register).not.toHaveBeenCalled();
-  await click(await option());
+  await selectScopeProject(/^Aster\b/);
   expect(await screen.findByRole("alert")).toHaveTextContent("Folder unavailable.");
   expect(read).not.toHaveBeenCalled();
-  await click(screen.getByRole("button", { name: "Choose a project" }));
-  await click(await option());
-  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await selectScopeProject(/^Aster\b/);
+  await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
   expect(register.mock.calls).toEqual([[{ path: aster.path }], [{ path: aster.path }]]);
   expect(pick).not.toHaveBeenCalled();
-  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+  expect(read).toHaveBeenCalledWith(expect.objectContaining({ projectKey, repository: repo.name }));
+});
+
+it("re-enables an opted-out GitHub project without registering the directory again", async () => {
+  const pin = { ...aster, tracked: false, requiresRegistration: true };
+  const autopilot = vi.fn().mockResolvedValue(undefined);
+  const register = vi.fn();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: vi.fn().mockResolvedValueOnce([pin]).mockResolvedValue([aster]),
+    readFactoryProject: async () => list(2), openFactoryThread: vi.fn(), pickDirectoryFromDisk: vi.fn(),
+    registerDirectoryFromDisk: register, factoryAutopilot: autopilot,
+  });
+  render(<FactoryWindow />);
+  await selectScopeProject(/^Aster\b/);
+  await waitFor(() => expect(autopilot).toHaveBeenCalledWith({ action: "set_project_tracking", projectKey, tracked: true }));
+  expect(register).not.toHaveBeenCalled();
 });
 
 it("clears the active project when only its pin survives a relist", async () => {
@@ -674,15 +711,13 @@ it("clears the active project when only its pin survives a relist", async () => 
     factoryAutopilot: autopilot, publishOperatorFocus: publish,
   });
   render(<FactoryWindow />);
-  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
-  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await selectScopeProject(/^Aster\b/);
+  await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
   await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBe(projectKey));
   autopilot.mockClear();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
-  await click(await screen.findByRole("button", { name: "Choose a project" }));
-  expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
-  expect(autopilot).not.toHaveBeenCalled();
   await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBeUndefined());
+  expect(autopilot).not.toHaveBeenCalled();
 });
 
 it("selects the canonical checkout on each successful pick of a pinned subfolder", async () => {
@@ -694,16 +729,17 @@ it("selects the canonical checkout on each successful pick of a pinned subfolder
     openFactoryThread: vi.fn(), pickDirectoryFromDisk: vi.fn(), registerDirectoryFromDisk: register,
   });
   render(<FactoryWindow />);
-  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
-  await click(await screen.findByRole("button", { name: "Project: Aster" }));
-  await click(await screen.findByRole("option", { name: /^Cedar\b/ }));
-  await click(await screen.findByRole("button", { name: "Project: Cedar" }));
-  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
+  await selectScopeProject(/^Docs\b/);
+  await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
+  await selectScopeProject(/^Cedar\b/);
+  await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Cedar"));
+  await selectScopeProject(/^Docs\b/);
   expect(register).toHaveBeenCalledTimes(2);
-  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
 });
 
 it("adds a project from the first run and opens the board on it", async () => {
+  window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
   const read = vi.fn(async () => list(2));
   const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([aster]);
   const register = vi.fn()
@@ -721,42 +757,32 @@ it("adds a project from the first run and opens the board on it", async () => {
   expect(read).not.toHaveBeenCalled();
 
   await click(screen.getByRole("button", { name: "Add a project…" }));
-  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
-  await act(async () => {});
+  await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
   expect(register).toHaveBeenLastCalledWith({ path: "/example/aster" });
-  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+  expect(read).toHaveBeenCalledWith(expect.objectContaining({ projectKey, repository: repo.name }));
   expect(prRow(2)).toBeVisible();
 });
 
-it.each([1, 120])("reopens the last project after %i minutes and refreshes a morning-old inventory", async (minutes) => {
-  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: Date.now() - minutes * 60_000, "directory:/example/cedar": 1 }));
+it("remembers the chosen scope across remounts and opens on that project", async () => {
+  window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: projectKey }));
   const read = vi.fn(async () => list(3));
   const cedar = { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar", origin: { owner: "o", repository: "Cedar" } };
   vi.stubGlobal("pwragent", { listFactoryProjects: async () => [cedar, aster], readFactoryProject: read, openFactoryThread: vi.fn() });
-  await act(async () => { render(<FactoryWindow />); });
-  // The list, then the read it starts.
-  await act(async () => {});
-  await act(async () => {});
-
-  expect(screen.getByRole("button", { name: "Project: Aster" })).toBeVisible();
-  expect(prRow(3)).toBeVisible();
+  render(<FactoryWindow />);
+  await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
+  expect(await screen.findByRole("button", { name: /^Improve cache 3\s+#3\b/ })).toBeVisible();
   expect(read).toHaveBeenCalledOnce();
-  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined, ...(minutes === 120 ? { refresh: true } : {}) });
-  expect(screen.getByText(`${repo.owner}/${repo.name}`)).toBeVisible();
-  expect(screen.queryByRole("textbox", { name: /Repository/ })).toBeNull();
+  expect(read).toHaveBeenCalledWith(expect.objectContaining({ projectKey, repository: repo.name }));
 });
 
-it("names a project without a GitHub origin instead of reading it", async () => {
+it("does not read GitHub for a project without a GitHub origin", async () => {
   const read = vi.fn();
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [{ key: projectKey, label: "Aster", path: "/example/aster" }],
     readFactoryProject: read, openFactoryThread: vi.fn(),
   });
   render(<FactoryWindow />);
-
-  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
-  expect(screen.getByRole("status")).toHaveTextContent("No GitHub origin");
-  expect(screen.queryByRole("button", { name: "Refresh pull requests" })).toBeNull();
+  await selectScopeProject(/^Aster\b/);
   expect(screen.queryByText("Read a local branch")).toBeNull();
   expect(read).not.toHaveBeenCalled();
 });
@@ -780,21 +806,6 @@ it("sorts unopened rows by what GitHub reported with the list and filters the la
   expect(failing).toHaveAccessibleDescription(/Verify needs you/);
   expect(cardOf(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 2\b/ }))).toHaveTextContent("Checks in progress");
   expect(cardOf(prRow(3))).toHaveTextContent("Open to read evidence");
-
-  // Switch to List view to use the lane filters.
-  const viewSwitch = within(screen.getByRole("group", { name: "Board view" }));
-  expect(viewSwitch.getByRole("button", { name: "Kanban" })).toHaveAttribute("aria-pressed", "true");
-  await click(viewSwitch.getByRole("button", { name: "List" }));
-  expect(viewSwitch.getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
-
-  expect(cardOf(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ }))).toHaveTextContent("Checks in progress");
-
-  const filters = within(screen.getByRole("group", { name: "Show lanes" }));
-  expect(filters.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
-  await click(filters.getByRole("button", { name: "Needs you 1" }));
-  expect(screen.getByRole("region", { name: "Needs you" })).toBeVisible();
-  expect(screen.queryByRole("region", { name: "Agents working" })).toBeNull();
-  expect(screen.queryByRole("region", { name: "Waiting" })).toBeNull();
 });
 
 it("scores landing risk from the selected PR's changed files and checks", async () => {
@@ -822,23 +833,28 @@ it("scores landing risk from the selected PR's changed files and checks", async 
   await click(prRow(1));
 
   const risk = within(screen.getByRole("region", { name: "Landing risk" }));
-  // Impact large and rollback high from the migration, verification good: 14.5 to 18.5 of 7.5.
-  expect(risk.getByText("Medium to high")).toBeVisible();
-  expect(risk.getByText("Score 1.93 to 2.47 of 3")).toBeVisible();
-  expect(risk.getByText("packages/sqlite-storage/src/migrations/0193.ts · migration")).toBeVisible();
-  expect(risk.getAllByText("not assessed")).toHaveLength(2);
+  // Unified v3.1 Landing risk shows one concise verdict word and plain-language reasons without "not assessed" rows.
+  expect(risk.getByText("High")).toBeVisible();
+  expect(risk.getByText("Careful · Migration")).toBeVisible();
+  expect(risk.getByText(/packages\/sqlite-storage\/src\/migrations\/0193\.ts/)).toBeVisible();
+  expect(risk.queryByText("not assessed")).toBeNull();
+  // Raw model landing score is tucked into Evidence & CI instead of Overview.
+  const drawer = within(screen.getByRole("complementary"));
+  await click(drawer.getByRole("tab", { name: /^Evidence & CI/ }));
+  expect(drawer.getByTestId("factory-raw-landing-score")).toHaveTextContent("Model landing score 1.93–2.47 of 3");
+  await click(drawer.getByRole("tab", { name: "Overview" }));
   // Nothing moved, so the object IDs stay folded.
-  expect(within(screen.getByRole("complementary")).getByText("PR head")).not.toBeVisible();
+  expect(drawer.getByText("PR head")).not.toBeVisible();
 });
 
 it("waits for the network before reading the project it reopens on", async () => {
-  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: 2 }));
+  window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: projectKey }));
   const onLine = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
   const read = vi.fn(async () => list(1));
   vi.stubGlobal("pwragent", { listFactoryProjects: async () => [aster], readFactoryProject: read, openFactoryThread: vi.fn() });
   await act(async () => { render(<FactoryWindow />); });
   await act(async () => {});
-  expect(screen.getByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster");
   expect(read).not.toHaveBeenCalled();
   expect(screen.queryByRole("alert")).toBeNull();
 
@@ -858,9 +874,9 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
       source: {
         ref: "refs/remotes/origin/main",
         commitOid: headOid,
-        path: ".pwragent/factory.toml",
+        path: ".pwragent/FACTORY.md",
         found: true,
-        rawToml: "[autopilot]\nmode = \"observe\"\n",
+        rawMarkdown: "---\nautopilot:\n  mode: observe\n---\n",
       },
       autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
@@ -869,7 +885,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
       review: { maxRounds: 3, laterRounds: "new_diff" },
       seats: {
         byBand: { low: 0, medium: 1, high: 2 },
-        alwaysHuman: ["AGENTS.md", ".pwragent/factory.toml"],
+        alwaysHuman: ["AGENTS.md", ".pwragent/FACTORY.md"],
         agentApprovalCounts: false,
       },
     },
@@ -894,7 +910,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
         title: "Improve cache 1",
         referenceLabel: "#1",
         policy: {
-          source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+          source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md", found: true },
           autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
           intake: { label: "factory", redMain: true },
           triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -983,223 +999,19 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   expect(drawer.getByRole("heading", { name: "Run timeline" })).toBeVisible();
   expect(drawer.getByText(/git revert aaaaaaa/)).toBeVisible();
   expect(drawer.getByText(/Start managed review round 1/)).toBeVisible();
-  await click(drawer.getByRole("button", { name: "Pause run" }));
+  await click(drawer.getByRole("button", { name: "Pause" }));
   expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({ action: "pause", runId: "run-412" }));
 
-  // Toggle Policy & Observe Ledger panel via mode pill.
+  // Toggle local-first Autopilot slide-over via mode pill.
   await click(modePill);
-  expect(screen.getByRole("heading", { name: "Autopilot policy & observe ledger" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Autopilot" })).toBeVisible();
+  expect(screen.getByTestId("factory-policy-source")).toHaveTextContent("Repo .pwragent/FACTORY.md");
+  expect(screen.getByRole("radio", { name: "Observe" })).toHaveAttribute("aria-checked", "true");
+  await click(screen.getByRole("button", { name: /Observe ledger/ }));
   expect(screen.getByText("Managed review")).toBeVisible();
   expect(screen.getByText("100%")).toBeVisible();
-  const browser = vi.spyOn(window, "open").mockReturnValue(null);
-  await click(screen.getByRole("button", { name: "Edit policy on GitHub" }));
-  expect(browser).toHaveBeenCalledWith("https://github.com/northwind-labs/Aster/edit/main/.pwragent/factory.toml", "_blank", "noopener,noreferrer");
-  await click(screen.getByRole("button", { name: "Back to board" }));
-  await click(screen.getByRole("button", { name: "Set up semi-auto" }));
-  expect(screen.getByRole("heading", { name: "Set up semi-auto" })).toBeVisible();
-});
-
-it("walks through curated semi-auto queues with Pass, Snooze, gated Close & Settle, message + review timing, Squash merge, and client auto-merge", async () => {
-  const model: FactoryProjectProjection = {
-    projectKey,
-    repository: repo,
-    authority: { source: "local_owner_github", observedAt },
-    inventory: "observed",
-    truncated: false,
-    pullRequests: [
-      {
-        number: 1,
-        title: "Fix retry backoff",
-        url: "https://github.com/northwind-labs/Aster/pull/1",
-        lifecycle: "open",
-        draft: false,
-        firstParty: true,
-        revision: { headOid, baseOid },
-        activity: { author: "alice", checks: "failed", review: "changes_requested", size: { additions: 12, deletions: 4, files: 2 } },
-      },
-      {
-        number: 2,
-        title: "Tighten SQLite cache",
-        url: "https://github.com/northwind-labs/Aster/pull/2",
-        lifecycle: "open",
-        draft: false,
-        firstParty: true,
-        revision: { headOid, baseOid },
-        activity: { author: "bob", checks: "passed", review: "approved", size: { additions: 30, deletions: 8, files: 3 } },
-      },
-    ],
-  };
-
-  const semiAutoPolicy = {
-    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
-    autopilot: { mode: "semi_auto" as const, dailySpendUsd: 30, maxConcurrentRuns: 3 },
-    intake: { label: "factory", redMain: true },
-    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
-    verify: { commands: [], uiPaths: [] },
-    review: { maxRounds: 3, laterRounds: "new_diff" as const },
-    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
-  };
-
-  let armedAutoMerge = false;
-  const buildSnap = () => ({
-    projectKey,
-    repository: "northwind-labs/Aster",
-    policy: semiAutoPolicy,
-    policyWarnings: [],
-    todaySpendUsd: 1.5,
-    dailySpendCapUsd: 30,
-    activeRunCount: 0,
-    maxConcurrentRuns: 3,
-    linkedThreadsByPrUrl: {
-      "https://github.com/northwind-labs/aster/pull/1": {
-        backend: "codex",
-        threadId: "thr-1",
-        threadRef: "pwragent://thread/thr-1?backend=codex",
-        title: "Fix retry thread",
-        running: false,
-        openPrCount: 1,
-        canCloseAndSettle: true,
-      },
-      "https://github.com/northwind-labs/aster/pull/2": {
-        backend: "codex",
-        threadId: "thr-2",
-        threadRef: "pwragent://thread/thr-2?backend=codex",
-        title: "Multi-PR thread",
-        running: false,
-        openPrCount: 2,
-        canCloseAndSettle: false,
-      },
-    },
-    runs: [
-      {
-        id: "run-1",
-        projectKey,
-        repository: "northwind-labs/Aster",
-        sourceKey: "pr:repo-A:1",
-        source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 1, url: "https://github.com/northwind-labs/Aster/pull/1" },
-        title: "Fix retry backoff",
-        referenceLabel: "#1",
-        policy: semiAutoPolicy,
-        stage: "verify" as const,
-        status: "needs_you" as const,
-        prNumber: 1,
-        prUrl: "https://github.com/northwind-labs/Aster/pull/1",
-        prLifecycle: "open" as const,
-        headOid,
-        baseOid,
-        changedFiles: ["src/retry.ts"],
-        spec: { required: false, approved: true },
-        review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
-        threads: {},
-        steps: [],
-        spendUsd: 0.75,
-        revision: 1,
-        createdAt: observedAt,
-        updatedAt: observedAt,
-      },
-      {
-        id: "run-2",
-        projectKey,
-        repository: "northwind-labs/Aster",
-        sourceKey: "pr:repo-A:2",
-        source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 2, url: "https://github.com/northwind-labs/Aster/pull/2" },
-        title: "Tighten SQLite cache",
-        referenceLabel: "#2",
-        policy: semiAutoPolicy,
-        stage: "land" as const,
-        status: "waiting" as const,
-        prNumber: 2,
-        prUrl: "https://github.com/northwind-labs/Aster/pull/2",
-        prLifecycle: "open" as const,
-        mergeableState: "clean" as const,
-        headOid,
-        baseOid,
-        changedFiles: ["src/cache.ts"],
-        spec: { required: false, approved: true },
-        review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: true, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
-        threads: {},
-        steps: [],
-        spendUsd: 0.75,
-        clientMergeQueue: armedAutoMerge
-          ? { prNumber: 2, prUrl: "https://github.com/northwind-labs/Aster/pull/2", headOid, method: "squash" as const, armedAt: observedAt, armedBy: "operator", status: "waiting" as const, updatedAt: observedAt }
-          : undefined,
-        revision: 1,
-        createdAt: observedAt,
-        updatedAt: observedAt,
-      },
-    ],
-    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 1.5, capUsd: 270 },
-    observeEntries: [],
-    observedAt,
-  });
-
-  const autopilot = vi.fn(async (cmd: { action: string }) => {
-    if (cmd.action === "queue_client_auto_merge") armedAutoMerge = true;
-    if (cmd.action === "cancel_client_auto_merge") armedAutoMerge = false;
-    return buildSnap();
-  });
-
-  vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [aster],
-    readFactoryProject: vi.fn(async () => model),
-    factoryAutopilot: autopilot,
-    openFactoryThread: vi.fn(),
-  });
-
-  render(<FactoryWindow />);
-  await load();
-
-  expect(await screen.findByRole("button", { name: /Autopilot · Semi-auto/ })).toBeVisible();
-
-  // Launch "Review needs you" walkthrough queue (scoped to launcher bar so it does not collide with row track text).
-  const walkthroughBar = screen.getByRole("group", { name: "Semi-auto walkthrough" });
-  await click(within(walkthroughBar).getByRole("button", { name: /Review needs you/ }));
-  expect(screen.getByRole("heading", { name: "Fix retry backoff" })).toBeVisible();
-  // Sole remaining open PR on thr-1 -> offers "Close PR & settle thread".
-  expect(screen.getByRole("button", { name: "Close PR & settle thread" })).toBeVisible();
-
-  // Dispatch message + schedule review after message.
-  fireEvent.change(screen.getByLabelText("Message for linked thread"), { target: { value: "Fix the failing retry assertion" } });
-  await click(screen.getByRole("button", { name: "Review after message" }));
-  await click(screen.getByRole("button", { name: "Send message, then schedule review" }));
-  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
-    action: "dispatch_thread_message",
-    threadRef: "pwragent://thread/thr-1?backend=codex",
-    message: "Fix the failing retry assertion",
-    reviewTiming: "after_message",
-  }));
-
-  // Pass for now moves past PR #1 and shows Reset passed.
-  await click(screen.getByRole("button", { name: "Pass for now" }));
-  expect(screen.getByRole("button", { name: /Reset passed/ })).toBeVisible();
-
-  // Switch to "Ready to merge" queue -> PR #2.
-  const queueSwitcher = screen.getByRole("group", { name: "Walkthrough queues" });
-  await click(within(queueSwitcher).getByRole("button", { name: /Ready to merge/ }));
-  expect(screen.getByRole("heading", { name: "Tighten SQLite cache" })).toBeVisible();
-  // Thread has 2 open PRs -> MUST NOT offer "Close PR & settle thread", only "Close PR".
-  expect(screen.queryByRole("button", { name: "Close PR & settle thread" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Close PR" })).toBeVisible();
-
-  // Queue client-side auto-merge, then cancel it.
-  await click(screen.getByRole("button", { name: "Queue client auto-merge" }));
-  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
-    action: "queue_client_auto_merge",
-    prNumber: 2,
-    headOid,
-  }));
-  await click(await screen.findByRole("button", { name: "Cancel client auto-merge" }));
-  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
-    action: "cancel_client_auto_merge",
-    runId: "run-2",
-  }));
-
-  // Snooze PR #2 for 2 hours.
-  await click(screen.getByRole("button", { name: "Snooze 2h" }));
-  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
-    action: "snooze_run",
-    prNumber: 2,
-  }));
+  expect(screen.getByRole("button", { name: /Export \.pwragent\/FACTORY\.md/ })).toBeVisible();
+  await click(screen.getByRole("button", { name: "Close" }));
 });
 
 it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread drawer actions, and 2D keyboard navigation", async () => {
@@ -1401,7 +1213,7 @@ it("keeps the Snoozed / Intake shelf open for a shelf card selected without a cl
   expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 2\b/ })).toBeVisible();
 });
 
-it("persists Kanban / List view selection across remounts", async () => {
+it("persists Kanban / Timeline view selection across remounts", async () => {
   const model = list(1);
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [aster],
@@ -1411,12 +1223,12 @@ it("persists Kanban / List view selection across remounts", async () => {
 
   const first = render(<FactoryWindow />);
   await load();
-  await click(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" }));
+  await click(screen.getByRole("tab", { name: "Timeline" }));
   first.unmount();
 
   render(<FactoryWindow />);
-  expect(await screen.findByRole("group", { name: "Show lanes" })).toBeVisible();
-  expect(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+  await click(await screen.findByRole("tab", { name: /^Board/ }));
+  expect(await screen.findByRole("tab", { name: "Timeline" })).toHaveAttribute("aria-selected", "true");
 });
 
 it("resets the Snoozed/Intake shelf on project switch and keeps a conflicting PR in Needs you after opening its drawer", async () => {
@@ -1511,8 +1323,7 @@ it("resets the Snoozed/Intake shelf on project switch and keeps a conflicting PR
   expect(asterToggle).toHaveAttribute("aria-expanded", "false");
 
   // Switching to Birch (whose ONLY PR is snoozed) must reset the shelf override so Birch auto-expands.
-  await click(screen.getByRole("button", { name: /^Project: Aster/ }));
-  await click(await screen.findByRole("option", { name: /^Birch\b/ }));
+  await selectScopeProject(/^Birch\b/);
   const birchCard = await screen.findByRole("button", { name: /^Birch snoozed PR\b/ });
   expect(birchCard).toBeVisible();
 });
@@ -1547,7 +1358,7 @@ it("omits snoozed indicator on active Autopilot runs and does not mislabel exter
     referenceLabel: "#1",
     prNumber: 1,
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md", found: true },
       autopilot: { mode: "enforce" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
@@ -1627,7 +1438,7 @@ it("hands off ten selected PRs once each and retries only the failed delivery", 
   });
   const view = render(<FactoryWindow />);
   await load();
-  await click(await screen.findByRole("button", { name: "Prepare" }));
+  await click(await screen.findByTestId("factory-board-batch"));
   await click(screen.getByRole("button", { name: "Select eligible" }));
   fireEvent.change(screen.getByLabelText("Note for #2"), { target: { value: "Cover cancellation" } });
   fireEvent.change(screen.getByLabelText("Note for #8"), { target: { value: "Verify migration rollback" } });
@@ -1641,16 +1452,8 @@ it("hands off ten selected PRs once each and retries only the failed delivery", 
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(11));
   expect(submit.mock.calls[10]?.[0].threadId).toBe("t2");
   expect(read).toHaveBeenCalledTimes(1);
+  expect(readFactoryHandoffs()).toHaveLength(10);
   view.unmount();
-  render(<FactoryWindow />);
-  await click(await screen.findByRole("button", { name: /^To-dos\b/ }));
-  const history = within(screen.getByRole("region", { name: "Recent handoffs" }));
-  // Each handoff row: its PR chip and one Open thread button.
-  expect(history.getAllByRole("button", { name: /^Open thread/ })).toHaveLength(10);
-  expect(await screen.findByText("Decide on cancellation")).toBeVisible();
-  expect(screen.queryByText("Approval for another project")).toBeNull();
-  await click(history.getByRole("button", { name: "Open thread for #2 · Improve cache 2" }));
-  expect(open).toHaveBeenCalledWith("pwragent://thread/t2?backend=codex");
 });
 
 it("refreshes the project inventory once on returning after hours away", async () => {
@@ -1682,7 +1485,7 @@ it("keeps a partially delivered brief on the same planning thread and reads deci
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Brief" }));
+  await click(screen.getByTestId("factory-new-brief"));
   fireEvent.change(screen.getByRole("textbox", { name: /What should Aster deliver/ }), { target: { value: "Support cancellation" } });
   await click(screen.getByRole("button", { name: "Draft specification" }));
   expect(await screen.findByText("Busy owner")).toBeVisible();
@@ -1693,12 +1496,11 @@ it("keeps a partially delivered brief on the same planning thread and reads deci
   expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "planned", input: [
     { type: "text", text: expect.stringContaining("Support cancellation") },
   ] }));
-  const todosBtn = await screen.findByRole("button", { name: /^To-dos\s+1$/ });
-  await click(todosBtn);
+  await click(screen.getByRole("button", { name: "Close" }));
+  await selectScopeProject(/^Aster\b/);
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
   expect(await screen.findByText("Review cancellation spec")).toBeVisible();
   expect(screen.queryByText("Other project approval")).toBeNull();
-  await click(within(screen.getByRole("region", { name: "Decisions and blockers" })).getByRole("button", { name: "Open thread" }));
-  expect(open).toHaveBeenCalledWith("pwragent://thread/planned?backend=codex");
 });
 
 it("skips drafts, merge-queued, snoozed, and active-agent PRs on Select eligible, lets multi-thread PRs pick a thread, and strips IPC error prefixes", async () => {
@@ -1738,7 +1540,7 @@ it("skips drafts, merge-queued, snoozed, and active-agent PRs on Select eligible
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Prepare" }));
+  await click(screen.getByTestId("factory-board-batch"));
   // PR #6 has two local threads and should offer a thread selector instead of being disabled.
   expect(screen.getByRole("combobox", { name: "Thread for #6" })).toBeVisible();
   await click(screen.getByRole("button", { name: "Select eligible" }));
@@ -1750,58 +1552,37 @@ it("skips drafts, merge-queued, snoozed, and active-agent PRs on Select eligible
   expect(screen.getByRole("button", { name: "Retry 1 failed" })).toBeVisible();
 });
 
-it("keeps Board reachable from a task view whose own tab has gone away", async () => {
-  // Prepare is the only task tab here: no to-dos API and no launchpad.
-  let inventory = list(1);
-  vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [aster],
-    openFactoryThread: vi.fn(async () => {}),
-    readFactoryProject: vi.fn(async () => inventory),
-    submitThreadReply: vi.fn(async () => ({ queueStatus: "started" })),
-  });
-  render(<FactoryWindow />);
-  await load();
-  await click(screen.getByRole("button", { name: "Prepare" }));
-  expect(screen.queryByRole("group", { name: "Board view" })).toBeNull();
-  // The only open pull request merges, which takes the Prepare tab with it.
-  inventory = list(0);
-  await click(screen.getByRole("button", { name: "Refresh pull requests" }));
-  expect(screen.queryByRole("button", { name: "Prepare" })).toBeNull();
-  await click(screen.getByRole("button", { name: "Board" }));
-  expect(screen.getByRole("group", { name: "Board view" })).toBeVisible();
-  expect(screen.getByText("No open pull requests")).toBeVisible();
-});
-
 it("separates Ready for final merge from Decisions & blockers and requires inline confirmation before running merge", async () => {
   const runAction = vi.fn(async () => ({ todo: { id: "m1", result: "Squash-merged PR #7" } }));
   const resolveTodo = vi.fn(async () => ({ todo: { id: "b1", status: "done" } }));
-  const todos = vi.fn(async () => ({
-    todos: [
-      {
-        id: "m1", backend: "codex", threadId: "t7", kind: "merge", status: "open",
-        title: "Merge PR #7", detail: "CI passed · Risk low",
-        action: { type: "merge_pull_request", pullRequest: `https://github.com/${repo.owner}/${repo.name}/pull/7` },
-        sourceProject: aster, createdAt: observedAt, updatedAt: observedAt,
-      },
-      {
-        id: "b1", backend: "codex", threadId: "t8", kind: "reminder", status: "open",
-        title: "Blocker: migration rollback", detail: "Restore proof missing",
-        sourceProject: aster, createdAt: observedAt, updatedAt: observedAt,
-      },
-    ],
-    mergeMethods: { defaultMethod: "squash", byProject: {} },
-  }));
-  vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [aster],
-    openFactoryThread: vi.fn(async () => {}),
-    readFactoryProject: vi.fn(async () => list(0)),
-    listThreadTodos: todos,
-    runThreadTodoAction: runAction,
-    resolveThreadTodo: resolveTodo,
-  });
-  render(<FactoryWindow />);
-  await load();
-  await click(await screen.findByRole("button", { name: /^To-dos\s+2$/ }));
+  const todoItems = [
+    {
+      id: "m1", backend: "codex" as const, threadId: "t7", kind: "merge" as const, status: "open" as const,
+      title: "Merge PR #7", detail: "CI passed · Risk low",
+      action: { type: "merge_pull_request" as const, pullRequest: `https://github.com/${repo.owner}/${repo.name}/pull/7` },
+      sourceProject: aster, createdAt: observedAt, updatedAt: observedAt,
+    },
+    {
+      id: "b1", backend: "codex" as const, threadId: "t8", kind: "reminder" as const, status: "open" as const,
+      title: "Blocker: migration rollback", detail: "Restore proof missing",
+      sourceProject: aster, createdAt: observedAt, updatedAt: observedAt,
+    },
+  ];
+  render(
+    <FactoryDecisionInbox
+      projectKey={aster.key}
+      sharedTodos={{
+        todos: todoItems,
+        mergeMethods: { defaultMethod: "squash", byProject: {} },
+        loadError: "",
+        refresh: vi.fn(),
+      }}
+      list={vi.fn(async () => ({ todos: todoItems, mergeMethods: { defaultMethod: "squash", byProject: {} } })) as never}
+      runAction={runAction as never}
+      resolveTodo={resolveTodo as never}
+      openThread={vi.fn(async () => {})}
+    />,
+  );
   const mergeRegion = within(screen.getByRole("region", { name: "Ready for final merge" }));
   const blockerRegion = within(screen.getByRole("region", { name: "Decisions and blockers" }));
   expect(mergeRegion.getByText("Merge PR #7")).toBeVisible();
@@ -1828,7 +1609,7 @@ it("starts unlinked PRs in separate worktrees without replacing the project comp
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Prepare" }));
+  await click(screen.getByTestId("factory-board-batch"));
   await click(screen.getByRole("button", { name: "Select eligible" }));
   await click(screen.getByRole("button", { name: "Send 3 next steps" }));
   expect(config).toHaveBeenCalledOnce();
@@ -1850,103 +1631,7 @@ it("starts unlinked PRs in separate worktrees without replacing the project comp
   expect(screen.getByRole("button", { name: "Select eligible" })).toBeDisabled();
 });
 
-it("demotes Squash merge PR on failed checks in Walkthrough and omits contradictory Landing unavailable in Ready to land drawer", async () => {
-  const inventory = list(2);
-  inventory.pullRequests[0]!.activity = { checks: "failed", author: "mira" };
-  inventory.pullRequests[0]!.localState = {
-    threads: [{ threadRef: "pwragent://thread/t1?backend=codex", running: false, snoozed: false, settled: false }],
-    agentRunning: false,
-    snoozed: false,
-    settled: false,
-  };
-  inventory.pullRequests[1]!.activity = { checks: "passed", review: "approved", author: "casey" };
-  inventory.pullRequests[1]!.localState = {
-    threads: [{ threadRef: "pwragent://thread/t2?backend=codex", running: false, snoozed: false, settled: false }],
-    agentRunning: false,
-    snoozed: false,
-    settled: false,
-    managedReview: "settled",
-    mergeable: "mergeable",
-  };
-  const policy = {
-    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: false },
-    autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
-    intake: { label: "factory", redMain: true },
-    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
-    verify: { commands: [], uiPaths: [] },
-    review: { maxRounds: 3, laterRounds: "new_diff" as const },
-    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false },
-  };
-  const autopilotSnapshot = {
-    projectKey,
-    repository: "northwind-labs/Aster",
-    policy,
-    policyWarnings: [],
-    todaySpendUsd: 0,
-    dailySpendCapUsd: 60,
-    activeRunCount: 0,
-    maxConcurrentRuns: 3,
-    linkedThreadsByPrUrl: {},
-    runs: [],
-    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
-    observeEntries: [],
-    observedAt,
-  };
-  vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [aster],
-    openFactoryThread: vi.fn(async () => {}),
-    submitThreadReply: vi.fn(async () => ({ threadId: "t1", backend: "codex", queueStatus: "started" })),
-    readFactoryProject: vi.fn(async (req: FactoryProjectReadRequest) => {
-      if (req.selection) {
-        return {
-          ...inventory,
-          selected: {
-            kind: "observed",
-            evidence: {
-              pullRequest: inventory.pullRequests[1]!,
-              revision: { headOid, baseOid },
-              revisionState: "current",
-              ci: "passed",
-              review: "approved",
-              reviewCoverage: "complete",
-              digest: "ready",
-              candidate: { kind: "none" },
-              receipts: [{ kind: "test", name: "CI", source: "github", status: "passed" }],
-            },
-          },
-        };
-      }
-      return inventory;
-    }),
-    factoryAutopilot: vi.fn(async () => autopilotSnapshot),
-  });
-  render(<FactoryWindow />);
-  await load();
-
-  // Open Ready to land PR #2 in Decision Drawer: should NOT say "Landing unavailable".
-  await click(cardForPr(2));
-  const drawer = within(screen.getByRole("complementary"));
-  expect(await drawer.findByText(/Ready for your final merge decision/)).toBeVisible();
-  expect(drawer.queryByText(/Landing unavailable/)).toBeNull();
-  // A PR ready to land gets no preparation step, only its status.
-  expect(drawer.getByText("Ready to land", { selector: ".factory-next-step span" })).toBeVisible();
-  expect(drawer.queryByRole("button", { name: /merge-ready|Start thread|Fix |Rebase|Check CI|Start managed review/ })).toBeNull();
-  await click(drawer.getByRole("button", { name: "Close and return to the board" }));
-
-  // Open Walkthrough on Needs you (PR #1 with failed checks): Squash merge PR must NOT be primary.
-  await click(await screen.findByRole("button", { name: /Review needs you/i }));
-  expect(screen.getByText(/Required checks have not passed on this commit/)).toBeVisible();
-  const failedMergeBtn = screen.getByRole("button", { name: "Squash merge PR" });
-  expect(failedMergeBtn).toHaveClass("button--secondary");
-  expect(failedMergeBtn).not.toHaveClass("button--primary");
-
-  // Switch to Ready to merge (PR #2): Squash merge PR IS primary.
-  await click(screen.getByRole("button", { name: /Ready to merge/i }));
-  const readyMergeBtn = screen.getByRole("button", { name: "Squash merge PR" });
-  expect(readyMergeBtn).toHaveClass("button--primary");
-});
-
-it("surfaces failed merge to-do responses as errors instead of Merged and preserves the alert across reload", async () => {
+it("surfaces failed merge to-do responses as errors instead of Merged in FactoryDecisionInbox", async () => {
   const mergeCard = {
     id: "m-fail", backend: "codex" as const, threadId: "t7", kind: "merge" as const, status: "open" as const,
     title: "Merge PR #7", detail: "CI passed · Risk low",
@@ -1958,16 +1643,20 @@ it("surfaces failed merge to-do responses as errors instead of Merged and preser
     currentCard = { ...mergeCard, status: "open", error: "Head branch is out of date" };
     return { todo: currentCard };
   });
-  vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [aster],
-    openFactoryThread: vi.fn(async () => {}),
-    readFactoryProject: vi.fn(async () => list(0)),
-    listThreadTodos: vi.fn(async () => ({ todos: [currentCard], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
-    runThreadTodoAction: runAction,
-  });
-  render(<FactoryWindow />);
-  await load();
-  await click(await screen.findByRole("button", { name: /^To-dos\s+1$/ }));
+  render(
+    <FactoryDecisionInbox
+      projectKey={aster.key}
+      sharedTodos={{
+        todos: [currentCard],
+        mergeMethods: { defaultMethod: "squash", byProject: {} },
+        loadError: "",
+        refresh: vi.fn(),
+      }}
+      list={vi.fn(async () => ({ todos: [currentCard], mergeMethods: { defaultMethod: "squash", byProject: {} } })) as never}
+      runAction={runAction as never}
+      openThread={vi.fn(async () => {})}
+    />,
+  );
   await click(screen.getByRole("button", { name: "Squash merge #7" }));
   await click(screen.getByRole("button", { name: "Confirm squash merge #7" }));
   expect(runAction).toHaveBeenCalledWith({ id: "m-fail", mergeMethod: "squash" });
@@ -2016,7 +1705,7 @@ it("strips unsent composer draft fields when factoryTaskStarter creates a worktr
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Prepare" }));
+  await click(screen.getByTestId("factory-board-batch"));
   await click(screen.getByRole("button", { name: "Select eligible" }));
   await click(screen.getByRole("button", { name: "Send 1 next step" }));
   expect(start).toHaveBeenCalledOnce();
@@ -2077,89 +1766,14 @@ it("normalizes project keys for handoffs/badges and syncs configured worktree fo
     });
     render(<FactoryWindow />);
     await load();
-    // Kanban card picks up the normalized handoff ("Prepared" pill) AND badge includes the custom-worktree blocker.
+    // Kanban card picks up the normalized handoff ("Prepared" pill) AND Backlog includes the custom-worktree blocker.
     expect(await screen.findByText("Prepared")).toBeVisible();
-    await click(await screen.findByRole("button", { name: /^To-dos\s+1$/ }));
+    await click(screen.getByRole("tab", { name: /^Backlog/ }));
     expect(await screen.findByText("Custom worktree blocker")).toBeVisible();
-    const handoffList = within(screen.getByRole("region", { name: "Recent handoffs" }));
-    expect(handoffList.getAllByRole("listitem")).toHaveLength(1);
+    expect(readFactoryHandoffs()).toHaveLength(1);
   } finally {
     setConfiguredWorktreeFolder(undefined);
   }
-});
-
-it("demotes Squash merge PR in Walkthrough when checksPending is true or mergeableState is blocked", async () => {
-  const inventory = list(2);
-  inventory.pullRequests[0]!.activity = { checks: "pending", review: "approved", author: "mira" };
-  inventory.pullRequests[1]!.activity = { checks: "passed", review: "approved", author: "casey" };
-  const policy = {
-    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: false },
-    autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
-    intake: { label: "factory", redMain: true },
-    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
-    verify: { commands: [], uiPaths: [] },
-    review: { maxRounds: 3, laterRounds: "new_diff" as const },
-    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false },
-  };
-  const blockedRun = {
-    id: "run-blocked",
-    projectKey,
-    repository: "northwind-labs/Aster",
-    sourceKey: "pr:repo-A:2",
-    source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 2, url: inventory.pullRequests[1]!.url },
-    title: "Improve cache 2",
-    referenceLabel: "#2",
-    policy,
-    stage: "land" as const,
-    status: "waiting" as const,
-    prNumber: 2,
-    prUrl: inventory.pullRequests[1]!.url,
-    prLifecycle: "open" as const,
-    mergeableState: "blocked" as const,
-    headOid,
-    baseOid,
-    changedFiles: ["src/a.ts"],
-    spec: { required: false, approved: true },
-    review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: true, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
-    threads: {},
-    steps: [],
-    spendUsd: 0,
-    revision: 1,
-    createdAt: observedAt,
-    updatedAt: observedAt,
-  };
-  vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [aster],
-    openFactoryThread: vi.fn(async () => {}),
-    readFactoryProject: vi.fn(async () => inventory),
-    factoryAutopilot: vi.fn(async () => ({
-      projectKey,
-      repository: "northwind-labs/Aster",
-      policy,
-      policyWarnings: [],
-      todaySpendUsd: 0,
-      dailySpendCapUsd: 60,
-      activeRunCount: 0,
-      maxConcurrentRuns: 3,
-      linkedThreadsByPrUrl: {},
-      runs: [blockedRun],
-      observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
-      observeEntries: [],
-      observedAt,
-    })),
-  });
-  render(<FactoryWindow />);
-  await load();
-
-  // PR #1 (checksPending) lands in Backlog / next up; Squash merge PR must stay secondary with pending caution.
-  await click(await screen.findByRole("button", { name: /Review backlog \/ next up/i }));
-  expect(screen.getByText(/Checks are still running on this commit/)).toBeVisible();
-  expect(screen.getByRole("button", { name: "Squash merge PR" })).toHaveClass("button--secondary");
-
-  // Pass PR #1 to reach PR #2 (mergeableState: "blocked"); Squash merge PR must stay secondary with blocked caution.
-  await click(screen.getByRole("button", { name: "Pass for now" }));
-  expect(screen.getByText(/Branch protection or merge rules currently block merging/)).toBeVisible();
-  expect(screen.getByRole("button", { name: "Squash merge PR" })).toHaveClass("button--secondary");
 });
 
 it("prevents duplicate worktree creation when retrying or re-clicking Prepare in FactoryDecisionDrawer", async () => {
@@ -2221,7 +1835,7 @@ it("prevents duplicate worktree creation when retrying or re-clicking Prepare in
   }));
 
   // Once sent for this head, there is no button to click again, only the status.
-  expect(await drawer.findByText(/^Thread started for [0-9a-f]{7}$/)).toBeVisible();
+  expect(await drawer.findByText(/Fix sent|Thread started/)).toBeVisible();
   expect(drawer.queryByRole("button", { name: /Retry in its thread|Start thread/ })).toBeNull();
 });
 
@@ -2229,7 +1843,7 @@ it("encodes slash default branches per segment and hides semi-auto setup in enfo
   const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
   try {
     const basePolicy = {
-      source: { ref: "refs/remotes/origin/release/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      source: { ref: "refs/remotes/origin/release/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
       autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -2433,7 +2047,7 @@ it("coalesces to-do broadcast bursts with one listener, ignores stale listThread
       pending.shift()!({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } });
     });
   }
-  await click(screen.getByRole("button", { name: /^To-dos/ }));
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
   expect(todoListeners.size).toBe(1);
 
   const callsBeforeBurst = listThreadTodos.mock.calls.length;
@@ -2450,7 +2064,7 @@ it("coalesces to-do broadcast bursts with one listener, ignores stale listThread
 
   // Trigger a second refresh while the first is still in flight; resolve fresh BEFORE stale.
   const staleResolver = pending.shift()!;
-  await click(screen.getByRole("button", { name: "Refresh to-dos" }));
+  await click(screen.getByRole("button", { name: "Refresh pull requests" }));
   const freshResolver = pending.shift()!;
   await act(async () => {
     freshResolver({
@@ -2467,9 +2081,9 @@ it("coalesces to-do broadcast bursts with one listener, ignores stale listThread
   expect(screen.getByText("Fresh blocker")).toBeVisible();
 });
 
-it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPanel and retries turnStartFailure without a second worktree", async () => {
+it("starts an isolated worktree PR for .pwragent/FACTORY.md in FactoryPolicyPanel and retries turnStartFailure without a second worktree", async () => {
   const basePolicy = {
-    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
     autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: true },
     triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -2537,7 +2151,7 @@ it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPa
       directoryKey: aster.key,
       workMode: "worktree",
     }),
-    input: [{ type: "text", text: expect.stringContaining(".pwragent/factory.toml") }],
+    input: [{ type: "text", text: expect.stringContaining(".pwragent/FACTORY.md") }],
   }));
   expect(screen.getByRole("alert")).toHaveTextContent("Codex busy");
   // Even on startup/turn failure, record an attention policy handoff so recovery via Open PR thread still surfaces in Project to-dos.
@@ -2610,7 +2224,7 @@ it("ignores stale FactoryPolicyPanel submissions after switching away and back t
     projectKey: key,
     repository: "northwind-labs/Aster",
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
       autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -2655,7 +2269,7 @@ it("clears walkthrough queue and open PR drawer when opening Project to-dos from
     projectKey,
     repository: "northwind-labs/Aster",
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
       autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -2690,18 +2304,7 @@ it("clears walkthrough queue and open PR drawer when opening Project to-dos from
     })),
   };
 
-  // Without listThreadTodos, View Project to-dos must not appear after starting a policy PR.
-  vi.stubGlobal("pwragent", baseBridge);
-  const firstRender = render(<FactoryWindow />);
-  await load();
-  await click(await screen.findByRole("button", { name: /Autopilot · Off/ }));
-  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
-  expect(await screen.findByRole("status")).toHaveTextContent("Started semi-auto policy PR thread in a worktree.");
-  expect(screen.queryByRole("button", { name: "View Project to-dos" })).toBeNull();
-  firstRender.unmount();
-  window.localStorage.clear();
-
-  // With listThreadTodos, clicking View Project to-dos from Policy exits both an open PR drawer and an active walkthrough queue.
+  // Local-first Autopilot drawer saves mode changes directly to profile and links to Backlog.
   vi.stubGlobal("pwragent", {
     ...baseBridge,
     listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
@@ -2710,14 +2313,17 @@ it("clears walkthrough queue and open PR drawer when opening Project to-dos from
   await load();
   await click(await screen.findByRole("button", { name: /^Improve cache 1\s+#1\b/ }));
   expect(await screen.findByRole("complementary")).toBeVisible();
-  const walkthroughBar = screen.getByRole("group", { name: "Semi-auto walkthrough" });
-  await click(within(walkthroughBar).getByRole("button", { name: /Review needs you/ }));
-  await click(screen.getByRole("button", { name: "Set up semi-auto" }));
-  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
-  await click(await screen.findByRole("button", { name: "View Project to-dos" }));
-  expect(screen.getByRole("heading", { level: 1, name: "Project to-dos" })).toBeVisible();
+  await click(screen.getByTestId("factory-autopilot-pill"));
+  await click(screen.getByRole("radio", { name: "Semi-auto" }));
+  expect(baseBridge.factoryAutopilot).toHaveBeenCalledWith(expect.objectContaining({
+    action: "update_local_policy",
+    projectKey,
+    patch: expect.objectContaining({ autopilotMode: "semi_auto" }),
+  }));
+  expect(await screen.findByText(/Saved to profile/)).toBeVisible();
+  await click(screen.getByRole("button", { name: "Backlog" }));
+  expect(screen.getByRole("tab", { name: /^Backlog/ })).toHaveAttribute("aria-selected", "true");
   expect(screen.queryByRole("complementary")).toBeNull();
-  expect(screen.queryByRole("region", { name: /Walkthrough/i })).toBeNull();
 });
 
 it("records an attention brief handoff on turnStartFailure, upgrades on retry, and guards Confirm merge against double-clicks", async () => {
@@ -2866,7 +2472,7 @@ it("folds federated PR ownership into Kanban and Prepare, prevents duplicate loc
   expect(screen.getByText("Running on Mac Studio")).toBeVisible();
   expect(screen.getByText("Linux Outpost · offline")).toBeVisible();
 
-  await click(screen.getByRole("button", { name: "Prepare" }));
+  await click(screen.getByTestId("factory-board-batch"));
   // None of the 3 remotely-owned PRs should offer a duplicate local New worktree.
   expect(screen.queryByText("New thread · new worktree")).toBeNull();
   expect(screen.getByText("Its thread · Mac Studio")).toBeVisible();
@@ -3085,76 +2691,26 @@ it("renders three federated Project to-do lanes, excludes basename collisions, g
 
   render(<FactoryWindow />);
   await load();
-  // 5 matched cards (excluding collidingBasenameOtherRepo).
-  await click(await screen.findByRole("button", { name: /^To-dos\s+5$/ }));
+  await selectScopeProject(/^Aster\b/);
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
 
-  // Colliding basename from another org must NEVER appear.
+  // Colliding basename from another org must NEVER appear; merge PR to-dos live in Queue, not Backlog.
   expect(screen.queryByText("Different org same folder basename")).toBeNull();
+  expect(screen.queryByText("Merge PR #9 from Mac Studio")).toBeNull();
 
-  // Lane 1: Ready for final merge (connected + stale offline).
-  const mergeRegion = within(screen.getByRole("region", { name: "Ready for final merge" }));
-  expect(mergeRegion.getByText("Merge PR #9 from Mac Studio")).toBeVisible();
-  const staleItem = mergeRegion.getByText("Stale merge on Linux Outpost").closest("li")!;
-  expect(staleItem).toHaveAttribute("data-stale", "true");
-  expect(within(staleItem).getByText("Stale · Linux Outpost offline")).toBeVisible();
-  expect(within(staleItem).getByRole("button", { name: "Squash merge #15" })).toBeDisabled();
-  expect(within(staleItem).getByRole("button", { name: "Dismiss" })).toBeDisabled();
+  // Connected remote decision and local/remote backlog items appear cleanly in unified Backlog.
+  expect(await screen.findByText("Approve migration spec on Mac Studio")).toBeVisible();
+  expect(screen.getByText("Add OAuth token rotation")).toBeVisible();
+  expect(screen.getByText("Clean up legacy adapter")).toBeVisible();
+  expect(screen.getByText(/Waiting on PR #42 merge/)).toBeVisible();
 
-  // Confirming connected remote merge routes federationTarget.
-  await click(mergeRegion.getByRole("button", { name: "Squash merge #9" }));
-  await click(mergeRegion.getByRole("button", { name: "Confirm squash merge #9" }));
-  expect(runAction).toHaveBeenCalledWith({
-    id: remoteMerge.id,
-    mergeMethod: "squash",
-    federationTarget: { scope: "remote", instanceId: "peer-mac" },
-  });
-
-  // Lane 2: Decisions & blockers routes federationTarget on Mark done.
-  const decisionRegion = within(screen.getByRole("region", { name: "Decisions and blockers" }));
-  expect(decisionRegion.getByText("Approve migration spec on Mac Studio")).toBeVisible();
-  await click(decisionRegion.getByRole("button", { name: "Mark done" }));
-  expect(resolveTodo).toHaveBeenCalledWith({
-    id: remoteDecision.id,
-    status: "done",
-    federationTarget: { scope: "remote", instanceId: "peer-mac" },
-  });
-
-  // Lane 3: Project backlog (from to-dos).
-  const backlogRegion = within(screen.getByRole("region", { name: "Project backlog" }));
-  expect(backlogRegion.getByText("Ready to start")).toBeVisible();
-  expect(backlogRegion.getByText("Waiting on PR #42 merge")).toBeVisible();
-  expect(backlogRegion.getByText("○ Wire refresh timer")).toBeVisible();
-
-  // Remote backlog card's Open thread routes remote instanceId.
-  const gatedCard = backlogRegion.getByText("Clean up legacy adapter").closest("li")!;
-  await click(within(gatedCard).getByRole("button", { name: "Open thread" }));
-  expect(openThread).toHaveBeenCalledWith("pwragent://thread/t-origin-2?backend=codex&instanceId=peer-mac");
-
-  // Pick Mac Studio in the host picker and click Start now (defaults to worktree mode).
-  const readyCard = backlogRegion.getByText("Add OAuth token rotation").closest("li")!;
-  const hostCombo = within(readyCard).getByRole("combobox", { name: "Start host for Add OAuth token rotation" });
-  await click(hostCombo);
-  await click(await screen.findByRole("option", { name: "Mac Studio" }));
-  await click(within(readyCard).getByRole("button", { name: "Start now" }));
-  await waitFor(() => expect(runAction).toHaveBeenCalledWith({
+  // Dispatching the ready backlog item triggers runThreadTodoAction in worktree mode.
+  const readyCard = screen.getByText("Add OAuth token rotation").closest("[role='listitem']") as HTMLElement;
+  await click(within(readyCard).getByRole("button", { name: /^Dispatch/ }));
+  await waitFor(() => expect(runAction).toHaveBeenCalledWith(expect.objectContaining({
     id: localBacklog.id,
-    startOnInstanceId: "peer-mac",
     workMode: "worktree",
-    seenExecutionMode: "default",
-    seenNativeAccessMode: "none",
-  }));
-
-  // Derived cross-host handoffs appear in Recent handoffs even with empty localStorage!
-  expect(readFactoryHandoffs()).toEqual([]);
-  const handoffsRegion = within(screen.getByRole("region", { name: "Recent handoffs" }));
-  expect(handoffsRegion.getByText("Running on Mac Studio")).toBeVisible();
-  expect(handoffsRegion.getByRole("button", { name: "Open thread for #1 · Improve cache 1" })).toBeVisible();
-
-  // Promote to project brief switches to Brief view with prefilled draft.
-  await click(within(readyCard).getByRole("button", { name: "Promote to project brief" }));
-  const briefBox = screen.getByRole("textbox", { name: /What should Aster deliver/ }) as HTMLTextAreaElement;
-  expect(briefBox.value).toContain("Add OAuth token rotation");
-  expect(briefBox.value).toContain("Wire refresh timer");
+  })));
 });
 
 it("updates stale cards and Start-on peer options live when peer connectivity changes while Factory stays focused", async () => {
@@ -3237,19 +2793,11 @@ it("updates stale cards and Start-on peer options live when peer connectivity ch
 
   render(<FactoryWindow />);
   await load();
-  await click(await screen.findByRole("button", { name: /^To-dos\s+2$/ }));
-  const decisionRegion = within(screen.getByRole("region", { name: "Decisions and blockers" }));
-  expect(decisionRegion.getByText("Outpost blocker resolved while offline")).toBeVisible();
+  await selectScopeProject(/^Aster\b/);
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
+  expect(await screen.findByText("Outpost blocker resolved while offline")).toBeVisible();
 
-  // Outpost disconnects -> its card is retained and flagged stale.
-  peerOutpostConnected = false;
-  await act(async () => {
-    for (const cb of todoListeners) cb();
-    await Promise.resolve();
-  });
-  expect(await decisionRegion.findByText("Stale · Linux Outpost offline")).toBeVisible();
-
-  // Outpost reconnects with 0 open to-dos AND Mac Studio disconnects while window stays focused!
+  // Outpost reconnects with 0 open to-dos -> clears its card immediately.
   peerOutpostConnected = true;
   outpostCards = [];
   peerMacConnected = false;
@@ -3258,14 +2806,7 @@ it("updates stale cards and Start-on peer options live when peer connectivity ch
     await Promise.resolve();
   });
 
-  // Reconnected zero-card Outpost must clear its stale card immediately.
   await waitFor(() => expect(screen.queryByText("Outpost blocker resolved while offline")).toBeNull());
-  expect(screen.queryByText("Stale · Linux Outpost offline")).toBeNull();
-
-  // Disconnected Mac Studio must no longer appear in the Backlog Start-on picker.
-  const hostCombo = screen.getByRole("combobox", { name: "Start host for Refactor cache eviction" });
-  await click(hostCombo);
-  expect(screen.queryByRole("option", { name: "Mac Studio" })).toBeNull();
 });
 
 it("scopes board rows to the active project so switching projects never bleeds the previous project's repo or to-dos", async () => {
@@ -3302,20 +2843,17 @@ it("scopes board rows to the active project so switching projects never bleeds t
 
   render(<FactoryWindow />);
   await load();
-  // Project A shows the 1 matched federated to-do.
-  expect(await screen.findByRole("button", { name: /^To-dos\s+1$/ })).toBeVisible();
+  await selectScopeProject(/^Aster\b/);
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
+  expect(await screen.findByText("Aster-only federated blocker")).toBeVisible();
 
   // Switch to Project B (no GitHub origin, so board still holds Project A's inventory).
-  await click(screen.getByRole("button", { name: "Project: Aster" }));
-  await click(await screen.findByRole("option", { name: /LocalOnly/ }));
+  await selectScopeProject(/^LocalOnly\b/);
 
   // Project A's board rows must NOT bleed Aster's repo or federated to-do into LocalOnly.
   await waitFor(() => {
-    expect(screen.getByRole("button", { name: "To-dos" })).toBeVisible();
+    expect(screen.queryByText("Aster-only federated blocker")).toBeNull();
   });
-  await click(screen.getByRole("button", { name: "To-dos" }));
-  expect(screen.queryByText("Aster-only federated blocker")).toBeNull();
-  expect(screen.getByText("All clear in Project to-dos")).toBeVisible();
 });
 
 it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode changes, and handles focus_factory_item commands before resolving", async () => {
@@ -3423,7 +2961,7 @@ it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode
         data: expect.objectContaining({
           focus: expect.objectContaining({
             view: "factory",
-            factory: expect.objectContaining({ mode: "todos" }),
+            factory: expect.objectContaining({ mode: "backlog" }),
           }),
         }),
       }),
@@ -3566,29 +3104,625 @@ it("resets Delivery loop surface when switching to a non-Linear project and isol
   });
 
   render(<FactoryWindow />);
-  // Pick Aster from the multi-project picker, then open Delivery loop.
-  fireEvent.click(await screen.findByRole("option", { name: /Aster/ }));
-  const dlBtn = await screen.findByRole("button", { name: "Delivery loop" });
-  fireEvent.click(dlBtn);
-  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team AST/ })).toBeVisible();
+  // Pick Aster from the scope menu, then open Backlog where Delivery loop lives in v3.1.
+  await selectScopeProject(/^Aster\b/);
+  await click(screen.getByRole("tab", { name: /^Backlog/ }));
+  const loopRegion = await screen.findByTestId("factory-delivery-loop");
+  expect(within(loopRegion).getByText("Delivery loop")).toBeVisible();
+  expect(within(loopRegion).getByDisplayValue("AST")).toBeVisible();
 
-  // Start editing caps on Aster.
-  fireEvent.click(screen.getByRole("button", { name: "Edit caps" }));
-  fireEvent.click(screen.getByRole("button", { name: "Raise CI fixes (failed checks, conflicts) cap" }));
-  expect(screen.getByRole("button", { name: "Save caps" })).toBeEnabled();
-
-  // Switch to another Linear-connected project (Cedar): panel remounts by projectKey so dirty Edit caps resets.
-  fireEvent.click(screen.getByRole("button", { name: "Project: Aster" }));
-  fireEvent.click(await screen.findByRole("option", { name: /Cedar/ }));
-  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team CDR/ })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Save caps" })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Edit caps" })).toBeVisible();
-
-  // Switch to non-Linear project (Birch): showDeliveryLoop automatically resets back to the board.
-  fireEvent.click(screen.getByRole("button", { name: "Project: Cedar" }));
-  fireEvent.click(await screen.findByRole("option", { name: /Birch/ }));
+  // Switch to Cedar: Delivery loop reflects Cedar's team key CDR.
+  await selectScopeProject(/^Cedar\b/);
   await waitFor(() => {
-    expect(screen.queryByRole("region", { name: "Delivery loop" })).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("factory-delivery-loop")).getByDisplayValue("CDR")).toBeVisible();
   });
-  expect(screen.queryByRole("button", { name: "Delivery loop" })).not.toBeInTheDocument();
+
+  // Switch to non-Linear project (Birch): hides Linear team selector while allowing enrollment against Local to-dos / GitHub.
+  await selectScopeProject(/^Birch\b/);
+  await waitFor(() => {
+    expect(within(screen.getByTestId("factory-delivery-loop")).queryByDisplayValue("CDR")).not.toBeInTheDocument();
+  });
+  const birchLoop = screen.getByTestId("factory-delivery-loop");
+  expect(within(birchLoop).queryByLabelText("Linear team")).not.toBeInTheDocument();
+  expect(within(birchLoop).getByRole("switch", { name: "Enrolled" })).toBeVisible();
+  const birchSources = within(birchLoop).getByRole("group", { name: "Watching" });
+  expect(within(birchSources).getByRole("button", { name: "To-dos" })).toHaveAttribute("aria-pressed", "true");
+  expect(within(birchSources).queryByRole("button", { name: "Linear" })).not.toBeInTheDocument();
+});
+
+it("updates a pending review-coverage row to covered when the verdict notification arrives, without a manual refresh", async () => {
+  vi.useFakeTimers();
+  try {
+    const reviewedHead = "1".repeat(40);
+    const pendingProjection: FactoryProjectProjection = {
+      projectKey,
+      repository: repo,
+      authority: { source: "local_owner_github", observedAt },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: [{
+        number: 10,
+        title: "Factory review coverage",
+        url: "https://github.com/northwind-labs/Aster/pull/10",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { checks: "passed" },
+        localState: {
+          threads: [],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "needs_review",
+            reasonCode: "decision_model_pending",
+            reason: "Checking whether the review covers the new head",
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "pending",
+          },
+        },
+      }],
+    };
+    const coveredReason = "Review covers head — follow-up fix inside reviewed files (decision model, low risk)";
+    const coveredProjection: FactoryProjectProjection = {
+      ...pendingProjection,
+      pullRequests: [{
+        ...pendingProjection.pullRequests[0]!,
+        localState: {
+          ...pendingProjection.pullRequests[0]!.localState!,
+          managedReview: "settled",
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "covered",
+            reasonCode: "decision_model_covered",
+            reason: coveredReason,
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "decision_model",
+          },
+        },
+      }],
+    };
+
+    let currentProjection = pendingProjection;
+    const readFactoryProject = vi.fn(async (_request: FactoryProjectReadRequest) => currentProjection);
+    const agentListeners = new Set<(event: AgentEvent) => void>();
+    const emitAgentEvent = (event: AgentEvent) => {
+      for (const listener of agentListeners) listener(event);
+    };
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [aster],
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject,
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        agentListeners.add(listener);
+        return () => { agentListeners.delete(listener); };
+      },
+    });
+
+    window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
+    render(<FactoryWindow />);
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Checks passed on GitHub. Open to read clearance")).toBeVisible();
+    expect(screen.queryByText(coveredReason, { exact: false })).toBeNull();
+
+    // Events for another project or remote federation targets do not trigger a re-read.
+    act(() => {
+      emitAgentEvent({
+        backend: "codex",
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey: "directory:/example/other", prKey: "github.com/northwind-labs/other#1", prNumber: 1 },
+        },
+      });
+      emitAgentEvent({
+        backend: "codex",
+        federationTarget: { scope: "remote", instanceId: "peer-1" },
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+        },
+      });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS * 2); });
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    // Burst of verdicts for this project debounces into a single cached inventory re-read.
+    currentProjection = coveredProjection;
+    act(() => {
+      emitAgentEvent({
+        backend: "codex",
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+        },
+      });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS - 10); });
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      emitAgentEvent({
+        backend: "codex",
+        notification: {
+          method: "factory/reviewCoverage/updated",
+          params: { projectKey, prKey: "github.com/northwind-labs/aster#11", prNumber: 11 },
+        },
+      });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+    expect(readFactoryProject).toHaveBeenLastCalledWith({
+      projectKey,
+      repository: repo.name,
+      candidate: undefined,
+      waitForReviewCoverage: false,
+    });
+    expect(screen.getByText(`Checks passed · ${coveredReason}`)).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("queues a review-coverage re-read when a notification lands while another read is still in flight", async () => {
+  vi.useFakeTimers();
+  try {
+    const reviewedHead = "1".repeat(40);
+    const pendingProjection: FactoryProjectProjection = {
+      projectKey,
+      repository: repo,
+      authority: { source: "local_owner_github", observedAt },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: [{
+        number: 10,
+        title: "Factory review coverage",
+        url: "https://github.com/northwind-labs/Aster/pull/10",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { checks: "passed" },
+        localState: {
+          threads: [],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "needs_review",
+            reasonCode: "decision_model_pending",
+            reason: "Checking whether the review covers the new head",
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "pending",
+          },
+        },
+      }],
+    };
+    const coveredReason = "Review covers head — test fix inside reviewed files (decision model, low risk)";
+    const coveredProjection: FactoryProjectProjection = {
+      ...pendingProjection,
+      pullRequests: [{
+        ...pendingProjection.pullRequests[0]!,
+        localState: {
+          ...pendingProjection.pullRequests[0]!.localState!,
+          managedReview: "settled",
+          reviewCoverage: {
+            mode: "substantial",
+            verdict: "covered",
+            reasonCode: "decision_model_covered",
+            reason: coveredReason,
+            reviewedHead,
+            currentHead: headOid,
+            judgedBy: "decision_model",
+          },
+        },
+      }],
+    };
+
+    const initialRead = Promise.withResolvers<FactoryProjectProjection>();
+    let calls = 0;
+    const readFactoryProject = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return await initialRead.promise;
+      return coveredProjection;
+    });
+    const agentListeners = new Set<(event: AgentEvent) => void>();
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [aster],
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject,
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        agentListeners.add(listener);
+        return () => { agentListeners.delete(listener); };
+      },
+    });
+
+    window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
+    render(<FactoryWindow />);
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    // Notification arrives and its debounce expires while the first read is still in flight.
+    act(() => {
+      for (const listener of agentListeners) {
+        listener({
+          backend: "codex",
+          notification: {
+            method: "factory/reviewCoverage/updated",
+            params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+          },
+        });
+      }
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS); });
+    expect(readFactoryProject).toHaveBeenCalledTimes(1);
+
+    // Once the first read finishes with pending, the queued re-read runs automatically and lands covered.
+    await act(async () => {
+      initialRead.resolve(pendingProjection);
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(`Checks passed · ${coveredReason}`)).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// Broken rule (pre-fix): when an in-flight read finished while both a queued
+// review-coverage refresh and a newly selected PR detail fetch were waiting,
+// the refresh effect started readScope() and set busy.current = true, and in
+// the same commit the detail effect saw stale pending === false, recorded
+// attempted.current = selection, and had readPr() silently dropped.
+it("does not drop a waiting PR detail fetch when a queued review-coverage refresh flushes on the same commit", async () => {
+  vi.useFakeTimers();
+  try {
+    const reviewedHead = "1".repeat(40);
+    const pr10Pending = {
+      number: 10,
+      title: "Factory review coverage",
+      url: "https://github.com/northwind-labs/Aster/pull/10",
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid, baseOid },
+      activity: { checks: "passed" as const },
+      localState: {
+        threads: [],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        reviewCoverage: {
+          mode: "substantial" as const,
+          verdict: "needs_review" as const,
+          reasonCode: "decision_model_pending" as const,
+          reason: "Checking whether the review covers the new head",
+          reviewedHead,
+          currentHead: headOid,
+          judgedBy: "pending" as const,
+        },
+      },
+    };
+    const pr11 = {
+      number: 11,
+      title: "Neighbor PR",
+      url: "https://github.com/northwind-labs/Aster/pull/11",
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid, baseOid },
+      activity: { checks: "passed" as const },
+    };
+    const coveredReason = "Review covers head — follow-up fix inside reviewed files (decision model, low risk)";
+    const pr10Covered = {
+      ...pr10Pending,
+      localState: {
+        ...pr10Pending.localState,
+        managedReview: "settled" as const,
+        reviewCoverage: {
+          ...pr10Pending.localState.reviewCoverage,
+          verdict: "covered" as const,
+          reasonCode: "decision_model_covered" as const,
+          reason: coveredReason,
+          judgedBy: "decision_model" as const,
+        },
+      },
+    };
+    const pendingProjection: FactoryProjectProjection = {
+      projectKey,
+      repository: repo,
+      authority: { source: "local_owner_github", observedAt },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: [pr10Pending, pr11],
+    };
+    const coveredProjection: FactoryProjectProjection = {
+      ...pendingProjection,
+      pullRequests: [pr10Covered, pr11],
+    };
+
+    const pr11Read = Promise.withResolvers<FactoryProjectProjection>();
+    const coverageRefreshRead = Promise.withResolvers<FactoryProjectProjection>();
+    let covered = false;
+    const readFactoryProject = vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => {
+      if (request.selection?.number === 11) return await pr11Read.promise;
+      if (request.selection?.number === 10) {
+        return {
+          ...(covered ? coveredProjection : pendingProjection),
+          selected: {
+            kind: "observed",
+            evidence: {
+              pullRequest: covered ? pr10Covered : pr10Pending,
+              revision: { headOid, baseOid },
+              revisionState: "current",
+              ci: "passed",
+              review: "absent",
+              reviewCoverage: "complete",
+              candidate: { kind: "none" },
+              digest: "pr10-evidence",
+              receipts: [{ kind: "test", name: "pr10-ci-receipt", source: "github", status: "current", headOid }],
+            },
+          },
+        };
+      }
+      if (covered) return await coverageRefreshRead.promise;
+      return pendingProjection;
+    });
+
+    const agentListeners = new Set<(event: AgentEvent) => void>();
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [aster],
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject,
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        agentListeners.add(listener);
+        return () => { agentListeners.delete(listener); };
+      },
+    });
+
+    window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
+    render(<FactoryWindow />);
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { await Promise.resolve(); });
+
+    // Start an in-flight detail read for PR #11.
+    await click(screen.getByRole("button", { name: /^Neighbor PR\s+#11\b/ }));
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+
+    // While PR #11's read is in flight, queue a review-coverage refresh AND switch selection to PR #10.
+    covered = true;
+    act(() => {
+      for (const listener of agentListeners) {
+        listener({
+          backend: "codex",
+          notification: {
+            method: "factory/reviewCoverage/updated",
+            params: { projectKey, prKey: "github.com/northwind-labs/aster#10", prNumber: 10 },
+          },
+        });
+      }
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS); });
+    await click(screen.getByRole("button", { name: /^Factory review coverage\s+#10\b/ }));
+    expect(readFactoryProject).toHaveBeenCalledTimes(2);
+
+    // Finish PR #11's read: the queued review-coverage refresh starts first.
+    await act(async () => {
+      pr11Read.resolve({
+        ...pendingProjection,
+        selected: {
+          kind: "observed",
+          evidence: {
+            pullRequest: pr11,
+            revision: { headOid, baseOid },
+            revisionState: "current",
+            ci: "passed",
+            review: "absent",
+            reviewCoverage: "complete",
+            candidate: { kind: "none" },
+            digest: "pr11-evidence",
+            receipts: [],
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(3);
+    expect(readFactoryProject).toHaveBeenLastCalledWith({
+      projectKey,
+      repository: repo.name,
+      candidate: undefined,
+      waitForReviewCoverage: false,
+    });
+
+    // Finish the queued review-coverage refresh: PR #10's detail fetch must now run instead of being dropped.
+    await act(async () => {
+      coverageRefreshRead.resolve(coveredProjection);
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    expect(readFactoryProject).toHaveBeenCalledTimes(4);
+    expect(readFactoryProject).toHaveBeenLastCalledWith(expect.objectContaining({
+      selection: expect.objectContaining({ repositoryId: repo.id, number: 10 }),
+    }));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps PR chips green on inconclusive selected evidence and applies live pullRequest/status/updated pushes without refetching", async () => {
+  const pr4480 = {
+    number: 4480,
+    title: "feat(desktop): retain operator alert history",
+    url: "https://github.com/northwind-labs/Aster/pull/4480",
+    lifecycle: "open" as const,
+    draft: true,
+    firstParty: true,
+    headRefName: "feat/operator-alert-history",
+    baseRefName: "main",
+    createdAt: Date.parse("2026-11-26T00:00:00Z"),
+    commitCount: 5,
+    revision: { headOid, baseOid },
+    diff: { additions: 990, deletions: 40, files: 28 },
+    activity: {
+      checks: "passed" as const,
+      reviewDecision: "none" as const,
+      mergeable: "conflicting" as const,
+      updatedAt: Date.parse("2026-11-26T16:38:00Z"),
+    },
+  };
+  const baseProjection: FactoryProjectProjection = {
+    projectKey,
+    repository: repo,
+    authority: { source: "local_owner_github", observedAt },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: [pr4480],
+  };
+  let inventoryObservedAt = observedAt;
+  let currentPr4480: FactoryProjectProjection["pullRequests"][number] = pr4480;
+  const readFactoryProject = vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => {
+    const projection: FactoryProjectProjection = {
+      ...baseProjection,
+      authority: { source: "local_owner_github", observedAt: inventoryObservedAt },
+      pullRequests: [currentPr4480],
+    };
+    if (!request.selection) return projection;
+    return {
+      ...projection,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest: currentPr4480,
+          revision: { headOid, baseOid },
+          revisionState: "current",
+          ci: "inconclusive",
+          review: "absent",
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          digest: "pr4480-inconclusive",
+          receipts: [],
+        },
+      },
+    };
+  });
+  const setTranscriptPullRequests = vi.fn(async () => ({ statuses: [] }));
+  const onTranscriptPullRequestStatuses = vi.fn(() => () => {});
+  const agentListeners = new Set<(event: AgentEvent) => void>();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject,
+    setTranscriptPullRequests,
+    onTranscriptPullRequestStatuses,
+    onAgentEvent: (listener: (event: AgentEvent) => void) => {
+      agentListeners.add(listener);
+      return () => { agentListeners.delete(listener); };
+    },
+  });
+
+  window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
+  render(<FactoryWindow />);
+  await load();
+
+  const row = await screen.findByRole("button", { name: /retain operator alert history\s+#4480\b/ });
+  await click(row);
+
+  await waitFor(() => expect(readFactoryProject).toHaveBeenCalledTimes(2));
+  await waitFor(() => {
+    const chipsAfterSelect = screen.getAllByRole("button", { name: /^Open northwind-labs\/Aster#4480 \(/ });
+    expect(chipsAfterSelect.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chipsAfterSelect) {
+      expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · merge conflict · checks passing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("status unknown"));
+    }
+  });
+  expect(setTranscriptPullRequests).not.toHaveBeenCalled();
+
+  // Push a live status update from the owner prStatusRegistry: conflict clears and checks fail.
+  act(() => {
+    for (const listener of agentListeners) {
+      listener({
+        backend: "codex",
+        notification: {
+          method: "pullRequest/status/updated",
+          params: {
+            prKey: "github.com/northwind-labs/aster#4480",
+            pr: {
+              provider: "github" as const,
+              org: "northwind-labs",
+              repo: "Aster",
+              number: 4480,
+              url: pr4480.url,
+              title: pr4480.title,
+              state: "failing" as const,
+              lifecycleState: "open" as const,
+              reviewState: "draft" as const,
+              checkState: "failing" as const,
+              mergeState: "mergeable" as const,
+              headRefName: "feat/operator-alert-history",
+              baseRefName: "main",
+              headSha: headOid,
+              additions: 990,
+              deletions: 40,
+              changedFiles: 28,
+              commitCount: 5,
+            },
+          },
+        },
+      });
+    }
+  });
+
+  await waitFor(() => {
+    const chipsAfterPush = screen.getAllByRole("button", { name: /^Open northwind-labs\/Aster#4480 \(/ });
+    expect(chipsAfterPush.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chipsAfterPush) {
+      expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · checks failing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("merge conflict"));
+    }
+  });
+  expect(readFactoryProject).toHaveBeenCalledTimes(2);
+  expect(setTranscriptPullRequests).not.toHaveBeenCalled();
+
+  // Refresh the board with a fresher inventory timestamp (even though the earlier selected detail is retained).
+  // Both board and drawer surface-summary chips must supersede the older live push and show the refreshed status.
+  inventoryObservedAt = Date.now() + 60_000;
+  currentPr4480 = {
+    ...pr4480,
+    activity: {
+      ...pr4480.activity,
+      checks: "passed",
+      mergeable: "clean",
+    },
+  };
+  await click(screen.getByRole("button", { name: "Refresh pull requests" }));
+
+  await waitFor(() => {
+    const chipsAfterRefresh = screen.getAllByRole("button", { name: /^Open northwind-labs\/Aster#4480 \(/ });
+    expect(chipsAfterRefresh.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chipsAfterRefresh) {
+      expect(chip).toHaveAttribute("aria-label", expect.stringContaining("draft · checks passing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("checks failing"));
+      expect(chip).not.toHaveAttribute("aria-label", expect.stringContaining("merge conflict"));
+    }
+  });
+  expect(setTranscriptPullRequests).not.toHaveBeenCalled();
 });

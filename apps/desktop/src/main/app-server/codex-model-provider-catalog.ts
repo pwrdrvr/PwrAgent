@@ -56,6 +56,7 @@ function providerModelOptions(
       supportsReasoning: efforts.length > 0,
       ...(efforts.length ? { reasoningEfforts: [...efforts] } : {}),
       ...(found?.defaultReasoningEffort ? { defaultReasoningEffort: found.defaultReasoningEffort } : {}),
+      ...(found?.supportsAudio ? { supportsAudio: true } : {}),
       ...(found?.supportsImage === undefined ? {} : { supportsImage: found.supportsImage }),
       supportsFast: false,
     };

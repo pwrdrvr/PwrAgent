@@ -25,6 +25,8 @@ import {
   KEYBINDINGS_CHANGED_CHANNEL,
   CODEX_USER_UPDATE_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
+  FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
+  WINDOW_OPEN_EVACUATION_CHANNEL,
   AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL,
   MESSAGING_BINDINGS_CHANGED_EVENT_CHANNEL,
   MESSAGING_INBOUND_PREVIEW_EVENT_CHANNEL,
@@ -88,7 +90,11 @@ export function mainWindowEventChannels(
     INTEGRATED_TERMINAL_REVEAL_CHANNEL,
     INTEGRATED_TERMINAL_SESSIONS_CHANNEL,
     KEYBINDINGS_CHANGED_CHANNEL,
-    MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
+    // Managed runtime downloads (Codex, Antigravity, Grok, Git) run on this
+    // machine only; remote viewer windows must not show their progress.
+    ...(viewer ? [] : [MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL]),
+    // Moving this machine's threads elsewhere: only its own windows run it.
+    ...(viewer ? [] : [FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, WINDOW_OPEN_EVACUATION_CHANNEL]),
     // Updates this machine's Codex, so only its own windows hear about it.
     ...(viewer ? [] : [CODEX_USER_UPDATE_EVENT_CHANNEL]),
     // This machine's desktop app updater; remote viewer windows and auxiliary
@@ -123,9 +129,10 @@ export function mainWindowEventChannels(
 }
 
 /**
- * Push channels subscribed by the Factory auxiliary window: appearance theme
- * updates, live Project to-dos changes, and runtime settings updates (such as
- * a custom worktree base directory).
+ * Push channels subscribed by the Factory auxiliary window: agent events
+ * (including Factory review-coverage updates and Director Voice turns),
+ * appearance theme updates, live Project to-dos changes, and runtime settings
+ * updates (such as a custom worktree base directory).
  */
 export const FACTORY_WINDOW_EVENT_CHANNELS = [
   AGENT_EVENT_CHANNEL,

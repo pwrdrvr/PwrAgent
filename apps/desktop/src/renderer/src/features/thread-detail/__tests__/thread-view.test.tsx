@@ -260,6 +260,24 @@ describe("ThreadView", () => {
     cleanup();
   });
 
+  it("lists a completed native Codex call's returned file in Details and at turn end", () => {
+    const file = { kind: "resource" as const, server: "reports", uri: "reports:42", name: "Inspection record" };
+    const thread = buildTimestampTargetThread("reports", "Inspection report");
+    render(<ThreadView
+      activeContextTab="edits" contextRailPinned
+      addOptimisticUserMessage={() => "prompt"} backends={[]} clearPendingRequest={() => undefined}
+      composerDisabled loading={false} loadingMore={false} messageCount={0}
+      onLoadOlder={async () => undefined} removeOptimisticMessage={() => undefined}
+      selectedThread={{ ...thread, source: "codex" }} skills={[]}
+      transcriptEntries={[{ id: "call", type: "activity", turn: { id: "turn", status: "completed" },
+        summary: "Exported report", details: [{ id: "export", kind: "command", status: "completed",
+          label: "Exported report", outputFiles: [file] }] }]}
+    />);
+    for (const role of ["region", "complementary"] as const) {
+      expect(within(screen.getByRole(role, { name: "Output files" })).getByText(file.name)).toBeVisible();
+    }
+  });
+
   it.each([
     { state: "empty", loading: false },
     { state: "loading", loading: true },
@@ -6866,14 +6884,15 @@ describe("ThreadView", () => {
   });
 
   it.each([
-    { label: "Allow", persist: undefined },
-    { label: "Allow this conversation", persist: "session" },
-    { label: "Always allow", persist: "always" },
-  ])("submits $label MCP interactions through the server request bridge", async ({ label, persist }) => {
+    { label: "Allow", persist: undefined, turnId: null },
+    { label: "Allow", persist: undefined, turnId: "turn-1" },
+    { label: "Allow this conversation", persist: "session", turnId: "turn-1" },
+    { label: "Always allow", persist: "always", turnId: "turn-1" },
+  ])("submits $label MCP interactions through the server request bridge (turn $turnId)", async ({ label, persist, turnId }) => {
     let currentPendingMcpInteraction: PendingMcpInteractionState | undefined = {
       method: "mcpServer/elicitation/request",
       threadId: "thread-2",
-      turnId: "turn-1",
+      turnId,
       requestId: "mcp-request-1",
       serverName: "playwright",
       message: "Allow the playwright MCP server to run tool \"browser_tabs\"?",
@@ -7074,7 +7093,7 @@ describe("ThreadView", () => {
       expect(submitServerRequest).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "thread-2",
-        turnId: "turn-1",
+        turnId: turnId ?? undefined,
         requestId: "mcp-request-1",
         response: {
           action: "accept",
@@ -7089,7 +7108,7 @@ describe("ThreadView", () => {
         screen.queryByRole("group", { name: "Pending MCP interaction" })
       ).not.toBeInTheDocument();
     });
-    expect(clearPendingRequest).toHaveBeenCalledWith("mcp-request-1", "Thinking");
+    expect(clearPendingRequest).toHaveBeenCalledWith("mcp-request-1", turnId ? "Thinking" : undefined);
   });
 
   it("clears a stale approval card when assistant output resumes", async () => {

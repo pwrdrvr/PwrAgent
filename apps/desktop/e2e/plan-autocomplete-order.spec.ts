@@ -42,7 +42,7 @@ test("keeps active work activity before later live commentary", async () => {
     await expect(transcript.getByText("Changed 1 file")).toBeVisible();
 
     const transcriptText = await transcript.innerText();
-    const commandIndex = transcriptText.indexOf("Used 2 tools");
+    const commandIndex = transcriptText.indexOf("Ran 2 commands");
     const changedIndex = transcriptText.indexOf("Changed 1 file");
     const focusedMessageIndex = transcriptText.indexOf("The focused composer tests");
     const e2eCommandIndex = transcriptText.indexOf(

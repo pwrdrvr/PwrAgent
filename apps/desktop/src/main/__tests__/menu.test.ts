@@ -58,6 +58,7 @@ function buildTemplate(
       openSettings: vi.fn(),
       openSource: vi.fn(),
       openThreadMaintenance: vi.fn(),
+      openMoveWork: vi.fn(),
       openThreadSearch: vi.fn(),
       openWebsite: vi.fn(),
       pasteWithoutFormatting: vi.fn(),
@@ -637,6 +638,16 @@ describe("buildApplicationMenuTemplate", () => {
       expect(items.some((item) => item.label === "Remote Instances")).toBe(false);
     });
 
+    it("offers Move Work to Another Machine with the connected peers", () => {
+      const openMoveWork = vi.fn();
+      const items = submenuItems(
+        buildTemplate(false, { federationPeers: peers(1), actions: { openMoveWork } }),
+        "Profiles",
+      );
+      (items.find((item) => item.label === "Move Work to Another Machine…")?.click as (() => void) | undefined)?.();
+      expect(openMoveWork).toHaveBeenCalledOnce();
+    });
+
     it("keeps the File menu free of federation entries", () => {
       const items = submenuItems(
         buildTemplate(false, { federationPeers: peers(1) }),
@@ -671,6 +682,7 @@ describe("buildApplicationMenuTemplate", () => {
         "Remote Instances",
         "Studio-Mac-1 / default",
         "Studio-Mac-2 / default",
+        "Move Work to Another Machine…",
         "---",
         "New Profile…",
         "Manage Profiles…",
@@ -793,6 +805,7 @@ describe("buildApplicationMenuTemplate", () => {
       expect(flatten(items)).toEqual([
         "Remote Instances",
         "Studio-Mac-1 / default",
+        "Move Work to Another Machine…",
         "---",
         "New Profile…",
         "Manage Profiles…",
@@ -815,6 +828,7 @@ describe("buildApplicationMenuTemplate", () => {
         "work",
         "---",
         "Remote Instances",
+        "Move Work to Another Machine…",
         "---",
         "New Profile…",
         "Manage Profiles…",

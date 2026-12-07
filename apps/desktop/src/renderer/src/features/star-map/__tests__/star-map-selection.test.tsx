@@ -1,7 +1,16 @@
 import "./foreground-fixture";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  buildPullRequestStatusKey,
+  type NavigationThreadSummary,
+  type PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  THREAD_DEPENDENCY_MERGE_BUILD_WAITING_REASON,
+  type ThreadDependency,
+} from "@pwragent/shared/contracts/thread-dependencies";
+import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { StarMapScreen } from "../StarMapScreen";
 
@@ -47,9 +56,31 @@ function buildMutatingDesktopApi(overrides?: Partial<DesktopApi>): DesktopApi {
   } as unknown as DesktopApi;
 }
 
-function thread(id: string): NavigationThreadSummary {
+const ATTACHED_PR: PrSummary = {
+  provider: "github.com",
+  org: "acme",
+  repo: "orbit",
+  number: 12,
+  title: "Change 12",
+  url: "https://github.com/acme/orbit/pull/12",
+  baseRefName: "main",
+  state: "passing",
+  checkState: "passing",
+  lifecycleState: "open",
+  reviewState: "ready_for_review",
+  mergeState: "mergeable",
+  allowedMergeMethods: ["squash"],
+};
+
+function thread(
+  id: string,
+  prs?: PrSummary[],
+  patch?: Partial<NavigationThreadSummary>,
+): NavigationThreadSummary {
   return {
     id,
+    ...(prs ? { prs } : {}),
+    ...patch,
     title: `Thread ${id}`,
     titleSource: "generated",
     linkedDirectories: [],
@@ -64,6 +95,11 @@ function renderMap(
   overrides?: {
     desktopApi?: DesktopApi;
     onRefreshLocalThreads?: () => Promise<void>;
+    /** Attached to the first thread. */
+    prs?: PrSummary[];
+    /** Merged into the first thread. */
+    firstThread?: Partial<NavigationThreadSummary>;
+    prAutoFixAvailable?: boolean;
   },
 ) {
   const desktopApi = overrides?.desktopApi ?? buildDesktopApi();
@@ -71,13 +107,14 @@ function renderMap(
     <StarMapScreen
       desktopApi={desktopApi}
       localThreads={Array.from({ length: threadCount }, (_, index) =>
-        thread(`t${index}`),
+        index === 0 ? thread("t0", overrides?.prs, overrides?.firstThread) : thread(`t${index}`),
       )}
       sessionKeys={{}}
       localInstanceLabel="Mac-Mini-M4"
       onOpenLocalThread={() => undefined}
       onFocusLocalInstance={() => undefined}
       onRefreshLocalThreads={overrides?.onRefreshLocalThreads}
+      prAutoFixAvailable={overrides?.prAutoFixAvailable}
     />
   );
   const result = render(screenFor(count));
@@ -710,5 +747,184 @@ describe("star map selection in the projects lens", () => {
     await waitFor(() => {
       expect(screen.queryByText(/cards? selected/)).toBeNull();
     });
+  });
+
+  it("keeps a thread card's PR card input off the map, and merges from it", async () => {
+    // The chip's card is the sidebar's: enterable, with Copy URL and merge.
+    // It portals to document.body but stays in the card's React tree, so its
+    // presses and keys bubble to the shell's drag and the map's Escape.
+    const desktopApi = buildMutatingDesktopApi({
+      readThreadPullRequestMerge: vi.fn(async () => ({ fallback: "squash" as const })),
+      mergeThreadPullRequest: vi.fn(async () => ({ summary: "Squash-merged #12" })),
+      manageThreadDependencies: vi.fn(async () => ({ dependencies: [], mergeHolds: [] })),
+    } as unknown as Partial<DesktopApi>);
+    renderMap(4, { desktopApi, prs: [ATTACHED_PR] });
+    await ready();
+    await sweepEverything();
+    await waitFor(() => expect(selectedShells().length).toBeGreaterThan(1));
+    const before = selectedShells().length;
+
+    const chip = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+      if (!element) throw new Error("no PR chip");
+      return element;
+    });
+    fireEvent.focus(chip);
+    const card = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(".pr-status-card");
+      if (!element) throw new Error("no PR card");
+      return element;
+    });
+    // The map's window merges a thread's attached PR, as the sidebar does.
+    await waitFor(() => expect(card.querySelector(".pr-status-card__actions--merge")).not.toBeNull());
+    const copyUrl = [...card.querySelectorAll<HTMLElement>(".pr-status-card__action")]
+      .find((button) => button.textContent === "Copy URL");
+    if (!copyUrl) throw new Error("no Copy URL");
+
+    // A modifier press on the card would take the thread out of the selection.
+    fireEvent.pointerDown(copyUrl, { button: 0, shiftKey: true, clientX: 10, clientY: 10 });
+    fireEvent.pointerUp(window, { clientX: 10, clientY: 10 });
+    // Escape closes the card; it is not a request to drop the selection.
+    fireEvent.keyDown(copyUrl, { key: "Escape" });
+
+    await act(async () => {});
+    expect(selectedShells()).toHaveLength(before);
+
+    // The keyboard opens the card by focusing the chip, which is inside the
+    // map; Escape there closes the card and keeps the selection too.
+    fireEvent.focus(chip);
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).not.toBeNull());
+    fireEvent.keyDown(chip, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).toBeNull());
+    expect(selectedShells()).toHaveLength(before);
+
+    // The chip's own menu portals the same way; a modifier press on it,
+    // even between its items, is not a press on the card.
+    fireEvent.contextMenu(chip, { clientX: 20, clientY: 20 });
+    const menu = await screen.findByRole("menu");
+    const separator = menu.querySelector<HTMLElement>("[role='separator']") ?? menu;
+    fireEvent.pointerDown(separator, { button: 0, shiftKey: true, clientX: 20, clientY: 20 });
+    fireEvent.pointerUp(window, { clientX: 20, clientY: 20 });
+    await act(async () => {});
+    expect(selectedShells()).toHaveLength(before);
+  });
+
+  it("offers the sidebar's watch actions and lists a merge build wait on a thread card's PR", async () => {
+    // The map's window lists the watches and Continue After waits that wake
+    // its threads and runs the sidebar's actions on them, so a thread card's
+    // PR card and chip menu say and do what the sidebar row's do.
+    const ciWatch: ThreadPullRequestWatchSummary = {
+      watchId: "watch-ci", backend: "codex", threadId: "t0",
+      prKey: buildPullRequestStatusKey(ATTACHED_PR), prUrl: ATTACHED_PR.url, prNumber: ATTACHED_PR.number,
+      headSha: "0123456789abcdef0123456789abcdef01234567", notifyOn: ["success", "failure"],
+      createdAt: 1, failureHandledByAutoFix: false, kind: "checks",
+    };
+    const condition = { backend: "codex" as const, threadId: "t0", when: "merge_build" as const, prUrl: ATTACHED_PR.url };
+    const mergeBuildWait: ThreadDependency = {
+      id: "wait-merge-build", backend: "codex", threadId: "t0", mode: "all", onFailure: "notify", status: "waiting",
+      wakeOn: "failure", automatic: true, conditions: [condition],
+      evidence: [{
+        condition, state: "waiting", reason: THREAD_DEPENDENCY_MERGE_BUILD_WAITING_REASON,
+        observedAt: 1, prUrl: ATTACHED_PR.url,
+      }],
+      createdAt: 1, updatedAt: 1,
+    };
+    const manageThreadPrWatches = vi.fn(async (request: { action: string }) => request.action === "active"
+      ? { ok: true, active: [ciWatch] }
+      : { ok: true });
+    const manageThreadDependencies = vi.fn(async (request: { action: string }) => request.action === "active"
+      ? { dependencies: [mergeBuildWait], mergeHolds: [] }
+      : { dependencies: [], mergeHolds: [] });
+    const desktopApi = buildMutatingDesktopApi({
+      manageThreadPrWatches,
+      manageThreadDependencies,
+    } as unknown as Partial<DesktopApi>);
+    renderMap(1, { desktopApi, prs: [ATTACHED_PR] });
+    await ready();
+
+    const chip = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+      if (!element) throw new Error("no PR chip");
+      return element;
+    });
+    // The card lists both waits, and says the chip's menu stops them.
+    await waitFor(() => expect(chip.querySelector(".pr-chip__watch")).not.toBeNull());
+    fireEvent.focus(chip);
+    const card = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(".pr-status-card");
+      if (!element?.textContent?.includes("Merge build")) throw new Error("no merge build row");
+      return element;
+    });
+    expect(card.textContent).toContain("Waiting for CI");
+    expect(card.textContent).toContain("Right-click the chip to stop a watch.");
+    fireEvent.blur(chip);
+
+    const chooseFromChipMenu = async (name: string) => {
+      fireEvent.contextMenu(chip, { clientX: 20, clientY: 20 });
+      const menu = await screen.findByRole("menu");
+      fireEvent.click(within(menu).getByRole("menuitem", { name: new RegExp(`^${name}`) }));
+    };
+    await chooseFromChipMenu("Stop Waiting for CI");
+    await waitFor(() => expect(manageThreadPrWatches).toHaveBeenCalledWith(expect.objectContaining({
+      action: "cancel", backend: "codex", threadId: "t0", watchId: "watch-ci",
+    })));
+    await chooseFromChipMenu("Stop Watching Merge Build");
+    await waitFor(() => expect(manageThreadDependencies).toHaveBeenCalledWith(expect.objectContaining({
+      action: "cancel", dependencyId: "wait-merge-build",
+    })));
+  });
+
+  it("claims Auto-fix on a thread card's PR only where Git settings let it run", async () => {
+    // The main window's cards read Auto-fix availability from Git settings;
+    // the map's must too, or an opted-in thread reads "Auto-fix on" while
+    // main will never dispatch a repair.
+    const autoFixRow = async (prAutoFixAvailable: boolean) => {
+      const view = renderMap(1, {
+        prs: [ATTACHED_PR],
+        firstThread: { prAutoDispatchEnabled: true, primaryGitRepository: "github.com/acme/orbit" },
+        prAutoFixAvailable,
+      });
+      await ready();
+      const chip = await waitFor(() => {
+        const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+        if (!element) throw new Error("no PR chip");
+        return element;
+      });
+      fireEvent.focus(chip);
+      const card = await waitFor(() => {
+        const element = document.querySelector<HTMLElement>(".pr-status-card");
+        if (!element) throw new Error("no PR card");
+        return element;
+      });
+      const shown = card.textContent?.includes("Auto-fix") ?? false;
+      view.unmount();
+      return shown;
+    };
+    expect(await autoFixRow(true)).toBe(true);
+    expect(await autoFixRow(false)).toBe(false);
+  });
+
+  // Shrunk from a local model of presses and Escape around a card's PR chip:
+  // closing the chip's own menu returns focus to the chip, which opens its
+  // card, so the next Escape lands on the chip with its card open.
+  it("keeps the selection when Escape closes a card the chip menu's focus return opened", async () => {
+    renderMap(4, { prs: [ATTACHED_PR] });
+    await ready();
+    await sweepEverything();
+    await waitFor(() => expect(selectedShells().length).toBeGreaterThan(1));
+    const before = selectedShells().length;
+    const chip = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-pr-url="${ATTACHED_PR.url}"]`);
+      if (!element) throw new Error("no PR chip");
+      return element;
+    });
+
+    fireEvent.contextMenu(chip, { clientX: 20, clientY: 20 });
+    const menu = await screen.findByRole("menu");
+    fireEvent.keyDown(within(menu).getAllByRole("menuitem")[0]!, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).not.toBeNull());
+    fireEvent.keyDown(chip, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".pr-status-card")).toBeNull());
+    expect(selectedShells()).toHaveLength(before);
   });
 });

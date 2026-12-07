@@ -1,5 +1,50 @@
 # Changelog
 
+## v1.6.9 - 2026-12-07
+
+- Factory - Define repository policy in .pwragent/FACTORY.md and load optional workflow files from the default branch. Triage incoming work and record structured outcomes for finished runs. New briefs support screenshots, model selection, and workspace controls.
+- MCP Servers - Configure headers and custom OAuth clients for remote servers, paste back sign-in responses, and import server configurations from Antigravity and Kiro.
+- Claude and Codex - See files returned by Claude tools and preview selectable options. Preserve Claude history and task outcomes, and keep Codex tool groups together while output streams.
+- Grok - Track background and scheduled prompts as turns, and keep operator messages queued until the current turn finishes.
+- Projects and Navigation - Open the forge repository and upstream from a project card, see the thread and PR in merge notices, and automatically fold Settled sections left out of view.
+- Performance - Reopen Factory using retained snapshots and avoid repeated Git checks for broken worktree links.
+
+## v1.6.8 - 2026-12-06
+
+- Factory - Work with local threads and policies, configure PR workflows, and compose with skills. Find projects more easily in the scope picker and track semi-automatic work on headless owners.
+- Pull Requests - Merge eligible GitLab merge requests and show merge actions only when the connected forge account has write permission. Resolve base branches more reliably in repositories with multiple remotes.
+- Token Miser - Use automatic Token Miser v2 with upstream Codex on supported POSIX setups. Improve Claude command-output handling and reduce noisy search output.
+- Transcript - Keep your reading position when new output arrives and keep Jump to latest above pinned rows. Show message times in the conversation without separate role labels.
+- Performance and Maintenance - Reduce repeated Git launches and sidebar CPU bursts. Handle locked worktrees from Archive Settled and avoid per-thread toasts during bulk maintenance.
+
+## v1.6.7 - 2026-12-05
+
+- Factory - Find stale to-dos, keep queue snoozes across sessions, and work through queued decisions by voice. Start a revert PR from Factory, and filter the project picker to find active projects faster.
+- Auto-fix - Limit background reads for overlays and reduce repeated checks for missing checkouts.
+
+## v1.6.6 - 2026-12-05
+
+- Factory Decision Queue - Start the morning with a queue that shows which PRs are ready to land, which finished drafts are ready for review, and why other PRs are held. Queue, Kanban, and Timeline agree on what's ready.
+- Factory Merging - Merge an eligible PR from its drawer or squash-merge ready PRs across repositories in one review sheet. Factory checks CI, review coverage, and mergeability for the current PR commit and shows when GitHub accepts a PR into its merge queue. Policy-held and hard-to-undo changes stay out of bulk merge.
+- Factory Review and Backlog - See a change summary in the Proof Strip, refresh evidence from the drawer, and dispatch the selected Linear issue from Backlog.
+- Desktop - Reduce usage writes during streaming reviews and task monitors. Keep inline code and image overlays below sticky table headers and pinned columns.
+
+## v1.6.5 - 2026-12-05
+
+- Claude Artifacts - See artifacts at the end of a turn and find them again in Details under Changes. Keep superseded reasoning out of paginated transcript history.
+- Thread Maintenance - Follow each parallel maintenance item in its own row with its current activity and elapsed time. Archive settled threads older than 1, 3, 7, or 30 days, and process bulk hibernation and archive faster.
+- Usage and Pricing - Load and render Usage Activity with less work, price new requests incrementally, and group Token Miser’s OpenAI Decisions usage under Token Miser capture.
+- Remote Viewers - Keep local agent runtime update notices scoped to the local app. Stabilize the sidebar when host data changes and preserve the order of Codex status updates.
+
+## v1.6.4 - 2026-12-04
+
+- PDFs and Files - See covers for sent PDFs in transcripts across agent backends. Open sent PDFs in the Files window, including retained PDFs on Federation peers.
+- Factory - See next steps based on the PR's current state and start managed reviews when the owning backend supports them. Record OpenAI Decisions usage keep walkthrough focus and commands consistent, and refresh the board when pending review coverage resolves.
+- Attention and Star Map - Filter by emoji from the Attention hover card. Lens tabs have hover cards, with emoji on Updated, Created, and Drafts.
+- Transcripts - Update Find matches during streaming and preserve the active highlight as its row comes into view. Keep footnote labels stable, render images where Markdown places them, make Jump to latest reliable during an earlier scroll, and float the table toolbar above the table.
+- Threads and Providers - Release waits when settling a thread so its checkout can hibernate. Improve login-shell environment handling for ACP and runtimes, and select the default context window when choosing a paired Claude model.
+- Sidebar and Usage - Keep sidebar changes from being undone by stale updates, and reduce disk writes from usage collection and streamed tool output.
+
 ## v1.6.3 - 2026-12-03
 
 - Factory - Follow pull requests in a Timeline view, see active agents across hosts, and check how long work spends in each stage. The opt-in delivery loop can now run against connected Linear and GitHub accounts.

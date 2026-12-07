@@ -111,6 +111,12 @@ const federationMock = vi.hoisted(() => {
     setThreadAgent: vi.fn(),
     setThreadTokenMiser: vi.fn(),
     inspectTokenMiserOutput: vi.fn(async () => ({ available: false })),
+    readTranscriptPdfBytes: vi.fn(
+      async (
+        _request?: { path: string },
+        _options?: { signal?: AbortSignal },
+      ): Promise<{ data: Uint8Array }> => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }),
+    ),
     readThreadFamilyPricing: vi.fn(),
     archiveThread: vi.fn(async (request: ArchiveThreadRequest) => ({
       backend: request.backend,
@@ -2046,7 +2052,7 @@ describe("app server ipc", () => {
     }
   });
 
-  it("reads a sent PDF only for a local window, and only from the thread's retained copies", async () => {
+  it("routes remote PDF reads to the owning peer and guards local reads to retained copies", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-read-transcript-pdf-ipc-"));
     const outside = path.join(root, "outside.pdf");
     await writeFile(outside, "%PDF-1.7\n");
@@ -2056,7 +2062,51 @@ describe("app server ipc", () => {
       const handler = handlers.get(NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL);
       expect(handler).toBeDefined();
 
-      // A federation window's thread is retained on its owner, never here.
+      const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+      const remotePath = "/owner/state/thread-assets/claude/t1/abc/Resume.pdf";
+      const senderListeners = new Map<string, () => void>();
+      const sender = {
+        id: 1,
+        once: vi.fn((event: string, listener: () => void) => {
+          senderListeners.set(event, listener);
+        }),
+        off: vi.fn((event: string) => {
+          senderListeners.delete(event);
+        }),
+      };
+      const remoteResponse = await handler!(
+        { sender },
+        { path: remotePath, federationTarget: remoteTarget },
+      );
+      expect(remoteResponse).toEqual({ data: new Uint8Array([37, 80, 68, 70, 45]) });
+      expect(federationMock.remoteBackend.readTranscriptPdfBytes).toHaveBeenCalledWith(
+        { path: remotePath },
+        { signal: expect.any(AbortSignal) },
+      );
+      expect(sender.off).toHaveBeenCalledWith("destroyed", expect.any(Function));
+
+      // Destroying the Files window aborts an in-flight federated PDF read.
+      let capturedSignal: AbortSignal | undefined;
+      federationMock.remoteBackend.readTranscriptPdfBytes.mockImplementationOnce(
+        async (_req: unknown, options?: { signal?: AbortSignal }) => {
+          capturedSignal = options?.signal;
+          return await new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener("abort", () => {
+              reject(options.signal?.reason ?? new Error("aborted"));
+            }, { once: true });
+          });
+        },
+      );
+      const inFlight = handler!(
+        { sender },
+        { path: remotePath, federationTarget: remoteTarget },
+      );
+      expect(capturedSignal?.aborted).toBe(false);
+      senderListeners.get("destroyed")?.();
+      await expect(inFlight).rejects.toThrow("PDF viewer window closed.");
+      expect(capturedSignal?.aborted).toBe(true);
+
+      // A federation window without a remote target is never served local disk.
       await expect(handler!({ sender: { id: 999 } }, { path: outside }))
         .rejects.toThrow("Remote attachments cannot be read on the viewing instance.");
       // A local window still gets only a retained copy, never an arbitrary PDF.
@@ -12951,9 +13001,14 @@ describe("app server ipc", () => {
     const service = appServerService as unknown as {
       setThreadPrAttachment: (key: string, attachment: { backend: AppServerBackendKind; primaryRepoKey: string; prs: PrSummary[] }) => void;
     };
-    const attach = (rows: PrSummary[]) => service.setThreadPrAttachment(`codex:${thread.threadId}`, {
-      backend: thread.backend, primaryRepoKey: "github.com/fixture/review-stack-read", prs: rows,
-    });
+    const stored = new Map<string, PrSummary[]>();
+    readNavigationPullRequests.mockImplementation(refs => refs.map(({ threadId }) => stored.get(threadId) ?? []));
+    const attach = (rows: PrSummary[], owner: { backend: AppServerBackendKind; threadId: string } = thread) => {
+      stored.set(owner.threadId, rows);
+      service.setThreadPrAttachment(buildThreadIdentityKey(owner.backend, owner.threadId), {
+        backend: owner.backend, primaryRepoKey: "github.com/fixture/review-stack-read", prs: rows,
+      });
+    };
     const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
     const listing = vi.spyOn(getDesktopBackendRegistry(), "listThreads").mockResolvedValue([{
       id: thread.threadId, source: thread.backend, title: "Stacked review", titleSource: "explicit",
@@ -12990,9 +13045,7 @@ describe("app server ipc", () => {
     // activity clears, the same PRs and Git refs allow the upper review.
     await runGitCommand(cwd, ["switch", "lower"]);
     const lowerKey = buildThreadIdentityKey("claude", "review-stack-lower");
-    service.setThreadPrAttachment(lowerKey, {
-      backend: "claude", primaryRepoKey: "github.com/fixture/review-stack-read", prs: [prs[0]!],
-    });
+    attach([prs[0]!], { backend: "claude", threadId: "review-stack-lower" });
     attach([{ ...prs[1]!, linkedDirectoryPaths: [linked] }]);
     listing.mockResolvedValue([{
       id: thread.threadId, source: thread.backend, title: "Upper review", titleSource: "explicit",
@@ -15347,6 +15400,94 @@ describe("app server ipc", () => {
         },
       );
     });
+  });
+
+  it("keeps detached PRs out of openPrBaseHints after attached PR alias deduplication and clears hints on dispose", async () => {
+    const {
+      getDesktopAppServerService,
+      resetAppServerServiceForTests,
+    } = await import("../app-server/desktop-app-server-service");
+    const service = getDesktopAppServerService();
+    const attachedHeadSha = "c".repeat(40);
+    const detachedHeadSha = "d".repeat(40);
+    const oldAliasPr = githubPr({
+      number: 144,
+      org: "tobi",
+      repo: "old-disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: attachedHeadSha,
+      url: "https://github.com/tobi/old-disktree/pull/144",
+    });
+    const newAliasPr = githubPr({
+      number: 144,
+      org: "tobi",
+      repo: "disktree",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: attachedHeadSha,
+      url: "https://github.com/tobi/disktree/pull/144",
+    });
+    const detachedOpenPr = githubPr({
+      number: 200,
+      org: "pwrdrvr",
+      repo: "PwrDisk",
+      state: "passing",
+      lifecycleState: "open",
+      headRefName: "ci/memory-budget-gate",
+      baseRefName: "main",
+      headSha: detachedHeadSha,
+      url: "https://github.com/pwrdrvr/PwrDisk/pull/200",
+    });
+
+    const internal = service as unknown as {
+      rememberPublishedPrCommitShasForThread: (params: {
+        backend: "codex";
+        threadId: string;
+        worktreePath: string;
+        prs: PrSummary[];
+        detachedPrs: PrSummary[];
+      }) => string | undefined;
+      prRepositoryAliases: { learn: (requestedUrl: string | undefined, returned: Pick<PrSummary, "url"> | undefined) => boolean };
+      getWorktreePrHints: (worktreePath: string) => {
+        acceptedPushedCommitShas: string[];
+        openPrBaseHints: Array<{ headRefName: string; baseRefName: string; repositoryKey: string }>;
+      };
+    };
+
+    try {
+      // Before alias is learned, both attached entries are distinct keys (length 2).
+      internal.rememberPublishedPrCommitShasForThread({
+        backend: "codex",
+        threadId: "thread-alias",
+        worktreePath: "/repo/wt",
+        prs: [oldAliasPr, newAliasPr],
+        detachedPrs: [detachedOpenPr],
+      });
+      // Learning the repo rename collapses the two attached entries into one.
+      // Re-canonicalizing must not slice into trailing detachedOpenPr.
+      internal.prRepositoryAliases.learn(oldAliasPr.url, newAliasPr);
+
+      const hints = internal.getWorktreePrHints("/repo/wt");
+      expect(hints.acceptedPushedCommitShas.sort()).toEqual([attachedHeadSha, detachedHeadSha]);
+      expect(hints.openPrBaseHints).toEqual([{
+        headRefName: "ci/memory-budget-gate",
+        baseRefName: "main",
+        repositoryKey: "github.com/tobi/disktree",
+      }]);
+
+      await service.close();
+      expect(internal.getWorktreePrHints("/repo/wt")).toEqual({
+        acceptedPushedCommitShas: [],
+        openPrBaseHints: [],
+      });
+    } finally {
+      resetAppServerServiceForTests();
+    }
   });
 
   it("registers forge tools that act only in the calling thread's repositories", async () => {

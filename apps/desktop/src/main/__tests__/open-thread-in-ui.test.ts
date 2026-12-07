@@ -3,7 +3,7 @@ import type { WebContents } from "electron";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createOpenThreadInUi } from "../shell/native-voice/open-thread-in-ui";
-import { publishOperatorFocus, readOperatorFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
+import { publishOperatorFocus, readOperatorFocus, recordOperatorWindowFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
 
 vi.mock("../shell/primary-main-window", () => ({ primaryMainWindowWebContents: () => undefined }));
 vi.mock("../shell/window-show-thread", () => ({ requestShowThread: vi.fn() }));
@@ -31,10 +31,12 @@ describe("open_thread in the graphical main window", () => {
     expect(await open(args)).toMatchObject({ ok: false, error: { code: "ui_not_available" } });
   });
 
-  it("targets the local main window whose operator focus was most recently published", async () => {
+  it("targets the local main window the operator most recently focused", async () => {
     const first = windowContents(1);
     const latest = windowContents(2);
+    recordOperatorWindowFocus(first, "main");
     publishOperatorFocus({ webContents: first, focus: { view: "settings" }, now: 1 });
+    recordOperatorWindowFocus(latest, "main");
     publishOperatorFocus({ webContents: latest, focus: { view: "thread" }, now: 2 });
     const send = vi.fn(() => latest);
     const open = createOpenThreadInUi({ send, localInstanceId: async () => "local" });
@@ -106,7 +108,9 @@ describe("open_thread in the graphical main window", () => {
   it("still targets the local main window for open_thread after Factory publishes view='factory' focus", async () => {
     const main = windowContents(1);
     const factory = windowContents(2);
+    recordOperatorWindowFocus(main, "main");
     publishOperatorFocus({ webContents: main, focus: { view: "thread" }, now: 1 });
+    recordOperatorWindowFocus(factory, "factory");
     publishOperatorFocus({
       webContents: factory,
       focus: {

@@ -5,6 +5,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentType,
@@ -20,6 +21,10 @@ import {
   THREAD_TODO_RESOLUTION_RESULTS,
   threadTodoItemProgress,
 } from "@pwragent/shared/contracts/thread-todos";
+import {
+  partitionThreadTodosByStaleness,
+  type ThreadTodoStalenessThreadContext,
+} from "@pwragent/shared/thread-todo-staleness";
 import { codexAsyncQuestionItemId } from "@pwragent/shared/codex-async-questions";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import {
@@ -40,6 +45,10 @@ import { tooltipHandlers, useViewportTooltip } from "../../lib/useViewportToolti
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useCloseOnOutsidePointer } from "./TodoFactMenu";
 import { isNavigationBusy } from "../../../../shared/navigation-ipc-result";
+import { StaleTodosTray } from "./StaleTodosTray";
+import { useStaleTodoKeepActiveIds } from "./stale-todo-keep-active";
+
+const EMPTY_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 
 export type ThreadTodoScope = "thread" | "project" | "all";
 
@@ -151,6 +160,11 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
   const [groupMenu, setGroupMenu] = useState<{ x: number; y: number }>();
   const [showResolved, setShowResolved] = useState(false);
   const [actionError, setActionError] = useState<string>();
+  const [staleBusy, setStaleBusy] = useState(false);
+  const [staleError, setStaleError] = useState<string>();
+  const localKeepActive = useStaleTodoKeepActiveIds();
+  const effectiveKeepActiveIds = view.keepActiveIds ?? localKeepActive.keepActiveIds;
+  const markKeepActive = view.keepActive ?? ((todo: ThreadTodo) => localKeepActive.markKeepActive(todo.id));
   // A Done-list owner failure, apart from card actions so neither clears
   // the other.
   const [listingError, setListingError] = useState<string>();
@@ -235,14 +249,62 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
         return true;
     }
   };
+  const stalenessPartition = useMemo(() => {
+    if (view.staleEntries && view.staleIds) {
+      const active = view.staleIds.size === 0
+        ? view.open
+        : view.open.filter((todo) => !view.staleIds!.has(todo.id));
+      return { active, stale: view.staleEntries };
+    }
+    return partitionThreadTodosByStaleness(
+      view.open,
+      view.threadStalenessByKey ?? EMPTY_STALENESS_MAP,
+      { now: Date.now(), keepActiveIds: effectiveKeepActiveIds },
+    );
+  }, [effectiveKeepActiveIds, view.open, view.staleEntries, view.staleIds, view.threadStalenessByKey]);
+
   const openItemsIn = (lens: ThreadTodoScope): PanelItem[] => [
     ...view.waits
       .filter((wait) => waitInScope(wait, lens) && operatorWaitMatchesFilter(wait, props.filter))
       .map((wait): PanelItem => ({ type: "wait", key: wait.key, wait })),
-    ...view.open
+    ...stalenessPartition.active
       .filter((todo) => todoInScope(todo, lens) && threadTodoMatchesFilter(todo, props.filter))
       .map((todo): PanelItem => ({ type: "todo", key: operatorTodoItemKey(todo.id), todo })),
   ];
+  const scopedStaleEntries = useMemo(
+    () => stalenessPartition.stale.filter(
+      ({ todo }) => todoInScope(todo, activeScope) && threadTodoMatchesFilter(todo, props.filter),
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stalenessPartition.stale, activeScope, props.filter, threadKey, projectKey, props.projectOwner?.instanceId],
+  );
+  const handleTidyAllStale = useCallback(async () => {
+    if (scopedStaleEntries.length === 0) return;
+    setStaleBusy(true);
+    setStaleError(undefined);
+    try {
+      const batchItems = scopedStaleEntries.map(({ todo, assessment }) => ({
+        id: todo.id,
+        status: assessment.suggestedResolution,
+        allowOpenItems: true,
+      }));
+      if (view.resolveBatch) {
+        const result = await view.resolveBatch(batchItems);
+        if (result.failed?.length) {
+          setStaleError(`Could not tidy ${result.failed.length} ${result.failed.length === 1 ? "card" : "cards"}: ${result.failed[0]!.error}`);
+        }
+      } else {
+        for (const item of batchItems) {
+          const target = scopedStaleEntries.find((entry) => entry.todo.id === item.id)?.todo;
+          if (target) await view.resolve(target, item.status, undefined, { allowOpenItems: true });
+        }
+      }
+    } catch (error) {
+      setStaleError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStaleBusy(false);
+    }
+  }, [scopedStaleEntries, view]);
   const items: PanelItem[] | undefined = showResolved
     ? resolved
       ?.filter((todo) => todoInScope(todo, activeScope) && threadTodoMatchesFilter(todo, props.filter))
@@ -408,7 +470,7 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
           {!groups ? (
             <p className="context-empty">Loading to-dos…</p>
           ) : groups.length === 0 ? (
-            <p className="context-empty">{emptyText}</p>
+            scopedStaleEntries.length > 0 && !showResolved ? null : <p className="context-empty">{emptyText}</p>
           ) : (
             groups.map((group, index) => {
               const folded = isCollapsed(group);
@@ -598,6 +660,30 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
               );
             })
           )}
+          {!showResolved && scopedStaleEntries.length > 0 ? (
+            <StaleTodosTray
+              entries={scopedStaleEntries}
+              busy={staleBusy}
+              error={staleError}
+              testId="stale-todos-tray"
+              getThreadTitle={(todo) => (threadTodoThreadKey(todo) === threadKey ? undefined : view.threadTitle(todo))}
+              onTidyAll={() => void handleTidyAllStale()}
+              onMarkDone={(todo) => {
+                setStaleError(undefined);
+                void view.resolve(todo, "done", undefined, { allowOpenItems: true }).catch((error: unknown) => {
+                  setStaleError(error instanceof Error ? error.message : String(error));
+                });
+              }}
+              onDismiss={(todo) => {
+                setStaleError(undefined);
+                void view.resolve(todo, "dismissed").catch((error: unknown) => {
+                  setStaleError(error instanceof Error ? error.message : String(error));
+                });
+              }}
+              onKeepActive={(todo) => markKeepActive(todo)}
+              onOpenThread={(todo) => view.openThread(todo)}
+            />
+          ) : null}
         </div>
         {unavailableInstances.length > 0 ? (
           <footer className="thread-todos-panel__footnote">

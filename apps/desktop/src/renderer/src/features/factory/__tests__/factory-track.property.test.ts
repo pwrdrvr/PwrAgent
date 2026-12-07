@@ -115,6 +115,20 @@ describe("factoryTrack", () => {
     }));
   });
 
+  it("does not present an inventory approval as review of a different selected head", () => {
+    const pr: FactoryProjectPullRequest = {
+      number: 7, title: "PR", url: "https://github.com/example/repo/pull/7", lifecycle: "open",
+      draft: false, firstParty: true, revision: { headOid: OLDER, baseOid: BASE },
+      activity: { checks: "absent", review: "approved" },
+    };
+    const evidence: FactoryEvidenceSnapshot = {
+      pullRequest: { ...pr, activity: undefined }, revision: { headOid: HEAD, baseOid: BASE },
+      ci: "passed", review: "absent", revisionState: "current", reviewCoverage: "complete",
+      receipts: [], digest: "fixture", candidate: { kind: "none" },
+    };
+    expect(prStatus(pr, evidence)).toEqual({ lane: "Waiting", reason: "Landing evidence incomplete" });
+  });
+
   it("never leaves an unopened PR with failing checks or requested changes out of Needs you", () => {
     fc.assert(fc.property(pullRequest(7), (pr) => {
       const open = pr.lifecycle === "open" && !pr.draft && pr.firstParty;

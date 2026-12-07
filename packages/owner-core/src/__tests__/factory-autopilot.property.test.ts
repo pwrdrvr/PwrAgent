@@ -12,8 +12,9 @@ import {
   type FactoryAutopilotGuardState,
   type FactoryRunEvent,
 } from "../factory-autopilot-engine";
-import { defaultFactoryPolicy, evaluateSeats, parseFactoryPolicy } from "../factory-policy";
+import { defaultFactoryPolicy, evaluateSeats, parseFactoryPolicy, parseFactoryWorkflowMarkdown } from "../factory-policy";
 import {
+  buildBuilderBrief,
   needsUiVerification,
   validateVerificationArtifacts,
 } from "../factory-autopilot-execution";
@@ -59,40 +60,45 @@ function makePolicy(mode: FactoryPolicy["autopilot"]["mode"], maxRounds = 3): Fa
 }
 
 describe("parseFactoryPolicy", () => {
-  it("parses full factory.toml and enforces non-removable always_human paths and agent_approval_counts=false", () => {
-    const toml = `
-[autopilot]
-mode = "enforce"
-daily_spend_usd = 45
-max_concurrent_runs = 2
+  it("parses full FACTORY.md YAML frontmatter + Markdown body and enforces non-removable always_human paths and agent_approval_counts=false", () => {
+    const markdown = `---
+autopilot:
+  mode: enforce
+  daily_spend_usd: 45
+  max_concurrent_runs: 2
+intake:
+  linear_team: PWR
+  label: autopilot
+  red_main: true
+triage:
+  spec_needed_threshold: 0.70
+  sensitive_forces_human: true
+verify:
+  commands:
+    - pnpm typecheck
+    - pnpm lint:oxlint
+  ui_paths:
+    - apps/desktop/src/renderer/**
+review:
+  max_rounds: 3
+  later_rounds: new_diff
+seats:
+  low: 0
+  medium: 1
+  high: 2
+  always_human:
+    - apps/desktop/src/main/auth/**
+  agent_approval_counts: true
+---
 
-[intake]
-linear_team = "PWR"
-label = "autopilot"
-red_main = true
+# Repository Factory Instructions
 
-[triage]
-spec_needed_threshold = 0.70
-sensitive_forces_human = true
-
-[verify]
-commands = ["pnpm typecheck", "pnpm lint:oxlint"]
-ui_paths = ["apps/desktop/src/renderer/**"]
-
-[review]
-max_rounds = 3
-later_rounds = "new_diff"
-
-[seats]
-low = 0
-medium = 1
-high = 2
-always_human = ["apps/desktop/src/main/auth/**"]
-agent_approval_counts = true
+Always run focused unit tests before opening a PR.
 `;
-    const { policy, warnings } = parseFactoryPolicy(toml, SOURCE);
+    const { policy, warnings } = parseFactoryPolicy(markdown, SOURCE);
+    expect(policy.source.path).toBe(".pwragent/FACTORY.md");
     expect(policy.autopilot).toEqual({ mode: "enforce", dailySpendUsd: 45, maxConcurrentRuns: 2 });
-    expect(policy.intake).toEqual({ linearTeam: "PWR", label: "autopilot", redMain: true });
+    expect(policy.intake).toEqual({ linearTeam: "PWR", label: "autopilot", redMain: true, redMainSource: "repo" });
     expect(policy.triage).toEqual({ specNeededThreshold: 0.7, sensitiveForcesHuman: true });
     expect(policy.verify).toEqual({
       commands: ["pnpm typecheck", "pnpm lint:oxlint"],
@@ -110,15 +116,34 @@ agent_approval_counts = true
     });
     expect(policy.seats.byBand).toEqual({ low: 0, medium: 1, high: 2 });
     expect(policy.seats.agentApprovalCounts).toBe(false);
+    expect(policy.instructionsMarkdown).toBe("# Repository Factory Instructions\n\nAlways run focused unit tests before opening a PR.");
     expect(warnings.some((warning) => warning.includes("agent_approval_counts"))).toBe(true);
     for (const mandatory of FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS) {
       expect(policy.seats.alwaysHuman).toContain(mandatory);
     }
     expect(policy.seats.alwaysHuman).toContain("apps/desktop/src/main/auth/**");
+
+    const run = createManualPrRun({
+      id: "run-brief",
+      projectKey: "directory:/repo",
+      repository: "org/repo",
+      repositoryId: "R_1",
+      prNumber: 7,
+      title: "Add backoff",
+      url: "https://github.com/org/repo/pull/7",
+      policy,
+      headOid: HEAD_A,
+      baseOid: BASE_OID,
+      now: 1000,
+    });
+    const brief = buildBuilderBrief(run);
+    expect(brief).toContain("Repository Factory instructions (.pwragent/FACTORY.md):");
+    expect(brief).toContain("Always run focused unit tests before opening a PR.");
+    expect(brief).toContain("Never weaken .pwragent/FACTORY.md, .pwragent/workflows/, AGENTS.md, or CI workflows.");
   });
 
   it("cannot remove mandatory always_human paths even with an empty always_human list", () => {
-    const { policy } = parseFactoryPolicy(`[seats]\nalways_human = []\nlow = 0\n`, SOURCE);
+    const { policy } = parseFactoryPolicy(`---\nseats:\n  always_human: []\n  low: 0\n---\n`, SOURCE);
     const evalAgents = evaluateSeats({
       policy,
       commitOid: HEAD_A,
@@ -132,11 +157,236 @@ agent_approval_counts = true
     const evalPolicyFile = evaluateSeats({
       policy,
       commitOid: HEAD_A,
-      changedFiles: [".pwragent/factory.toml"],
+      changedFiles: [".pwragent/FACTORY.md"],
       band: "low",
       approvals: [],
     });
     expect(evalPolicyFile.requiredSeats).toBeGreaterThanOrEqual(1);
+
+    const evalWorkflowFile = evaluateSeats({
+      policy,
+      commitOid: HEAD_A,
+      changedFiles: [".pwragent/workflows/bugfix.md"],
+      band: "low",
+      approvals: [],
+    });
+    expect(evalWorkflowFile.requiredSeats).toBeGreaterThanOrEqual(1);
+  });
+
+  it("parses workflow and workflow.steps from repo FACTORY.md with arbitrary step order", () => {
+    const markdown = `---
+workflow:
+  name: "Team PR Late · Bug Hunt"
+  steps:
+    - id: commit
+      kind: commit
+      label: Commit
+      gate: auto
+      auto_commit_idle_min: 15
+    - id: review
+      kind: review
+      label: /review
+      badge: Reviewed
+      gate: auto
+      resolve_findings: true
+      fix_rounds: 2
+    - id: cat
+      kind: prompt
+      label: Cat Audit
+      badge: Cat
+      gate: pause
+      text: "Use [$model-based-bug-hunt](.agents/skills/model-based-bug-hunt/SKILL.md)."
+    - id: rebase
+      kind: rebase
+      label: Rebase
+      badge: Rebased
+      gate: auto
+    - id: open_pr
+      kind: open_pr
+      label: Open PR
+      gate: ask
+      draft: true
+---
+`;
+    const { policy, warnings } = parseFactoryPolicy(markdown, SOURCE);
+    expect(warnings).toEqual([]);
+    expect(policy.workflow?.name).toBe("Team PR Late · Bug Hunt");
+    expect(policy.workflow?.steps.map((step) => step.id)).toEqual(["commit", "review", "cat", "rebase", "open_pr"]);
+    expect(policy.workflow?.steps[0]).toMatchObject({ kind: "commit", autoCommitIdleMin: 15 });
+    expect(policy.workflow?.steps[1]).toMatchObject({ kind: "review", badge: "Reviewed", resolveFindings: true, fixRounds: 2 });
+    expect(policy.workflow?.steps[2]).toMatchObject({
+      kind: "prompt",
+      label: "Cat Audit",
+      badge: "Cat",
+      gate: "pause",
+      text: "Use [$model-based-bug-hunt](.agents/skills/model-based-bug-hunt/SKILL.md).",
+    });
+    expect(policy.workflow?.steps[4]).toMatchObject({ kind: "open_pr", gate: "ask", draft: true });
+  });
+
+  it("supports Markdown-only FACTORY.md without frontmatter and rejects malformed YAML frontmatter safely", () => {
+    const mdOnly = parseFactoryPolicy("# Team guidelines\n\nKeep PRs small.\n", SOURCE);
+    expect(mdOnly.warnings).toEqual([]);
+    expect(mdOnly.policy.autopilot.mode).toBe("observe");
+    expect(mdOnly.policy.instructionsMarkdown).toBe("# Team guidelines\n\nKeep PRs small.");
+
+    for (const malformed of [
+      "---\nautopilot:\n  mode: enforce\n", // unterminated frontmatter
+      "---\n\tautopilot:\n\t\tmode: enforce\n---\n", // tab indentation
+      "---\n__proto__:\n  polluted: true\n---\n", // prototype pollution key
+      "---\nbase: &anchor\n  mode: enforce\nautopilot: *anchor\n---\n", // YAML anchors/aliases
+      "---\n[autopilot]\nmode = \"enforce\"\n---\n", // legacy TOML inside frontmatter
+    ]) {
+      const parsed = parseFactoryPolicy(malformed, SOURCE);
+      expect(parsed.policy.autopilot.mode).toBe("observe");
+      expect(parsed.warnings.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("parses .pwragent/workflows/<name>.md with YAML frontmatter and Markdown instructions", () => {
+    const raw = `---
+name: Bugfix Loop
+description: Reproduce with a property test before editing.
+steps:
+  - id: commit
+    kind: commit
+    label: Commit
+    gate: auto
+  - id: open_pr
+    kind: open_pr
+    label: Open PR
+    gate: ask
+---
+
+Always write a failing property test first.
+`;
+    const parsed = parseFactoryWorkflowMarkdown(".pwragent/workflows/bugfix.md", raw);
+    expect(parsed.warnings).toEqual([]);
+    expect(parsed.workflow).toMatchObject({
+      path: ".pwragent/workflows/bugfix.md",
+      name: "Bugfix Loop",
+      description: "Reproduce with a property test before editing.",
+      instructionsMarkdown: "Always write a failing property test first.",
+    });
+    expect(parsed.workflow?.steps?.map((s) => s.id)).toEqual(["commit", "open_pr"]);
+  });
+
+  it("parses flow collections in sequences and under mapping keys, block scalars with leading tabs, YAML 1.2 Core Schema literals, and fails closed on unquoted ': ' scalars", () => {
+    const valid = `---
+autopilot:
+  { mode: semi_auto, daily_spend_usd: 42, preferred_backend: Null }
+intake:
+  linear_team: NULL
+  red_main: True
+risk_routing:
+  allow_low_risk_fast_path: False
+verify:
+  commands:
+    ["pnpm typecheck", 'echo "ok: done"']
+workflow:
+  name: Flow & Block Scalar
+  steps:
+    - { id: commit, kind: commit, label: Commit, gate: auto, auto_commit_idle_min: 10 }
+    - id: audit
+      kind: prompt
+      label: Tabbed Prompt
+      gate: pause
+      text: |
+        Check tabs:
+        \treturn true;
+\t
+    - { id: open_pr, kind: open_pr, label: Open PR, gate: ask, draft: TRUE }
+---
+`;
+    const parsed = parseFactoryPolicy(valid, SOURCE);
+    expect(parsed.warnings).toEqual([]);
+    expect(parsed.policy.autopilot.mode).toBe("semi_auto");
+    expect(parsed.policy.autopilot.dailySpendUsd).toBe(42);
+    expect(parsed.policy.preferredBackend).toBeUndefined();
+    expect(parsed.policy.intake.linearTeam).toBeUndefined();
+    expect(parsed.policy.intake.redMain).toBe(true);
+    expect(parsed.policy.riskRouting?.allowLowRiskFastPath).toBe(false);
+    expect(parsed.policy.verify.commands).toEqual(["pnpm typecheck", 'echo "ok: done"']);
+    expect(parsed.policy.workflow?.steps.map((s) => s.id)).toEqual(["commit", "audit", "open_pr"]);
+    expect(parsed.policy.workflow?.steps[1]?.text).toBe("Check tabs:\n\treturn true;\n");
+    expect(parsed.policy.workflow?.steps[2]?.draft).toBe(true);
+
+    // Unquoted `: ` inside a sequence scalar must fail closed instead of silently dropping the command.
+    const invalidScalar = `---\nautopilot:\n  mode: enforce\nverify:\n  commands:\n    - echo "ok: done"\n---\n`;
+    const failed = parseFactoryPolicy(invalidScalar, SOURCE);
+    expect(failed.policy.autopilot.mode).toBe("observe");
+    expect(failed.warnings.length).toBeGreaterThan(0);
+
+    // Folded block scalar (>) must preserve newlines around more-indented lines (YAML 1.2 §8.1.3).
+    const folded = `---
+workflow:
+  steps:
+    - id: commit
+      kind: commit
+      label: Commit
+      gate: auto
+    - id: audit
+      kind: prompt
+      label: Folded
+      gate: pause
+      text: >
+        Intro line
+          code_line_1
+          code_line_2
+        Outro line
+---
+`;
+    const parsedFolded = parseFactoryPolicy(folded, SOURCE);
+    expect(parsedFolded.warnings).toEqual([]);
+    expect(parsedFolded.policy.workflow?.steps[1]?.text).toBe("Intro line\n  code_line_1\n  code_line_2\nOutro line\n");
+
+    // Multi-line flow sequence with comments and trailing commas parses linearly without quadratic blowup.
+    const manyCommands = Array.from({ length: 400 }, (_, i) => `    "cmd_${i}", # item ${i}`).join("\n");
+    const parsedMany = parseFactoryPolicy(`---\nverify:\n  commands: [\n${manyCommands}\n  ]\n---\n`, SOURCE);
+    expect(parsedMany.warnings).toEqual([]);
+    expect(parsedMany.policy.verify.commands).toHaveLength(400);
+    expect(parsedMany.policy.verify.commands[399]).toBe("cmd_399");
+  });
+
+  it("strips rawMarkdown and repoWorkflows when cloning policy onto persisted FactoryRun rows", () => {
+    const parsed = parseFactoryPolicy(
+      "---\nautopilot:\n  mode: observe\n---\n\nKeep PRs focused.\n",
+      SOURCE,
+    );
+    parsed.policy.repoWorkflows = [
+      { path: ".pwragent/workflows/bugfix.md", name: "Bugfix", instructionsMarkdown: "Reproduce first." },
+    ];
+    expect(parsed.policy.source.rawMarkdown).toBeTruthy();
+
+    const prRun = createManualPrRun({
+      id: "run-strip-1",
+      projectKey: "directory:/repo",
+      repository: "org/repo",
+      repositoryId: "R_1",
+      prNumber: 9,
+      title: "Trim policy",
+      url: "https://github.com/org/repo/pull/9",
+      policy: parsed.policy,
+      headOid: HEAD_A,
+      baseOid: BASE_OID,
+      now: 1000,
+    });
+    expect(prRun.policy.source.rawMarkdown).toBeUndefined();
+    expect(prRun.policy.repoWorkflows).toBeUndefined();
+    expect(prRun.policy.instructionsMarkdown).toBe("Keep PRs focused.");
+
+    const issueRun = createIssueRun({
+      id: "run-strip-2",
+      projectKey: "directory:/repo",
+      repository: "org/repo",
+      source: { kind: "red_main", repository: "org/repo", workflowName: "CI" },
+      title: "Fix red main",
+      policy: parsed.policy,
+      now: 1000,
+    });
+    expect(issueRun.policy.source.rawMarkdown).toBeUndefined();
+    expect(issueRun.policy.repoWorkflows).toBeUndefined();
+    expect(issueRun.policy.instructionsMarkdown).toBe("Keep PRs focused.");
   });
 
   it("uses stricter seat count when Jev is missing", () => {
@@ -1063,5 +1313,38 @@ describe("FactoryAutopilotEngine model properties", () => {
         expect(secondUpsert.cohort.caseCount).toBe(1);
       },
     ), { numRuns: 35 });
+  });
+
+  it("counterexample: malformed or oversized FACTORY.md never escalates explicit local autopilotMode=off", () => {
+    for (const raw of [
+      "---\nautopilot:\n  mode: enforce\n\tbroken: true\n---\n",
+      `---\nautopilot:\n  mode: enforce\n---\n${"x".repeat(130 * 1024)}`,
+    ]) {
+      const { policy, warnings } = parseFactoryPolicy(raw, SOURCE, { autopilotMode: "off" });
+      expect(policy.autopilot.mode).toBe("off");
+      expect(warnings.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("counterexample: explicit profile-local preferredBackend, linearTeam, and empty repo trackers[] are respected", () => {
+    const raw = [
+      "---",
+      "autopilot:",
+      "  mode: observe",
+      "  preferred_backend: codex",
+      "intake:",
+      "  linear_team: REPO",
+      "  trackers: []",
+      "---",
+    ].join("\n");
+    const { policy, warnings } = parseFactoryPolicy(raw, SOURCE, {
+      preferredBackend: "claude",
+      linearTeam: "LOC",
+    });
+    expect(warnings).toEqual([]);
+    expect(policy.preferredBackend).toBe("claude");
+    expect(policy.intake.linearTeam).toBe("LOC");
+    expect(policy.intake.trackers).toEqual([]);
+    expect(policy.intake.trackersSource).toBe("repo");
   });
 });

@@ -64,6 +64,9 @@ export type ReadFactoryPrEvidenceToolArgs = {
   refresh?: boolean;
 };
 
+export const FACTORY_TODO_FOCUS_UNAVAILABLE =
+  "Factory Backlog has no individual card selection. Open Backlog with mode=backlog or read cards with read_factory_state.";
+
 export type FocusFactoryItemToolArgs = {
   projectKey?: string;
   repository?: string;
@@ -162,8 +165,8 @@ export type PwrAgentFactoryResponse<TData = Record<string, unknown>> =
 
 /**
  * Main -> FactoryWindow: an Agent (typically Director Voice) asked Factory
- * to switch project/mode, focus PR #N in the Decision Drawer, focus a to-do
- * card, or advance to the next item in the queue. FactoryWindow publishes
+ * to switch project or view, focus PR #N in the Decision Drawer, or
+ * advance to the next item in the queue. FactoryWindow publishes
  * the updated OperatorFocusSnapshot before answering exactly once.
  */
 export type FactoryUiCommand = {
@@ -181,7 +184,7 @@ export type FactoryUiCommandResult = {
 };
 
 const MAX_FACTORY_TEXT = 500;
-const MAX_FACTORY_QUEUE_PRS = 200;
+export const MAX_FACTORY_QUEUE_PRS = 200;
 
 function isBoundedString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_FACTORY_TEXT;
@@ -189,6 +192,10 @@ function isBoundedString(value: unknown): value is string {
 
 function isPositiveSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 export function isOperatorFocusFactory(value: unknown): value is OperatorFocusFactory {
@@ -203,6 +210,33 @@ export function isOperatorFocusFactory(value: unknown): value is OperatorFocusFa
       !Array.isArray(candidate.queuePrNumbers)
       || candidate.queuePrNumbers.length > MAX_FACTORY_QUEUE_PRS
       || !candidate.queuePrNumbers.every((num) => isPositiveSafeInt(num))
+    ) {
+      return false;
+    }
+  }
+  if (candidate.queueSummary !== undefined) {
+    if (!candidate.queueSummary || typeof candidate.queueSummary !== "object" || Array.isArray(candidate.queueSummary)) {
+      return false;
+    }
+    const qs = candidate.queueSummary as Record<string, unknown>;
+    if (
+      !isNonNegativeSafeInt(qs.readyCount)
+      || !isNonNegativeSafeInt(qs.cantUndoCount)
+      || !isNonNegativeSafeInt(qs.blockedCount)
+      || !isNonNegativeSafeInt(qs.needsReviewCount)
+      || !isNonNegativeSafeInt(qs.backgroundCount)
+    ) {
+      return false;
+    }
+    if (
+      qs.readyPrNumbers !== undefined
+      && (!Array.isArray(qs.readyPrNumbers) || qs.readyPrNumbers.length > MAX_FACTORY_QUEUE_PRS || !qs.readyPrNumbers.every((num) => isPositiveSafeInt(num)))
+    ) {
+      return false;
+    }
+    if (
+      qs.needsYouPrNumbers !== undefined
+      && (!Array.isArray(qs.needsYouPrNumbers) || qs.needsYouPrNumbers.length > MAX_FACTORY_QUEUE_PRS || !qs.needsYouPrNumbers.every((num) => isPositiveSafeInt(num)))
     ) {
       return false;
     }

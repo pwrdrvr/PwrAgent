@@ -288,6 +288,8 @@ export interface RegistryDependencies {
   acpSessionIdleCloseMs: number;
   resolveTokenMiserBoundedCommands: () => boolean;
   resolveBoundedCommandHelper: (caller: BoundedCommandCaller) => BoundedCommandHelper | undefined;
+  flushBoundedCommandDecisionsUsageFn?: () => Promise<void>;
+  closeBoundedCommandDecisionsUsageFn?: () => Promise<void>;
   resolveTokenMiserEnabledFn: () => boolean;
   resolveTokenMiserDefaultEnabledFn: () => boolean;
   resolveTokenMiserPollingReviewsEnabledFn: () => boolean;

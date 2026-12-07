@@ -212,7 +212,7 @@ it("upgrades v81 FTS keys without rebuilding rows and keeps them valid after reo
     const store = new ThreadSearchStore(db);
     store.upsertThreads([summary("one"), summary("two", "acp:gemini")]);
     const before = db.raw.prepare("SELECT rowid, * FROM thread_search_fts ORDER BY rowid").all();
-    db.raw.exec("DROP TABLE thread_search_fts_rows; DROP INDEX idx_thread_usage_lines_identity; PRAGMA user_version = 81");
+    db.raw.exec("DROP TABLE thread_search_fts_rows; DROP INDEX IF EXISTS idx_thread_usage_lines_identity; PRAGMA user_version = 81");
     db.close();
     db = StateDb.open(temp.dbPath);
     expect(db.raw.prepare("SELECT rowid, * FROM thread_search_fts ORDER BY rowid").all()).toEqual(before);
@@ -236,7 +236,7 @@ it("budgets usage-index insertion and bounded cold indexing without adding idle 
       backend: "codex", thread: "usage", status: "superseded" }));
     if (process.env.THREAD_SEARCH_BENCHMARK) console.log(JSON.stringify({ usageIndexWrites: ledger }));
     expectSqliteWriteBudget({ scenario: "thread-search-usage-identity-index", writes: ledger,
-      note: "One existing usage-line insert including the new all-status identity index. Same one commit; 28,872 bytes versus 24,752 before. At 1,000 individual inserts/day: 28.872 MB/day total, +4.120 MB/day for the index; 0 MB/day idle." });
+      note: "One existing superseded root usage-line insert after dropping redundant idx_thread_usage_lines_identity and making parent indexes partial: 16,512 bytes (16.512 MB/day at 1,000 individual inserts/day; 0 MB/day idle)." });
     const store = new ThreadSearchStore(db);
     const inventory = Array.from({ length: 200 }, (_, i) => summary(`current-${i}`));
     const service = new ThreadSearchService(store, async () => inventory);

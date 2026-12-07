@@ -1,6 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createPortal } from "react-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { AppNoticeToast } from "../AppNoticeToast";
 
 afterEach(() => {
@@ -249,6 +251,84 @@ describe("AppNoticeToast", () => {
     );
   });
 
+  it("names its thread and pull request as chips that open them, and copies their titles and links", () => {
+    const copyText = vi.fn(async () => undefined);
+    const onOpenThread = vi.fn();
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const threadLink = {
+      backend: "codex" as const,
+      threadId: "thread-1",
+      title: "Fix the flaky test",
+    };
+    const pullRequest = {
+      provider: "github.com" as const,
+      number: 11,
+      org: "acme",
+      repo: "orbit",
+      title: "Change 11",
+      url: "https://github.com/acme/orbit/pull/11",
+      state: "failing" as const,
+    };
+    try {
+      const { container } = render(
+        <AppNoticeToast
+          desktopApi={{ copyText }}
+          notice={{
+            id: "merge",
+            tone: "error",
+            title: "Could not merge #11",
+            message: "gh pr merge failed: not mergeable",
+            threadLink,
+            pullRequest,
+          }}
+          onDismiss={vi.fn()}
+          onOpenThread={onOpenThread}
+        />,
+      );
+
+      // The chips name the repository; no prose line repeats it.
+      expect(container.querySelector(".app-notice-toast__detail")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Open thread Fix the flaky test" }));
+      expect(onOpenThread).toHaveBeenCalledWith(threadLink);
+      fireEvent.click(screen.getByRole("button", { name: /^Open acme\/orbit#11 / }));
+      expect(open).toHaveBeenCalledWith(pullRequest.url, "_blank", "noopener,noreferrer");
+
+      fireEvent.click(screen.getByRole("button", { name: "Copy notice" }));
+      expect(copyText).toHaveBeenCalledWith([
+        "Could not merge #11",
+        "gh pr merge failed: not mergeable",
+        "",
+        "Thread: Fix the flaky test",
+        `Thread URL: ${buildThreadUrl(threadLink)}`,
+        "PR: acme/orbit#11 Change 11",
+        `PR URL: ${pullRequest.url}`,
+      ].join("\n"));
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  // Found by a headless-Chromium layout search over merge toasts (Hebrew,
+  // Arabic, CJK, Thai, emoji and unbroken titles at 360-1600px): a cut
+  // Hebrew or Arabic title in a left-to-right label showed its last words
+  // and lost its first ones. jsdom cannot lay text out, so this pins the
+  // mechanism: the label's direction comes from the title itself.
+  it("lets a right-to-left thread title set its chip's direction, so a cut keeps its start", () => {
+    const title = "תקן את רשימת השחרור לפני הפריסה של הגרסה הבאה";
+    render(
+      <AppNoticeToast
+        notice={{ ...notice, threadLink: { backend: "codex", threadId: "thread-1", title } }}
+        onDismiss={vi.fn()}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    const label = screen.getByRole("button", { name: `Open thread ${title}` })
+      .querySelector(".thread-chip__label");
+    expect(label).toHaveTextContent(`#${title}`);
+    expect(label).toHaveAttribute("dir", "auto");
+  });
+
   it("marks warning notices for high-contrast styling", () => {
     render(
       <AppNoticeToast
@@ -332,6 +412,38 @@ describe("AppNoticeToast", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
     expect(onSuppressSkillQuestionsWarning).not.toHaveBeenCalled();
+  });
+
+  it("holds its countdown while the pointer reads a chip's card, until it leaves the card", () => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+    // A chip's enterable card (the PR chip's) is a portal on the body: outside
+    // the toast in the DOM, inside it in React's tree.
+    const { container } = render(
+      <AppNoticeToast
+        notice={{ ...notice, body: createPortal(<div data-testid="chip-card" />, document.body) }}
+        onDismiss={onDismiss}
+      />,
+    );
+    const card = screen.getByTestId("chip-card");
+    const toast = screen.getByRole("status");
+    const timer = container.querySelector(".app-notice-toast__timer");
+    expect(toast.contains(card)).toBe(false);
+
+    fireEvent.mouseEnter(toast);
+    fireEvent.mouseLeave(toast, { relatedTarget: card });
+    expect(timer).toHaveAttribute("data-paused", "true");
+    act(() => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    fireEvent.mouseLeave(card, { relatedTarget: document.body });
+    expect(timer).not.toHaveAttribute("data-paused");
+    act(() => {
+      vi.advanceTimersByTime(9_000);
+    });
+    expect(onDismiss).toHaveBeenCalledOnce();
   });
 
   it.each([true, false])("resumes a Codex warning countdown after hover (suppress: %s)", async (checked) => {

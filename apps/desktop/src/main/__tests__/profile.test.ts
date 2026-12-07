@@ -376,6 +376,38 @@ describe("PwrAgent profiles", () => {
     }
   });
 
+  it("checks one identity-aware lease holder without reading sibling heartbeat files", () => {
+    const { env } = createRoot();
+    const identity = { instanceId: "runtime-v2-holder", processId: process.pid, startedAt: 1_000 };
+    const markers = [identity.instanceId, "runtime-v2-sibling"].map(instanceId =>
+      startProfileRuntimeHeartbeat("scratch", { env, ...identity, instanceId, now: () => 2_000 }));
+    const read = vi.spyOn(fs, "readFileSync");
+    const list = vi.spyOn(fs, "readdirSync");
+    try {
+      expect(isProfileRuntimeIdentityLive("scratch", identity, { env, now: 2_000 })).toBe(true);
+      expect(read.mock.calls.map(([file]) => file)).toEqual([markers[0].markerPath]);
+      expect(list).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      list.mockRestore();
+      for (const marker of markers) marker.stop();
+    }
+  });
+
+  it("waits for a heartbeat rename before treating its process as a live profile", () => {
+    const { env } = createRoot();
+    const heartbeat = startProfileRuntimeHeartbeat("scratch", { env, now: () => 2_000 });
+    const pending = heartbeat.markerPath + "." + process.pid + ".tmp";
+    try {
+      fs.renameSync(heartbeat.markerPath, pending);
+      expect(findLiveProfileRuntimeMarkers("scratch", { env, now: 2_000 })).toEqual([]);
+      fs.renameSync(pending, heartbeat.markerPath);
+      expect(findLiveProfileRuntimeMarkers("scratch", { env, now: 2_000 })).toHaveLength(1);
+    } finally {
+      heartbeat.stop();
+    }
+  });
+
   it("bounds legacy PID matching by the runtime marker lifetime", () => {
     const { env } = createRoot();
     ensureNamedProfileExists("scratch", { env });

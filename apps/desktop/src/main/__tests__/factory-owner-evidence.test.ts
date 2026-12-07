@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,8 @@ import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwrag
 import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import { runGitCommand } from "../app-server/git-executable";
+import * as desktopSettings from "../settings/desktop-settings-singleton";
+import * as navigationIndex from "../app-server/navigation-directory-index";
 import * as gitExecutable from "../app-server/git-executable";
 import { resolveReviewProvenance } from "../app-server/review-provenance";
 import { collectFactoryProject, FactoryForgeCache, hasVisualProof } from "../factory/factory-evidence-collector";
@@ -20,6 +23,7 @@ import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from
 import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { isolateProcessGitEnvironment } from "./helpers/isolated-git";
 import { createTempStateDb, openFreshStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
@@ -97,6 +101,110 @@ afterEach(() => {
   resetDesktopOverlayStoreForTests();
 });
 
+it("lists a cold GitHub sidebar directory and tracks it with one operator command", async () => {
+  const fixture = createTempStateDb("factory-sidebar-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const root = await mkdtemp(path.join(tmpdir(), "factory-github-sidebar-"));
+  try {
+    const projectKey = `directory:${root}`;
+    await runGitCommand(root, ["init", "--template=", "-b", "main"]);
+    await runGitCommand(root, ["remote", "add", "origin", "https://github.com/pwrdrvr/Sidebar.git"]);
+    const tracking: Record<string, boolean> = {};
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => ({ tracking }) } as never);
+    vi.spyOn(navigationIndex, "readLocalNavigationDirectoryIndex").mockResolvedValue([{
+      key: projectKey, kind: "directory", label: "Sidebar", path: root, launchpadPresent: false, pinnedRootCount: 0, unpinnedRootCount: 0,
+      counts: { total: 0, active: 0, unread: 0, review: 0 },
+    }]);
+    const writeConfigPatchTargeted = vi.fn(async (input: { factory: { projectTracking: { tracked: boolean } } }) => {
+      tracking[projectKey] = input.factory.projectTracking.tracked;
+    });
+    vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue({ writeConfigPatchTargeted } as never);
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { writes } = await measureSqliteWrites(async () => {
+      await appServerService.setFactoryProjectTracking(projectKey, true);
+      expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: true }]);
+      await appServerService.setFactoryProjectTracking(projectKey, true);
+      expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
+      await appServerService.setFactoryProjectTracking(projectKey, false);
+      expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false }]);
+    });
+    expectSqliteWriteBudget({ scenario: "factory-profile-tracking", writes,
+      note: "Tracking, repeating and untracking a sidebar project only changes profile preferences." });
+    expect((await store.getDirectoryLaunchpad({ directoryKey: projectKey }))?.registeredAt).toBeUndefined();
+    await store.upsertDirectoryLaunchpad({
+      directoryKey: projectKey, directoryKind: "directory", directoryLabel: "Sidebar", directoryPath: root,
+      registeredAt: 1, backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
+    });
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
+    await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true)).rejects.toThrow(/local GitHub project/);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("inspects only the targeted project when toggling tracking across many sidebar directories", async () => {
+  const fixture = createTempStateDb("factory-track-scale-db-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const root = await mkdtemp(path.join(tmpdir(), "factory-track-target-"));
+  try {
+    const targetKey = `directory:${root}`;
+    await runGitCommand(root, ["init", "--template=", "-b", "main"]);
+    await runGitCommand(root, ["remote", "add", "origin", "https://github.com/pwrdrvr/Target.git"]);
+    const tracking: Record<string, boolean> = {};
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue({ read: () => ({ tracking }) } as never);
+    const otherDirs = Array.from({ length: 8 }, (_, idx) => ({
+      key: `directory:/tmp/other-sidebar-dir-${idx}`,
+      kind: "directory" as const,
+      label: `Other ${idx}`,
+      path: `/tmp/other-sidebar-dir-${idx}`,
+      launchpadPresent: false,
+      pinnedRootCount: 0,
+      unpinnedRootCount: 0,
+      counts: { total: 0, active: 0, unread: 0, review: 0 },
+    }));
+    vi.spyOn(navigationIndex, "readLocalNavigationDirectoryIndex").mockResolvedValue([
+      ...otherDirs,
+      {
+        key: targetKey,
+        kind: "directory",
+        label: "Target",
+        path: root,
+        launchpadPresent: false,
+        pinnedRootCount: 0,
+        unpinnedRootCount: 0,
+        counts: { total: 0, active: 0, unread: 0, review: 0 },
+      },
+    ]);
+    const writeConfigPatchTargeted = vi.fn(async (input: { factory: { projectTracking: { tracked: boolean } } }) => {
+      tracking[targetKey] = input.factory.projectTracking.tracked;
+    });
+    vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue({ writeConfigPatchTargeted } as never);
+
+    const gitSpy = vi.spyOn(gitExecutable, "runGitCommand");
+    try {
+      await appServerService.setFactoryProjectTracking(targetKey, true);
+      expect(writeConfigPatchTargeted).toHaveBeenCalledTimes(1);
+      expect(gitSpy).toHaveBeenCalledTimes(1);
+      expect(gitSpy.mock.calls[0]?.[0]).toBe(root);
+    } finally {
+      gitSpy.mockRestore();
+    }
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // A local pin survives a launchpad reset. The picker can offer that directory
 // for registration, while unattended Factory callers still require registration.
 it("keeps pinned local folders discoverable across launchpad and pin changes", async () => {
@@ -149,6 +257,105 @@ it("keeps pinned local folders discoverable across launchpad and pin changes", a
   } finally {
     db.close();
     removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it("excludes subthread and peer launchpad keys from listFactoryProjects", async () => {
+  const fixture = createTempStateDb("factory-non-dir-keys-");
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const folder = await mkdtemp(path.join(tmpdir(), "factory-non-dir-repo-"));
+  const realKey = `directory:${folder}`;
+  const baseLaunchpad = {
+    directoryKind: "directory" as const, directoryLabel: "PwrAgnt", directoryPath: folder,
+    backend: "codex" as const, executionMode: "default" as const, workMode: "local" as const,
+    prompt: "", createdAt: 1, updatedAt: 1,
+  };
+  try {
+    await runGitCommand(folder, ["init", "--template=", "-b", "main"]);
+    await runGitCommand(folder, ["remote", "add", "origin", "https://github.com/pwrdrvr/PwrAgent.git"]);
+    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: realKey, registeredAt: 1 });
+    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: "subthread:codex:t1:same-worktree" });
+    await store.upsertDirectoryLaunchpad({ ...baseLaunchpad, directoryKey: `peer:pwr_peer:${realKey}`, registeredAt: 1 });
+    const options = await appServerService.listFactoryProjects(true);
+    expect(options.map((row) => ({ key: row.key, origin: row.origin }))).toEqual([
+      { key: realKey, origin: { owner: "pwrdrvr", repository: "PwrAgent" } },
+    ]);
+    expect((await appServerService.listFactoryProjects()).map((row) => row.key)).toEqual([realKey]);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+it.each([4, 8])("deduplicates refresh fetches across %i checkouts of 2 repositories in one readFactoryProjectsBatch", async (checkoutCount) => {
+  const fixture = createTempStateDb(`factory-batch-refresh-dedup-${checkoutCount}-`);
+  const db = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(store);
+  resetAppServerServiceForTests();
+  const root = await mkdtemp(path.join(tmpdir(), `factory-dedup-${checkoutCount}-`));
+  const repos = ["Alpha", "Beta"] as const;
+  const projects: Array<{ projectKey: string; repository: string }> = [];
+  const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { variables?: { owner?: string; name?: string } };
+    const name = body.variables?.name ?? "Alpha";
+    return Response.json({
+      data: {
+        repository: {
+          id: `R_${name}`,
+          nameWithOwner: `pwrdrvr/${name}`,
+          createdAt: "2026-01-01T00:00:00Z",
+          pullRequests: { nodes: [], pageInfo: { hasNextPage: false } },
+        },
+      },
+    });
+  });
+  const client = new ForgeCiClient({
+    githubToken: async () => "fixture-token",
+    gitlab: { readApi: vi.fn() },
+    enabled: () => true,
+    takeToken: () => true,
+    fetch: fetcher,
+  });
+  vi.spyOn(appServerService, "getForgeCiClient").mockReturnValue(client);
+  vi.spyOn(desktopSettings, "getExistingDesktopConfigStore").mockReturnValue(undefined);
+  try {
+    for (let i = 0; i < checkoutCount; i++) {
+      const repo = repos[i % repos.length]!;
+      const dir = path.join(root, `checkout-${i}`);
+      await mkdir(dir);
+      await runGitCommand(dir, ["init", "--template=", "-b", "main"]);
+      await runGitCommand(dir, ["remote", "add", "origin", `https://github.com/pwrdrvr/${repo}.git`]);
+      const key = `directory:${dir}`;
+      await store.upsertDirectoryLaunchpad({
+        directoryKey: key,
+        directoryKind: "directory",
+        directoryLabel: `${repo}-${i}`,
+        directoryPath: dir,
+        backend: "codex",
+        executionMode: "default",
+        workMode: "local",
+        prompt: "",
+        createdAt: 1,
+        updatedAt: 1,
+        registeredAt: 1,
+      });
+      projects.push({ projectKey: key, repository: repo });
+    }
+    const rows = await appServerService.readFactoryProjectsBatch({ projects, refresh: true });
+    expect(rows).toHaveLength(checkoutCount);
+    expect(rows.every((row) => row.ok)).toBe(true);
+    // At most 1 GitHub GraphQL request per unique repository in one refresh batch,
+    // not O(checkoutCount) as sequential workers complete and start siblings.
+    expect(fetcher).toHaveBeenCalledTimes(repos.length);
+  } finally {
+    db.close();
+    removeTempStateDbDir(fixture.tempDir);
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -239,30 +446,41 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       await runGitCommand(projectPath, ["branch", "target+ipc", actualBase]);
       const plus = await read({ ...params, candidate: { ...candidate, branch: "fixture+ipc", baseRef: "refs/heads/target+ipc" } });
       expect(plus.candidate).toMatchObject({ headOid: actualHead, baseOid: actualBase });
+      const gitEntryChecks = () => lstat.mock.calls.filter(([target]) => String(target).endsWith(`${path.sep}.git`)).length;
+      const lstat = vi.spyOn(fs.promises, "lstat");
       expect(await appServerService.listFactoryProjects()).toEqual([
         {
           key,
           label: "Synthetic",
+          tracked: true,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
           repositoryKeys: ["github.com/pwrdrvr/synthetic"],
+          lastActivityAt: expect.any(Number),
         },
       ]);
-      // Factory re-lists on every window focus; that must not run Git per project each time.
+      // A clone's `.git` is a directory, so it is not reported as a linked worktree.
+      expect(gitEntryChecks()).toBe(1);
+      // Factory re-lists on every window focus; that must not run Git or
+      // re-check `.git` per project each time.
       const relist = vi.spyOn(gitExecutable, "runGitCommand");
       expect(await appServerService.listFactoryProjects()).toEqual([
         {
           key,
           label: "Synthetic",
+          tracked: true,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
           repositoryKeys: ["github.com/pwrdrvr/synthetic"],
+          lastActivityAt: expect.any(Number),
         },
       ]);
       expect(relist).not.toHaveBeenCalled();
+      expect(gitEntryChecks()).toBe(1);
       relist.mockRestore();
+      lstat.mockRestore();
       const git = vi.spyOn(gitExecutable, "runGitCommand");
       const unpublished = await read(params);
       const gitCalls = git.mock.calls.map(([, args]) => args);
@@ -474,6 +692,30 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
     expect(readEvidence(await board)).toEqual(readEvidence(await appServerService.readFactoryProject({ ...request, projectKey: key })));
     expect(durable.mock.calls.slice(6)).toEqual([[expect.arrayContaining([prKey])], []]);
 
+    vi.mocked(vi.spyOn(desktopSettings, "getDesktopSettingsService"), { partial: true }).mockReturnValue({
+      isForgeEnabled: () => true,
+    });
+    const fleet = await measureSqliteWrites(async () => {
+      const rows = await appServerService.readFactoryProjectsBatch({
+        projects: [{ projectKey: key }, { projectKey: key, repository: "Unrelated" }],
+      });
+      expect(rows[0]).toMatchObject({ ok: true, projectKey: key, projection: { repository: { id: repositoryId } } });
+      expect(rows[1]).toMatchObject({ ok: false, projectKey: key });
+      const refusal = await appServerService.mergeFactoryPullRequest({
+        projectKey: key, prUrl: "https://github.com/other/Synthetic/pull/7", prNumber: 7, expectedHeadOid: headOid,
+      });
+      expect(refusal).toMatchObject({ ok: false, code: "invalid_request" });
+      fetcher.mockResolvedValueOnce(Response.json({
+        data: { repository: { pullRequest: { state: "OPEN", isDraft: false, headRefOid: older } } },
+      }));
+      const stale = await appServerService.mergeFactoryPullRequest({
+        projectKey: key, prUrl: pr.url, prNumber: 7, expectedHeadOid: headOid,
+      });
+      expect(stale).toMatchObject({ ok: false, code: "head_changed", currentHeadOid: older });
+    });
+    expect(fleet.writes).toMatchObject({ commits: 0, walCommits: 0 });
+    expect(fetcher).toHaveBeenCalledTimes(5);
+
     const git = vi.spyOn(gitExecutable, "runGitCommand");
     const discoverySampled = Promise.withResolvers<void>();
     const releaseDiscovery = Promise.withResolvers<void>();
@@ -536,23 +778,36 @@ it("reads each listed PR's author, size, review decision and the rollup of its o
   const fixture = forgeFixture();
   fixture.data.repository.pullRequests.nodes = [
     listed(1, { oid: headOid, statusCheckRollup: { state: "FAILURE" } }, {
-      author: { login: "octo" }, updatedAt: "2026-11-28T18:00:00Z", additions: 12, deletions: 3, changedFiles: 2,
+      author: { login: "octo", __typename: "Bot" }, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", updatedAt: "2026-11-28T18:00:00Z", additions: 12, deletions: 3, changedFiles: 2,
       reviewDecision: "CHANGES_REQUESTED",
+      files: { pageInfo: { hasNextPage: false }, nodes: [
+        { path: "package.json", additions: 10, deletions: 2 }, { path: "pnpm-lock.yaml", additions: 2, deletions: 1 },
+      ] },
     }),
     // GitHub reported the rollup of an older commit; it says nothing about this head.
     listed(2, { oid: older, statusCheckRollup: { state: "SUCCESS" } }),
-    listed(3, { oid: headOid, statusCheckRollup: null }),
+    listed(3, { oid: headOid, statusCheckRollup: null }, { mergeable: "MERGEABLE", mergeStateStatus: "UNKNOWN" }),
     listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
   ] as never;
-  const result = await collectFactoryProject({ projectKey, repository: remote.repo }, collector(fixture));
+  const ports = collector(fixture);
+  const result = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  expect(ports.github).toHaveBeenCalledTimes(1);
+  expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    body: expect.objectContaining({ query: expect.stringMatching(/author \{ __typename login \} mergeable mergeStateStatus/) }),
+  }));
+  expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    body: expect.objectContaining({ query: expect.stringContaining("files(first: 100) { pageInfo { hasNextPage } nodes { path additions deletions } }") }),
+  }));
   expect(result.pullRequests.map((pr) => pr.activity)).toEqual([
     {
-      author: "octo", updatedAt: Date.parse("2026-11-28T18:00:00Z"), size: { additions: 12, deletions: 3, files: 2 },
-      checks: "failed", review: "changes_requested",
+      author: "octo", isBot: true, mergeable: "clean", updatedAt: Date.parse("2026-11-28T18:00:00Z"), size: { additions: 12, deletions: 3, files: 2 },
+      checks: "failed", review: "changes_requested", rollbackKind: "careful_deps",
+      changedFiles: ["package.json", "pnpm-lock.yaml"],
+      files: [{ path: "package.json", additions: 10, deletions: 2 }, { path: "pnpm-lock.yaml", additions: 2, deletions: 1 }],
     },
-    {},
-    { checks: "absent" },
-    { checks: "pending" },
+    { isBot: false },
+    { checks: "absent", isBot: false, mergeable: "unknown" },
+    { checks: "pending", isBot: false },
   ]);
   expect(result.selected).toBeUndefined();
 });

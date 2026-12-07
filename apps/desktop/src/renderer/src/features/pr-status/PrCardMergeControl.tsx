@@ -14,7 +14,7 @@ import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-statu
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { CheckIcon, ChevronDownIcon, MergeIcon, MergeQueueIcon } from "../../icons";
 import type { TooltipKeep } from "../../lib/useViewportTooltip";
-import type { PullRequestMergeService } from "./pull-request-merge-context";
+import type { PrCardMerge } from "./pull-request-merge-context";
 import { usePullRequestMergeOffer } from "./usePullRequestMergeOffer";
 
 type Phase =
@@ -84,10 +84,8 @@ export function pullRequestMergeCheckWarning(pr: PrSummary): string | undefined 
  * Like Copy URL and Detach, these are pointer shortcuts out of the Tab
  * order; the chip's menu offers the same merge through a dialog.
  */
-export function PrCardMergeControl(props: {
+export function PrCardMergeControl(props: PrCardMerge & {
   pr: PrSummary;
-  thread: ThreadPullRequestMergeTarget;
-  service: PullRequestMergeService;
   /** Copy URL, Detach: the footer's other buttons. */
   trailing: ReactNode;
   /** The PR's stack membership, which says whether a merge lands layers below it. */
@@ -131,7 +129,7 @@ export function PrCardMergeControl(props: {
   const run = (method: ThreadTodoMergeMethod, remember: boolean): void => {
     step({ kind: "running" });
     void service.merge({
-      thread: props.thread, pr, method, rememberMethod: remember,
+      thread: props.thread, threadLink: props.threadLink, pr, method, rememberMethod: remember,
       ...(stackPlan?.kind === "with_layers_below" ? { mergeOpenLayersBelow: stackPlan.below } : {}),
     }).finally(() => {
       if (mounted.current) setPhase({ kind: "idle" });
@@ -170,7 +168,9 @@ export function PrCardMergeControl(props: {
           onClick={() => run(confirm.method, confirm.remember)}
         >
           {offer.kind === "queue" ? <MergeQueueIcon size={12} /> : <MergeIcon size={12} />}
-          {offer.kind === "queue" ? plan?.kind === "with_layers_below" ? `Add ${plan.count} PRs to queue` : "Add to queue"
+          {offer.kind === "queue"
+            ? plan?.kind === "with_layers_below" ? `Add ${plan.count} PRs to queue`
+              : offer.noun === "merge train" ? "Add to merge train" : "Add to queue"
             : plan?.kind === "with_layers_below" ? pullRequestMergeButtonLabel(confirm.method, plan)
             : THREAD_TODO_MERGE_METHOD_LABELS[confirm.method].verb}
         </button>
@@ -180,7 +180,9 @@ export function PrCardMergeControl(props: {
     control = (
       <span className="pr-status-card__merge-status">
         <PendingSpinner pairing="paired" size="sm" />
-        {offer.kind === "queue" ? "Adding to queue…" : "Merging…"}
+        {offer.kind === "queue"
+          ? offer.noun === "merge train" ? "Adding to merge train…" : "Adding to queue…"
+          : "Merging…"}
       </span>
     );
   } else if (offer.kind === "held") {

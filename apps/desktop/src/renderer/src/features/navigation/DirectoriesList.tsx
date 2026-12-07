@@ -6,6 +6,7 @@ import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
 import { buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
+import { settledSectionOf, useSettledAutoFold } from "./useSettledAutoFold";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
@@ -880,6 +881,30 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const setDirectoryThreadsCollapsed = props.onSetDirectoryThreadsCollapsed;
   const setDirectorySettledCollapsed = props.onSetDirectorySettledCollapsed;
   const setDirectorySnoozedCollapsed = props.onSetDirectorySnoozedCollapsed;
+  // Settled takes no work, so an open section the user has scrolled away
+  // from folds itself after a while, saved like a click on its divider.
+  const openSettledKeys = useMemo(
+    () => visibleDirectories
+      .filter((directory) => directory.settledCollapsed === false)
+      .map((directory) => directory.key),
+    [visibleDirectories],
+  );
+  useSettledAutoFold({
+    listRef: directoryListRef,
+    openKeys: openSettledKeys,
+    settledSection: (key) => {
+      const divider = sectionDivider(projectHeaders.current.get(key)?.closest(".directory-row"), "settled");
+      if (!divider || sectionDividerExpanded(divider) !== "true") return null;
+      return settledSectionOf(divider);
+    },
+    ...(props.openArchiveSettledMenuDirectoryKey !== undefined
+      ? { engagedKey: props.openArchiveSettledMenuDirectoryKey }
+      : {}),
+    fold: (key) => {
+      const directory = visibleDirectories.find((candidate) => candidate.key === key);
+      if (directory) void setDirectorySettledCollapsed?.(directory, true);
+    },
+  });
   // Rows this lens is still waiting on. A reveal opens the selected row's
   // directory and re-anchors its root range, which puts reads in flight for
   // pages that were never demanded while it was closed. Those pages land in a
@@ -1495,8 +1520,21 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const forgeAutomationMenuAvailable = !directoryUnconfigured
       || props.placeholderOffersDirectoryContextMenu?.(directory) === true;
     const directoryDisplayLabel = formatDirectoryDisplayLabel(directory) ?? directory.label;
+    // WCAG 2.5.3 (Label in Name): after the label, the name repeats what the
+    // header shows, in the order it shows it, before saying what each part
+    // means. A speech-input user saying "click PwrAgent 2 1" then reaches it.
+    // The comma after the label keeps a count-free project's name unchanged.
+    const directoryShownStatus = [
+      forgeActivityPaused ? "Paused" : undefined,
+      activeThreadCount > 0 ? String(activeThreadCount) : undefined,
+      remoteActiveThreadCount > 0 ? String(remoteActiveThreadCount) : undefined,
+      reviewThreadCount > 0 ? String(reviewThreadCount) : undefined,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join(" ");
     const directorySummaryLabel = [
       directoryDisplayLabel,
+      directoryShownStatus || undefined,
       directoryUnconfigured ? "not configured on this instance" : undefined,
       forgeActivityPaused ? "forge activity paused" : undefined,
       activeThreadCount > 0 ? activeThreadLabel : undefined,
@@ -1557,7 +1595,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       const startingSubthreads = startingSubthreadsByTray.get(parentKey) ?? [];
       const children = subthreadsCollapsed && startingSubthreads.length === 0 ? [] : trays.subtree(parentKey);
       const directChildKeys = trays.directChildKeys(parentKey);
-      const nativeSubAgentCount = parent.nativeSubAgentCount ?? parent.codexNativeSubAgents?.length ?? 0;
+      const hasParentNativeSubAgents = hasNativeSubAgents(parent);
       const trayEntries = interleaveStartingSubthreads({
         trayKey: parentKey,
         subtree: children,
@@ -1568,7 +1606,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // it lands, so the row is already where it will be.
       const startsSubthread = trayEntries.length > children.length;
       if (
-        (((ordinaryChildCounts.get(parentKey) ?? parent.ordinaryChildCount ?? children.length) === 0 && nativeSubAgentCount === 0)
+        (((ordinaryChildCounts.get(parentKey) ?? parent.ordinaryChildCount ?? children.length) === 0 && !hasParentNativeSubAgents)
           || subthreadsCollapsed)
         && !startsSubthread
       ) {
@@ -1596,7 +1634,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             {/* The parent's own workers lead its tray. Trailing them after every
                 child read as the last child's workers and buried them under a
                 long child list. */}
-            {nativeSubAgentCount > 0 ? (
+            {hasParentNativeSubAgents ? (
               <NativeSubAgentsDisclosure compact thread={parent} />
             ) : null}
             {trayEntries.flatMap((entry) => {
@@ -2215,7 +2253,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                 </span>
               </span>
             </span>
-
+            {/* Whitespace between the visible pieces renders nothing in grid
+                and flex, but keeps them separate words for axe, which joins
+                the header's text nodes as they stand (see the label above). */}
+            {" "}
             <span className="directory-row__summary-meta">
               {forgeActivityPaused ? (
                 <span
@@ -2229,6 +2270,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   Paused
                 </span>
               ) : null}
+              {" "}
               {activeThreadCount > 0 ? (
                 <DirectoryCount
                   activeCount={activeThreadCount}
@@ -2239,6 +2281,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   tooltipText={activeThreadLabel}
                 />
               ) : null}
+              {" "}
               {remoteActiveThreadCount > 0 ? (
                 <DirectoryCount
                   remoteActiveCount={remoteActiveThreadCount}
@@ -2249,6 +2292,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   tooltipText={formatRemoteActiveThreadCount(remoteActiveThreadCount)}
                 />
               ) : null}
+              {" "}
               {reviewThreadCount > 0 ? (
                 <DirectoryCount
                   className="directory-row__review-count"

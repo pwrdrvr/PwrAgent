@@ -1228,3 +1228,14 @@ describe("a merge GitHub answers with a 5xx", () => {
     }));
   });
 });
+
+it("marks only the specified draft ready with the selected GitHub CLI", async () => {
+  const url = "https://github.com/example/Aster/pull/42";
+  const runGhCommand = vi.fn(async () => ({ stdout: "" }));
+  const client = new GithubPrFetcher({
+    discoverGhCommands: async () => ({ selectedCommand: "/fixture/gh" }) as never,
+    runGhCommand,
+  });
+  await client.markPullRequestReady(url);
+  expect(runGhCommand.mock.calls).toEqual([["/fixture/gh", ["pr", "ready", url], { timeout: 30_000 }]]);
+});

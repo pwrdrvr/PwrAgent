@@ -7079,6 +7079,22 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   color: var(--accent-bright);
 }
 
+/* Every lens tab's card (LensCard.tsx): the Attention card's layout, opened
+   under its own tab and held inside the lens switch's row, so it never
+   reaches past the sidebar. At the sidebar's narrowest the row is a little
+   narrower than the card, and the card gives way rather than overhang. */
+.lens-card {
+  max-width: min(calc(100vw - 32px), var(--viewport-tooltip-bounds-width, 100vw));
+}
+
+/* A readout row's icon cell (Drafts' count), centred in the indicator column
+   the Attention rows use. */
+.lens-card__row-icon {
+  display: inline-flex;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
 /* A narrowed Attention, read off the tab: the readouts outside the scope
    take the zero treatment's grey. Colour rather than opacity, so the
    digits keep the muted token's contrast, and the count stays — it is
@@ -7957,6 +7973,19 @@ button.stack-display__thread,
   gap: 6px;
 }
 
+/* A popover layer's PR chip, on its title line. */
+.stack-display__position:has(.stack-display__chip) {
+  align-items: center;
+  align-self: start;
+}
+
+/* As the `+N PRs` list's row chips, which outrank the base `.pr-chip`. */
+.stack-display__position .stack-display__chip {
+  height: 20px;
+  flex: none;
+  margin-block: -1px;
+}
+
 .stack-display__current {
   padding: 0 4px;
   border-radius: 3px;
@@ -7978,6 +8007,12 @@ button.stack-display__thread,
   background: var(--bg-panel-elevated);
   box-shadow: 0 12px 28px var(--shadow-tint-soft);
   color: var(--text-primary);
+}
+
+/* A layer's card sits above the popover, which outranks `.pr-status-card`,
+   so a card placed over the popover when there is no room beside it shows. */
+.pr-status-card.stack-popover__card {
+  z-index: 142;
 }
 
 .stack-popover .stack-display__list {
@@ -9380,6 +9415,22 @@ button.stack-display__thread,
   pointer-events: auto;
 }
 
+/* A moved thread: the glyph of the machine it continues on, after the lock.
+   Mission Control and Compact show it; Minimal keeps the lock alone. */
+.thread-row__moved {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  margin-left: 2px;
+  color: var(--text-muted);
+  pointer-events: auto;
+}
+
+:root[data-density="minimal"] .thread-row__moved:not(:is(.density-preview, [data-xray-target]) *),
+.density-preview--minimal .thread-row__moved {
+  display: none;
+}
+
 /* A command that outlived its turn (a dev server, a watcher). Quiet on
    purpose: the turn is done, so this is a pointer to the Actions rail, not
    a second activity indicator. */
@@ -9494,6 +9545,7 @@ button.stack-display__thread,
 
 .transcript-message__time {
   flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
   line-height: 1.2;
   text-align: right;
   white-space: nowrap;
@@ -10072,9 +10124,18 @@ button.stack-display__thread,
 
 .pr-chip > .pr-chip__trigger,
 .pr-chip > .pr-chip__label,
-.pr-chip__trigger > .pr-chip__label {
+.pr-chip__trigger > .pr-chip__label,
+.pr-chip > .pr-chip__lead,
+.pr-chip__trigger > .pr-chip__lead,
+.pr-chip__lead > .pr-chip__label {
   min-width: 0;
   flex-shrink: 1;
+}
+
+/* The `+N PRs` chip's lead label is plain text with no `org/repo` prefix to
+   ellipsize first, so shrinking it would clip the number. It stays whole. */
+.pr-chip--rollup > .pr-chip__lead {
+  flex-shrink: 0;
 }
 
 .pr-chip__label {
@@ -10163,14 +10224,16 @@ button.stack-display__thread,
   line-height: normal;
 }
 
-/* The rollup chip's one open PR (`#12 +3`). The lead holds the dot, number
-   and draft bar, so the bar centers under the PR it marks. It is centered in
-   the pill, so the bar's centerline anchor below is unchanged. */
+/* A chip's PR: its dot, number and draft bar. Draft is the PR's state, so the
+   bar centers under the dot and number, not under the queue badge, CI eye,
+   ✕, stack tag or the rollup's `+3` beside them. The lead is centered in the
+   pill, so the bar's centerline anchor below is the pill's. It keeps its
+   parent's spacing: 6px in a pill, 5px in a stacked chip's trigger. */
 .pr-chip__lead {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: inherit;
 }
 
 /* The finished PRs behind the lead: muted, so the number stays the
@@ -10196,7 +10259,9 @@ button.stack-display__thread,
 /* Draft affordance: a short, round-ended gray bar centered beneath the dot +
    number. Orthogonal to the dot color (which still shows check/merge status),
    it reads as an extra marker, not an underline — there's a deliberate gap
-   between it and the text. */
+   between it and the text. Its containing block is the chip's
+   `.pr-chip__lead`, whose centerline is the pill's only because the pill
+   centers it: "the pill's centerline" below assumes that. */
 .pr-chip__draft-bar {
   position: absolute;
   left: 50%;
@@ -10818,6 +10883,11 @@ button.stack-display__thread,
 .project-card__target > svg {
   flex: 0 0 auto;
   color: var(--text-secondary);
+}
+
+/* Forge marks are vendor files drawn as <img>; they keep their size. */
+.project-card__target > img {
+  flex: 0 0 auto;
 }
 
 .project-card__target:hover {
@@ -15704,6 +15774,9 @@ button.stack-display__thread,
 
 .app-notice-toast__thread-link {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
   margin-top: 6px;
 }
@@ -21113,7 +21186,17 @@ button.stack-display__thread,
   -webkit-app-region: no-drag;
 }
 
-.settings-switch:hover,
+/* A neutral lift, per UI-THEME's "hover is a neutral wash": a bordered
+   control raises its border to `--border-strong`, and accent stays with
+   focus. This was grouped with `:focus-visible` until #4261 inserted the
+   enterprise host-list divider between the two selectors, which left the
+   switch's hover painting the divider's `--border-subtle` top border, the
+   colour it already had. A switch that cannot be pressed does not answer
+   the pointer, and a focused one keeps its focus border. */
+.settings-switch:hover:not(:disabled):not(.is-locked):not(:focus-visible) {
+  border-color: var(--border-strong);
+}
+
 .settings-enterprise-host-list .settings-field {
   border-top: 1px solid var(--border-subtle);
 }
@@ -24047,6 +24130,397 @@ button.stack-display__thread,
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+/* Remote MCP HTTP headers, custom OAuth client, sign-in paste-back, and server icon badges. */
+.settings-mcp-local__ref {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 6px;
+  min-height: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-mcp-local__ref > span,
+.settings-mcp-local__flag > span {
+  flex: 1 1 0;
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.settings-mcp-local__ref code {
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  font-size: 11px;
+}
+
+.settings-mcp-local__ref .settings-secret__mark {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.settings-mcp-local__ref.is-set .settings-secret__mark {
+  color: var(--status-ok);
+}
+
+.settings-mcp-local__ref.is-default {
+  color: var(--text-secondary);
+}
+
+.settings-mcp-local__ref.is-missing {
+  color: var(--status-warning-text);
+}
+
+.settings-mcp-local__flag {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--status-warning-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-mcp-local__flag--err {
+  color: var(--danger-text);
+}
+
+.settings-mcp-local__env.is-flagged > .settings-input:nth-child(2) {
+  border-color: var(--status-warning);
+}
+
+.settings-mcp-local__where--gateway {
+  margin-top: 2px;
+}
+
+.settings-mcp-disclosure {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-mcp-disclosure__chevron {
+  display: inline-block;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(-45deg);
+}
+
+.settings-mcp-disclosure[aria-expanded="true"] .settings-mcp-disclosure__chevron {
+  transform: rotate(45deg);
+}
+
+.settings-mcp-disclosure__meta {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.settings-mcp-oauth {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-oauth.is-collapsed {
+  padding-bottom: 10px;
+}
+
+.settings-mcp-oauth.is-revealed {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.settings-mcp-oauth__why {
+  max-width: 76ch;
+  margin: 0 0 8px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-mcp-oauth__redirect {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.settings-mcp-oauth__redirect code {
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.settings-mcp-oauth__trust {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-mcp-oauth__trust svg {
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.settings-mcp-probe--warn {
+  color: var(--status-warning-text);
+}
+
+.settings-mcp-probe--info {
+  color: var(--text-secondary);
+}
+
+.settings-mcp-probe__kind {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 16px;
+  text-transform: uppercase;
+  vertical-align: 1px;
+  opacity: 0.9;
+}
+
+.settings-mcp-signin {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 2px 40px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-signin__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.settings-mcp-signin__status {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-mcp-signin__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-mcp-signin__paste {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-mcp-signin__paste-label {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.settings-mcp-signin__paste-row {
+  display: flex;
+  gap: 8px;
+}
+
+.settings-mcp-signin__paste-row .settings-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.settings-mcp-signin__paste-row .settings-input[aria-invalid="true"] {
+  border-color: var(--danger-border, var(--danger-text));
+}
+
+.settings-mcp-signin__hint {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.settings-mcp-signin__error {
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-icon {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  box-sizing: border-box;
+  align-self: center;
+}
+
+.settings-mcp-icon > img,
+.settings-mcp-icon > svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.settings-mcp-icon--inverse {
+  border-color: transparent;
+  background: var(--text-primary);
+}
+
+.settings-mcp-icon--opaque > img,
+.settings-mcp-icon--opaque > svg {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+}
+
+.settings-mcp-icon__mono {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.settings-mcp-icon--lg {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+.settings-mcp-icon--lg > img,
+.settings-mcp-icon--lg > svg {
+  width: 18px;
+  height: 18px;
+}
+
+.settings-mcp-icon--lg.settings-mcp-icon--opaque > img,
+.settings-mcp-icon--lg.settings-mcp-icon--opaque > svg {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+.settings-mcp-icon--lg .settings-mcp-icon__mono {
+  font-size: 12px;
+}
+
+.settings-mcp-icon--xl {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+}
+
+.settings-mcp-icon--xl > img,
+.settings-mcp-icon--xl > svg {
+  width: 30px;
+  height: 30px;
+}
+
+.settings-mcp-icon__pip {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--bg-panel-elevated);
+  border-radius: 999px;
+  background: var(--text-subtle);
+}
+
+.settings-mcp-row[data-health="ready"] .settings-mcp-icon__pip {
+  background: var(--status-ok);
+}
+
+.settings-mcp-row[data-health="needsSignIn"] .settings-mcp-icon__pip {
+  background: var(--status-warning);
+}
+
+.settings-mcp-row[data-health="failed"] .settings-mcp-icon__pip {
+  background: var(--status-error);
+}
+
+.settings-mcp-row--icons .settings-mcp-row__toggle {
+  align-items: center;
+}
+
+.settings-mcp-row--icons .settings-mcp-row__error,
+.settings-mcp-row--icons > .settings-mcp-row__state {
+  margin-left: 40px;
+}
+
+.settings-mcp-import__row-top--icon {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+}
+
+.settings-mcp-import__row-top--icon > .settings-mcp-icon {
+  align-self: start;
+}
+
+.settings-mcp-import__field-chip--env {
+  border-style: dashed;
+}
+
+.settings-mcp-import__field-chip--env span {
+  color: var(--text-secondary);
 }
 
 /*
@@ -31147,12 +31621,12 @@ button.stack-display__thread,
 
 /* Pointer-transparent, so the transcript under the dim still scrolls and
    selects; only the card takes the pointer. Above the transcript and composer
-   (`.transcript-list__scroll-bottom` is 3), below the column's own undimmed
+   (`.transcript-list__scroll-bottom` is 7), below the column's own undimmed
    overlays (`.thread-todo-stack` is 29, `.thread-find` is 30). */
 .thread-lock-layer {
   position: absolute;
   inset: 0;
-  z-index: 4;
+  z-index: 8;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -31206,6 +31680,28 @@ button.stack-display__thread,
 .thread-lock-card__note--empty {
   color: var(--text-muted);
   font-style: italic;
+}
+
+/* A moved thread: where its work continues, and the chip that goes there. */
+.thread-lock-card__body {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.thread-lock-card__continuation {
+  display: flex;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.thread-lock-card__continuation-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .thread-lock-card__actions {
@@ -33052,7 +33548,10 @@ button.stack-display__thread,
 .thread-todos-panel__group-title {
   position: sticky;
   top: 0;
-  z-index: 2;
+  /* Above sticky thread titles (4), sticky Markdown tables (3), and active
+     inline-code copy spans (1), scoped inside `.thread-todos-panel__body`'s
+     isolated stacking context so `.context-rail__resize-handle` (3) stays on top. */
+  z-index: 5;
   margin: 0 -12px 6px;
   padding: 0 12px;
   background: var(--bg-panel);
@@ -33135,7 +33634,7 @@ button.stack-display__thread,
 .thread-todos-panel__thread-title {
   position: sticky;
   top: 24px;
-  z-index: 1;
+  z-index: 4;
   margin: 0 -12px 4px;
   padding: 0 12px;
   background: var(--bg-panel);
@@ -33568,6 +34067,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 .thread-todos-panel__body {
   flex: 1;
   min-height: 0;
+  isolation: isolate;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 0 12px 12px;
@@ -33635,6 +34135,171 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 .thread-todos-panel__resolved-toggle:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+.stale-todos-tray {
+  margin-top: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.stale-todos-tray__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.stale-todos-tray__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.stale-todos-tray__toggle:hover {
+  color: var(--text-primary);
+}
+
+.stale-todos-tray__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.stale-todos-tray__toggle .live-work-rail__chevron {
+  width: 6px;
+  height: 6px;
+  margin-inline: 1px 2px;
+}
+
+.stale-todos-tray__toggle[aria-expanded="false"] .live-work-rail__chevron {
+  transform: rotate(-45deg);
+}
+
+.stale-todos-tray__toggle[aria-expanded="true"] .live-work-rail__chevron {
+  transform: rotate(45deg);
+}
+
+.stale-todos-tray__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stale-todos-tray__tidy {
+  font-size: 11px;
+  padding: 3px 8px;
+  min-height: 24px;
+  white-space: nowrap;
+}
+
+.stale-todos-tray__error {
+  margin: 0 10px 8px;
+  font-size: 11.5px;
+  color: var(--status-error);
+}
+
+.stale-todos-tray__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.stale-todos-tray__item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.stale-todos-tray__item:first-child {
+  border-top: 0;
+}
+
+.stale-todos-tray__main {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.stale-todos-tray__row-top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stale-todos-tray__item-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.stale-todos-tray__thread-link,
+.stale-todos-tray__thread-name {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.stale-todos-tray__thread-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.stale-todos-tray__thread-link:hover {
+  color: var(--text-primary);
+}
+
+.stale-todos-tray__reason {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.stale-todos-tray__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.stale-todos-tray__btn {
+  font-size: 11px;
+  padding: 2px 7px;
+  min-height: 22px;
+}
+
+.thread-todo-stack__stale {
+  width: 100%;
+  max-width: 340px;
 }
 
 /* The rail tab's count. Sits where the actions tab's activity dot does. */
@@ -34311,9 +34976,12 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   position: absolute;
   left: 50%;
   bottom: 14px;
-  /* Above the bottom-fade overlay (z-index: 2) so the chevron button
-     stays clickable. */
-  z-index: 3;
+  /* The scroller is not its own stacking context: its pinned rows (activity
+     headers at 4-6 with an opaque surface, sticky Markdown table headers at
+     3-4) share this one so they ride above the fades (2). The button sits
+     above all of them; at 3, an expanded "Turn usage" row resting at the
+     bottom of the transcript painted over its top half. */
+  z-index: 7;
   display: inline-flex;
   width: 34px;
   height: 34px;
@@ -34622,30 +35290,75 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   margin-top: 0;
 }
 
-/* Assistant commentary that follows other commentary in a work group. The
-   run's first message carries the label, so this one spends no line on a
-   header: its time and copy control sit at the top right and show on hover
-   or keyboard focus. */
-.transcript-message--run-continuation {
-  position: relative;
+/* An answer spends no line on an "Assistant" label (bb, orca, t3code and
+   Claude all leave it out), so its text starts at the top. */
+.transcript-message--quiet-header > .transcript-message__text {
+  margin-top: 0;
 }
 
-.transcript-message--run-continuation > .transcript-message__header {
-  position: absolute;
-  top: 4px;
-  inset-inline-end: 0;
-  padding-inline-start: 8px;
+/* An answer's copy and time sit in a slim row under its last line, at its
+   start edge, as in bb, t3code and Claude, and show on hover or keyboard
+   focus. The row takes 14px: its 20px plus 2px above it, less the answer's
+   4px bottom padding, which it replaces, and 4px of the gap below, which the
+   answer gives back with its margin. The row stays inside the answer's
+   content box: Chromium keeps a sticky box there, so a row hanging out of
+   it is pulled back up over the last line.
+
+   While the answer's end is below the view, the row pins near the
+   transcript's bottom edge, over the text, so copy stays in reach while you
+   read; its backing keeps the icons legible there. Like the other pinned
+   rows it rides above the fades (2) and below the scroll-to-bottom button
+   (7). Chromium counts a sticky inset from the scroller's content box,
+   inside its 10px bottom padding, and a last answer resting at the end
+   reaches 4px into that padding (its -4px margin). A -4px inset leaves that
+   answer's row where it is instead of lifting it over its own last line,
+   and pins a row 6px above the visible edge.
+
+   It pins only while it shows. Hidden, it stays static at the answer's end:
+   a pinned row at opacity 0 still took the pointer over the text beneath
+   it, and on touch, where it always shows, it would cover that text for
+   good. An answer split around a wide table keeps the row under its last
+   segment, and hovering or focusing any segment shows it: the segments mark
+   the last one `data-segment-active` (useAnswerSegmentReveal), in the main
+   list and inside a work group alike. */
+.transcript-message:has(> .transcript-message__answer-actions) {
+  padding-bottom: 0;
+  margin-bottom: -4px;
+}
+
+.transcript-message__answer-actions {
+  position: static;
+  bottom: -4px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  height: 20px;
+  margin-top: 2px;
+  padding-inline-end: 6px;
+  border-radius: 6px;
   background: color-mix(in srgb, var(--bg-app) 92%, transparent);
   opacity: 0;
+  transition: opacity 120ms ease;
 }
 
-.transcript-message--run-continuation:hover > .transcript-message__header,
-.transcript-message--run-continuation:focus-within > .transcript-message__header {
+.transcript-message:hover > .transcript-message__answer-actions,
+.transcript-message:focus-within > .transcript-message__answer-actions,
+.transcript-message[data-segment-active] > .transcript-message__answer-actions,
+.transcript-message__answer-actions:has(> [data-copied="true"]) {
+  position: sticky;
   opacity: 1;
 }
 
-.transcript-message--run-continuation > .transcript-message__text {
-  margin-top: 0;
+.transcript-message__memory-citation {
+  color: var(--text-secondary);
+  font-size: var(--control-text-size);
+  overflow-wrap: anywhere;
+}
+
+.transcript-message__memory-citation > summary {
+  cursor: pointer;
 }
 
 .transcript-message__role--hidden {
@@ -34659,16 +35372,9 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 /* Without hover the header stays in the flow, so its controls are reachable. */
 @media (hover: none) {
-  .transcript-message--run-continuation > .transcript-message__header {
-    position: static;
-    justify-content: flex-end;
-    padding-inline-start: 0;
-    background: transparent;
+  .transcript-message__answer-actions,
+  .transcript-message__controls > .transcript-message__time {
     opacity: 1;
-  }
-
-  .transcript-message--run-continuation > .transcript-message__text {
-    margin-top: 4px;
   }
 }
 
@@ -34776,11 +35482,81 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   max-width: min(100%, 760px);
 }
 
+/* Centered, not baseline: an icon button holds no text, so on a baseline a
+   time beside one rode 3.5px above the label. */
 .transcript-message__header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.transcript-message__header:has(> .transcript-message__attribution--stacked) {
+  align-items: flex-start;
+}
+
+/* Your side of the transcript: time, rewind and copy sit in a slim row under
+   the bubble, at its end edge, as in bb and t3code, and show on hover or
+   focus. The bubble is the article, so the row hangs below it and the bubble
+   reserves 14px for it: the row's 20px plus 2px above it, less the 8px gap
+   to the next entry. Nothing the row shows ever covers that entry. */
+.transcript-message--user,
+.transcript-message--injected,
+.transcript-message--user-media-only {
+  position: relative;
+}
+
+.transcript-message:has(> .transcript-message__controls) {
+  margin-bottom: 14px;
+}
+
+/* The row's box starts at the bubble's border edge and pads its buttons 2px
+   down, so the pointer never crosses a gap that belongs to neither the
+   bubble nor the row on its way to Copy: either one keeps the bubble
+   hovered. */
+.transcript-message__controls {
+  position: absolute;
+  top: calc(100% + 1px);
+  inset-inline-end: 0;
+  display: inline-flex;
+  align-items: center;
+  /* 20px targets 26px apart clear WCAG 2.5.8's 24px spacing. */
+  gap: 6px;
+  padding-top: 2px;
+}
+
+/* Ghost buttons, as in bb and t3code: no frame until you point at one. */
+.transcript-message__controls > .transcript-copy-button,
+.transcript-message__answer-actions > .transcript-copy-button {
+  width: 20px;
+  height: 20px;
+  border-color: transparent;
+  background: transparent;
+}
+
+/* Your row ends where the next entry begins, so a ring drawn outside its
+   buttons would run 4px into that entry, under whatever it paints there.
+   The ring sits on the button's own edge instead. */
+.transcript-message__controls > .transcript-copy-button:focus-visible:not([data-focus-origin="pointer"]) {
+  outline-offset: -2px;
+}
+
+/* The time leads the row and shows with the buttons, on hover or focus (and
+   always on touch), as an answer's row does. */
+.transcript-message__controls > .transcript-message__time {
+  opacity: 0;
+}
+
+.transcript-message:hover > .transcript-message__controls > .transcript-message__time,
+.transcript-message:focus-within > .transcript-message__controls > .transcript-message__time,
+.transcript-message[data-segment-active] > .transcript-message__controls > .transcript-message__time {
+  opacity: 1;
+}
+
+/* A message you typed has no visible header, so its text starts at the
+   bubble's padding. */
+.transcript-message > .transcript-message__role--hidden ~ .transcript-message__text {
+  margin-top: 0;
 }
 
 .transcript-voice-context__toggle {
@@ -34943,13 +35719,10 @@ a.transcript-message__messaging-origin:focus-visible {
 }
 
 .transcript-message--assistant > .transcript-message__header .transcript-message__role {
+  font-size: 12px;
   font-weight: 500;
   text-transform: none;
   color: var(--text-muted);
-}
-
-.transcript-message--assistant > .transcript-message__header .transcript-message__time {
-  font-variant-numeric: tabular-nums;
 }
 
 .transcript-message--user > .transcript-message__header .transcript-message__role,
@@ -35009,6 +35782,7 @@ a.transcript-message__messaging-origin:focus-visible {
 
 .transcript-message:hover .transcript-copy-button--message,
 .transcript-message:focus-within .transcript-copy-button--message,
+.transcript-message[data-segment-active] > .transcript-message__controls > .transcript-copy-button--message,
 .transcript-copy-button--message[data-copied="true"],
 .transcript-rewind-button[aria-expanded="true"] {
   opacity: 1;
@@ -35026,12 +35800,22 @@ a.transcript-message__messaging-origin:focus-visible {
   background: var(--accent-soft);
 }
 
-.transcript-rewind-button.is-disabled,
-.transcript-rewind-button.is-disabled:hover {
-  border-color: var(--border-subtle);
-  color: var(--text-muted);
-  background: color-mix(in srgb, var(--bg-panel-elevated) 92%, transparent);
+/* Rewind waits while a turn runs. It keeps whatever frame its row gives it
+   (none in your row, where the buttons are ghosts) with a dimmed icon, and
+   the pointer still finds it, so its title can say why; the accent stays
+   Copy's, for a control that will act. */
+.transcript-rewind-button.is-disabled {
+  color: var(--text-subtle);
   cursor: default;
+}
+
+/* An open confirmation keeps its accent frame: a turn that starts while it
+   is open disables the button but leaves the dialog it belongs to. */
+.transcript-rewind-button.is-disabled:not([aria-expanded="true"]):hover,
+.transcript-rewind-button.is-disabled:not([aria-expanded="true"]):focus-visible {
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  background: transparent;
 }
 
 .transcript-message__text {
@@ -35694,6 +36478,7 @@ ul.transcript-message__list > li::marker {
   position: relative;
   display: inline-block;
   max-width: 100%;
+  isolation: isolate;
   direction: ltr;
   unicode-bidi: isolate;
   vertical-align: baseline;
@@ -35746,7 +36531,9 @@ ul.transcript-message__list > li::marker {
 .transcript-copy-button--inline:hover,
 .transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]),
 .transcript-copy-button--inline[data-copied="true"] {
-  z-index: 2;
+  /* Lift above adjacent resting inline-code spans (layer 0) without matching
+     table scroll fades (2), pinned columns (3), or sticky headers (4+). */
+  z-index: 1;
   border-color: transparent;
   color: inherit;
   background: transparent;
@@ -36069,7 +36856,14 @@ ul.transcript-message__list > li::marker {
 /* Subtle horizontal scroll-edge fades signal off-screen columns when macOS
    hides overlay scrollbars at rest. Driven by data-scroll-left /
    data-scroll-right on the wrapper so the scroller's outset focus ring stays
-   unclipped and no React re-renders happen during scrolling. */
+   unclipped and no React re-renders happen during scrolling.
+   Internal stacking ladder inside `.thread-markdown__table-wrap` (isolated):
+     0: unpinned cell content (isolated inline code & image buttons)
+     1: hovered/focused/copied inline-code span inside a cell
+     2: horizontal scroll-edge fades (`::before` / `::after`)
+     3: pinned first body column (`td:first-child`)
+     4: sticky header cells (`thead th`)
+     5: pinned first header corner (`thead th:first-child`) */
 .thread-markdown__table-wrap::before,
 .thread-markdown__table-wrap::after {
   content: "";
@@ -36078,7 +36872,7 @@ ul.transcript-message__list > li::marker {
   bottom: 1px;
   width: 24px;
   pointer-events: none;
-  z-index: 1;
+  z-index: 2;
   opacity: 0;
   transition: opacity 140ms ease;
 }
@@ -36127,9 +36921,10 @@ ul.transcript-message__list > li::marker {
   max-width: 100%;
 }
 
-/* A row above the table, at its inline end. It used to float over the
-   table's top corner, where it covered the last column's header. The row
-   keeps its height while hidden, so revealing it moves nothing. */
+/* A row above the table, at its inline end, never over the header row. This
+   in-flow row is the fallback: it keeps its height while hidden, so revealing
+   it moves nothing. A table that follows other prose floats it instead (see
+   the overlay rule below). */
 .thread-markdown__table-actions {
   display: flex;
   align-items: center;
@@ -36144,6 +36939,45 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__table-frame:focus-within > .thread-markdown__table-actions,
 .thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
   opacity: 1;
+}
+
+/* After other prose, the reserved row tripled the gap before every table.
+   Float the toolbar instead: opaque, flush against the table's top edge, over
+   the end of the block above. The table keeps the normal block gap. A table
+   that opens its container keeps the row, because nothing above it is
+   prose (a message header or a dialog edge). So does a table after only a
+   quote's Copy button, since the quote's scroll box would clip the toolbar,
+   and a table after a rule, which is shorter than the toolbar. Touch devices,
+   where the toolbar is always shown, keep it too. Tables inside list items
+   and blockquotes follow the same rule. z-index 3 ties a preceding table's
+   sticky-header wrap (and wins on DOM order) but stays under the pinned
+   transcript headers (4 and up). */
+@media (hover: hover) {
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child, .transcript-copy-button--section:first-child + *, .transcript-message__rule + *) {
+    position: relative;
+  }
+
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child, .transcript-copy-button--section:first-child + *, .transcript-message__rule + *) > .thread-markdown__table-actions {
+    position: absolute;
+    bottom: 100%;
+    inset-inline-end: 0;
+    z-index: 3;
+    margin-bottom: 0;
+    /* 1px keeps the toolbar (28px) inside the smallest first block plus the
+       message body's top margin: an h6 at 12px text size. */
+    padding: 1px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-panel-elevated);
+    pointer-events: none;
+  }
+
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child, .transcript-copy-button--section:first-child + *, .transcript-message__rule + *):is(:hover, :focus-within)
+    > .thread-markdown__table-actions,
+  :is(.thread-markdown, .thread-markdown :is(li, blockquote)) > .thread-markdown__table-frame:not(:first-child, .transcript-copy-button--section:first-child + *, .transcript-message__rule + *)
+    > .thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
+    pointer-events: auto;
+  }
 }
 
 .thread-markdown__table-action {
@@ -36250,7 +37084,7 @@ ul.transcript-message__list > li::marker {
   .thread-markdown__thead
   .thread-markdown__th {
   position: relative;
-  z-index: 3;
+  z-index: 4;
   transform: translateY(var(--table-sticky-y, 0px));
 }
 
@@ -36306,7 +37140,7 @@ ul.transcript-message__list > li::marker {
   .thread-markdown__th {
   position: sticky;
   top: 0;
-  z-index: 3;
+  z-index: 4;
   box-shadow: 0 1px 0 var(--border-strong);
 }
 
@@ -36320,13 +37154,13 @@ ul.transcript-message__list > li::marker {
 
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
   .thread-markdown__th:first-child {
-  z-index: 4;
+  z-index: 5;
   background: var(--bg-panel-elevated);
 }
 
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
   .thread-markdown__td:first-child {
-  z-index: 2;
+  z-index: 3;
   background: var(--bg-app);
 }
 
@@ -39830,6 +40664,7 @@ ul.transcript-message__list > li::marker {
 .transcript-message__image-button,
 .transcript-activity__image-button {
   position: relative;
+  isolation: isolate;
   box-sizing: border-box;
   display: flex;
   flex: 0 1 auto;
@@ -40271,25 +41106,95 @@ ul.transcript-message__list > li::marker {
   max-height: min(44vh, 420px);
 }
 
+/* Every section of the body (rows, verification, Boat sandboxes, states,
+   footer) lines its text up with the header title's 10px inset. Paid once
+   here rather than per section, so a section added later cannot sit 2px
+   off the rows above it. */
+.mcp-access-panel > .live-work-rail__body {
+  padding-inline: 10px;
+}
+
+/* Both MCP panels open over the transcript's black canvas, and the rail's
+   `--border-subtle` edge on `--bg-panel-elevated` (#101010 on #000) barely
+   separated the panel from the page behind it. */
+.mcp-inventory-panel,
+.mcp-access-panel {
+  border-color: var(--border-strong);
+}
+
+/* The panel opens on the composer it configures. In a thread the transcript
+   above takes the column's slack, so the panel already sits on the composer.
+   A launchpad has no transcript: its composer takes the slack with
+   `margin-top: auto`, which left the panel stranded at the top of the column
+   with the whole empty launchpad between it and the composer. Hand the auto
+   margin to the panel so the two travel together, as they do in a thread. */
+.thread-view__primary > .mcp-access-panel:has(+ .thread-view__launchpad-composer) {
+  margin-top: auto;
+}
+
+.thread-view__primary > .mcp-access-panel + .thread-view__launchpad-composer {
+  margin-top: 0;
+}
+
+/* One list of rows split by hairlines, not a card per row: the panel is
+   already the card, and a bordered box for every connection stacked a card
+   inside a card and spent ~18px of chrome and gap on each row. */
 .mcp-access-panel__list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
+/* Every row in the panel (a connection, the provider policy, a Boat sandbox
+   and its tunnels) is text beside its controls, and wraps the controls onto
+   their own line, right-aligned, once the text would have less than 160px.
+   Without the wrap the controls held their width and the text took what was
+   left: at a 300px thread column a row with Fix in Settings, Reconnect and a
+   switch crushed the name to a letter per line and pushed the switch past
+   the panel's edge. */
 .mcp-access-panel__row,
-.mcp-access-panel__policy {
+.mcp-access-panel__policy,
+.mcp-access-panel__sandbox,
+.mcp-access-panel__forwards li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
+  gap: 6px 10px;
+}
+
+.mcp-access-panel__row,
+.mcp-access-panel__policy {
+  padding: 6px 0;
+}
+
+/* Spelled out rather than `:is(…) > :is(.button, .settings-switch)`: a
+   multi-argument `:is()` on the right is not indexed by class, so Chromium
+   tried that one rule against every element on every style recalc (every
+   streamed transcript message included). */
+.mcp-access-panel__row-actions,
+.mcp-access-panel__row > .button,
+.mcp-access-panel__row > .settings-switch,
+.mcp-access-panel__policy > .settings-switch,
+.mcp-access-panel__forwards li > .button {
+  /* `.settings-switch` is `align-self: flex-start` for Settings' stacked
+     fields, which hung a row's switch off the top of its two-line text. */
+  align-self: center;
+  margin-left: auto;
+}
+
+/* A hairline above every row but the first. Not `.row + .row`: a sibling
+   rule restyles every later row when one is inserted, so adding a
+   connection at the top of a 20-row list restyled all 20. `:first-child`
+   changes only the old and new first rows. */
+.mcp-access-panel__row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.mcp-access-panel__row:first-child {
+  border-top: 0;
 }
 
 /*
@@ -40297,11 +41202,12 @@ ul.transcript-message__list > li::marker {
  * above it, so it gets a rule rather than sitting flush against the list.
  */
 .mcp-access-panel__policy {
-  margin-top: 10px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .mcp-access-panel__row-body {
   display: flex;
+  flex: 1 1 160px;
   flex-direction: column;
   gap: 3px;
   min-width: 0;
@@ -40330,14 +41236,19 @@ ul.transcript-message__list > li::marker {
    switch that can drop it, as one group at the row's end. */
 .mcp-access-panel__row-actions {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  min-width: 0;
 }
 
 /* Its buttons match the 28px switch beside them rather than the 34px
-   dialog-footer default. */
-.mcp-access-panel__row-actions .button {
+   dialog-footer default, and so does a row's lone Authorize, so a row that
+   needs a sign-in is no taller than its neighbours. */
+.mcp-access-panel__row-actions .button,
+.mcp-access-panel__row > .button {
   min-height: 28px;
 }
 
@@ -40354,6 +41265,8 @@ ul.transcript-message__list > li::marker {
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 1.45;
+  /* "<name> is turned off for every thread." carries a connection name. */
+  overflow-wrap: anywhere;
 }
 
 .mcp-access-panel__state--error {
@@ -40382,6 +41295,16 @@ ul.transcript-message__list > li::marker {
   text-transform: uppercase;
 }
 
+/* The lists below are one-column grids. An implicit `auto` column takes its
+   items' min-content width, which a `nowrap` status or tunnel URL set wider
+   than the panel, so every row in the list ran off its right edge. */
+.mcp-access-panel__verify-list,
+.mcp-access-panel__sandboxes,
+.mcp-access-panel__sandboxes > li,
+.mcp-access-panel__forwards {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .mcp-access-panel__verify-list {
   display: grid;
   gap: 4px;
@@ -40390,20 +41313,26 @@ ul.transcript-message__list > li::marker {
   list-style: none;
 }
 
+/* A name and its status share a line while both fit; a narrow column puts
+   the status on the next line, still right-aligned. */
 .mcp-access-panel__verify-list li {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  gap: 2px 10px;
 }
 
 .mcp-access-panel__verify-name {
+  min-width: 0;
   color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .mcp-access-panel__verify-meta {
+  margin-left: auto;
   color: var(--text-muted);
   font-size: 11px;
   white-space: nowrap;
@@ -40420,15 +41349,6 @@ ul.transcript-message__list > li::marker {
 .mcp-access-panel__sandboxes > li {
   display: grid;
   gap: 5px;
-}
-
-/* A sandbox's name and actions, with its open tunnels listed beneath. */
-.mcp-access-panel__sandbox,
-.mcp-access-panel__forwards li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
 }
 
 .mcp-access-panel__forwards {
@@ -40466,7 +41386,7 @@ ul.transcript-message__list > li::marker {
   align-items: center;
   justify-content: space-between;
   gap: 8px 10px;
-  margin-top: 10px;
+  /* The body's 8px gap is the air above the rule. */
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
 }
@@ -40482,38 +41402,49 @@ ul.transcript-message__list > li::marker {
   flex: 0 0 auto;
 }
 
-.mcp-inventory-panel__reload,
-.mcp-inventory-panel__dismiss {
+.mcp-inventory-panel__reload {
+  display: inline-flex;
   flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 3px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
   background: var(--bg-input);
   color: var(--text-secondary);
   cursor: pointer;
-}
-
-.mcp-inventory-panel__reload {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 3px 8px;
   font-size: 11px;
   font-weight: 600;
 }
 
+/* The panel-header close every other surface uses (`.thread-find__close`,
+   `.thread-todo-launches__close`): a bare glyph with a hover wash. The old
+   one was an `--bg-input` well darker than the header it sat in, so the
+   control read as a hole and its glyph as the faintest thing in the bar. */
 .mcp-inventory-panel__dismiss {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
   padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
 }
 
-.mcp-inventory-panel__reload:hover:not(:disabled),
+/* Hover is neutral (UI-THEME); accent belongs to focus and selection. */
+.mcp-inventory-panel__reload:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
 .mcp-inventory-panel__dismiss:hover {
-  border-color: var(--accent-border);
+  background: var(--surface-overlay-hover);
   color: var(--text-primary);
 }
 
@@ -43941,8 +44872,10 @@ div.composer-error-row__toggle {
 }
 
 /* Hover is neutral: it shared the chosen answer's accent, so pointing at a
-   second answer drew two chosen answers. */
-.transcript-questionnaire__option:hover:not(:disabled):not(.is-selected):not(:focus-visible) {
+   second answer drew two chosen answers. The option whose preview is open
+   keeps that paint while the pointer reads the preview below the options. */
+.transcript-questionnaire__option:hover:not(:disabled):not(.is-selected):not(:focus-visible),
+.transcript-questionnaire__option.is-previewed:not(:disabled):not(.is-selected):not(:focus-visible) {
   border-color: var(--border-strong);
   background: var(--surface-overlay-hover);
 }
@@ -44003,6 +44936,29 @@ div.composer-error-row__toggle {
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 1.4;
+}
+
+.transcript-questionnaire__preview {
+  /* Tab reaches the sample from its option while hover leaves every choice in place. */
+  order: 1;
+  margin: 0;
+  max-height: 12em;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.transcript-questionnaire__preview:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .transcript-questionnaire__freeform {
@@ -44514,13 +45470,14 @@ div.composer-error-row__toggle {
   padding: 6px 12px;
   color: var(--text-secondary);
   font-size: 11px;
+  line-height: 1.4;
 }
 
 .transcript-command__meta-left {
   display: inline-flex;
   min-width: 0;
   flex: 1 1 160px;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
 }
 
@@ -44739,6 +45696,7 @@ div.composer-error-row__toggle {
 .transcript-command__block,
 .transcript-command__output {
   flex: 0 1 auto;
+  isolation: isolate;
   /* The pane's own lines plus its 10px of bottom padding, and no more: the
      floor applies to an unconstrained card too. */
   min-height: calc(var(--transcript-pane-lines, 1) * 12px * 1.55 + 10px);
@@ -44793,7 +45751,7 @@ div.composer-error-row__toggle {
   content: "";
   display: block;
   position: sticky;
-  z-index: 1;
+  z-index: 2;
   height: 20px;
   pointer-events: none;
   opacity: 0;
@@ -44924,6 +45882,18 @@ div.composer-error-row__toggle {
   z-index: -1;
   background: var(--bg-app);
   pointer-events: none;
+}
+
+/* At rest nothing scrolls under a header, so its surface keeps to its own
+   box. Reaching up, it painted over what the entry above hangs into the
+   gap: the foot of your row's Rewind and Copy, and their focus rings. The
+   4px reach above stays as the fallback where this query does not apply. */
+@container scroll-state(stuck: none) {
+  .transcript-list__items .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__header::before,
+  .transcript-list__items .transcript-activity[data-expanded="true"]:not(.transcript-activity--warning) > :is(.transcript-activity__header, .transcript-thread-tool__header)::before,
+  .transcript-list__items .transcript-activity__detail[data-expanded="true"] > .transcript-activity__detail-row::before {
+    top: 0;
+  }
 }
 
 /* A warning row's tint is translucent over the transcript, so an opaque
@@ -55742,28 +56712,55 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-muted);
 }
 
-/* A short list of plain names (the Environment chip) takes the thread
-   options menu's density: the same 4px frame, and the rows and separator
-   below `.composer-thread-options__menu`. */
-.composer-dropdown--dense .composer-dropdown__menu {
+/* Composer menu density. Every menu opened from the composer row uses one
+   of two row heights:
+
+   - Action menus (`--dense`): ⋮, the Run split's environment menu, the
+     submenus ⋮ opens, and a dense `ComposerDropdown` (the launchpad's
+     Environment chip). Rows are 28px: 6px + a 16px line + 6px. That leaves
+     a 16px switch 6px of room above and below, and 4px inside the inset
+     focus ring.
+   - Pickers: the default `.composer-dropdown__option` below, the shared
+     project / branch / reference picker rows, and the model picker. Rows
+     are 30px at 13px.
+
+   Density is a class on the MENU, not on a wrapper around it. The Run split
+   replaced the Environment chip's wrapper and lost `composer-dropdown--dense`
+   with it, so its menu went back to the old 40px, 14px rows with a ring
+   painted outside the row. A menu that renders action rows takes
+   `composer-dropdown__menu--dense` itself.
+
+   Width is not part of the density: the ⋮ menu and its submenus size
+   themselves under `.composer-thread-options__menu`, and a submenu is
+   position: fixed, where 100% would be the whole window. Only the menus
+   anchored under their trigger take the trigger-relative floor. */
+.composer-dropdown__menu--dense {
   padding: 4px;
 }
 
-.composer-dropdown--dense
-  .composer-dropdown__menu:not(.composer-dropdown__menu--below, .composer-dropdown__menu--other) {
+.composer-run__menu,
+.composer-dropdown > .composer-dropdown__menu--dense:not(.composer-dropdown__menu--below) {
   min-width: max(100%, 204px);
 }
 
-.composer-dropdown--dense .composer-dropdown__option {
+.composer-dropdown__menu--dense .composer-dropdown__option {
   gap: 8px;
 }
 
-.composer-dropdown--dense .composer-dropdown__check {
+.composer-dropdown__menu--dense .composer-dropdown__check {
   height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   line-height: 16px;
+}
+
+/* A section heading lines up with the rows' 8px inset rather than the
+   pickers' 10px. It can carry a skill profile's name, which can be one long
+   token, so it breaks rather than widening the menu past its cap. */
+.composer-dropdown__menu--dense .composer-thread-options__section {
+  padding: 6px 8px 2px;
+  overflow-wrap: anywhere;
 }
 
 /* Opens downward from a trigger near the top of the window; the component
@@ -55787,18 +56784,18 @@ button.composer__subthread-source-parent:hover {
 
 .composer-dropdown__option {
   width: 100%;
-  min-height: 40px;
+  min-height: 30px;
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 9px 10px;
+  gap: 8px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 14px;
-  line-height: 1.35;
+  font-size: 13px;
+  line-height: 18px;
   text-align: left;
 }
 
@@ -55822,7 +56819,7 @@ button.composer__subthread-source-parent:hover {
   width: 14px;
   flex: 0 0 14px;
   color: var(--accent-bright);
-  line-height: 1.35;
+  line-height: 18px;
   text-align: center;
 }
 
@@ -55899,32 +56896,35 @@ button.composer__subthread-source-parent:hover {
   min-width: min(288px, calc(100vw - 32px));
 }
 
-/* An action menu, so it takes the thread context menu's native density
-   rather than the composer pickers' 40px option rows. Scoped to the menu so
-   every row in it, including "Use default for monitor suggestions", matches.
-   A `dense` dropdown (the Environment chip) shares these rows. */
-.composer-thread-options__menu .composer-dropdown__option,
-.composer-dropdown--dense .composer-dropdown__option {
-  min-height: 24px;
-  padding: 4px 8px;
+/* Action-menu rows (see "Composer menu density" above). Scoped to the menu
+   so every row in it, including "Use default for monitor suggestions",
+   matches. */
+.composer-dropdown__menu--dense .composer-dropdown__option {
+  min-height: 28px;
+  padding: 6px 8px;
   border-radius: 4px;
   font-size: 13px;
   line-height: 16px;
 }
 
-/* Rows stack with no gap, so the shared 2px-outside ring would paint over the
-   rows above and below the focused one. Draw it inside the row instead. The
+/* Rows stack with no gap in every composer menu, dense or not, so the shared
+   2px-outside ring would paint over the rows above and below the focused one.
+   Draw it inside the row instead, as the branch and project pickers do. The
    shared rule rings plain `:focus` too (a clicked row, or the row the menu
    focuses on open), so both states need the inset. */
-.composer-thread-options__menu .composer-dropdown__option:focus,
-.composer-thread-options__menu .composer-dropdown__option:focus-visible,
-.composer-dropdown--dense .composer-dropdown__option:focus,
-.composer-dropdown--dense .composer-dropdown__option:focus-visible {
+.composer-dropdown__menu .composer-dropdown__option:focus,
+.composer-dropdown__menu .composer-dropdown__option:focus-visible {
   outline-offset: -2px;
 }
 
-.composer-thread-options__menu .composer-dropdown__separator,
-.composer-dropdown--dense .composer-dropdown__separator {
+/* Environment and command names come from the operator's configuration and
+   can be one long token. Unwrapped, it ran under a command's ▶, pushed a
+   switch out of its row, and scrolled the menu sideways. Break it instead. */
+.composer-dropdown__menu--dense .composer-dropdown__option {
+  overflow-wrap: anywhere;
+}
+
+.composer-dropdown__menu--dense .composer-dropdown__separator {
   margin: 4px 8px;
 }
 
@@ -55934,6 +56934,9 @@ button.composer__subthread-source-parent:hover {
 }
 
 .composer-thread-options__label {
+  /* Shrinks beside the switch, so a long label wraps instead of pushing the
+     switch past the row's edge. */
+  min-width: 0;
   font-weight: 400;
 }
 
@@ -56051,7 +57054,7 @@ button.composer__subthread-source-parent:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 10px;
+  padding: 6px 10px;
   margin-bottom: 4px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -56120,15 +57123,17 @@ button.composer__subthread-source-parent:hover {
   width: 100%;
   align-items: center;
   gap: 8px;
-  min-height: 38px;
-  padding: 7px 10px;
+  /* The composer's picker density, the model picker's 30px rows at 13px
+     (see "Composer menu density"). */
+  min-height: 30px;
+  padding: 6px 10px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 14px;
-  line-height: 1.35;
+  font-size: 13px;
+  line-height: 18px;
   text-align: left;
   cursor: pointer;
 }
@@ -56298,6 +57303,14 @@ button.composer__subthread-source-parent:hover {
   flex-direction: column;
 }
 
+/* A long list overflows this column, and flex items shrink by default: the
+   rows stop at their min-height, but the 1px divider under the pinned
+   branches shrank to 0px. That left 10px of unexplained space under `main`.
+   Nothing in the list shrinks; the list scrolls instead. */
+.branch-picker__list > * {
+  flex: none;
+}
+
 /* Selected branch: accent label + ✓, mirroring the project picker's
    selected row. The accent fill stays reserved for hover / keyboard
    focus (`.is-active`). */
@@ -56330,6 +57343,9 @@ button.composer__subthread-source-parent:hover {
   border-radius: 999px;
   font-size: 10px;
   font-weight: 600;
+  /* Its own line, not the row's 18px: 14px + padding + border is 18px, so
+     a badge never makes its row taller than a row without one. */
+  line-height: 14px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -56352,7 +57368,7 @@ button.composer__subthread-source-parent:hover {
 
 .branch-picker__divider {
   height: 1px;
-  margin: 5px 8px;
+  margin: 4px 8px;
   background: var(--border-subtle);
 }
 
@@ -57423,6 +58439,260 @@ button.composer__subthread-source-parent:hover {
   flex: 0 0 auto;
 }
 
+/* Move Work to Another Machine: the handoff dialog's frame, a thread table. */
+.evacuate-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: min(720px, calc(100vh - 64px));
+  overflow-y: auto;
+}
+
+.evacuate-dialog__continue,
+.evacuate-dialog__segments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.evacuate-dialog__segment {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.evacuate-dialog__segment[aria-checked="true"] {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+}
+
+.evacuate-dialog__segment:focus-visible,
+.evacuate-dialog__check:focus-visible,
+.evacuate-dialog__quit:focus-visible,
+.evacuate-dialog__link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.evacuate-dialog__table {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.evacuate-dialog__table-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.evacuate-dialog__count {
+  flex: 1 1 auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.evacuate-dialog__rows,
+.evacuate-dialog__run-list {
+  max-height: 280px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.evacuate-dialog__row,
+.evacuate-dialog__run-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  padding: 2px 10px;
+  font-size: 13px;
+}
+
+.evacuate-dialog__run-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.evacuate-dialog__row + .evacuate-dialog__row,
+.evacuate-dialog__run-row + .evacuate-dialog__run-row {
+  border-top: 1px solid var(--surface-border-faint);
+}
+
+.evacuate-dialog__check {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.evacuate-dialog__check::before,
+.evacuate-dialog__check-mark {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin: 0 auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  content: "";
+}
+
+.evacuate-dialog__check[aria-checked="true"]::before,
+.evacuate-dialog__quit[aria-checked="true"] .evacuate-dialog__check-mark {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: inset 0 0 0 2px var(--bg-panel-elevated);
+}
+
+.evacuate-dialog__check[aria-checked="mixed"]::before {
+  border-color: var(--accent);
+  background: linear-gradient(var(--accent), var(--accent)) center / 8px 2px no-repeat;
+}
+
+.evacuate-dialog__check[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.evacuate-dialog__check[aria-disabled="true"]::before {
+  border-style: dashed;
+}
+
+.evacuate-dialog__check--none {
+  cursor: default;
+}
+
+.evacuate-dialog__check--none::before {
+  content: none;
+}
+
+.evacuate-dialog__title {
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evacuate-dialog__state,
+.evacuate-dialog__project,
+.evacuate-dialog__agent,
+.evacuate-dialog__reason,
+.evacuate-dialog__status {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.evacuate-dialog__state--running {
+  color: var(--accent-bright);
+}
+
+.evacuate-dialog__reason {
+  grid-column: 3 / -1;
+}
+
+.evacuate-dialog__project {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.evacuate-dialog__link {
+  padding: 0;
+  border: 0;
+  color: var(--accent-bright);
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.evacuate-dialog__path {
+  grid-column: 2 / -1;
+}
+
+.evacuate-dialog__run-row--failed .evacuate-dialog__status {
+  color: var(--danger-text);
+}
+
+.evacuate-dialog__run-row--moved .evacuate-dialog__status {
+  color: var(--success-text);
+}
+
+.evacuate-dialog__error {
+  grid-column: 1 / -1;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.evacuate-dialog__open {
+  min-height: 24px;
+}
+
+.evacuate-dialog__empty,
+.evacuate-dialog__hint {
+  margin: 0;
+  padding: 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.evacuate-dialog__quit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  color: var(--text-primary);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.evacuate-dialog__quit .evacuate-dialog__check-mark {
+  margin: 0;
+}
+
+.evacuate-dialog__bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-overlay-soft);
+}
+
+.evacuate-dialog__bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 200ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .evacuate-dialog__bar > span {
+    transition: none;
+  }
+}
+
+.evacuate-dialog__aggregate {
+  margin: 0;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
 .thread-handoff-dialog__machine-label {
   min-width: 0;
   overflow: hidden;
@@ -57492,6 +58762,124 @@ button.composer__subthread-source-parent:hover {
   font-size: 12px;
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+/* The setup form outgrows a short window once a running turn adds its
+   choices; the dialog scrolls rather than running past the scrim. */
+.thread-handoff-dialog {
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+/* "Continue with": agent, model, effort and access on one wrapping row. */
+.thread-handoff-dialog__continue {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.select-trigger.thread-handoff-dialog__select {
+  flex: 1 1 112px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.select-trigger.thread-handoff-dialog__select:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* Handoff summary: two short choices, drawn as the Copy/Move cards' chips. */
+.thread-handoff-dialog__choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.thread-handoff-dialog__choice {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.thread-handoff-dialog__choice[aria-checked="true"] {
+  border-color: color-mix(in srgb, var(--accent) 72%, var(--border-subtle));
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-input));
+}
+
+.thread-handoff-dialog__choice:focus-visible,
+.thread-handoff-dialog__disclosure:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* aria-disabled rather than disabled, so the tooltip still says why. */
+.thread-handoff-dialog__choice[aria-disabled="true"],
+.thread-handoff-dialog__policy[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.thread-handoff-dialog__disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.thread-handoff-dialog__disclosure:hover {
+  color: var(--text-primary);
+}
+
+.thread-handoff-dialog__disclosure svg {
+  flex: 0 0 auto;
+  transition: transform 120ms ease;
+}
+
+.thread-handoff-dialog__disclosure[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.thread-handoff-dialog__instructions {
+  resize: vertical;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.thread-handoff-dialog__running {
+  margin-top: 0;
+}
+
+.workspace-handoff-dialog p.thread-handoff-dialog__blocked:empty {
+  margin: 0;
 }
 
 /* The dialog takes focus itself when a send starts or settles and swaps
@@ -57626,6 +59014,22 @@ button.composer__subthread-source-parent:hover {
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+
+/* A send that has waited two minutes on a running turn offers Stop Now. */
+.thread-handoff-stop-wait {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 10px;
+}
+
+.thread-handoff-stop-wait__note {
+  flex: 1 1 220px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 @keyframes thread-handoff-step-spin {
@@ -61234,12 +62638,12 @@ select.composer__review-input {
   display: inline-flex;
   flex: 0 0 auto;
   width: 28px;
-  height: 24px;
+  height: 28px;
   align-items: center;
   justify-content: center;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 4px;
   background: transparent;
   color: var(--text-secondary);
 }
@@ -65756,6 +67160,17 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
   overscroll-behavior: contain;
 }
 
+/* A form field's picker in Settings and Automations, not a composer menu: it
+   keeps the 38px, 14px rows its design sheet
+   (docs/design/automation-surfaces-v1) was measured against, while the
+   composer pickers it shares `.project-picker__row` with use 30px rows. */
+.messaging-surface-picker__panel .project-picker__row {
+  min-height: 38px;
+  padding: 7px 10px;
+  font-size: 14px;
+  line-height: 1.35;
+}
+
 /* Kind mark (#, @, topic caret) in the leading glyph column. Sized to sit on
    the same baseline as the composer pickers' 13px icons. */
 .messaging-surface-picker__glyph {
@@ -69029,6 +70444,116 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   white-space: nowrap;
 }
 
+/* One row per item the scan checks at once. A row keeps its item from start
+   to end, and the list keeps its row count, so nothing jumps as items finish. */
+.thread-maintenance__lanes {
+  display: grid;
+  gap: 2px;
+  margin: 9px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--accent-border-soft);
+  list-style: none;
+}
+
+.thread-maintenance__bar + .thread-maintenance__lanes {
+  margin-top: 2px;
+}
+
+.thread-maintenance__lane {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) minmax(0, 1.15fr) 5.5em;
+  align-items: center;
+  gap: 10px;
+  min-height: 22px;
+  font-size: 12px;
+}
+
+.thread-maintenance__lane-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.thread-maintenance__lane-name {
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-maintenance__lane-doing,
+.thread-maintenance__lane-elapsed {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-maintenance__lane-elapsed {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.thread-maintenance__lane-elapsed.is-slow {
+  color: var(--status-warning-text);
+}
+
+.thread-maintenance__lanes.has-actions .thread-maintenance__lane {
+  grid-template-columns: 6px minmax(0, 1fr) minmax(0, 1.15fr) 5.5em 24px;
+}
+
+.thread-maintenance__lane-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Quiet until wanted: one small icon per row instead of a link on every row. */
+.thread-maintenance__lane-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.thread-maintenance__lane-open:hover,
+.thread-maintenance__lane-open:focus-visible {
+  background: var(--bg-panel-hover);
+  color: var(--accent-bright);
+}
+
+.thread-maintenance__lane-open:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* The run's items in progress, in the same lanes as the scan's. */
+.thread-maintenance__run-group.is-active .thread-maintenance__lanes {
+  margin: 0;
+  padding: 6px 14px 8px;
+  border-top-color: var(--accent-border);
+}
+
+.thread-maintenance__lane.is-idle .thread-maintenance__lane-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.thread-maintenance__lane.is-idle .thread-maintenance__lane-name {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
 
 .thread-maintenance__problem {
   overflow: hidden;
@@ -69104,6 +70629,16 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 .thread-maintenance__open-thread:hover {
   text-decoration: underline;
+}
+
+/* A run lists dozens of results, each with this link: secondary until
+   hovered, so the outcomes are what the eye lands on. */
+.thread-maintenance__run-rows .thread-maintenance__open-thread {
+  color: var(--text-secondary);
+}
+
+.thread-maintenance__run-rows .thread-maintenance__open-thread:hover {
+  color: var(--accent-bright);
 }
 
 .thread-maintenance__open-thread:focus-visible {
@@ -69413,6 +70948,320 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   margin: 0;
   color: var(--danger-text);
   font-size: 12px;
+}
+
+/* Archive Settled in Thread Maintenance. Compact is the sidebar's form for
+   one project: the same shell, narrower, sized to what it shows up to a cap,
+   so the confirmation reads as a confirmation and not a tool window. */
+.thread-maintenance--compact {
+  width: min(560px, 100%);
+  height: auto;
+  max-height: min(640px, 100%);
+}
+
+.archive-settled__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.archive-settled__control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.archive-settled__finding {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.archive-settled__list {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  list-style: none;
+}
+
+.archive-settled__list--group {
+  border: 0;
+  border-radius: 0;
+}
+
+.archive-settled__item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 26px;
+  padding: 3px 12px;
+}
+
+.archive-settled__list .archive-settled__item + .archive-settled__item {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.archive-settled__list--group .archive-settled__item + .archive-settled__item,
+.archive-settled__outcome-rows .archive-settled__item + .archive-settled__item {
+  border-top: 0;
+}
+
+.archive-settled__item-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-settled__item-meta {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.archive-settled__group-head {
+  align-items: center;
+}
+
+.archive-settled__group-head > .thread-maintenance__check {
+  grid-template-columns: 16px;
+}
+
+.archive-settled__group-error {
+  padding: 8px 12px 0;
+}
+
+/* The run: two bars that each keep their place, the cleanup queue's four
+   rows under the second, then collapsed outcome groups. Counts change
+   several times a second, so their digits are fixed-width. */
+.archive-settled__run {
+  display: grid;
+  gap: 14px;
+}
+
+.archive-settled__progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px 12px;
+}
+
+.archive-settled__progress-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.archive-settled__progress-count {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-settled__track,
+.archive-settled__cleanup,
+.archive-settled__progress-note {
+  grid-column: 1 / -1;
+}
+
+.archive-settled__progress-note {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.archive-settled__cleanup > .archive-cleanup-progress {
+  padding: 0;
+}
+
+.archive-settled__cleanup .archive-cleanup-progress__slots {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.archive-settled__cleanup .progress-strip__track i {
+  background: var(--text-secondary);
+}
+
+.archive-settled__outcomes {
+  display: grid;
+  gap: 6px;
+}
+
+.archive-settled__outcome {
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.archive-settled__outcome-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.archive-settled__outcome-head.is-static {
+  cursor: default;
+}
+
+.archive-settled__outcome-head:focus-visible,
+.archive-settled__open:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.archive-settled__outcome-head b {
+  flex: none;
+  font-weight: 600;
+}
+
+.archive-settled__caret {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(-45deg);
+}
+
+.archive-settled__caret.is-open {
+  transform: translate(0, -2px) rotate(45deg);
+}
+
+.archive-settled__caret.is-none {
+  border-color: transparent;
+}
+
+.archive-settled__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.archive-settled__dot.is-kept {
+  background: var(--status-warning);
+}
+
+.archive-settled__dot.is-failed {
+  background: var(--danger-text);
+}
+
+.archive-settled__outcome-reason {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-settled__outcome-head[aria-expanded="true"] .archive-settled__outcome-reason {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.archive-settled__outcome-count {
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-settled__outcome-rows {
+  margin: 0;
+  padding: 0 0 6px 15px;
+  list-style: none;
+}
+
+.archive-settled__more {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.archive-settled__open {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.archive-settled__open:hover {
+  background: var(--bg-panel-hover);
+  color: var(--accent-bright);
+}
+
+.archive-settled__item-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.archive-settled__item-outcome {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.archive-settled__item-outcome.is-done b {
+  color: var(--success-text);
+  font-weight: 600;
+}
+
+.archive-settled__item-outcome.is-kept b {
+  color: var(--info-text);
+  font-weight: 600;
+}
+
+.archive-settled__item-outcome.is-failed b {
+  color: var(--danger-text);
+  font-weight: 600;
+}
+
+.archive-settled__item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.archive-settled__unlock {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.archive-settled__unlock:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .agent-memory-editor {
@@ -69907,4 +71756,403 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   margin: 0;
   color: var(--danger-text);
   font-size: 12px;
+}
+
+/* ============================================================
+   Thread Artifacts: turn-end card, Details › Changes › Artifacts,
+   and structured artifact work rows.
+   ============================================================ */
+
+.transcript-artifact-card {
+  container-type: inline-size;
+  container-name: turn-artifacts;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  overflow: hidden;
+}
+
+.transcript-artifact-card__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px 8px 6px 10px;
+}
+
+.transcript-artifact-card__row + .transcript-artifact-card__row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.transcript-artifact-card__glyph {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.transcript-artifact-card__text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.transcript-artifact-card__title {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transcript-artifact-card__meta {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transcript-artifact-card__page {
+  color: var(--text-secondary);
+}
+
+.transcript-artifact-card__verb {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.transcript-artifact-card__verb--new {
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.transcript-artifact-card__verb--updated {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+}
+
+.transcript-artifact-card__acts {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.transcript-artifact-card__open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  margin: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.transcript-artifact-card__open:hover {
+  background: var(--surface-overlay-hover);
+}
+
+.transcript-artifact-card__open:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.transcript-artifact-card__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.transcript-artifact-card__icon-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.transcript-artifact-card__icon-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.transcript-artifact-card__more {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 6px 10px 7px 44px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--accent-bright);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.transcript-artifact-card__more:hover {
+  background: var(--surface-overlay-hover);
+}
+
+.transcript-artifact-card__more--static {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.transcript-artifact-card__more--static:hover {
+  background: transparent;
+}
+
+.transcript-artifact-card__more:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+@container turn-artifacts (max-width: 519px) {
+  .transcript-artifact-card__verb,
+  .transcript-artifact-card__meta-host,
+  .transcript-artifact-card__open-label {
+    display: none;
+  }
+
+  .transcript-artifact-card__open {
+    width: 26px;
+    padding: 0;
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .transcript-artifact-card__open:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+}
+
+.details-artifacts {
+  padding: 4px 0 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 8px;
+}
+
+.details-artifacts:last-child {
+  border-bottom: 0;
+  margin-bottom: 0;
+}
+
+.details-artifacts__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 6px;
+  padding: 0 2px;
+}
+
+.details-artifacts__heading {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.details-artifacts__count {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.details-artifacts__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.details-artifacts__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 6px;
+  border-radius: 6px;
+}
+
+.details-artifacts__item:hover,
+.details-artifacts__item:focus-within {
+  background: var(--surface-overlay-hover);
+}
+
+.details-artifacts__glyph {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.details-artifacts__item--read .details-artifacts__glyph,
+.details-artifacts__item--deleted .details-artifacts__glyph {
+  border-color: var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.details-artifacts__text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.details-artifacts__title {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.details-artifacts__item--deleted .details-artifacts__title {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.details-artifacts__meta {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.details-artifacts__acts {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.details-artifacts__item:hover .details-artifacts__acts,
+.details-artifacts__item:focus-within .details-artifacts__acts {
+  opacity: 1;
+}
+
+.details-artifacts__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.details-artifacts__icon-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+}
+
+.details-artifacts__icon-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.transcript-activity__artifact-prefix {
+  color: var(--text-muted);
+}
+
+.transcript-activity__artifact-link {
+  color: var(--accent-bright);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.transcript-activity__artifact-link:hover {
+  color: var(--accent-strong);
+}
+
+.transcript-activity__artifact-meta {
+  color: var(--text-muted);
+}
+
+.transcript-activity__artifact-page {
+  color: var(--text-secondary);
+}
+
+.transcript-mcp-app iframe {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+}
+
+.transcript-mcp-app iframe[hidden] {
+  display: none;
+}
+
+.transcript-mcp-app pre {
+  max-height: 12rem;
+  overflow: auto;
 }

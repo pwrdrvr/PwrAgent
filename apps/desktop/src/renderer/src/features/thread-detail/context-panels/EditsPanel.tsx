@@ -1,8 +1,10 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
+  AppServerThreadOutputFile,
   AppServerBackendKind,
   AppServerThreadActivityDetail,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadArtifactRecord } from "@pwragent/shared/thread-artifacts";
 import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
 import type {
   EditGroupCommitState,
@@ -26,7 +28,7 @@ import {
   flattenEditedFileGroups,
   type EditedFileGroup,
 } from "../edited-file-groups";
-import type { EditedFilesDock } from "./context-tab";
+import type { ChangesReveal, EditedFilesDock } from "./context-tab";
 import {
   commitFileImageEntry,
   isPreviewableImage,
@@ -42,10 +44,17 @@ import {
   type ImageDiffController,
 } from "../image-diff/ImageDiffPreview";
 import { ImageDiffLightbox } from "../image-diff/ImageDiffLightbox";
+import { ThreadOutputFiles } from "../ThreadOutputFiles";
+import { ThreadArtifactsSection } from "./ThreadArtifactsSection";
 
 type EditsPanelProps = {
   backend?: AppServerBackendKind;
   threadId?: string;
+  /** Published, updated, read, and deleted artifacts for the open thread (newest first). */
+  artifacts?: readonly ThreadArtifactRecord[];
+  outputFiles?: readonly AppServerThreadOutputFile[];
+  /** The section a turn card's overflow link asked to show. */
+  changesReveal?: ChangesReveal;
   /** Newest-first accumulated edited-file groups for the open thread. */
   groups: EditedFileGroup[];
   /** Git commit lifecycle per group key, from `useEditCommitStates`. */
@@ -62,6 +71,7 @@ type EditsPanelProps = {
   onDockChange: (dock: EditedFilesDock) => void;
   desktopApi?: Pick<
     DesktopApi,
+    | "copyText"
     | "listWorktreeOtherChanges"
     | "getWorktreeOtherChangeDiff"
     | "listWorktreeUnpublishedCommits"
@@ -480,8 +490,24 @@ function useImageDiffs(params: {
  */
 export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
   const [view, setView] = useState<EditedFileGroupView>("turns");
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const artifacts = props.artifacts ?? [];
+  const hasArtifacts = artifacts.length > 0;
   const hasGroups = props.groups.length > 0;
   const showViewToggle = props.groups.length > 1;
+  const changesReveal = props.changesReveal;
+  useEffect(() => {
+    if (!changesReveal) return;
+    // Pages and files each have a link; each shows its own section.
+    const target = bodyRef.current?.querySelector<HTMLElement>(
+      `[data-details-section="${changesReveal.section}"]`,
+    );
+    if (target) {
+      target.scrollIntoView?.({ block: "start" });
+    } else if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, [changesReveal]);
   const dockTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   // Icon-only toggle (the full label would crowd the header at narrow rail
   // widths): an up arrow that fills with the accent when the edits are also
@@ -563,7 +589,15 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
         </button>
         {dockTooltip.tooltipNode}
       </div>
-      <div className="edits-panel__body">
+      <div ref={bodyRef} className="edits-panel__body">
+        {hasArtifacts ? (
+          <ThreadArtifactsSection
+            artifacts={artifacts}
+            desktopApi={props.desktopApi}
+            onScrollToTurn={props.onScrollToTurn}
+          />
+        ) : null}
+        {props.outputFiles?.length ? <ThreadOutputFiles files={props.outputFiles} /> : null}
         {hasUnpublishedCommits ? (
           <UnpublishedCommitsSection
             backend={props.backend}
@@ -599,7 +633,8 @@ export const EditsPanel = memo(function EditsPanel(props: EditsPanelProps) {
             showSingleGroupHeader
           />
         ) : (
-          !hasOtherChanges
+          !hasArtifacts && !props.outputFiles?.length
+          && !hasOtherChanges
           && !hasUnpublishedCommits
           && !otherChanges.loading
           && !unpublishedCommits.loading ? (
@@ -860,7 +895,7 @@ function UnpublishedCommitFileRow(props: {
       >
         <span className="live-work-rail__chevron" aria-hidden="true" />
         <span className="live-work-rail__file-label">
-          <span className="live-work-rail__file-path" title={props.file.path}>
+          <span className="live-work-rail__file-path" title={props.file.repoPath}>
             {basename(props.file.repoPath)}
           </span>
         </span>
@@ -1059,7 +1094,7 @@ function OtherChangeRow(props: {
       >
         <span className="live-work-rail__chevron" aria-hidden="true" />
         <span className="live-work-rail__file-label">
-          <span className="live-work-rail__file-path" title={props.change.path}>
+          <span className="live-work-rail__file-path" title={props.change.repoPath}>
             {label}
           </span>
         </span>

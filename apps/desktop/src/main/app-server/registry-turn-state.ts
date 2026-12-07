@@ -87,7 +87,7 @@ export class RegistryTurnState {
   private commitCodexActivity(threadId: string, next: CodexThreadActivity): void {
     // Like the old collections, an unobserved idle listing row owns no memory.
     // Keep high-water marks and request/history evidence when they do exist.
-    const forget = next.phase === "idle" && next.statusWatermark === 0 && !next.observation
+    const forget = next.phase === "idle" && next.statusWatermark === 0 && next.lifecycleStatusWatermark === 0 && !next.observation
       && next.turns.length === 0 && next.operations.length === 0 && next.deliveries.length === 0
       && next.origins.length === 0 && next.admissions.length === 0 && next.reviewStarts.length === 0
       && next.liveReviews.length === 0 && next.reviewChildren.length === 0;
@@ -187,6 +187,12 @@ export class RegistryTurnState {
     return backend === "codex"
       ? this.codex(threadId).turns.some((turn) => turn.phase === "announced")
       : this.otherProviderTurnsByThread.has(buildThreadIdentityKey(backend, threadId));
+  }
+
+  hasOtherRegisteredCodexTurn(threadId: string, turnId: string): boolean {
+    return this.codex(threadId).turns.some(
+      (turn) => turn.phase === "announced" && turn.turnId !== turnId,
+    );
   }
 
   /** Threads with a registered turn or an active status reported by Codex, in no particular order. */
@@ -387,9 +393,15 @@ export class RegistryTurnState {
 
   reserveStatusSequence(): number { return ++this.statusSequence; }
   statusWatermark(threadId: string): number { return this.codex(threadId).statusWatermark; }
+  lifecycleStatusWatermark(threadId: string): number { return this.codex(threadId).lifecycleStatusWatermark; }
   statusObservation(threadId: string): CodexStatusObservation | undefined { return this.codex(threadId).observation; }
-  observeStatus(threadId: string, status: AppServerThreadStatus, sequence: number): void {
-    this.transition(threadId, { type: "observe", observation: { status, sequence }, order: ++this.order });
+  observeStatus(
+    threadId: string,
+    status: AppServerThreadStatus,
+    sequence: number,
+    source: "lifecycle" | "read" = "lifecycle",
+  ): void {
+    this.transition(threadId, { type: "observe", observation: { status, sequence }, order: ++this.order, source });
   }
   seedStatus(threadId: string, status?: AppServerThreadStatus): void {
     if (!status || (status !== "active" && !this.activities.has(threadId))) return;

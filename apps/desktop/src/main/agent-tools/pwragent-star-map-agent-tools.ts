@@ -160,10 +160,9 @@ function descriptionForOperation(
       ].join(" ");
     case "read_operator_focus":
       return [
-        "Read the operator's main-window selection to resolve \"this thread\".",
-        "Returns view, lens, selected backend/threadId/title and instanceId/instanceLabel for a peer.",
-        "A new-thread launchpad reports projectKey, peer instanceId and composer settings instead.",
-        "Selection can change between calls. Fails if no main window has published focus.",
+        "Read the selection in the last focused local main or Factory window. In Factory, mode identifies the view and focusedPr or focusedTodoId identifies the item.",
+        "Threads include lens, backend, threadId, title and peer identity. Launchpads include projectKey and composer settings.",
+        "msSinceLastPublish (ageMs) measures time since publication. An idle selection stays current. Read again for each question. Fails if focus is unavailable.",
       ].join(" ");
   }
 }

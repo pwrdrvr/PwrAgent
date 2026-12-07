@@ -20,7 +20,6 @@ import {
   withSeenExecutionMode,
 } from "./features/thread-todos/useThreadTodoFullAccessGate";
 import { formatBackendLabel } from "./lib/backend-label";
-import { ipcErrorMessage } from "./lib/open-path-failure";
 import { classifyDirectory, directoryIncludesCheckout } from "@pwragent/shared/directory-navigation";
 import { detectProviderResponseBlock } from "@pwragent/shared/provider-response-block";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
@@ -102,9 +101,12 @@ import { buildThreadHandoffTargets } from "./features/federation/thread-handoff-
 import {
   SendThreadToMachineDialog,
   type FindThreadHandoffRepository,
+  type LoadThreadHandoffTargetBackends,
   type SendThreadToMachineRequest,
   type SendThreadToMachineSource,
 } from "./features/federation/SendThreadToMachineDialog";
+import { EvacuationHost, EvacuationToast } from "./features/federation/EvacuationHost";
+import type { ProjectIdentity } from "./lib/federation-project-match";
 import {
   ThreadHandoffBandContext,
   LiveThreadHandoff,
@@ -120,19 +122,18 @@ import { ThreadMaintenanceDialog } from "./features/maintenance/ThreadMaintenanc
 import { ThreadMaintenanceLauncherContext } from "./features/maintenance/thread-maintenance-launcher";
 import { ThreadMaintenanceMinimizedNotice } from "./features/maintenance/ThreadMaintenanceMinimizedNotice";
 import { useThreadMaintenanceSession } from "./features/maintenance/thread-maintenance-session";
+import { useThreadMaintenanceArchiveSettled } from "./features/maintenance/useArchiveSettledRun";
 import {
   ThreadDependencyIndicatorsContext,
   useThreadDependencyIndicators,
   useThreadDependencyIndicatorsValue,
 } from "./features/thread-dependencies/useThreadDependencyIndicators";
-import { cancelMergeBuildWatches, createMergeBuildWatch } from "./features/pr-watches/merge-build-watches";
-import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import {
   buildWatchCiRequestText,
   ThreadPrWatchIndicatorsContext,
   useThreadPrWatchIndicators,
-  type PrWatchStopTarget,
 } from "./features/pr-watches/useThreadPrWatchIndicators";
+import { useThreadPrWatchActions } from "./features/pr-watches/useThreadPrWatchActions";
 import { ThreadForgeAutomationProvider } from "./features/forge-automation/thread-hands-off";
 import {
   ThreadProvidersContext,
@@ -251,10 +252,11 @@ import {
   ThreadTodoCountsContext,
   useThreadTodos,
 } from "./features/thread-todos/useThreadTodos";
+import { useThreadTodoStaleness } from "./features/thread-todos/stale-todo-keep-active";
 import { newestResolvedFirst } from "./features/thread-todos/busy-thread-todos";
 import { StackRailContext } from "./features/stacks/stack-presentation";
 import { StackNavigationContext } from "./features/stacks/StackBody";
-import { stackThreadKey } from "./features/stacks/stack-pr-data";
+import { createStackThreadFinder } from "./features/stacks/stack-pr-data";
 import { readReviewTranscriptEntryId } from "./features/thread-todos/review-tracking";
 import {
   ThreadTodoRevealContext,
@@ -2686,8 +2688,7 @@ function DesktopAppShell(props: {
   }, [selectThreadNavigation, setActiveContextTabPersisted, setContextRailPinnedPersisted, setMainView]);
   const showStackThread = navigation.showThread;
   const stackNavigation = useMemo(() => ({
-    findThread: (owner: NavigationThreadSummary, key: string) => navigation.threads.find((thread) =>
-      stackThreadKey(thread) === key && federationTargetsEqual(thread.federation?.ref.target, owner.federation?.ref.target)),
+    findThread: createStackThreadFinder(navigation.threads),
     openThread: (owner: NavigationThreadSummary, key: string) => {
       const target = parseThreadIdentityKey(key);
       if (!target) return;
@@ -2773,6 +2774,11 @@ function DesktopAppShell(props: {
       threadSummaryIdentityKey(candidate) === threadKey),
     onUserRepliedToThread: reportUserRepliedToThread,
   });
+  const todoStaleness = useThreadTodoStaleness(
+    navigation.threads,
+    threadTodoController.openTodos,
+    threadTodoController.openByThreadKey,
+  );
   const threadTodosView = useMemo<ThreadTodosView | undefined>(() => {
     if (!listThreadTodos) return undefined;
     const showTodoThread = (todo: ThreadTodo): void => {
@@ -2807,6 +2813,12 @@ function DesktopAppShell(props: {
           ?? "Untitled thread",
       resolve: (todo, status, resolution, options) =>
         threadTodoController.resolve(todo.id, status, resolution, options),
+      resolveBatch: (items) => threadTodoController.resolveBatch(items),
+      threadStalenessByKey: todoStaleness.threadStalenessByKey,
+      keepActiveIds: todoStaleness.keepActiveIds,
+      keepActive: todoStaleness.markKeepActive,
+      staleIds: todoStaleness.staleIds,
+      staleEntries: todoStaleness.staleEntries,
       setItemChecked: (todo, itemId, checked) =>
         threadTodoController.setItemChecked(todo.id, itemId, checked),
       run: (todo, requested, hooks) => {
@@ -2884,6 +2896,7 @@ function DesktopAppShell(props: {
     threadTodoController,
     todoProjectMenu,
     todoHandoffInstances,
+    todoStaleness,
     todoLocalMachine,
     waitThreadTitle,
   ]);
@@ -3164,9 +3177,11 @@ function DesktopAppShell(props: {
   const threadMaintenance = useThreadMaintenanceSession();
   const launchThreadMaintenance = threadMaintenance.launch;
   const canMaintainThreads = Boolean(desktopApi?.scanThreadMaintenance) && !readRendererFederationTarget();
-  const openThreadMaintenance = useCallback((request: { projectKey?: string } = {}) => {
-    if (canMaintainThreads) launchThreadMaintenance(request);
-  }, [canMaintainThreads, launchThreadMaintenance]);
+  // Archive Settled runs as part of Thread Maintenance. Its run lives in
+  // App, so closing, minimizing or changing tabs never drops one still archiving.
+  const settledRun = useThreadMaintenanceArchiveSettled(
+    threadMaintenance, canMaintainThreads, navigation, windowBackendSummaries.backends, remoteSidebarBackends);
+  const { openThreadMaintenance } = settledRun;
   useEffect(() => {
     if (!canMaintainThreads || !desktopApi?.onOpenThreadMaintenanceRequested) return;
     return desktopApi.onOpenThreadMaintenanceRequested((request) => {
@@ -3226,69 +3241,8 @@ function DesktopAppShell(props: {
   const threadPrWatchIndicators = useThreadPrWatchIndicators(desktopApi);
   const canManagePrWatches = Boolean(desktopApi?.manageThreadPrWatches);
   const canAskAgentToWatchCi = canManagePrWatches && !readRendererFederationTarget();
-  const stopPrWatch = useEventCallback(async (
-    watch: PrWatchStopTarget,
-    thread?: Pick<NavigationThreadSummary, "federation">,
-  ) => {
-    const failed = (message: string) => showAppNotice({
-      id: `pr-watch-stop:${watch.watchId}`,
-      title: "The watch is still running",
-      message,
-    });
-    try {
-      const federationTarget = thread?.federation?.ref.target;
-      const response = await desktopApi?.manageThreadPrWatches?.({
-        action: "cancel",
-        backend: watch.backend,
-        threadId: watch.threadId,
-        ...(federationTarget ? { federationTarget } : {}),
-        watchId: watch.watchId,
-      });
-      // The list refreshes from `thread/prWatches/updated`.
-      if (response && !response.ok) {
-        // The watch ended, or is waking its thread, before the click landed.
-        if (response.error.code === "not_found") {
-          showAppNotice({
-            id: `pr-watch-stop:${watch.watchId}`,
-            title: "The watch already ended",
-            message: response.error.message,
-          });
-        } else {
-          failed(response.error.message);
-        }
-      }
-    } catch (error) {
-      failed(error instanceof Error ? error.message : String(error));
-    }
-  });
-  // Watch CI arms the watch in main, as the agent tool would. The list
-  // refreshes from `thread/prWatches/updated`; only a wait that did not
-  // start is worth a notice.
-  const watchPrCi = useEventCallback(async (thread: NavigationThreadSummary, pr: PrSummary) => {
-    const id = `pr-watch-ci:${threadSummaryIdentityKey(thread)}:${pr.url}`;
-    try {
-      const federationTarget = thread.federation?.ref.target;
-      const response = await desktopApi?.manageThreadPrWatches?.({
-        action: "watch",
-        backend: thread.source,
-        threadId: thread.id,
-        ...(federationTarget ? { federationTarget } : {}),
-        prUrl: pr.url,
-      });
-      if (!response) return;
-      if (!response.ok) {
-        showAppNotice({ id, title: "Couldn't watch CI", message: response.error.message });
-      } else if (response.watch && !response.watch.armed) {
-        showAppNotice({ id, title: "Not waiting for CI", message: response.watch.message });
-      }
-    } catch (error) {
-      showAppNotice({
-        id,
-        title: "Couldn't watch CI",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
+  // Stop and Watch CI, and the merge build watch, as every PR card offers.
+  const prWatchActions = useThreadPrWatchActions(desktopApi, showAppNotice);
   // "Ask Agent to Watch CI" drafts into the thread's composer and never
   // sends. It first shows the thread; the composer takes the request once
   // it shows that thread. Showing anything else drops it, so it never lands
@@ -3315,50 +3269,19 @@ function DesktopAppShell(props: {
     ? (settings.snapshot.git?.backgroundPrPolling?.value ?? DEFAULT_BACKGROUND_PR_POLLING)
       && (settings.snapshot.git?.prAutoDispatchAllowed?.value ?? DEFAULT_PR_AUTO_DISPATCH_ALLOWED)
     : undefined;
-  // Merge build watches are Continue After waits. The lists refresh from
-  // `thread/dependencies/updated`; only a change that did not go through is
-  // worth a notice.
-  const watchMergeBuild = useEventCallback(async (thread: NavigationThreadSummary, pr: PrSummary) => {
-    try {
-      await createMergeBuildWatch(desktopApi ?? {}, thread, pr.url);
-    } catch (error) {
-      showAppNotice({
-        id: `merge-build-watch:${threadSummaryIdentityKey(thread)}:${pr.url}`,
-        title: "Couldn't watch the merge build",
-        message: ipcErrorMessage(error),
-      });
-    }
-  });
-  const stopMergeBuild = useEventCallback(async (thread: NavigationThreadSummary, wait: ThreadDependency) => {
-    try {
-      await cancelMergeBuildWatches(desktopApi ?? {}, thread, [wait]);
-    } catch (error) {
-      showAppNotice({
-        id: `merge-build-watch:${wait.id}`,
-        title: "The merge build watch is still running",
-        message: ipcErrorMessage(error),
-      });
-    }
-  });
   const threadPrWatchContext = useMemo(
     () => ({
       byThreadKey: threadPrWatchIndicators,
       ...(prAutoFixAvailable !== undefined ? { autoFixAvailable: prAutoFixAvailable } : {}),
-      ...(canManagePrWatches ? { stop: stopPrWatch, watchCi: watchPrCi } : {}),
+      ...prWatchActions,
       ...(canAskAgentToWatchCi ? { askAgentToWatchCi } : {}),
-      ...(canContinueAfter ? { watchMergeBuild, stopMergeBuild } : {}),
     }),
     [
       threadPrWatchIndicators,
       prAutoFixAvailable,
-      canManagePrWatches,
+      prWatchActions,
       canAskAgentToWatchCi,
-      canContinueAfter,
-      stopPrWatch,
-      watchPrCi,
       askAgentToWatchCi,
-      watchMergeBuild,
-      stopMergeBuild,
     ],
   );
   const threadHandoffTargets = useMemo(
@@ -3397,13 +3320,11 @@ function DesktopAppShell(props: {
     },
     [findFederatedCounterpartDirectory],
   );
-  const sendToMachineSource = ((): SendThreadToMachineSource | undefined => {
-    if (!sendToMachineThread) {
-      return undefined;
-    }
-    const identityKey = threadSummaryIdentityKey(sendToMachineThread);
-    const live = navigation.threads.find((thread) =>
-      threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
+  /**
+   * The thread's Git project as a receiver looks it up, or undefined for a
+   * workspace without Git, which travels as an archive.
+   */
+  const handoffProjectFor = (live: NavigationThreadSummary): ProjectIdentity | undefined => {
     // The primary workspace decides the project, as sidebar grouping does.
     const linked = live.linkedDirectories[0];
     const descriptor = linked ? classifyDirectory(linked) : undefined;
@@ -3420,7 +3341,7 @@ function DesktopAppShell(props: {
       || live.gitWorkingState
       || directoryRow?.gitStatus,
     );
-    const project = isGitProject && descriptor
+    return isGitProject && descriptor
       ? {
           kind: "directory" as const,
           label: directoryRow?.label ?? descriptor.label,
@@ -3431,8 +3352,24 @@ function DesktopAppShell(props: {
           ...(directoryRow?.repositoryKeys !== undefined ? { repositoryKeys: directoryRow.repositoryKeys } : {}),
         }
       : undefined;
+  };
+  const sendToMachineSource = ((): SendThreadToMachineSource | undefined => {
+    if (!sendToMachineThread) {
+      return undefined;
+    }
+    const identityKey = threadSummaryIdentityKey(sendToMachineThread);
+    const live = navigation.threads.find((thread) =>
+      threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
+    const linked = live.linkedDirectories[0];
+    const project = handoffProjectFor(live);
+    const backend = windowBackendSummaries.backends.find((summary) => summary.kind === live.source);
     return {
       title: live.title,
+      backend: live.source,
+      ...(backend ? { backendLabel: backend.label, backendAvailable: backend.available } : {}),
+      executionMode: live.executionMode ?? "default",
+      ...(live.model ? { model: live.model } : {}),
+      ...(live.reasoningEffort ? { reasoningEffort: live.reasoningEffort } : {}),
       ...(project ? { project } : {}),
       ...(live.gitBranch ?? linked?.gitBranch
         ? { gitBranch: live.gitBranch ?? linked?.gitBranch }
@@ -3441,6 +3378,19 @@ function DesktopAppShell(props: {
       busy: live.threadStatus === "active",
     };
   })();
+  // The receiver's agents, models and access levels, for "Continue with".
+  const listBackends = desktopApi?.listBackends;
+  const loadThreadHandoffTargetBackends = useCallback<LoadThreadHandoffTargetBackends>(
+    async (instanceId) => {
+      if (!listBackends) return [];
+      const response = await listBackends({
+        includeUnavailable: true,
+        federationTarget: { scope: "remote", instanceId },
+      });
+      return response.backends;
+    },
+    [listBackends],
+  );
   const threadHandoffs = useThreadHandoffTransfers(desktopApi);
   const handoffTransfers = threadHandoffs.transfers;
   const removeThreadHandoff = threadHandoffs.remove;
@@ -3487,11 +3437,14 @@ function DesktopAppShell(props: {
     handoffThreadsRef.current.set(threadKey, thread);
     const targetLabel = threadHandoffTargets.find((target) =>
       target.instanceId === request.targetInstanceId)?.label ?? request.targetInstanceId;
+    const agentLabel = windowBackendSummaries.backends.find((summary) => summary.kind === thread.source)?.label;
     void threadHandoffs.start({
       sourceThreadId: thread.id,
+      sourceBackend: thread.source,
       threadKey,
       title: thread.title,
       targetLabel,
+      ...(agentLabel ? { agentLabel } : {}),
       choice: request,
     });
   };
@@ -3577,21 +3530,26 @@ function DesktopAppShell(props: {
         const result = transfer.result;
         // A Move whose archive could not be confirmed is a completed Copy, and
         // says so: the backend returns the ready destination with a warning.
-        const moved = transfer.choice.operation === "move" && result.sourceArchived;
+        // A continuation Move locks the source rather than archiving it.
+        const moved = transfer.choice.operation === "move"
+          && (result.sourceArchived || result.sourceLocked === true);
         const link = {
           backend: result.backend,
           threadId: result.threadId,
           instanceId: result.instanceId,
           instanceLabel: transfer.targetLabel,
         };
+        const continuedTitle = result.title ?? transfer.title;
         showAppNotice({
           id: `thread-handoff:${result.handoffId}`,
           title: `${moved ? "Moved" : "Copied"} to ${transfer.targetLabel}`,
-          message: moved
-            ? `The original thread is archived.${
-              transfer.choice.targetRepositoryPath ? " Its worktree stays on disk." : ""
-            }`
-            : "The original thread is still here.",
+          message: transfer.choice.continuation
+            ? `\u201c${continuedTitle}\u201d continues there${moved ? "" : " too"}.`
+            : moved
+              ? `The original thread is archived.${
+                transfer.choice.targetRepositoryPath ? " Its worktree stays on disk." : ""
+              }`
+              : "The original thread is still here.",
           ...(result.warnings.length > 0 ? { detail: result.warnings.join("\n") } : {}),
           tone: result.warnings.length > 0 ? "warning" : "success",
           autoDismiss: result.warnings.length === 0,
@@ -3599,7 +3557,13 @@ function DesktopAppShell(props: {
           // operator went back to work. It offers the way there instead.
           ...(inDialog
             ? {}
-            : { actions: [{ label: "Open Thread", tone: "primary" as const, onClick: () => showThreadFromLink(link) }] }),
+            : {
+                actions: [{
+                  label: `Open on ${transfer.targetLabel}`,
+                  tone: "primary" as const,
+                  onClick: () => showThreadFromLink(link),
+                }],
+              }),
         });
         removeThreadHandoff(transfer.handoffId);
         if (inDialog) {
@@ -3728,6 +3692,7 @@ function DesktopAppShell(props: {
       },
     });
   }, [desktopApi?.restoreThread, pushThreadUndo, restoreArchivedThreads, showAppNotice]);
+  settledRun.offerArchiveUndoRef.current = offerArchiveUndo;
   const archiveThreadWithUndo = useEventCallback(async (thread: NavigationThreadSummary) => {
     const key = threadSummaryIdentityKey(thread);
     const archived = await navigation.archiveThread(thread);
@@ -4168,6 +4133,7 @@ function DesktopAppShell(props: {
         ),
         activeFederationOwnerLabel,
         activeFederationTarget,
+        activeTurnConfirmed: session.activeTurnConfirmed,
         activeTurnId: session.activeTurnId,
         activeTurnStartedAt: session.activeTurnStartedAt,
         terminals,
@@ -4514,7 +4480,7 @@ function DesktopAppShell(props: {
   function renderAppLayout() {
     return (
       <FederationDisplayLabelsProvider health={liveFederationHealth}>
-      <ThreadTodoCountsContext.Provider value={threadTodoController.openByThreadKey}>
+      <ThreadTodoCountsContext.Provider value={todoStaleness.activeOpenByThreadKey}>
       <ThreadTodoRevealContext.Provider value={threadTodosView ? revealThreadTodos : undefined}>
       <StackRailContext.Provider value={openStackRail}>
       <StackNavigationContext.Provider value={stackNavigation}>
@@ -4546,6 +4512,16 @@ function DesktopAppShell(props: {
         onShowThread={showThreadFromLink}
         threads={navigation.threads}
       >
+        <EvacuationHost
+          desktopApi={desktopApi}
+          threads={navigation.threads}
+          queuedMessageThreadKeys={queuedMessageThreadKeys}
+          projectFor={handoffProjectFor}
+          targets={threadHandoffTargets}
+          findRepository={findThreadHandoffRepository}
+          loadTargetBackends={loadThreadHandoffTargetBackends}
+          showThread={showThreadFromLink}
+        />
         {sendToMachineThread && sendToMachineSource ? (
           <LiveThreadHandoff store={threadHandoffStore} handoffId={dialogHandoff?.handoffId}>
             {(liveHandoff) => (
@@ -4554,6 +4530,10 @@ function DesktopAppShell(props: {
                 source={sendToMachineSource}
                 targets={threadHandoffTargets}
                 findRepository={findThreadHandoffRepository}
+                loadTargetBackends={loadThreadHandoffTargetBackends}
+                desktopApi={desktopApi}
+                fullAccessWarningDismissed={settings.snapshot?.experimental.fullAccessRiskWarningDismissed.value ?? false}
+                onDismissFullAccessWarning={handleDismissFullAccessRiskWarning}
                 {...(liveHandoff ? { transfer: liveHandoff } : {})}
                 {...(sendToMachineEntry.flyFrom ? { flyFrom: sendToMachineEntry.flyFrom } : {})}
                 {...(sendToMachineEntry.initialChoice
@@ -4593,6 +4573,7 @@ function DesktopAppShell(props: {
             policy={settings.snapshot?.worktrees?.archive}
             hibernationPolicy={settings.snapshot?.worktrees?.hibernate}
             {...(threadMaintenance.session.projectKey ? { projectKey: threadMaintenance.session.projectKey } : {})}
+            settled={settledRun.dialogSettled}
             minimized={threadMaintenance.session.minimized}
             onMinimize={threadMaintenance.minimize}
             onStatus={threadMaintenance.report}
@@ -4643,7 +4624,7 @@ function DesktopAppShell(props: {
             mastheadVoiceControl={directorVoiceControl}
             mastheadNotificationsControl={agentNotices.control}
             onOpenFactory={desktopApi?.openFactoryWindow}
-            footerStatus={(
+            footerStatus={windowFederationTarget ? undefined : (
               <CodexUpdatePill
                 desktopApi={desktopApi}
                 codexIdentity={codexUpdateIdentity(settings.snapshot)}
@@ -5238,29 +5219,33 @@ function DesktopAppShell(props: {
             desktopApi={desktopApi}
             onNoticeChanged={syncMessagingErrorNotice}
           />
-          <AgentUpdateNotices handlers={agentUpdateNotices} />
-          <CodexVersionNotice
-            desktopApi={desktopApi}
-            snapshot={settings.snapshot}
-            onNoticeChanged={syncCodexVersionNotice}
-            onOpenCodexSettings={openCodexSettings}
-            onManagedBuildsChange={changeCodexManagedBuilds}
-            onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
-            onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
-          />
-          <CodexLaunchNotice
-            discovery={settings.snapshot?.models?.codex?.discovery}
-            onNoticeChanged={syncCodexLaunchNotice}
-            onOpenCodexSettings={openCodexSettings}
-          />
-          <CodexRestartNotice
-            desktopApi={desktopApi}
-            onNoticeChanged={syncCodexRestartNotice}
-          />
-          <RestartGateNotice
-            desktopApi={desktopApi}
-            onNoticeChanged={syncRestartGateNotice}
-          />
+          {!windowFederationTarget ? (
+            <>
+              <AgentUpdateNotices handlers={agentUpdateNotices} />
+              <CodexVersionNotice
+                desktopApi={desktopApi}
+                snapshot={settings.snapshot}
+                onNoticeChanged={syncCodexVersionNotice}
+                onOpenCodexSettings={openCodexSettings}
+                onManagedBuildsChange={changeCodexManagedBuilds}
+                onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
+                onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
+              />
+              <CodexLaunchNotice
+                discovery={settings.snapshot?.models?.codex?.discovery}
+                onNoticeChanged={syncCodexLaunchNotice}
+                onOpenCodexSettings={openCodexSettings}
+              />
+              <CodexRestartNotice
+                desktopApi={desktopApi}
+                onNoticeChanged={syncCodexRestartNotice}
+              />
+              <RestartGateNotice
+                desktopApi={desktopApi}
+                onNoticeChanged={syncRestartGateNotice}
+              />
+            </>
+          ) : null}
           <ArchiveGroupConfirmation controller={archiveGroupConfirmation} />
           <AppNoticeStack
             desktopApi={desktopApi}
@@ -5282,7 +5267,7 @@ function DesktopAppShell(props: {
                 onDismiss: navigation.dismissArchiveCleanupSummaryNotice,
               },
               {
-                notice: navigation.archiveCleanupProgressNotice,
+                notice: settledRun.cleanupNotice,
                 onDismiss: navigation.dismissArchiveCleanupProgressNotice,
               },
               {
@@ -5296,7 +5281,8 @@ function DesktopAppShell(props: {
             ]}
           >
             <QuitBlockerQueueToast desktopApi={desktopApi} />
-            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} />
+            <EvacuationToast desktopApi={desktopApi} />
+            <ThreadMaintenanceMinimizedNotice controller={threadMaintenance} {...settledRun.noticeProps} />
             <AgentThreadRenameNotice desktopApi={desktopApi} onOpenThread={showThreadFromLink} />
             {!windowFederationTarget ? (
               <AppUpdateBanner

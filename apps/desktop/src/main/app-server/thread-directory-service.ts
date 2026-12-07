@@ -2755,6 +2755,7 @@ export class ThreadDirectoryService {
       callerReason?: string;
       ownerId?: string;
     };
+    isObservationStale?: (threadId: string) => boolean;
     overlaysByThreadId: Record<string, ThreadOverlayState | undefined>;
     threads: AppServerThreadSummary[];
   }): Promise<Record<string, ThreadOverlayState | undefined>> {
@@ -2764,6 +2765,9 @@ export class ThreadDirectoryService {
     > = {};
 
     for (const thread of params.threads) {
+      if (params.isObservationStale?.(thread.id)) {
+        continue;
+      }
       // Wait for the provider to acknowledge the prepared workspace before
       // deriving a persisted directory identity from its thread summary.
       if (
@@ -2808,6 +2812,7 @@ export class ThreadDirectoryService {
       callerReason?: string;
       ownerId?: string;
     };
+    isObservationStale?: (threadId: string) => boolean;
     overlaysByThreadId: Record<string, ThreadOverlayState | undefined>;
     threads: AppServerThreadSummary[];
   }): Promise<Record<string, ThreadOverlayState | undefined>> {
@@ -2816,6 +2821,9 @@ export class ThreadDirectoryService {
     }
 
     const candidates = params.threads.filter((thread) => {
+      if (params.isObservationStale?.(thread.id)) {
+        return false;
+      }
       // The pending summary is already enriched from workspace preparation.
       if (
         this.host().pendingStartedThreads.has(
@@ -2860,6 +2868,9 @@ export class ThreadDirectoryService {
       > = {};
 
       for (const thread of enrichedThreads) {
+        if (params.isObservationStale?.(thread.id)) {
+          continue;
+        }
         const directory = buildCachedWorktreeDirectory(thread);
         if (!directory) {
           const warningKey = `${thread.id}:${thread.projectKey ?? ""}`;

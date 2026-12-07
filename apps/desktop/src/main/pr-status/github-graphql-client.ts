@@ -286,7 +286,7 @@ fragment PrStatus on PullRequest {
   headRepositoryOwner { login }
   isMergeQueueEnabled
   mergeQueueEntry { state position enqueuedAt }
-  baseRepository { squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed }
+  baseRepository { squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed viewerPermission }
   stack { number size }
   stackEntry { position }
   commits(last: 1) {
@@ -400,6 +400,7 @@ export type GraphqlPrNode = {
     squashMergeAllowed?: boolean | null;
     rebaseMergeAllowed?: boolean | null;
     mergeCommitAllowed?: boolean | null;
+    viewerPermission?: string | null;
   } | null;
   stack?: { number?: number | null; size?: number | null } | null;
   stackEntry?: { position?: number | null } | null;
@@ -754,6 +755,7 @@ export function mapGraphqlPrNode(
   const lifecycleState = deriveLifecycleState(shaped);
   const mergeQueue = readGraphqlMergeQueue(node, lifecycleState);
   const allowedMergeMethods = readAllowedMergeMethods(node.baseRepository);
+  const viewerCanMerge = readGithubViewerCanMerge(node.baseRepository);
   const githubStack = readGithubStack(node);
   // The poll already carries the queue setting, so a merge in this
   // repository learns about its queue without a request of its own.
@@ -785,6 +787,7 @@ export function mapGraphqlPrNode(
     mergeState: deriveMergeState(shaped),
     ...(mergeQueue ? { mergeQueue } : {}),
     ...(allowedMergeMethods ? { allowedMergeMethods } : {}),
+    ...(viewerCanMerge !== undefined ? { viewerCanMerge } : {}),
     ...(githubStack ? { githubStack } : {}),
     ...(headSha ? { headSha } : {}),
     ...(commitShas.length > 0 ? { commitShas } : {}),
@@ -831,6 +834,24 @@ function readAllowedMergeMethods(
     ...(merge ? ["merge" as const] : []),
   ];
   return allowed.length > 0 ? allowed : undefined;
+}
+
+/**
+ * Whether the authenticated viewer has write permission on the PR's base
+ * repository. Absent or null leaves permission unknown (never falsely locks
+ * out a merge when a token or older host omits it).
+ */
+function readGithubViewerCanMerge(
+  repository: GraphqlPrNode["baseRepository"],
+): boolean | undefined {
+  const permission = repository?.viewerPermission;
+  if (permission === "ADMIN" || permission === "MAINTAIN" || permission === "WRITE") {
+    return true;
+  }
+  if (permission === "READ" || permission === "TRIAGE") {
+    return false;
+  }
+  return undefined;
 }
 
 /** The PR's layer in a GitHub stack, only when GitHub answered all three numbers coherently. */

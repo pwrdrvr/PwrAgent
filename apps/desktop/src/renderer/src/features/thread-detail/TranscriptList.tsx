@@ -80,6 +80,7 @@ import {
   type WorkPhaseGroupToggleDescriptor,
 } from "./work-phase-group-expansion";
 import { capAtTurnAnswer } from "./turn-answer-placement";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
   pendingEntryLinkSource,
@@ -97,11 +98,15 @@ import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThre
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
 import { PendingMcpInteraction } from "./PendingMcpInteraction";
+import { McpAppThread } from "./TranscriptMcpApp";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
+import { TranscriptTurnOutputFiles } from "./ThreadOutputFiles";
+import type { ChangesRevealSection } from "./context-panels/context-tab";
+import { TranscriptTurnArtifacts } from "./TranscriptTurnArtifacts";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
 import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
 import type { AsyncQuestionDraft } from "./async-question-drafts";
@@ -145,6 +150,7 @@ type TranscriptListProps = {
   launchedTodos?: readonly ThreadTodo[];
   /** Child threads launched from this thread via agent tools (`handoff_task`, `create_instance_thread`). */
   launchedThreads?: readonly ThreadLaunchedThread[];
+  onOpenArtifactsInDetails?: (section: ChangesRevealSection) => void;
   onOpenLaunchedTodoThread?: (todo: ThreadTodo) => void;
   /** Undo for the latest rewind, where its provider kept the removed turns. */
   rewindUndo?: {
@@ -166,9 +172,10 @@ type TranscriptListProps = {
     | "onAgentEvent"
     | "readThread"
     | "openTranscriptPdf"
+    | "readTranscriptAudio"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
-  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction" | "normalizeImageForUpload">>;
+  > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "readAppMetadata" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -213,6 +220,8 @@ type TranscriptListProps = {
   runningTurnUsageText?: string;
   pagination?: AppServerThreadReplayPagination;
   parentThreadId?: string;
+  peerCapabilities?: readonly FederationCapability[];
+  inspectionOnly?: boolean;
   parentThreadBackend?: AppServerBackendKind;
   permissionTransitions?: ThreadPermissionTransition[];
   messagingBindingTransitions?: ThreadMessagingBindingTransition[];
@@ -259,6 +268,7 @@ type TranscriptListProps = {
 type ScrollSnapshot = {
   clientHeight: number;
   distanceFromBottom: number;
+  entryCount: number;
   firstMessageId?: string;
   lastMessageId?: string;
   scrollHeight: number;
@@ -423,10 +433,11 @@ export function transcriptItemBox(item: Element): Element {
 }
 
 type WorkPhaseGroup = Extract<TranscriptRenderItem, { type: "workPhaseGroup" }>;
+type TurnArtifactsItem = Extract<TranscriptRenderItem, { type: "turnArtifacts" }>;
 type WorkPhaseRow = WorkPhaseGroup & { rowKey: number };
 type WorkPhaseRows = {
   threadId?: string;
-  items: Array<Extract<TranscriptRenderItem, { type: "entry" }> | WorkPhaseRow>;
+  items: Array<Extract<TranscriptRenderItem, { type: "entry" }> | TurnArtifactsItem | WorkPhaseRow>;
   groups: WorkPhaseRow[];
   nextKey: number;
 };
@@ -446,7 +457,7 @@ function reconcileWorkPhaseRows(
     let nextKey = previous.nextKey;
     const groups: WorkPhaseRow[] = [];
     const added = appended.map(item => {
-      if (item.type === "entry") return item;
+      if (item.type !== "workPhaseGroup") return item;
       const row = { ...item, rowKey: nextKey++ };
       groups.push(row);
       return row;
@@ -500,6 +511,14 @@ export function TranscriptList(props: TranscriptListProps) {
     () => pendingEntryLinkSource(props.threadLinkSource, localInstanceId),
     [localInstanceId, props.threadLinkSource],
   );
+  const appThread = useMemo(() => props.parentThreadId && props.parentThreadBackend === "codex" ? {
+    api: props.desktopApi,
+    peerCapabilities: props.peerCapabilities,
+    inspectionOnly: props.inspectionOnly,
+    owner: { backend: "codex" as const, threadId: props.parentThreadId,
+      ...(props.threadLinkSource ? { federationTarget: { scope: "remote" as const, instanceId: props.threadLinkSource.instanceId } } : {}),
+    },
+  } : undefined, [props.desktopApi, props.peerCapabilities, props.inspectionOnly, props.parentThreadId, props.parentThreadBackend, props.threadLinkSource]);
   const pendingAssistantPreview = usePendingMarkdownPreview(props.threadId, props.pendingAssistantMessage);
   const pendingPosition = usePendingMessagePosition(pendingAssistantPreview, props.parentThreadBackend, props.threadId);
   const skills = props.skills ?? EMPTY_SKILLS;
@@ -926,7 +945,11 @@ export function TranscriptList(props: TranscriptListProps) {
   const projectedRows = snapshot.rows;
   const transcriptRenderItems = projectedRows.items;
   const pendingRowIndex = useMemo(() => pendingPosition && transcriptRenderItems.findIndex(item =>
-    item.type === "entry" ? item.entry === pendingPosition : item.entries.includes(pendingPosition)),
+    item.type === "entry"
+      ? item.entry === pendingPosition
+      : item.type === "workPhaseGroup"
+        ? item.entries.includes(pendingPosition)
+        : false),
   [pendingPosition, transcriptRenderItems]);
   const visibleItemCount =
     transcriptEntries.length +
@@ -1081,6 +1104,9 @@ export function TranscriptList(props: TranscriptListProps) {
         ? [entry.id, ...questions.map((_, i) => codexAsyncQuestionItemId(entry.id, i))]
         : [entry.id];
     }
+    if (item.type === "turnArtifacts") {
+      return [item.id];
+    }
     const group = workPhaseGroupDescriptors.get(item.id) ?? item;
     return [workPhaseGroupToggleKey(group), workPhaseGroupLegacyToggleKey(group), ...item.entries.map(entry => entry.id)];
   }, [transcriptRenderItems, workPhaseGroupDescriptors]);
@@ -1101,19 +1127,33 @@ export function TranscriptList(props: TranscriptListProps) {
     const { occurrences, groupOccurrences } = counts;
     const changed = append ? transcriptRenderItems.slice(prior.items.length) : transcriptRenderItems;
     const added = changed.map(item => {
-      const key = item.type === "workPhaseGroup" ? item.rowKey : item.entry.id;
+      const key =
+        item.type === "workPhaseGroup"
+          ? item.rowKey
+          : item.type === "turnArtifacts"
+            ? item.id
+            : item.entry.id;
       const occurrence = occurrences.get(key) ?? 0;
       occurrences.set(key, occurrence + 1);
       const groupOccurrence = item.type === "workPhaseGroup" ? groupOccurrences.get(item.id) ?? 0 : 0;
       if (item.type === "workPhaseGroup") groupOccurrences.set(item.id, groupOccurrence + 1);
-      const turn = item.type === "workPhaseGroup" ? item.entries[0]?.turn : item.entry.turn;
+      const turn =
+        item.type === "workPhaseGroup"
+          ? item.entries[0]?.turn
+          : item.type === "turnArtifacts"
+            ? item.turn
+            : item.entry.turn;
       return {
         id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
-        key: item.type === "entry" ? JSON.stringify(["entry", item.entry.id, occurrence])
-          : JSON.stringify(["group", item.id, groupOccurrence]),
+        key:
+          item.type === "entry"
+            ? JSON.stringify(["entry", item.entry.id, occurrence])
+            : item.type === "turnArtifacts"
+              ? JSON.stringify(["turnArtifacts", item.id, occurrence])
+              : JSON.stringify(["group", item.id, groupOccurrence]),
         searchIdentity: item.type === "entry" ? item.entry : item,
         entryId: item.type === "entry" ? item.entry.id : undefined,
-        turnId: turn?.id,
+        turnId: item.type === "turnArtifacts" ? item.turnId : turn?.id,
         turnTime: turn?.completedAt ?? turn?.startedAt,
       };
     });
@@ -1155,6 +1195,21 @@ export function TranscriptList(props: TranscriptListProps) {
           onOpenImage={props.onOpenImage}
           onToggle={toggleCommentaryGroup}
         />
+      ) : item.type === "turnArtifacts" ? (
+        <>
+          <TranscriptTurnArtifacts
+            artifacts={item.artifacts}
+            desktopApi={props.desktopApi}
+            onOpenInDetails={props.onOpenArtifactsInDetails}
+          />
+          {item.outputFiles?.length ? (
+            <TranscriptTurnOutputFiles
+              files={item.outputFiles}
+              desktopApi={props.desktopApi}
+              onOpenInDetails={props.onOpenArtifactsInDetails}
+            />
+          ) : null}
+        </>
       ) : isRewindMarkerEntry(item.entry) && item.entry.type === "activity" ? (
         <TranscriptRewindMarker
           label={item.entry.summary}
@@ -1172,6 +1227,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptLaunchedTodo
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           fileViewerContext={props.fileViewerContext}
           record={launchedRecordById.get(launchedTodoIdFromEntry(item.entry)!)!}
           skills={skills}
@@ -1195,6 +1251,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptPlan
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           entry={item.entry}
           fileViewerContext={props.fileViewerContext}
           threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
@@ -1203,6 +1260,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptReasoning
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           entry={item.entry}
           expanded={controlledExpandedActivityIds?.has(item.entry.id)}
           fileViewerContext={props.fileViewerContext}
@@ -1226,6 +1284,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptMessage
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           message={item.entry}
           parentThreadId={props.parentThreadId ?? ""}
           parentThreadBackend={props.parentThreadBackend}
@@ -1255,10 +1314,10 @@ export function TranscriptList(props: TranscriptListProps) {
         className="transcript-list__item"
         role="listitem"
         data-entry-id={
-          item.type === "workPhaseGroup" ? undefined : item.entry.id
+          item.type === "entry" ? item.entry.id : undefined
         }
         data-linked-message={
-          item.type !== "workPhaseGroup"
+          item.type === "entry"
           && item.entry.id === highlightedMessageId
             ? "true"
             : undefined
@@ -1269,7 +1328,7 @@ export function TranscriptList(props: TranscriptListProps) {
         }
       >
         {body}
-        {item.type !== "workPhaseGroup"
+        {item.type === "entry"
         && item.entry.id === openRewindMessageId
           ? rewindConfirmation
           : null}
@@ -1280,7 +1339,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.applications, stableDirectoryPaths, props.desktopApi, props.fileViewerContext,
     props.parentThreadId, props.parentThreadBackend, skills, props.subAgents, props.threadLinkSource,
     expandedCommentaryGroupIds, controlledExpandedActivityIds, setActivityExpanded, toggleCommentaryGroup,
-    props.onOpenImage, pendingLinkSource, launchedRecordById, onOpenStartedThread,
+    props.onOpenImage, props.onOpenArtifactsInDetails, pendingLinkSource, launchedRecordById, onOpenStartedThread,
     asyncQuestionReplies, props.sentAsyncQuestionAnswers, props.dismissedAsyncQuestionMessageIds,
     props.onAnswerAsyncQuestions, props.onAsyncQuestionsDismissedChange,
     undoableRewind, rewindUndo, rewindMessageIds, onOpenRewind, rewindDisabledReason,
@@ -1304,6 +1363,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return {
       clientHeight: container.clientHeight,
       distanceFromBottom,
+      entryCount: transcriptEntries.length,
       firstMessageId,
       lastMessageId,
       scrollHeight: container.scrollHeight,
@@ -1623,7 +1683,8 @@ export function TranscriptList(props: TranscriptListProps) {
       previousSnapshot &&
         previousSnapshot.threadId === props.threadId &&
         previousSnapshot.lastMessageId === lastMessageId &&
-        previousSnapshot.firstMessageId !== firstMessageId
+        previousSnapshot.firstMessageId !== firstMessageId &&
+        transcriptEntries.length > previousSnapshot.entryCount
     );
     if (!previousSnapshot || previousSnapshot.threadId !== props.threadId) {
       if (restoredViewport) {
@@ -1878,16 +1939,31 @@ export function TranscriptList(props: TranscriptListProps) {
           event.currentTarget.dataset.focusOrigin = "pointer";
           const container = event.currentTarget;
           const rect = container.getBoundingClientRect();
-          if (event.clientX >= rect.left + container.clientWidth) disableBottomGlue();
+          // Classic scrollbars sit past clientWidth; macOS overlay scrollbars
+          // sit inside the rightmost gutter of the scroller itself.
+          if (
+            event.clientX >= rect.left + container.clientWidth
+            || (event.target === container && event.clientX >= rect.right - 16)
+          ) {
+            disableBottomGlue();
+          }
         }}
         onKeyDown={(event) => {
-          if (event.target !== event.currentTarget) return;
           if (event.key === "End" && !event.shiftKey) {
+            if (event.target !== event.currentTarget) return;
             // Layout can already have clamped the viewport to the bottom,
             // so a deliberate End press may produce no scroll event.
             event.preventDefault();
             jumpToLatest();
           } else if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
+            const target = event.target;
+            if (
+              target instanceof HTMLElement
+              && target !== event.currentTarget
+              && target.closest("input, textarea, select, [contenteditable='true'], [role='menu'], [role='listbox']")
+            ) {
+              return;
+            }
             disableBottomGlue();
           }
         }}
@@ -2074,7 +2150,9 @@ export function TranscriptList(props: TranscriptListProps) {
   return (
     <TranscriptPrContextProvider thread={props.prContextThread}>
       <ViewerQuestionDrafts.Provider value={questionDrafts}>
-        <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+        <McpAppThread.Provider value={appThread}>
+          <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+        </McpAppThread.Provider>
       </ViewerQuestionDrafts.Provider>
     </TranscriptPrContextProvider>
   );

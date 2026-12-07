@@ -4,6 +4,7 @@ import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-
 import { isThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   extractInlineMarkdownDestination,
+  formatThreadFilePath,
   isWindowsFilesystemPath,
 } from "@pwragent/shared/path-display";
 import {
@@ -24,6 +25,7 @@ import {
   memo,
   useCallback,
   useContext,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -67,7 +69,7 @@ import {
   resolvePullRequestHref,
   usePullRequestLinks,
 } from "../../lib/pull-request-links";
-import { expandTildePath, tildifyPath } from "../../lib/tildify-path";
+import { expandTildePath, getHomeDir, tildifyPath } from "../../lib/tildify-path";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { SkillChip } from "../composer/SkillChip";
@@ -134,11 +136,7 @@ import {
   hasBlockDirectionChild,
   resolveMarkdownContainerDirection,
 } from "./markdown-direction";
-import {
-  markdownHtmlRehypePlugins,
-  markdownRemarkRehypeOptions,
-  remarkDetailsBlocks,
-} from "./markdown-html-sanitize";
+import { markdownRemarkRehypeOptions, rehypeMarkdownHtml, remarkDetailsBlocks } from "./markdown-html-sanitize";
 import { TranscriptDisclosureEntry, TranscriptDisclosures } from "./transcript-disclosure-state";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 import type { AssistantTextStream } from "../../lib/assistant-text-stream";
@@ -165,6 +163,7 @@ type ThreadMarkdownProps = {
     | "resolveTranscriptFiles"
     | "revealPath"
   >;
+  directoryPaths?: readonly string[];
   fileViewerContext?: MarkdownFileViewerContext;
   imageParts?: AppServerThreadImagePart[];
   onOpenImage?: (image: AppServerThreadImagePart) => void;
@@ -405,6 +404,8 @@ function TranscriptCode(props: {
 function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
   const {
     desktopApi,
+    directoryPaths,
+    isRemote,
     inlineFiles,
     editorApplication,
     openLocalFileInEditor,
@@ -444,6 +445,8 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
               data-tooltip={localFileLinkTooltip({
                 path: target.path,
                 canPreview,
+                directoryPaths,
+                isRemote,
                 editorName: canOpenInEditor ? editorApplication?.name : undefined,
                 platform: desktopApi?.platform,
               })}
@@ -470,7 +473,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
               className="thread-markdown__file-copy"
               copiedLabel="Copied path"
               desktopApi={desktopApi}
-              label={`Copy path ${tildifyPath(target.path)}`}
+              label={`Copy path ${formatThreadFilePath(target.path, directoryPaths, isRemote ? undefined : getHomeDir())}`}
               text={target.path}
             />
           </>
@@ -530,6 +533,8 @@ type MarkdownSource = {
 // positions never change, so what it read when it rendered stays correct.
 type MarkdownRenderState = {
   desktopApi: ThreadMarkdownProps["desktopApi"];
+  directoryPaths?: readonly string[];
+  isRemote?: boolean;
   threadLinkSource: ThreadMarkdownProps["threadLinkSource"];
   readSource: () => MarkdownSource;
   openImage?: (image: AppServerThreadImagePart) => void;
@@ -601,6 +606,8 @@ function MarkdownFragmentAnchor(anchorProps: MarkdownAnchorProps & { href: strin
 function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: string }) {
   const {
     desktopApi,
+    directoryPaths,
+    isRemote,
     threadLinkSource,
     openImage,
     readSource,
@@ -762,6 +769,8 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
         data-tooltip={localFileLinkTooltip({
           path: localTarget.path,
           canPreview,
+          directoryPaths,
+          isRemote,
           editorName: canOpenInEditor ? editorApplication?.name : undefined,
           platform: desktopApi?.platform,
         })}
@@ -1218,6 +1227,7 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
   IncrementalRenderer: ReturnType<typeof useIncrementalMarkdownRenderer>;
 }) {
   const { IncrementalRenderer } = props;
+  const documentId = useId();
   const trackOrigin = Boolean(useContext(MarkdownStreamContext));
   const { catalog: emojiCatalog, requestCatalog: requestEmojiCatalog } =
     useDeferredEmojiShortcodeCatalog();
@@ -1239,10 +1249,10 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
     ...(props.allowHtml ? [remarkDetailsBlocks] : []),
   ], [emojiCatalog, props.allowHtml, props.mathRuntime, requestEmojiCatalog, trackOrigin]);
   const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => [
-    ...(props.allowHtml ? markdownHtmlRehypePlugins : []),
+    [rehypeMarkdownHtml, { allowHtml: props.allowHtml, documentId }],
     ...(props.mathRuntime?.rehypePlugins ?? []),
     ...(trackOrigin ? [rehypeTextOrigin] : []),
-  ], [props.allowHtml, props.mathRuntime, trackOrigin]);
+  ], [documentId, props.allowHtml, props.mathRuntime, trackOrigin]);
   const components = useMemo(() => ({
     ...markdownComponents, ...props.mathRuntime?.components,
   }), [props.mathRuntime]);
@@ -1515,8 +1525,24 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     [canOpenImage],
   );
 
+  const effectiveDirectoryPathsKey = [
+    ...(props.directoryPaths ?? []),
+    ...(props.fileViewerContext?.directoryPaths ?? []),
+    ...(props.fileViewerContext?.projectPath ? [props.fileViewerContext.projectPath] : []),
+  ]
+    .map((directory) => directory.trim())
+    .filter(Boolean)
+    .join("\u0000");
+  const effectiveDirectoryPaths = useMemo(
+    () => (effectiveDirectoryPathsKey ? [...new Set(effectiveDirectoryPathsKey.split("\u0000"))] : undefined),
+    [effectiveDirectoryPathsKey],
+  );
+  const isRemote = props.fileViewerContext?.federationTarget?.scope === "remote";
+
   const renderState = useMemo<MarkdownRenderState>(() => ({
     desktopApi: props.desktopApi,
+    directoryPaths: effectiveDirectoryPaths,
+    isRemote,
     threadLinkSource: props.threadLinkSource,
     readSource,
     openImage,
@@ -1535,6 +1561,8 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     viewSkillMarkdown,
   }), [
     props.desktopApi,
+    effectiveDirectoryPaths,
+    isRemote,
     props.threadLinkSource,
     readSource,
     openImage,
@@ -1585,6 +1613,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
         <MarkdownDocumentModal
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={effectiveDirectoryPaths}
           editorApplication={editorApplication}
           fileViewerContext={props.fileViewerContext}
           onClose={closeMarkdownViewer}
@@ -1606,6 +1635,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
                 applications={props.applications}
                 className="table-viewer-modal__markdown"
                 desktopApi={props.desktopApi}
+                directoryPaths={effectiveDirectoryPaths}
                 fileViewerContext={props.fileViewerContext}
                 imageParts={props.imageParts}
                 onOpenImage={props.onOpenImage}
@@ -1650,6 +1680,7 @@ function MarkdownDocumentModal(props: {
     | "readMarkdownFile"
     | "revealPath"
   >;
+  directoryPaths?: readonly string[];
   editorApplication?: EditorApplication;
   fileViewerContext?: MarkdownFileViewerContext;
   onClose: () => void;
@@ -1735,7 +1766,7 @@ function MarkdownDocumentModal(props: {
                   title="Open in detached files window"
                   onClick={() => {
                     const context = props.fileViewerContext ??
-                      fallbackFileViewerContext(props.target.path);
+                      fallbackFileViewerContext(props.target.path, props.directoryPaths);
                     void props.desktopApi
                       ?.openMarkdownFileViewer?.({
                         context,
@@ -1815,6 +1846,7 @@ function MarkdownDocumentModal(props: {
               applications={props.applications}
               className="markdown-document-modal__markdown"
               desktopApi={props.desktopApi}
+              directoryPaths={props.directoryPaths}
               fileViewerContext={props.fileViewerContext}
               skills={props.skills}
               text={loadState.content}
@@ -2094,10 +2126,16 @@ function isEditorModifierClick(event: MouseEvent): boolean {
 function localFileLinkTooltip(params: {
   path: string;
   canPreview: boolean;
+  directoryPaths?: readonly string[];
+  isRemote?: boolean;
   editorName?: string;
   platform?: string;
 }): string {
-  const displayPath = tildifyPath(params.path);
+  const displayPath = formatThreadFilePath(
+    params.path,
+    params.directoryPaths,
+    params.isRemote ? undefined : getHomeDir(),
+  );
   const action = params.canPreview ? "Preview" : "Open";
   return params.editorName
     ? `${action} ${displayPath} (${editorModifierLabel(params.platform)}+Click to open in ${params.editorName})`
@@ -2406,12 +2444,16 @@ function openFileInEditorLabel(fileLabel: string, editorName: string): string {
   return `${openFileInEditorTitle(editorName)}: ${fileLabel}`;
 }
 
-function fallbackFileViewerContext(filePath: string): MarkdownFileViewerContext {
+function fallbackFileViewerContext(
+  filePath: string,
+  directoryPaths?: readonly string[],
+): MarkdownFileViewerContext {
   const directory = filePath.slice(0, Math.max(0, filePath.lastIndexOf("/"))) || filePath;
   return {
     key: `files:${directory}`,
     title: "Files",
     projectPath: directory,
+    ...(directoryPaths?.length ? { directoryPaths: [...directoryPaths] } : {}),
   };
 }
 

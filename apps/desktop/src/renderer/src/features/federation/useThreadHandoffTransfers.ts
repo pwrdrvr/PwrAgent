@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { HandoffInstanceThreadResult } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { THREAD_HANDOFF_CANCELLED_MESSAGE } from "../../../../shared/ipc";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -13,9 +14,13 @@ type HandoffApi = Pick<
 
 export type StartThreadHandoff = {
   sourceThreadId: string;
+  /** The source thread's backend; main reads the thread through it. */
+  sourceBackend: AppServerBackendKind;
   threadKey: string;
   title: string;
   targetLabel: string;
+  /** The source thread's agent, for the summarize step's meter. */
+  agentLabel?: string;
   choice: ThreadHandoffChoice;
 };
 
@@ -57,16 +62,19 @@ export function useThreadHandoffTransfers(api: HandoffApi | undefined) {
     async (request: StartThreadHandoff): Promise<HandoffInstanceThreadResult | undefined> => {
       if (!handoff) throw new Error("Sending a thread is not available in this window.");
       const handoffId = crypto.randomUUID();
-      dispatch({ type: "started", at: performance.now(), handoffId, ...request });
+      const { sourceBackend, ...started } = request;
+      dispatch({ type: "started", at: performance.now(), handoffId, ...started });
       try {
         const result = await handoff({
           sourceThreadId: request.sourceThreadId,
+          sourceBackend,
           targetInstanceId: request.choice.targetInstanceId,
           operation: request.choice.operation,
           handoffId,
           ...(request.choice.targetRepositoryPath
             ? { targetRepositoryPath: request.choice.targetRepositoryPath }
             : {}),
+          ...(request.choice.continuation ? { continuation: request.choice.continuation } : {}),
         });
         dispatch({ type: "succeeded", handoffId, result });
         return result;

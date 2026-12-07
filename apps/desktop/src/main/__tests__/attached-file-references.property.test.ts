@@ -33,6 +33,27 @@ function filesOf(parts: readonly AppServerThreadMessagePart[] | undefined) {
 }
 
 describe("Codex file references", () => {
+  it("preserves audio references and their order in live and replayed user messages", () => {
+    const inputs = [
+      { type: "audio", fileId: "file-clip" },
+      { type: "text", text: "Listen" },
+      { type: "localAudio", path: "/owner/clip.wav" },
+      { type: "audio", url: "https://example.org/clip.wav" },
+    ];
+    const expected = [
+      { type: "file", name: "Audio attachment", audio: { fileId: "file-clip" } },
+      inputs[1],
+      { type: "file", name: "clip.wav", path: "/owner/clip.wav", audio: {} },
+      { type: "file", name: "Audio attachment", audio: { url: "https://example.org/clip.wav" } },
+    ];
+    for (const normalize of [buildMessageContent, messageContentFromUserItem]) {
+      expect(normalize({ type: "userMessage", content: inputs })).toEqual({ parts: expected, text: "Listen" });
+      expect(normalize({ type: "userMessage", content: inputs.slice(0, 1) })).toEqual({
+        parts: expected.slice(0, 1), text: "",
+      });
+    }
+  });
+
   // Rule: Codex echoes back exactly what PwrAgent sent. The operator sees
   // their own words, and each sent file as a file part with its retained
   // path and declared type, never PwrAgent's generated file list.

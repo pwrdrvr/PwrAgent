@@ -56,20 +56,18 @@ export function shortCheckoutLabel(worktreePath: string, max = CHECKOUT_LABEL_MA
   return `${label.slice(0, max - 1 - tail)}…${label.slice(-tail)}`;
 }
 
-export function formatArchiveCleanupProgress(
+/** One row per cleanup slot: each running job in the row it keeps, named by
+ * its thread, and an empty row for a free slot. */
+export function archiveCleanupSlotRows(
   progress: ArchiveCleanupProgress,
   options: {
     slots?: ArchiveCleanupSlots;
-    /** A title the viewer knows when the owner sent none. */
     threadTitle?: (job: ArchiveCleanupProgress["active"][number]) => string | undefined;
-    minimized?: boolean;
-    onToggleMinimized?: () => void;
   } = {},
-): AppNoticeToastNotice | undefined {
-  if (progress.active.length === 0 && progress.queued === 0) return undefined;
+): (ArchiveCleanupSlotRow | undefined)[] {
   const jobs = new Map(progress.active.map((job) => [archiveCleanupJobKey(job), job]));
   const slots = options.slots ?? assignArchiveCleanupSlots([], [...jobs.keys()]);
-  const rows: (ArchiveCleanupSlotRow | undefined)[] = slots.map((key) => {
+  return slots.map((key) => {
     const job = key === undefined ? undefined : jobs.get(key);
     if (!job || key === undefined) return undefined;
     // Some sources title an untitled thread with its id; a checkout label
@@ -85,6 +83,20 @@ export function formatArchiveCleanupProgress(
       ...(job.worktreePath ? { worktreePath: job.worktreePath } : {}),
     };
   });
+}
+
+export function formatArchiveCleanupProgress(
+  progress: ArchiveCleanupProgress,
+  options: {
+    slots?: ArchiveCleanupSlots;
+    /** A title the viewer knows when the owner sent none. */
+    threadTitle?: (job: ArchiveCleanupProgress["active"][number]) => string | undefined;
+    minimized?: boolean;
+    onToggleMinimized?: () => void;
+  } = {},
+): AppNoticeToastNotice | undefined {
+  if (progress.active.length === 0 && progress.queued === 0) return undefined;
+  const rows = archiveCleanupSlotRows(progress, options);
   const title = "Cleaning up archived worktrees";
   const counts = `${progress.completed} of ${progress.total} done`;
   const message = `${progress.active.length} active · ${progress.queued} waiting`;
@@ -108,6 +120,23 @@ export function formatArchiveCleanupProgress(
 
 export type ArchiveThreadNotice = AppNoticeToastNotice;
 
+/** The cleanup results worth telling the operator about: an error, or a
+ * worktree left on disk for a reason other than a sibling still using it or
+ * the folder already being gone. */
+export function archiveCleanupProblems(cleanup: readonly ArchiveThreadCleanupResult[]): ArchiveThreadCleanupResult[] {
+  return cleanup.filter(
+    (item) => (item.error || (!item.skippedReason?.startsWith("Worktree is still used by")
+      && item.skippedReason !== "Worktree directory no longer exists."))
+      && (!item.removedWorktree || item.error || item.skippedReason)
+  );
+}
+
+/** A cleanup problem's reason, in the words its notice uses. */
+export function archiveCleanupProblemReason(item: ArchiveThreadCleanupResult): string {
+  if (item.kept) return item.kept.lockReason ? `Git has it locked: ${item.kept.lockReason}` : "Git has it locked.";
+  return item.error ?? item.skippedReason ?? "cleanup was skipped";
+}
+
 export function formatArchiveCleanupNotice(
   cleanup: ArchiveThreadCleanupResult[],
   context: ThreadActionErrorContext = {},
@@ -117,12 +146,7 @@ export function formatArchiveCleanupNotice(
     excludeLocked?: boolean;
   } = {},
 ): ArchiveThreadNotice | undefined {
-  const failures = cleanup.filter(
-    (item) => !(options.excludeLocked && item.kept)
-      && (item.error || (!item.skippedReason?.startsWith("Worktree is still used by")
-      && item.skippedReason !== "Worktree directory no longer exists."))
-      && (!item.removedWorktree || item.error || item.skippedReason)
-  );
+  const failures = archiveCleanupProblems(cleanup).filter((item) => !(options.excludeLocked && item.kept));
   const firstFailure = failures[0];
   if (!firstFailure) {
     return undefined;

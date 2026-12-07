@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { NavigationQueryPage, NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
 import { getDesktopApi, type DesktopApi } from "../desktop-api";
 
@@ -71,4 +72,29 @@ it("exposes the optional Factory project read from preload through the renderer 
   expect(readFactoryProject).toHaveBeenCalledExactlyOnceWith(input);
   expose({});
   expect(getDesktopApi()?.readFactoryProject).toBeUndefined();
+});
+
+it("expands the compact plan once for every listener of a frozen desktop API", () => {
+  let emit!: (frame: PlanStreamFrame) => void;
+  const stop = vi.fn();
+  const onAgentEventFrame = vi.fn((listener: typeof emit) => { emit = listener; return stop; });
+  expose(Object.freeze({ onAgentEventFrame, onAgentEvent: vi.fn() }));
+  const subscribe = getDesktopApi()!.onAgentEvent!;
+  const first = vi.fn();
+  const second = vi.fn();
+  const leave = subscribe(first);
+  const detach = subscribe(second);
+  const plan = (labels: string[], revision: number): PlanStreamFrame => ({
+    backend: "claude", planRevision: revision, notification: { method: "turn/plan/updated", params: {
+      threadId: "t", turnId: "u", plan: { steps: labels.map((step) => ({ step, status: "pending" })) },
+    } },
+  });
+  emit(plan(["a"], 1));
+  leave();
+  emit({ ...plan(["b"], 2), planSplice: { base: 1, index: 1, remove: 0 } });
+  expect(second.mock.lastCall?.[0]).toEqual({ backend: "claude", notification: plan(["a", "b"], 2).notification });
+  expect(first).toHaveBeenCalledTimes(1);
+  expect(onAgentEventFrame).toHaveBeenCalledTimes(1);
+  detach();
+  expect(stop).toHaveBeenCalledTimes(1);
 });

@@ -1,3 +1,4 @@
+import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
   formatProviderConcurrencyWaitLabel,
@@ -538,6 +539,7 @@ export type { ComposerReviewSetup } from "./useReviewCardStart";
 export type ComposerProps = {
   codexSkillProfiles?: readonly CodexSkillProfile[];
   onOpenCodexSkillProfiles?: () => void;
+  activeTurnConfirmed?: boolean;
   activeTurnId?: string;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
@@ -2528,7 +2530,7 @@ function ComposerThreadOptionsMenu(props: {
       {open ? (
         <div
           aria-label="Thread options"
-          className={`composer-dropdown__menu composer-thread-options__menu${
+          className={`composer-dropdown__menu composer-dropdown__menu--dense composer-thread-options__menu${
             props.onJobMonitorCreationChange ? " composer-thread-options__menu--job-monitors" : ""
           }`}
           id={menuId}
@@ -3696,7 +3698,9 @@ function useComposerController(props: ComposerProps) {
     const inputWrapRef = useRef<HTMLDivElement>(null);
     const autocompleteListRef = useRef<HTMLDivElement>(null);
     const activeTurnIdRef = useRef<string | undefined>(props.activeTurnId);
-    const confirmedActiveTurnIdRef = useRef<string | undefined>(undefined);
+    const confirmedActiveTurnIdRef = useRef<string | undefined>(
+      props.activeTurnConfirmed ? props.activeTurnId : undefined,
+    );
     const terminalTurnKeysRef = useRef(new Set<string>());
     // Queued rows with an owner-side Edit or Delete in flight. A second click
     // would cancel an entry the first already took and report it as no longer
@@ -6191,7 +6195,7 @@ function useComposerController(props: ComposerProps) {
   };
   const updateActiveTurnId = (
     nextTurnId?: string,
-    options?: { review?: boolean },
+    options?: { confirmed?: boolean; review?: boolean },
   ): boolean => {
     if (nextTurnId && terminalTurnKeysRef.current.has(`${composerScopeKey}:${nextTurnId}`)) {
       return false;
@@ -6201,7 +6205,11 @@ function useComposerController(props: ComposerProps) {
     } else if (!nextTurnId || activeReviewTurnIdRef.current !== nextTurnId) {
       activeReviewTurnIdRef.current = undefined;
     }
-    if (!nextTurnId || confirmedActiveTurnIdRef.current !== nextTurnId) {
+    if (!nextTurnId) {
+      confirmedActiveTurnIdRef.current = undefined;
+    } else if (options?.confirmed) {
+      confirmedActiveTurnIdRef.current = nextTurnId;
+    } else if (confirmedActiveTurnIdRef.current !== nextTurnId) {
       confirmedActiveTurnIdRef.current = undefined;
     }
     activeTurnIdRef.current = nextTurnId;
@@ -7324,7 +7332,9 @@ function useComposerController(props: ComposerProps) {
   }, [composerScopeKey]);
 
   useEffect(() => {
-    updateActiveTurnId(props.activeTurnId);
+    updateActiveTurnId(props.activeTurnId, {
+      confirmed: Boolean(props.activeTurnId && props.activeTurnConfirmed),
+    });
 
     if (!props.activeTurnId) {
       updateSending(false);
@@ -7332,7 +7342,7 @@ function useComposerController(props: ComposerProps) {
       setSteering(false);
       steeringRequestIdRef.current = undefined;
     }
-  }, [props.activeTurnId]);
+  }, [composerScopeKey, props.activeTurnConfirmed, props.activeTurnId]);
 
   useEffect(() => {
     if (!props.desktopApi?.onAgentEvent || !props.thread) {
@@ -14670,6 +14680,9 @@ function useComposerController(props: ComposerProps) {
               <FileCodeIcon size={13} aria-hidden="true" />
               <span className="composer__file-attachment-label">
                 {attachment.label}
+                {(props.launchpad?.backend ?? props.thread?.source) === "codex" && codexAudioAttachmentLabel(
+                  attachment.label, attachment.originalInput?.mimeType, selectedModelOption?.supportsAudio,
+                )}
               </span>
               <button
                 aria-label={`Remove ${attachment.label}`}
@@ -15189,7 +15202,9 @@ function useComposerController(props: ComposerProps) {
             <p className="composer__skill-picker-empty" role="status">
               {props.skillLoading ? "Loading skills…" : hiddenMatchingSkills.length
                 ? `No usable skills match. ${hiddenMatchingSkills.length} are hidden by ${profileName}.`
-                : "No matching skills."}
+                : props.launchpad?.backend === "acp:grok"
+                  ? "No matching skills. Grok lists repository skills in trusted workspaces. It can ask for trust when you start the thread."
+                  : "No matching skills."}
             </p>
           ) : null}
           <div

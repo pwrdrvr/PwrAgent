@@ -279,3 +279,225 @@ it("makes zero SQLite commits across scheduled synced dry-run and idle live time
     writes,
   });
 });
+
+it("commits once per changed local item command without writing unchanged default config", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-local-item-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: async () => undefined,
+    },
+    now: () => ++clock,
+  });
+
+  const projectKey = "directory:/example/local-item-budget";
+  const { writes } = await measureSqliteWrites(async () => {
+    // 1. First upsert on a project with no stored config writes ONLY the issue (1 commit, 0 config writes).
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: {
+        id: "local-brief-1",
+        key: "LOCAL-1",
+        title: "Track local brief",
+        source: "local_brief",
+        state: "backlog",
+      },
+    });
+    // 2. Identical repeat upsert writes nothing (0 commits).
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: {
+        id: "local-brief-1",
+        key: "LOCAL-1",
+        title: "Track local brief",
+        source: "local_brief",
+        state: "backlog",
+      },
+    });
+    // 3. State transition writes once (1 commit).
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "local-brief-1",
+      nextState: "todo",
+    });
+    // 4. Identical repeat transition writes nothing (0 commits).
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "local-brief-1",
+      nextState: "todo",
+    });
+  });
+
+  expect(store.readConfig(projectKey)).toBeUndefined();
+  expect(writes.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-local-item-commands",
+    note: "One commit each for local-item upsert and state transition; zero commits for unchanged repeats and zero unintended default config writes.",
+    writes,
+  });
+});
+
+it("batches structured disposition settlement in 1 commit and makes zero commits on subsequent idle ticks", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-disposition-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: async () => undefined,
+      applyIssueLabel: async () => undefined,
+      postIssueComment: async () => undefined,
+      cleanupWorktree: async () => undefined,
+    },
+    now: () => ++clock,
+  });
+
+  const projectKey = "directory:/example/disposition-budget";
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+  // Seed 5 in_progress issues whose builders just completed with structured dispositions.
+  const seeded: FactoryDeliveryLoopIssueInput[] = [
+    makeIssue({
+      id: "disp-1",
+      key: "AST-501",
+      state: "in_progress",
+      owningThreadId: "wt-501",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-501",
+        runId: "wt-501@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 30_000,
+        lastUpdatedAt: clock - 1_000,
+        status: "completed",
+        output: { disposition: "no_change_needed", summary: "Already fixed", evidence: "Verified on main" },
+      },
+    }),
+    makeIssue({
+      id: "disp-2",
+      key: "AST-502",
+      state: "in_progress",
+      owningThreadId: "wt-502",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-502",
+        runId: "wt-502@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 30_000,
+        lastUpdatedAt: clock - 1_000,
+        status: "completed",
+        output: { disposition: "duplicate", summary: "Dup", duplicateOf: "AST-100" },
+      },
+    }),
+    makeIssue({
+      id: "disp-3",
+      key: "AST-503",
+      state: "in_progress",
+      owningThreadId: "wt-503",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-503",
+        runId: "wt-503@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 30_000,
+        lastUpdatedAt: clock - 1_000,
+        status: "completed",
+        output: { disposition: "blocked_needs_input", summary: "Need choice", question: "Use v1 or v2?" },
+      },
+    }),
+    makeIssue({
+      id: "disp-4",
+      key: "AST-504",
+      state: "in_progress",
+      owningThreadId: "wt-504",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-504",
+        runId: "wt-504@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 30_000,
+        lastUpdatedAt: clock - 1_000,
+        status: "completed",
+        output: { disposition: "deferred", summary: "Parked", resumeCondition: "After v2 release" },
+      },
+    }),
+    makeIssue({
+      id: "disp-5",
+      key: "AST-505",
+      state: "in_progress",
+      owningThreadId: "wt-505",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+      lastCompletedTask: {
+        taskId: "wt-505",
+        runId: "wt-505@1#1",
+        role: "builder",
+        category: "implement",
+        startedAt: clock - 30_000,
+        lastUpdatedAt: clock - 1_000,
+        status: "completed",
+        output: { disposition: "split_into_subtasks", summary: "Split", subtasks: [{ title: "Part A" }, { title: "Part B" }] },
+      },
+    }),
+  ];
+  store.saveIssuesBatch(projectKey, seeded);
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // 1. Settle all 5 structured dispositions in ONE batched transaction (1 commit).
+    const settled = await runtime.evaluateTick({ projectKey });
+    expect(settled.snapshot.issues.map((i) => i.state)).toEqual([
+      "done",
+      "duplicate",
+      "input_required",
+      "deferred",
+      "waiting_on_subtasks",
+    ]);
+
+    // 2. 10 subsequent idle live ticks across all 5 settled/paused issues must produce ZERO SQLite commits!
+    for (let i = 0; i < 10; i += 1) {
+      const idle = await runtime.evaluateTick({ projectKey });
+      expect(idle.tick.actions.every((a) => a.action === "wait" || a.action === "hold")).toBe(true);
+    }
+  });
+
+  expect(writes.commits).toBe(1);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-dispositions-idle",
+    note: "One batched commit to settle five structured dispositions (no_change_needed, duplicate, blocked_needs_input, deferred, split_into_subtasks); zero commits across 10 subsequent idle live ticks.",
+    writes,
+  });
+});

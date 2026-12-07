@@ -3,6 +3,8 @@ import "@testing-library/jest-dom/vitest";
 import { createRef } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FactoryPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
 import type { FactoryRow } from "../factory-board";
@@ -25,7 +27,7 @@ const UUID_REVIEWER = "987e6543-e21b-12d3-a456-426614174999";
 
 function makePolicy(mode: FactoryPolicy["autopilot"]["mode"]): FactoryPolicy {
   return {
-    source: { ref: "main", commitOid: BASE, path: ".pwragent/factory.toml", found: true },
+    source: { ref: "main", commitOid: BASE, path: ".pwragent/FACTORY.md", found: true },
     autopilot: { mode, dailySpendUsd: 30, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: false },
     triage: { specNeededThreshold: 0.7, sensitiveForcesHuman: true },
@@ -274,25 +276,17 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     expect(drawer.getByRole("button", { name: "Copy PR link" })).toBeEnabled();
     expect(drawer.getByRole("link", { name: "Open on GitHub" })).toHaveAttribute("href", row.pr!.url);
 
-    // Owner thread falls back to human `#42 · Codex` instead of rendering the raw UUID.
-    expect(drawer.getAllByText("#42 · Codex").length).toBeGreaterThan(0);
+    // Proof Strip & Decision Card are present and never render raw thread UUIDs.
+    expect(drawer.getByTestId("factory-proof-strip")).toBeVisible();
+    expect(drawer.getByTestId("factory-decision-card")).toBeVisible();
     expect(drawer.queryByText(UUID_OWNER)).toBeNull();
     expect(drawer.queryByText(UUID_REVIEWER)).toBeNull();
 
-    // Only one primary `Open thread` button in the drawer head.
+    // Only one primary `Open thread` button in the decision card.
     const openButtons = drawer.getAllByRole("button", { name: "Open thread" });
     expect(openButtons).toHaveLength(1);
     fireEvent.click(openButtons[0]!);
     expect(openThread).toHaveBeenCalledWith(`pwragent://thread/${UUID_OWNER}?backend=codex`);
-
-    // Metric strip is a named Summary group with 4 cells and attributes activeRole (Reviewer)
-    // to the reviewer thread's host & harness rather than the local builder owner thread.
-    const summaryGroup = drawer.getByRole("group", { name: "Summary" });
-    expect(within(summaryGroup).getByText("Reviewer")).toBeVisible();
-    expect(within(summaryGroup).getByText("Linux Outpost")).toBeVisible();
-    expect(within(summaryGroup).getByText("Claude · sonnet-4.6")).toBeVisible();
-    expect(within(summaryGroup).getByText("$1.84")).toBeVisible();
-    expect(within(summaryGroup).getByText("2 of 4 passed")).toBeVisible();
 
     // WAI-ARIA tabs with roving tabindex + keyboard navigation.
     const overviewTab = drawer.getByRole("tab", { name: "Overview" });
@@ -357,7 +351,7 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     expect(openBtn).not.toHaveAttribute("title");
   });
 
-  it("uses portal tooltip (no native title) on empty-state Open thread button", () => {
+  it("hides Open thread completely when there is no owning thread (never disabled)", () => {
     const row: FactoryRow = {
       key: "github:R_aster:99",
       title: "Unlinked PR",
@@ -387,11 +381,7 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
         openThread={vi.fn(async () => {})}
       />,
     );
-    const openBtn = within(screen.getByRole("complementary")).getByRole("button", { name: "Open thread" });
-    expect(openBtn).toBeDisabled();
-    expect(openBtn).toHaveClass("tooltip-target");
-    expect(openBtn).toHaveAttribute("data-tooltip", "No linked thread yet");
-    expect(openBtn).not.toHaveAttribute("title");
+    expect(within(screen.getByRole("complementary")).queryByRole("button", { name: /Open thread/ })).toBeNull();
   });
 
   it("surfaces thread navigation error alert even when Timeline & Threads tab is active", async () => {
@@ -431,7 +421,7 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     expect(alert).toHaveTextContent("Could not open the evidence thread.");
   });
 
-  it("ticks the Elapsed metric live without re-rendering or recomputing drawer threads/gates on idle ticks", () => {
+  it("does not recompute drawer threads or landing gates on idle timer ticks", () => {
     vi.useFakeTimers();
     const resolveThreadsSpy = vi.spyOn(drawerModel, "resolveDrawerThreads");
     const resolveGatesSpy = vi.spyOn(drawerModel, "resolveDrawerLandingGates");
@@ -459,8 +449,7 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
         />,
       );
 
-      const summaryGroup = within(screen.getByRole("complementary")).getByRole("group", { name: "Summary" });
-      expect(within(summaryGroup).getByText("<1m")).toBeVisible();
+      expect(within(screen.getByRole("complementary")).getByTestId("factory-proof-strip")).toBeVisible();
       const threadsCallsAfterMount = resolveThreadsSpy.mock.calls.length;
       const gatesCallsAfterMount = resolveGatesSpy.mock.calls.length;
 
@@ -469,7 +458,6 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
           vi.advanceTimersByTime(15_000);
         });
       }
-      expect(within(summaryGroup).getByText("2m")).toBeVisible();
       expect(resolveThreadsSpy.mock.calls.length).toBe(threadsCallsAfterMount);
       expect(resolveGatesSpy.mock.calls.length).toBe(gatesCallsAfterMount);
     } finally {
@@ -518,14 +506,10 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
   });
 
   it.each([
-    { label: "no run", run: undefined, expectedText: /Autopilot off/, pause: false, resume: false, takeOver: false },
-    { label: "mode off", run: makeRun("off", "active"), expectedText: /Autopilot off/, pause: false, resume: false, takeOver: false },
-    { label: "active semi-auto", run: makeRun("semi_auto", "active"), expectedText: /Semi-auto/, pause: true, resume: false, takeOver: true },
-    { label: "paused semi-auto", run: makeRun("semi_auto", "paused"), expectedText: /paused/, pause: false, resume: true, takeOver: true },
-    { label: "taken over", run: makeRun("semi_auto", "taken_over"), expectedText: /Taken over/, pause: false, resume: false, takeOver: false },
-    { label: "completed", run: makeRun("enforce", "completed"), expectedText: /Completed/, pause: false, resume: false, takeOver: false },
-    { label: "cancelled", run: makeRun("enforce", "cancelled"), expectedText: /Cancelled/, pause: false, resume: false, takeOver: false },
-  ])("renders mode-aware Run bar for $label", ({ run, expectedText, pause, resume, takeOver }) => {
+    { label: "active semi-auto", run: makeRun("semi_auto", "active"), expectedText: /Autopilot run/, pause: true, resume: false, takeOver: true },
+    { label: "paused semi-auto", run: makeRun("semi_auto", "paused"), expectedText: /Paused\./, pause: false, resume: true, takeOver: false },
+    { label: "taken over", run: makeRun("semi_auto", "taken_over"), expectedText: /You own this workspace/, pause: false, resume: false, takeOver: false },
+  ])("renders mode-aware Autopilot controls for $label", ({ run, expectedText, pause, resume, takeOver }) => {
     render(
       <FactoryDecisionDrawer
         row={makeFixtureRow({ run })}
@@ -545,8 +529,8 @@ describe("FactoryDecisionDrawer IA (PWR-279)", () => {
     );
     const drawer = within(screen.getByRole("complementary"));
     expect(drawer.getByText(expectedText)).toBeVisible();
-    expect(Boolean(drawer.queryByRole("button", { name: "Pause run" }))).toBe(pause);
-    expect(Boolean(drawer.queryByRole("button", { name: "Resume run" }))).toBe(resume);
+    expect(Boolean(drawer.queryByRole("button", { name: "Pause" }))).toBe(pause);
+    expect(Boolean(drawer.queryByRole("button", { name: "Resume" }))).toBe(resume);
     expect(Boolean(drawer.queryByRole("button", { name: "Take over" }))).toBe(takeOver);
   });
 });
@@ -603,7 +587,7 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
   it("shows the live turn instead of a step while the owning thread is running", () => {
     renderDrawer(makeFixtureRow(), { submitPreparation: vi.fn() as never, startReview: vi.fn() as never });
     const drawer = within(screen.getByRole("complementary"));
-    expect(drawer.getByText("Turn running in thread…", { selector: ".factory-next-step span" })).toBeVisible();
+    expect(drawer.getByText("Turn running in thread…")).toBeVisible();
     expect(drawer.queryByRole("button", { name: /merge-ready|Fix |Rebase|Check CI|Start managed review|Start thread/ })).toBeNull();
   });
 
@@ -613,7 +597,7 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
       submitPreparation: vi.fn() as never,
     });
     const drawer = within(screen.getByRole("complementary"));
-    expect(drawer.getByText("Managed review running…", { selector: ".factory-next-step span" })).toBeVisible();
+    expect(drawer.getByText("Managed review running…")).toBeVisible();
     expect(drawer.queryByRole("button", { name: /Fix |Start managed review/ })).toBeNull();
   });
 
@@ -622,8 +606,8 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     const view = renderDrawer(idleRow(), { submitPreparation: submit as never });
     const drawer = within(screen.getByRole("complementary"));
 
-    const fix = drawer.getByRole("button", { name: "Fix failing CI" });
-    expect(fix).toHaveAccessibleDescription("Its thread · this machine; May commit & push to the PR branch; Never merges");
+    const fix = drawer.getByRole("button", { name: "Fix linux / unit-tests" });
+    expect(fix).toHaveAccessibleDescription(/Sends failing logs to .* on (?:Local|this machine).*Never merges/);
     await act(async () => { fireEvent.click(fix); });
     expect(submit).toHaveBeenCalledOnce();
     const text = (submit.mock.calls[0] as unknown as [{ input: [{ text: string }] }])[0].input[0].text;
@@ -631,20 +615,20 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     expect(text).not.toMatch(/typecheck|\blint\b|attach_thread_pull_request|decisions_invoke|feedback|merge_pull_request/);
 
     const sent = `Fix failing CI · Sent for ${HEAD.slice(0, 7)}`;
-    expect(await drawer.findByText(sent, { selector: ".factory-next-step span" })).toBeVisible();
+    expect(await drawer.findByText(sent)).toBeVisible();
     // Closing and reopening the drawer remembers what was sent for this head.
     view.unmount();
     renderDrawer(idleRow(), { submitPreparation: submit as never });
     const reopened = within(screen.getByRole("complementary"));
-    expect(reopened.getByText(sent, { selector: ".factory-next-step span" })).toBeVisible();
-    expect(reopened.queryByRole("button", { name: "Fix failing CI" })).toBeNull();
+    expect(reopened.getByText(sent)).toBeVisible();
+    expect(reopened.queryByRole("button", { name: /Fix / })).toBeNull();
   });
 
   it("sends a step again only with a typed note once it was sent for the head", async () => {
     const submit = vi.fn(async () => ({ queueStatus: "started" as const }));
     renderDrawer(idleRow(), { submitPreparation: submit as never });
     const drawer = within(screen.getByRole("complementary"));
-    await act(async () => { fireEvent.click(drawer.getByRole("button", { name: "Fix failing CI" })); });
+    await act(async () => { fireEvent.click(drawer.getByRole("button", { name: "Fix linux / unit-tests" })); });
     expect(await drawer.findByText(`Fix failing CI · Sent for ${HEAD.slice(0, 7)}`)).toBeVisible();
     // No resend without a note.
     expect(drawer.queryByRole("button", { name: /Send again/ })).toBeNull();
@@ -673,8 +657,8 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     const drawer = within(screen.getByRole("complementary"));
     await act(async () => { fireEvent.click(drawer.getByRole("button", { name: "Start thread to fix CI" })); });
     expect(start).toHaveBeenCalledOnce();
-    expect(await drawer.findByText("Thread started", { selector: ".factory-next-step span" })).toBeVisible();
-    expect(drawer.queryByRole("button", { name: /Fix failing CI|Start thread/ })).toBeNull();
+    expect(await drawer.findByText("Thread started")).toBeVisible();
+    expect(drawer.queryByRole("button", { name: /Fix |Start thread/ })).toBeNull();
   });
 
   it("starts PwrAgent's own managed review for a green, unreviewed PR instead of a chat message", async () => {
@@ -684,9 +668,7 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     const drawer = within(screen.getByRole("complementary"));
 
     const start = drawer.getByRole("button", { name: "Start managed review" });
-    expect(start).toHaveAccessibleDescription(/^Its thread · this machine; PwrAgent review · no commits;.*Never merges$/);
-    // A native review takes no note for the agent.
-    expect(drawer.queryByText(/Add a note for the agent/)).toBeNull();
+    expect(start).toHaveAccessibleDescription(/Runs an independent read-only review.*Never merges/);
     await act(async () => { fireEvent.click(start); });
     expect(startReview).toHaveBeenCalledWith({
       backend: "codex",
@@ -708,7 +690,7 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     renderDrawer(unowned, { submitPreparation: vi.fn() as never, taskStarter: vi.fn() as never });
     const drawer = within(screen.getByRole("complementary"));
     expect(drawer.getByRole("button", { name: "Start thread to fix CI" }))
-      .toHaveAccessibleDescription(/^Starts a new thread · new worktree · this machine;.*Never merges$/);
+      .toHaveAccessibleDescription(/New worktree.*Stops at Human Review/);
   });
 
   it("names the peer when the owning thread runs on another machine", () => {
@@ -730,8 +712,8 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     };
     renderDrawer(remote, { submitPreparation: vi.fn() as never });
     const drawer = within(screen.getByRole("complementary"));
-    expect(drawer.getByRole("button", { name: "Fix failing CI" }))
-      .toHaveAccessibleDescription(/^Its thread · Mac Studio;/);
+    expect(drawer.getByRole("button", { name: "Fix linux / unit-tests" }))
+      .toHaveAccessibleDescription(/on Mac Studio/);
   });
 
   it("never puts a raw peer instance id in an action's effect line", () => {
@@ -754,8 +736,8 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     };
     renderDrawer(remote, { submitPreparation: vi.fn() as never });
     const drawer = within(screen.getByRole("complementary"));
-    expect(drawer.getByRole("button", { name: "Fix failing CI" }))
-      .toHaveAccessibleDescription(/^Its thread · Peer;/);
+    expect(drawer.getByRole("button", { name: "Fix linux / unit-tests" }))
+      .toHaveAccessibleDescription(/on Peer/);
     expect(drawer.queryByText(new RegExp(rawPeer))).toBeNull();
   });
 
@@ -769,5 +751,120 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     fireEvent.click(chip);
     expect(open).toHaveBeenCalledWith(makeFixtureRow().pr!.url, "_blank", "noopener,noreferrer");
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  function makeBackendSummary(kind: AppServerBackendKind, startReview?: boolean): BackendSummary {
+    return {
+      kind,
+      label: kind,
+      available: true,
+      methods: [],
+      executionModes: [],
+      capabilities: {
+        listThreads: true,
+        createThread: true,
+        resumeThread: true,
+        renameThread: true,
+        readThread: true,
+        startTurn: true,
+        ...(startReview === undefined ? {} : { startReview }),
+        interruptTurn: true,
+        steerTurn: true,
+        transcriptPagination: true,
+        toolUse: true,
+        approvalRequests: true,
+        multiDirectoryThreads: true,
+      },
+    };
+  }
+
+  function rowWithBackend(backend: AppServerBackendKind, instanceId?: string): FactoryRow {
+    const row = idleRow();
+    const ref = instanceId
+      ? `pwragent://thread/${UUID_OWNER}?backend=${backend}&instanceId=${instanceId}`
+      : `pwragent://thread/${UUID_OWNER}?backend=${backend}`;
+    return {
+      ...row,
+      linkedThread: { ...row.linkedThread!, threadRef: ref },
+      pr: {
+        ...row.pr!,
+        localState: {
+          ...row.pr!.localState!,
+          threads: [{
+            threadRef: ref,
+            running: false,
+            snoozed: false,
+            settled: false,
+            ...(instanceId ? { instanceId, instanceLabel: "Mac Studio", peerStatus: "connected" as const } : {}),
+            title: "Fix streaming queue deadlock",
+          }],
+        },
+      },
+    };
+  }
+
+  it("offers no managed review button for an ACP backend without review support", () => {
+    const startReview = vi.fn();
+    renderDrawer(rowWithBackend("acp:kimi"), {
+      evidence: greenEvidence(),
+      submitPreparation: vi.fn() as never,
+      startReview: startReview as never,
+      backendCatalogs: { local: [makeBackendSummary("acp:kimi", false)] },
+    });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.queryByRole("button", { name: "Start managed review" })).toBeNull();
+    expect(drawer.getByText("Start managed review from its thread")).toBeVisible();
+    expect(startReview).not.toHaveBeenCalled();
+  });
+
+  it("offers no managed review button while non-Codex capabilities are loading, then enables it once loaded", () => {
+    const startReview = vi.fn(async () => ({ backend: "claude" as const, threadId: UUID_OWNER, reviewThreadId: "r1", turnId: "t1" }));
+    const row = rowWithBackend("claude");
+    const view = renderDrawer(row, {
+      evidence: greenEvidence(),
+      submitPreparation: vi.fn() as never,
+      startReview,
+      backendCatalogs: { local: undefined, remote: new Map() },
+    });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.queryByRole("button", { name: "Start managed review" })).toBeNull();
+    expect(drawer.getByText("Start managed review from its thread")).toBeVisible();
+
+    view.rerender(
+      <FactoryDecisionDrawer
+        row={row}
+        evidence={greenEvidence()}
+        observedAt={Date.now() - 40_000}
+        busy={false}
+        online={true}
+        canCompare={false}
+        drawerRef={createRef()}
+        titleRef={createRef()}
+        onClose={vi.fn()}
+        onRefresh={vi.fn()}
+        onCompare={vi.fn()}
+        openThread={vi.fn(async () => {})}
+        submitPreparation={vi.fn() as never}
+        startReview={startReview}
+        backendCatalogs={{ local: [makeBackendSummary("claude", true)], remote: new Map() }}
+      />,
+    );
+    expect(drawer.getByRole("button", { name: "Start managed review" })).toBeVisible();
+  });
+
+  it("checks the owning remote peer's backend capability rather than the local machine's", () => {
+    const row = rowWithBackend("acp:antigravity", "peer-studio");
+    renderDrawer(row, {
+      evidence: greenEvidence(),
+      submitPreparation: vi.fn() as never,
+      startReview: vi.fn() as never,
+      backendCatalogs: {
+        local: [makeBackendSummary("acp:antigravity", true)],
+        remote: new Map([["peer-studio", [makeBackendSummary("acp:antigravity", false)]]]),
+      },
+    });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.queryByRole("button", { name: "Start managed review" })).toBeNull();
+    expect(drawer.getByText("Start managed review from its thread")).toBeVisible();
   });
 });

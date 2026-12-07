@@ -16,6 +16,7 @@ const desktop = path.resolve(import.meta.dirname, "../../..");
 const main = path.join(desktop, "src/main");
 const chromiumTraceUtility = "src/main/shell/diagnostics/chromium-trace-utility.ts";
 const sharedMainWorkerEntries = [
+  "src/main/file-outline/file-outline-worker.ts",
   "src/main/state/storage-maintenance-worker.ts",
   "src/main/claude/claude-session-reader-worker.ts",
   "src/main/mcp-connections/mcp-connection-bridge-entry.ts",
@@ -155,12 +156,15 @@ it("covers every configured production entry, inline worker, and audio worklet",
   }
   expect(workers.sort()).toEqual([...inlineWorkers].sort());
   expect(worklets).toEqual([audioWorklet]);
-  expect(nodeWorkerLaunchers).toEqual([path.join(desktop, chromiumTraceUtility)]);
+  expect(nodeWorkerLaunchers.sort()).toEqual([
+    path.join(desktop, "src/main/agent-tools/file-outline-tool.ts"),
+    path.join(desktop, chromiumTraceUtility),
+  ].sort());
   expect(otherWorkerDeclarations).toEqual([]);
   expect(walkFiles(desktop).filter((file) => file.endsWith("electron.vite.config.ts")))
     .toEqual([path.join(desktop, "electron.vite.config.ts")]);
   // The Node host boots the real owner graph in headless-host.boot.oracle.test.
-  // Its four leaf workers use the same owner-free sources checked below.
+  // Its leaf workers use the same owner-free sources checked below.
   expect(Object.values(headlessEntries).sort()).toEqual([
     "src/main/headless/index.ts",
     outpostSandboxEntry,

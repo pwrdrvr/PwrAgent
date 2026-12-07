@@ -11,7 +11,7 @@ const consumers = {
   maintenanceAllocation: "maintenance-disk-usage.property.test.ts",
   mcpIpc: "mcp-ipc-http.test.ts",
   mcpStdio: "codex-agent-tool-ipc.property.test.ts",
-  markerProbe: "thread-dependency-marker-probe.property.test.ts",
+  markerProbe: ["thread-dependency-marker-probe.property.test.ts", "file-outline.test.ts"],
   stackEngine: ["stack-engine-ports.test.ts", "stack-provisioning.property.test.ts", "stack-recovery.property.test.ts"],
   windowsGitJobLauncher: [
     "windows-git-job-launcher.test.ts",
@@ -30,6 +30,7 @@ const consumers = {
     "git-working-state-service.test.ts",
     "git-workspace-handoff-service.test.ts",
     "maintenance-workspace-git.property.test.ts",
+    "sidebar-checkout-launch-storm.property.test.ts",
     "stack-reader.property.test.ts",
     "thread-archive-coordinator-integration.test.ts",
     "thread-archive-coordinator.test.ts",

@@ -30,10 +30,10 @@ import {
   type InitialThreadContinueAfter,
   type ResolvedInitialThreadContinueAfter,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import { pullRequestMergeMethods } from "@pwragent/shared/pull-request-merge-offer";
 import {
   DEFAULT_THREAD_TODO_MERGE_METHOD,
   THREAD_TODO_MAX_OPEN_PER_THREAD,
-  THREAD_TODO_MERGE_METHODS,
   THREAD_TODO_PLACEMENT_LOCK_MESSAGES,
   THREAD_TODO_SETUP_FAILURE_MAX_LENGTH,
   THREAD_TODO_RESOLUTION_RESULTS,
@@ -402,6 +402,25 @@ export class ThreadTodoService {
     return result;
   }
 
+  /** One durable reminder per Factory event, including after dismissal or a process restart. */
+  raiseFactoryNotice(params: {
+    owner?: { backend: AppServerBackendKind; threadId: string };
+    sourceProject: ThreadTodoProject;
+    key: string;
+    title: string;
+    detail: string;
+  }): void {
+    const { sourceProject, key, title, detail, owner } = params;
+    // Project reminders share the existing table and feed. Their grouping key
+    // is the project key and never identifies a harness thread.
+    const scope = owner ?? { backend: "codex" as const, threadId: sourceProject.key };
+    const dependencyId = `factory-notice:${key}`;
+    const result = this.store.transaction(() => this.raiseForDependency({
+      ...scope, sourceProject, cwd: sourceProject.path, key, title, detail, dependencyId,
+    }));
+    if (result.created) this.publish(result.todo);
+  }
+
   /**
    * The card a thread dependency raises for the operator. Synchronous so it
    * can share the dependency's claim transaction, and silent until
@@ -734,6 +753,105 @@ export class ThreadTodoService {
     });
     this.emit(todo);
     return todo;
+  }
+
+  /**
+   * Resolves multiple open local cards in one IMMEDIATE SQLite transaction
+   * (1 commit total for N eligible cards; 0 commits when none are eligible).
+   */
+  resolveBatch(items: readonly {
+    id: string;
+    status: Exclude<ThreadTodoStatus, "open">;
+    resolution?: ThreadTodoResolution;
+    allowOpenItems?: boolean;
+  }[]): { todos: ThreadTodo[]; failed: Array<{ id: string; error: string }> } {
+    if (items.length === 0) return { todos: [], failed: [] };
+    const seen = new Set<string>();
+    const uniqueItems = items.filter((item) => {
+      if (!item.id || seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    });
+    if (uniqueItems.length === 0) return { todos: [], failed: [] };
+
+    const updated: ThreadTodo[] = [];
+    const failed: Array<{ id: string; error: string }> = [];
+    const now = this.now();
+
+    // Check up-front whether any card actually needs a write so a no-op batch
+    // avoids even starting a write transaction (0 SQLite commits).
+    const candidates = uniqueItems.filter((item) => {
+      const current = this.store.get(item.id);
+      if (!current) {
+        failed.push({ id: item.id, error: "To-do not found." });
+        return false;
+      }
+      if (current.status === item.status) {
+        return false;
+      }
+      if (current.status !== "open") {
+        failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
+        return false;
+      }
+      if (this.running.has(current.id)) {
+        failed.push({ id: item.id, error: "This to-do's action is running now." });
+        return false;
+      }
+      if (item.status === "done" && !item.allowOpenItems) {
+        try {
+          assertNoBlockingItems(current);
+        } catch (error) {
+          failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (candidates.length === 0) {
+      return { todos: [], failed };
+    }
+
+    this.store.transaction(() => {
+      for (const item of candidates) {
+        const current = this.store.get(item.id);
+        if (!current) {
+          failed.push({ id: item.id, error: "To-do not found." });
+          continue;
+        }
+        if (current.status === item.status) continue;
+        if (current.status !== "open") {
+          failed.push({ id: item.id, error: `To-do is already ${current.status}.` });
+          continue;
+        }
+        if (this.running.has(current.id)) {
+          failed.push({ id: item.id, error: "This to-do's action is running now." });
+          continue;
+        }
+        if (item.status === "done" && !item.allowOpenItems) {
+          try {
+            assertNoBlockingItems(current);
+          } catch (error) {
+            failed.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+            continue;
+          }
+        }
+        const todo = this.store.setStatus({
+          id: item.id,
+          status: item.status,
+          now,
+          ...(item.status === "done" && item.resolution
+            ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[item.resolution] } }
+            : {}),
+        });
+        updated.push(todo);
+      }
+    });
+
+    for (const todo of updated) {
+      this.emit(todo);
+    }
+    return { todos: updated, failed };
   }
 
   /** The thread resolves one of its own cards, by id or key. */
@@ -1095,7 +1213,7 @@ export class ThreadTodoService {
       }
       if (action.type === "merge_pull_request") {
         const method = settleMergeMethod({
-          offered: THREAD_TODO_MERGE_METHODS,
+          offered: pullRequestMergeMethods({ url: action.pullRequest }),
           requested: options.mergeMethod,
           remembered: project ? this.store.getProjectMergeMethod(project.key) : undefined,
           fallback: this.defaultMergeMethod(),

@@ -466,7 +466,10 @@ export function EditedFileRow(props: {
       >
         <span className="live-work-rail__chevron" aria-hidden="true" />
         <span className="live-work-rail__file-label">
-          <span className="live-work-rail__file-path" title={props.detail.path}>
+          <span
+            className="live-work-rail__file-path"
+            title={repoRelativePath ?? props.detail.path}
+          >
             {props.detail.label}
           </span>
           {ignored ? (

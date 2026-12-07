@@ -106,6 +106,10 @@ describe("transcript pinned headers contract", () => {
     // pane in an unconstrained card is exactly as tall as its text.
     const padBottom = panes.match(/padding:\s*0 \d+px (\d+px)/)?.[1];
     expect(panes).toMatch(new RegExp(`\\* 1\\.55 \\+ ${padBottom}\\)`));
+    // Explicit line-height keeps the monospace meta row at a constant height
+    // when Geist Mono swaps in over the fallback monospace face.
+    const meta = ruleBody(".transcript-command__meta");
+    expect(meta).toMatch(/line-height:\s*(?!normal\b)[^;]+;/);
   });
 
   it("uses tabular numerals on the work-phase toggle and keeps active labels legible without raw colors", () => {

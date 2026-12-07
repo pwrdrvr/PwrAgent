@@ -18,6 +18,10 @@ import {
   type SetBoatSandboxPolicyRequest,
   type AuthorizeMcpConnectionRequest,
   type AuthorizeMcpConnectionResponse,
+  type SubmitMcpAuthorizationCallbackRequest,
+  type SubmitMcpAuthorizationCallbackResponse,
+  type ResolveMcpConnectionIconsRequest,
+  type ResolveMcpConnectionIconsResponse,
   type CancelMcpConnectionAuthorizationRequest,
   type CreateMcpConnectionRequest,
   type CreateMcpConnectionResponse,
@@ -79,6 +83,7 @@ import {
   MCP_CONNECTION_PWRGIT_OPEN_CHANNEL,
   MCP_CONNECTION_PWRGIT_STATUS_CHANNEL,
   MCP_CONNECTION_AUTHORIZE_CHANNEL,
+  MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL,
   MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL,
   MCP_CONNECTION_CREATE_CHANNEL,
   MCP_CONNECTION_DISCONNECT_CHANNEL,
@@ -114,6 +119,7 @@ import {
   MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL,
   MCP_CONNECTION_UPDATE_CHANNEL,
   MCP_CONNECTION_PROBE_CHANNEL,
+  MCP_CONNECTION_RESOLVE_ICONS_CHANNEL,
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
@@ -226,7 +232,22 @@ export function registerMcpConnectionIpcHandlers(
     ): Promise<AuthorizeMcpConnectionResponse> => {
       requireLocalOwner(event);
       return {
-        connection: await service.authorizeConnection(request.connectionId),
+        connection: request.openBrowser === false
+          ? await service.authorizeConnection(request.connectionId, { openBrowser: false })
+          : await service.authorizeConnection(request.connectionId),
+      };
+    },
+  );
+  ipcMain.removeHandler(MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL,
+    async (
+      event,
+      request: SubmitMcpAuthorizationCallbackRequest,
+    ): Promise<SubmitMcpAuthorizationCallbackResponse> => {
+      requireLocalOwner(event);
+      return {
+        connection: await service.submitAuthorizationCallback(request),
       };
     },
   );
@@ -639,6 +660,19 @@ export function registerMcpConnectionIpcHandlers(
       return await service.probeConnection(request);
     },
   );
+  ipcMain.removeHandler(MCP_CONNECTION_RESOLVE_ICONS_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_RESOLVE_ICONS_CHANNEL,
+    async (
+      event,
+      request: ResolveMcpConnectionIconsRequest = {},
+    ): Promise<ResolveMcpConnectionIconsResponse> => {
+      if (federationWindowTargetForWebContents(event.sender)) {
+        return { icons: {} };
+      }
+      return await service.resolveConnectionIcons(request);
+    },
+  );
   ipcMain.removeHandler(MCP_CONNECTION_TEST_STDIO_CHANNEL);
   ipcMain.handle(
     MCP_CONNECTION_TEST_STDIO_CHANNEL,
@@ -922,6 +956,7 @@ export function disposeMcpConnectionIpcHandlers(): void {
   ipcMain.removeHandler(MCP_CONNECTION_FETCH_LINEAR_PASTED_IMAGES_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_CREATE_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_AUTHORIZE_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_DISCONNECT_CHANNEL);
@@ -932,6 +967,7 @@ export function disposeMcpConnectionIpcHandlers(): void {
   ipcMain.removeHandler(MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_UPDATE_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PROBE_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_RESOLVE_ICONS_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_TEST_STDIO_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_GITHUB_INSPECT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_GITHUB_TEST_CHANNEL);

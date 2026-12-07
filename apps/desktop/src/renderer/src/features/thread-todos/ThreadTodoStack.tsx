@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ThreadTodo, ThreadTodoCiApproval, ThreadTodoResolution } from "@pwragent/shared/contracts/thread-todos";
 import { threadTodoItemProgress, threadTodoStartActionForRun } from "@pwragent/shared/contracts/thread-todos";
+import {
+  partitionThreadTodosByStaleness,
+  type ThreadTodoStalenessThreadContext,
+} from "@pwragent/shared/thread-todo-staleness";
 import { TodoIcon } from "../../icons";
+import { StaleTodosTray } from "./StaleTodosTray";
+import { useStaleTodoKeepActiveIds } from "./stale-todo-keep-active";
+
+const EMPTY_STACK_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 import { ThreadTodoCard, type ThreadTodoReviewSetup } from "./ThreadTodoCard";
 import { consumeThreadTodoReveal, type ThreadTodoRevealRequest } from "./thread-todo-reveal";
 import {
@@ -85,10 +93,67 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
   const { threadKey, view, onFocusTranscript } = props;
   const [selectedId, setSelectedId] = useState<string>();
   const { launches, returnedIds } = useThreadTodoLaunches(threadKey);
+  const localKeepActive = useStaleTodoKeepActiveIds();
+  const effectiveKeepActiveIds = view.keepActiveIds ?? localKeepActive.keepActiveIds;
+  const markKeepActive = view.keepActive ?? ((entry: ThreadTodo) => localKeepActive.markKeepActive(entry.id));
+  const [staleBusy, setStaleBusy] = useState(false);
+  const [staleError, setStaleError] = useState<string>();
+
   // A started card is in the tray, not the deck, until its row is closed.
-  const todos = launches.length === 0
-    ? props.todos
-    : props.todos.filter((entry) => !launches.some((launch) => launch.id === entry.id));
+  const unlaunchedTodos = useMemo(
+    () => (launches.length === 0
+      ? props.todos
+      : props.todos.filter((entry) => !launches.some((launch) => launch.id === entry.id))),
+    [launches, props.todos],
+  );
+  // Separate likely-stale cards out of the active corner deck so completed
+  // plans and locked-thread leftovers never clutter the transcript corner.
+  const { active: todos, stale: staleEntries } = useMemo(() => {
+    if (view.staleEntries && view.staleIds) {
+      const byId = new Map(view.staleEntries.map((entry) => [entry.todo.id, entry]));
+      const active: ThreadTodo[] = [];
+      const stale = [];
+      for (const entry of unlaunchedTodos) {
+        const hit = byId.get(entry.id);
+        if (hit) stale.push(hit);
+        else active.push(entry);
+      }
+      return { active, stale };
+    }
+    return partitionThreadTodosByStaleness(
+      unlaunchedTodos,
+      view.threadStalenessByKey ?? EMPTY_STACK_STALENESS_MAP,
+      { now: Date.now(), keepActiveIds: effectiveKeepActiveIds },
+    );
+  }, [effectiveKeepActiveIds, unlaunchedTodos, view.staleEntries, view.staleIds, view.threadStalenessByKey]);
+
+  const handleTidyAllStale = useCallback(async () => {
+    if (staleEntries.length === 0) return;
+    setStaleBusy(true);
+    setStaleError(undefined);
+    try {
+      const batchItems = staleEntries.map(({ todo: staleTodo, assessment }) => ({
+        id: staleTodo.id,
+        status: assessment.suggestedResolution,
+        allowOpenItems: true,
+      }));
+      if (view.resolveBatch) {
+        const result = await view.resolveBatch(batchItems);
+        if (result.failed?.length) {
+          setStaleError(result.failed[0]!.error);
+        }
+      } else {
+        for (const item of batchItems) {
+          const target = staleEntries.find((entry) => entry.todo.id === item.id)?.todo;
+          if (target) await view.resolve(target, item.status, undefined, { allowOpenItems: true });
+        }
+      }
+    } catch (error) {
+      setStaleError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStaleBusy(false);
+    }
+  }, [staleEntries, view]);
   const [flight, setFlight] = useState<LaunchFlight>();
   const [risingId, setRisingId] = useState<string>();
   const sectionRef = useRef<HTMLElement>(null);
@@ -216,7 +281,7 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
     return () => animation.cancel();
   }, [flight]);
 
-  if (!todo && !notice && launches.length === 0) return null;
+  if (!todo && !notice && launches.length === 0 && staleEntries.length === 0) return null;
 
   const showNotice = (next: ResolvedNotice): void => {
     clearTimeout(noticeTimerRef.current);
@@ -359,6 +424,20 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
           ) : null}
         </button>
         {tray}
+      {staleEntries.length > 0 ? (
+        <div className="thread-todo-stack__stale">
+          <StaleTodosTray
+            entries={staleEntries}
+            busy={staleBusy}
+            error={staleError}
+            testId="thread-stack-stale-tray"
+            onTidyAll={() => void handleTidyAllStale()}
+            onMarkDone={(target) => resolve(target, "done", undefined, { allowOpenItems: true })}
+            onDismiss={(target) => resolve(target, "dismissed")}
+            onKeepActive={(target) => markKeepActive(target)}
+          />
+        </div>
+      ) : null}
       </section>
     );
   }
@@ -424,6 +503,20 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
         </div>
       ) : null}
       {tray}
+      {staleEntries.length > 0 ? (
+        <div className="thread-todo-stack__stale">
+          <StaleTodosTray
+            entries={staleEntries}
+            busy={staleBusy}
+            error={staleError}
+            testId="thread-stack-stale-tray"
+            onTidyAll={() => void handleTidyAllStale()}
+            onMarkDone={(target) => resolve(target, "done", undefined, { allowOpenItems: true })}
+            onDismiss={(target) => resolve(target, "dismissed")}
+            onKeepActive={(target) => markKeepActive(target)}
+          />
+        </div>
+      ) : null}
       {flight ? (
         <div ref={ghostRef} className="thread-todo-stack__flight" aria-hidden="true">
           <span className="thread-todo-stack__flight-title">{flight.title}</span>

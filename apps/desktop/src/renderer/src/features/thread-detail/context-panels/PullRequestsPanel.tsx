@@ -16,6 +16,7 @@ import {
   shouldShowDetachPullRequestWarning,
 } from "../../pr-status/DetachPullRequestWarning";
 import { PrChip } from "../../pr-status/PrChip";
+import { useThreadPullRequestMerge } from "../../pr-status/pull-request-merge-context";
 import { openExternalUrl } from "../../../lib/open-external-url";
 import { PullRequestWatchList } from "../../pr-watches/PullRequestWatchList";
 import { describePrHandsOff, ThreadForgeAutomationContext } from "../../forge-automation/thread-hands-off";
@@ -39,6 +40,8 @@ type PullRequestsPanelProps = {
   /** With `prKey`, switches Auto-fix for that one PR and leaves the thread's. */
   onSetThreadPrAutoDispatch?: (enabled: boolean, prKey?: string) => Promise<void>;
   thread: NavigationThreadSummary;
+  /** Holds an unpinned rail open while a chip's card, outside it, is open. */
+  onPrCardOpenChange?: (open: boolean) => void;
 };
 
 type WatchHistoryState = {
@@ -91,6 +94,8 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
   // The chip reads what the sidebar's chip reads, a peer owner's CI marks
   // included, so one PR wears one eye in both places.
   const chipWatches = useThreadPrWatches(props.thread);
+  // Its card merges as the sidebar row's does.
+  const merge = useThreadPullRequestMerge(props.thread);
   const canReadHistory = (localWatches !== undefined || peerManaged)
     && Boolean(props.desktopApi?.manageThreadPrWatches);
   const ownerTarget = props.thread.federation?.ref.target;
@@ -239,6 +244,10 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                     statusOverride={held ? describeStackAutomationBlock(held, " · ") : undefined}
                     watch={chipWatch}
                     onDetach={requestDetachPr}
+                    cardActions
+                    cardPlacement="inline"
+                    merge={merge}
+                    onCardOpenChange={props.onPrCardOpenChange}
                   />
                   {lifecycle === "merged" ? (
                     <RailStatusChip tone="merged">Merged</RailStatusChip>

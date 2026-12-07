@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { Profiler } from "react";
+import { Profiler, type ReactNode } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-rendering-options";
@@ -781,7 +781,7 @@ describe("ThreadMarkdown", () => {
 
     expect(screen.getByRole("link", { name: fileName })).toHaveAttribute(
       "data-tooltip",
-      `Preview /repo/PwrAgent/${fileName} (Alt+Click to open in Zed)`
+      `Preview ${fileName} (Alt+Click to open in Zed)`
     );
     expect(document.querySelector(".thread-markdown__editor-link")).toBeNull();
 
@@ -1725,6 +1725,9 @@ describe("ThreadMarkdown", () => {
     const footnoteRef = container.querySelector("a[data-footnote-ref]");
     expect(footnoteRef?.getAttribute("id")).toBe("user-content-fnref-1");
     expect(footnoteRef?.getAttribute("href")).toBe("#user-content-fn-1");
+    const label = container.querySelector("section[data-footnotes] h2[id]");
+    expect(label).toBeInTheDocument();
+    expect(footnoteRef).toHaveAttribute("aria-describedby", label?.id);
   });
 
   it("preserves Windows drive-letter links and materialized images alongside embedded HTML", () => {
@@ -2609,6 +2612,22 @@ describe("ThreadMarkdown", () => {
     },
   );
 
+  it("keeps an earlier HTML heading out of a later message's footnote description", () => {
+    const { container } = render(
+      <>
+        <ThreadMarkdown text={'<h2 id="footnote-label">Unrelated heading</h2>'} />
+        <ThreadMarkdown text={"A claim[^1].\n\n[^1]: Footnote body."} />
+      </>,
+    );
+    expect(screen.getByRole("heading", { name: "Unrelated heading" }))
+      .toHaveAttribute("id", "user-content-footnote-label");
+
+    const reference = container.querySelector("a[data-footnote-ref]");
+    const label = container.querySelector("section[data-footnotes] h2[id]");
+    expect(reference).toHaveAccessibleDescription("Footnotes");
+    expect(document.getElementById(reference?.getAttribute("aria-describedby") ?? "")).toBe(label);
+  });
+
   it("renders GFM footnotes with working same-document links and scrolls inside the current root", () => {
     const scrollIntoView = vi.fn();
     const originalScrollIntoView = Object.getOwnPropertyDescriptor(
@@ -2631,7 +2650,7 @@ describe("ThreadMarkdown", () => {
       const { container } = render(
         <div>
           <div data-testid="message-one">
-            <ThreadMarkdown text={markdown} />
+            <ThreadMarkdown allowHtml={false} text={markdown} />
           </div>
           <div data-testid="message-two">
             <ThreadMarkdown text={markdown} />
@@ -2644,14 +2663,22 @@ describe("ThreadMarkdown", () => {
       expect(refLink).not.toBeNull();
       expect(refLink).toHaveAttribute("href", "#user-content-fn-1");
       expect(refLink).toHaveAttribute("id", "user-content-fnref-1");
-      expect(refLink).toHaveAttribute("aria-describedby", "footnote-label");
       expect(refLink).not.toHaveAttribute("target");
       expect(refLink).not.toHaveAttribute("rel");
 
       const footnotesSection = messageTwo.querySelector("section[data-footnotes]");
       expect(footnotesSection).not.toBeNull();
-      const footnotesHeading = footnotesSection?.querySelector("h2#footnote-label.sr-only");
+      const footnotesHeading = footnotesSection?.querySelector("h2[id].sr-only");
       expect(footnotesHeading).not.toBeNull();
+      expect(refLink).toHaveAttribute("aria-describedby", footnotesHeading?.id);
+      expect(refLink).toHaveAccessibleDescription("Footnotes");
+      expect(document.getElementById(footnotesHeading!.id)).toBe(footnotesHeading);
+
+      const messageOne = screen.getByTestId("message-one");
+      const firstRef = messageOne.querySelector("a[data-footnote-ref]");
+      const firstLabel = messageOne.querySelector("section[data-footnotes] h2[id]");
+      expect(firstRef).toHaveAccessibleDescription("Footnotes");
+      expect(document.getElementById(firstRef?.getAttribute("aria-describedby") ?? "")).toBe(firstLabel);
 
       const targetItem = messageTwo.querySelector<HTMLLIElement>("li#user-content-fn-1");
       expect(targetItem).not.toBeNull();
@@ -3701,6 +3728,131 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       vi.unstubAllGlobals();
     }
   });
+
+  // Oracle: expanded work-phase, activity, and detail headers pin at the
+  // scroller's content edge (below its top padding), one 28px step apart, and a
+  // table header inside them pins under the innermost. Its top inset is the
+  // scroller's padding plus one step per pinned header, or 0 with none pinned.
+  // Measured in Chromium with app.css: the group pins at 12px, the activity at
+  // 40px, so a table inset of 2 × 28 = 56px sat 12px inside the activity band.
+  // A warning activity pins neither its own header nor its detail rows.
+  type PinNode = { kind: "group" | "activity" | "warning" | "detail"; expanded: boolean };
+  const pinNestings: Array<{ name: string; path: PinNode[]; pinned: number }> = [
+    { name: "no transcript headers", path: [], pinned: 0 },
+    { name: "an expanded work phase", path: [{ kind: "group", expanded: true }], pinned: 1 },
+    {
+      name: "a work phase and an activity",
+      path: [{ kind: "group", expanded: true }, { kind: "activity", expanded: true }],
+      pinned: 2,
+    },
+    {
+      name: "a work phase, an activity, and a detail",
+      path: [
+        { kind: "group", expanded: true },
+        { kind: "activity", expanded: true },
+        { kind: "detail", expanded: true },
+      ],
+      pinned: 3,
+    },
+    {
+      name: "a collapsed activity",
+      path: [{ kind: "activity", expanded: false }],
+      pinned: 0,
+    },
+    {
+      name: "a detail inside a warning activity",
+      path: [{ kind: "warning", expanded: true }, { kind: "detail", expanded: true }],
+      pinned: 0,
+    },
+  ];
+
+  it.each(pinNestings)(
+    "pins a table header under the innermost pinned transcript header: $name",
+    ({ path, pinned }) => {
+      const scrollerPaddingTop = 12;
+      vi.stubGlobal("CSS", {
+        supports: (property: string, value?: string) =>
+          (property === "animation-timeline" && value === "view()")
+          || (property === "view-timeline-name" && value === "--table-sticky-y")
+          || (property === "animation-range" && value === "exit-crossing 0px exit-crossing 1px"),
+      });
+      const callbacks: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          private readonly record: { callback: ResizeObserverCallback; targets: Set<Element> };
+          constructor(callback: ResizeObserverCallback) {
+            this.record = { callback, targets: new Set<Element>() };
+            callbacks.push(this.record);
+          }
+          observe(target: Element) {
+            this.record.targets.add(target);
+          }
+          unobserve(target: Element) {
+            this.record.targets.delete(target);
+          }
+          disconnect() {
+            this.record.targets.clear();
+          }
+        },
+      );
+
+      try {
+        const className = (node: PinNode) =>
+          node.kind === "group"
+            ? "transcript-work-phase-group"
+            : node.kind === "detail"
+              ? "transcript-activity__detail"
+              : node.kind === "warning"
+                ? "transcript-activity transcript-activity--warning"
+                : "transcript-activity";
+        const tree = path.reduceRight<ReactNode>(
+          (child, node) => (
+            <div className={className(node)} data-expanded={node.expanded ? "true" : "false"}>
+              {child}
+            </div>
+          ),
+          <ThreadMarkdown text={comparisonMatrixMarkdown} />,
+        );
+        const { container } = render(
+          <div
+            className="transcript-list__items"
+            style={{ overflowY: "auto", height: "400px", paddingTop: `${scrollerPaddingTop}px` }}
+          >
+            <div className="transcript-list__content">{tree}</div>
+          </div>,
+        );
+
+        const ancestor = container.querySelector<HTMLDivElement>(".transcript-list__items")!;
+        const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+        const table = container.querySelector<HTMLTableElement>(".thread-markdown__table")!;
+        const thead = table.querySelector("thead")!;
+        const tableTop = 60;
+        ancestor.getBoundingClientRect = () =>
+          ({ top: 100, bottom: 500, left: 0, right: 800, width: 800, height: 400, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+        wrap.getBoundingClientRect = () =>
+          ({ top: tableTop - 1, bottom: tableTop + 521, left: 0, right: 800, width: 800, height: 522, x: 0, y: tableTop - 1, toJSON: () => ({}) }) as DOMRect;
+        table.getBoundingClientRect = () =>
+          ({ top: tableTop, bottom: tableTop + 520, left: 0, right: 800, width: 800, height: 520, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+        thead.getBoundingClientRect = () =>
+          ({ top: tableTop, bottom: tableTop + 40, left: 0, right: 800, width: 800, height: 40, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+
+        const stickyObserver = callbacks.find((entry) => entry.targets.has(wrap));
+        expect(stickyObserver).toBeDefined();
+        act(() => {
+          stickyObserver!.callback(
+            [{ target: wrap } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        });
+
+        const expectedInset = pinned > 0 ? scrollerPaddingTop + pinned * 28 : 0;
+        expect(wrap.style.getPropertyValue("--table-sticky-top-inset")).toBe(`${expectedInset}px`);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("handles IntersectionObserver exit+enter batches without W->R thrash, non-scrollable ancestors, tHead removal, and work-phase inset changes", () => {
     const ioRecords: Array<{ callback: IntersectionObserverCallback; targets: Set<Element> }> = [];

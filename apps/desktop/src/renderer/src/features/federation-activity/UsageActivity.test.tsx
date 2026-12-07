@@ -11,6 +11,7 @@ import type { ReadFederationActivityResponse } from "@pwragent/shared/contracts/
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import { UsageActivity } from "./UsageActivity";
 import { usageFixture } from "./usage-activity-fixture";
+import * as usagePresentation from "./usage-activity-presentation";
 import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS } from "./usage-activity-presentation";
 import { chooseSelectOption, selectListbox, selectOptionLabels } from "../../test/select";
 
@@ -1379,4 +1380,98 @@ it("reads 90 days in pieces every owner accepts and counts turns older than 31 d
   expect(Math.max(...windows.map((window) => window.to))).toBe(now);
   expect(screen.queryByText(/could not be read/)).not.toBeInTheDocument();
   expect(screen.getByRole("region", { name: "Usage overview" })).toHaveTextContent("2 threads · 2 turns");
+});
+
+it("coalesces resize pointermove drags through requestAnimationFrame without re-running strip aggregations", async () => {
+  const now = new Date(2026, 8, 28, 12).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  window.localStorage.removeItem("pwragent.usageActivity.layout");
+  const parentRow = {
+    ...usageFixture({ threadId: "parent", usageLineId: "parent-1", model: "gpt-6", createdAt: now - 2 * HOUR, startedAt: now - 2 * HOUR, completedAt: now - HOUR, totalCostMicros: 1_000_000 }),
+    title: "Parent thread",
+  };
+  const helperRow = {
+    ...usageFixture({ threadId: "helper", parentThreadId: "parent", usageLineId: "helper-1", model: "helper-only-model", createdAt: now - 2 * HOUR, startedAt: now - 2 * HOUR, completedAt: now - HOUR, totalCostMicros: 200_000 }),
+    title: "Helper thread",
+  };
+  const readUsageActivity = vi.fn(async () => ({
+    rows: [parentRow, helperRow],
+    readAt: now,
+    rateLimits: [],
+    truncated: false,
+  }));
+  const stripSpy = vi.spyOn(usagePresentation, "usageSpendStrip");
+  render(<UsageActivity desktopApi={{ readUsageActivity }} />);
+  const parentButton = await screen.findByRole("button", { name: "Inspect Parent thread" });
+  expect(parentButton).toHaveTextContent("gpt-6");
+  expect(parentButton).not.toHaveTextContent("helper-only-model");
+  expect(parentButton).toHaveTextContent("1 helper");
+
+  const stripsAfterLoad = stripSpy.mock.calls.length;
+  expect(stripsAfterLoad).toBe(1);
+
+  // Typing in search or changing sort reuses memoized group presentation.
+  fireEvent.change(screen.getByPlaceholderText("Find a thread…"), { target: { value: "Parent" } });
+  expect(stripSpy).toHaveBeenCalledTimes(stripsAfterLoad);
+
+  const pendingFrames = new Map<number, FrameRequestCallback>();
+  let nextFrameId = 1;
+  const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+    const id = nextFrameId++;
+    pendingFrames.set(id, cb);
+    return id;
+  });
+  const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+    pendingFrames.delete(id);
+  });
+
+  const grip = screen.getByRole("separator", { name: "Resize thread list" });
+  const results = document.querySelector(".usage-results") as HTMLElement;
+  vi.spyOn(results, "getBoundingClientRect").mockReturnValue({
+    height: 300, width: 800, top: 0, left: 0, bottom: 300, right: 800, x: 0, y: 0, toJSON: () => ({}),
+  });
+
+  fireEvent.pointerDown(grip, { clientY: 400, pointerId: 1 });
+  // Emit 10 rapid pointermove events within a single animation frame.
+  for (let i = 1; i <= 10; i += 1) {
+    fireEvent.pointerMove(grip, { clientY: 400 + i * 5, pointerId: 1 });
+  }
+  expect(rafSpy).toHaveBeenCalledTimes(1);
+  expect(stripSpy).toHaveBeenCalledTimes(stripsAfterLoad);
+
+  // Flush the single animation frame: DOM updates to the latest position without recomputing strips.
+  const [[, frameCallback]] = [...pendingFrames.entries()];
+  pendingFrames.clear();
+  act(() => { frameCallback(16); });
+  expect(results).toHaveStyle({ height: "350px" });
+  expect(grip).toHaveAttribute("aria-valuenow", "350");
+  expect(stripSpy).toHaveBeenCalledTimes(stripsAfterLoad);
+
+  // Move again and release before the next frame fires: pending rAF is cancelled and final height persisted.
+  fireEvent.pointerMove(grip, { clientY: 480, pointerId: 1 });
+  expect(rafSpy).toHaveBeenCalledTimes(2);
+  fireEvent.pointerUp(grip, { clientY: 480, pointerId: 1 });
+  expect(cafSpy).toHaveBeenCalledTimes(1);
+  expect(results).toHaveStyle({ height: "380px" });
+  expect(JSON.parse(window.localStorage.getItem("pwragent.usageActivity.layout") ?? "{}")).toEqual({ resultsHeight: 380 });
+  expect(stripSpy).toHaveBeenCalledTimes(stripsAfterLoad);
+
+  // Drag away from the committed height (380px), paint an intermediate frame, then return to 380px and release
+  // before the next frame runs: DOM height and aria-valuenow must still flush back to 380px even when React bails out.
+  vi.spyOn(results, "getBoundingClientRect").mockReturnValue({
+    height: 380, width: 800, top: 0, left: 0, bottom: 380, right: 800, x: 0, y: 0, toJSON: () => ({}),
+  });
+  fireEvent.pointerDown(grip, { clientY: 480, pointerId: 2 });
+  fireEvent.pointerMove(grip, { clientY: 540, pointerId: 2 });
+  const [[, midFrame]] = [...pendingFrames.entries()];
+  pendingFrames.clear();
+  act(() => { midFrame(32); });
+  expect(results).toHaveStyle({ height: "440px" });
+  expect(grip).toHaveAttribute("aria-valuenow", "440");
+
+  fireEvent.pointerMove(grip, { clientY: 480, pointerId: 2 });
+  fireEvent.pointerUp(grip, { clientY: 480, pointerId: 2 });
+  expect(results).toHaveStyle({ height: "380px" });
+  expect(grip).toHaveAttribute("aria-valuenow", "380");
+  expect(JSON.parse(window.localStorage.getItem("pwragent.usageActivity.layout") ?? "{}")).toEqual({ resultsHeight: 380 });
 });

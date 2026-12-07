@@ -157,6 +157,12 @@ describe("ThreadRow chip flow", () => {
     return screen.getByRole("group", { name: /^Pull requests for/ });
   }
 
+  /** The list rows' chip labels, prefix span included. */
+  function listChipLabels(list: HTMLElement): string[] {
+    return [...list.querySelectorAll(".pr-rollup-popover__chip .pr-chip__label")]
+      .map((label) => label.textContent ?? "");
+  }
+
   function renderRow(
     overrides: Partial<React.ComponentProps<typeof ThreadRow>> = {},
   ) {
@@ -1115,6 +1121,127 @@ describe("ThreadRow chip flow", () => {
     expect(hasLocalBranch()).toBe(true);
   });
 
+  it("shows upstream base drift on an upstream PR in a 3-remote checkout without leaking onto origin PRs", () => {
+    renderRow({
+      thread: {
+        ...baseThread,
+        gitBranch: "ci/memory-budget-gate",
+        observedGitBranch: "ci/memory-budget-gate",
+        primaryGitRepository: "github.com/pwrdrvr/PwrDisk",
+        gitOriginUrl: "git@github.com:pwrdrvr/PwrDisk.git",
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseRepository: "github.com/tobi/disktree",
+          baseBehindCommitCount: 0,
+          baseAheadCommitCount: 1,
+          isBehindBase: false,
+        },
+        prs: [
+          {
+            provider: "github.com",
+            number: 144,
+            org: "tobi",
+            repo: "disktree",
+            sourceRepository: { provider: "github.com", org: "huntharo", repo: "disktree" },
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/tobi/disktree/pull/144",
+          },
+          {
+            provider: "github.com",
+            number: 200,
+            org: "pwrdrvr",
+            repo: "PwrDisk",
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/pwrdrvr/PwrDisk/pull/200",
+          },
+        ],
+      },
+    });
+    const localBranch = (): Element | undefined =>
+      [...screen.getByRole("tooltip").querySelectorAll(".pr-status-card__section")]
+        .find((section) => section.textContent?.startsWith("Local branch"));
+
+    const list = openPrList();
+    const upstreamPr = within(list).getByRole("button", { name: /Open tobi\/disktree#144/ });
+    fireEvent.focus(upstreamPr);
+    expect(localBranch()).toHaveTextContent("Behind upstream/main0 commitsAhead of upstream/main1 commit");
+    fireEvent.blur(upstreamPr);
+
+    fireEvent.focus(within(list).getByRole("button", { name: /Open pwrdrvr\/PwrDisk#200/ }));
+    expect(localBranch()).toBeUndefined();
+  });
+
+  it("does not leak baseRepository drift onto an unrelated PR when primaryRepositoryKey is undefined", () => {
+    renderRow({
+      thread: {
+        ...baseThread,
+        gitBranch: "ci/memory-budget-gate",
+        observedGitBranch: "ci/memory-budget-gate",
+        primaryGitRepository: undefined,
+        gitOriginUrl: undefined,
+        gitWorkingState: {
+          dirtyFiles: 0,
+          dirtyAdditions: 0,
+          dirtyDeletions: 0,
+          untrackedFiles: 0,
+          unpushedCommits: 0,
+          baseBranch: "upstream/main",
+          baseRepository: "github.com/tobi/disktree",
+          baseBehindCommitCount: 0,
+          baseAheadCommitCount: 1,
+          isBehindBase: false,
+        },
+        prs: [
+          {
+            provider: "github.com",
+            number: 999,
+            org: "elsewhere",
+            repo: "other",
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/elsewhere/other/pull/999",
+          },
+          {
+            provider: "github.com",
+            number: 144,
+            org: "tobi",
+            repo: "disktree",
+            state: "passing",
+            lifecycleState: "open",
+            headRefName: "ci/memory-budget-gate",
+            baseRefName: "main",
+            url: "https://github.com/tobi/disktree/pull/144",
+          },
+        ],
+      },
+    });
+    const localBranch = (): Element | undefined =>
+      [...screen.getByRole("tooltip").querySelectorAll(".pr-status-card__section")]
+        .find((section) => section.textContent?.startsWith("Local branch"));
+
+    const list = openPrList();
+    const unrelatedPr = within(list).getByRole("button", { name: /Open elsewhere\/other#999/ });
+    fireEvent.focus(unrelatedPr);
+    expect(localBranch()).toBeUndefined();
+    fireEvent.blur(unrelatedPr);
+
+    fireEvent.focus(within(list).getByRole("button", { name: /Open tobi\/disktree#144/ }));
+    expect(localBranch()).toHaveTextContent("Behind upstream/main0 commitsAhead of upstream/main1 commit");
+  });
+
   it("marks Agent threads and explains their messaging role", () => {
     const { container } = renderRow({
       thread: {
@@ -1243,8 +1370,9 @@ describe("ThreadRow chip flow", () => {
     });
 
     const list = openPrList();
-    expect(within(list).getByText("#3160")).toBeInTheDocument();
-    expect(within(list).getByText("pwrdrvr/PwrDisk#39")).toBeInTheDocument();
+    // Each row's chip draws the `org/repo` prefix as its own span, as the
+    // sidebar chip does, so read the whole label.
+    expect(listChipLabels(list)).toEqual(expect.arrayContaining(["#3160", "pwrdrvr/PwrDisk#39"]));
     const hasLocalBranch = (): boolean =>
       [...screen.getByRole("tooltip").querySelectorAll(".pr-status-card__section-title")]
         .some((title) => title.textContent === "Local branch");
@@ -1327,8 +1455,7 @@ describe("ThreadRow chip flow", () => {
     });
 
     const list = openPrList();
-    expect(within(list).getByText("#42")).toBeInTheDocument();
-    expect(within(list).getByText("pwrdrvr/PwrAgent#1024")).toBeInTheDocument();
+    expect(listChipLabels(list)).toEqual(expect.arrayContaining(["#42", "pwrdrvr/PwrAgent#1024"]));
   });
 
   it("dismisses the PR tooltip on window blur (cmd-tab away leaves no mouseleave)", () => {

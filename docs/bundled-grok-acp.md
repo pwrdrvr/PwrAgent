@@ -45,6 +45,68 @@ Official Grok Build (`1.0.70+`, verified on `1.0.92`) natively supports:
   `session/close` and reloads it on the target slot via `session/load` (queued
   until active turns settle).
 
+### Grok 1.0.104 notification coverage
+
+A disposable stdio session ran `sleep 4; exit 7` as a background command.
+The prompt returned before the command exited. The driver then closed and
+reloaded the same session. Grok used three
+different JSON-RPC routes for task starts, completions and replay. Its ACP
+handshake also advertised session list, resume, close and load, image and
+embedded-context prompts, and HTTP and SSE MCP servers. The run exercised standard
+`session/new`, `session/prompt`, `session/close` and `session/load`.
+
+| Wire method | What PwrAgent uses |
+| --- | --- |
+| `session/update` | Standard ACP messages, thoughts, tool calls, command advertisements and session metadata. Repository skill paths and descriptions come from Grok's command metadata. |
+| `_x.ai/session_notification` | Live Grok session events including model selection, session summaries, folder trust changes, background task sets and turn completion. A terminal-only task set releases a waiting session transfer. |
+| `_x.ai/task_backgrounded`, `_x.ai/task_completed` | One activity per session and task ID. The completion carries `task_snapshot`, including the exit code, signal or explicit kill. The activity keeps its launching turn when another turn is active. |
+| `_x.ai/session/update` | Grok replays task and turn events through this envelope on `session/load`. Its `_meta.isReplay` and `agentTimestampMs` distinguish history from live delivery and preserve provider times. |
+| `initialize`, `_x.ai/models/update` | Reads the initial model menu from Grok’s `_meta.modelState`. A subsequent push replaces the backend menu, including an explicit empty menu. A session's own model changes arrive separately. Identical menus produce no additional catalog write. |
+| `_x.ai/mcp/server_status` | Routes each server's startup state and failure reason to the owning app thread. During creation, the latest state per server waits for Grok's session ID to bind to that thread. |
+| `_x.ai/folder_trust/request`, `$/cancel_request` | The client advertises interactive folder trust, binds the request to the workspace and thread, and answers or withdraws the operator prompt. |
+
+The local capture is
+`apps/desktop/.local/protocol-captures/grok-skill-picker/wire-tasks-load.jsonl`.
+The checked-in transport regressions use the same envelopes with fixture IDs.
+
+### Native turns in Grok 1.0.104
+
+A running native prompt on the parent session owns its own PwrAgent turn. The
+owner uses the same ID for admission, streamed items, usage, cancellation and
+completion. The launching operator turn keeps its PwrAgent ID and settles on
+its own `session/prompt` reply. Grok's queue entries never enter PwrAgent's
+outgoing queue.
+
+| Capture | Observed wire order |
+| --- | --- |
+| Background command | The original prompt replied after launching `sleep 8`. Grok announced a running `task-completed-<task_id>`, then reported `task_completed` with `will_wake: true`. The earlier exit-7 capture delivered the result before the running announcement. |
+| Native schedule | `scheduler_create` produced `scheduled_task_fired` on the parent. The scheduled child ran under a different session ID. The parent prompt replied, the child completed, and the parent received `subagent_finished` with `will_wake: true`. The subsequent parent queue snapshot identified `subagent-completed-<subagent_id>`. |
+| Interjection | During a background wake, `_x.ai/interject` returned `status: queued`. Grok streamed the requested addition under the running wake's prompt ID. |
+| Cancellation | Sending `session/cancel` after the wake's running announcement produced `turn_completed` with the same `prompt_id` and `stop_reason: cancelled`. |
+
+For both completed wakes, standard chunks carried the parent prompt ID in
+`_meta.promptId`. The signed `response_completed` reported model-call usage.
+The vendor `turn_completed` supplied the turn total and `prompt_id`. No
+second client prompt request was outstanding. A scheduler fire or a
+`will_wake` result alone does not start an owner turn.
+
+On `session/load`, Grok included a hidden synthetic user reminder and replayed
+folded assistant chunks with the original prompt identity. That history
+restores the answer without admitting another turn or recording more usage.
+The two sanitized wire projections retain the observed ordering and relevant
+fields in `apps/desktop/src/main/__tests__/fixtures/grok-native-wakes/`.
+The raw recordings from the official CLI are under the ignored
+`apps/desktop/.local/protocol-captures/grok-owner-wake/` directory in the
+capture worktree.
+
+The ACP session metadata budget is two SQLite commits per completed wake
+(24,720 observed WAL bytes) and three when the connection drops mid-wake
+(37,080 bytes). Ten completed wakes per day at that measured cost produce
+about 0.25 MB of WAL. Repeated chunks add no commits. The separate budget for
+a viewed wake includes the owner lifecycle, the flushed usage ledger and the
+persisted transcript usage activity. It measures six commits and 148,320 WAL
+bytes for one wake, or about 1.48 MB for ten such wakes per day.
+
 ### Shell execution and worktree PATH
 
 PwrAgent leaves ACP client terminal support off for Grok so its native shell

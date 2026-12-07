@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -881,7 +881,7 @@ describe("ThreadMaintenanceService.apply", () => {
     expect(vi.mocked(deps.archiveFamily).mock.calls[1]![1]).toEqual({ preserveWorktrees: false, snapshotLimitBytes: 1_100 });
   });
 
-  it("moves only a still-orphaned, managed checkout to the Trash and keeps unselected ones", async () => {
+  it("moves a reviewed orphan once for a duplicate selection and keeps unselected checkouts", async () => {
     const root = await tempRoot();
     const makeOrphan = async (name: string) => {
       const checkout = path.join(root, "worktrees", name, "kiln");
@@ -900,16 +900,54 @@ describe("ThreadMaintenanceService.apply", () => {
     });
     const scan = await service.scan();
     expect(scan.checkouts.items.find((item) => item.worktreePath === selected)?.space?.allocatedBytes).toBe(1234);
+    const readSelectedPath = vi.fn(() => selected);
+    const selection = { get worktreePath() { return readSelectedPath(); } };
     const run = await service.apply({
       scanId: scan.scanId, archive: [], removeCheckouts: [],
-      trashCheckouts: [{ worktreePath: selected }], removeEmptyFolders: false,
+      trashCheckouts: [selection, selection], removeEmptyFolders: false,
     });
+    // Each selection is read for its progress row and dispatch, independently of inventory size.
+    expect(readSelectedPath.mock.calls.length).toBeLessThanOrEqual(4);
     expect(deps.trashItem).toHaveBeenCalledWith(selected);
+    expect(deps.trashItem).toHaveBeenCalledTimes(1);
     expect(run.steps.find((step) => step.step === "checkouts")).toEqual(expect.objectContaining({ step: "checkouts", done: 1 }));
     expect(run.steps.find((step) => step.step === "checkouts")?.allocatedBytesRemoved).toBeUndefined();
-    expect(run.items).toEqual([expect.objectContaining({ action: "trashCheckout", status: "done", path: selected })]);
+    expect(run.items).toEqual([
+      expect.objectContaining({ action: "trashCheckout", status: "done", path: selected }),
+      expect.objectContaining({ action: "trashCheckout", status: "kept", path: selected, reason: "Duplicate selection" }),
+    ]);
     expect(run.items![0]!.allocatedBytesRemoved).toBeUndefined();
-    expect(run.problems).toEqual([expect.objectContaining({ kind: "kept", path: unselected, reason: "Repository no longer exists" })]);
+    expect(run.problems).toEqual([
+      expect.objectContaining({ kind: "kept", path: selected, reason: "Duplicate selection" }),
+      expect.objectContaining({ kind: "kept", path: unselected, reason: "Repository no longer exists" }),
+    ]);
+  });
+
+  it.each(["replace directory", "change repository", "change registration"])("requires a new orphan review after %s", async (change) => {
+    const root = await tempRoot();
+    const checkout = path.join(root, "worktrees", "one", "project");
+    const marker = path.join(checkout, ".git");
+    const pointer = (name: string, registration = "project") => `gitdir: ${path.join(root, name, ".git", "worktrees", registration)}\n`;
+    await mkdir(checkout, { recursive: true });
+    await writeFile(marker, pointer("gone"));
+    const { service, deps } = harness([], {
+      auditArchivedCheckouts: async () => ({
+        candidates: [{ backend: "codex", threadId: "one", worktreePath: checkout }], kept: {}, emptyFolders: 0,
+      }),
+    });
+    const scan = await service.scan();
+    expect(scan.checkouts.items[0]?.kind).toBe("repositoryGone");
+    if (change === "replace directory") {
+      await rename(checkout, path.join(root, "original"));
+      await mkdir(checkout);
+      await writeFile(marker, pointer("gone"));
+    } else {
+      await writeFile(marker, change === "change repository" ? pointer("also-gone") : pointer("gone", "other-registration"));
+    }
+    const run = await service.apply({ scanId: scan.scanId, archive: [], removeCheckouts: [],
+      trashCheckouts: [{ worktreePath: checkout }], removeEmptyFolders: false });
+    expect(deps.trashItem).not.toHaveBeenCalled();
+    expect(run.items).toEqual([expect.objectContaining({ status: "kept", path: checkout })]);
   });
 
   it("reports checkouts a stop skipped as kept instead of dropping them", async () => {
@@ -1032,6 +1070,9 @@ describe("hibernate idle checkouts", () => {
         await new Promise<void>((resolve) => { release = resolve; });
         return true;
       } }) });
+    // Count item arrays prepared for publication while the IPC timer coalesces revisions.
+    const publisher = service as unknown as { publish(snapshot: Pick<ThreadMaintenanceRun, "items">): void };
+    const publications = vi.spyOn(publisher, "publish");
     try {
       const scan = await service.scan({ steps: ["hibernate"] });
       const run = service.start({ scanId: scan.scanId, archive: [], removeCheckouts: [], trashCheckouts: [], removeEmptyFolders: false,
@@ -1045,6 +1086,9 @@ describe("hibernate idle checkouts", () => {
       expect(published[1]?.items?.[0]?.stage).toBe("removing");
       release();
       await run.done;
+      const itemArrays = publications.mock.calls.map(([snapshot]) => snapshot.items).filter(Boolean);
+      expect(new Set(itemArrays).size).toBe(1);
+      expect(published[1]?.items?.[0]).toMatchObject({ status: "running", stage: "removing" });
       expect(published.at(-1)?.running).toBe(false);
       expect(published.at(-1)?.items?.[0]?.status).toBe("done");
       expect(vi.getTimerCount()).toBe(0);
@@ -1308,9 +1352,77 @@ describe("scan steps and progress", () => {
     const { service } = setup();
     const progress: ScanProgressSnapshot[] = [];
     await service.scan({ steps: ["threads", "checkouts"] }, { onProgress: (next) => progress.push(next) });
-    expect(progress[0]).toEqual({ steps: ["threads", "checkouts"], step: "threads", stage: "listing", processed: 0, total: 0, inFlight: [] });
+    expect(progress[0]).toEqual({ steps: ["threads", "checkouts"], step: "threads", stage: "listing", processed: 0, total: 0, inFlight: [],
+      laneCount: 6, lanes: [] });
     const named = new Set(progress.flatMap((item) => item.inFlight));
     expect(named).toEqual(new Set(["Thread a", "Thread b", "Thread c", "/w/x"]));
+    // Each step's items say what they are doing in their own lanes, and each
+    // step ends with every lane free.
+    const said = (step: ThreadMaintenanceScanStep) =>
+      new Set(progress.filter((item) => item.step === step).flatMap((item) => item.lanes ?? []).map((lane) => lane.detail));
+    expect(said("threads")).toContain("Finding its project");
+    expect(said("threads")).toContain("Reading Git status");
+    expect(said("checkouts")).toContain("Reading Git status");
+    for (const step of ["threads", "checkouts"] as const) {
+      expect(progress.filter((item) => item.step === step && item.stage === "checking").at(-1)!.lanes).toEqual([]);
+    }
+  });
+
+  // Model: every item in flight holds one lane from its start to its end; no
+  // two items share a lane; and what an item reports reaches only its own
+  // lane. Before lanes, the step's one detail line took whichever item spoke
+  // last, so one thread's "Finding Cargo build profiles" sat beside the
+  // titles of others.
+  it("keeps each item's report in that item's own lane", async () => {
+    const yieldTicks = async (ticks: number) => { for (let tick = 0; tick < ticks; tick++) await Promise.resolve(); };
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.record({ folders: fc.nat({ max: 3 }), ticks: fc.nat({ max: 6 }), inspectTicks: fc.nat({ max: 6 }) }), { minLength: 1, maxLength: 14 }),
+      async (specs) => {
+        // Native paths: checkout owners are matched on resolved paths, so a
+        // POSIX-only fixture path would match no owner on Windows.
+        const targets = specs.map((_, index) => path.resolve(`/w/t${index}`));
+        const targetOf = new Map(targets.map((target, index) => [`Thread t${index}`, target]));
+        const specOf = new Map(targets.map((target, index) => [target, specs[index]!]));
+        const { service } = harness(targets.map((cwd, index) => candidate(`t${index}`, { cwd })), {
+          hibernation: {
+            getPolicy: () => policy,
+            keepReason: (row) => ({ target: row.thread.linkedDirectories[0]!.worktreePath! }),
+            inspect: async (target) => { await yieldTicks(specOf.get(target)!.inspectTicks); return { files: 0, bytes: 0 }; },
+            hibernate: async () => true,
+          },
+          buildOutputs: { scan: async (roots, _signal, report) => {
+            const spec = specOf.get(roots[0]!)!;
+            for (let folder = 0; folder < spec.folders; folder++) {
+              report?.({ detail: "Finding Cargo build profiles", root: path.join(roots[0]!, `crate-${folder}`), found: 0 });
+              await yieldTicks(spec.ticks);
+            }
+            return { items: [], kept: [] };
+          }, remove: async () => ({}) },
+        });
+        const progress: ScanProgressSnapshot[] = [];
+        await service.scan({ steps: ["hibernate"] }, { onProgress: (next) => progress.push(next) });
+        const checking = progress.filter((item) => item.stage === "checking");
+        const slotOf = new Map<string, number>();
+        for (const snapshot of checking) {
+          const lanes = snapshot.lanes!;
+          expect(snapshot.laneCount).toBe(6);
+          expect(lanes.map((lane) => lane.name).sort()).toEqual([...snapshot.inFlight].sort());
+          expect(new Set(lanes.map((lane) => lane.slot)).size).toBe(lanes.length);
+          expect(lanes.every((lane) => lane.slot >= 0 && lane.slot < 6)).toBe(true);
+          for (const lane of lanes) {
+            if (lane.root) expect(lane.root.startsWith(`${targetOf.get(lane.name)}${path.sep}`)).toBe(true);
+            expect(slotOf.get(lane.name) ?? lane.slot).toBe(lane.slot);
+            slotOf.set(lane.name, lane.slot);
+          }
+          // An item's words never stand in for the step's.
+          expect(snapshot.detail).not.toBe("Finding Cargo build profiles");
+        }
+        expect(slotOf.size).toBe(targets.length);
+        expect(checking.at(-1)!.lanes).toEqual([]);
+        if (specs.some((spec) => spec.folders > 0)) {
+          expect(checking.some((snapshot) => snapshot.lanes!.some((lane) => lane.detail === "Finding Cargo build profiles"))).toBe(true);
+        }
+      }), { numRuns: 40, examples: [[[{ folders: 2, ticks: 1, inspectTicks: 0 }, { folders: 1, ticks: 0, inspectTicks: 2 }]]] });
   });
 
   it("reads every step when none are named, as the agent tool asks", async () => {

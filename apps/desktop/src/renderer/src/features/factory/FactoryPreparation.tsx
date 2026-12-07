@@ -16,9 +16,11 @@ import {
   type FactoryPrHandoffInput,
 } from "./factory-handoffs";
 import {
+  backendCanStartReview,
   factoryPrActionPrompt,
   factoryPrNextAction,
   factoryRowPrGates,
+  type FactoryBackendReviewCatalogs,
   type FactoryPrGateState,
   type FactoryPrNextAction,
   type FactoryPrState,
@@ -107,7 +109,12 @@ function defaultSkipReasonForRow(row: FactoryRow): string | undefined {
 export function preparationNextAction(
   item: Pick<PreparationItem, "gates" | "createThread" | "pr">,
   thread: { target?: FactoryThreadTarget; running?: boolean; hostLabel?: string },
-  params: { canStartThread: boolean; canStartReview: boolean; sentForHead?: FactoryPrState["sentForHead"] },
+  params: {
+    canStartThread: boolean;
+    canStartReview: boolean;
+    backendCatalogs?: FactoryBackendReviewCatalogs;
+    sentForHead?: FactoryPrState["sentForHead"];
+  },
 ): FactoryPrNextAction {
   return factoryPrNextAction({
     ...item.gates,
@@ -119,7 +126,8 @@ export function preparationNextAction(
         offline: false,
         ...(thread.hostLabel ? { hostLabel: thread.hostLabel } : {}),
         canMessage: Boolean(thread.target),
-        canStartReview: Boolean(thread.target) && params.canStartReview,
+        canStartReview: params.canStartReview
+          && backendCanStartReview(thread.target, params.backendCatalogs),
       },
     ...(params.sentForHead ? { sentForHead: params.sentForHead } : {}),
   });
@@ -228,6 +236,8 @@ export function FactoryPreparation(props: {
   submit: SubmitPreparation;
   /** PwrAgent's native review start, for PRs whose checks passed without a review. */
   startReview?: StartFactoryReview;
+  /** Loaded backend capabilities per owning instance, shared with the drawer. */
+  backendCatalogs?: FactoryBackendReviewCatalogs;
   preselected?: boolean;
   starter?: () => ReturnType<typeof factoryTaskStarter>;
   openThread?: (ref: string) => Promise<void>;
@@ -256,7 +266,12 @@ export function FactoryPreparation(props: {
         running: option ? option.running : item.targetRunning,
         hostLabel: option?.hostLabel ?? item.hostLabel,
       },
-      { canStartThread: Boolean(props.starter), canStartReview: Boolean(props.startReview), sentForHead },
+      {
+        canStartThread: Boolean(props.starter),
+        canStartReview: Boolean(props.startReview),
+        backendCatalogs: props.backendCatalogs,
+        sentForHead,
+      },
     );
   };
   const [entries, setEntries] = useState<Record<string, Entry>>(() => props.preselected
@@ -385,6 +400,7 @@ export function FactoryPreparation(props: {
             });
             return;
           }
+          if (action === "merge" || action === "mark_ready") return;
           const target = retryTarget ?? resolvedTarget;
           if (!target) throw new Error("Choose an owning thread for this pull request.");
           const result = action === "start_thread"
@@ -535,7 +551,7 @@ export function FactoryPreparation(props: {
             key, blockedReason: reason, pr, prSummary, entry, createThread, accepted, status, statusLabel, statusTone,
             threadOptions, resolvedThreadRef, resolvedHostLabel, targetLabel, next,
           }) => {
-            const checked = Boolean(entry?.selected && !accepted);
+            const checked = Boolean(entry?.selected && !reason && !accepted);
             const hasError = Boolean(entry?.error || accepted?.error);
             return (
               <div

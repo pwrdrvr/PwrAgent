@@ -1,10 +1,28 @@
 import { createHash } from "node:crypto";
+import fc from "fast-check";
 import { expect, it, vi } from "vitest";
+
+const tokenMiserLogMock = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}));
+vi.mock("../log", () => ({
+  getMainLogger: () => tokenMiserLogMock,
+}));
 import { openAIDecisionSafetyMaterial } from "@pwragent/shared/openai-decisions";
 import type { TokenMiserGateProvider } from "@pwragent/shared/contracts/settings";
 import { HELPER_MODEL_AUTOMATIC_ORDER } from "@pwragent/shared/helper-models";
 import type { BackendClient } from "../app-server/backend-registry-types";
-import { boundedCommandHelper, type CaptureEvidence } from "../token-miser/bounded-command-helper";
+import {
+  AUTOMATIC_HELPER_TIMEOUT_MS,
+  boundedCommandHelper,
+  GATE_TIMEOUT_MS,
+  TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+  type CaptureEvidence,
+} from "../token-miser/bounded-command-helper";
+import { DEFAULT_MAX_WAIT_ITERATIONS } from "../token-miser/automatic-command-reducer";
 
 const evidence: CaptureEvidence = { command: "git diff", exitCode: 0, bytes: 0, lines: 0, repeatedLines: 0,
   zeroTests: false, intent: "Check what changed", sample: "", detail: "" };
@@ -24,7 +42,7 @@ function fixture(gate: TokenMiserGateProvider, summarize: boolean) {
       async () => ({ status: "ok", object: { summary: "Footer offset changed." } }),
     ),
   };
-  const route = { origin: "codex" as const, threadId: "parent", claude, decisions: { profileId: "test", recordUsageLines: vi.fn() } };
+  const route = { origin: "codex" as const, threadId: "parent", claude, decisions: { profileId: "test", recordUsage: vi.fn() } };
   const run = (bytes: number) => boundedCommandHelper(settings, {}, undefined, route)?.enrich({ ...evidence, bytes }, new AbortController().signal);
   return { run, settings, claude, route };
 }
@@ -38,8 +56,14 @@ it("routes every capture by the named scores, independently of size and response
   try {
     for (const missed of [0, 0.699, 0.7, 1]) for (const needed of [0, 0.699, 0.7, 1]) for (const bytes of [0, 8191, 8192]) {
       miss = missed; need = needed; noise = bytes === 0 ? 0 : 1;
-      const { run, claude } = fixture("openai", true);
+      const { run, claude, route } = fixture("openai", true);
       const result = await run(bytes);
+      expect(route.decisions.recordUsage).toHaveBeenCalledWith(expect.objectContaining({
+        caller: { backend: "codex", threadId: "parent" },
+        decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID,
+        version: 1,
+        apiKey: "synthetic-openai",
+      }));
       if (miss >= 0.7) expect(result).toContain("missed its mark");
       else if (need >= 0.7) expect(result).toContain("Footer offset changed.");
       else expect(result).toBeUndefined();
@@ -333,4 +357,113 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     );
     expect(blockedPass?.action).toBe("digest");
   } finally { fetch.mockRestore(); }
+});
+
+it("gives automatic helper summarization at least a 30s budget and emits at most one warning per outcome", async () => {
+  expect(AUTOMATIC_HELPER_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000);
+  expect(DEFAULT_MAX_WAIT_ITERATIONS * 25).toBeGreaterThan(
+    GATE_TIMEOUT_MS + AUTOMATIC_HELPER_TIMEOUT_MS,
+  );
+
+  vi.useFakeTimers();
+  try {
+    // 1. A 15s helper turn must NOT time out (pre-fix 10s timeout failed here).
+    tokenMiserLogMock.warn.mockClear();
+    const slow = fixture("none", true);
+    const slowHelper = boundedCommandHelper(slow.settings, {}, undefined, slow.route)!;
+    slow.claude.generateStructuredObject.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15_000));
+      return {
+        status: "ok",
+        model: "gpt-6-luna",
+        object: { disposition: "summarize", summary: "Completed in 15s." },
+        tokenUsage: { inputTokens: 8_000, outputTokens: 120, totalTokens: 8_120 },
+      };
+    });
+    const slowPromise = slowHelper.evaluateAutomatic!(
+      { ...evidence, bytes: 20_000, providerCapBytes: 10_240, helperInput: "x".repeat(20_000) },
+      new AbortController().signal,
+    );
+    await vi.advanceTimersByTimeAsync(15_000);
+    const slowDecision = await slowPromise;
+    expect(slowDecision?.action).toBe("summarize");
+    expect(slowDecision?.summary).toBe("Summary: Completed in 15s.");
+    expect(tokenMiserLogMock.warn).not.toHaveBeenCalled();
+
+    // 2. Property over helper outcomes: warning count invariant
+    //    - ok / lifetime_abort -> 0 warnings
+    //    - timeout / non_abort_failure -> exactly 1 warning (never duplicate timeout + cancelled)
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("ok", "non_abort_failure", "timeout", "lifetime_abort"),
+        fc.integer({ min: 1, max: 25 }),
+        async (outcome, cleanupDelayMs) => {
+          tokenMiserLogMock.warn.mockClear();
+          const onUsage = vi.fn(async () => undefined);
+          const f = fixture("none", true);
+          const helper = boundedCommandHelper(f.settings, {}, onUsage, f.route)!;
+          const controller = new AbortController();
+
+          f.claude.generateStructuredObject.mockImplementationOnce(async (req) => {
+            if (outcome === "ok") {
+              return {
+                status: "ok",
+                model: "gpt-6-luna",
+                object: { disposition: "summarize", summary: "Concise summary." },
+                tokenUsage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+              };
+            }
+            if (outcome === "non_abort_failure") {
+              return { status: "failed", reason: "codex_title_turn_failed" };
+            }
+            // Simulate Codex helper turn cancellation cleanup finishing slightly after abort.
+            return await new Promise((resolve) => {
+              const finish = () => {
+                setTimeout(() => {
+                  resolve({ status: "failed", reason: "codex_helper_turn_cancelled" });
+                }, cleanupDelayMs);
+              };
+              if (req.signal?.aborted) finish();
+              else req.signal?.addEventListener("abort", finish, { once: true });
+            });
+          });
+
+          const promise = helper.evaluateAutomatic!(
+            { ...evidence, bytes: 20_000, providerCapBytes: 10_240, helperInput: "x".repeat(20_000) },
+            controller.signal,
+          );
+
+          if (outcome === "timeout") {
+            await vi.advanceTimersByTimeAsync(AUTOMATIC_HELPER_TIMEOUT_MS + 10);
+          } else if (outcome === "lifetime_abort") {
+            controller.abort();
+            await vi.advanceTimersByTimeAsync(cleanupDelayMs + 5);
+          }
+
+          const decision = await promise;
+          // Flush post-abort helper cleanup to catch duplicate logging from orphaned promise.
+          await vi.advanceTimersByTimeAsync(cleanupDelayMs + 50);
+
+          if (outcome === "ok") {
+            expect(decision?.action).toBe("summarize");
+            expect(tokenMiserLogMock.warn).toHaveBeenCalledTimes(0);
+          } else if (outcome === "lifetime_abort") {
+            expect(decision?.action).toBe("digest");
+            expect(tokenMiserLogMock.warn).toHaveBeenCalledTimes(0);
+          } else if (outcome === "timeout") {
+            expect(decision?.action).toBe("digest");
+            expect(tokenMiserLogMock.warn).toHaveBeenCalledTimes(1);
+            expect(String(tokenMiserLogMock.warn.mock.calls[0]?.[0])).toContain("timed out");
+          } else {
+            expect(decision?.action).toBe("digest");
+            expect(tokenMiserLogMock.warn).toHaveBeenCalledTimes(1);
+            expect(String(tokenMiserLogMock.warn.mock.calls[0]?.[0])).toContain("did not complete");
+          }
+        },
+      ),
+      { numRuns: 20 },
+    );
+  } finally {
+    vi.useRealTimers();
+  }
 });

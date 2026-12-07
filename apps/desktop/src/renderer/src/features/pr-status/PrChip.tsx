@@ -9,7 +9,7 @@ import {
   type MouseEvent,
 } from "react";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { CloseIcon, EyeIcon, MergeQueueIcon } from "../../icons";
+import { CloseIcon } from "../../icons";
 import {
   cardIsBesideSidebar,
   elementRect,
@@ -19,7 +19,6 @@ import {
 } from "../../lib/hover-card-bridge";
 import { TOOLTIP_HOVER_DELAY_MS, useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
 import { observeElementVisibility } from "../../lib/observe-element-visibility";
-import { statusPulseRef } from "../../lib/status-pulse";
 import type { PrChipWatch } from "../pr-watches/useThreadPrWatchIndicators";
 import { PrCardActions, type PrCardMerge } from "./PrCardActions";
 import { PrChipContextMenu } from "./PrChipContextMenu";
@@ -30,6 +29,7 @@ import {
   resolvePrChipPresentation,
   resolvePrChipQueueBadge,
 } from "./pr-chip-state";
+import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrStatusCard } from "./PrStatusCard";
 import { prNumberLabel } from "./pr-rollup";
 import { showsStackTag, stackMembershipForPr } from "../stacks/stack-pr-data";
@@ -72,17 +72,34 @@ type PrChipProps = {
    */
   hideDetachButton?: boolean;
   /**
-   * The sidebar's card: it opens beside the sidebar, the pointer can cross
-   * into it (`sidebarPrCardBridge`), and its footer offers Copy URL and
-   * Detach.
+   * The card the pointer can enter: its footer offers Copy URL, Detach with
+   * `onDetach`, and the merge control with `merge`. `sidebarPrCardBridge`
+   * keeps one such card up at a time, on any surface.
    */
   cardActions?: boolean;
   /**
-   * The card's footer can merge the PR: a local thread's sidebar card in a
-   * window that merges. Keep its identity stable for unchanged data.
+   * Where an actionable card opens. `sidebar` (the default) opens beside the
+   * sidebar, clear of its rows. `inline` opens above or below the chip, with
+   * a hover bridge across the gap: a transcript or rail chip.
+   */
+  cardPlacement?: "sidebar" | "inline";
+  /**
+   * The card's footer can merge the PR: its thread has the PR attached and
+   * the window merges. Keep its identity stable for unchanged data.
    */
   merge?: PrCardMerge;
+  /**
+   * Told when the enterable card opens and closes. A surface that hides
+   * itself once the pointer leaves it (the unpinned context rail) holds
+   * still while the pointer is on the card, which portals outside it.
+   */
+  onCardOpenChange?: (open: boolean) => void;
   stackThread?: NavigationThreadSummary;
+  /**
+   * The chip's thread, for its own menu (no `onOpenContextMenu`): that menu
+   * then offers the thread's watch actions as well as the copy items.
+   */
+  menuThread?: NavigationThreadSummary;
   showStackTag?: boolean;
   onVisibilityChange?: (visible: boolean) => void;
 };
@@ -104,17 +121,21 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     anchorTop?: number;
   }>();
   const cardActions = Boolean(props.cardActions);
-  const tooltipController = useViewportTooltip(cardActions
-    ? {
-      className: "pr-status-card",
-      placement: "beside",
-      getAnchorRect: sidebarAnchorRect,
-      interactive: {
-        onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
-        onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
-      },
-    }
-    : { className: "pr-status-card" });
+  const inlineCard = cardActions && props.cardPlacement === "inline";
+  const cardPointer = {
+    onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
+    onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
+  };
+  const tooltipController = useViewportTooltip(!cardActions
+    ? { className: "pr-status-card" }
+    : inlineCard
+      ? { className: "pr-status-card", interactive: { ...cardPointer, bridge: true } }
+      : {
+        className: "pr-status-card",
+        placement: "beside",
+        getAnchorRect: sidebarAnchorRect,
+        interactive: cardPointer,
+      });
   const hideTooltip = tooltipController.hide;
   // This chip's card, as the shared bridge knows it.
   const bridgeCardRef = useRef<BridgedHoverCard>({ hide: hideTooltip });
@@ -122,7 +143,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
   bridgeCardRef.current.getRect = () => elementRect(tooltipController.getElement());
   const updateTooltip = tooltipController.update;
   const label = prNumberLabel(pr, props.showRepoPrefix);
-  const repoPrefix = props.showRepoPrefix ? label.slice(0, label.lastIndexOf("#")) : "";
+  const repoPrefix = prChipRepoPrefix(label, props.showRepoPrefix);
   const presentation = props.statusOverride
     ? { chipState: "unknown" as const, hasFailingChecksStillRunning: false, isConflicting: false, isDraft: false }
     : resolvePrChipPresentation(pr, { withStatusPills: props.withStatusPills });
@@ -131,8 +152,9 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
   // Creating this element is not rendering it: it stays an inert object until
   // `show` hands it to the portal on hover/focus, so a sidebar full of chips
   // mounts exactly zero cards.
-  // Only a supplied menu can stop a watch; the standalone menu copies.
-  const watchStopHint = Boolean(props.onOpenContextMenu);
+  // A supplied menu, or the standalone one given the chip's thread, can stop
+  // a watch; a standalone menu without it only copies.
+  const watchStopHint = Boolean(props.onOpenContextMenu || props.menuThread);
   const onDetach = props.onDetach;
   const merge = cardActions ? props.merge : undefined;
   // The dialog returns focus to the chip, which outlives the card.
@@ -240,6 +262,8 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     merge?.thread.backend,
     merge?.thread.threadId,
     merge?.thread.federationTarget?.scope === "remote" ? merge.thread.federationTarget.instanceId : undefined,
+    // The open confirmation also captures the thread label for its result notice.
+    JSON.stringify(merge?.threadLink),
     Boolean(merge?.service),
     pr.url,
     pr.reviewState,
@@ -249,6 +273,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     pr.mergeQueue?.state,
     pr.mergeQueue?.kind,
     pr.allowedMergeMethods?.join(","),
+    pr.viewerCanMerge,
     pr.labels?.join(","),
   ].join("|");
   // A fresh build observation or a canceled watch changes the resolved wait
@@ -280,12 +305,17 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     const bridgeCard = bridgeCardRef.current;
     return () => sidebarPrCardBridge.hidden(bridgeCard);
   }, []);
+  const onCardOpenChange = props.onCardOpenChange;
+  useEffect(() => {
+    if (!cardActions || !tooltipVisible || !onCardOpenChange) return;
+    onCardOpenChange(true);
+    return () => onCardOpenChange(false);
+  }, [cardActions, tooltipVisible, onCardOpenChange]);
 
   // `resolvePrChipPresentation` owns the draft / conflict / checks-running
   // rules, including the "defer to the sibling status pills" case, so the
   // composer's Tiptap-rendered chip reaches the same classes from the same
   // reading of the PR.
-  const isDraft = presentation.isDraft;
   const queueBadge = props.statusOverride ? undefined : resolvePrChipQueueBadge(pr);
   const className = ["pr-chip", ...prChipModifierClasses(presentation)].join(" ");
 
@@ -322,7 +352,6 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
       <CloseIcon size={11} aria-hidden="true" />
     </span>
   ) : null;
-  const draftBar = isDraft ? <span className="pr-chip__draft-bar" aria-hidden="true" /> : null;
 
   const number = (
     <span
@@ -410,11 +439,12 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
       }}
       onMouseLeave={(event) => {
         // Bridge to a card the pointer can reach; one drawn over the rows
-        // closes as before, so it never blocks the next row.
+        // closes as before, so it never blocks the next row. An inline
+        // card's hover bridge fills the gap to the chip, so it is reachable.
         if (
           cardActions
           && tooltipVisible
-          && cardIsBesideSidebar(tooltipController.getElement(), event.currentTarget)
+          && (inlineCard || cardIsBesideSidebar(tooltipController.getElement(), event.currentTarget))
         ) {
           sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current);
           return;
@@ -422,36 +452,15 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
         tooltipController.hide();
       }}
     >
-      <span
-        className="pr-chip__dot"
-        aria-hidden="true"
-        ref={!props.statusOverride && presentation.hasFailingChecksStillRunning ? statusPulseRef : undefined}
+      <PrChipFace
+        label={label}
+        repoPrefix={repoPrefix}
+        pulse={!props.statusOverride && presentation.hasFailingChecksStillRunning}
+        queueBadge={queueBadge}
+        watchingCi={Boolean(props.watch?.ci)}
+        draft={presentation.isDraft}
       />
-      <span className="pr-chip__label">
-        {/* A long `org/repo` prefix ellipsizes; the number it names stays. */}
-        {repoPrefix ? <span className="pr-chip__repo">{repoPrefix}</span> : null}
-        {label.slice(repoPrefix.length)}
-      </span>
-      {queueBadge ? (
-        // The chip's name already says it in words (`prStatusLabel`).
-        <span
-          aria-hidden="true"
-          className={`pr-chip__queue pr-chip__queue--${queueBadge.state}`}
-        >
-          <MergeQueueIcon size={11} />
-          {queueBadge.state === "removed"
-            ? <CloseIcon size={9} />
-            : queueBadge.position ?? null}
-        </span>
-      ) : null}
-      {props.watch?.ci ? (
-        // Not a target: the chip is the control, and the card explains it.
-        <span className="pr-chip__watch" aria-hidden="true">
-          <EyeIcon size={12} />
-        </span>
-      ) : null}
       {separated ? null : detach}
-      {separated ? null : draftBar}
     </span>
   );
 
@@ -462,9 +471,9 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
         // any part of it is not asking about the thread.
         <span className={`${className} pr-chip--stacked`} data-hover-card-trigger="">
           {number}
-          <StackTag thread={stackThread} pr={pr} member={stack} onOpen={props.onOpen} />
+          <StackTag thread={stackThread} pr={pr} member={stack} onOpen={props.onOpen} watch={props.watch}
+            branchDrift={props.branchDrift} merge={merge} onDetach={props.onDetach} />
           {detach}
-          {draftBar}
         </span>
       ) : number}
       {tooltipController.tooltipNode}
@@ -474,6 +483,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
           pr={pr}
           onDetach={props.onDetach ? () => props.onDetach?.(pr) : undefined}
           returnFocusTo={contextMenuInvokerRef.current}
+          thread={props.menuThread}
           onClose={() => setContextMenuPosition(undefined)}
         />
       ) : null}

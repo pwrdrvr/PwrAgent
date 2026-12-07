@@ -9,20 +9,13 @@ import {
   type ComponentProps,
   type KeyboardEvent,
   type MouseEvent,
-  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { CloseIcon, EyeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
-import { TOOLTIP_HOVER_DELAY_MS, useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
-import {
-  type AimPoint,
-  POINTER_AIM_SETTLE_MS,
-  POINTER_AIM_TRAIL,
-  pointerAimsAtRect,
-} from "../../lib/pointer-aim";
+import { TOOLTIP_HOVER_DELAY_MS } from "../../lib/useViewportTooltip";
 import { statusPulseRef } from "../../lib/status-pulse";
 import { useThreadPullRequestAttachments, type PullRequestAttachmentThread } from "../../lib/useThreadPullRequestAttachments";
 import {
@@ -37,14 +30,17 @@ import { useSelectedStackDetails } from "../stacks/useSelectedStackDetails";
 import { StackHeading, StackLayerMeta, StackNode, StackTrunk } from "../stacks/StackBody";
 import { describeStackLayerHealth, groupStackRollup, knownPrStatus, stackLayerReadiness, stackMembershipForPr } from "../stacks/stack-pr-data";
 import { PrChip } from "./PrChip";
+import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrCardActions } from "./PrCardActions";
 import { PrStatusCard } from "./PrStatusCard";
 import { placeRollupPopover } from "./pr-rollup-popover-placement";
+import { usePopoverRowCard, type PopoverRowCardControls } from "./usePopoverRowCard";
 import {
   prChipModifierClasses,
   prStatusLabel,
   resolveLifecycleState,
   resolvePrChipPresentation,
+  resolvePrChipQueueBadge,
 } from "./pr-chip-state";
 import { prBranchBehindLabel, type PrBranchDrift } from "./pr-branch-drift";
 import {
@@ -213,50 +209,6 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   }>();
   const { cancelHoverDismiss, dismissAfterGrace, dismissImmediately } =
     useHoverTransitionGrace(() => close());
-  const { cancelHoverDismiss: holdCard, dismissAfterGrace: releaseCard } =
-    useHoverTransitionGrace(() => hideRowCard());
-  const leaveCard = (): void => {
-    releaseCard();
-    if (openMode === "hover") dismissAfterGrace();
-  };
-  // Where the pointer has been in the list, and a row it crossed while
-  // heading for the open card: that row takes the card only once the
-  // pointer stops or turns away.
-  const pointerTrailRef = useRef<AimPoint[]>([]);
-  const crossedRowRef = useRef<{ pr: PrSummary; row: HTMLElement } | undefined>(undefined);
-  const aimTimerRef = useRef<number | null>(null);
-  const forgetCrossedRow = useCallback((): void => {
-    if (aimTimerRef.current !== null) {
-      window.clearTimeout(aimTimerRef.current);
-      aimTimerRef.current = null;
-    }
-    crossedRowRef.current = undefined;
-  }, []);
-  const {
-    show: showCard,
-    showAfterDelay: showCardAfterDelay,
-    hide: hideRowCard,
-    update: updateCard,
-    visible: cardVisible,
-    tooltipId: cardId,
-    tooltipNode: cardNode,
-    getElement: getCardElement,
-  } = useViewportTooltip({
-    className: "pr-status-card",
-    placement: "beside",
-    getAnchorRect: (target) =>
-      popoverRef.current?.getBoundingClientRect() ?? target.getBoundingClientRect(),
-    interactive: {
-      bridge: true,
-      onPointerEnter: () => {
-        forgetCrossedRow();
-        holdCard();
-        cancelHoverDismiss();
-      },
-      onPointerLeave: leaveCard,
-    },
-  });
-  const [cardUrl, setCardUrl] = useState<string>();
   // The row a PR menu opened from, outlined until focus comes back.
   const [menuTargetUrl, setMenuTargetUrl] = useState<string>();
   const openingMenuRef = useRef(false);
@@ -264,15 +216,8 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     resolvePrChipWatch(props.prWatches, pr, props.autoFixRepository);
   const watchStopHint = Boolean(props.onOpenContextMenu);
   const waitingForCi = chipRollup?.ordered.some((pr) => watchFor(pr)?.ci);
-  // Read from the live list, so a status update reaches an open card.
-  const cardPr = ordered.find((pr) => pr.url === cardUrl);
-  const latestCardRef = useRef<ReactNode>(null);
-  const relayoutCard = useCallback(
-    (keep?: TooltipKeep) => updateCard(latestCardRef.current, keep ? { keep } : undefined),
-    [updateCard],
-  );
   const { branchDrift, prWatches, autoFixRepository, merge, onDetach, stackThread } = props;
-  const renderCard = useCallback((pr: PrSummary) => (
+  const renderCard = useCallback((pr: PrSummary, card: PopoverRowCardControls) => (
     <>
       <PrStatusCard
         pr={pr}
@@ -285,27 +230,27 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       <PrCardActions
         pr={pr}
         merge={merge}
-        onDismiss={hideRowCard}
+        onDismiss={card.hide}
         onDetach={onDetach ? () => {
           // The trigger survives the detach confirmation and the list shortening.
           triggerRef.current?.focus();
           dismissImmediately();
           onDetach(pr);
         } : undefined}
-        onLayoutChange={relayoutCard}
+        onLayoutChange={card.relayout}
       />
     </>
-  ), [branchDrift, prWatches, autoFixRepository, watchStopHint, merge, hideRowCard, onDetach, dismissImmediately, relayoutCard, stackThread]);
-
-  useEffect(() => {
-    if (!cardVisible) return;
-    if (!cardPr) {
-      hideRowCard();
-      return;
-    }
-    latestCardRef.current = renderCard(cardPr);
-    updateCard(latestCardRef.current);
-  }, [cardVisible, cardPr, renderCard, hideRowCard, updateCard]);
+  ), [branchDrift, prWatches, autoFixRepository, watchStopHint, merge, onDetach, dismissImmediately, stackThread]);
+  const rowCard = usePopoverRowCard({
+    popoverRef,
+    livePrs: ordered,
+    renderCard,
+    onCardEnter: cancelHoverDismiss,
+    onCardLeave: () => {
+      if (openMode === "hover") dismissAfterGrace();
+    },
+  });
+  const { reset: resetRowCard, forgetCrossedRow, hide: hideRowCard, getElement: getCardElement } = rowCard;
 
   const clearHoverTimer = (): void => {
     if (hoverTimerRef.current !== null) {
@@ -313,68 +258,15 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       hoverTimerRef.current = null;
     }
   };
-  // The first hover waits; moving between visible cards and focus show at once.
-  const showRowCard = (pr: PrSummary, row: HTMLElement, immediate: boolean): void => {
-    forgetCrossedRow();
-    holdCard();
-    setCardUrl(pr.url);
-    const content = renderCard(pr);
-    latestCardRef.current = content;
-    if (immediate || cardVisible) {
-      showCard(row, content);
-    } else {
-      showCardAfterDelay(row, content);
-    }
-  };
   const close = useCallback((): void => {
-    holdCard();
-    forgetCrossedRow();
-    pointerTrailRef.current = [];
+    resetRowCard();
     focusedRow.current = undefined;
     setOpenMode(null);
     setPosition(undefined);
     setMenuTargetUrl(undefined);
-    hideRowCard();
-  }, [forgetCrossedRow, hideRowCard, holdCard]);
+  }, [resetRowCard]);
 
-  useEffect(() => () => {
-    clearHoverTimer();
-    forgetCrossedRow();
-  }, [forgetCrossedRow]);
-
-  // Measured from the oldest recent sample, so one jittery move does not
-  // decide it.
-  const aimsAtCard = (point: AimPoint): boolean => {
-    const from = pointerTrailRef.current[0];
-    const card = getCardElement()?.getBoundingClientRect();
-    return Boolean(from && card && card.width > 0 && pointerAimsAtRect(from, point, card));
-  };
-  const settleCrossedRow = (): void => {
-    const crossed = crossedRowRef.current;
-    forgetCrossedRow();
-    if (crossed?.row.isConnected) showRowCard(crossed.pr, crossed.row, true);
-  };
-  const waitForPointerToSettle = (): void => {
-    if (aimTimerRef.current !== null) window.clearTimeout(aimTimerRef.current);
-    aimTimerRef.current = window.setTimeout(settleCrossedRow, POINTER_AIM_SETTLE_MS);
-  };
-  const enterRow = (pr: PrSummary, row: HTMLElement, point: AimPoint): void => {
-    if (cardVisible && cardUrl !== pr.url && aimsAtCard(point)) {
-      crossedRowRef.current = { pr, row };
-      waitForPointerToSettle();
-      return;
-    }
-    showRowCard(pr, row, false);
-  };
-  const trackPointer = (point: AimPoint): void => {
-    if (crossedRowRef.current) {
-      if (aimsAtCard(point)) waitForPointerToSettle();
-      else settleCrossedRow();
-    }
-    const trail = pointerTrailRef.current;
-    trail.push(point);
-    if (trail.length > POINTER_AIM_TRAIL) trail.shift();
-  };
+  useEffect(() => () => clearHoverTimer(), []);
 
   useDismissableLayer({
     open,
@@ -604,8 +496,9 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const dotRef = presentation?.hasFailingChecksStillRunning ? statusPulseRef : undefined;
 
   const renderRow = (pr: PrSummary, index: number, member?: CompactStackMembership) => {
-    const label = prNumberLabel(pr, repoPrefixed.has(pr.url)
-      || props.needsRepoPrefix?.(pr, listPrs) === true);
+    const showRowRepoPrefix = repoPrefixed.has(pr.url)
+      || props.needsRepoPrefix?.(pr, listPrs) === true;
+    const label = prNumberLabel(pr, showRowRepoPrefix);
     const lifecycle = resolveLifecycleState(pr);
     const behind = lifecycle !== "merged" && props.branchDrift?.prKey === buildPullRequestStatusKey(pr)
       ? prBranchBehindLabel(props.branchDrift)
@@ -645,13 +538,10 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
         data-stale={stale || undefined}
         onMouseEnter={(event) => {
           if (!menuTargetUrl) {
-            enterRow(pr, event.currentTarget, { x: event.clientX, y: event.clientY });
+            rowCard.enterRow(pr, event.currentTarget, { x: event.clientX, y: event.clientY });
           }
         }}
-        onMouseLeave={(event) => {
-          // Only a row the pointer is still on can take the card.
-          if (crossedRowRef.current?.row === event.currentTarget) forgetCrossedRow();
-        }}
+        onMouseLeave={(event) => rowCard.leaveRow(event.currentTarget)}
         onContextMenu={(event) => openRowContextMenu(event, pr)}
       >
         {member ? <StackNode pr={pr} /> : null}
@@ -662,19 +552,17 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
           aria-label={`Open ${pr.org}/${pr.repo}#${pr.number}${
             pr.title ? `, ${pr.title}` : ""
           } (${accessibleStatus}) in browser${rowWaitingForCi ? ", waiting for CI" : ""}`}
-          aria-describedby={
-            cardUrl === pr.url && cardVisible ? cardId : undefined
-          }
+          aria-describedby={rowCard.describedBy(pr.url)}
           onFocus={(event) => {
             focusedRow.current = { url: pr.url, element: event.currentTarget };
             // Focus back from this row's own menu shows no card.
             if (!openingMenuRef.current && menuTargetUrl !== pr.url) {
-              showRowCard(pr, event.currentTarget, true);
+              rowCard.showRowCard(pr, event.currentTarget, true);
             }
           }}
           onBlur={(event) => {
             if (event.relatedTarget) focusedRow.current = undefined;
-            if (!getCardElement()?.contains(event.relatedTarget)) hideRowCard();
+            rowCard.blurRow(event.relatedTarget);
           }}
           onClick={openRow}
           aria-keyshortcuts={props.onDetach ? "Delete Backspace" : undefined}
@@ -703,16 +591,15 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
           ].join(" ")}
           onClick={openRow}
         >
-          {member ? null : <span
-            className="pr-chip__dot"
-            ref={rowPresentation?.hasFailingChecksStillRunning ? statusPulseRef : undefined}
-          />}
-          <span className="pr-chip__label">{label}</span>
-          {rowWaitingForCi ? (
-            <span className="pr-chip__watch">
-              <EyeIcon size={12} />
-            </span>
-          ) : null}
+          <PrChipFace
+            label={label}
+            repoPrefix={prChipRepoPrefix(label, showRowRepoPrefix)}
+            pulse={rowPresentation?.hasFailingChecksStillRunning === true}
+            queueBadge={isHeld ? undefined : resolvePrChipQueueBadge(pr)}
+            watchingCi={rowWaitingForCi}
+            hideDot={Boolean(member)}
+            draft={rowPresentation?.isDraft === true}
+          />
           {props.onDetach ? (
             <span
               className="pr-chip__detach"
@@ -825,22 +712,9 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
               ? { top: position.top, left: position.left, maxHeight: position.maxHeight }
               : { top: 0, left: 0, visibility: "hidden" }}
             onMouseEnter={cancelHoverDismiss}
-            onMouseMove={(event) => trackPointer({ x: event.clientX, y: event.clientY })}
+            onMouseMove={(event) => rowCard.trackPointer({ x: event.clientX, y: event.clientY })}
             onMouseLeave={() => {
-              // Out of the list, a crossed row is behind the pointer, and
-              // where the pointer was says nothing about how it comes back.
-              forgetCrossedRow();
-              pointerTrailRef.current = [];
-              const card = getCardElement()?.getBoundingClientRect();
-              const popover = popoverRef.current?.getBoundingClientRect();
-              if (card?.width && card.height && popover && (
-                card.left >= popover.right || card.right <= popover.left
-                || card.top >= popover.bottom || card.bottom <= popover.top
-              )) {
-                leaveCard();
-                return;
-              }
-              hideRowCard();
+              rowCard.leaveList();
               if (openMode === "hover") dismissAfterGrace();
             }}
             // The heading and footer have no menu, and the thread row's
@@ -887,7 +761,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
                   className="pr-rollup-popover__detach-all"
                   // A diagonal move down to the card's footer crosses it:
                   // the card lasts the grace, and reaching it holds it.
-                  onMouseEnter={releaseCard}
+                  onMouseEnter={rowCard.releaseCard}
                   onKeyDown={(event) => {
                     if (event.key !== "Tab") return;
                     if (event.shiftKey) {
@@ -914,7 +788,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
           document.body,
         )
         : null}
-      {cardNode}
+      {rowCard.node}
     </span>
   );
 }

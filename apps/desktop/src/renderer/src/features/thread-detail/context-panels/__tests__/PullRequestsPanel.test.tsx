@@ -95,6 +95,32 @@ describe("PullRequestsPanel", () => {
     }));
   });
 
+  it("holds an unpinned rail open while a chip's card, which sits outside it, is open", () => {
+    // The rail hides once the pointer leaves its rect. The chip's enterable
+    // card portals to document.body and opens beside the chip, partly
+    // outside the rail, so the rail must hold while the card is up.
+    const onPrCardOpenChange = vi.fn();
+    render(
+      <PullRequestsPanel
+        onPrCardOpenChange={onPrCardOpenChange}
+        thread={threadWithPrs([{
+          provider: "github.com", number: 233, org: "pwrdrvr", repo: "PwrSnap",
+          state: "passing", checkState: "passing", lifecycleState: "open", reviewState: "ready_for_review",
+          url: "https://github.com/pwrdrvr/PwrSnap/pull/233",
+        }])}
+      />,
+    );
+    const chip = screen.getByRole("button", { name: /Open pwrdrvr\/PwrSnap#233/ });
+
+    fireEvent.focus(chip);
+    expect(document.querySelector(".pr-status-card")).not.toBeNull();
+    expect(onPrCardOpenChange).toHaveBeenLastCalledWith(true);
+
+    fireEvent.blur(chip);
+    expect(document.querySelector(".pr-status-card")).toBeNull();
+    expect(onPrCardOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("renders a card with a clickable PrChip, status pills, title, and repo", () => {
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
     render(

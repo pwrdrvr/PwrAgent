@@ -4,12 +4,15 @@ import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/cont
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import {
   FACTORY_PROJECT_PAGE_LIMIT,
+  normalizeGithubMergeableState,
   type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryLocalPullRequestState,
   type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
+import { classifyFactoryRollback } from "@pwragent/shared/factory-proof";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
 import { repositoryKey } from "../pr-status/forge-tool-contract";
@@ -21,12 +24,13 @@ const CHECK_LIMIT = 64;
 const REVIEW_LIMIT = 8;
 const STATUS_MAX_AGE_MS = 60_000;
 const FILE_LIMIT = 100;
-const REPOSITORY_CACHE_LIMIT = 32;
+export const FACTORY_REPOSITORY_CACHE_LIMIT = 256;
 
-const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
-// Read with the list so every row has a lane before it is opened.
-const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision
-        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
+const ROW = "number createdAt title state isDraft headRefName baseRefName headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
+// Read with the list so every row has a lane and safety/policy signals before it is opened.
+const ACTIVITY = `author { __typename login } mergeable mergeStateStatus updatedAt additions deletions changedFiles reviewDecision body
+        files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
+        commits(last: 1) { totalCount nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
     id nameWithOwner createdAt
@@ -42,10 +46,10 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
 ).replace("id nameWithOwner createdAt", `id nameWithOwner createdAt
     selected: pullRequest(number: $number) {
       ${ROW}
-      headRefName baseRefName mergeCommit { oid }
+      mergeable mergeStateStatus mergeCommit { oid }
       additions deletions changedFiles body reviewDecision
       files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
-      commits(last: 1) { nodes { commit {
+      commits(last: 1) { totalCount nodes { commit {
         checkSuites(first: ${CHECK_LIMIT}) { pageInfo { hasNextPage } nodes { status workflowRun { id } } }
         oid statusCheckRollup {
           state contexts(first: ${CHECK_LIMIT}) {
@@ -69,6 +73,7 @@ type CachedStatus = {
   pr: Pick<
     PrSummary,
     "headSha" | "baseSha" | "checkState" | "lifecycleState" | "reviewState" | "title" | "checksAllSkipped" | "createdAt"
+    | "mergedAt" | "closedAt" | "headRefName" | "baseRefName" | "commitCount" | "labels"
     | "mergeState" | "mergeQueue" | "checksStillRunning"
   >;
   fetchedAt: number;
@@ -84,7 +89,7 @@ interface FactoryEvidencePorts {
     repository: { host: "github.com"; owner: string; name: string },
     pullRequests: readonly { number: number; headOid?: string; baseOid?: string }[],
     now: number,
-    project: { path: string },
+    project: { projectKey: string; path: string; waitForReviewCoverage: boolean },
   ) => ReadonlyMap<number, FactoryLocalPullRequestState> | Promise<ReadonlyMap<number, FactoryLocalPullRequestState>>;
   readReview: (id: string) => ThreadReview | undefined;
   now?: () => number;
@@ -144,10 +149,12 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const limit = input.limit ?? FACTORY_PROJECT_PAGE_LIMIT;
   if (!projectKey?.startsWith("directory:") || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
     || !positiveInt(limit, FACTORY_PROJECT_PAGE_LIMIT)
-    || (input.refresh !== undefined && typeof input.refresh !== "boolean")) requestError();
+    || (input.refresh !== undefined && typeof input.refresh !== "boolean")
+    || (input.waitForReviewCoverage !== undefined && typeof input.waitForReviewCoverage !== "boolean")) requestError();
   const refresh = input.refresh === true;
+  const waitForReviewCoverage = input.waitForReviewCoverage !== false;
   const candidate = readFactoryBranchSelection(input.candidate);
-  if (input.selection === undefined) return { projectKey, repository, limit, refresh, candidate };
+  if (input.selection === undefined) return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate };
   const selection = record(input.selection);
   const repositoryId = text(selection.repositoryId, 256);
   const number = selection.number;
@@ -160,7 +167,7 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const baseOid = oid(pair.baseOid);
   if (selection.expected !== undefined && (!headOid || !baseOid || headOid.length !== baseOid.length)) requestError();
   const expected = headOid && baseOid ? { headOid, baseOid } : undefined;
-  return { projectKey, repository, limit, refresh, candidate, selection: {
+  return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate, selection: {
     repositoryId, number, expected, requiredChecks: [...new Set(requiredChecks)], assessment: assessment(selection.assessment),
   } };
 }
@@ -175,12 +182,18 @@ function prRow(node: RecordValue, repository: FactoryProjectProjection["reposito
   // GitHub can retain the PR's recorded base after its target branch advances.
   const baseOid = state === "OPEN" ? oid(record(record(node.baseRef).target).oid) : oid(node.baseRefOid);
   const revision = headOid && baseOid && headOid.length === baseOid.length ? { headOid, baseOid } : null;
+  const headRefName = text(node.headRefName, 256);
+  const baseRefName = text(node.baseRefName, 256);
+  const createdAt = githubTimestamp(node.createdAt);
   return {
     number, title: typeof node.title === "string" ? node.title.slice(0, 300) : "",
     lifecycle: state === "OPEN" ? "open" : state === "CLOSED" ? "closed" : "merged",
     url: `https://${HOST}/${repository.owner}/${repository.name}/pull/${number}`,
     draft: node.isDraft === true,
     firstParty, revision: firstParty ? revision : undefined,
+    ...(headRefName ? { headRefName } : {}),
+    ...(baseRefName ? { baseRefName } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
   };
 }
 
@@ -202,21 +215,56 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
   const additions = count(node.additions);
   const deletions = count(node.deletions);
   const files = count(node.changedFiles);
-  const commits = record(node.commits).nodes;
+  const commitsRecord = record(node.commits);
+  const commits = commitsRecord.nodes;
+  const commitCount = count(commitsRecord.totalCount);
   const commit = Array.isArray(commits) && commits.length === 1 ? record(record(commits[0]).commit) : undefined;
   const headOid = oid(node.headRefOid);
   // A rollup reported for another commit says nothing about this head.
   const checks = !commit || !headOid || oid(commit.oid) !== headOid ? undefined
     : commit.statusCheckRollup === null ? "absent" : ROLLUP[String(record(commit.statusCheckRollup).state)];
   const review = REVIEW_DECISION[String(node.reviewDecision)];
+  const filesPage = record(node.files);
+  const changedFiles: string[] | undefined = Array.isArray(filesPage.nodes) ? [] : undefined;
+  const fileStats: FactoryChangeSummary["files"] = [];
+  if (changedFiles && Array.isArray(filesPage.nodes)) {
+    for (const raw of filesPage.nodes.slice(0, FILE_LIMIT)) {
+      const file = record(raw);
+      const path = text(file.path, 4096);
+      if (!path) continue;
+      changedFiles.push(path);
+      const added = count(file.additions);
+      const removed = count(file.deletions);
+      if (added !== undefined && removed !== undefined) fileStats.push({ path, additions: added, deletions: removed });
+    }
+  }
+  const changedFilesTruncated = changedFiles !== undefined
+    ? (record(filesPage.pageInfo).hasNextPage !== false || (files !== undefined && changedFiles.length !== files)
+      || changedFiles.length !== (filesPage.nodes as unknown[]).length)
+    : undefined;
+  const rawBody = typeof node.body === "string" ? node.body.slice(0, 65_536) : undefined;
+  const rollbackKind = changedFiles !== undefined || rawBody !== undefined
+    ? classifyFactoryRollback({ changedFiles: changedFiles ?? [], body: rawBody }).kind
+    : undefined;
   const activity: FactoryPullRequestActivity = {
+    isBot: record(node.author).__typename === "Bot" || /(?:\[bot\]$|^(?:dependabot|renovate)$)/i.test(author ?? ""),
+    ...(node.mergeable !== undefined || node.mergeStateStatus !== undefined
+      ? { mergeable: normalizeGithubMergeableState(node.mergeable, node.mergeStateStatus) } : {}),
+    ...(changedFiles ? { files: fileStats } : {}),
     ...(author ? { author } : {}),
     ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
     ...(additions !== undefined && deletions !== undefined && files !== undefined ? { size: { additions, deletions, files } } : {}),
     ...(checks ? { checks } : {}),
     ...(review ? { review } : {}),
+    ...(changedFiles !== undefined ? { changedFiles } : {}),
+    ...(changedFilesTruncated ? { changedFilesTruncated } : {}),
+    ...(rollbackKind ? { rollbackKind } : {}),
   };
-  return { ...row, activity };
+  return {
+    ...row,
+    ...(commitCount !== undefined ? { commitCount } : {}),
+    activity,
+  };
 }
 
 const VISUAL_PROOF = /!\[[^\]]*\]\(\S+\)|<(?:img|video)\s|https:\/\/github\.com\/user-attachments\/assets\/|https:\/\/(?!github\.com\/[^/\s]+\/[^/\s]+\/(?:blob|tree)\/)\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)\b/i;
@@ -240,6 +288,7 @@ function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
     return filePath && additions !== undefined && deletions !== undefined ? [{ path: filePath, additions, deletions }] : [];
   });
   const changedFiles = count(node.changedFiles) ?? files.length;
+  const rawBody = typeof node.body === "string" ? node.body.trim() : "";
   return {
     files,
     truncated: record(page.pageInfo).hasNextPage !== false || files.length < changedFiles,
@@ -247,6 +296,7 @@ function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
     deletions: count(node.deletions) ?? files.reduce((sum, file) => sum + file.deletions, 0),
     changedFiles,
     visualProof: hasVisualProof(node.body),
+    ...(rawBody ? { body: rawBody.slice(0, 2048) } : {}),
   };
 }
 
@@ -386,7 +436,7 @@ type Inventory = {
 };
 type Observation = { inventory: Inventory; detail?: Detail };
 type CachedDetail = Detail & { order: number; checksInvalidated?: true };
-type RepositoryCache = { inventory: Inventory; order: number; details: Map<number, CachedDetail> };
+type RepositoryCache = { invalidated?: boolean; inventory: Inventory; order: number; details: Map<number, CachedDetail> };
 
 function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
   map.delete(key);
@@ -397,21 +447,42 @@ function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
 /** Provider observations shared by Factory windows and operator reads for this owner. */
 export class FactoryForgeCache {
   private readonly repositories = new Map<string, RepositoryCache>();
-  private readonly pending = new Map<string, Promise<RepositoryCache>>();
+  private readonly pending = new Map<string, Map<string, Promise<RepositoryCache>>>();
+  private readonly capacity: number;
   private order = 0;
+
+  constructor(capacity = FACTORY_REPOSITORY_CACHE_LIMIT) {
+    this.capacity = capacity;
+  }
+
+  invalidatePullRequest(origin: GitHubRepoRef, number: number) {
+    const key = repositoryKey({ ...origin, provider: "github" });
+    const entry = this.repositories.get(key);
+    if (entry) {
+      entry.invalidated = true;
+      entry.details.delete(number);
+    }
+    this.pending.delete(key);
+  }
 
   get(key: string) {
     const entry = this.repositories.get(key);
-    if (entry) putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
+    if (entry) putBounded(this.repositories, key, entry, this.capacity);
     return entry;
   }
 
   fetch(key: string, selection: Selection | undefined, guarded: boolean, load: () => Promise<Observation>): Promise<RepositoryCache> {
     const requestKey = JSON.stringify([key, selection?.repositoryId, selection?.number, guarded]);
-    const pending = this.pending.get(requestKey);
+    let requests = this.pending.get(key);
+    if (!requests) {
+      requests = new Map();
+      this.pending.set(key, requests);
+    }
+    const pending = requests.get(requestKey);
     if (pending) return pending;
     const order = ++this.order;
-    const request = load().then(({ inventory, detail }) => {
+    const request: Promise<RepositoryCache> = load().then(({ inventory, detail }) => {
+      if (this.pending.get(key) !== requests) throw new Error("Factory observation invalidated by a pull request action. Refresh the project.");
       const current = this.repositories.get(key);
       const sameRepository = current?.inventory.repository.id === inventory.repository.id;
       if (current && !sameRepository && current.order > order) return current;
@@ -430,10 +501,13 @@ export class FactoryForgeCache {
         if (listed && listed.head && listed.head === cached.value?.row.head) cached.checksInvalidated = true;
         putBounded(entry.details, selection.number, cached, FACTORY_PROJECT_PAGE_LIMIT);
       }
-      putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
+      putBounded(this.repositories, key, entry, this.capacity);
       return entry;
-    }).finally(() => this.pending.delete(requestKey));
-    this.pending.set(requestKey, request);
+    }).finally(() => {
+      requests.delete(requestKey);
+      if (!requests.size && this.pending.get(key) === requests) this.pending.delete(key);
+    });
+    requests.set(requestKey, request);
     return request;
   }
 }
@@ -447,7 +521,7 @@ async function observeGithub(
 ): Promise<Observation> {
   const sampledAt = now();
   const response = record(await ports.github({ ...remote, provider: "github" }, {
-    path: "", graphql: true,
+    path: "", graphql: true, accept: "application/vnd.github.merge-info-preview+json",
     allowMissingSelectedPullRequest: selection !== undefined,
     body: {
       query: selection ? SELECTION_QUERY : PROJECT_QUERY,
@@ -547,34 +621,87 @@ function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | unde
   const checks = observed.checkState && statusHead
     ? observed.checksAllSkipped ? undefined : OWNER_CHECKS[observed.checkState]
     : headMoved ? undefined : activity?.checks;
+  // A newer registry status overrides an older inventory mergeability observation
+  // for the same head (for example, a conflict that cleared or appeared since the page read).
+  const observedMergeable = !headMoved && (observed.mergeState === "conflicting" || observed.mergeState === "mergeable")
+    ? observed.mergeState
+    : undefined;
   // The registry stores GitHub's recorded baseRefOid. Factory compares against
   // the live baseRef target, which can advance independently of that value.
   const base = pr.revision?.baseOid;
   const revision = !pr.firstParty ? undefined : !headMoved ? pr.revision
     : statusHead && base && statusHead.length === base.length ? { headOid: statusHead, baseOid: base } : null;
+  const headRefName = observed.headRefName ?? pr.headRefName;
+  const baseRefName = observed.baseRefName ?? pr.baseRefName;
+  const createdAt = observed.createdAt ?? pr.createdAt;
+  const mergedAt = observed.mergedAt ?? pr.mergedAt;
+  const closedAt = observed.closedAt ?? pr.closedAt;
+  const commitCount = observed.commitCount ?? (headMoved ? undefined : pr.commitCount);
   return {
     ...pr, revision, title: observed.title ?? pr.title,
     lifecycle: observed.lifecycleState ?? pr.lifecycle,
     draft: observed.reviewState ? observed.reviewState === "draft" : pr.draft,
-    activity: { ...activity, checks, ...(headMoved ? { size: undefined, review: undefined } : {}) },
+    ...(headRefName ? { headRefName } : {}),
+    ...(baseRefName ? { baseRefName } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(mergedAt !== undefined ? { mergedAt } : {}),
+    ...(closedAt !== undefined ? { closedAt } : {}),
+    ...(commitCount !== undefined ? { commitCount } : {}),
+    activity: {
+      ...activity,
+      checks,
+      ...(observedMergeable ? { mergeable: observedMergeable } : {}),
+      ...(headMoved ? { size: undefined, review: undefined, changedFiles: undefined, files: undefined, changedFilesTruncated: true, rollbackKind: undefined, mergeable: undefined } : {}),
+    },
   };
 }
 
-function cachedMergeabilityForPr(
+function cachedEnrichmentForPr(
   pr: FactoryProjectPullRequest,
   effectiveHead: string | undefined,
   enrichment: CachedStatus | undefined,
-): Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState"> | undefined {
-  if (!enrichment || pr.lifecycle !== "open") return undefined;
-  if (enrichment.pr.lifecycleState && enrichment.pr.lifecycleState !== "open") return undefined;
+  isNewerThanInventory: boolean,
+): {
+  prPatch?: Partial<Pick<FactoryProjectPullRequest, "headRefName" | "baseRefName" | "createdAt" | "commitCount">>;
+  localPatch?: Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState" | "mergeQueue" | "checksStillRunning" | "labels">;
+} {
+  if (!enrichment || pr.lifecycle !== "open") return {};
+  if (enrichment.pr.lifecycleState && enrichment.pr.lifecycleState !== "open") return {};
   const enrichmentHead = oid(enrichment.pr.headSha);
-  if (!effectiveHead || !enrichmentHead || enrichmentHead !== effectiveHead) return undefined;
-  const mergeable = enrichment.pr.mergeState;
+  if (!effectiveHead || !enrichmentHead || enrichmentHead !== effectiveHead) return {};
+
+  const inventoryMergeable = pr.activity?.mergeable;
+  const inventoryHasDefiniteMergeable = inventoryMergeable === "conflicting"
+    || inventoryMergeable === "clean"
+    || inventoryMergeable === "mergeable";
+  // A cached mergeability older than the fresh inventory read fills gaps (absent or
+  // recalculating "unknown") without overwriting a fresher definite GitHub verdict.
+  const mergeable = isNewerThanInventory || !inventoryHasDefiniteMergeable
+    ? enrichment.pr.mergeState
+    : undefined;
   const mergeQueueState = cachedMergeQueueState(enrichment);
-  if (!mergeable && !mergeQueueState) return undefined;
-  return {
+  const mergeQueue = enrichment.pr.mergeQueue;
+  const checksStillRunning = enrichment.pr.checksStillRunning === true && pr.activity?.checks === "failed"
+    ? true
+    : undefined;
+  const labels = enrichment.pr.labels?.length ? enrichment.pr.labels : undefined;
+
+  const localPatch: Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState" | "mergeQueue" | "checksStillRunning" | "labels"> = {
     ...(mergeable ? { mergeable } : {}),
     ...(mergeQueueState ? { mergeQueueState } : {}),
+    ...(mergeQueue ? { mergeQueue } : {}),
+    ...(checksStillRunning ? { checksStillRunning } : {}),
+    ...(labels ? { labels } : {}),
+  };
+  const prPatch: Partial<Pick<FactoryProjectPullRequest, "headRefName" | "baseRefName" | "createdAt" | "commitCount">> = {
+    ...(!pr.headRefName && enrichment.pr.headRefName ? { headRefName: enrichment.pr.headRefName } : {}),
+    ...(!pr.baseRefName && enrichment.pr.baseRefName ? { baseRefName: enrichment.pr.baseRefName } : {}),
+    ...(pr.createdAt === undefined && enrichment.pr.createdAt !== undefined ? { createdAt: enrichment.pr.createdAt } : {}),
+    ...(pr.commitCount === undefined && enrichment.pr.commitCount !== undefined ? { commitCount: enrichment.pr.commitCount } : {}),
+  };
+  return {
+    ...(Object.keys(prPatch).length > 0 ? { prPatch } : {}),
+    ...(Object.keys(localPatch).length > 0 ? { localPatch } : {}),
   };
 }
 
@@ -599,14 +726,38 @@ function registryStatus(
   return currentStatus(scopedStatus(inventory, row, status), sampledAt);
 }
 
+export const FACTORY_GIT_BUSY_MESSAGE = "Local Git is temporarily busy while loading Factory projects. Retry in a moment.";
+
+export function rethrowFactoryGitThrottleError(error: unknown): never {
+  if (isGitLaunchCircuitOpenError(error)) {
+    throw new Error(FACTORY_GIT_BUSY_MESSAGE);
+  }
+  throw error;
+}
+
 export async function collectFactoryProject(value: unknown, ports: FactoryEvidencePorts): Promise<FactoryProjectProjection> {
-  const { projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh, selection, candidate: requestedBranch } = readRequest(value);
-  const project = await ports.resolveProject(projectKey);
+  const {
+    projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh,
+    waitForReviewCoverage = true, selection, candidate: requestedBranch,
+  } = readRequest(value);
+  let project: Awaited<ReturnType<ProjectResolver>>;
+  try {
+    project = await ports.resolveProject(projectKey);
+  } catch (error) {
+    rethrowFactoryGitThrottleError(error);
+  }
   const remote = project?.origin;
   if (!project || !remote || remote.host !== HOST || remote.owner.includes("/") || remote.repo.toLowerCase() !== name.toLowerCase()) requestError();
   const owner = remote.owner;
   const now = ports.now ?? Date.now;
-  const branch = requestedBranch ? await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now) : undefined;
+  let branch: Awaited<ReturnType<typeof readFactoryBranch>> | undefined;
+  if (requestedBranch) {
+    try {
+      branch = await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now);
+    } catch (error) {
+      rethrowFactoryGitThrottleError(error);
+    }
+  }
   const candidate = branch?.candidate;
   if (candidate && !selection) return {
     projectKey,
@@ -644,7 +795,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       detail = undefined;
     }
   }
-  if (refresh || !entry || (selection && !detail)) {
+  if (refresh || !entry || entry.invalidated || (selection && !detail)) {
     entry = await ports.forgeCache.fetch(key, selection, !!retry, async () => {
       const next = await observeGithub(ports, remote, selection, now);
       // A cache-miss read for an already known revision can lag behind that
@@ -675,7 +826,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       invalidateChecks(cached, oid(status.pr.headSha), pr.activity?.checks);
     }
     if (pr.lifecycle !== "open") terminalPullRequestNumbers.push(number);
-    return { pr, effectiveHead, enrichment: status ?? scoped };
+    return { pr, effectiveHead, enrichment: status ?? scoped, isNewerThanInventory: Boolean(status) };
   }).filter(({ pr }) => pr.lifecycle === "open");
   const localStates = ports.readLocalPrStates
     ? await ports.readLocalPrStates(
@@ -686,23 +837,24 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
         ...(pr.revision?.baseOid ? { baseOid: pr.revision.baseOid } : {}),
       })),
       now(),
-      { path: project.path },
+      { projectKey, path: project.path, waitForReviewCoverage },
     )
     : undefined;
-  const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment }) => {
+  const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment, isNewerThanInventory }) => {
     const threadState = localStates?.get(pr.number);
-    const cachedMerge = cachedMergeabilityForPr(pr, effectiveHead, enrichment);
-    if (!threadState && !cachedMerge) return pr;
+    const { prPatch, localPatch } = cachedEnrichmentForPr(pr, effectiveHead, enrichment, isNewerThanInventory);
+    const enrichedPr = prPatch ? { ...pr, ...prPatch } : pr;
+    if (!threadState && !localPatch) return enrichedPr;
     const localState: FactoryLocalPullRequestState = threadState
-      ? { ...threadState, ...cachedMerge }
+      ? { ...threadState, ...localPatch }
       : {
         threads: [],
         agentRunning: false,
         snoozed: false,
         settled: false,
-        ...cachedMerge,
+        ...localPatch,
       };
-    return { ...pr, localState };
+    return { ...enrichedPr, localState };
   });
   const listedNumbers = new Set(page.map(({ pr }) => pr.number));
   for (const [number, cached] of entry.details) {

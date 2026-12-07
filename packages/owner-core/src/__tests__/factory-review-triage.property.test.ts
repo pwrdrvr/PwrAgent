@@ -684,7 +684,7 @@ describe("factory review triage properties & MBT", () => {
     );
   });
 
-  it("parses [review] policy TOML safely and clamps/warns on out-of-range values", () => {
+  it("parses review policy YAML frontmatter safely and clamps/warns on out-of-range values", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: -5, max: 20 }),
@@ -692,15 +692,17 @@ describe("factory review triage properties & MBT", () => {
         fc.boolean(),
         fc.constantFrom("auto", "local_clef", "typesafe_jev", "openai_decisions", "bogus_provider"),
         (maxAgentBatches, threshold, twoTierEnabled, provider) => {
-          const toml = [
-            "[review]",
-            `two_tier_enabled = ${twoTierEnabled}`,
-            `max_agent_batches = ${maxAgentBatches}`,
-            `threshold = ${threshold.toFixed(2)}`,
-            `tier1_provider = "${provider}"`,
+          const markdown = [
+            "---",
+            "review:",
+            `  two_tier_enabled: ${twoTierEnabled}`,
+            `  max_agent_batches: ${maxAgentBatches}`,
+            `  threshold: ${threshold.toFixed(2)}`,
+            `  tier1_provider: ${provider}`,
+            "---",
           ].join("\n");
 
-          const { policy, warnings } = parseFactoryPolicy(toml, {
+          const { policy, warnings } = parseFactoryPolicy(markdown, {
             ref: "refs/remotes/origin/main",
             commitOid: BASE_OID,
             found: true,

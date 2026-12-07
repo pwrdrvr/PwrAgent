@@ -1,5 +1,10 @@
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
-import { boundedCommandHelper } from "../token-miser/bounded-command-helper";
+import { boundedCommandHelper, TOKEN_MISER_CAPTURE_USAGE_DECISION_ID } from "../token-miser/bounded-command-helper";
+import {
+  createOpenAIDecisionsAgentToolsHandler,
+  disposeOpenAIDecisionsRuntime,
+  flushOpenAIDecisionsUsage,
+} from "../openai-decisions/openai-decisions-runtime";
 import { boundedCommandTools } from "../agent-tools/bounded-command-tool";
 import { buildOpenAIDecisionsUsageLine } from "../openai-decisions/openai-decisions-service";
 import type { TokenMiserServiceOptions } from "../token-miser/token-miser-service";
@@ -10,6 +15,8 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { OPENAI_DECISIONS_MODEL, OPENAI_DECISIONS_ORIGIN, openAIDecisionSafetyMaterial } from "@pwragent/shared/openai-decisions";
 import { codexModelProviderAccountKey, usageAccountKey } from "../usage-account-identity";
 import { ClaudeBackend } from "../claude/claude-backend";
+import { claudeTokenMiserHooks } from "../claude/claude-token-miser-hooks";
+import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
 import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-store";
@@ -22,7 +29,8 @@ import * as settingsOwner from "../settings/desktop-settings-singleton";
 import * as ownerHost from "../owner-host";
 import { resolveActiveProfileName } from "../profile";
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtempSync, rmSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +43,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TokenMiserCodeModeObservation, TokenMiserObjectMetadata } from "../token-miser/token-miser-types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fc from "fast-check";
 import { DesktopBackendRegistry, disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import * as navigationQuerySource from "../app-server/navigation-query-source";
 import { createLocalThreadFamilyPricingReader } from "../app-server/thread-family-pricing-source";
@@ -351,7 +360,7 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       status: "ok", object: {}, model: "gpt-6-luna", tokenUsage: { inputTokens: 4600, outputTokens: 100, totalTokens: 4700 },
     } }, "codex");
     const decision = buildOpenAIDecisionsUsageLine({
-      caller: { backend: "codex", threadId }, decisionId: "system-token-miser-capture", version: 1,
+      caller: { backend: "codex", threadId }, decisionId: TOKEN_MISER_CAPTURE_USAGE_DECISION_ID, version: 1,
       attempt: { requestId: "fixture", usage: { input_tokens: 3840, cached_tokens: 0, output_tokens: 64 } },
       accountKey: "fixture", now: Date.now(), fallbackId: "fallback",
     });
@@ -750,7 +759,6 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       }
       if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: stateDb.raw.name });
       const { result, writes } = await measureSqliteWrites(select);
-      const { lines } = await store.readThreadPricing(caller);
       expect(result).toBe(target === "acp:grok" ? "Summary: footer changed" : undefined);
       if (target === "openai") {
         expect(http).toHaveBeenCalledTimes(1);
@@ -758,18 +766,24 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
           profileId: resolveActiveProfileName(), backend: caller.backend, threadId: caller.threadId,
         })).digest("hex");
         expect(JSON.parse(String(http.mock.calls[0]![1]?.body)).safety_identifier).toBe(safetyId);
-        expect(lines.map(line => line.sourceItemId).sort()).toEqual(["system-token-miser-capture:1:retry"]);
+        // Gate usage stays buffered in memory until the batcher flushes.
+        expect((await store.readThreadPricing(caller)).lines).toHaveLength(0);
+        await registry.flushBoundedCommandDecisionsUsage();
+        const { lines } = await store.readThreadPricing(caller);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]!.sourceItemId).toMatch(/^system:token-miser-capture:1:batch:[^:]+:1$/);
         for (const line of lines) expect(line).toMatchObject({ accountKey: codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, apiKey),
           parentThreadId: caller.threadId, provider: "openai_decisions", pricingBasis: "decisions-output-uncharged",
           priceStatus: "priced", inputTokens: 17, cachedInputTokens: 3, outputTokens: 2, outputCostMicros: 0 });
       } else {
+        const { lines } = await store.readThreadPricing(caller);
         expect(lines).toHaveLength(1);
         expect(lines[0]).toMatchObject({ accountKey: usageAccountKey(undefined, group), parentThreadId: caller.threadId,
           model, inputTokens: 17, outputTokens: 2, priceStatus: "priced" });
         if (target === "claude") expect(lines[0]).toMatchObject({ totalCostMicros: 21000, pricingBasis: "provider-reported" });
       }
       expectSqliteWriteBudget({ scenario: `bounded-command-${target === "acp:grok" ? "grok" : target}-capture-usage`,
-        writes, note: target === "openai" ? "One billed gate request is recorded even when the provider fails."
+        writes, note: target === "openai" ? "One billed gate request buffers in OpenAIDecisionsUsageBatcher with zero immediate SQLite commits, even when the provider fails."
           : "One capture inference writes one usage line on its parent thread using the executing account." });
       if (target === "claude") {
         await service.writeConfigPatchTargeted({ experimental: { tokenMiserGate: "openai" } });
@@ -781,15 +795,276 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
         const combined = internals.resolveBoundedCommandHelper(parent)!;
         const both = await measureSqliteWrites(() => combined.enrich(capturedEvidence, new AbortController().signal));
         expect(both.result).toBeUndefined(); // Claude's metered error still leaves the digest available.
+        expect((await store.readThreadPricing(parent)).lines.map(line => line.provider)).toEqual(["anthropic"]);
+        await registry.flushBoundedCommandDecisionsUsage();
         const pricing = await store.readThreadPricing(parent);
         expect(pricing.lines.map(line => line.provider).sort()).toEqual(["anthropic", "openai_decisions"]);
+        expect(pricing.lines.find(line => line.provider === "openai_decisions")?.sourceItemId)
+          .toMatch(/^system:token-miser-capture:1:batch:[^:]+:1$/);
         expectSqliteWriteBudget({ scenario: "bounded-command-gate-and-summary", writes: both.writes,
-          note: "One billed Decisions gate and one metered Claude summary write their own account-attributed usage lines." });
+          note: "One billed Decisions gate stays batched while one metered Claude summary writes its own account-attributed usage line." });
       }
     } finally {
       http.mockRestore();
       grok.mockRestore();
       claude.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
+  it("batches OpenAI Decisions gate usage and rolls it up under system:token-miser-capture with call counts preserved", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-rollup.db"));
+    store = new SqliteOverlayStore(stateDb);
+    registry = createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    });
+    const internals = registry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const caller = { backend: "codex" as const, threadId: "gate-rollup-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-rollup-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "rollup-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    let callSeq = 0;
+    const http = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      model: OPENAI_DECISIONS_MODEL,
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "summary", probability: 0.1 },
+        { type: "score", name: "noise", score: 0.2 },
+      ],
+      usage: { input_tokens: 100, output_tokens: 2, cached_tokens: 20 },
+    }, { headers: { "x-request-id": `gate-req-${callSeq += 1}` } }));
+    const fixedNow = Date.UTC(2026, 10, 15, 12, 7, 30);
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: stateDb.raw.name });
+      const duringGates = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 3; i += 1) {
+          await helper.enrich(capturedEvidence, new AbortController().signal);
+        }
+      });
+      expect(duringGates.writes.commits).toBe(0);
+      expect((await store.readThreadPricing(caller)).lines).toHaveLength(0);
+
+      const flushed = await measureSqliteWrites(async () => {
+        await registry.flushBoundedCommandDecisionsUsage();
+      });
+      expect(flushed.writes.commits).toBe(1);
+      expect((await measureSqliteWrites(() => registry.flushBoundedCommandDecisionsUsage())).writes.commits).toBe(0);
+
+      // When the shared OpenAI Decisions runtime is installed (as in startOwnerServices),
+      // gate calls flow into it and flushOpenAIDecisionsUsage() writes them on shutdown.
+      createOpenAIDecisionsAgentToolsHandler({
+        settings: service,
+        recordUsageLines: (lines) => registry.recordOpenAIDecisionsUsageLines(lines),
+      });
+      const duringShared = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 2; i += 1) {
+          await helper.enrich(capturedEvidence, new AbortController().signal);
+        }
+      });
+      expect(duringShared.writes.commits).toBe(0);
+      const sharedFlushed = await measureSqliteWrites(flushOpenAIDecisionsUsage);
+      expect(sharedFlushed.writes.commits).toBe(1);
+
+      const activity = await store.readUsageActivity({ from: fixedNow - 60_000, to: fixedNow + 60_000 });
+      const gateRows = activity.rows.filter((row) => row.line.threadId === caller.threadId);
+      expect(gateRows).toHaveLength(1);
+      expect(gateRows[0]!.rollup).toMatchObject({ kind: "token-miser-capture", count: 5 });
+      expect(gateRows[0]!.line).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 500,
+        cachedInputTokens: 100,
+        outputTokens: 10,
+      });
+    } finally {
+      nowSpy.mockRestore();
+      disposeOpenAIDecisionsRuntime();
+      http.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
+  it("flushes bounded-command decision usage after producers close and ignores post-close calls without arming timers", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-close-order.db"));
+    store = new SqliteOverlayStore(stateDb);
+    const inFlightGate = Promise.withResolvers<Response>();
+    let releaseProducerClose!: () => void;
+    const producerCloseGate = new Promise<void>((resolve) => { releaseProducerClose = resolve; });
+    registry = createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    });
+    const internals = registry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      boundedCommandCapture: { close(): Promise<void> | void };
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const originalCaptureClose = internals.boundedCommandCapture.close.bind(internals.boundedCommandCapture);
+    vi.spyOn(internals.boundedCommandCapture, "close").mockImplementation(async () => {
+      await producerCloseGate;
+      await originalCaptureClose();
+    });
+    const caller = { backend: "codex" as const, threadId: "gate-close-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-close-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "close-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    const postCloseGate = Promise.withResolvers<Response>();
+    const http = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => inFlightGate.promise)
+      .mockImplementationOnce(() => postCloseGate.promise);
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      const inFlightEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      // Start closing the registry while the producer is still open and a gate call is in flight.
+      const closePromise = registry.close();
+      await Promise.resolve();
+      // The in-flight gate settles BEFORE boundedCommandCapture finishes closing: its usage must flush on close.
+      inFlightGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 120, output_tokens: 3, cached_tokens: 10 },
+      }, { headers: { "x-request-id": "in-flight-close" } }));
+      await inFlightEnrich;
+      releaseProducerClose();
+      await closePromise;
+
+      const flushedLines = (await store.readThreadPricing(caller)).lines;
+      expect(flushedLines).toHaveLength(1);
+      expect(flushedLines[0]).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 120,
+        cachedInputTokens: 10,
+        outputTokens: 3,
+      });
+
+      // A late gate call after registry.close() must not create a batcher, arm a 60s timer, or write to SQLite.
+      const timersBefore = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 60_000).length;
+      const lateEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      postCloseGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 999, output_tokens: 9, cached_tokens: 0 },
+      }, { headers: { "x-request-id": "post-close" } }));
+      await lateEnrich;
+      const timersAfter = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 60_000).length;
+      expect(timersAfter).toBe(timersBefore);
+      expect((await store.readThreadPricing(caller)).lines).toHaveLength(1);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      http.mockRestore();
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
+  it("drains late in-flight shared-runtime gate usage during disposeDesktopBackendRegistry without emitting closed pricing events", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "gate-shared-dispose.db"));
+    store = new SqliteOverlayStore(stateDb);
+    const inFlightGate = Promise.withResolvers<Response>();
+    let releaseProducerClose!: () => void;
+    const producerCloseGate = new Promise<void>((resolve) => { releaseProducerClose = resolve; });
+    const ownedRegistry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+      codexClient: { close: async () => {}, getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [], onNotification: () => () => {}, onPendingRequest: () => () => {} } as never,
+      overlayStore: store, resolveAcpHelperWorkspace: async () => directory,
+    }));
+    registry = ownedRegistry;
+    const internals = ownedRegistry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      boundedCommandCapture: { close(): Promise<void> | void };
+      subAgentStartupReconciliation: Promise<void>; usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const originalCaptureClose = internals.boundedCommandCapture.close.bind(internals.boundedCommandCapture);
+    vi.spyOn(internals.boundedCommandCapture, "close").mockImplementation(async () => {
+      await producerCloseGate;
+      await originalCaptureClose();
+    });
+    const pricingEvents: string[] = [];
+    ownedRegistry.onEvent((event) => {
+      if (event.notification.method === "thread/pricing/updated") pricingEvents.push(event.notification.method);
+    });
+    const caller = { backend: "codex" as const, threadId: "gate-shared-dispose-thread", turnId: "turn-1" };
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiDecisionsApiKey", "synthetic-shared-dispose-key");
+    const service = new DesktopSettingsService({ configPath: path.join(directory, "shared-dispose-config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "openai", tokenMiserSummarizer: "off" },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    createOpenAIDecisionsAgentToolsHandler({
+      settings: service,
+      // Mirrors owner-services.ts: bound to the captured registry instance rather than the cleared singleton.
+      recordUsageLines: async (lines) => await ownedRegistry.recordOpenAIDecisionsUsageLines(lines),
+    });
+    const http = vi.spyOn(globalThis, "fetch").mockImplementationOnce(() => inFlightGate.promise);
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller)!;
+      const inFlightEnrich = helper.enrich(capturedEvidence, new AbortController().signal);
+      // Mirror owner-services.ts shutdown: flushOpenAIDecisionsUsage() runs before disposeDesktopBackendRegistry().
+      await flushOpenAIDecisionsUsage();
+      const disposePromise = disposeDesktopBackendRegistry();
+      await Promise.resolve();
+      inFlightGate.resolve(Response.json({
+        model: OPENAI_DECISIONS_MODEL,
+        answers: [
+          { type: "predicate", name: "miss", probability: 0.05 },
+          { type: "predicate", name: "summary", probability: 0.1 },
+          { type: "score", name: "noise", score: 0.2 },
+        ],
+        usage: { input_tokens: 240, output_tokens: 4, cached_tokens: 40 },
+      }, { headers: { "x-request-id": "late-shared-dispose" } }));
+      await inFlightEnrich;
+      releaseProducerClose();
+      await disposePromise;
+
+      const lines = (await store.readThreadPricing(caller)).lines;
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        provider: "openai_decisions",
+        inputTokens: 240,
+        cachedInputTokens: 40,
+        outputTokens: 4,
+      });
+      expect(pricingEvents).toEqual([]);
+    } finally {
+      disposeOpenAIDecisionsRuntime();
+      await disposeDesktopBackendRegistry();
+      http.mockRestore();
       settings.mockRestore();
       await service.closeCommandDiscovery();
     }
@@ -2060,6 +2335,333 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const codexLiveCards = registry.listLiveTokenMiserSubAgents(sharedThreadId, "codex");
     expect(agLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${agEntry.objectId}`]);
     expect(codexLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${codexEntry.objectId}`]);
+  });
+
+  it("tracks Claude live context-window replays, compaction resets, and retrieval context tokens", async () => {
+    const tokenMiserStore = new TokenMiserStore(path.join(directory, "claude-replay-objects"));
+    Object.assign(registry, { tokenMiserStore });
+    const ledger = registryModules(registry).threadUsageLedger as unknown as {
+      observeAcpContextWindow(event: AgentEvent): void;
+      recordTokenMiserParentModelRequest(event: AgentEvent): Promise<void>;
+    };
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.integer({ min: 500, max: 10_000 }), { minLength: 3, maxLength: 7 }),
+        async (deltas) => {
+          const threadId = `claude-replay-${randomUUID()}`;
+          const gate = await tokenMiserStore.store({
+            backend: "claude",
+            baselineCharacters: 18_000,
+            baselineParentTokenCap: 7_500,
+            objectId: randomUUID(),
+            output: "c".repeat(18_000),
+            parentModel: "claude-opus-5-5",
+            replacementCharacters: 1_200,
+            summary: { summary: "Claude gate.", usefulDetails: [] },
+            threadId,
+            toolName: "Bash",
+            toolUseId: "toolu_1",
+            turnId: "turn-1",
+          });
+
+          let used = 20_000;
+          for (const delta of deltas) {
+            used += delta;
+            const event: AgentEvent = {
+              backend: "claude",
+              notification: {
+                method: "thread/contextWindow/updated",
+                params: {
+                  threadId,
+                  turnId: "turn-1",
+                  usedTokens: used,
+                  modelContextWindow: 1_000_000,
+                },
+              },
+            };
+            ledger.observeAcpContextWindow(event);
+            await ledger.recordTokenMiserParentModelRequest(event);
+          }
+
+          await tokenMiserStore.flushThread(threadId);
+          const updated = await tokenMiserStore.readMetadata(gate.objectId);
+          // First two observations warm up the gate; every subsequent strictly increasing observation counts as 1 replay.
+          expect(updated?.parentRequestsObservedAfterGate).toBe(deltas.length);
+          expect(updated?.cachedReplayCount).toBe(deltas.length - 2);
+
+          // Verify observeAcpContextWindow populated Claude parentContextTokens for retrieval round-trip accounting.
+          expect(await tokenMiserStore.confirmDirectRetrieval({
+            objectId: gate.objectId,
+            threadId,
+            backend: "claude",
+            bytes: 512,
+          })).toBe(true);
+          const afterRetrieval = await tokenMiserStore.readMetadata(gate.objectId);
+          expect(afterRetrieval?.retrievalRequestCachedTokens).toBe(used);
+          expect(afterRetrieval?.retrievalRequestUncachedTokens).toBe(
+            Math.max(1_000, Math.round(used * 0.05)),
+          );
+
+          // A >50% context drop (compaction) stops replay tracking on the older gate.
+          const compactedEvent: AgentEvent = {
+            backend: "claude",
+            notification: {
+              method: "thread/contextWindow/updated",
+              params: {
+                threadId,
+                turnId: "turn-2",
+                usedTokens: Math.floor(used / 4),
+                modelContextWindow: 1_000_000,
+              },
+            },
+          };
+          ledger.observeAcpContextWindow(compactedEvent);
+          await ledger.recordTokenMiserParentModelRequest(compactedEvent);
+          await tokenMiserStore.flushThread(threadId);
+          const stopped = await tokenMiserStore.readMetadata(gate.objectId);
+          expect(stopped?.replayTrackingStoppedAt).toEqual(expect.any(Number));
+          expect(stopped?.cachedReplayCount).toBe(deltas.length - 2);
+        },
+      ),
+      { numRuns: 5 },
+    );
+  });
+
+  it("resolves Claude Turn-1 live parent model and SDK catalog aliases for Token Miser pricing", async () => {
+    const ledger = registryModules(registry).threadUsageLedger;
+    const claudeBackend = (registry as unknown as {
+      claudeBackend: {
+        sessions: Map<string, { config: { model?: string }; session: { thread: { model?: string } } }>;
+        sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
+      };
+    }).claudeBackend;
+
+    claudeBackend.sdkCatalogResolutions = new Map([
+      ["default", "claude-opus-5-5[1m]"],
+      ["opus", "claude-opus-5-5"],
+      ["opus[1m]", "claude-opus-5-5[1m]"],
+    ]);
+    claudeBackend.sessions.set("claude-turn-1", {
+      config: { model: "opus[1m]" },
+      session: { thread: { model: "opus[1m]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-200k", {
+      config: { model: "opus[200k]" },
+      session: { thread: { model: "opus[200k]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-concrete-200k", {
+      config: { model: "claude-opus-5-5[200k]" },
+      session: { thread: { model: "claude-opus-5-5[200k]" } },
+    });
+    claudeBackend.sessions.set("claude-turn-default", {
+      config: {},
+      session: { thread: {} },
+    });
+
+    try {
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-1", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-200k", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-concrete-200k", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+      expect((await ledger.resolveTokenMiserParentModel("claude-turn-default", "claude"))?.model)
+        .toBe("claude-opus-5-5");
+    } finally {
+      claudeBackend.sessions.delete("claude-turn-1");
+      claudeBackend.sessions.delete("claude-turn-200k");
+      claudeBackend.sessions.delete("claude-turn-concrete-200k");
+      claudeBackend.sessions.delete("claude-turn-default");
+    }
+
+    // Once a usage row exists with a raw alias like "opus", resolve it to the canonical model id.
+    await store.upsertThreadUsageLine({
+      line: {
+        backend: "claude",
+        createdAt: Date.now(),
+        currency: "USD",
+        inputTokens: 1_000,
+        cachedInputTokens: 500,
+        uncachedInputTokens: 500,
+        outputTokens: 100,
+        reasoningOutputTokens: 0,
+        totalTokens: 1_100,
+        model: "opus",
+        priceStatus: "priced",
+        provider: "anthropic",
+        scope: "turn",
+        source: "live",
+        status: "finalized",
+        threadId: "claude-turn-2",
+        turnId: "t1",
+        totalCostMicros: 10_000,
+        uncachedInputCostMicros: 5_000,
+        cachedInputCostMicros: 2_000,
+        outputCostMicros: 3_000,
+        usageLineId: "claude-turn-2:t1:live",
+      },
+    });
+    const turn2 = await ledger.resolveTokenMiserParentModel("claude-turn-2", "claude");
+    expect(turn2?.model).toBe("claude-opus-5-5");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "replays a realistic multi-step Claude Turn-1 fixture with Bash, Glob, contextWindow replays, and positive USD savings",
+    async () => {
+    const tokenMiserStore = new TokenMiserStore(path.join(directory, "claude-fixture-objects"));
+    Object.assign(registry, { tokenMiserStore });
+    const ledger = registryModules(registry).threadUsageLedger as unknown as {
+      observeAcpContextWindow(event: AgentEvent): void;
+      recordTokenMiserParentModelRequest(event: AgentEvent): Promise<void>;
+      resolveTokenMiserParentModel(threadId: string, backend: "claude"): Promise<{ model?: string; serviceTier?: string } | undefined>;
+      withTokenMiserAccounting(params: {
+        backend: "claude";
+        threadId: string;
+        accounting: ThreadToolAccounting;
+      }): Promise<ThreadToolAccounting>;
+    };
+    const claudeBackend = (registry as unknown as {
+      claudeBackend: {
+        sessions: Map<string, { config: { model?: string }; session: { thread: { model?: string } } }>;
+        sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
+      };
+    }).claudeBackend;
+    const threadId = `claude-fixture-${randomUUID()}`;
+    const turnId = "turn-claude-1";
+    claudeBackend.sdkCatalogResolutions = new Map([["opus[1m]", "claude-opus-5-5[1m]"]]);
+    claudeBackend.sessions.set(threadId, {
+      config: { model: "opus[1m]" },
+      session: { thread: { model: "opus[1m]" } },
+    });
+
+    const reducer = new AutomaticCommandTokenMiser({
+      store: tokenMiserStore,
+      isEnabledForThread: async () => true,
+      resolveParentModel: (backend, tid) => ledger.resolveTokenMiserParentModel(tid, backend as "claude"),
+    });
+    const hooks = claudeTokenMiserHooks({
+      prepareBashCommand: (req) => reducer.prepareCommand({
+        backend: "claude",
+        threadId,
+        turnId,
+        toolName: "Bash",
+        ...req,
+      }),
+      confirmBashCompletion: async (req) => {
+        await reducer.confirmToolCompletion({
+          backend: "claude",
+          threadId,
+          ...req,
+        });
+      },
+      reducePostToolUseOutput: (req) => reducer.reducePostToolUseOutput({
+        backend: "claude",
+        threadId,
+        turnId,
+        ...req,
+      }),
+    });
+
+    try {
+      tokenMiserStore.startTurn(threadId, turnId, "claude");
+      // 1. Run a realistic noisy Bash command (>18 KB) via Claude PreToolUse + POSIX shell + PostToolUse.
+      const noisyPath = path.join(directory, "noisy.log");
+      const noisyBody = `${"INFO build step ok padding 0123456789abcdef0123456789\n".repeat(360)}FAIL src/price.test.mjs expected 76.29 got 76.28\n`;
+      await fs.writeFile(noisyPath, noisyBody, "utf8");
+      const preHook = hooks.PreToolUse![0]!.hooks[0]!;
+      const postHook = hooks.PostToolUse![0]!.hooks[0]!;
+      const preOut = await preHook(
+        {
+          hook_event_name: "PreToolUse",
+          tool_name: "Bash",
+          tool_use_id: "toolu_bash_1",
+          tool_input: { command: `sh -c 'cat "$1"' -- '${noisyPath}'` },
+          session_id: "sess-claude",
+          transcript_path: "/tmp/t.jsonl",
+          cwd: directory,
+        } as never,
+        "toolu_bash_1",
+        { signal: new AbortController().signal },
+      );
+      const wrapped = (preOut as { hookSpecificOutput?: { updatedInput?: { command?: string } } })
+        .hookSpecificOutput?.updatedInput?.command;
+      expect(wrapped).toBeDefined();
+      const { stdout } = await promisify(execFile)("/bin/sh", ["-c", wrapped!], { encoding: "utf8" });
+      expect(stdout).toContain("Output reference:");
+      expect(stdout).toContain("FAIL src/price.test.mjs expected 76.29 got 76.28");
+      await postHook(
+        {
+          hook_event_name: "PostToolUse",
+          tool_name: "Bash",
+          tool_use_id: "toolu_bash_1",
+          tool_input: { command: wrapped },
+          tool_response: { stdout, stderr: "" },
+          session_id: "sess-claude",
+          transcript_path: "/tmp/t.jsonl",
+          cwd: directory,
+        } as never,
+        "toolu_bash_1",
+        { signal: new AbortController().signal },
+      );
+
+      // 2. Also run an oversized Glob filenames[] result in the same turn.
+      const filenames = Array.from(
+        { length: 220 },
+        (_, idx) => `apps/desktop/src/main/feature-${idx}/module_${idx}.ts`,
+      );
+      const globOut = await postHook(
+        {
+          hook_event_name: "PostToolUse",
+          tool_name: "Glob",
+          tool_use_id: "toolu_glob_1",
+          tool_input: { pattern: "**/*.ts", path: "apps/desktop" },
+          tool_response: { durationMs: 10, numFiles: filenames.length, filenames, truncated: false },
+          session_id: "sess-claude",
+          transcript_path: "/tmp/t.jsonl",
+          cwd: directory,
+        } as never,
+        "toolu_glob_1",
+        { signal: new AbortController().signal },
+      );
+      expect((globOut as { hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[] } } })
+        .hookSpecificOutput?.updatedToolOutput?.filenames?.[0]).toContain("Output reference:");
+
+      // 3. Emit 5 live Claude context-window updates (2 warm-up + 3 counted cached replays).
+      for (const usedTokens of [25_000, 32_000, 41_000, 50_000, 62_000]) {
+        const event: AgentEvent = {
+          backend: "claude",
+          notification: {
+            method: "thread/contextWindow/updated",
+            params: { threadId, turnId, usedTokens, modelContextWindow: 1_000_000 },
+          },
+        };
+        ledger.observeAcpContextWindow(event);
+        await ledger.recordTokenMiserParentModelRequest(event);
+      }
+      await tokenMiserStore.flushThread(threadId);
+
+      // 4. Verify Token Miser accounting reports both interceptions, live cached replays, and positive USD savings.
+      const entries = await tokenMiserStore.listMetadata(threadId);
+      expect(entries).toHaveLength(2);
+      for (const entry of entries) {
+        expect(entry.parentModel).toBe("claude-opus-5-5");
+        expect(entry.cachedReplayCount).toBe(3);
+      }
+      const accounting = await ledger.withTokenMiserAccounting({
+        backend: "claude",
+        threadId,
+        accounting: await store.readThreadToolAccounting({ backend: "claude", threadId }),
+      });
+      expect(accounting.tokenMiser?.interceptionCount).toBe(2);
+      expect(accounting.tokenMiser?.cachedReplayCount).toBe(6);
+      expect(accounting.tokenMiser?.savings?.pricedGateCount).toBe(2);
+      expect(accounting.tokenMiser?.savings?.directlyObservedReplayCount).toBe(6);
+      expect(accounting.tokenMiser?.savings?.savingsMicros ?? 0).toBeGreaterThan(0);
+    } finally {
+      await reducer.close();
+      claudeBackend.sessions.delete(threadId);
+    }
   });
 });
 

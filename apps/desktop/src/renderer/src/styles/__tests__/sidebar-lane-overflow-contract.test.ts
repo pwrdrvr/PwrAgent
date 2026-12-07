@@ -86,10 +86,20 @@ describe("sidebar lane horizontal overflow", () => {
   it("bounds a PR chip by its line and lets only the repository prefix give way", () => {
     expect(lastValue(".pr-chip", "max-width")).toBe("100%");
     expect(lastValue(".pr-chip", "min-width")).toBe("0");
-    for (const shrinker of [".pr-chip > .pr-chip__trigger", ".pr-chip > .pr-chip__label", ".pr-chip__trigger > .pr-chip__label"]) {
+    for (const shrinker of [
+      ".pr-chip > .pr-chip__trigger",
+      ".pr-chip > .pr-chip__label",
+      ".pr-chip__trigger > .pr-chip__label",
+      ".pr-chip > .pr-chip__lead",
+      ".pr-chip__trigger > .pr-chip__lead",
+      ".pr-chip__lead > .pr-chip__label",
+    ]) {
       expect(lastValue(shrinker, "min-width"), shrinker).toBe("0");
       expect(lastValue(shrinker, "flex-shrink"), shrinker).toBe("1");
     }
+    // The `+N PRs` chip's lead has no `org/repo` prefix to give way, so it
+    // keeps its number whole.
+    expect(lastValue(".pr-chip--rollup > .pr-chip__lead", "flex-shrink")).toBe("0");
     expect(lastValue(".pr-chip__label", "overflow")).toBe("hidden");
     expect(lastValue(".pr-chip__repo", "min-width")).toBe("0");
     expect(lastValue(".pr-chip__repo", "overflow")).toBe("hidden");

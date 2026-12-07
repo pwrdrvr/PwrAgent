@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
@@ -61,6 +61,14 @@ export function StarMapContextCard(props: {
   // usage at all and Edits claimed it had touched no files, while the full
   // window showed both for the same thread.
   const cardContext = useStarMapCardContext(props.cardKey);
+  const lastArtifactsRevealKeyRef = useRef(0);
+  useEffect(() => {
+    const revealKey = cardContext.changesReveal?.key ?? 0;
+    if (revealKey > 0 && revealKey !== lastArtifactsRevealKeyRef.current) {
+      lastArtifactsRevealKeyRef.current = revealKey;
+      setTab("edits");
+    }
+  }, [cardContext.changesReveal]);
   // Provider status belongs to the instance the THREAD lives on, not to
   // this window: a map holds cards over several peers at once, so each
   // satellite reads the backends of its own host's instance.
@@ -151,6 +159,9 @@ export function StarMapContextCard(props: {
           backends={backendSummaries.backends}
           desktopApi={props.desktopApi}
           providerHost={providerHost}
+          artifacts={cardContext.artifacts}
+          outputFiles={cardContext.outputFiles}
+          changesReveal={cardContext.changesReveal}
           editedFileGroups={cardContext.editedFileGroups}
           // The rail is the only edits surface a chat card has: the card
           // composes through CompactComposer and renders no above-composer

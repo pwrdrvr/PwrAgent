@@ -1,10 +1,8 @@
 import type {
-  AppServerBackendKind,
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { classifyExplorationLabel } from "@pwragent/shared/command-action-labels";
-import { codexBrowserCompletionActivity } from "./codex-browser-completion";
 import {
   isPullRequestWatchToolDetail,
   isThreadReferenceToolDetail,
@@ -69,33 +67,6 @@ export function buildWorkPhaseDisplayItems(
   }
   flushRun();
   return items;
-}
-
-/**
- * Whether an item continues the run of assistant commentary drawn just above
- * it, so it shows no "Assistant" label of its own. Anything drawn between two
- * messages, such as a tool row, a thought or a notice, starts a new run, and
- * so does a message with its own provenance.
- */
-export function continuesAssistantRun(
-  previous: WorkPhaseDisplayItem | undefined,
-  item: WorkPhaseDisplayItem,
-  backend: AppServerBackendKind | undefined,
-): boolean {
-  return isPlainAssistantMessage(previous, backend)
-    && isPlainAssistantMessage(item, backend);
-}
-
-function isPlainAssistantMessage(
-  item: WorkPhaseDisplayItem | undefined,
-  backend: AppServerBackendKind | undefined,
-): boolean {
-  return item?.type === "entry"
-    && item.entry.type === "message"
-    && item.entry.role === "assistant"
-    && !item.entry.origin
-    // A finished browser task draws as an activity row.
-    && !codexBrowserCompletionActivity(item.entry, backend);
 }
 
 /**

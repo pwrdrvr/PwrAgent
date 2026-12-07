@@ -178,6 +178,8 @@ import {
   sanitizeMessagingContactLabel,
 } from "@pwragent/shared/messaging-contact-labels";
 import { DEFAULT_PASTED_IMAGE_MAX_PATCHES } from "../../shared/image-normalization";
+import { factoryProjectSettingsEdit, readFactoryProjectSettings } from "./factory-project-policy";
+import { factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
   ACP_AGENTS_ANTIGRAVITY_CLI_PATH_ENV,
@@ -285,6 +287,7 @@ export type DesktopSettingsConfig = {
     tokenMiserSummarizer?: TokenMiserSummarizerMode;
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
+    fileOutlineEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
@@ -311,6 +314,9 @@ export type DesktopSettingsConfig = {
   factory?: {
     /** `require_exact_head_review`: only an exact-head review covers a PR. */
     requireExactHeadReview?: boolean;
+    projectPolicies?: Record<string, import("@pwragent/shared/factory-autopilot").FactoryLocalProjectPolicy>;
+    tracking?: Record<string, boolean>;
+    workflowLibrary?: import("@pwragent/shared/factory-workflow").FactoryWorkflowLibrarySnapshot;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -1316,6 +1322,9 @@ export function desktopSettingsPatchToEdits(
   }
   if (patch.experimental?.researchEnabled !== undefined) {
     set(["experimental", "research_enabled"], patch.experimental.researchEnabled);
+  }
+  if (patch.experimental?.fileOutlineEnabled !== undefined) {
+    set(["experimental", "file_outline_enabled"], patch.experimental.fileOutlineEnabled);
   }
   if (patch.experimental?.resourceCheckoutsEnabled !== undefined) {
     set(
@@ -2561,6 +2570,29 @@ export function desktopSettingsPatchToEdits(
     set(["worktrees", "storage"], patch.worktrees.storage);
   }
   if (patch.worktrees) edits.push(...worktreeFolderEdits(patch.worktrees, currentTables));
+  const projectPolicy = patch.factory?.projectPolicy;
+  const projectTracking = patch.factory?.projectTracking;
+  const workflowLibrary = patch.factory?.workflowLibrary;
+  let updatedProjects = currentTables.factory?.projects;
+  if (projectPolicy || projectTracking) {
+    const policyEdit = projectPolicy && factoryProjectSettingsEdit(updatedProjects, projectPolicy.projectKey, projectPolicy.patch);
+    if (projectTracking) {
+      const trackingEdit = factoryProjectSettingsEdit(policyEdit?.value ?? updatedProjects, projectTracking.projectKey, undefined, projectTracking.tracked);
+      updatedProjects = trackingEdit.value;
+      if (!workflowLibrary) edits.push(trackingEdit);
+    } else if (policyEdit) {
+      updatedProjects = policyEdit.value;
+      if (!workflowLibrary) edits.push(policyEdit);
+    }
+  }
+  if (workflowLibrary) {
+    edits.push(
+      ...factoryWorkflowLibraryEdits(
+        { ...currentTables.factory, ...(updatedProjects !== undefined ? { projects: updatedProjects } : {}) },
+        workflowLibrary,
+      ),
+    );
+  }
   if (patch.factory?.requireExactHeadReview !== undefined) {
     edits.push({
       op: "set",
@@ -2938,6 +2970,7 @@ function normalizeDesktopConfig(
         readBoolean(experimental?.token_miser_default_enabled),
       codexAgentToolsMcp: readBoolean(experimental?.codex_agent_tools_mcp),
       researchEnabled: readBoolean(experimental?.research_enabled),
+      fileOutlineEnabled: readBoolean(experimental?.file_outline_enabled),
       resourceCheckoutsEnabled: readBoolean(
         experimental?.resource_checkouts_enabled,
       ),
@@ -2967,9 +3000,17 @@ function normalizeDesktopConfig(
         integratedTerminal?.windows_shell,
       ),
     },
-    factory: {
-      requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
-    },
+    factory: (() => {
+      const workflowLibrary = readFactoryWorkflowLibrary(factory);
+      const hasWorkflowLibrary = workflowLibrary.workflows.length > 0
+        || workflowLibrary.snippets.length > 0
+        || Object.keys(workflowLibrary.assignments).length > 0;
+      return {
+        ...readFactoryProjectSettings(factory?.projects),
+        ...(hasWorkflowLibrary ? { workflowLibrary } : {}),
+        requireExactHeadReview: readBoolean(factory?.require_exact_head_review),
+      };
+    })(),
     ui: {
       sidebarHidden: readBoolean(ui?.sidebar_hidden),
       contextRailPinned: readBoolean(ui?.context_rail_pinned),
@@ -5138,6 +5179,7 @@ function readCodexModelProviders(
         id: row.model,
         ...(row.label === undefined ? {} : { label: row.label }),
         ...(row.context_window === undefined ? {} : { contextWindow: row.context_window }),
+        ...(row.supports_audio === undefined ? {} : { supportsAudio: row.supports_audio }),
         ...(row.supports_image === undefined ? {} : { supportsImage: row.supports_image }),
         ...(row.reasoning_efforts === undefined ? {} : { reasoningEfforts: row.reasoning_efforts }),
         ...(row.default_reasoning_effort === undefined ? {} : { defaultReasoningEffort: row.default_reasoning_effort }),
@@ -5258,6 +5300,7 @@ function codexModelProviderTableEdits(
     provider: provider.id, base_url: provider.baseUrl, model: model.id,
     ...(model.label === undefined ? {} : { label: model.label }),
     ...(model.contextWindow === undefined ? {} : { context_window: model.contextWindow }),
+    ...(model.supportsAudio === undefined ? {} : { supports_audio: model.supportsAudio }),
     ...(model.supportsImage === undefined ? {} : { supports_image: model.supportsImage }),
     ...(model.reasoningEfforts === undefined ? {} : { reasoning_efforts: model.reasoningEfforts }),
     ...(model.defaultReasoningEffort === undefined ? {} : { default_reasoning_effort: model.defaultReasoningEffort }),

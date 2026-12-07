@@ -196,19 +196,19 @@ export function formatReviewTriageUsd(value: number): string {
   return `$${safe.toFixed(3)}`;
 }
 
-/** Formats a `[review]` TOML block for `.pwragent/factory.toml`. */
-export function formatFactoryReviewPolicyToml(policy: FactoryReviewPolicyConfig): string {
+/** Formats a `review:` YAML frontmatter block for `.pwragent/FACTORY.md`. */
+export function formatFactoryReviewPolicyYaml(policy: FactoryReviewPolicyConfig): string {
   const resolved = resolveEffectiveReviewPolicy(policy);
   return [
-    "[review]",
-    `max_rounds = ${resolved.maxRounds}`,
-    `later_rounds = "${resolved.laterRounds}"`,
-    `two_tier_enabled = ${resolved.twoTierEnabled}`,
-    `max_agent_batches = ${resolved.maxAgentBatches}`,
-    `threshold = ${resolved.threshold.toFixed(2)}`,
-    `concern_threshold = ${resolved.concernThreshold.toFixed(2)}`,
-    `drift_threshold = ${resolved.driftThreshold.toFixed(2)}`,
-    `tier1_provider = "${resolved.tier1Provider}"`,
+    "review:",
+    `  max_rounds: ${resolved.maxRounds}`,
+    `  later_rounds: ${resolved.laterRounds}`,
+    `  two_tier_enabled: ${resolved.twoTierEnabled}`,
+    `  max_agent_batches: ${resolved.maxAgentBatches}`,
+    `  threshold: ${resolved.threshold.toFixed(2)}`,
+    `  concern_threshold: ${resolved.concernThreshold.toFixed(2)}`,
+    `  drift_threshold: ${resolved.driftThreshold.toFixed(2)}`,
+    `  tier1_provider: ${resolved.tier1Provider}`,
   ].join("\n");
 }
 

@@ -18,6 +18,7 @@ import {
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import type {
+  AppServerThreadOutputFile,
   CodexEnvironmentActionRun,
   ThreadCompactionRecord,
   ThreadTokenMiserAccounting,
@@ -26,6 +27,7 @@ import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/cont
 import type { EditGroupCommitState, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadPricingSummary, ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { countChangesArtifacts, type ThreadArtifactRecord } from "@pwragent/shared/thread-artifacts";
 import type { ToolOutputIncidentExplorerLens } from "@pwragent/shared/contracts/tool-output-incidents";
 import { isThreadPendingWakeLive } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
@@ -86,6 +88,7 @@ import {
   type ContextTabId,
   type ContextRailTabId,
   type ActionRunsDock,
+  type ChangesReveal,
   type DetailsSegmentId,
   type EditedFilesDock,
 } from "./context-panels/context-tab";
@@ -238,6 +241,11 @@ type ThreadContextPanelProps = {
   onActiveTabChange: (tab: ContextTabId) => void;
   /** What the Details › Thread view needs from the thread's window. */
   detailsControls?: DetailsThreadControls;
+  /** Published, updated, read, and deleted artifacts for the Changes tab (newest first). */
+  artifacts?: readonly ThreadArtifactRecord[];
+  outputFiles?: readonly AppServerThreadOutputFile[];
+  /** The Changes section a turn card's overflow link asked to show. */
+  changesReveal?: ChangesReveal;
   /** Accumulated edited-file groups for the Edits tab (newest first). */
   editedFileGroups?: EditedFileGroup[];
   editedFileCommitStates?: Record<string, EditGroupCommitState>;
@@ -286,10 +294,15 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
     () => props.editedFileGroups ?? [],
     [props.editedFileGroups],
   );
+  const artifacts = useMemo(
+    () => props.artifacts ?? [],
+    [props.artifacts],
+  );
   const actionRuns = useMemo(() => props.actionRuns ?? [], [props.actionRuns]);
   // The rail renders on every streamed delta; the edit groups keep their
   // identity until an edit lands, so the Changes count is walked only then.
   const changedFiles = useMemo(() => countChangedFiles(editedFileGroups), [editedFileGroups]);
+  const countedArtifacts = useMemo(() => countChangesArtifacts(artifacts), [artifacts]);
   // The Pull requests tab counts what wakes this thread: this instance's own
   // list for a local thread, the owner's projection for a peer's, plus the
   // merge build watches its card lists from Continue After.
@@ -605,10 +618,15 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
     [clearRevealTimer, hideRailNow, isMouseInsideRail]
   );
 
-  const handlePortaledInteractionChange = useCallback(
-    (nextOpen: boolean) => {
-      portaledInteractionOpenRef.current = nextOpen;
-      setPortaledInteractionOpen(nextOpen);
+  // Menus and pickers report through one channel and a PR chip's enterable
+  // card through another: a card closing must not release a menu still open.
+  const portaledSourcesRef = useRef({ menu: false, prCard: false });
+  const setPortaledSourceOpen = useCallback(
+    (source: "menu" | "prCard", nextOpen: boolean) => {
+      portaledSourcesRef.current = { ...portaledSourcesRef.current, [source]: nextOpen };
+      const anyOpen = portaledSourcesRef.current.menu || portaledSourcesRef.current.prCard;
+      portaledInteractionOpenRef.current = anyOpen;
+      setPortaledInteractionOpen(anyOpen);
       if (nextOpen) {
         clearTimeout(hideTimerRef.current);
         clearRevealTimer();
@@ -617,6 +635,14 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       }
     },
     [clearRevealTimer],
+  );
+  const handlePortaledInteractionChange = useCallback(
+    (nextOpen: boolean) => setPortaledSourceOpen("menu", nextOpen),
+    [setPortaledSourceOpen],
+  );
+  const handlePrCardOpenChange = useCallback(
+    (nextOpen: boolean) => setPortaledSourceOpen("prCard", nextOpen),
+    [setPortaledSourceOpen],
   );
 
   useEffect(() => {
@@ -1172,6 +1198,13 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
       prCount ? `${prCount} pull request${prCount === 1 ? "" : "s"}` : undefined,
       prWatchCount ? `${prWatchCount} watch${prWatchCount === 1 ? "" : "es"} waking this thread` : undefined,
     ].filter(Boolean).join(" · ");
+    const outputCount = props.outputFiles?.length ?? 0;
+    const changesCount = changedFiles + countedArtifacts + outputCount;
+    const changesDescription = [
+      changedFiles ? `${changedFiles} file${changedFiles === 1 ? "" : "s"} changed` : undefined,
+      outputCount ? `${outputCount} output file${outputCount === 1 ? "" : "s"}` : undefined,
+      countedArtifacts ? `${countedArtifacts} artifact${countedArtifacts === 1 ? "" : "s"}` : undefined,
+    ].filter(Boolean).join(" · ") || undefined;
     return (
       <DetailsPanel
         segment={detailsSegment}
@@ -1179,8 +1212,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
         revealKey={activeTab}
         badges={{
           changes: {
-            count: changedFiles,
-            description: changedFiles ? `${changedFiles} file${changedFiles === 1 ? "" : "s"} changed` : undefined,
+            count: changesCount,
+            description: changesDescription,
           },
           prs: { count: prCount, description: prDescription || undefined },
           jobs: {
@@ -1223,12 +1256,16 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             showTooltip={showRailTooltip}
             hideTooltip={hideRailTooltip}
             onPortaledInteractionChange={handlePortaledInteractionChange}
+            onPrCardOpenChange={handlePrCardOpenChange}
           />
         );
       case "changes":
         return (
           <EditsPanel
             backend={thread.source}
+            artifacts={artifacts}
+            outputFiles={props.outputFiles}
+            changesReveal={props.changesReveal}
             groups={editedFileGroups}
             commitStatesByKey={props.editedFileCommitStates}
             worktreeRoot={editsWorktreeRoot}
@@ -1260,6 +1297,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
               onRefreshNavigation={props.onRefreshNavigation}
               onSetThreadPrAutoDispatch={props.onSetThreadPrAutoDispatch}
               thread={thread}
+              onPrCardOpenChange={handlePrCardOpenChange}
             />
             <div data-details-section="activity">
               <PrActivityPanel
@@ -1359,10 +1397,17 @@ function readTodoTabBadge(
     if (!view.seenKeys.has(wait.key)) unread += 1;
   }
   for (const todo of view.open) {
+    if (view.staleIds?.has(todo.id)) continue;
     if (!view.seenKeys.has(operatorTodoItemKey(todo.id))) unread += 1;
   }
   if (unread > 0) return { count: unread, unread: true };
-  const open = (view.openByThreadKey.get(threadKey)?.length ?? 0)
-    + (view.waitsByThreadKey.get(threadKey)?.length ?? 0);
+  const threadTodos = view.openByThreadKey.get(threadKey);
+  let activeThreadTodoCount = 0;
+  if (threadTodos) {
+    for (const todo of threadTodos) {
+      if (!view.staleIds?.has(todo.id)) activeThreadTodoCount += 1;
+    }
+  }
+  const open = activeThreadTodoCount + (view.waitsByThreadKey.get(threadKey)?.length ?? 0);
   return open > 0 ? { count: open, unread: false } : undefined;
 }

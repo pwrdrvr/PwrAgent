@@ -8,6 +8,7 @@ import { ThreadMarkdown as ProductionThreadMarkdown } from "../ThreadMarkdown";
 import { ensureSyntaxLanguage } from "../syntax-highlight";
 import { loadEmojiCatalog } from "../../../lib/emoji-shortcodes";
 import { MarkdownRenderingOptionsProvider, useIncrementalMarkdownRenderer } from "../../../lib/markdown-rendering-options";
+import { cloneMarkdownForComparison } from "./markdown-markup";
 
 const baseline = vi.hoisted(() => ({ enabled: false, incrementalRenders: 0 }));
 vi.mock("../IncrementalMarkdown", async (importOriginal) => {
@@ -54,7 +55,7 @@ afterEach(() => {
 // block that grew while mounted waits for the streaming debounce. Attribute
 // order only records when React set each attribute.
 function visibleMarkup(container: HTMLElement): string {
-  const clone = container.cloneNode(true) as HTMLElement;
+  const clone = cloneMarkdownForComparison(container);
   for (const token of clone.querySelectorAll("code span[style]")) token.replaceWith(...token.childNodes);
   clone.normalize();
   for (const element of clone.querySelectorAll("*")) {
@@ -112,6 +113,17 @@ const scenario: fc.Arbitrary<Scenario> = fc.tuple(
   fc.array(step, { minLength: 4, maxLength: 24, size: "max" }),
 );
 
+function expectFootnoteLabels(container: HTMLElement, label: string) {
+  const heading = container.querySelector("section[data-footnotes] > h2[id]");
+  for (const reference of container.querySelectorAll("a[data-footnote-ref]")) {
+    const descriptionId = reference.getAttribute("aria-describedby");
+    expect(descriptionId, label).toBeTruthy();
+    expect(heading, label).toHaveAttribute("id", descriptionId);
+    expect(container.ownerDocument.getElementById(descriptionId!), label).toBe(heading);
+  }
+  return heading?.id;
+}
+
 function replay([blocks, steps]: Scenario) {
   const document = blocks.join("");
   baseline.enabled = false;
@@ -119,6 +131,7 @@ function replay([blocks, steps]: Scenario) {
   baseline.enabled = true;
   const original = render(<StrictMode><ThreadMarkdown text="" /></StrictMode>);
   let shown = "";
+  let streamedFootnoteLabelId: string | undefined;
   const show = (content: string, label: string) => {
     const changed = content !== shown;
     shown = content;
@@ -129,13 +142,27 @@ function replay([blocks, steps]: Scenario) {
     baseline.enabled = true;
     original.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
     // Same mount history, different renderer.
-    expect(actual.container.innerHTML, `${label}: original renderer`).toBe(original.container.innerHTML);
+    expect(cloneMarkdownForComparison(actual.container).innerHTML, `${label}: original renderer`)
+      .toBe(cloneMarkdownForComparison(original.container).innerHTML);
+    const footnoteLabelId = expectFootnoteLabels(actual.container, `${label}: incremental renderer`);
+    if (footnoteLabelId) {
+      streamedFootnoteLabelId ??= footnoteLabelId;
+      expect(footnoteLabelId, label).toBe(streamedFootnoteLabelId);
+    }
+    expectFootnoteLabels(original.container, `${label}: original renderer`);
   };
   const reload = (label: string) => {
+    baseline.enabled = false;
+    const incrementalRenders = baseline.incrementalRenders;
     const fresh = render(<ThreadMarkdown text={shown} />);
-    // A streamed message must look like the same message after a reload.
-    expect(visibleMarkup(actual.container), `${label}: reload`).toBe(visibleMarkup(fresh.container));
-    fresh.unmount();
+    try {
+      if (shown) expect(baseline.incrementalRenders, `${label}: incremental reload`).toBeGreaterThan(incrementalRenders);
+      // A streamed message must look like the same message after a reload.
+      expect(visibleMarkup(actual.container), `${label}: reload`).toBe(visibleMarkup(fresh.container));
+      expectFootnoteLabels(fresh.container, `${label}: reload`);
+    } finally {
+      fresh.unmount();
+    }
   };
   let end = 0;
   try {
@@ -167,6 +194,46 @@ it("reads a frozen blockquote's footnote source from the text it was parsed from
     { kind: "append", size: 1 },
     { kind: "append", size: 1 },
   ]]);
+});
+
+it("keeps frozen footnote references linked to the label while details stream in", () => {
+  // The open details block invokes HTML sanitization after the first footnote
+  // reference has frozen. Closing the details block folds it into Markdown.
+  replay([
+    [
+      "[^n]: A footnote.\n\n",
+      "[^n] alpha\n\n",
+      "- item\n\n  ```ts\n  const alpha;\n  ```\n\n",
+      "<details>\n<summary>https://example.com/bare</summary>\n\n[^n]\n\n</details>\n\n",
+    ],
+    [
+      { kind: "append", size: 10 },
+      { kind: "append", size: 39 },
+      { kind: "reload" },
+      { kind: "append", size: 3 },
+      { kind: "append", size: 25 },
+      { kind: "reload" },
+    ],
+  ]);
+});
+
+it("keeps the footnote section marker stable after a table with inline HTML freezes", () => {
+  // The frozen table contains the raw HTML, so the rebuilt footer skips the
+  // HTML pass that the original renderer runs on the complete document.
+  replay([
+    [
+      "[^n]: A footnote.\n\n",
+      "| A | B |\n| --- | --- |\n| #12 | <em>alpha</em> [^n] |\n\n",
+      "```ts\nconst alpha;\n```\n\n",
+      "```ts\nconst alpha;\n```\n\n",
+    ],
+    [
+      { kind: "append", size: 23 },
+      { kind: "append", size: 29 },
+      { kind: "append", size: 4 },
+      { kind: "append", size: 18 },
+    ],
+  ]);
 });
 
 it("streams generated Markdown like the original renderer and like a reload", () => {

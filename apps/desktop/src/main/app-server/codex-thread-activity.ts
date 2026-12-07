@@ -55,6 +55,8 @@ type ActivityEvidence = {
   readonly observation?: CodexStatusObservation;
   /** Survives acknowledgement of observation by thread/list. */
   readonly statusWatermark: number;
+  /** Advances only on lifecycle events, not read-only thread snapshots. */
+  readonly lifecycleStatusWatermark: number;
   readonly origins: readonly { readonly owner: StartingTurnOrigin; readonly value: StartingTurnOrigin; readonly order: number }[];
   readonly admissions: readonly ReviewAdmission[];
   readonly reviewStarts: readonly ReviewStartAttempt[];
@@ -96,7 +98,7 @@ export type CodexThreadActivityEvent =
   | { type: "retry"; operation?: CodexRetryableOperation }
   | { type: "retryUpdated"; owner: object; patch: CodexOperationPatch }
   | { type: "retryReleased"; owner: object }
-  | { type: "observe"; observation: CodexStatusObservation; order: number }
+  | { type: "observe"; observation: CodexStatusObservation; order: number; source?: "lifecycle" | "read" }
   | { type: "seed"; status?: AppServerThreadStatus; order: number }
   | { type: "acknowledgeObservation"; observation: CodexStatusObservation }
   | { type: "restoreObservation"; sequence: number; previous?: CodexStatusObservation; order: number }
@@ -113,7 +115,7 @@ export type CodexThreadActivityEvent =
   | { type: "reviewChildUnlinked"; key: string };
 
 export function idleCodexThreadActivity(): CodexThreadActivity {
-  return { phase: "idle", turns: [], operations: [], deliveries: [], statusWatermark: 0, origins: [], admissions: [], reviewStarts: [], liveReviews: [], reviewChildren: [] };
+  return { phase: "idle", turns: [], operations: [], deliveries: [], statusWatermark: 0, lifecycleStatusWatermark: 0, origins: [], admissions: [], reviewStarts: [], liveReviews: [], reviewChildren: [] };
 }
 
 export function activeCodexOperation(state: Pick<CodexThreadActivity, "operations">): CodexOperationReceipt | undefined {
@@ -125,7 +127,8 @@ function classify(evidence: ActivityEvidence): CodexThreadActivity {
   evidence = {
     turns: evidence.turns, operations: evidence.operations, deliveries: evidence.deliveries, reservation: evidence.reservation,
     providerStatus: evidence.providerStatus, providerOrder: evidence.providerOrder,
-    observation: evidence.observation, statusWatermark: evidence.statusWatermark, origins: evidence.origins,
+    observation: evidence.observation, statusWatermark: evidence.statusWatermark,
+    lifecycleStatusWatermark: evidence.lifecycleStatusWatermark, origins: evidence.origins,
     admissions: evidence.admissions, reviewStarts: evidence.reviewStarts, liveReviews: evidence.liveReviews, reviewChildren: evidence.reviewChildren,
   };
   if (evidence.liveReviews.length) return { ...evidence, phase: "started", source: "review", review: evidence.liveReviews[0]!.record };
@@ -232,12 +235,36 @@ export function transition(
     case "retryReleased":
       return classify({ ...state, operations: state.operations.flatMap(operation => operation.owner !== event.owner ? [operation]
         : operation.lifetime === "settled-retained" ? [] : [{ ...operation, lifetime: "active" as const }]) });
-    case "observe":
-      return event.observation.sequence < state.statusWatermark ? state : classify({ ...state,
-        statusWatermark: event.observation.sequence, observation: event.observation,
+    case "observe": {
+      const isRead = event.source === "read";
+      const lifecycleStatusWatermark = isRead
+        ? state.lifecycleStatusWatermark
+        : Math.max(state.lifecycleStatusWatermark, event.observation.sequence);
+      // A read-only thread snapshot can lag behind a lifecycle terminal or idle
+      // event (e.g. thread/read returning active right after turn/completed
+      // before Codex transitions thread status to idle). Once lifecycle events
+      // have been observed for this thread, reads may still clear stale active
+      // state to idle, but never assert active or advance the watermark past an
+      // in-flight lifecycle terminal.
+      if (isRead && event.observation.status === "active" && state.lifecycleStatusWatermark > 0) {
+        return state;
+      }
+      const floor = !isRead && event.observation.status !== "active"
+        ? state.lifecycleStatusWatermark
+        : state.statusWatermark;
+      if (event.observation.sequence < floor) {
+        return lifecycleStatusWatermark === state.lifecycleStatusWatermark
+          ? state
+          : classify({ ...state, lifecycleStatusWatermark });
+      }
+      return classify({ ...state,
+        statusWatermark: Math.max(state.statusWatermark, event.observation.sequence),
+        lifecycleStatusWatermark,
+        observation: event.observation,
         providerStatus: event.observation.status,
         providerOrder: event.observation.status === "active" ? state.providerOrder ?? event.order : undefined,
       });
+    }
     case "seed":
       return event.status ? classify({ ...state, providerStatus: event.status,
         providerOrder: event.status === "active" ? state.providerOrder ?? event.order : undefined,

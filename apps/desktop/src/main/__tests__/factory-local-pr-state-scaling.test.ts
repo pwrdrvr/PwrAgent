@@ -15,7 +15,7 @@ import {
   partitionKanbanRows,
 } from "../../renderer/src/features/factory/factory-board";
 import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
-import { collectFactoryLocalPrStates } from "../factory/factory-local-pr-state";
+import { collectFactoryLocalPrStates, createFactoryActivitySnapshot } from "../factory/factory-local-pr-state";
 
 const REPO = { host: "github.com" as const, owner: "northwind-labs", name: "Aster" };
 const REPO_ID = "R_scale";
@@ -292,4 +292,29 @@ describe("Factory Kanban scaling audit", () => {
       }
     }
   });
+});
+
+it.each([8, 16, 32])("shares one owner activity scan across %i repository reads with overlapping PR numbers", async (count) => {
+  const snapshot = createFactoryActivitySnapshot();
+  let liveScans = 0;
+  let federatedScans = 0;
+  const names = Array.from({ length: count }, (_, index) => "project-" + index);
+  const live = names.flatMap((repo, i) => i % 2 ? [] : [{
+    parentBackend: "codex" as const, parentThreadId: repo,
+    pullRequests: [{ provider: REPO.host, org: REPO.owner, repo, number: 42 }],
+  }]);
+  const rows = await Promise.all(names.map((name) => collectFactoryLocalPrStates(
+    { ...REPO, name }, [{ number: 42 }], 0, {
+      liveReviews: () => { liveScans++; return live; },
+      federatedThreads: () => { federatedScans++; return []; },
+      linkedThreadKeys: () => undefined,
+      readOverlays: async () => ({}),
+      hasActiveTurn: () => false,
+      isArchived: () => false,
+      iterateThreadReviews: () => [],
+    }, snapshot,
+  )));
+  expect(liveScans).toBe(1);
+  expect(federatedScans).toBe(1);
+  expect(rows.map((states) => !!states.get(42)?.agentRunning)).toEqual(names.map((_, index) => index % 2 === 0));
 });

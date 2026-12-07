@@ -1,4 +1,5 @@
 import type { ArchiveDisplayDemand } from "./archive-display-demand";
+import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import type { LivePricingLines } from "./live-pricing-lines";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
@@ -228,7 +229,7 @@ export type BackendClient = {
   readConfiguredMcpServerNames?(params?: {
     cwd?: string;
   }): Promise<string[]>;
-  invalidateThreadListings?(notification?: AppServerNotification, scope?: "active" | "all"): void;
+  invalidateThreadListings?: CodexAppServerClient["invalidateThreadListings"];
   shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
   scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(
@@ -344,6 +345,7 @@ export type BackendClient = {
   ): () => void;
   readThread(params: {
     threadId: string;
+    deferCommandOutput?: boolean;
     includeTurns?: boolean;
     before?: string;
     limit?: number;
@@ -508,6 +510,8 @@ export type BackendClient = {
     reasoningEffort?: string;
     fastMode?: boolean;
   }): Promise<{ threadId: string; turnId: string; itemId?: string }>;
+  readMcpApp?: CodexAppServerClient["readMcpApp"];
+  callMcpAppTool?: CodexAppServerClient["callMcpAppTool"];
   listMcpServers?(params: {
     threadId?: string;
     detail: ListThreadMcpServersResponse["detail"];
@@ -588,7 +592,7 @@ export type QuitThreadSource = {
 export type LiveCodexToolItem = { turnId: string; itemType: string; turnEnded?: boolean };
 
 export type PendingServerRequest = {
-  owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string };
+  owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string; elicitationId?: string };
   backend: AppServerBackendKind;
   notification: AppServerPendingRequestNotification;
   resolve: (response: SubmitServerRequestRequest["response"]) => void;
@@ -1172,8 +1176,11 @@ export type ArchivedMetadataObservation = {
 };
 
 export type ThreadListCacheState = {
+  /** Scoped cache entries that supplied a stack aggregate with deferred picker choices. */
+  stackChildren?: Map<string, ThreadListCacheState>;
   archived: boolean;
   forceRefresh?: boolean;
+  requiresSuccessfulCodexRead?: boolean;
   backend?: AppServerBackendKind;
   /** An aggregate cache entry forwards display demand to its nested Codex observation. */
   codexArchiveDisplay?: ArchiveDisplayDemand;
@@ -1470,6 +1477,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "markThreadToolInvocationsNoisy"
     | "setThreadSpendAlertPending"
     | "persistThreadToolInvocationBoundary"
+    | "upsertThreadToolInvocations"
     | "upsertThreadSubAgents"
     | "upsertThreadUsageLines"
     | "writeThreadGitWorkingStateCacheEntry"
@@ -1519,6 +1527,7 @@ export type PendingLiveThreadUsageLine = {
   line: ThreadUsageLineRecord;
   observationSequence: number;
   acpCompletion?: AcpUsageTurnCompletion;
+  limitObservation?: UsageLimitObservation;
 };
 
 export type LiveThreadUsageBatch = {
@@ -1535,6 +1544,31 @@ export type LiveCodexNativeSubAgentUsage = Pick<
   "monitorUsage" | "preferredModel" | "preferredReasoningEffort" | "updatedAt"
 > & {
   lines: LivePricingLines;
+};
+
+/**
+ * A running managed review or task monitor's latest usage, held in memory
+ * until turn terminal, completion, cancellation, or shutdown so streaming
+ * token updates do not thrash SQLite on every LLM response.
+ */
+export type LiveTaskMonitorUsage = {
+  kind: "review" | "monitor";
+  backend: AppServerBackendKind;
+  /** Backend column stamped on the usage lines (matches SQLite readThreadPricing). */
+  usageLineBackend: AppServerBackendKind;
+  parentBackend: AppServerBackendKind;
+  parentThreadId: string;
+  monitorId: string;
+  monitorThreadId: string;
+  monitorTurnId?: string;
+  lines: LivePricingLines;
+  lineSequences: Map<string, number>;
+  monitorUsage?: TaskMonitorUsageSnapshot;
+  cardDirty: boolean;
+  sequence: number;
+  updatedAt: number;
+  reviewRecord?: ReviewSubAgentRecord;
+  monitorRecord?: TaskMonitorDelegationRecord;
 };
 
 export type LiveThreadUsageEmitWork = {
@@ -1563,9 +1597,40 @@ export type LiveThreadUsageAggregate = {
   usage: TaskMonitorTokenUsageBreakdown;
 };
 
+export type LiveThreadRequestUsageEntry = {
+  observedAt: number;
+  tokens: TaskMonitorTokenUsageBreakdown;
+};
+
+export type LiveThreadRequestPricingCache = {
+  key: string;
+  valid: boolean;
+  catalogId?: string;
+  currency?: "USD";
+  provider?: string;
+  serviceTier?: string;
+  firstRateId?: string;
+  firstCatalogVersion?: string;
+  apiRateIds?: readonly string[];
+  catalogVersions?: readonly (string | undefined)[];
+  codexCreditsValid?: boolean;
+  codexCreditRateIds?: readonly string[];
+  codexCreditTotalMicros?: number;
+  cacheWriteInputCostMicros?: number;
+  cachedInputCostMicros?: number;
+  outputCostMicros?: number;
+  totalCostMicros?: number;
+  uncachedInputCostMicros?: number;
+};
+
 export type LiveThreadRequestUsage = {
   cumulativeInputTokens: number;
-  requests: Array<{ observedAt: number; tokens: TaskMonitorTokenUsageBreakdown }>;
+  latestRequest: LiveThreadRequestUsageEntry;
+  length: number;
+  previous?: LiveThreadRequestUsage;
+  requestTotal: TaskMonitorTokenUsageBreakdown;
+  pricingCache?: LiveThreadRequestPricingCache;
+  readonly requests: ReadonlyArray<LiveThreadRequestUsageEntry>;
 };
 
 export type RequestComponentsCost = {

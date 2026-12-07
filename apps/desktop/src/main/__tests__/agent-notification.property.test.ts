@@ -432,7 +432,7 @@ describe("agent notices", () => {
     }), { numRuns: 5 });
   });
 
-  it("delivers a notice interrupted mid-delivery once, then marks it failed", async () => {
+  it("refuses cancellation after a crash during delivery and never delivers the notice again", async () => {
     await withWorld(async (world) => {
       world.crashAfterDelivery = true;
       await world.send(THREADS[0]!, 0);
@@ -445,6 +445,10 @@ describe("agent notices", () => {
            AND (claim_owner IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?)`,
       ).get(world.clock + LEASE_MS + 1)).toBeUndefined();
       await world.restart();
+      const recovered = world.store.get(id);
+      expect(recovered?.status).toBe("failed");
+      await expect(world.service.cancel({ id })).rejects.toThrow(/can no longer be cancelled/);
+      expect(world.store.get(id)).toEqual(recovered);
       await world.tick(24 * 60 * MINUTE);
       expect(world.deliveredCount(id)).toBe(1);
       expect(world.store.get(id)?.status).toBe("failed");

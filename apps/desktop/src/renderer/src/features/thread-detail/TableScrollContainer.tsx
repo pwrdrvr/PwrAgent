@@ -303,12 +303,24 @@ function measureStickyAncestorInset(
           current.classList.contains("transcript-activity")
           && !current.classList.contains("transcript-activity--warning")
         )
-        || current.classList.contains("transcript-activity__detail")
+        // A warning activity keeps its detail rows in flow (app.css sets them
+        // `position: static`), so they pin nothing.
+        || (
+          current.classList.contains("transcript-activity__detail")
+          && !current.closest(".transcript-activity--warning")
+        )
       ) {
         inset += TRANSCRIPT_PIN_STEP_PX;
       }
     }
     current = current.parentElement;
+  }
+  if (inset > 0) {
+    // The pinned headers stick at the scroller's content edge, below its top
+    // padding, while this inset is measured from the scrollport's top edge.
+    // Without the padding the table header pinned that far up inside the
+    // innermost pinned header, which covered its top.
+    inset += Number.parseFloat(window.getComputedStyle(scrollAncestor).paddingTop) || 0;
   }
   return inset;
 }

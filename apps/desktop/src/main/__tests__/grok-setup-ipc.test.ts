@@ -154,10 +154,12 @@ it("stores nothing and refreshes nothing when the update fails", async () => {
   }
 });
 
-it("refuses a Federation viewer and reports nothing without an xAI Grok", async () => {
+it("refuses a Federation viewer on every Grok setup action and reports nothing without an xAI Grok", async () => {
+  const managed = await import("../acp/grok-managed-runtime");
   const run = vi.fn();
+  const refresh = vi.fn(async () => undefined);
   const dispose = registerGrokSetupIpc({
-    refresh: vi.fn(async () => undefined),
+    refresh,
     externalUpdate: {
       readTarget: () => undefined,
       resolveEnv: async () => ({}),
@@ -171,11 +173,24 @@ it("refuses a Federation viewer and reports nothing without an xAI Grok", async 
     await expect(call(owner(), { action: "read-external-update" })).resolves.toEqual({ ok: true });
     await expect(call(owner(), { action: "update-external" })).resolves.toMatchObject({ ok: false });
     mock.federation.mockReturnValue(true);
-    await expect(call(owner(), { action: "update-external" })).resolves.toEqual({
-      ok: false,
-      message: "A remote window cannot update this machine's Grok.",
-    });
+    for (const request of [
+      { action: "read" as const },
+      { action: "check-update" as const },
+      { action: "install" as const },
+      { action: "read-external-update" as const },
+      { action: "update-external" as const },
+      { action: "install-guide" as const },
+    ]) {
+      await expect(call(owner(), request)).resolves.toEqual({
+        ok: false,
+        message: "A remote window cannot update this machine's Grok.",
+      });
+    }
     expect(run).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(managed.readManagedGrokStatus).not.toHaveBeenCalled();
+    expect(managed.checkLatestGrokRelease).not.toHaveBeenCalled();
+    expect(managed.installManagedGrokRuntime).not.toHaveBeenCalled();
   } finally {
     dispose();
   }

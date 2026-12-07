@@ -1,3 +1,4 @@
+import type { ClaudeChecklistDeltaRecord } from "./claude-checklist";
 import type { ClaudeUsageTotals } from "./claude-usage";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -52,6 +53,10 @@ export type ClaudeSession = {
   cwd: string;
   /** Set only after the SDK confirms initialization; used by query({ resume }). */
   sdkSessionId?: string;
+  /** Claude cleared the conversation. Only a later init can name a resumable session. */
+  awaitingResetInit?: true;
+  /** Past reset sessions for SDK sub-agent transcript reads, newest first. */
+  resetSessionIds?: string[];
   /**
    * The folder whose Claude project holds `sdkSessionId`'s file, when the
    * thread has since moved to another cwd. Claude keeps a resumed session's
@@ -387,6 +392,16 @@ export class ClaudeSessionStore {
       );
       await appendFile(destination, [...retained, ...record].map((line) => JSON.stringify(line)).join("\n") + "\n", { mode: 0o600 });
     });
+  }
+
+  async appendChecklistDelta(id: string, delta: ClaudeChecklistDeltaRecord): Promise<void> {
+    if (this.forgotten.has(id)) return;
+    const held = this.memory.get(id);
+    if (held) {
+      held.history.apply([structuredClone(delta)]);
+      return;
+    }
+    await this.withWrite(id, () => appendFile(this.file(id, "jsonl"), JSON.stringify(delta) + "\n", { mode: 0o600 }));
   }
 
   /** Drop `beforeEntryId` and every entry recorded after it; returns the truncation's id. */

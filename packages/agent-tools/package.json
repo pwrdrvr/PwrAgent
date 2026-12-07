@@ -12,7 +12,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "@pwrdrvr/codex-app-server-protocol": "0.164.0",
+    "@pwrdrvr/codex-app-server-protocol": "0.174.0",
     "@types/node": "^24.12.4"
   },
   "scripts": {

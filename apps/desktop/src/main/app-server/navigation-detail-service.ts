@@ -199,7 +199,7 @@ export type NavigationDetailRegistry = Pick<
   | "readNavigationThreadLink"
   | "readSelectedWorkspaceGitStatus"
   | "resolveThread"
->;
+> & Partial<Pick<DesktopBackendRegistry, "resolveNativeSubAgentsForThread">>;
 
 type ActionHistorySnapshot = {
   version: string;
@@ -423,9 +423,12 @@ export class NavigationDetailService {
             { ...summary, inbox: { inInbox: false }, prs: overlay?.prs },
           ], prDemand);
           all = thread?.prs ?? [];
+        } else if (name === "codexNativeSubAgents") {
+          all = this.registry.resolveNativeSubAgentsForThread
+            ? await this.registry.resolveNativeSubAgentsForThread(summary)
+            : summary.codexNativeSubAgents ?? [];
         } else {
-          all = name === "codexNativeSubAgents" ? summary.codexNativeSubAgents ?? []
-            : overlay?.[name] ?? (name === "worktreeSnapshots" ? summary.worktreeSnapshots : undefined) ?? [];
+          all = overlay?.[name] ?? (name === "worktreeSnapshots" ? summary.worktreeSnapshots : undefined) ?? [];
         }
         count = all.length;
         manifestRevision = revision({ ref: request.ref, name, values: all });
@@ -520,8 +523,11 @@ export class NavigationDetailService {
     const environmentCwd = thread.codexEnvironmentOptions === undefined
       ? resolveThreadWorkspaceCwd(thread)
       : undefined;
-    const [subAgentCollection, workspaceMissing, activeCards, activePrWatches, pendingWakes, workspaceDirectories, primaryGitRepository, environmentOptions] = await Promise.all([
+    const [subAgentCollection, codexNativeSubAgents, workspaceMissing, activeCards, activePrWatches, pendingWakes, workspaceDirectories, primaryGitRepository, environmentOptions] = await Promise.all([
       this.subAgentCollectionManifest(request.ref, summary),
+      this.registry.resolveNativeSubAgentsForThread
+        ? this.registry.resolveNativeSubAgentsForThread(summary)
+        : Promise.resolve(thread.codexNativeSubAgents ?? []),
       restoringWorktree ? undefined : detectMissingThreadWorkspace(thread, {
         readBranch: async (repositoryPath) =>
           (await this.registry.readSelectedWorkspaceGitStatus(repositoryPath))?.currentBranch,
@@ -542,12 +548,15 @@ export class NavigationDetailService {
       thread.primaryGitRepository ?? resolvePrimaryThreadRepoKey(thread, undefined, { demand: prDemand }),
       environmentCwd ? listCodexEnvironmentOptions(environmentCwd).catch(() => undefined) : undefined,
     ]);
-    const collections: NonNullable<NavigationSelectedDetailResponse["collections"]> = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => name === "subAgents"
-      ? { name, ...subAgentCollection }
-      : {
-          name, count: thread[name]?.length ?? 0,
-          revision: revision({ ref: request.ref, name, values: thread[name] ?? [] }),
-        });
+    const collections: NonNullable<NavigationSelectedDetailResponse["collections"]> = NAVIGATION_DETAIL_COLLECTION_NAMES.map((name) => {
+      if (name === "subAgents") return { name, ...subAgentCollection };
+      const values = name === "codexNativeSubAgents" ? codexNativeSubAgents : thread[name] ?? [];
+      return {
+        name,
+        count: values.length,
+        revision: revision({ ref: request.ref, name, values }),
+      };
+    });
     // Checked on every detail read, never stored: one stat while the folder
     // exists. Viewers on other instances get the owner's answer.
     const workspaceHibernated = workspaceMissing ? undefined
@@ -577,9 +586,11 @@ export class NavigationDetailService {
     // Live gate events and selected-detail refreshes must expose the same
     // helpers before persistence at turn end; active cards come from the
     // partial index, never from the thread's whole card history.
-    const composerCards = summary.source === "codex"
-      ? this.registry.mergeLiveTokenMiserSubAgents(summary.id, activeCards)
-      : activeCards;
+    const composerCards = this.registry.mergeLiveTokenMiserSubAgents(
+      summary.id,
+      activeCards,
+      summary.source,
+    );
     configuration.activeSubAgents = [];
     // The owner's watches, so a peer viewer reads the same list. Detail only:
     // it is projected per read and never stored with the navigation row.
@@ -663,9 +674,8 @@ export class NavigationDetailService {
       live,
       read: (offset, limit) => store.listThreadSubAgentPage({ ...thread, excludeMonitorIds, offset, limit }),
     });
-    if (summary.source !== "codex") return cards;
     // Live usage lands on the page's own cards and never moves one.
-    const merged = new Map(this.registry.mergeLiveTokenMiserSubAgents(summary.id, cards)
+    const merged = new Map(this.registry.mergeLiveTokenMiserSubAgents(summary.id, cards, summary.source)
       .map((card) => [card.monitorId, card]));
     return cards.map((card) => merged.get(card.monitorId) ?? card);
   }
@@ -681,7 +691,18 @@ export class NavigationDetailService {
     // The order is part of the revision: a cursor issued while Codex
     // collections were ordered by `updatedAt` must not page this order.
     if (summary.source !== "codex") {
-      return { count: stored.count, revision: revision({ ref, name: "subAgents", order: "created", stored }) };
+      const liveSource = this.registry.readLiveSubAgentRevisionSource(summary.id, summary.source);
+      const hasLive = Array.isArray(liveSource) && liveSource.some((part) => Array.isArray(part) && part.length > 0);
+      return {
+        count: stored.count,
+        revision: revision({
+          ref,
+          name: "subAgents",
+          order: "created",
+          stored,
+          ...(hasLive ? { live: liveSource } : {}),
+        }),
+      };
     }
     // Live gates add to the count only when not yet persisted.
     const liveIds = this.registry.listLiveTokenMiserSubAgents(summary.id).map((card) => card.monitorId);

@@ -23,6 +23,7 @@ export const THREAD_HOTKEY_ACTIONS = [
   "threads.toggle_unread",
   "threads.lock",
   "threads.copy_link",
+  "threads.send_to_machine",
 ] as const satisfies readonly KeybindingActionId[];
 
 export type ThreadHotkeyAction = (typeof THREAD_HOTKEY_ACTIONS)[number];

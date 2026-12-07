@@ -41,6 +41,7 @@ import {
 } from "./review-clipboard";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { TranscriptTime } from "./TranscriptTime";
 import {
   ReviewFindingActions,
   ReviewFindingResolution,
@@ -368,6 +369,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
               applications={props.applications}
               className="transcript-review__body"
               desktopApi={props.desktopApi}
+              directoryPaths={props.directoryPaths}
               fileViewerContext={props.fileViewerContext}
               text={body}
               threadLinkSource={props.threadLinkSource}
@@ -376,14 +378,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         </div>
         <div className="transcript-review__header-actions">
           {props.entry.createdAt ? (
-            <time className="transcript-message__time">
-              {new Intl.DateTimeFormat(undefined, {
-                month: "short",
-                day: "numeric",
-                hour: "numeric",
-                minute: "2-digit",
-              }).format(props.entry.createdAt)}
-            </time>
+            <TranscriptTime className="transcript-message__time" timestamp={props.entry.createdAt} />
           ) : null}
           <TranscriptCopyButton
             className="transcript-copy-button--review"
@@ -487,6 +482,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                   applications={props.applications}
                   className="transcript-review__finding-body"
                   desktopApi={props.desktopApi}
+                  directoryPaths={props.directoryPaths}
                   fileViewerContext={props.fileViewerContext}
                   text={finding.body}
                   threadLinkSource={props.threadLinkSource}

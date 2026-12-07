@@ -93,10 +93,12 @@ export function resolveAgentToolCatalogs(params: {
   forgeToolPolicy?: ForgeAgentToolPolicy;
   threadOrchestrationHandler?: PwrAgentThreadOrchestrationHandler;
   tokenMiserStore?: TokenMiserStore;
+  tokenMiserDirectDelivery?: boolean;
   boundedCommandCapture?: import("../token-miser/bounded-command").BoundedCommandCapture;
   tokenMiserFocused?: TokenMiserFocusedSummaries;
   starMapHandler?: PwrAgentStarMapHandler;
   threadTodoHandler?: PwrAgentThreadTodoHandler;
+  fileOutlineTool?: import("./agent-tool-definition").AgentToolDefinition;
   terminalOutputHandler?: TerminalOutputToolHandler;
   openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   factoryHandler?: PwrAgentFactoryHandler;
@@ -121,6 +123,7 @@ export function resolveAgentToolCatalogs(params: {
   const appDynamicTools = appRouter.buildDynamicToolSpecs();
   const threadRouter = new AgentToolRouter([
     ...buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler),
+    ...(params.fileOutlineTool ? [params.fileOutlineTool] : []),
     ...buildTerminalOutputToolDefinitions(params.terminalOutputHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent thread tool." });
   const threadDynamicTools = threadRouter.buildDynamicToolSpecs();
@@ -168,7 +171,12 @@ export function resolveAgentToolCatalogs(params: {
   ]);
   const mcpConnectionDynamicTools = mcpConnectionRouter.buildDynamicToolSpecs();
   const tokenMiserRouter = new AgentToolRouter(
-    buildTokenMiserToolDefinitions(params.tokenMiserStore, params.tokenMiserFocused, params.boundedCommandCapture),
+    buildTokenMiserToolDefinitions(
+      params.tokenMiserStore,
+      params.tokenMiserFocused,
+      params.boundedCommandCapture,
+      params.tokenMiserDirectDelivery ? { directDelivery: true } : undefined,
+    ),
   );
   const tokenMiserDynamicTools = tokenMiserRouter.buildDynamicToolSpecs();
   const starMapRouter = buildPwrAgentStarMapToolRouter(params.starMapHandler);

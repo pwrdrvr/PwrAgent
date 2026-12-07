@@ -2,6 +2,7 @@ import { execFile as execFileCallback, spawn } from "node:child_process";
 import os from "node:os";
 import { promisify } from "node:util";
 import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
+import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 import { sidebarCheckoutLaunchBudget, type CheckoutPathClass, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runtime";
 import { startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
@@ -48,6 +49,12 @@ type GitCommandOptions = {
 export async function runGitCommand(
   cwd: string, args: string[], options: GitCommandOptions = {}, schedule?: ScheduleGit,
 ): Promise<GitOutput> {
+  gitLaunchCircuitBreaker.throwIfOpen({
+    cwd,
+    args,
+    purpose: options.purpose,
+    stackCheckoutSource: options.stackCheckoutSource,
+  });
   const launch = (started?: () => void) => {
     const run = () => launchGitCommand(cwd, args, options, started);
     return schedule ? schedule(run) : run();
@@ -72,6 +79,12 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
   if (admission) await admission;
   options.checkDemand?.();
   options.signal?.throwIfAborted();
+  gitLaunchCircuitBreaker.admit({
+    cwd,
+    args,
+    purpose: options.purpose,
+    stackCheckoutSource: options.stackCheckoutSource,
+  });
   const gitArgs = options.useProcessCwd ? args : ["-C", cwd, ...args];
   const childCwd = options.useProcessCwd ? cwd : os.tmpdir();
   const windowsJobLaunch =
@@ -152,8 +165,10 @@ export async function runGitCommandBinary(
     maxBuffer?: number;
   } = {},
 ): Promise<Buffer> {
+  gitLaunchCircuitBreaker.throwIfOpen({ cwd, args });
   const env = gitCommandEnvironment(options.env ?? process.env);
   const git = await resolveGitExecutable(options.env ?? process.env);
+  gitLaunchCircuitBreaker.admit({ cwd, args });
   const finishDiagnostic = gitSubprocessDiagnostics.startGit(cwd, args);
   let failed = true;
   try {
@@ -185,8 +200,10 @@ export async function streamGitCommand(
     purpose?: GitSubprocessPurpose;
   },
 ): Promise<{ stopped: boolean }> {
+  gitLaunchCircuitBreaker.throwIfOpen({ cwd, args, purpose: options.purpose });
   const env = gitCommandEnvironment(options.env ?? process.env);
   const command = await resolveGitExecutable(options.env ?? process.env);
+  gitLaunchCircuitBreaker.admit({ cwd, args, purpose: options.purpose });
   const gitArgs = ["-C", cwd, ...args];
   const job = process.platform === "win32"
     ? wrapCommandInWindowsJob({

@@ -215,6 +215,7 @@ export function SubAgentTranscriptWindow() {
           </header>
 
           <TranscriptList
+            inspectionOnly
             desktopApi={desktopApi}
             entries={entries}
             error={state.error}

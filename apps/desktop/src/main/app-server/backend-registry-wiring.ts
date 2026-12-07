@@ -82,12 +82,31 @@ import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gate
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { READ_MCP_CONTEXT } from "../mcp-connections/mcp-gateway-context";
 import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
-import { getTokenMiserBridgeDescriptorPath, TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
+import {
+  buildCodexPreToolUseRewriteOutput,
+  getTokenMiserBridgeDescriptorPath,
+  parseCodexPostToolUsePayload,
+  parseCodexPreToolUsePayload,
+  TokenMiserHookBridge,
+} from "../token-miser/token-miser-hook-bridge";
 import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
-import { TOKEN_MISER_DIAGNOSTICS_DIRNAME } from "../token-miser/token-miser-types";
+import {
+  serializeToolResponse,
+  TOKEN_MISER_DIAGNOSTICS_DIRNAME,
+} from "../token-miser/token-miser-types";
 import { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
 import { generateAcpStructuredObject } from "./acp-structured-generation";
 import { boundedCommandHelper, BOUNDED_HELPER_TIMEOUT_MS } from "../token-miser/bounded-command-helper";
+import {
+  flushPendingOpenAIDecisionsUsage,
+  hasOpenAIDecisionsUsageRuntime,
+  recordOpenAIDecisionsAttemptsUsage,
+} from "../openai-decisions/openai-decisions-runtime";
+import {
+  enqueueOpenAIDecisionsAttemptsUsage,
+  type OpenAIDecisionsUsageRecorder,
+} from "../openai-decisions/openai-decisions-service";
+import { OpenAIDecisionsUsageBatcher } from "../openai-decisions/openai-decisions-usage-batcher";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { createScratchProjectDirectory as defaultCreateScratchProjectDirectory } from "./scratch-projects";
@@ -226,6 +245,37 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   ownerAdmission = options?.ownerAdmission;
   // A marked folder stays marked; check the marker once per folder, not on
   // every ownership question maintenance asks.
+  let fallbackOpenAIDecisionsUsageBatcher: OpenAIDecisionsUsageBatcher | undefined;
+  let boundedCommandDecisionsUsageClosed = false;
+  const recordBoundedCommandDecisionsUsage: OpenAIDecisionsUsageRecorder = (params) => {
+    if (boundedCommandDecisionsUsageClosed) return;
+    if (hasOpenAIDecisionsUsageRuntime()) {
+      recordOpenAIDecisionsAttemptsUsage(params);
+      return;
+    }
+    fallbackOpenAIDecisionsUsageBatcher ??= new OpenAIDecisionsUsageBatcher({
+      write: (lines) => ports.recordOpenAIDecisionsUsageLines(lines),
+      onWriteError: (error, lines, requests) => backendRegistryLog.warn("Token Miser decision usage batch not recorded", {
+        lines,
+        requests,
+        error: error instanceof Error ? error.name : "unknown",
+      }),
+    });
+    enqueueOpenAIDecisionsAttemptsUsage(fallbackOpenAIDecisionsUsageBatcher, params);
+  };
+  const flushBoundedCommandDecisionsUsageFn = async (): Promise<void> => {
+    await Promise.all([
+      fallbackOpenAIDecisionsUsageBatcher?.flush(),
+      flushPendingOpenAIDecisionsUsage(),
+    ]);
+  };
+  const closeBoundedCommandDecisionsUsageFn = async (): Promise<void> => {
+    boundedCommandDecisionsUsageClosed = true;
+    await Promise.all([
+      fallbackOpenAIDecisionsUsageBatcher?.close(),
+      flushPendingOpenAIDecisionsUsage(),
+    ]);
+  };
   const markedWorktreeFolders = new Set<string>();
   const managedMaintenanceRoots = options?.managedWorktreeRoots
     ?? (async () => {
@@ -829,9 +879,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         onMetadataUpdated: async (metadata, reason) => {
           if (reason === "retrieval") ports.tokenMiserDiagnostics?.recordRetrieval(metadata);
           ports.rememberActiveTokenMiserReplayEntry(metadata);
-          // Restoring a past compaction only closes replay tracking. The
-          // historical view owns any accounting backfill for that gate.
-          if (reason === "restore-stop") return;
+          // Restoring or stopping replay tracking only closes replay counting
+          // (not rendered on gate cards or usage lines). Flushing only commits
+          // replay deltas that were already queued when reason === "replay".
+          if (reason === "restore-stop" || reason === "stopped" || reason === "flushed") {
+            return;
+          }
           ports.rememberPendingTokenMiserInterception(metadata);
           // A replay-counter write changes nothing the gate card or its usage
           // line renders, and it fires once per active gate per model
@@ -839,7 +892,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           // single usage event into N pricing reads and 2N notifications;
           // `recordTokenMiserParentModelRequest` already emits once for the
           // whole batch.
-          if (reason === "replay" || reason === "flushed") {
+          if (reason === "replay") {
             return;
           }
           try {
@@ -926,10 +979,16 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
     });
     tokenMiserServiceValue = tokenMiserService;
+    const isLegacyCodexTokenMiserActive = () =>
+      ports.resolveTokenMiserEnabledFn()
+      && ports.tokenMiserReducerCapabilityState === "supported";
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
       isEnabledForThread: async (backend, threadId) => {
         if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        if (backend === "codex" && isLegacyCodexTokenMiserActive()) {
           return false;
         }
         return ports.resolveAutomaticTokenMiserEnabled(
@@ -939,6 +998,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
+      getParentCumulativeInputTokens: (backend, threadId) =>
+        ports.liveThreadReplayInputCursor.get(
+          [backend, threadId].join(":"),
+        )?.cumulativeInputTokens,
       resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
     tokenMiserHookBridge = new TokenMiserHookBridge({
@@ -991,6 +1054,37 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ? { decision: "ask", overwrite: { CommandLine: prepared.wrappedCommand } }
           : { decision: "ask" };
       },
+      handleCodexPreToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser || isLegacyCodexTokenMiserActive()) return undefined;
+        const parsed = parseCodexPreToolUsePayload(payload);
+        if (!parsed) return undefined;
+        const turnId = parsed.turnId || context.turnState.activeTurnIdForThread({
+          backend: "codex",
+          threadId: parsed.threadId,
+        }) || "";
+        if (!turnId) return undefined;
+        const prepared = await automaticCommandTokenMiser.prepareCommand({
+          backend: "codex",
+          threadId: parsed.threadId,
+          turnId,
+          toolUseId: parsed.toolUseId,
+          toolName: "Bash",
+          command: parsed.command,
+          tty: parsed.tty,
+        });
+        return prepared
+          ? buildCodexPreToolUseRewriteOutput(parsed.toolInput, prepared.wrappedCommand)
+          : undefined;
+      },
+      handleCodexPostToolUse: async (payload) => {
+        const parsed = parseCodexPostToolUsePayload(payload);
+        if (!parsed) return;
+        await ports.confirmCodexAutomaticCommand({
+          threadId: parsed.threadId,
+          toolUseId: parsed.toolUseId,
+          output: serializeToolResponse(parsed.toolResponse),
+        });
+      },
     });
     tokenMiserCodeModeReducerDescriptorPath =
       tokenMiserHookBridge.codeModeReducerDescriptorPath;
@@ -1008,6 +1102,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
           return false;
         }
+        if (
+          backend === "codex"
+          && ports.resolveTokenMiserEnabledFn()
+          && ports.tokenMiserReducerCapabilityState === "supported"
+        ) {
+          return false;
+        }
         return ports.resolveAutomaticTokenMiserEnabled(
           backend,
           await ports.resolveTokenMiserThreadOverride(backend, threadId),
@@ -1015,6 +1116,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
+      getParentCumulativeInputTokens: (backend, threadId) =>
+        ports.liveThreadReplayInputCursor.get(
+          [backend, threadId].join(":"),
+        )?.cumulativeInputTokens,
       resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
   }
@@ -1134,6 +1239,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               tokenMiserStore: (
                 context.backend === "codex"
                   ? Boolean(context.tokenMiserEnabled)
+                    || ports.resolveAutomaticTokenMiserEnabled(
+                      "codex",
+                      context.threadId
+                        ? await ports.resolveTokenMiserThreadOverride("codex", context.threadId)
+                        : undefined,
+                    )
                   : ports.resolveAutomaticTokenMiserEnabled(
                       context.backend,
                       context.threadId
@@ -1141,11 +1252,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                         : undefined,
                     )
               ) ? ports.tokenMiserStore : undefined,
+              tokenMiserDirectDelivery: context.backend === "codex"
+                && !(ports.resolveTokenMiserEnabledFn() && ports.tokenMiserReducerCapabilityState === "supported"),
               tokenMiserFocused: context.backend === "codex" ? ports.tokenMiserService?.focused : undefined,
               boundedCommandCapture: ["acp:antigravity", "claude", "codex"].includes(context.backend) && ports.resolveTokenMiserBoundedCommands()
                 ? ports.boundedCommandCapture : undefined,
               starMapHandler: ports.starMapHandler,
               threadTodoHandler: ports.threadTodoHandler,
+              fileOutlineTool: ports.fileOutlineTool,
               terminalOutputHandler: ports.terminalOutputHandler,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
               factoryHandler: ports.factoryHandler,
@@ -1317,6 +1431,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     acpSessionStore: options?.acpSessionStore,
     recordSubAgents: async (params) => await ports.recordAcpSubAgents(params),
     agentToolMcpServer,
+    onGrokWakeReleased: (threadId) => threadTurnQueue.scheduleThreadDrain({ backend: "acp:grok", threadId }),
+    onFollowUpTurnStarted: (turn) => {
+      // Admission observes the wake even while the preceding terminal is
+      // still making its way through this session's notification queue.
+      context.turnState.registerTurn(turn);
+      context.turnState.rememberTurnInputSource(turn, "agent");
+    },
     onTurnTerminalIngress: (turn) => managedReviewCandidateLedger.retireToolTurn(turn),
     readJobMonitorCreationPreference: (backend, threadId) => ports.isJobMonitorCreationEnabled({ backend, threadId }),
     isTaskMonitorThread: (backend, threadId) => ports.isTaskMonitorThread({ backend, threadId }),
@@ -1360,8 +1481,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       if (event.notification.method === "thread/agent/updated") ports.invalidateThreadListCache(event.backend);
       await ports.emit(event);
     },
-    handleServerRequest: async (backend, request) =>
-      await ports.handleServerRequest(backend, request),
+    handleServerRequest: async (backend, request, signal) =>
+      await ports.handleServerRequest(backend, request, signal),
     resolveMcpConnectionServers: async ({ backendId, sessionId }) => {
       if (!sessionId) return undefined;
       const overlay = await ports.overlayStore.getThreadOverlayState({
@@ -1855,6 +1976,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         get markThreadToolInvocationNoisy() { return overlayStore.markThreadToolInvocationNoisy?.bind(overlayStore); },
         get readRecentThreadToolInvocations() { return overlayStore.readRecentThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocation() { return overlayStore.upsertThreadToolInvocation?.bind(overlayStore); },
+        get upsertThreadToolInvocations() { return overlayStore.upsertThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocationAlert() { return overlayStore.upsertThreadToolInvocationAlert?.bind(overlayStore); },
       },
       pullRequests: {
@@ -2086,7 +2208,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           }, caller.backend);
         }, {
           origin, threadId: caller.threadId,
-          decisions: { profileId: resolveActiveProfileName(), recordUsageLines: ports.recordOpenAIDecisionsUsageLines },
+          decisions: { profileId: resolveActiveProfileName(), recordUsage: recordBoundedCommandDecisionsUsage },
           grokEnabled: grokHelperEnabled,
           grok: { generateStructuredObject: async (request) => {
             const accountKey = await ports.captureUsageAccount("acp:grok");
@@ -2114,6 +2236,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         return undefined;
       }
     },
+    flushBoundedCommandDecisionsUsageFn,
+    closeBoundedCommandDecisionsUsageFn,
     resolveTokenMiserEnabledFn,
     resolveTokenMiserDefaultEnabledFn,
     resolveTokenMiserPollingReviewsEnabledFn,

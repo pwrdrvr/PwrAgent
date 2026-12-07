@@ -1380,7 +1380,7 @@ describe("PR #4756 transcript compatibility, Messaging/Federation & MBT/scaling 
       "Trimmed 12 old messages",
     );
 
-    // 2. Title-only notice and Grok task omit redundant details array (no repeated-label chevron).
+    // 2. A title-only task keeps the detail identity used by live completion.
     normalizer.apply({
       sessionId: "s1",
       update: { sessionUpdate: "notice", severity: "warning", title: "Rate limit approaching" },
@@ -1394,7 +1394,7 @@ describe("PR #4756 transcript compatibility, Messaging/Federation & MBT/scaling 
     const noticeEntry = normalizer.replay().entries.find((e) => e.id.startsWith("acp-notice:s1:"));
     const taskEntry = normalizer.replay().entries.find((e) => e.id === "acp-task:s1:t-1");
     expect(noticeEntry?.type === "activity" ? noticeEntry.details : null).toEqual([]);
-    expect(taskEntry?.type === "activity" ? taskEntry.details : null).toEqual([]);
+    expect(taskEntry?.type === "activity" ? taskEntry.details : null).toMatchObject([{ id: "acp-task:s1:t-1" }]);
 
     // 3. tool_call_content_chunk sets source: "tool" and preserves existing command metadata.
     normalizer.apply({

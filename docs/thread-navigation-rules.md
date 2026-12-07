@@ -7,7 +7,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Threads are first-class and may exist without a directory.
 - Attention, Drafts, Inbox, Recents, and Directories use one thread lens switch.
 - Each lens tab contains only an icon or status indicators.
-- Put the lens name in the `aria-label` and tooltip.
+- Put the lens name in the `aria-label` and the tab's lens card.
+- Every lens tab opens the same enterable lens card under the switch (`LensCard.tsx`): the lens name, one line on what it lists, the lens's own rows (Attention's scopes, Drafts' thread count), an Emoji section on Attention, Drafts, Updated and Created, and a closing line that opens the lens. A lens with no threads says "No threads yet" there instead. Directories' card has its description and no Emoji section.
+- The card lines up under its own tab, slid back inside the lens row. All five share the sidebar's hover-card bridge, so at most one card is up. The first card opens after the pointer rests 300 ms on a tab, so a pass over the switch opens none; with a card up, another tab's card takes over after the bridge's swap rest, so a sweep across the tabs does not open a card for each one. Focus opens a card at once, and a card opened from the keyboard stays while its tab holds that focus, though the pointer crosses the tab or the card. Focus leaving a tab does not close a card the pointer is on. `lens-card-hover.model.test.tsx` states these rules over random pointer, focus and clock sequences. The card's controls stay out of the Tab order.
 - A thread can have links to multiple Git directories.
 - The open thread's identity drives the transcript, the active row, and the dock. Keep the active row's accent on that thread during batch selection and while using another row's menu. A dashed border marks rows included in an explicit batch.
 
@@ -38,12 +40,16 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 
 ### Emoji filter
 
-- The Attention tab's hover card offers the emoji Attention's members carry, as chips under its scope rows. They narrow Attention alone; no other lens has an emoji filter.
-- Each chip cycles neutral → include → exclude → neutral, like the Star Map chips. Includes OR together; an exclude always hides; nothing selected shows the whole queue. The card's Clear drops the selection, and Show All Attention drops it along with any scope. The rules live in `navigation-reaction-filter.ts` in the shared package; the owner, the viewer, and the chips all use them.
-- A chip works from any lens, like a scope row: it opens Attention with the selection. Unlike a scope row, it leaves the card open, so a selection can take several clicks. The card shows the four most-used emoji, then `+N`; a selected emoji always keeps a chip, at 0 if no thread carries it.
-- The counts ride the main sidebar's `directory-index` page (`attentionReactionFacets`), which every lens reads: each emoji's number of Attention members, counted before any scope or emoji filter, so a click never changes a count.
-- The filter is part of the Attention query (`reactions`), so the owner filters before paging. The viewer applies the same rule to a page from an older owner that ignores the field, except to a row whose reaction list was truncated. A thread whose parent the filter leaves out is drawn as its own row.
-- While a selection is active, a line over the list shows the selected chips and Clear. It is the keyboard's way to the filter, since the card's controls stay out of the Tab order.
+- The lens cards of Attention, Drafts, Updated and Created offer the emoji their lens's threads carry, as chips (on Attention, under its scope rows). Directories has none until someone decides how projects, trays and project counts behave under a filter.
+- Each chip cycles neutral → include → exclude → neutral, like the Star Map chips. Includes OR together; an exclude always hides; nothing selected shows the whole lens. The card's Clear drops the selection, and Show All Attention drops it along with any scope. The rules live in `navigation-reaction-filter.ts` in the shared package; the owner, the viewer, and the chips all use them.
+- A window holds one selection, for one lens. A chip works from any lens, like a scope row: it opens its card's lens with the selection. Unlike a scope row, it leaves the card open, so a selection can take several clicks. A card shows the selection only while its lens is the one shown. Each card shows its four most-used emoji, then `+N`; a selected emoji always keeps a chip, at 0 if no thread carries it.
+- The counts are taken before any scope or emoji filter, so a click never changes a count:
+  - Attention's ride the main sidebar's `directory-index` page (`attentionReactionFacets`), which every lens reads: each emoji's number of Attention members.
+  - Updated and Created list the same threads, every ordinary thread outside Settled, so one set of counts serves both cards, on the same page (`lensReactionFacets`).
+  - Drafts' threads are this machine's own, so the viewer counts them from the draft rows. It reads those rows on every lens: as the list on Drafts, and as `draft-reactions:` pages elsewhere, which the list never waits for. Only a draft counts, not an ancestor drawn for context.
+  - An owner that predates a set of counts sends none; on that lens itself, the viewer counts what is loaded.
+- The filter is part of the Attention, Updated and Created queries (`reactions`), on both the Pinned group and the list, so the owner filters before paging. The viewer applies the same rule to a page from an older owner that ignores the field, except to a row whose reaction list was truncated. Drafts reads exact rows, so the viewer filters them: a draft passes by its own emoji, and an ancestor drawn only for context drops out. No owner saw the whole list of a draft whose reactions were truncated, so on Drafts an emoji past the cut neither counts nor matches. A thread whose parent the filter leaves out is drawn as its own row.
+- While a selection is active, a line over the list shows the selected chips and Clear, and the tab's name says it is filtered. The line is the keyboard's way to the filter, since the card's controls stay out of the Tab order.
 - The selection is window-local and never persisted or federated. Choosing any lens tab, or pressing its hotkey, clears it, as it clears a scope. A start the filter excludes is hidden until the filter changes.
 - An emoji with and without the variation selector (U+FE0F) is one emoji.
 
@@ -95,7 +101,7 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 
 ### Inbox, Recents, and Directories
 
-- The code names and the tab tooltips differ: `inbox` is the **Updated**
+- The code names and the tab names differ: `inbox` is the **Updated**
   tab and `recents` is the **Created** tab. No tab is labelled Recents.
 - Use Inbox as the default browsing lens.
 - Sort Inbox by recent activity.
@@ -274,6 +280,14 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     bottom; stuck together at the bottom, Unpinned sits above Settled and the
     band ends above both. Its fold is `settledCollapsed` (absent means
     folded), saved on the owner like the Unpinned fold.
+  - An open Settled section folds itself, saved like a click, once none of
+    its rows has been visible, and neither focus, the selected thread, nor
+    its Archive Settled menu has been in it, for two minutes
+    (`settled-auto-fold.ts`). Rows under the header, the stuck divider, or
+    the selected-thread dock at the top of the list are not visible. It never
+    folds mid-scroll, and a fold above the viewport holds the rows on screen
+    in place. It never folds the selected thread's section: the selected row
+    would move into the folded section's slot and scroll itself into view.
   - Settled rows page as their own resource (`directory-settled:<key>`,
     `settled: "only"`); Unpinned then asks `settled: "exclude"`, and so does
     each tray (`children` with `settled: "exclude"`), which leaves out the

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  factoryRunMatchesRepository,
   type FactoryApprovalRecord,
   type FactoryAutopilotProjectSnapshot,
   type FactoryConditionalMergeGate,
@@ -17,6 +18,7 @@ import {
   type FactoryTriageResult,
   type FactoryVerificationEvidence,
 } from "@pwragent/shared/factory-autopilot";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
 import {
   buildStewardUndoNote,
@@ -112,11 +114,14 @@ export type FactoryRunEvent =
   }
   | {
     kind: "pr_observed";
+    repository?: string;
     prNumber: number;
     prUrl: string;
     title?: string;
     headOid?: string;
     baseOid?: string;
+    effectiveMode?: FactoryPolicy["autopilot"]["mode"];
+    filesIncomplete?: boolean;
     mergeCommitOid?: string;
     draft?: boolean;
     firstParty?: boolean;
@@ -172,6 +177,7 @@ export type FactoryRunEvent =
   | {
     kind: "risk_assessed";
     commitOid: string;
+    filesIncomplete?: boolean;
     changedFiles?: string[];
     band?: FactoryRiskBand;
     score?: number;
@@ -227,6 +233,7 @@ export type FactoryRunEvent =
   }
   | {
     kind: "main_revert_detected";
+    effectiveMode?: FactoryPolicy["autopilot"]["mode"];
     revertCommitOid: string;
     revertSubject: string;
     revertBody?: string;
@@ -283,6 +290,13 @@ export function factoryRunSourceKey(source: FactoryRunSource): string {
   }
 }
 
+function clonePolicyForRun(policy: FactoryPolicy): FactoryPolicy {
+  const cloned = structuredClone(policy);
+  delete cloned.source.rawMarkdown;
+  delete cloned.repoWorkflows;
+  return cloned;
+}
+
 export function createManualPrRun(input: {
   id?: string;
   projectKey: string;
@@ -318,7 +332,7 @@ export function createManualPrRun(input: {
     source,
     title: input.title || `Pull request #${input.prNumber}`,
     referenceLabel: `#${input.prNumber}`,
-    policy: structuredClone(input.policy),
+    policy: clonePolicyForRun(input.policy),
     stage: input.headOid && !input.draft ? "verify" : "build",
     status: "waiting",
     prNumber: input.prNumber,
@@ -330,6 +344,7 @@ export function createManualPrRun(input: {
     headOid: input.headOid,
     baseOid: input.baseOid,
     changedFiles: [...(input.changedFiles ?? [])],
+    ...(input.headOid && input.changedFiles !== undefined ? { prFilesHeadOid: input.headOid } : { prFilesIncomplete: true }),
     spec: { required: false, approved: true },
     verification: input.headOid && input.checksState
       ? {
@@ -390,7 +405,7 @@ export function createIssueRun(input: {
     source: input.source,
     title: input.title,
     referenceLabel,
-    policy: structuredClone(input.policy),
+    policy: clonePolicyForRun(input.policy),
     stage: "triage",
     status: "waiting",
     changedFiles: [],
@@ -697,6 +712,35 @@ function applyReviewTriageCompleted(input: {
   return true;
 }
 
+function observePrFiles(run: FactoryRun, event: Extract<FactoryRunEvent, { kind: "pr_observed" }>, headChanged: boolean): void {
+  const { changedFiles, headOid } = event;
+  if (event.filesIncomplete || (headOid && headOid !== run.prFilesHeadOid && changedFiles === undefined)) {
+    run.prFilesIncomplete = true;
+    delete run.prFilesHeadOid;
+  } else if (headOid && changedFiles !== undefined) {
+    if (run.seats?.commitOid === headOid) {
+      const previousPaths = new Set(run.changedFiles);
+      const samePaths = previousPaths.size === new Set(changedFiles).size && changedFiles.every((path) => previousPaths.has(path));
+      if (run.prFilesHeadOid !== headOid || !samePaths) {
+        // The old risk band was assessed against different files. Retain approvals for
+        // this commit and use strict seats until the complete diff is assessed.
+        run.seats = evaluateSeats({
+          policy: run.policy,
+          commitOid: headOid,
+          changedFiles,
+          jevMissing: true,
+          sensitiveMatches: run.seats.sensitiveMatches,
+          approvals: run.seats.approvals,
+        });
+      }
+    }
+    run.prFilesHeadOid = headOid;
+    delete run.prFilesIncomplete;
+  }
+  if (headOid && changedFiles !== undefined) run.changedFiles = [...changedFiles];
+  else if (headChanged) run.changedFiles = [];
+}
+
 export function reduceFactoryRun(
   current: FactoryRun,
   event: FactoryRunEvent,
@@ -710,6 +754,9 @@ export function reduceFactoryRun(
   const next: FactoryRun = structuredClone(current);
   const effects: FactoryAutopilotSideEffect[] = [];
   const observeEntries: FactoryObserveEntry[] = [];
+  if ((event.kind === "pr_observed" || event.kind === "main_revert_detected") && event.effectiveMode !== undefined) {
+    next.policy.autopilot.mode = event.effectiveMode;
+  }
   const mode = next.policy.autopilot.mode;
 
   const isStopped = () => next.status === "paused" || next.status === "taken_over"
@@ -1130,6 +1177,14 @@ export function reduceFactoryRun(
       const headChanged = Boolean(event.headOid && next.headOid && event.headOid !== next.headOid);
       next.prNumber = event.prNumber;
       next.prUrl = event.prUrl;
+      if (event.repository && next.source.kind === "manual_pr" && next.repository !== event.repository) {
+        next.repository = event.repository;
+        next.source = { ...next.source, repository: event.repository, url: event.prUrl };
+        if (next.clientMergeQueue?.status === "waiting" || next.clientMergeQueue?.status === "blocked") {
+          next.clientMergeQueue = { ...next.clientMergeQueue, status: "cancelled", updatedAt: event.at,
+            lastReason: "Repository changed. Re-arm client auto-merge at the new PR URL." };
+        }
+      }
       if (event.title) next.title = event.title;
       next.referenceLabel = `#${event.prNumber}`;
       if (event.draft !== undefined) next.prDraft = event.draft;
@@ -1140,7 +1195,7 @@ export function reduceFactoryRun(
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
       if (event.baseOid !== undefined) next.baseOid = event.baseOid;
-      if (event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
+      observePrFiles(next, event, headChanged);
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
 
       if (event.headOid) {
@@ -1242,7 +1297,7 @@ export function reduceFactoryRun(
         });
         const postMergeDone = Boolean(next.postMerge.requesterNotifiedAt || next.postMerge.changelogAppendedAt);
         if (!postMergeDone && !alreadyReverted && !operatorStopped) {
-          if (mode === "enforce") {
+          if (mode === "enforce" || mode === "semi_auto") {
             effects.push({
               kind: "run_post_merge",
               runId: next.id,
@@ -1651,6 +1706,11 @@ export function reduceFactoryRun(
       for (const comment of next.review.pendingComments ?? []) {
         addressed.add(comment.id);
       }
+      if (next.headOid !== event.headOid) {
+        next.changedFiles = [];
+        delete next.prFilesHeadOid;
+        next.prFilesIncomplete = true;
+      }
       next.headOid = event.headOid;
       next.queuedInMergeQueue = false;
       if (next.clientMergeQueue && (next.clientMergeQueue.status === "waiting" || next.clientMergeQueue.status === "blocked")) {
@@ -1715,7 +1775,15 @@ export function reduceFactoryRun(
       if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
+      if (event.filesIncomplete) {
+        next.prFilesIncomplete = true;
+        delete next.prFilesHeadOid;
+      }
       if (event.changedFiles !== undefined) {
+        if (!event.filesIncomplete) {
+          next.prFilesHeadOid = event.commitOid;
+          delete next.prFilesIncomplete;
+        }
         next.changedFiles = [...event.changedFiles];
       }
       const existingApprovals = next.seats?.approvals ?? [];
@@ -1857,7 +1925,7 @@ export function reduceFactoryRun(
         completedAt: event.at,
       });
       if (!sameRevert) {
-        if (mode === "enforce") {
+        if (mode === "enforce" || mode === "semi_auto") {
           effects.push({
             kind: "record_revert_eval",
             runId: next.id,
@@ -2088,6 +2156,9 @@ export function evaluateClientAutoMergeReadiness(
   if (!entry || entry.status !== "waiting") {
     return { ready: false, cancel: false, reason: "Client auto-merge is not armed." };
   }
+  if (entry.prNumber !== run.prNumber || normalizeFactoryPrUrl(entry.prUrl) !== normalizeFactoryPrUrl(run.prUrl)) {
+    return { ready: false, cancel: true, reason: "PR target changed. Re-arm client auto-merge for the current repository." };
+  }
   if (run.status === "paused" || run.status === "taken_over") {
     return { ready: false, cancel: false, reason: `Run is ${run.status}.` };
   }
@@ -2115,6 +2186,9 @@ export function evaluateClientAutoMergeReadiness(
   }
   if (guards.forgeAutomationPaused) {
     return { ready: false, cancel: false, reason: "Forge Automation is paused for this project." };
+  }
+  if (run.prFilesIncomplete || run.prFilesHeadOid !== entry.headOid) {
+    return { ready: false, cancel: false, reason: "Waiting for the complete changed-file list." };
   }
   if (prState.checksState !== "passed") {
     return {
@@ -2229,7 +2303,10 @@ function evaluateReadyTransitions(
       return;
     }
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
-    if (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0) {
+    if (
+      run.review.maxRounds === 0
+      || (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0)
+    ) {
       run.stage = "land";
     } else if (
       run.review.lastReviewedHeadOid === head
@@ -2299,6 +2376,7 @@ function evaluateReadyTransitions(
   }
 
   if (run.stage === "land") {
+    if (run.prFilesIncomplete || run.prFilesHeadOid !== head) return;
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     if (!checksPassed || !verifierDone) {
       run.stage = "verify";
@@ -2308,7 +2386,10 @@ function evaluateReadyTransitions(
       run.blockerReason = undefined;
       return;
     }
-    if (!run.review.settled || run.review.lastReviewedHeadOid !== head || run.review.openBlockers > 0 || pendingCommentCount > 0) {
+    const reviewSatisfied = (run.review.maxRounds === 0 || (run.review.settled && run.review.lastReviewedHeadOid === head))
+      && run.review.openBlockers === 0
+      && pendingCommentCount === 0;
+    if (!reviewSatisfied) {
       run.stage = "review";
       run.status = "waiting";
       run.activeRole = undefined;
@@ -2568,6 +2649,8 @@ export class FactoryAutopilotEngine {
       repository: input.repository,
       policy: input.policy,
       policyWarnings: input.policyWarnings,
+      policySource: input.policy.policySource ?? (input.policy.source.found ? "repo" : "default"),
+      repoPolicyFound: input.policy.source.found,
       todaySpendUsd,
       dailySpendCapUsd: input.policy.autopilot.dailySpendUsd,
       activeRunCount,
@@ -2595,6 +2678,7 @@ export class FactoryAutopilotEngine {
     lifecycle?: "open" | "closed" | "merged";
     mergeableState?: FactoryPrMergeableState;
     changedFiles?: string[];
+    filesIncomplete?: boolean;
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
     queuedInMergeQueue?: boolean;
@@ -2603,7 +2687,8 @@ export class FactoryAutopilotEngine {
     const now = this.now();
     const sourceKey = `pr:${input.repositoryId}:${input.prNumber}`;
     const existing = this.store.readRunBySource(input.projectKey, sourceKey)
-      ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber);
+      ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber
+        && factoryRunMatchesRepository(run, input.repository, input.repositoryId));
     const guards = this.computeGuards(input.projectKey, input.guards);
 
     if (!existing) {
@@ -2628,6 +2713,7 @@ export class FactoryAutopilotEngine {
       });
       const reduced = reduceFactoryRun(created, {
         kind: "pr_observed",
+        filesIncomplete: input.filesIncomplete,
         prNumber: input.prNumber,
         prUrl: input.url,
         title: input.title,
@@ -2651,6 +2737,9 @@ export class FactoryAutopilotEngine {
 
     return this.applyEventWithGuards(existing, {
       kind: "pr_observed",
+      repository: input.repository,
+      effectiveMode: input.policy.autopilot.mode,
+      filesIncomplete: input.filesIncomplete,
       prNumber: input.prNumber,
       prUrl: input.url,
       title: input.title,
@@ -2691,6 +2780,7 @@ export class FactoryAutopilotEngine {
       lifecycle?: "open" | "closed" | "merged";
       mergeableState?: FactoryPrMergeableState;
       changedFiles?: string[];
+      filesIncomplete?: boolean;
       checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
       reviewDecision?: "approved" | "changes_requested" | "review_required";
       queuedInMergeQueue?: boolean;
@@ -2702,6 +2792,7 @@ export class FactoryAutopilotEngine {
     const bySourceKey = new Map<string, FactoryRun>();
     const byPrNumber = new Map<number, FactoryRun>();
     for (const run of existingRuns) {
+      if (!factoryRunMatchesRepository(run, input.repository, input.repositoryId)) continue;
       bySourceKey.set(run.sourceKey, run);
       if (run.prNumber !== undefined && !byPrNumber.has(run.prNumber)) {
         byPrNumber.set(run.prNumber, run);
@@ -2745,6 +2836,7 @@ export class FactoryAutopilotEngine {
         });
         const reduced = reduceFactoryRun(created, {
           kind: "pr_observed",
+          filesIncomplete: pr.filesIncomplete,
           prNumber: pr.prNumber,
           prUrl: pr.url,
           title: pr.title,
@@ -2775,6 +2867,9 @@ export class FactoryAutopilotEngine {
       const prevSpendToday = computeSpendSince([existing], startOfDay);
       const reduced = this.applyEventWithGuards(existing, {
         kind: "pr_observed",
+        repository: input.repository,
+        filesIncomplete: pr.filesIncomplete,
+        effectiveMode: input.policy.autopilot.mode,
         prNumber: pr.prNumber,
         prUrl: pr.url,
         title: pr.title,

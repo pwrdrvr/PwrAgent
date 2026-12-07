@@ -24,6 +24,7 @@ import {
   type ThreadMaintenanceRunItem,
   type ThreadMaintenanceRunStage,
   type ThreadMaintenanceScan,
+  type ThreadMaintenanceScanLane,
   type ThreadMaintenanceScanProgress,
   type ThreadMaintenanceScanStep,
   type ThreadMaintenanceStep,
@@ -55,6 +56,7 @@ import { HIBERNATION_WORKSPACE_KEEP_REASONS, inspectHibernationWorkspace, type H
 import { HIBERNATION_KEEP_REASONS, hibernatedSnapshotFor, checkoutHibernationLastActivity } from "./checkout-hibernation";
 import { CheckoutPathOwners, eventLoopPacer } from "./checkout-path-owners";
 import { missingWorktreeRepository } from "./worktree-archive-service";
+import { worktreeDirectoryIdentity } from "./worktree-maintenance-registration";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
 import type { CargoBuildOutputCandidate, scanCargoBuildOutputs, removeCargoBuildOutput } from "./maintenance-cargo-output";
 import { MaintenanceCheckoutOwners, maintenanceKeptThread } from "./maintenance-checkout-owners";
@@ -114,7 +116,7 @@ export type ThreadMaintenanceDeps = {
   /** This machine's threads' sub-threads on peers, by parent identity key. */
   listPeerSubthreads?: () => Promise<ReadonlyMap<string, readonly string[]>>;
   resolveProject: (candidate: ThreadArchiveCandidate) => Promise<string | undefined>;
-  refreshCandidate: (candidate: ThreadArchiveCandidate) => Promise<ThreadArchiveCandidate>;
+  refreshCandidate: (candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }) => Promise<ThreadArchiveCandidate>;
   isBusy: (candidate: ThreadArchiveCandidate) => boolean;
   /** Read-only discovery of archived threads' checkouts still on disk. */
   auditArchivedCheckouts: (onProgress?: (progress: MaintenanceDiscoveryProgress) => void) => Promise<ArchivedCheckoutAudit>;
@@ -147,6 +149,8 @@ export type ThreadMaintenanceDeps = {
   inspectWorkspace?: typeof inspectMaintenanceWorkspace;
   /** Idle checkout hibernation, reviewed. Absent: the step finds nothing. */
   hibernation?: CheckoutHibernationReviewDeps;
+  /** Retain one archive-cleanup batch across the whole maintenance run. */
+  withBatch?: <T>(work: () => Promise<T>) => Promise<T>;
   now?: () => number;
   newId?: () => string;
   onRun?: (run: ThreadMaintenanceRun) => void;
@@ -202,6 +206,7 @@ type RetainedScan = {
   subthreads: Map<string, string[]>;
   families: Map<string, { family: ThreadArchiveCandidate[]; row: ThreadMaintenanceIdleThread }>;
   checkouts: Map<string, ThreadMaintenanceArchivedCheckout>;
+  orphanIdentities: Map<string, { directoryId: string; gitDirectory: string }>;
   buildOutputs: Map<string, CargoBuildOutputCandidate & { owners: ThreadArchiveCandidate[] }>;
   outputClassification: Map<string, Promise<NonNullable<ThreadMaintenanceSpace["rebuildableOutput"]>>>;
   allocation: Map<string, Promise<ThreadMaintenanceSpace | undefined>>;
@@ -278,6 +283,10 @@ export function compareMaintenanceIdleOfferOrder(
     || left.threadId.localeCompare(right.threadId);
 }
 
+type MaintenanceRunState = Omit<ThreadMaintenanceRun, "current"> & {
+  current?: ThreadMaintenanceRun["current"] | (() => NonNullable<ThreadMaintenanceRun["current"]>);
+};
+
 /**
  * The reviewed counterpart of the hourly sweep, used by the Thread maintenance
  * dialog and the agent tool. A scan reads state and changes nothing. An apply
@@ -286,7 +295,8 @@ export function compareMaintenanceIdleOfferOrder(
  */
 export class ThreadMaintenanceService {
   private readonly scans = new Map<string, RetainedScan>();
-  private run?: ThreadMaintenanceRun;
+  private run?: MaintenanceRunState;
+  private observedRun?: ThreadMaintenanceRun;
   private revision = 0;
   private running?: Promise<ThreadMaintenanceRun>;
   private readonly abort = new AbortController();
@@ -296,7 +306,11 @@ export class ThreadMaintenanceService {
   constructor(private readonly deps: ThreadMaintenanceDeps) {}
 
   getRun(): ThreadMaintenanceRun | undefined {
-    return this.run;
+    if (!this.run || this.observedRun) return this.observedRun;
+    const { current, items } = this.run;
+    // Rows are replaced on change. Only materialize progress for an observed revision.
+    return this.observedRun = { ...this.run, current: typeof current === "function" ? current() : current,
+      ...(items && this.run.running ? { items: [...items] } : {}) };
   }
 
   getScan(scanId: string): ThreadMaintenanceScan | undefined {
@@ -342,6 +356,7 @@ export class ThreadMaintenanceService {
       scan: undefined as unknown as ThreadMaintenanceScan,
       families: new Map(),
       checkouts: new Map(),
+      orphanIdentities: new Map(),
       buildOutputs: new Map(), outputClassification: new Map(),
       subthreads: new Map(),
       projects: new Map(),
@@ -384,11 +399,14 @@ export class ThreadMaintenanceService {
     if (this.running) throw new Error("Thread maintenance is already running.");
     const retained = this.scans.get(request.scanId);
     if (!retained) throw new Error("That scan is no longer available. Scan again.");
-    const run = this.publish({
+    this.publish({
       runId: this.newId(), revision: 0, scanId: request.scanId, running: true, startedAt: this.now(),
       steps: [], problems: [],
     });
-    const done = this.execute(request, retained).finally(() => { this.running = undefined; });
+    const run = this.getRun()!;
+    const done = (this.deps.withBatch
+      ? this.deps.withBatch(() => this.execute(request, retained))
+      : this.execute(request, retained)).finally(() => { this.running = undefined; });
     this.running = done;
     return { run, done };
   }
@@ -453,11 +471,12 @@ export class ThreadMaintenanceService {
     type Evaluated = { root: ThreadArchiveCandidate; family: ThreadArchiveCandidate[]; project?: string;
       settledAt?: number; reason?: string; workspace?: ThreadMaintenanceWorkspace; worktreePath?: string };
     progress.check("threads", roots.length);
-    const evaluated = await mapLimit(roots, INSPECT_CONCURRENCY, progress.track((root) => root.thread.title, async (root): Promise<Evaluated | undefined> => {
+    const evaluated = await mapLimit(roots, INSPECT_CONCURRENCY, progress.track((root) => root.thread.title, async (root, lane): Promise<Evaluated | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       const family = groupFor(root);
       let project: string | undefined;
       try {
+        lane({ detail: "Finding its project" });
         project = await this.deps.resolveProject(root) ?? undefined;
         retained.projects.set(buildThreadIdentityKey(root.thread.source, root.thread.id), project);
       } catch (error) {
@@ -468,6 +487,7 @@ export class ThreadMaintenanceService {
       const listed = familyKeepReason(family, now, reviewPolicy, this.deps.isBusy);
       if (listed) return { root, family, project, reason: listed };
       try {
+        lane({ detail: "Reading Git status" });
         const inspection = await this.inspectFamily(family, rules);
         if (inspection.keep !== undefined) return { root, family, project, reason: inspection.keep };
         const settledAt = effectiveCandidateSettledAt(root, candidateByKey);
@@ -627,12 +647,13 @@ export class ThreadMaintenanceService {
     });
     const onDisk = listedRoots.filter((item) => item !== undefined);
     progress.check("hibernate", onDisk.length);
-    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }) => {
+    const evaluated = await mapLimit(onDisk, INSPECT_CONCURRENCY, progress.track(({ candidate }) => candidate.thread.title, async ({ candidate, target, reason }, lane) => {
       if (this.abort.signal.aborted) return undefined;
       try {
-        const space = await this.ownedCheckoutSpace(target, checkoutOwners.owners(target), retained, progress);
+        const space = await this.ownedCheckoutSpace(target, checkoutOwners.owners(target), retained, lane);
         measuredPaths.set(target, space);
         if (reason) { exclude(reason, target); return { keep: reason }; }
+        lane({ detail: "Reading changes to save" });
         const inspection = await deps.inspect(target, policy, this.abort.signal);
         if (inspection.keep !== undefined) { exclude(inspection.keep, target); return { keep: inspection.keep }; }
         const directory = candidate.thread.linkedDirectories.find((item) => item.worktreePath === target);
@@ -745,20 +766,24 @@ export class ThreadMaintenanceService {
       : audit.candidates;
     progress.check("checkouts", paths.length);
     progress.discovery({ detail: "Measuring checkout allocation on disk", found: paths.length });
-    await mapLimit(paths, INSPECT_CONCURRENCY, progress.track((target) => target, async (target) => {
-      measuredPaths.set(target, await this.ownedCheckoutSpace(target, ownership.get(target)?.candidates ?? [], retained, progress));
+    await mapLimit(paths, INSPECT_CONCURRENCY, progress.track((target) => target, async (target, lane) => {
+      measuredPaths.set(target, await this.ownedCheckoutSpace(target, ownership.get(target)?.candidates ?? [], retained, lane));
     }));
     const inspect = this.deps.inspectWorkspace ?? inspectMaintenanceWorkspace;
     const kept = { ...audit.kept };
     const excludedReasons = new Map(audit.inventory?.keptPaths?.map((item) => [item.path, item.reason]));
     progress.check("checkouts", candidates.length);
-    const items = await mapLimit(candidates, INSPECT_CONCURRENCY, progress.track((candidate) => candidate.worktreePath, async (candidate): Promise<ThreadMaintenanceArchivedCheckout | undefined> => {
+    const items = await mapLimit(candidates, INSPECT_CONCURRENCY, progress.track((candidate) => candidate.worktreePath, async (candidate, lane): Promise<ThreadMaintenanceArchivedCheckout | undefined> => {
       if (this.abort.signal.aborted) return undefined;
       try {
         const missingRepository = await missingWorktreeRepository(candidate.worktreePath);
         if (missingRepository) {
-          return { ...candidate, kind: "repositoryGone" as const, missingRepositoryPath: missingRepository };
+          retained.orphanIdentities.set(candidate.worktreePath, {
+            directoryId: await worktreeDirectoryIdentity(candidate.worktreePath), gitDirectory: missingRepository.gitDirectory,
+          });
+          return { ...candidate, kind: "repositoryGone" as const, missingRepositoryPath: missingRepository.repositoryPath };
         }
+        lane({ detail: "Reading Git status" });
         const inspection = await inspect(candidate.worktreePath, {
           signal: this.abort.signal, limitBytes: this.deps.snapshotLimitBytes,
           rebuildableOutputIsClean: rules.rebuildableOutputIsClean,
@@ -805,7 +830,8 @@ export class ThreadMaintenanceService {
   /** Classification is attached to an already identified checkout; its size
    * never changes the thread's idle or protection rules. */
   private async ownedCheckoutSpace(target: string, owners: ThreadArchiveCandidate[], retained: RetainedScan,
-    progress: ScanProgress): Promise<ThreadMaintenanceSpace | undefined> {
+    lane: ScanLaneReport): Promise<ThreadMaintenanceSpace | undefined> {
+    lane({ detail: "Measuring allocation" });
     const allocation = await this.allocation(target, retained);
     owners = owners.filter((owner) => !owner.unreadable);
     if (!owners.length || !this.deps.buildOutputs) return allocation;
@@ -814,7 +840,7 @@ export class ThreadMaintenanceService {
       classification = (async () => {
         const totals = new Map<"cargo", { kind: "cargo"; allocatedBytes?: number; lowerBound?: boolean }>();
         try {
-          const outputs = await this.deps.buildOutputs!.scan([target], this.abort.signal, (update) => progress.discovery(update));
+          const outputs = await this.deps.buildOutputs!.scan([target], this.abort.signal, lane);
           if (outputs.kept.length) totals.set("cargo", { kind: "cargo", lowerBound: true });
           const seen = new Set<string>();
           for (const item of outputs.items) {
@@ -894,26 +920,34 @@ export class ThreadMaintenanceService {
     request.removeCheckouts.forEach((item, index) => rows.push({ itemId: `remove:${index}`, step: "checkouts", action: "removeCheckout",
       object: item.worktreePath, path: item.worktreePath,
       backend: item.backend, threadId: item.threadId, status: "queued" }));
-    request.trashCheckouts.forEach((item, index) => rows.push({ itemId: `trash:${index}`, step: "checkouts", action: "trashCheckout",
-      object: item.worktreePath, path: item.worktreePath, status: "queued" }));
+    request.trashCheckouts.forEach(({ worktreePath }, index) => rows.push({ itemId: `trash:${index}`, step: "checkouts", action: "trashCheckout",
+      object: worktreePath, path: worktreePath, status: "queued" }));
     [...new Set((request.removeBuildOutputs ?? []).map((item) => item.outputPath))].forEach((outputPath, index) => rows.push({
       itemId: `output:${index}`, step: "checkouts", action: "removeBuildOutput", object: outputPath, path: outputPath, status: "queued",
     }));
     if (request.removeEmptyFolders) rows.push({ itemId: "empty", step: "checkouts", action: "removeEmptyFolders", object: "Empty worktree folders", status: "queued" });
-    const update = (patch: Partial<ThreadMaintenanceRun> = {}) => this.publish({ ...this.run!, ...patch,
-      steps: steps.map((step) => ({ ...step })), problems: [...problems], items: [...rows] });
+    const byId = new Map<string, number>();
+    const rowIndex = (id: string) => {
+      // Archiving can insert kept worktrees next to their owner.
+      if (byId.size !== rows.length) rows.forEach((row, index) => byId.set(row.itemId, index));
+      return byId.get(id)!;
+    };
+    const update = (patch: Partial<MaintenanceRunState> = {}) => this.publish({ ...this.run!, ...patch,
+      steps: steps.map((step) => ({ ...step })), problems: [...problems], items: rows });
     const change = (id: string, patch: Partial<ThreadMaintenanceRunItem>) => {
-      const index = rows.findIndex((item) => item.itemId === id);
+      const index = rowIndex(id);
       const previous = rows[index]!;
       const wasFinished = previous.status !== "queued" && previous.status !== "running";
       const isFinished = patch.status !== undefined && patch.status !== "queued" && patch.status !== "running";
       const row = { ...previous, ...patch,
         ...(isFinished ? wasFinished ? { finishedAt: previous.finishedAt } : { finishedOrder: ++finishedOrder } : {}) };
       rows[index] = row;
-      const stepRows = rows.filter((item) => item.step === row.step);
-      update({ current: { step: row.step, total: stepRows.length,
-        processed: stepRows.filter((item) => item.status !== "queued" && item.status !== "running").length,
-        object: stepRows.filter((item) => item.status === "running").map((item) => item.object).join(" · ") || undefined } });
+      update({ current: () => {
+        const stepRows = rows.filter((item) => item.step === row.step);
+        return { step: row.step, total: stepRows.length,
+          processed: stepRows.filter((item) => item.status !== "queued" && item.status !== "running").length,
+          object: stepRows.filter((item) => item.status === "running").map((item) => item.object).join(" · ") || undefined };
+      } });
     };
     const begin = (id: string) => change(id, { status: "running", stage: "checking", startedAt: this.now() });
     const complete = (id: string, allocatedBytesRemoved?: number) => change(id, {
@@ -921,7 +955,7 @@ export class ThreadMaintenanceService {
     });
     const addProblem = (problem: ThreadMaintenanceProblem, itemId?: string) => {
       if (problems.length < FAILURE_LIMIT) problems.push(problem);
-      const row = itemId !== undefined ? rows.find((item) => item.itemId === itemId)
+      const row = itemId !== undefined ? rows[rowIndex(itemId)]
         : rows.find((item) => item.step === problem.step && (item.status === "running" || item.status === "queued")
           && (problem.threadId ? item.threadId === problem.threadId && item.backend === problem.backend : item.path === problem.path));
       if (row) change(row.itemId, { status: problem.kind, stage: undefined, reason: problem.reason, detail: problem.detail, finishedAt: this.now() });
@@ -1041,7 +1075,7 @@ export class ThreadMaintenanceService {
         return;
       }
       try {
-        const refreshed = await this.deps.refreshCandidate(entry.candidate);
+        const refreshed = await this.deps.refreshCandidate(entry.candidate, { deferOwnership: true });
         if (checkoutHibernationLastActivity(refreshed) > entry.row.lastActivityAt) {
           keepIt("New activity during the run");
           return;
@@ -1069,13 +1103,13 @@ export class ThreadMaintenanceService {
       done: 0, kept: 0, failed: 0 };
     steps.push(checkoutStep);
     const removedPaths = new Set<string>();
-    const removed = (worktreePath: string, trashed = false) => {
+    const removed = (worktreePath: string) => {
       if (removedPaths.has(worktreePath)) return;
       removedPaths.add(worktreePath);
-      const bytes = trashed ? undefined : retained.checkouts.get(worktreePath)?.space?.allocatedBytes;
+      const bytes = retained.checkouts.get(worktreePath)?.space?.allocatedBytes;
       if (bytes !== undefined) checkoutStep.allocatedBytesRemoved = (checkoutStep.allocatedBytesRemoved ?? 0) + bytes;
       const row = rows.find((item) => item.step === "checkouts" && item.path === worktreePath
-        && (item.action === "removeCheckout" || item.action === "trashCheckout"));
+        && item.action === "removeCheckout");
       if (row) complete(row.itemId, bytes);
     };
     // An over-limit checkout is removed only with the reviewed approval,
@@ -1099,9 +1133,9 @@ export class ThreadMaintenanceService {
         addProblem({ step: "checkouts", kind: "kept", object: item.worktreePath, reason: "Changes are over the snapshot limit", path: item.worktreePath });
       }
     }
-    const keepStopped = (worktreePath: string) => {
+    const keepStopped = (worktreePath: string, itemId?: string) => {
       checkoutStep.kept += 1;
-      addProblem({ step: "checkouts", kind: "kept", object: worktreePath, reason: "Stopped before removing", path: worktreePath });
+      addProblem({ step: "checkouts", kind: "kept", object: worktreePath, reason: "Stopped before removing", path: worktreePath }, itemId);
     };
     if ((removable.length || request.removeEmptyFolders) && stopped()) {
       for (const item of removable) keepStopped(item.worktreePath);
@@ -1153,32 +1187,42 @@ export class ThreadMaintenanceService {
         }
       }
     }
-    if (request.trashCheckouts.length) await runMaintenanceItems(request.trashCheckouts, async (item, index) => {
-      const checkout = retained.checkouts.get(item.worktreePath);
-      begin(`trash:${index}`);
+    const selectedTrashPaths = new Set<string>();
+    if (request.trashCheckouts.length) await runMaintenanceItems(request.trashCheckouts, async ({ worktreePath }, index) => {
+      const reviewed = retained.orphanIdentities.get(worktreePath);
+      const id = `trash:${index}`;
+      const duplicate = selectedTrashPaths.has(worktreePath);
+      selectedTrashPaths.add(worktreePath);
+      begin(id);
       if (stopped()) {
-        keepStopped(item.worktreePath);
+        keepStopped(worktreePath, id);
+        return;
+      }
+      if (duplicate) {
+        checkoutStep.kept += 1;
+        addProblem({ step: "checkouts", kind: "kept", object: worktreePath, reason: "Duplicate selection", path: worktreePath }, id);
         return;
       }
       try {
-        // Re-check at the moment of the move: only a managed checkout whose
-        // repository is still missing is ever moved to the Trash.
-        if (checkout?.kind !== "repositoryGone" || !this.deps.isManagedCheckoutPath(item.worktreePath)
-          || !await missingWorktreeRepository(item.worktreePath)) {
+        // Approval covers this directory and the registration its gitfile named.
+        if (!reviewed || retained.checkouts.get(worktreePath)?.kind !== "repositoryGone" || !this.deps.isManagedCheckoutPath(worktreePath)
+          || (await missingWorktreeRepository(worktreePath))?.gitDirectory !== reviewed.gitDirectory
+          || await worktreeDirectoryIdentity(worktreePath) !== reviewed.directoryId) {
           checkoutStep.kept += 1;
-          addProblem({ step: "checkouts", kind: "kept", object: item.worktreePath, reason: "No longer safe to move",
-            detail: "Its repository is back, or it is outside a managed worktree folder.", path: item.worktreePath });
+          addProblem({ step: "checkouts", kind: "kept", object: worktreePath, reason: "No longer safe to move",
+            detail: "The checkout or its repository changed, or it is outside a managed worktree folder.", path: worktreePath }, id);
           return;
         }
-        change(`trash:${index}`, { stage: "removing" });
-        await this.deps.trashItem(item.worktreePath);
+        change(id, { stage: "removing" });
+        await this.deps.trashItem(worktreePath);
         checkoutStep.done += 1;
-        removed(item.worktreePath, true);
+        removedPaths.add(worktreePath);
+        complete(id);
       } catch (error) {
         checkoutStep.failed += 1;
-        this.deps.onError?.(error, { step: "checkouts", path: item.worktreePath });
-        addProblem({ step: "checkouts", kind: "failed", object: item.worktreePath, reason: "Move to Trash failed",
-          detail: errorMessage(error), path: item.worktreePath });
+        this.deps.onError?.(error, { step: "checkouts", path: worktreePath });
+        addProblem({ step: "checkouts", kind: "failed", object: worktreePath, reason: "Move to Trash failed",
+          detail: errorMessage(error), path: worktreePath }, id);
       }
     });
     for (const { worktreePath } of request.removeUnreferenced ?? []) {
@@ -1228,8 +1272,9 @@ export class ThreadMaintenanceService {
     // Repository-gone checkouts the operator left unselected are kept on
     // purpose. A run that skipped this step reports nothing about them.
     for (const checkout of checkoutStep.ran ? retained.checkouts.values() : []) {
-      if (checkout.kind === "repositoryGone" && !request.trashCheckouts.some((item) => item.worktreePath === checkout.worktreePath)) {
-        addProblem({ step: "checkouts", kind: "kept", object: checkout.worktreePath, reason: "Repository no longer exists",
+      if (problems.length >= FAILURE_LIMIT) break;
+      if (checkout.kind === "repositoryGone" && !selectedTrashPaths.has(checkout.worktreePath)) {
+        problems.push({ step: "checkouts", kind: "kept", object: checkout.worktreePath, reason: "Repository no longer exists",
           detail: checkout.missingRepositoryPath, path: checkout.worktreePath });
       }
     }
@@ -1243,7 +1288,7 @@ export class ThreadMaintenanceService {
           && (other.status === "done" || other.status === "kept"));
         const status = stopped() || duplicate ? "kept" : "failed";
         const reason = stopped() ? "Stopped before removing" : duplicate ? "Duplicate selection" : "No removal result reported";
-        rows[rows.indexOf(row)] = { ...row, status, stage: undefined, reason, finishedAt: this.now(), finishedOrder: ++finishedOrder };
+        rows[rowIndex(row.itemId)] = { ...row, status, stage: undefined, reason, finishedAt: this.now(), finishedOrder: ++finishedOrder };
         const step = steps.find((step) => step.step === row.step)!;
         step[status] += 1;
         addProblem({ step: row.step, kind: status, object: row.object, path: row.path, backend: row.backend, threadId: row.threadId, reason });
@@ -1252,7 +1297,8 @@ export class ThreadMaintenanceService {
     update();
     const finished = { ...this.run!, running: false, finishedAt: this.now(), current: undefined,
       steps: [...steps], problems: [...problems] };
-    return this.publish(finished);
+    this.publish(finished);
+    return this.getRun()!;
   }
 
   /** When archived, the worktrees it kept locked; else the reason the thread
@@ -1287,22 +1333,22 @@ export class ThreadMaintenanceService {
     return { lockedWorktrees: archived === true ? [] : archived.lockedWorktrees };
   }
 
-  private publish(snapshot: ThreadMaintenanceRun): ThreadMaintenanceRun {
+  private publish(snapshot: MaintenanceRunState): void {
     const immediate = !snapshot.running || snapshot.runId !== this.run?.runId || snapshot.stopRequested !== this.run?.stopRequested;
     const run = { ...snapshot, revision: ++this.revision };
     this.run = run;
+    this.observedRun = undefined;
     const notify = () => {
       if (this.runNoticeTimer) clearTimeout(this.runNoticeTimer);
       this.runNoticeTimer = undefined;
       this.lastRunNoticeAt = Date.now();
-      this.deps.onRun?.(this.run!);
+      this.deps.onRun?.(this.getRun()!);
     };
     if (immediate || Date.now() - this.lastRunNoticeAt >= 250) notify();
     else if (!this.runNoticeTimer) {
       this.runNoticeTimer = setTimeout(notify, Math.max(0, 250 - (Date.now() - this.lastRunNoticeAt)));
       this.runNoticeTimer.unref?.();
     }
-    return run;
   }
 
   private now(): number {
@@ -1435,18 +1481,24 @@ function allocationCoverage(
     }) };
 }
 
+/** What one item in flight is doing now; it reaches only that item's lane. */
+type ScanLaneReport = (update: MaintenanceDiscoveryProgress) => void;
+
 /** Tracks where a scan is and tells the listener on every change. A step
  * starts "listing" while it reads what to check, then counts items as they
- * finish. Items in flight are named, in the order they started. */
+ * finish. Items in flight are named, in the order they started, and each
+ * holds the lowest free lane until it ends, so its row never moves. */
 class ScanProgress {
   private step: ThreadMaintenanceScanStep;
   private stage: ScanProgressSnapshot["stage"] = "listing";
   private processed = 0;
   private total = 0;
   private readonly inFlight: string[] = [];
+  private readonly lanes: (ThreadMaintenanceScanLane | undefined)[] = [];
   private discoveryState: MaintenanceDiscoveryProgress = {};
 
-  constructor(private readonly steps: ThreadMaintenanceScanStep[], private readonly listener?: (progress: ScanProgressSnapshot) => void) {
+  constructor(private readonly steps: ThreadMaintenanceScanStep[], private readonly listener?: (progress: ScanProgressSnapshot) => void,
+    private readonly laneCount = INSPECT_CONCURRENCY, private readonly now: () => number = Date.now) {
     this.step = steps[0] ?? "threads";
   }
 
@@ -1463,17 +1515,36 @@ class ScanProgress {
     this.emit();
   }
 
-  /** Wraps one item's work so it is named while it runs and counted when it ends. */
-  track<T, R>(label: (item: T) => string, work: (item: T) => Promise<R>): (item: T) => Promise<R> {
+  /** Wraps one item's work so it is named in its own lane while it runs and
+   * counted when it ends. What the work reports through its lane stays on
+   * that lane; it never replaces the step's own words. */
+  track<T, R>(label: (item: T) => string, work: (item: T, lane: ScanLaneReport) => Promise<R>): (item: T) => Promise<R> {
     return async (item) => {
       const name = label(item);
       this.inFlight.push(name);
+      let slot = this.lanes.findIndex((lane) => lane === undefined);
+      if (slot < 0) slot = this.lanes.length;
+      const lane: ThreadMaintenanceScanLane = { slot, name, startedAt: this.now() };
+      this.lanes[slot] = lane;
+      let open = true;
       this.emit();
       try {
-        return await work(item);
+        return await work(item, (update) => {
+          // A late report from work that already ended, or from before a
+          // step reset, has no lane to land on.
+          if (!open || this.lanes[slot] !== lane) return;
+          delete lane.detail;
+          delete lane.root;
+          if (update.detail) lane.detail = update.detail;
+          if (update.root) lane.root = update.root;
+          this.emit();
+        });
       } finally {
+        open = false;
         const index = this.inFlight.indexOf(name);
         if (index >= 0) this.inFlight.splice(index, 1);
+        if (this.lanes[slot] === lane) this.lanes[slot] = undefined;
+        while (this.lanes.length && this.lanes.at(-1) === undefined) this.lanes.pop();
         this.processed += 1;
         this.emit();
       }
@@ -1486,6 +1557,7 @@ class ScanProgress {
     this.processed = 0;
     this.total = total;
     this.inFlight.length = 0;
+    this.lanes.length = 0;
     this.discoveryState = {};
     this.emit();
   }
@@ -1494,6 +1566,8 @@ class ScanProgress {
     this.listener?.({
       steps: [...this.steps], step: this.step, stage: this.stage,
       processed: this.processed, total: this.total, inFlight: [...this.inFlight],
+      laneCount: this.laneCount,
+      lanes: this.lanes.filter((lane) => lane !== undefined).map((lane) => ({ ...lane })),
       ...this.discoveryState,
     });
   }

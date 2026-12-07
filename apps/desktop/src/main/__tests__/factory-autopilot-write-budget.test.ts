@@ -6,6 +6,11 @@ import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import type { FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import { syncFactoryHeadlessInventory } from "../factory/factory-headless-inventory";
+import { startFactoryInventoryScheduler } from "../factory/factory-inventory-scheduler";
+import { createClientAutoMergeCoordinator, type ClientAutoMergeCoordinator } from "../factory/factory-autopilot-live-pr";
+import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
@@ -766,4 +771,68 @@ it("keeps Factory Autopilot two-tier review triage writes bounded with zero writ
     note: "One commit per head triage snapshot and one commit on head advance supersession; zero commits on duplicate or stale-head triage.",
     writes,
   });
+});
+
+it.each(["unchanged", "merged", "blocked"] as const)("budgets a headless inventory tick (%s)", async (outcome) => {
+  const prev = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "factory-periodic-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  const projectKey = "directory:/example";
+  const headOid = "a".repeat(40);
+  const policy = defaultFactoryPolicy({ ref: "main", commitOid: headOid, found: true });
+  policy.autopilot.mode = "semi_auto";
+  const runtime = createOwnerFactoryAutopilot({
+    store: new SqliteFactoryAutopilotStore(db), leaseHeld: () => true, resolveProjectDir: async () => dir,
+    policyReader: { readDefaultBranchPolicy: async () => ({ policy, warnings: [] }) },
+    onClientMergeCandidate: (run, state) => coordinator.evaluateRun(run, state),
+  });
+  const coordinator: ClientAutoMergeCoordinator = createClientAutoMergeCoordinator(runtime.engine, {
+    readGuards: () => ({}),
+    readLiveState: async () => ({ headOid, lifecycle: "open", draft: false, mergeableState: "clean",
+      repositoryId: "repo", checksPassedAtHead: true }),
+    squashMergePullRequest: async () => ({ merged: outcome === "merged", summary: outcome }),
+  });
+  const inventory: FactoryProjectProjection = {
+    projectKey, authority: { source: "local_owner_github", observedAt: 1 },
+    repository: { host: "github.com", owner: "org", name: "repo", id: "repo" }, inventory: "observed", truncated: false,
+    pullRequests: [{
+      number: 1, title: "Fix", url: "https://github.com/org/repo/pull/1", lifecycle: "open", firstParty: true, draft: false,
+      revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+      activity: { changedFiles: ["src/index.ts"], checks: "pending", mergeable: "clean" },
+    }],
+  };
+  const scheduler = startFactoryInventoryScheduler({
+    list: async () => [{ key: projectKey, path: dir, label: "Example", tracked: true }],
+    mode: async () => policy.autopilot.mode, leaseHeld: () => true, failed: (err) => { throw err; },
+    sync: (_project, active) => syncFactoryHeadlessInventory(projectKey, inventory, active, runtime,
+      async () => ({ data: { repository: { id: "repo" } } }),
+      async () => { throw new Error("Unexpected commit observer"); }),
+  });
+  try {
+    await scheduler.tick();
+    expect(runtime.engine.listRuns(projectKey)).toHaveLength(1);
+    const run = runtime.engine.listRuns(projectKey)[0]!;
+    if (outcome !== "unchanged") {
+      await runtime.command({ action: "queue_client_auto_merge", projectKey, runId: run.id, headOid,
+        prNumber: 1, prUrl: run.prUrl! });
+      expect(runtime.engine.readRun(projectKey, run.id)?.clientMergeQueue?.status).toBe("waiting");
+      inventory.pullRequests[0]!.activity!.checks = "passed";
+    }
+    const { writes } = await measureSqliteWrites(() => scheduler.tick());
+    if (outcome !== "unchanged") {
+      expect(runtime.engine.readRun(projectKey, run.id)?.clientMergeQueue?.status).toBe(outcome);
+      expectSqliteWriteBudget({ scenario: `factory-headless-client-merge-${outcome}`, writes,
+        note: "One green inventory observation, followed by the armed merge attempt and its terminal result." });
+      return;
+    }
+    expectSqliteWriteBudget({ scenario: "factory-headless-unchanged-poll", writes,
+      note: "Repeated identical GitHub inventory at the owner scheduler entry point performs zero commits." });
+  } finally {
+    scheduler.stop();
+    db.close();
+    if (prev === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prev;
+    await rm(dir, { recursive: true, force: true });
+  }
 });

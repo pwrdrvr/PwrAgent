@@ -1,3 +1,8 @@
+import { canHaveCommandActions, firstReplayDetailId } from "../../lib/activity-detail-match";
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
+import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
+import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
+import { isThreadOutputFile, mergeOutputFiles } from "./thread-output-files";
 import {
   buildSubAgentActivityDetail,
   isSubAgentActivityDetail,
@@ -23,6 +28,7 @@ import {
   formatExplorationSummary,
   formatSearchCommandActionLabel,
   formatWebSearchLabel,
+  describeWebSearchAction,
   unwrapCommandText,
 } from "@pwragent/shared/command-action-labels";
 import {
@@ -35,6 +41,7 @@ import {
   type AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  codexItemTimes,
   buildCodexImageGenerationDetail,
   buildCodexSleepDetail,
 } from "@pwragent/shared/codex-protocol-items";
@@ -69,9 +76,9 @@ export function withRendererSequence<T extends object>(entry: T, sequence: numbe
 export function getNotificationItem(
   params: Record<string, unknown>
 ): Record<string, unknown> | undefined {
-  return typeof params.item === "object" && params.item !== null && !Array.isArray(params.item)
-    ? params.item as Record<string, unknown>
-    : undefined;
+  const item = readRecord(params.item);
+  if (!item || (params.startedAtMs === undefined && params.completedAtMs === undefined)) return item;
+  return { ...item, ...codexItemTimes(item, params) };
 }
 
 function readString(record: Record<string, unknown> | undefined, key: string): string | undefined {
@@ -262,8 +269,8 @@ function readElapsedMs(item: Record<string, unknown>): number | undefined {
     return direct;
   }
 
-  const startedAt = normalizeTimestamp(item.startedAt);
-  const completedAt = normalizeTimestamp(item.completedAt);
+  const startedAt = readNumber(item, "startedAtMs") ?? normalizeTimestamp(item.startedAt);
+  const completedAt = readNumber(item, "completedAtMs") ?? normalizeTimestamp(item.completedAt);
   return typeof startedAt === "number" &&
     typeof completedAt === "number" &&
     completedAt >= startedAt
@@ -707,6 +714,18 @@ export function buildLiveToolDetails(
   retainedImages?: AppServerThreadImagePart[],
   notificationMethod?: "item/started" | "item/completed",
 ): AppServerThreadActivityDetail[] {
+  const details = liveToolDetails(item, retainedImages, notificationMethod);
+  if (item.startedAtMs === undefined && item.completedAtMs === undefined) return details;
+  const times = codexItemTimes(item);
+  for (const detail of details) Object.assign(detail, times);
+  return details;
+}
+
+function liveToolDetails(
+  item: Record<string, unknown>,
+  retainedImages?: AppServerThreadImagePart[],
+  notificationMethod?: "item/started" | "item/completed",
+): AppServerThreadActivityDetail[] {
   const itemType = readString(item, "type")?.replace(/[-_\s]/g, "").toLowerCase();
   if (itemType === "autoapprovalreview") {
     const data = item.data as Record<string, unknown> | undefined;
@@ -779,6 +798,8 @@ export function buildLiveToolDetails(
     (itemType === "websearch" ? readString(item, "query") : undefined)
     ?? readToolArgument(item, "query")
     ?? readToolArgument(item, "q");
+  const webAction = itemType === "websearch" ? describeWebSearchAction(item.action, query, status === "in_progress") : undefined;
+  const subject = webAction?.subject ?? query;
   const preview =
     itemType === "mcptoolcall"
       ? undefined
@@ -809,6 +830,20 @@ export function buildLiveToolDetails(
           readToolArgument(item, "displayCommand")
         : undefined;
   const isExecFunctionCall = itemType === "functioncall" && toolName === "exec_command";
+  const artifactRecord = itemType === "dynamictoolcall" ? readRecord(item.artifact) : undefined;
+  const artifact =
+    artifactRecord
+    && typeof artifactRecord.url === "string"
+    && typeof artifactRecord.change === "string"
+      ? artifactRecord as AppServerThreadActivityDetail["artifact"]
+      : undefined;
+  const outputFiles = itemType === "mcptoolcall"
+    ? codexMcpOutputFiles(item)
+    : itemType === "dynamictoolcall" && Array.isArray(item.outputFiles)
+      ? item.outputFiles.filter(isThreadOutputFile)
+      : undefined;
+  const artifactUrl = itemType === "dynamictoolcall" ? readString(item, "artifactUrl") : undefined;
+  const usesDedicatedArtifactRow = Boolean(artifact && artifact.change !== "touched");
   const commandDetail =
     itemType === "commandexecution" || isExecFunctionCall
       ? buildLiveCommandDetail(item, command, elapsedMs)
@@ -816,9 +851,10 @@ export function buildLiveToolDetails(
         ? buildCollabAgentCommandDetail(item, toolName, readStringArray(item.receiverThreadIds))
         : itemType === "mcptoolcall"
           ? buildLiveMcpToolCommandDetail(item, toolName, elapsedMs)
-          : itemType === "dynamictoolcall"
+          : itemType === "dynamictoolcall" && !usesDedicatedArtifactRow
             ? buildLiveDynamicToolCommandDetail(item, toolName, elapsedMs)
         : undefined;
+  const mcpAppResourceUri = codexMcpAppResourceUri(item);
   const browserUse =
     itemType === "mcptoolcall"
       ? extractCodexBrowserUseDetail(item)
@@ -835,21 +871,31 @@ export function buildLiveToolDetails(
             ? "command"
           : itemType === "websearch" || toolName.startsWith("search_")
             ? "read"
-            : "command",
+            : artifact?.change === "read" || artifact?.change === "opened"
+              ? "read"
+              : artifact
+                ? "write"
+                : "command",
       label: [
-        browserUse
+        artifact
+          ? toolName
+          : browserUse
           ? formatCodexBrowserUseDetailLabel(browserUse, title)
-          : buildLiveToolLabel(item, itemType, status, toolName),
-        elapsedMs && !commandUsesDedicatedRenderer ? ` (${formatElapsedMs(elapsedMs)})` : "",
-        query ? `: ${query}` : "",
+          : webAction?.label ?? buildLiveToolLabel(item, itemType, status, toolName),
+        elapsedMs !== undefined && !commandUsesDedicatedRenderer ? ` (${formatElapsedMs(elapsedMs)})` : "",
+        subject ? `: ${subject}` : "",
         // A result one click away in the call's detail is not repeated in its label.
-        preview && !commandUsesDedicatedRenderer && !(itemType === "dynamictoolcall" && commandDetail)
+        preview && !commandUsesDedicatedRenderer && !usesDedicatedArtifactRow && !(itemType === "dynamictoolcall" && commandDetail)
           ? ` - ${preview}`
           : "",
       ].join(""),
       ...(itemType === "commandexecution" && typeof item.path === "string" ? { path: item.path } : {}),
+      ...(artifactUrl ? { url: artifactUrl } : {}),
+      ...(artifact ? { artifact } : {}),
+      ...(outputFiles?.length ? { outputFiles } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(commandDetail ? { command: commandDetail } : {}),
+      ...(mcpAppResourceUri ? { mcpAppResourceUri } : {}),
       ...(browserUse ? { browserUse } : {}),
       status,
     },
@@ -888,19 +934,75 @@ export function buildMcpProgressDetail(
   };
 }
 
+function mergePreviewImages(
+  current: AppServerThreadImagePart[] | undefined,
+  incoming: AppServerThreadImagePart[] | undefined,
+): AppServerThreadImagePart[] | undefined {
+  if (!incoming?.length || incoming === current) return current;
+  if (!current?.length) return incoming;
+  const seen = new Set(current.map((image) => image.url));
+  const added = incoming.filter((image) => {
+    if (seen.has(image.url)) return false;
+    seen.add(image.url);
+    return true;
+  });
+  return added.length ? [...current, ...added] : current;
+}
+
+/** Keep the hydrated invocation when a late result adds files to the same call. */
+export function mergeDetailOutputFiles(
+  previous: AppServerThreadActivityDetail,
+  detail: AppServerThreadActivityDetail,
+): AppServerThreadActivityDetail {
+  if (!detail.outputFiles?.length || detail.status !== "completed"
+    || previous.status === "failed" || previous.status === "cancelled") return previous;
+  const outputFiles = mergeOutputFiles(previous.outputFiles, detail.outputFiles);
+  const images = mergePreviewImages(previous.images, detail.images);
+  const command = previous.command && detail.command?.output !== undefined && previous.command.output !== detail.command.output
+    ? { ...previous.command, output: detail.command.output }
+    : previous.command ?? detail.command;
+  const startedAtMs = previous.startedAtMs ?? detail.startedAtMs;
+  const completedAtMs = detail.completedAtMs ?? previous.completedAtMs;
+  if (outputFiles === previous.outputFiles && previous.status === detail.status
+    && startedAtMs === previous.startedAtMs && completedAtMs === previous.completedAtMs
+    && images === previous.images && command === previous.command) return previous;
+  return { ...previous, startedAtMs, completedAtMs, status: detail.status, outputFiles,
+    ...(command ? { command } : {}), ...(images ? { images } : {}) };
+}
+
+/** A reopened group can acknowledge many live calls together. Index and copy its details at most once. */
+export function reconcileActivityOutputFiles(
+  row: AppServerThreadActivityEntry,
+  updates: AppServerThreadActivityDetail[],
+  merged: Set<AppServerThreadActivityDetail>,
+): AppServerThreadActivityEntry {
+  const positions = new Map(row.details.map((detail, i) => [detail.id, i]));
+  let details = row.details;
+  for (const update of updates) {
+    const exact = positions.get(update.id);
+    const position = exact ?? positions.get(firstReplayDetailId(update));
+    if (position === undefined) continue;
+    const previous = details[position]!;
+    if (exact === undefined && !canHaveCommandActions(previous)) continue;
+    const revised = mergeDetailOutputFiles(previous, update);
+    if (revised === previous) continue;
+    if (details === row.details) details = details.slice();
+    details[position] = revised;
+    merged.add(update);
+  }
+  return details === row.details ? row : { ...row, details, ...summarizeActivityLifecycle(details) };
+}
+
+export function isTerminalActivityStatus(
+  status: AppServerThreadActivityDetail["status"],
+): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 export function summarizeActivityStatus(
   details: AppServerThreadActivityDetail[]
 ): AppServerThreadActivityEntry["status"] {
-  if (details.some((detail) => detail.status === "failed")) {
-    return "failed";
-  }
-  if (details.some((detail) => detail.status === "in_progress")) {
-    return "in_progress";
-  }
-  if (details.some((detail) => detail.status === "cancelled")) {
-    return "cancelled";
-  }
-  return details.some((detail) => detail.status === "completed") ? "completed" : undefined;
+  return summarizeActivityLifecycle(details).status;
 }
 
 // Derive a short tool/command name from an activity detail label for the
@@ -951,6 +1053,18 @@ export function formatFileEditActivitySummary(details: AppServerThreadActivityDe
   return details.length === count ? summary : `${summary} · ${details.length} edits`;
 }
 
+function isShellCommandDetail(detail: AppServerThreadActivityDetail): boolean {
+  return (
+    detail.kind === "command"
+    && detail.command !== undefined
+    && detail.command.source !== "tool"
+    && detail.command.subAgent === undefined
+    && detail.browserUse === undefined
+    && detail.guardianReview === undefined
+    && detail.imageGeneration === undefined
+  );
+}
+
 export function summarizeLiveActivity(details: AppServerThreadActivityDetail[]): string {
   // Worker reports summarize in the replay's words, not as tool names, so the
   // header reads the same before and after the turn is read back.
@@ -994,30 +1108,157 @@ export function summarizeLiveActivity(details: AppServerThreadActivityDetail[]):
   const exploration = summarizeExploration(
     primaryDetails.filter((detail) => detail.kind === "read" && !detail.browserUse),
   );
-  const commandLabels = [
-    ...new Set(
-      primaryDetails
-        .filter((detail) => detail.kind !== "read" && !isBrowserBatchDetail(detail))
-        .map((detail) => commandSummaryName(detail.label))
-        .filter(Boolean)
-    ),
-  ];
+  const shellCommands: AppServerThreadActivityDetail[] = [];
+  const writeDetails: AppServerThreadActivityDetail[] = [];
+  const toolDetails: AppServerThreadActivityDetail[] = [];
+  let spawnedAgents = 0;
+  let waitedAgents = 0;
+  for (const detail of primaryDetails) {
+    if (detail.kind === "read" || isBrowserBatchDetail(detail)) {
+      continue;
+    }
+    if (detail.kind === "write") {
+      writeDetails.push(detail);
+      continue;
+    }
+    if (isShellCommandDetail(detail)) {
+      shellCommands.push(detail);
+      continue;
+    }
+    const collab = detail.command?.subAgent;
+    if (collab?.origin === "codex-native" && detail.status !== "failed") {
+      const targetCount = Math.max(collab.agents.length, 1);
+      if (collab.operation === "spawn") {
+        spawnedAgents += targetCount;
+        continue;
+      }
+      if (collab.operation === "wait") {
+        waitedAgents += targetCount;
+        continue;
+      }
+    }
+    toolDetails.push(detail);
+  }
+
   const parts: string[] = [];
+  const hasMultipleCategories =
+    Number(Boolean(exploration))
+    + Number(shellCommands.length > 0)
+    + Number(writeDetails.length > 0)
+    + Number(toolDetails.length > 0)
+    + Number(Boolean(browserSummary))
+    + Number(spawnedAgents > 0)
+    + Number(waitedAgents > 0)
+    + Number(subAgentActivityParts.length > 0) > 1;
 
   if (exploration) {
     parts.push(exploration);
   }
-  if (commandLabels.length === 1 && commandLabels[0]) {
-    parts.push(commandLabels[0]);
-  } else if (commandLabels.length > 1) {
-    parts.push(`Used ${commandLabels.length} tools`);
+  if (shellCommands.length === 1 && !hasMultipleCategories) {
+    parts.push(commandSummaryName(shellCommands[0]!.label) ?? "Ran 1 command");
+  } else if (shellCommands.length > 0) {
+    parts.push(`Ran ${shellCommands.length} command${shellCommands.length === 1 ? "" : "s"}`);
+  }
+  if (writeDetails.length > 0) {
+    const paths = new Set(writeDetails.map((detail) => detail.path).filter(Boolean));
+    let additions = 0;
+    let removals = 0;
+    for (const detail of writeDetails) {
+      additions += detail.fileDiff?.additions ?? 0;
+      removals += detail.fileDiff?.removals ?? 0;
+    }
+    parts.push(formatChangedFileSummary({
+      count: paths.size > 0 ? paths.size : writeDetails.length,
+      prefix: "Edited",
+      additions,
+      removals,
+    }));
+  }
+  if (toolDetails.length === 1 && !hasMultipleCategories) {
+    parts.push(commandSummaryName(toolDetails[0]!.label) ?? "Used 1 tool");
+  } else if (toolDetails.length > 0) {
+    parts.push(`Used ${toolDetails.length} tool${toolDetails.length === 1 ? "" : "s"}`);
   }
   if (browserSummary) {
     parts.push(browserSummary);
   }
+  if (spawnedAgents > 0) {
+    parts.push(`Spawned ${spawnedAgents} agent${spawnedAgents === 1 ? "" : "s"}`);
+  }
+  if (waitedAgents > 0) {
+    parts.push(`Waited on ${waitedAgents} agent${waitedAgents === 1 ? "" : "s"}`);
+  }
   parts.push(...subAgentActivityParts);
 
   return parts.join(" · ") || "Activity";
+}
+
+/**
+ * Merges a trailing live tool bucket's details into an immediately preceding
+ * replay tool activity without duplicating Codex `commandActions` items whose
+ * replay details carry `${itemId}-1` while live details carry bare `${itemId}`.
+ */
+export function mergeCoalescedActivityDetails(
+  replayDetails: AppServerThreadActivityDetail[],
+  liveDetails: AppServerThreadActivityDetail[],
+): AppServerThreadActivityDetail[] {
+  const replayById = new Map(replayDetails.map((detail) => [detail.id, detail]));
+  const actionUpdatesByPrefix = new Map<string, AppServerThreadActivityDetail>();
+  const filteredLive: AppServerThreadActivityDetail[] = [];
+
+  for (const detail of liveDetails) {
+    const expanded = !replayById.has(detail.id) && replayById.get(firstReplayDetailId(detail));
+    if (expanded && canHaveCommandActions(expanded)) {
+      actionUpdatesByPrefix.set(`${detail.id}-`, detail);
+      continue;
+    }
+    filteredLive.push(detail);
+  }
+
+  const baseDetails = actionUpdatesByPrefix.size === 0
+    ? replayDetails
+    : replayDetails.map((detail) => {
+        const match = detail.id.match(/^(.+-)\d+$/);
+        const incoming = match && canHaveCommandActions(detail) ? actionUpdatesByPrefix.get(match[1]!) : undefined;
+        if (!incoming) {
+          return detail;
+        }
+        const status =
+          incoming.status && (incoming.status !== "in_progress" || detail.status === "in_progress")
+            ? incoming.status
+            : detail.status;
+        const command =
+          detail.command && incoming.command
+            ? mergeCommandDetail(detail.command, incoming.command)
+            : detail.command;
+        const outputFiles = mergeOutputFiles(detail.outputFiles, incoming.outputFiles);
+        const images = mergePreviewImages(detail.images, incoming.images);
+        const startedAtMs = detail.startedAtMs ?? incoming.startedAtMs;
+        const completedAtMs = incoming.completedAtMs ?? detail.completedAtMs;
+        if (
+          startedAtMs === detail.startedAtMs
+          && completedAtMs === detail.completedAtMs
+          && status === detail.status
+          && command === detail.command
+          && outputFiles === detail.outputFiles
+          && images === detail.images
+        ) {
+          return detail;
+        }
+        return {
+          ...detail,
+          startedAtMs,
+          completedAtMs,
+          ...(status ? { status } : {}),
+          ...(command ? { command } : {}),
+          ...(outputFiles?.length ? { outputFiles } : {}),
+          ...(images?.length ? { images } : {}),
+        };
+      });
+
+  return filteredLive.length === 0
+    ? baseDetails
+    : mergeActivityDetails(baseDetails, filteredLive);
 }
 
 export function hasTranscriptFileDiff(detail: AppServerThreadActivityDetail): boolean {
@@ -1116,7 +1357,8 @@ function isGenericCommandLabel(value: string): boolean {
 
 export function mergeActivityDetails(
   current: AppServerThreadActivityDetail[],
-  next: AppServerThreadActivityDetail[]
+  next: AppServerThreadActivityDetail[],
+  options?: { allowStatusRegression?: boolean },
 ): AppServerThreadActivityDetail[] {
   const merged = [...current];
   // Index existing details once when merging batches so multi-file patch updates
@@ -1137,25 +1379,53 @@ export function mergeActivityDetails(
         merged[existingIndex] = detail;
         continue;
       }
+      // A completed artifact call without command output owns the row so
+      // `item/started`'s generic tool command detail does not suppress the
+      // structured artifact work-row renderer until replay.
+      if (detail.artifact && !detail.command) {
+        merged[existingIndex] = detail;
+        continue;
+      }
+      const existingTerminal = isTerminalActivityStatus(existing?.status);
+      const incomingRegressesStatus =
+        !options?.allowStatusRegression
+        && existingTerminal
+        && detail.status === "in_progress";
       const command = mergeCommandDetail(existing?.command, detail.command);
+      const artifact = detail.artifact ?? existing?.artifact;
       const browserUse = detail.browserUse ?? existing?.browserUse;
       const guardianReview = detail.guardianReview ?? existing?.guardianReview;
       const imageGeneration = detail.imageGeneration ?? existing?.imageGeneration;
       const fileDiff = detail.fileDiff ?? existing?.fileDiff;
+      const outputFiles = mergeOutputFiles(existing?.outputFiles, detail.outputFiles);
+      const images = outputFiles?.length
+        ? mergePreviewImages(existing?.images, detail.images)
+        : detail.images ?? existing?.images;
+      const label = incomingRegressesStatus
+        ? (existing?.label && !isGenericActivityDetailLabel(existing.label)
+            ? existing.label
+            : preferSpecificActivityDetailLabel(existing?.label, detail.label))
+        : preferSpecificActivityDetailLabel(existing?.label, detail.label);
+      const kind = incomingRegressesStatus
+        ? existing?.kind ?? detail.kind
+        : isGenericActivityDetailLabel(detail.label) &&
+            !isGenericActivityDetailLabel(existing?.label ?? "")
+          ? existing?.kind ?? detail.kind
+          : detail.kind;
       merged[existingIndex] = {
         ...existing,
         ...detail,
-        kind:
-          isGenericActivityDetailLabel(detail.label) &&
-          !isGenericActivityDetailLabel(existing?.label ?? "")
-            ? existing?.kind ?? detail.kind
-            : detail.kind,
-        label: preferSpecificActivityDetailLabel(existing?.label, detail.label),
+        kind,
+        label,
+        status: incomingRegressesStatus ? existing!.status : detail.status,
         ...(command ? { command } : {}),
+        ...(artifact ? { artifact } : {}),
         ...(browserUse ? { browserUse } : {}),
         ...(guardianReview ? { guardianReview } : {}),
         ...(imageGeneration ? { imageGeneration } : {}),
         ...(fileDiff ? { fileDiff } : {}),
+        ...(outputFiles ? { outputFiles } : {}),
+        ...(images ? { images } : {}),
       };
     } else {
       if (indexById) {
@@ -1187,12 +1457,41 @@ function isGenericActivityDetailLabel(value: string): boolean {
   );
 }
 
+export function commandActionParentId(detail: AppServerThreadActivityDetail): string {
+  const detailId = detail.id;
+  if (!canHaveCommandActions(detail)) return detailId;
+  const dashIndex = detailId.lastIndexOf("-");
+  if (dashIndex <= 0 || dashIndex === detailId.length - 1) {
+    return detailId;
+  }
+  for (let index = dashIndex + 1; index < detailId.length; index += 1) {
+    const code = detailId.charCodeAt(index);
+    if (code < 48 || code > 57) {
+      return detailId;
+    }
+  }
+  return detailId.slice(0, dashIndex);
+}
+
+export function activityDetailMatchesCommandItemId(
+  detail: AppServerThreadActivityDetail,
+  itemId: string,
+): boolean {
+  if (detail.id === itemId) {
+    return true;
+  }
+  return (
+    detail.command !== undefined
+    && commandActionParentId(detail) === itemId
+  );
+}
+
 export function appendCommandOutputDelta(
   entry: AppServerThreadActivityEntry,
   params: { delta: string; itemId: string }
 ): AppServerThreadActivityEntry {
   const details = entry.details.map((detail) => {
-    if (detail.id !== params.itemId) {
+    if (!activityDetailMatchesCommandItemId(detail, params.itemId)) {
       return detail;
     }
 
@@ -1224,7 +1523,11 @@ export function appendCommandOutputDeltas(
 
   let changed = false;
   const details = entry.details.map((detail) => {
-    const delta = deltasByItemId.get(detail.id);
+    const delta =
+      deltasByItemId.get(detail.id)
+      ?? (detail.command !== undefined
+        ? deltasByItemId.get(commandActionParentId(detail))
+        : undefined);
     if (!delta) {
       return detail;
     }
@@ -1262,7 +1565,7 @@ export function buildLiveActivityEntry(params: {
     id: params.id,
     createdAt: params.createdAt ?? Date.now(),
     summary: summarizeLiveActivity(params.details),
-    status: summarizeActivityStatus(params.details),
+    ...summarizeActivityLifecycle(params.details),
     details: params.details,
     ...(params.turn ? { turn: params.turn } : {}),
     ...(typeof params.rendererSequence === "number"

@@ -5,6 +5,7 @@ import { CloseIcon } from "../../icons";
 import { OPENAI_CODEX_RELEASES_URL } from "../../lib/codex-release-channel";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import { buildCodexUpdatePillView, type CodexUpdatePillAction } from "./codex-update-pill";
 
 type CodexUpdateApi = Pick<
@@ -29,14 +30,18 @@ export function CodexUpdatePill(props: {
   codexIdentity?: string;
 }) {
   const { desktopApi, codexIdentity } = props;
+  // Stock Codex updates act on this local machine only — never the peer a
+  // federation viewer window fronts.
+  const isViewerWindow = isFederationViewerWindow();
   const [state, setState] = useState<CodexUserUpdateState>();
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set());
   const [startError, setStartError] = useState<string>();
   const [starting, setStarting] = useState(false);
 
   useEffect(() => {
+    if (isViewerWindow) return;
     return desktopApi?.onCodexUserUpdate?.((next) => setState(next));
-  }, [desktopApi]);
+  }, [desktopApi, isViewerWindow]);
 
   // A start failure describes the state it was pressed in; a newer one from
   // main replaces it.
@@ -45,6 +50,7 @@ export function CodexUpdatePill(props: {
   }, [state]);
 
   useEffect(() => {
+    if (isViewerWindow) return;
     let current = true;
     void desktopApi?.readCodexUserUpdate?.()
       .then((next) => {
@@ -54,7 +60,7 @@ export function CodexUpdatePill(props: {
     return () => {
       current = false;
     };
-  }, [desktopApi, codexIdentity]);
+  }, [desktopApi, codexIdentity, isViewerWindow]);
 
   const baseView = useMemo(
     () => buildCodexUpdatePillView(state, dismissed, { starting }),
@@ -104,7 +110,7 @@ export function CodexUpdatePill(props: {
     }
   }, [desktopApi, starting, state?.offerId]);
 
-  if (!view) return null;
+  if (isViewerWindow || !view) return null;
   if (view.kind === "run") {
     const { strip } = view;
     return (

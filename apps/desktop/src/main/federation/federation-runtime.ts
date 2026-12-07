@@ -1,3 +1,4 @@
+import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
 import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
@@ -90,13 +91,18 @@ import type {
   AnalyzeUsageActivityRequest,
   AnalyzeUsageActivityResponse,
 } from "@pwragent/shared/contracts/usage-activity";
-import { FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAntigravitySkills, resolveFilePullThread } from "./federation-file-pull";
+import { FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
 import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
+  ThreadHandoffContinuationChoice,
+  ThreadHandoffSummarizeState,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { resolveActiveProfileDir } from "../profile";
-import { ThreadInstanceHandoffService, THREAD_HANDOFF_METHODS, type ImportInstanceThreadRequest, type ThreadHandoffSendOptions } from "./thread-instance-handoff-service";
+import { ThreadInstanceHandoffService, THREAD_HANDOFF_METHODS, type ImportInstanceThreadRequest, type ThreadHandoffSendOptions, type ThreadHandoffSummary } from "./thread-instance-handoff-service";
+import type { ContinuationHandoffBackend } from "@pwragent/federation/thread-instance-handoff-service";
+import { createContinuationHandoffBackend } from "./thread-continuation-handoff-backend";
+import { threadHistoryDigest } from "@pwragent/federation/thread-handoff-package";
 import { FEDERATION_MESSAGING_DESTINATION_METHOD, handleFederationMessagingDestination,
   type FederationMessagingDestinationOperation, type FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { FederationMessagingAttachmentExports, MESSAGING_ORIGINALS_CAPABILITY, MESSAGING_ORIGINALS_METHOD } from "./federation-messaging-attachments";
@@ -202,6 +208,9 @@ import type {
   CodexEnvironmentSetupProgressEvent,
   ForkThreadResponse,
   InterruptTurnResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersResponse,
   MaterializeDirectoryLaunchpadResponse,
   ListModelSettingsRecentsRequest,
@@ -466,7 +475,10 @@ import {
   rewriteFederatedTranscriptImageUrlsForRenderer,
   toFederatedTranscriptImageProtocolUrl,
 } from "../transcript-images";
-import { renderRetainedTranscriptPdfCover } from "../pdf/transcript-pdf-cover";
+import {
+  readRetainedTranscriptPdfChunk,
+  renderRetainedTranscriptPdfCover,
+} from "../pdf/transcript-pdf-cover";
 import {
   readThreadForPeer,
   readTurnAssistantReplyForPeer,
@@ -523,6 +535,7 @@ import {
   navigationPullRequestProjection,
   isExplicitSettledPrRequest,
   navigationQueryShowsStacks,
+  subscribedThreadsMayReferencePullRequest,
 } from "../app-server/navigation-query-source";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
 import { getDesktopNavigationDetailService } from "../app-server/navigation-detail-service";
@@ -821,6 +834,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   FEDERATION_SERVICE_V2_CAPABILITY,
   "file_push",
   "thread_handoff",
+  "thread_handoff_continuation_v1",
   "file_pull",
   "event_subscriptions",
   "turn_input_blobs",
@@ -905,12 +919,13 @@ type FederationEventSubscriptionNotification = {
     threadSelection?: FederationThreadSelection;
     eventClassSelections?: FederationEventSubscription["eventClassSelections"];
     starMapBootstrap?: FederationBootstrapCursor;
-    eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true };
+    eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true; planStepChanges?: true };
   };
 };
 
 type IncomingEventSubscription = {
   fileChangeDeltaParts?: boolean;
+  planStepChanges?: boolean;
   stream?: { epoch: string; sequence: number; accounting: FederationAccountingStream };
   /** Lifetime of this Star Map interest, independent of other event classes. */
   starMapBootstrapToken?: object;
@@ -927,7 +942,7 @@ type DesiredEventSubscription = {
 };
 
 type RelayedEventSubscription = IncomingEventSubscription & {
-  eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true };
+  eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true; planStepChanges?: true };
   starMapBootstrap?: FederationBootstrapCursor;
   sourceInstanceId: FederationInstanceId;
   subscriberInstanceId: FederationInstanceId;
@@ -1128,9 +1143,18 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
 
 /** A local event as this owner sends it to a federated viewer. */
 export function projectLocalEventForFederation(event: AgentEvent, ownerInstanceId: FederationInstanceId): AgentEvent {
-  if (event.navigationPullRequestKeyAliases) {
-    const { navigationPullRequestKeyAliases: _localAliases, ...federatedEvent } = event;
+  if (event.navigationPullRequestKeyAliases || event.federationLocalOnly) {
+    const {
+      navigationPullRequestKeyAliases: _localAliases,
+      federationLocalOnly: _localOnly,
+      ...federatedEvent
+    } = event;
     event = federatedEvent;
+  }
+  // Grok command descriptions and skill paths can come from files outside the
+  // thread. Each viewer reads its replacement through the owner's file policy.
+  if (event.backend === "acp:grok" && event.notification.method === "thread/availableCommands/updated") {
+    event = { ...event, notification: { method: "skills/changed", params: { threadId: event.notification.params.threadId } } };
   }
   return rewriteLiveTranscriptImagesForFederation(projectThreadDisplayEvent(event), ownerInstanceId);
 }
@@ -1292,6 +1316,17 @@ function equalFederationThreadSelections(
   return federationThreadSelectionKey(left) === federationThreadSelectionKey(right);
 }
 
+function federationThreadSelectionIncludes(
+  superset: FederationThreadSelection | undefined,
+  subset: FederationThreadSelection | undefined,
+): boolean {
+  if (!superset || !subset) return false;
+  if (superset.kind === "all") return true;
+  if (subset.kind === "all") return false;
+  const available = threadSelectionKeySet(superset.threads);
+  return subset.threads.every((thread) => available.has(buildThreadIdentityKey(thread.backend, thread.threadId)));
+}
+
 const threadSelectionKeySets = new WeakMap<
   readonly { backend: AppServerBackendKind; threadId: string }[],
   ReadonlySet<string>
@@ -1316,6 +1351,7 @@ export function eventMatchesThreadSelection(
   event: AgentEvent,
   eventClass: FederationEventClass,
   selection: FederationThreadSelection,
+  matchesPullRequest?: (threads: readonly { backend: AppServerBackendKind; threadId: string }[]) => boolean,
 ): boolean {
   if (selection.kind === "all") return true;
   // A directory set, a To-do feed and agent notices belong to the owner,
@@ -1345,6 +1381,9 @@ export function eventMatchesThreadSelection(
       if (targetIds.length === 0) return true;
       const selectedKeys = threadSelectionKeySet(selection.threads);
       return targetIds.some((id) => selectedKeys.has(buildThreadIdentityKey(event.backend, id)));
+    }
+    if (sourceMethod === "pullRequest/status/updated" && matchesPullRequest) {
+      return selection.threads.length > 0 && matchesPullRequest(selection.threads);
     }
     if (navigationInvalidationMayChangeMembership(sourceMethod)) return true;
   }
@@ -1826,6 +1865,8 @@ export class DesktopFederationRuntime {
     {
       status: FederationConnectionState;
       unavailableReason?: string;
+      label?: string;
+      profileName?: string;
     }
   >();
   private publishAgentEvent?: RendererEventSink["agentEvent"];
@@ -1839,6 +1880,7 @@ export class DesktopFederationRuntime {
   private releaseWorktreeTerminalOwner?: () => void;
   private filePushReceiver?: FederationFilePushReceiver;
   private threadHandoffService?: ThreadInstanceHandoffService;
+  private continuationHandoffBackend?: ContinuationHandoffBackend;
   private readonly messagingFileReceipts = new FederationFilePushReceipts();
   private readonly handoffFileReceipts = new Map<string, { peerId: string; sizeBytes: number; sha256: string }>();
   private readonly remotePtyEventListeners = new Set<
@@ -1848,7 +1890,7 @@ export class DesktopFederationRuntime {
     (event: AgentEvent) => void | Promise<void>
   >();
   private readonly peerStatusListeners = new Set<(instanceId: FederationInstanceId, status: FederationConnectionState) => void>();
-  private readonly shortNameListeners = new Set<() => void>();
+  private readonly peerLabelListeners = new Set<() => void>();
   private readonly desiredEventSubscriptions = new Map<
     string,
     Map<FederationInstanceId, DesiredEventSubscription>
@@ -2160,13 +2202,15 @@ export class DesktopFederationRuntime {
   }
 
   /**
-   * Fires whenever the short-name map changes, so the application menu and
-   * remote window titles can redraw with the new names.
+   * Fires whenever any peer's displayed label changes without a connectivity
+   * transition — a short-name update, or a peer directory replacement or
+   * reconnect that renames an already-connected peer (including replacing the
+   * initial "Gateway" fallback with the gateway's advertised label).
    */
-  onShortNamesChanged(listener: () => void): () => void {
-    this.shortNameListeners.add(listener);
+  onPeerLabelsChanged(listener: () => void): () => void {
+    this.peerLabelListeners.add(listener);
     return () => {
-      this.shortNameListeners.delete(listener);
+      this.peerLabelListeners.delete(listener);
     };
   }
 
@@ -3796,6 +3840,32 @@ export class DesktopFederationRuntime {
     };
   }
 
+  /** Writes one thread's handoff summary ahead of its transfer, for a bulk move. */
+  async summarizeForHandoff(params: {
+    targetInstanceId: string;
+    backend: AppServerBackendKind;
+    threadId: string;
+    handoffId: string;
+    choice: ThreadHandoffContinuationChoice;
+    signal: AbortSignal;
+    onState: (state: ThreadHandoffSummarizeState) => void;
+  }): Promise<ThreadHandoffSummary> {
+    const continuation = this.continuationHandoffBackend;
+    const handoff = this.threadHandoffService;
+    if (!continuation || !handoff) throw new Error("Federation is not running on this machine.");
+    await handoff.preflightContinuation({
+      targetInstanceId: params.targetInstanceId,
+      sourceThreadId: params.threadId,
+      sourceBackend: params.backend,
+      operation: "move",
+    });
+    return await continuation.summarize({
+      backend: params.backend, threadId: params.threadId, handoffId: params.handoffId,
+      mode: params.choice.summaryMode ?? "agent", runningPolicy: params.choice.runningPolicy ?? "wrap_up",
+      signal: params.signal, onState: params.onState,
+    });
+  }
+
   async handoffInstanceThread(request: HandoffInstanceThreadRequest, sourceInstanceId?: string, sendOptions?: ThreadHandoffSendOptions): Promise<HandoffInstanceThreadResult> {
     if (!sourceInstanceId || sourceInstanceId === this.localFederationInstanceId()) {
       if (!this.threadHandoffService) throw new Error("Federation is not running on the source instance.");
@@ -4950,9 +5020,27 @@ export class DesktopFederationRuntime {
         }
         if (peer.receiverPermissions?.filePush !== true) throw new Error("Enable Allow file push on the receiving instance.");
       },
-      assertMovable: async (threadId) => {
-        const scheduled = await localBackendOperations().listScheduledThreadActions({ backend: "codex", threadId });
+      assertMovable: async (threadId, backend = "codex") => {
+        const scheduled = await localBackendOperations().listScheduledThreadActions({ backend, threadId });
         if (scheduled.actions.length) throw new Error("Cancel the source thread's scheduled actions before Move, or use Copy.");
+      },
+      continuation: this.continuationHandoffBackend = createContinuationHandoffBackend({
+        registry: () => getDesktopBackendRegistry(),
+        settle: async (request) => await setLocalThreadSettled(request),
+        historyDigest: threadHistoryDigest,
+        assertAutomationAllowed: (provider) => assertDesktopProviderAutomationAllowed({ provider, callerOrigin: "federated_agent" }),
+        log,
+      }),
+      supportsContinuation: (instanceId) => this.visiblePeers().some((peer) =>
+        peer.id === instanceId && peer.capabilities.includes("thread_handoff_continuation_v1")),
+      machineLabel: (instanceId) => {
+        if (!instanceId) {
+          const label = this.readRuntimeConfig().instanceLabel || defaultInstanceLabel();
+          const id = this.localFederationInstanceId();
+          return (id ? this.shortNames.shortLabelFor(id, label) : undefined) ?? label;
+        }
+        const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
+        return peer ? this.shortNames.shortLabelFor(peer.id, peer.label) ?? peer.label : "the receiving machine";
       },
       prepareTarget: async (instanceId, request) => await this.rpcFor({ scope: "remote", instanceId }).request({
         method: THREAD_HANDOFF_METHODS.prepare, params: request, timeoutMs: null,
@@ -5506,8 +5594,15 @@ export class DesktopFederationRuntime {
         });
         this.scheduleReconnect();
       },
-      onEnvelope: (envelope) =>
-        void this.receiveEnvelope(envelope, gatewayInstanceId),
+      onEnvelope: (envelope) => {
+        if (
+          this.stopping
+          || connectionGeneration !== this.connectionGeneration
+        ) {
+          return;
+        }
+        void this.receiveEnvelope(envelope, gatewayInstanceId);
+      },
     }).catch(async (error: unknown) => {
       // Access refused a token that looked fresh here — revoked, or cut short
       // by a policy change. Drop it so the next attempt refreshes, and let the
@@ -6496,8 +6591,11 @@ export class DesktopFederationRuntime {
     // directory. If the remaining peers retain their previous statuses, the
     // deduplicating publisher will not fire again and that partial view can
     // remain visible indefinitely.
+    let labelsChanged = false;
     for (const peer of this.remotePeerDirectory.values()) {
-      this.publishPeerStatus(peer.id, peer.status, peer.unavailableReason);
+      if (this.publishPeerStatus(peer.id, peer.status, peer.unavailableReason, { deferLabelNotification: true })) {
+        labelsChanged = true;
+      }
     }
     for (const peerId of previousPeers.keys()) {
       if (previousPeers.get(peerId)?.status === "connected") {
@@ -6508,6 +6606,9 @@ export class DesktopFederationRuntime {
         "disconnected",
         "Federation peer is no longer advertised by the gateway.",
       );
+    }
+    if (labelsChanged) {
+      this.publishPeerLabelsChanged();
     }
     // A dual hub's clients reach the root gateway's view this way. Same
     // guard as the connect path: unit harnesses install directories
@@ -7210,6 +7311,23 @@ export class DesktopFederationRuntime {
     return true;
   }
 
+  private notifyPeerLabelListeners(): void {
+    for (const listener of this.peerLabelListeners) {
+      try {
+        listener();
+      } catch (error) {
+        log.warn("federation peer label listener failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
+  private publishPeerLabelsChanged(): void {
+    this.publishHealthChanged();
+    this.notifyPeerLabelListeners();
+  }
+
   private publishShortNamesChanged(): void {
     this.publishAgentEvent?.({
       backend: "codex",
@@ -7218,15 +7336,7 @@ export class DesktopFederationRuntime {
         params: {},
       },
     });
-    for (const listener of this.shortNameListeners) {
-      try {
-        listener();
-      } catch (error) {
-        log.warn("federation short name listener failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
+    this.notifyPeerLabelListeners();
   }
 
   /**
@@ -7442,7 +7552,7 @@ export class DesktopFederationRuntime {
         params: {
           eventClasses: [...subscription.eventClasses],
           ...(subscription.eventClasses.has("transcript")
-            ? { eventStream: { protocol: 1, subscriptionId, fileChangeDeltaParts: true } } : {}),
+            ? { eventStream: { protocol: 1, subscriptionId, fileChangeDeltaParts: true, planStepChanges: true } } : {}),
           ...(eventClassSelections ? { eventClassSelections } : {}),
           ...(subscription.eventClasses.has("star_map") ? {
             starMapBootstrap: this.arrangementBootstrapCursors.get(sourceInstanceId) ?? { protocol: 1 },
@@ -7576,7 +7686,9 @@ export class DesktopFederationRuntime {
     const sidebarInterestsChanged = previous && (!equalEventClassSets(previous.eventClasses, nextSelection.eventClasses)
       || allowedClasses.some((eventClass) => !equalFederationThreadSelections(
         selectionForEventClass(previous, eventClass), selectionForEventClass(nextSelection, eventClass))));
-    const retainedStream = previous?.viaPeerId === sourcePeerId && sameDetailInterests && sidebarInterestsChanged
+    const planStepChanges = eventStream?.planStepChanges === true;
+    const retainedStream = previous?.viaPeerId === sourcePeerId && previous.planStepChanges === planStepChanges
+      && sameDetailInterests && sidebarInterestsChanged
       ? previous.stream : undefined;
     const oldTranscript = previous?.eventClasses.has("transcript") ? selectionForEventClass(previous, "transcript") : undefined;
     const nextTranscript = nextSelection.eventClasses.has("transcript") ? selectionForEventClass(nextSelection, "transcript") : undefined;
@@ -7594,6 +7706,7 @@ export class DesktopFederationRuntime {
     if (allowedClasses.length > 0) {
       this.incomingEventSubscriptions.set(subscriberInstanceId, {
         fileChangeDeltaParts: eventStream?.fileChangeDeltaParts === true,
+        planStepChanges,
         ...(eventStream && allowedClasses.includes("transcript") ? {
           stream: retainedStream ?? { epoch: randomUUID(), sequence: 0, accounting: new FederationAccountingStream() },
         } : {}),
@@ -7615,7 +7728,7 @@ export class DesktopFederationRuntime {
       // continuous. The viewer must also prove it received through that frame.
       const previousNavigationCursor = previous?.stream && previous.viaPeerId === sourcePeerId
         && previous.eventClasses.has("navigation") && nextSelection.eventClasses.has("navigation")
-        && equalFederationThreadSelections(selectionForEventClass(previous, "navigation"), selectionForEventClass(nextSelection, "navigation"))
+        && federationThreadSelectionIncludes(selectionForEventClass(previous, "navigation"), selectionForEventClass(nextSelection, "navigation"))
         ? { epoch: previous.stream.epoch, sequence: previous.stream.sequence } : undefined;
       this.sendEnvelopeToEventSubscriber(subscriberInstanceId, {
         id: `federation-stream:${randomUUID()}`,
@@ -7822,11 +7935,25 @@ export class DesktopFederationRuntime {
     }
   }
 
+  private peerDisplayIdentity(
+    instanceId: FederationInstanceId,
+  ): { label?: string; profileName?: string } | undefined {
+    try {
+      const peer = this.navigationPeer(instanceId);
+      if (peer) return { label: peer.label, profileName: peer.profileName };
+    } catch {
+      // Unit harnesses without initialized state may publish synthetic statuses.
+    }
+    const advertised = this.remotePeerDirectory.get(instanceId);
+    return advertised ? { label: advertised.label, profileName: advertised.profileName } : undefined;
+  }
+
   private publishPeerStatus(
     instanceId: FederationInstanceId,
     status: FederationConnectionState,
     unavailableReason?: string,
-  ): void {
+    options?: { deferLabelNotification?: boolean },
+  ): boolean {
     // A reconnect or directory replacement can rename an already connected peer.
     if (this.connectedDefaultLabels) this.updateConnectedDefaultLabel(instanceId, this.navigationPeer(instanceId));
     if (status !== "connected") {
@@ -7836,14 +7963,24 @@ export class DesktopFederationRuntime {
       this.rpcByPeer.delete(instanceId);
       void this.filePushReceiver?.disconnect(instanceId).catch((error) => log.warn("Unable to suspend incoming blobs", { error }));
     }
+    const identity = this.peerDisplayIdentity(instanceId);
+    const label = identity?.label;
+    const profileName = identity?.profileName;
     const previous = this.publishedPeerStatuses.get(instanceId);
     if (
       previous?.status === status
       && previous.unavailableReason === unavailableReason
     ) {
-      return;
+      if (previous.label === label && previous.profileName === profileName) {
+        return false;
+      }
+      this.publishedPeerStatuses.set(instanceId, { status, unavailableReason, label, profileName });
+      if (!options?.deferLabelNotification) {
+        this.publishPeerLabelsChanged();
+      }
+      return true;
     }
-    this.publishedPeerStatuses.set(instanceId, { status, unavailableReason });
+    this.publishedPeerStatuses.set(instanceId, { status, unavailableReason, label, profileName });
     this.unacknowledgeDirectorySetWatch(instanceId);
     // Only a lost connection voids the To-do feed proof. A gateway replays
     // relayed subscriptions before it announces the owner as connected, so
@@ -7890,6 +8027,7 @@ export class DesktopFederationRuntime {
         },
       },
     });
+    return false;
   }
 
   private subscribeLocalBackendEvents(): void {
@@ -7905,10 +8043,15 @@ export class DesktopFederationRuntime {
     this.localEventStream.push(event);
   }
 
-  private broadcastLocalBackendEvent(event: AgentEvent): void {
+  private broadcastLocalBackendEvent(
+    event: AgentEvent,
+    matchesPullRequest?: (threads: readonly { backend: AppServerBackendKind; threadId: string }[]) => boolean,
+  ): void {
     if (!this.router
+      || event.federationLocalOnly
       || event.notification.method === "thread/start/pending"
-      || event.notification.method.startsWith("thread/goal/")) return;
+      || event.notification.method.startsWith("thread/goal/")
+      || event.notification.method.startsWith("factory/")) return;
     if (event.backend === "acp:antigravity" && event.notification.method === "backend/providerStatus/updated") {
       // Sparse gateways classify by wire method before relaying a sequenced frame.
       // Even gateways that predate ACP catalog events forward this navigation marker.
@@ -7917,7 +8060,22 @@ export class DesktopFederationRuntime {
       } };
     }
     const invalidation = navigationInvalidationForLocalEvent(event);
-    if (invalidation) this.broadcastLocalBackendEvent(invalidation);
+    if (invalidation) {
+      let prMatcher: ((threads: readonly { backend: AppServerBackendKind; threadId: string }[]) => boolean) | undefined;
+      if (event.notification.method === "pullRequest/status/updated") {
+        const prKey = typeof (event.notification.params as { prKey?: unknown } | undefined)?.prKey === "string"
+          ? (event.notification.params as { prKey: string }).prKey.trim()
+          : "";
+        const prKeys = [
+          ...(prKey ? [prKey] : []),
+          ...(event.navigationPullRequestKeyAliases ?? []).filter((alias): alias is string => typeof alias === "string" && alias.trim().length > 0),
+        ];
+        if (prKeys.length > 0) {
+          prMatcher = (threads) => subscribedThreadsMayReferencePullRequest({ threads, prKeys });
+        }
+      }
+      this.broadcastLocalBackendEvent(invalidation, prMatcher);
+    }
     const ownerInstanceId = this.ensureLocalInstanceId();
     const eventClass = federationEventClassForMethod(event.notification.method);
     let federatedEvent: AgentEvent | undefined;
@@ -7941,6 +8099,7 @@ export class DesktopFederationRuntime {
           event,
           eventClass,
           selectionForEventClass(subscription, eventClass),
+          matchesPullRequest,
         )
       ) {
         continue;
@@ -7964,7 +8123,7 @@ export class DesktopFederationRuntime {
         ? subscription.stream.accounting.encode(event, {
             epoch: subscription.stream.epoch,
             sequence: ++subscription.stream.sequence,
-          })
+          }, subscription.planStepChanges)
         : unsequencedFederationEventPayload(event);
       const id = `federation-event:${randomUUID()}`;
       const owner = this.ensureLocalInstanceId();
@@ -8076,6 +8235,8 @@ export class DesktopFederationRuntime {
       }
       stream.sequence = cursor.sequence;
       decoded = next;
+    } else if (notification.params.planSplice !== undefined || notification.params.planRevision !== undefined) {
+      return true;
     }
     const event: AgentEvent = {
       backend: decoded.backend,
@@ -8432,7 +8593,9 @@ function localBackendOperations(
               await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason, deadlineAt, signal });
               const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
               return load({ backend: request.backend,
+                ...(sidebar ? { federated: true } : {}),
                 useSavedStartupInventory: request.query.kind === "group-members",
+                reuseSettledLive: request.query.kind === "group-members",
                 callerReason: "federation-navigation-query", archiveDisplay: true, includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
             },
             request, scopeKey,
@@ -8590,16 +8753,20 @@ function localBackendOperations(
     async readTranscriptImage(request) {
       return await readTranscriptImageProtocolRequest(request.url);
     },
+    readTranscriptAudio: readRetainedTranscriptAudio,
     async renderTranscriptPdfCover(request) {
       return await renderRetainedTranscriptPdfCover(request);
+    },
+    async readTranscriptPdf(request) {
+      return await readRetainedTranscriptPdfChunk(request);
     },
     async listSkills(
       request: AppServerListSkillsRequest = {},
     ): Promise<AppServerListSkillsResponse> {
       const backend = request.backend ?? "codex";
       const registry = getDesktopBackendRegistry();
-      const response = backend === "acp:antigravity" && peerFilePermissions
-        ? await readFederatedAntigravitySkills(request, {
+      const response = (backend === "acp:antigravity" || backend === "acp:grok") && peerFilePermissions
+        ? await readFederatedAcpSkills(request, {
           permissions: peerFilePermissions,
           resolveThread: (backend, threadId) => resolveFilePullThread(registry, backend, threadId),
           listLaunchpads: () => getDesktopOverlayStore().listDirectoryLaunchpads(),
@@ -8607,6 +8774,7 @@ function localBackendOperations(
         })
         : await registry.listSkills({
           backend,
+          refresh: request.refresh,
           catalog: request.catalog,
           cwd: request.cwd,
           cwds: request.cwds,
@@ -9224,6 +9392,12 @@ function localBackendOperations(
       request: DescribeThreadMcpConnectionsRequest,
     ): Promise<DescribeThreadMcpConnectionsResponse> {
       return await getDesktopBackendRegistry().describeThreadMcpConnections(request);
+    },
+    async readMcpApp(request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> {
+      return await getDesktopBackendRegistry().readMcpApp(request);
+    },
+    async callMcpAppTool(request: CallMcpAppToolRequest): Promise<unknown> {
+      return await getDesktopBackendRegistry().callMcpAppTool(request);
     },
     async listThreadMcpServers(
       request: ListThreadMcpServersRequest,

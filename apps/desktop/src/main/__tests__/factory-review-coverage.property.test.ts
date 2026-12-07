@@ -1,6 +1,10 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
 import { collectFactoryLocalPrStates, type FactoryLocalPrStatePorts } from "../factory/factory-local-pr-state";
 import {
   FactoryReviewCoverageRuntime,
@@ -514,5 +518,1079 @@ describe("review coverage helpers", () => {
         expect(rank(headers[index - 1]!)).toBeLessThanOrEqual(rank(headers[index]!));
       }
     }), { numRuns: 50 });
+  });
+});
+
+describe("Factory agent tools and board review coverage agreement", () => {
+  const PROJECT: FactoryProjectOption = {
+    key: "directory:/example/aster",
+    label: "Aster",
+    path: "/example/aster",
+    origin: { owner: "northwind-labs", repository: "Aster" },
+    repositoryKey: "github.com/northwind-labs/aster",
+  };
+  const REPO_SLUG = "northwind-labs/Aster";
+
+  function makeBoardAndToolProjection(params: {
+    headOid: string;
+    boardState: Awaited<ReturnType<typeof collectFactoryLocalPrStates>>;
+    changedFiles?: string[];
+  }): FactoryProjectProjection {
+    const localState = params.boardState.get(10);
+    const files = params.changedFiles ?? ["apps/desktop/src/main/factory/factory-board-loader.ts"];
+    const pr = {
+      number: 10,
+      title: "PR #10",
+      url: `https://github.com/${REPO_SLUG}/pull/10`,
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid: params.headOid, baseOid: BASE },
+      activity: { checks: "passed" as const },
+      ...(localState ? { localState: { ...localState, mergeable: "mergeable" as const } } : {}),
+    };
+    return {
+      projectKey: PROJECT.key,
+      repository: { host: "github.com", id: "repo-1", owner: "northwind-labs", name: "Aster" },
+      authority: { source: "local_owner_github", observedAt: 10_000 },
+      inventory: "observed",
+      pullRequests: [pr],
+      truncated: false,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest: pr,
+          revision: { headOid: params.headOid, baseOid: BASE },
+          revisionState: "current",
+          ci: "passed",
+          review: "absent",
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          receipts: [{
+            kind: "integration",
+            name: "ci/build",
+            source: "github",
+            status: "current",
+            headOid: params.headOid,
+            baseOid: BASE,
+          }],
+          digest: "d-10",
+        },
+        change: {
+          files: files.map((filePath) => ({ path: filePath, additions: 5, deletions: 1 })),
+          truncated: false,
+          additions: files.length * 5,
+          deletions: files.length,
+          changedFiles: files.length,
+          visualProof: false,
+        },
+      },
+    };
+  }
+
+  it("agrees with the board on a rebase-only head move, reports verdict fields, and permits merge only when hard gates pass", async () => {
+    const reviewedHead = "a".repeat(40);
+    const movedHead = "d".repeat(40);
+    const review = makeReview({ id: "rev-rebase", headCommit: reviewedHead, createdAt: 5_000 });
+    const coverage = runtime({ readDelta: async () => delta({ patchEqual: true }) });
+
+    const boardStates = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 10, headOid: movedHead, baseOid: BASE }],
+      10_000,
+      localPorts([review], evaluateWith(coverage)),
+    );
+    const board = boardStates.get(10);
+    expect(board?.managedReview).toBe("settled");
+    expect(board?.reviewCoverage).toMatchObject({
+      mode: "substantial",
+      verdict: "covered",
+      reasonCode: "rebase_only",
+    });
+
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+    const invokeFactoryAssessment = vi.fn(async () => ({
+      answers: { impact: "limited", regression_risk: "low", evidence_coverage: "substantial" },
+    }));
+    const focus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT.key,
+        repository: REPO_SLUG,
+        mode: "board",
+        focusedPr: { number: 10, headSha: movedHead, baseSha: BASE, title: "PR #10" },
+      },
+    };
+
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({ headOid: movedHead, boardState: boardStates }),
+      readFocus: () => ({ focus, receivedAt: 10_000 }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readThreadReviewsForPr: () => [review],
+      evaluateReviewCoverage: (req) => coverage.evaluate(req),
+      resolveDecisionAuthority: async () => ({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        prepareDispatch: async () => () => {},
+      }),
+      invokeFactoryAssessment,
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest,
+    });
+
+    const evidence = await handler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(evidence.ok).toBe(true);
+    if (evidence.ok) {
+      expect(evidence.data.reviews).toMatchObject({
+        managedReview: "settled",
+        coversCurrentHead: true,
+        openReviewBlockers: 0,
+      });
+      expect(evidence.data.reviewStaleness).toBeDefined();
+      expect(evidence.data.reviewCoverage).toMatchObject({
+        mode: board!.reviewCoverage!.mode,
+        verdict: board!.reviewCoverage!.verdict,
+        reasonCode: board!.reviewCoverage!.reasonCode,
+        reason: board!.reviewCoverage!.reason,
+      });
+    }
+
+    const assessed = await handler({
+      operation: "assess_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(assessed.ok).toBe(true);
+    if (assessed.ok) {
+      expect(assessed.data.reviewCoverage).toMatchObject({
+        mode: "substantial",
+        verdict: "covered",
+        reasonCode: "rebase_only",
+        reason: board!.reviewCoverage!.reason,
+      });
+      expect(assessed.data.reviewStaleness).toBeDefined();
+    }
+    expect(invokeFactoryAssessment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        evidence: expect.arrayContaining([
+          expect.objectContaining({ kind: "review", headSha: movedHead, reference: "review:rev-rebase" }),
+        ]),
+      }),
+    );
+
+    const merged = await handler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: movedHead },
+    });
+    expect(merged).toMatchObject({ ok: true, data: { merged: true, headSha: movedHead } });
+    expect(mergePullRequest).toHaveBeenCalledTimes(1);
+
+    // Hard gate preserved: stale expectedHeadSha still fails closed even though review covers movedHead.
+    const staleAttempt = await handler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: reviewedHead },
+    });
+    expect(staleAttempt).toMatchObject({ ok: false, error: { code: "stale_head" } });
+    expect(mergePullRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("agrees with the board on an outside-scope change, blocks merge, and never persists diff or transcript text", async () => {
+    const reviewedHead = "a".repeat(40);
+    const movedHead = "e".repeat(40);
+    const review = makeReview({ id: "rev-scope", headCommit: reviewedHead, createdAt: 5_000 });
+    const recorded: FactoryReviewCoverageVerdictRow[] = [];
+    const verdicts: ReviewCoverageVerdictStore = {
+      read: () => undefined,
+      record: (row) => {
+        recorded.push(row);
+        return true;
+      },
+    };
+    const outsideDelta = delta({
+      files: [{ path: "apps/desktop/src/main/factory/unreviewed-service.ts", added: 8, deleted: 2 }],
+      reviewedFootprint: ["apps/desktop/src/main/factory/factory-board-loader.ts"],
+      interdiff: [{
+        path: "apps/desktop/src/main/factory/unreviewed-service.ts",
+        introduced: ["+const secretDiffSentinel = true;"],
+        dropped: [],
+      }],
+    });
+    const coverage = runtime({ readDelta: async () => outsideDelta, verdicts });
+
+    const boardStates = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 10, headOid: movedHead, baseOid: BASE }],
+      10_000,
+      localPorts([review], evaluateWith(coverage)),
+    );
+    const board = boardStates.get(10);
+    expect(board?.managedReview).toBeUndefined();
+    expect(board?.reviewCoverage).toMatchObject({
+      mode: "substantial",
+      verdict: "needs_review",
+      reasonCode: "outside_reviewed_scope",
+    });
+
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+    const focus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT.key,
+        repository: REPO_SLUG,
+        mode: "board",
+        focusedPr: { number: 10, headSha: movedHead, baseSha: BASE, title: "PR #10" },
+      },
+    };
+
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({
+        headOid: movedHead,
+        boardState: boardStates,
+        changedFiles: ["apps/desktop/src/main/factory/unreviewed-service.ts"],
+      }),
+      readFocus: () => ({ focus, receivedAt: 10_000 }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readThreadReviewsForPr: () => [review],
+      evaluateReviewCoverage: (req) => coverage.evaluate(req),
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest,
+    });
+
+    const evidence = await handler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(evidence.ok).toBe(true);
+    if (evidence.ok) {
+      expect(evidence.data.reviews).toMatchObject({
+        coversCurrentHead: false,
+        openReviewBlockers: 0,
+      });
+      expect(evidence.data.reviewStaleness).toBeDefined();
+      expect(evidence.data.reviewCoverage).toMatchObject({
+        mode: board!.reviewCoverage!.mode,
+        verdict: board!.reviewCoverage!.verdict,
+        reasonCode: board!.reviewCoverage!.reasonCode,
+        reason: board!.reviewCoverage!.reason,
+      });
+    }
+
+    const blocked = await handler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: movedHead },
+    });
+    expect(blocked).toMatchObject({ ok: false, error: { code: "review_required" } });
+    expect(mergePullRequest).not.toHaveBeenCalled();
+    expect(recorded).toEqual([]);
+  });
+
+  it("property: board managedReview and agent tool coversCurrentHead always agree across modes and deltas", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.boolean(),
+      fc.constantFrom("rebase_only", "outside_scope", "policy_path", "sensitive_change", "open_findings"),
+      async (operatorRequiresExactHead, scenario) => {
+        const reviewedHead = "a".repeat(40);
+        const movedHead = "c".repeat(40);
+        const review = scenario === "open_findings"
+          ? makeReview({
+              id: "rev-prop",
+              headCommit: reviewedHead,
+              status: "open",
+              createdAt: 5_000,
+              items: [{ id: "i1", title: "Bug", body: "", status: "open" } as ThreadReview["items"][number]],
+            })
+          : makeReview({ id: "rev-prop", headCommit: reviewedHead, createdAt: 5_000 });
+        const gitDelta = scenario === "rebase_only"
+          ? delta({ patchEqual: true })
+          : scenario === "outside_scope"
+            ? delta({
+                files: [{ path: "apps/desktop/src/main/factory/other.ts", added: 4, deleted: 1 }],
+                reviewedFootprint: ["apps/desktop/src/main/factory/factory-board-loader.ts"],
+              })
+            : scenario === "policy_path"
+              ? delta({
+                  files: [{ path: ".github/workflows/ci.yml", added: 2, deleted: 0 }],
+                  reviewedFootprint: [".github/workflows/ci.yml"],
+                })
+              : delta({
+                  files: [{ path: "src/auth/session.ts", added: 3, deleted: 1 }],
+                  reviewedFootprint: ["src/auth/session.ts"],
+                });
+        const coverage = runtime({
+          operatorRequiresExactHead: () => operatorRequiresExactHead,
+          readDelta: async () => gitDelta,
+        });
+        const boardStates = await collectFactoryLocalPrStates(
+          REPO,
+          [{ number: 10, headOid: movedHead, baseOid: BASE }],
+          10_000,
+          localPorts([review], evaluateWith(coverage)),
+        );
+        const board = boardStates.get(10);
+        const handler = createFactoryAgentToolsHandler({
+          listProjects: async () => [PROJECT],
+          readProject: async () => makeBoardAndToolProjection({ headOid: movedHead, boardState: boardStates }),
+          readFocus: () => undefined,
+          sendUiCommand: async () => undefined,
+          readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+          readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+          readThreadReviewsForPr: () => [review],
+          evaluateReviewCoverage: (req) => coverage.evaluate(req),
+          resolveDecisionAuthority: async () => undefined,
+          invokeFactoryAssessment: async () => ({}),
+          dispatchFollowUp: async () => ({
+            mode: "local_thread",
+            threadRef: "pwragent://thread/t-1?backend=codex",
+            backend: "codex",
+            threadId: "t-1",
+          }),
+          mergePullRequest: async () => ({ merged: true, summary: "merged" }),
+        });
+
+        const evidence = await handler({
+          operation: "read_factory_pr_evidence",
+          context: { caller: { backend: "codex", threadId: "voice-manager" } },
+          args: { repository: REPO_SLUG, prNumber: 10 },
+        });
+        expect(evidence.ok).toBe(true);
+        if (!evidence.ok) return;
+        const reviews = evidence.data.reviews as { coversCurrentHead: boolean; openReviewBlockers: number };
+        const toolCoverage = evidence.data.reviewCoverage as {
+          mode: string;
+          verdict: string;
+          reasonCode: string;
+          reason: string;
+        };
+        expect(reviews.coversCurrentHead).toBe(board?.managedReview === "settled");
+        expect(toolCoverage.mode).toBe(board?.reviewCoverage?.mode);
+        expect(toolCoverage.verdict).toBe(board?.reviewCoverage?.verdict);
+        expect(toolCoverage.reasonCode).toBe(board?.reviewCoverage?.reasonCode);
+        expect(toolCoverage.reason).toBe(board?.reviewCoverage?.reason);
+        if (scenario === "open_findings") {
+          expect(reviews.coversCurrentHead).toBe(false);
+          expect(reviews.openReviewBlockers).toBeGreaterThan(0);
+        }
+      },
+    ), { numRuns: 20 });
+  });
+
+  it("blocks on unresolved Autopilot review blockers even when an older settled local review exists and head moved", async () => {
+    const headA = "a".repeat(40);
+    const headB = "b".repeat(40);
+    const headC = "c".repeat(40);
+    const olderLocalReview = makeReview({ id: "rev-old-local", headCommit: headA, createdAt: 1_000 });
+    const readDelta = vi.fn(async () => delta({ patchEqual: true }));
+    const resolveDecisionPort = vi.fn(async () => covering());
+    const coverage = runtime({ readDelta, resolveDecisionPort });
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+
+    for (const currentHead of [headB, headC]) {
+      readDelta.mockClear();
+      resolveDecisionPort.mockClear();
+      const boardStates = await collectFactoryLocalPrStates(
+        REPO,
+        [{ number: 10, headOid: currentHead, baseOid: BASE }],
+        10_000,
+        localPorts([olderLocalReview]),
+      );
+      const focus: OperatorFocusSnapshot = {
+        view: "factory",
+        factory: {
+          projectKey: PROJECT.key,
+          repository: REPO_SLUG,
+          mode: "board",
+          focusedPr: { number: 10, headSha: currentHead, baseSha: BASE, title: "PR #10" },
+        },
+      };
+      const handler = createFactoryAgentToolsHandler({
+        listProjects: async () => [PROJECT],
+        readProject: async () => makeBoardAndToolProjection({ headOid: currentHead, boardState: boardStates }),
+        readFocus: () => ({ focus, receivedAt: 10_000 }),
+        sendUiCommand: async () => undefined,
+        readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+        readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+        listAutopilotRuns: () => [{
+          id: "run-10",
+          projectKey: PROJECT.key,
+          prNumber: 10,
+          review: {
+            round: 1,
+            maxRounds: 3,
+            lastReviewedHeadOid: headB,
+            lastReviewId: "autopilot-rev-b",
+            postedFindingKeys: ["k1"],
+            settled: false,
+            openBlockers: 2,
+            roundCapHit: false,
+            stewardPushes: 0,
+          },
+          updatedAt: 9_000,
+        } as never],
+        readThreadReviewsForPr: () => [olderLocalReview],
+        evaluateReviewCoverage: (req) => coverage.evaluate(req),
+        resolveDecisionAuthority: async () => undefined,
+        invokeFactoryAssessment: async () => ({}),
+        dispatchFollowUp: async () => ({
+          mode: "local_thread",
+          threadRef: "pwragent://thread/t-1?backend=codex",
+          backend: "codex",
+          threadId: "t-1",
+        }),
+        mergePullRequest,
+      });
+
+      const evidence = await handler({
+        operation: "read_factory_pr_evidence",
+        context: { caller: { backend: "codex", threadId: "voice-manager" } },
+        args: { repository: REPO_SLUG, prNumber: 10 },
+      });
+      expect(evidence.ok).toBe(true);
+      if (evidence.ok) {
+        expect(evidence.data.reviews).toMatchObject({
+          coversCurrentHead: false,
+          openReviewBlockers: 2,
+        });
+        expect(evidence.data.reviewCoverage).toMatchObject({
+          verdict: "needs_review",
+          reasonCode: "open_findings",
+          judgedBy: "exact",
+        });
+      }
+      expect(readDelta).not.toHaveBeenCalled();
+      expect(resolveDecisionPort).not.toHaveBeenCalled();
+
+      const mergeAttempt = await handler({
+        operation: "merge_factory_pr",
+        context: { caller: { backend: "codex", threadId: "voice-manager" } },
+        args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: currentHead },
+      });
+      expect(mergeAttempt).toMatchObject({ ok: false, error: { code: "review_required" } });
+      expect(mergePullRequest).not.toHaveBeenCalled();
+    }
+  });
+
+  it("honors board localState open_findings and settled coverage when readThreadReviewsForPr returns empty", async () => {
+    const movedHead = "d".repeat(40);
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+    const focus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT.key,
+        repository: REPO_SLUG,
+        mode: "board",
+        focusedPr: { number: 10, headSha: movedHead, baseSha: BASE, title: "PR #10" },
+      },
+    };
+
+    // 1. Board shows open_findings, local thread review read returns empty, and GitHub human approval is present -> must block!
+    const openBoardStates = new Map([[10, {
+      threads: [],
+      agentRunning: false,
+      snoozed: false,
+      settled: false,
+      managedReview: "open_findings" as const,
+      openReviewFindings: 3,
+    }]]);
+    const openHandler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({ headOid: movedHead, boardState: openBoardStates }),
+      readFocus: () => ({ focus, receivedAt: 10_000 }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readLivePrSnapshot: async () => ({
+        lifecycle: "open",
+        draft: false,
+        headOid: movedHead,
+        baseOid: BASE,
+        checksPassedAtHead: true,
+        mergeableState: "clean",
+        changedFiles: ["apps/desktop/src/main/factory/factory-board-loader.ts"],
+        humanApprovals: [{
+          actor: "reviewer",
+          actorKind: "human",
+          commitOid: movedHead,
+          approvedAt: 10_000,
+          source: "github",
+        }],
+        reviewComments: [],
+      }),
+      readThreadReviewsForPr: () => [],
+      evaluateReviewCoverage: (req) => runtime({}).evaluate(req),
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest,
+    });
+
+    const openEvidence = await openHandler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(openEvidence.ok).toBe(true);
+    if (openEvidence.ok) {
+      expect(openEvidence.data.reviews).toMatchObject({
+        managedReview: "open_findings",
+        openReviewBlockers: 3,
+        coversCurrentHead: false,
+      });
+      expect(openEvidence.data.reviewCoverage).toMatchObject({
+        verdict: "needs_review",
+        reasonCode: "open_findings",
+      });
+    }
+    const blockedMerge = await openHandler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: movedHead },
+    });
+    expect(blockedMerge).toMatchObject({ ok: false, error: { code: "review_required" } });
+    expect(mergePullRequest).not.toHaveBeenCalled();
+
+    // 2. Board shows settled with reviewCoverage while local thread review read returns empty -> agrees with board!
+    const settledBoardStates = new Map([[10, {
+      threads: [],
+      agentRunning: false,
+      snoozed: false,
+      settled: false,
+      managedReview: "settled" as const,
+      reviewCoverage: {
+        mode: "substantial" as const,
+        verdict: "covered" as const,
+        reasonCode: "rebase_only" as const,
+        reason: "Review covers head — only rebase since review",
+        reviewedHead: "a".repeat(40),
+        currentHead: movedHead,
+        judgedBy: "deterministic" as const,
+      },
+    }]]);
+    const settledHandler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({ headOid: movedHead, boardState: settledBoardStates }),
+      readFocus: () => ({ focus, receivedAt: 10_000 }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readThreadReviewsForPr: () => [],
+      evaluateReviewCoverage: (req) => runtime({}).evaluate(req),
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest,
+    });
+
+    const settledEvidence = await settledHandler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(settledEvidence.ok).toBe(true);
+    if (settledEvidence.ok) {
+      expect(settledEvidence.data.reviews).toMatchObject({
+        managedReview: "settled",
+        openReviewBlockers: 0,
+        coversCurrentHead: true,
+      });
+      expect(settledEvidence.data.reviewCoverage).toMatchObject({
+        mode: "substantial",
+        verdict: "covered",
+        reasonCode: "rebase_only",
+      });
+      expect((settledEvidence.data.reviewStaleness as { status: string }).status).not.toBe("no_review");
+    }
+  });
+
+  // Pinned MBT counterexample (Bug M1): dismissing a review intentionally leaves
+  // individual items `open` so reopening restores them; a dismissed review must
+  // never block coverage or merge when replaced by a settled review.
+  it("ignores open items on dismissed reviews so board and tools agree", async () => {
+    const head = "c".repeat(40);
+    const dismissedWithOpenItem = makeReview({
+      id: "rev-dismissed",
+      headCommit: head,
+      status: "dismissed",
+      createdAt: 1_000,
+      items: [{ id: "i1", title: "False positive", body: "", status: "open" } as ThreadReview["items"][number]],
+    });
+    const cleanReplacement = makeReview({
+      id: "rev-clean",
+      headCommit: head,
+      status: "handled",
+      createdAt: 2_000,
+    });
+    const coverage = runtime({});
+    const boardStates = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 10, headOid: head, baseOid: BASE }],
+      10_000,
+      localPorts([dismissedWithOpenItem, cleanReplacement], evaluateWith(coverage)),
+    );
+    expect(boardStates.get(10)).toMatchObject({
+      managedReview: "settled",
+      reviewCoverage: { verdict: "covered", reasonCode: "exact_head" },
+    });
+
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+    const focus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT.key,
+        repository: REPO_SLUG,
+        mode: "board",
+        focusedPr: { number: 10, headSha: head, baseSha: BASE, title: "PR #10" },
+      },
+    };
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({ headOid: head, boardState: boardStates }),
+      readFocus: () => ({ focus, receivedAt: 10_000 }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readThreadReviewsForPr: () => [dismissedWithOpenItem, cleanReplacement],
+      evaluateReviewCoverage: (req) => coverage.evaluate(req),
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest,
+    });
+
+    const evidence = await handler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(evidence.ok).toBe(true);
+    if (evidence.ok) {
+      expect(evidence.data.reviews).toMatchObject({
+        coversCurrentHead: true,
+        openReviewBlockers: 0,
+      });
+    }
+    const merged = await handler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: head },
+    });
+    expect(merged).toMatchObject({ ok: true, data: { merged: true, headSha: head } });
+    expect(mergePullRequest).toHaveBeenCalledTimes(1);
+  });
+
+  // Pinned MBT counterexample (Bug M2 + Scaling S4): a live managed review running
+  // on the PR must block coversCurrentHead & merge_factory_pr and skip coverage evaluation.
+  it("blocks coversCurrentHead and merge_factory_pr while a live managed review is running without invoking coverage evaluator", async () => {
+    const head = "a".repeat(40);
+    const oldSettled = makeReview({ id: "rev-old", headCommit: head, createdAt: 1_000 });
+    const evaluateReviewCoverage = vi.fn(async (req) => runtime({}).evaluate(req));
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+    const boardStates = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 10, headOid: head, baseOid: BASE }],
+      10_000,
+      {
+        ...localPorts([oldSettled], evaluateWith(runtime({}))),
+        liveReviews: () => [{
+          parentBackend: "codex",
+          parentThreadId: "t-1",
+          pullRequests: [{ provider: "github.com", org: "northwind-labs", repo: "Aster", number: 10 }],
+          headCommit: head,
+        }],
+      },
+    );
+    expect(boardStates.get(10)?.managedReview).toBe("running");
+
+    const focus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT.key,
+        repository: REPO_SLUG,
+        mode: "board",
+        focusedPr: { number: 10, headSha: head, baseSha: BASE, title: "PR #10" },
+      },
+    };
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({ headOid: head, boardState: boardStates }),
+      readFocus: () => ({ focus, receivedAt: 10_000 }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readThreadReviewsForPr: () => [oldSettled],
+      evaluateReviewCoverage,
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest,
+    });
+
+    const evidence = await handler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(evidence.ok).toBe(true);
+    if (evidence.ok) {
+      expect(evidence.data.reviews).toMatchObject({
+        managedReview: "running",
+        coversCurrentHead: false,
+      });
+      expect(evidence.data.reviewCoverage).toBeUndefined();
+    }
+    const blocked = await handler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: head },
+    });
+    expect(blocked).toMatchObject({ ok: false, error: { code: "review_required" } });
+    expect(mergePullRequest).not.toHaveBeenCalled();
+    expect(evaluateReviewCoverage).not.toHaveBeenCalled();
+  });
+
+  // Pinned MBT counterexample (Bug M3 + Bug M4): couldNotRun reviews are stored
+  // with status="open" and must never become open_findings on board/tools; a handled
+  // review lacking headCommit must fall back to newestLocalAnchor like the board.
+  it("excludes couldNotRun reviews from open_findings and falls back to newestLocalAnchor when exact review lacks headCommit", async () => {
+    const headA = "a".repeat(40);
+    const headB = "c".repeat(40);
+    const couldNotRunReview = makeReview({
+      id: "rev-cnr",
+      headCommit: headB,
+      status: "open",
+      couldNotRun: { reason: "missing_context", explanation: "Missing context" },
+      createdAt: 3_000,
+    });
+    const handledWithoutHead: ThreadReview = {
+      ...makeReview({ id: "rev-no-head", headCommit: headA, createdAt: 2_000 }),
+      fixedThroughCommit: headB,
+      context: {
+        workspacePath: "/example/aster",
+        pullRequest: {
+          provider: "github.com",
+          org: "northwind-labs",
+          repo: "Aster",
+          number: 10,
+          url: "https://github.com/northwind-labs/Aster/pull/10",
+        },
+      },
+    };
+    const olderAnchored = makeReview({ id: "rev-anchored", headCommit: headA, createdAt: 1_000 });
+    const coverage = runtime({ readDelta: async () => delta({ patchEqual: true }) });
+    const reviews = [couldNotRunReview, handledWithoutHead, olderAnchored];
+
+    const boardStates = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 10, headOid: headB, baseOid: BASE }],
+      10_000,
+      localPorts(reviews, evaluateWith(coverage)),
+    );
+    expect(boardStates.get(10)).toMatchObject({
+      managedReview: "settled",
+      reviewCoverage: { verdict: "covered", reasonCode: "rebase_only" },
+    });
+    expect(boardStates.get(10)?.openReviewFindings).toBeUndefined();
+
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({ headOid: headB, boardState: boardStates }),
+      readFocus: () => undefined,
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readThreadReviewsForPr: () => reviews,
+      evaluateReviewCoverage: (req) => coverage.evaluate(req),
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest: async () => ({ merged: true, summary: "merged" }),
+    });
+    const evidence = await handler({
+      operation: "read_factory_pr_evidence",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(evidence.ok).toBe(true);
+    if (evidence.ok) {
+      expect(evidence.data.reviews).toMatchObject({
+        coversCurrentHead: true,
+        openReviewBlockers: 0,
+      });
+      expect(evidence.data.reviewCoverage).toMatchObject({
+        verdict: "covered",
+        reasonCode: "rebase_only",
+      });
+    }
+  });
+
+  // Pinned counterexample (Bug M6) + Scaling regression (S1):
+  // - assess_factory_pr filters matching reviews before capping at 8.
+  // - merge_factory_pr skips unused analyzeFactoryReviewStaleness (0 local diff / GitHub compare calls).
+  it("includes covering review past index 8 in assess_factory_pr and skips unused staleness diff in merge_factory_pr", async () => {
+    const headA = "a".repeat(40);
+    const headB = "c".repeat(40);
+    const headC = "d".repeat(40);
+    const oldReviews = Array.from({ length: 9 }, (_, i) =>
+      makeReview({ id: `rev-old-${i}`, headCommit: headA, status: "dismissed", createdAt: (i + 1) * 100 }));
+    const coveringReview = makeReview({ id: "rev-covering", headCommit: headB, status: "handled", createdAt: 50_000 });
+    const coverage = runtime({ readDelta: async () => delta({ patchEqual: true }) });
+    const boardStates = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 10, headOid: headC, baseOid: BASE }],
+      10_000,
+      localPorts([...oldReviews, coveringReview], evaluateWith(coverage)),
+    );
+    const invokeFactoryAssessment = vi.fn(async () => ({
+      answers: { impact: "limited", regression_risk: "low", evidence_coverage: "substantial" },
+    }));
+    const readLocalDiff = vi.fn(async () => ({ patchEqual: true }));
+    const readGithubCompare = vi.fn(async () => ({ files: [], truncated: false }));
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+    const focus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: {
+        projectKey: PROJECT.key,
+        repository: REPO_SLUG,
+        mode: "board",
+        focusedPr: { number: 10, headSha: headC, baseSha: BASE, title: "PR #10" },
+      },
+    };
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [PROJECT],
+      readProject: async () => makeBoardAndToolProjection({ headOid: headC, boardState: boardStates }),
+      readFocus: () => ({ focus, receivedAt: 10_000 }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readThreadReviewsForPr: () => [...oldReviews, coveringReview],
+      evaluateReviewCoverage: (req) => coverage.evaluate(req),
+      reviewDiffPorts: { readLocalDiff },
+      readGithubCompare,
+      resolveDecisionAuthority: async () => ({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        prepareDispatch: async () => () => {},
+      }),
+      invokeFactoryAssessment,
+      dispatchFollowUp: async () => ({
+        mode: "local_thread",
+        threadRef: "pwragent://thread/t-1?backend=codex",
+        backend: "codex",
+        threadId: "t-1",
+      }),
+      mergePullRequest,
+    });
+
+    const assessed = await handler({
+      operation: "assess_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO_SLUG, prNumber: 10 },
+    });
+    expect(assessed.ok).toBe(true);
+    expect(invokeFactoryAssessment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        evidence: expect.arrayContaining([
+          expect.objectContaining({ kind: "review", headSha: headC, reference: "review:rev-covering" }),
+        ]),
+      }),
+    );
+
+    readLocalDiff.mockClear();
+    readGithubCompare.mockClear();
+    for (let i = 0; i < 4; i += 1) {
+      const merged = await handler({
+        operation: "merge_factory_pr",
+        context: { caller: { backend: "codex", threadId: "voice-manager" } },
+        args: { repository: REPO_SLUG, prNumber: 10, expectedHeadSha: headC },
+      });
+      expect(merged).toMatchObject({ ok: true, data: { merged: true, headSha: headC } });
+    }
+    expect(readLocalDiff).not.toHaveBeenCalled();
+    expect(readGithubCompare).not.toHaveBeenCalled();
+  });
+
+  // Differential MBT property covering review statuses (including dismissed with open
+  // items and couldNotRun), missing headCommit, fixedThroughCommit, liveReviewRunning,
+  // and boardLocalState fallback across Board and Agent Tools.
+  it("differential property: Board and Agent Tools agree across arbitrary review histories, dismissed/couldNotRun reviews, and live reviews", async () => {
+    const headA = "a".repeat(40);
+    const headB = "c".repeat(40);
+    const headC = "d".repeat(40);
+    const reviewArb = fc.record({
+      status: fc.constantFrom("open" as const, "handled" as const, "dismissed" as const),
+      couldNotRun: fc.boolean(),
+      headCommit: fc.option(fc.constantFrom(headA, headB, headC), { nil: undefined }),
+      fixedThroughCommit: fc.option(fc.constantFrom(headA, headB, headC), { nil: undefined }),
+      openItems: fc.integer({ min: 0, max: 2 }),
+      createdAt: fc.integer({ min: 1, max: 5 }),
+    });
+    await fc.assert(fc.asyncProperty(
+      fc.array(reviewArb, { minLength: 0, maxLength: 6, size: "max" }),
+      fc.constantFrom(headA, headB, headC),
+      fc.boolean(),
+      fc.boolean(),
+      fc.constantFrom("rebase_only" as const, "in_scope_logic" as const, "outside_scope" as const),
+      fc.boolean(),
+      async (genReviews, currentHead, exactHead, liveReviewRunning, deltaKind, hideLocalReviewsInTool) => {
+        const reviews: ThreadReview[] = genReviews.map((gen, index) => {
+          const status = gen.couldNotRun ? "open" : gen.status;
+          return {
+            id: `rev-${index}`,
+            backend: "codex",
+            threadId: "t-1",
+            sourceKey: `review:rev-${index}`,
+            title: `Review ${index}`,
+            status,
+            ...(gen.couldNotRun ? { couldNotRun: { reason: "missing_context" as const, explanation: "Missing context" } } : {}),
+            items: Array.from({ length: status === "handled" ? 0 : gen.openItems }, (_, i) => ({
+              id: `item-${index}-${i}`,
+              title: `Finding ${i}`,
+              body: "",
+              status: "open" as const,
+            })) as ThreadReview["items"],
+            createdAt: gen.createdAt * 1_000,
+            updatedAt: gen.createdAt * 1_000 + 100,
+            ...(gen.fixedThroughCommit ? { fixedThroughCommit: gen.fixedThroughCommit } : {}),
+            context: {
+              workspacePath: "/example/aster",
+              ...(gen.headCommit ? { headCommit: gen.headCommit } : {}),
+              pullRequest: {
+                provider: "github.com",
+                org: "northwind-labs",
+                repo: "Aster",
+                number: 10,
+                url: "https://github.com/northwind-labs/Aster/pull/10",
+              },
+            },
+          };
+        });
+        const gitDelta = deltaKind === "rebase_only"
+          ? delta({ patchEqual: true })
+          : deltaKind === "in_scope_logic"
+            ? IN_SCOPE_LOGIC
+            : delta({
+                files: [{ path: "apps/desktop/src/main/factory/other.ts", added: 5, deleted: 1 }],
+                reviewedFootprint: ["apps/desktop/src/main/factory/factory-board-loader.ts"],
+              });
+        const coverage = runtime({
+          operatorRequiresExactHead: () => exactHead,
+          readDelta: async () => gitDelta,
+          resolveDecisionPort: async () => covering(),
+        });
+        const boardStates = await collectFactoryLocalPrStates(
+          REPO,
+          [{ number: 10, headOid: currentHead, baseOid: BASE }],
+          10_000,
+          {
+            ...localPorts(reviews, evaluateWith(coverage)),
+            liveReviews: () => liveReviewRunning
+              ? [{
+                  parentBackend: "codex",
+                  parentThreadId: "t-1",
+                  pullRequests: [{ provider: "github.com", org: "northwind-labs", repo: "Aster", number: 10 }],
+                  headCommit: currentHead,
+                }]
+              : [],
+          },
+        );
+        const board = boardStates.get(10);
+        const evaluateSpy = vi.fn((req) => coverage.evaluate(req));
+        const handler = createFactoryAgentToolsHandler({
+          listProjects: async () => [PROJECT],
+          readProject: async () => makeBoardAndToolProjection({ headOid: currentHead, boardState: boardStates }),
+          readFocus: () => undefined,
+          sendUiCommand: async () => undefined,
+          readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE, found: true }),
+          readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+          readThreadReviewsForPr: () => hideLocalReviewsInTool ? [] : reviews,
+          evaluateReviewCoverage: evaluateSpy,
+          resolveDecisionAuthority: async () => undefined,
+          invokeFactoryAssessment: async () => ({}),
+          dispatchFollowUp: async () => ({
+            mode: "local_thread",
+            threadRef: "pwragent://thread/t-1?backend=codex",
+            backend: "codex",
+            threadId: "t-1",
+          }),
+          mergePullRequest: async () => ({ merged: true, summary: "merged" }),
+        });
+        const evidence = await handler({
+          operation: "read_factory_pr_evidence",
+          context: { caller: { backend: "codex", threadId: "voice-manager" } },
+          args: { repository: REPO_SLUG, prNumber: 10 },
+        });
+        expect(evidence.ok).toBe(true);
+        if (!evidence.ok) return;
+        const toolReviews = evidence.data.reviews as { coversCurrentHead: boolean; openReviewBlockers: number };
+        const staleness = evidence.data.reviewStaleness as { status: string };
+        expect(toolReviews.coversCurrentHead).toBe(board?.managedReview === "settled");
+        if (board?.managedReview === "open_findings") {
+          expect(toolReviews.openReviewBlockers).toBeGreaterThan(0);
+        } else if (board?.managedReview !== "running") {
+          expect(toolReviews.openReviewBlockers).toBe(0);
+        }
+        if (liveReviewRunning) {
+          expect(toolReviews.coversCurrentHead).toBe(false);
+          expect(evaluateSpy).not.toHaveBeenCalled();
+        }
+        if (toolReviews.coversCurrentHead) {
+          expect(staleness.status).not.toBe("no_review");
+        }
+      },
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 40) });
   });
 });

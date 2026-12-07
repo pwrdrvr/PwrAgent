@@ -51,6 +51,7 @@ import {
   factoryBranch, factoryReviewId, factoryWorktreePath, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
 } from "./fixtures/factory-board";
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
+import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
 import {
   PR_WATCH_AUDIT_UNWATCHED_PR,
   PR_WATCH_AUDIT_WATCHED_PR,
@@ -270,6 +271,29 @@ const DIRECTORIES_PINNED_THREAD_IDS = [
   "thread-directories-01",
   "thread-directories-02",
 ];
+
+// Pins are desktop-local overlay state, not `thread/list` data, so no fixture
+// can produce them and the only UI path is a native context menu. Through the
+// app's own `setThreadPin` rather than a hand-written row: the storage key
+// format and the overlay payload shape then have one owner instead of two
+// that can drift apart silently.
+async function seedDirectoriesPins(homeRoot: string): Promise<void> {
+  const stateDb = StateDb.open(stateDbPathForHomeRoot(homeRoot), {
+    profileName: "default",
+  });
+  try {
+    const overlay = new SqliteOverlayStore(stateDb);
+    for (const [index, threadId] of DIRECTORIES_PINNED_THREAD_IDS.entries()) {
+      await overlay.setThreadPin({
+        backend: "codex",
+        threadId,
+        pinnedRank: String((index + 1) * 1024),
+      });
+    }
+  } finally {
+    stateDb.close();
+  }
+}
 
 const WCAG_AA_TAGS = [
   "wcag2a",
@@ -661,10 +685,16 @@ registerSharedAudit({
     const row = factory.getByRole("region", { name: "Outcomes", exact: true })
       .getByRole("button", { name: /^fix\/keyboard-focus\b/ });
     await expect(row).toBeVisible();
-    await factory.getByRole("button", { name: "Project: Aster", exact: true }).click();
-    await expect(factory.getByRole("dialog", { name: "Project picker", exact: true })).toBeVisible();
-    await scan(factory, "Factory board and project picker");
+    const scopeTrigger = factory.getByTestId("factory-scope");
+    const scopeMenu = factory.getByRole("dialog", { name: "Projects in Factory", exact: true });
+    await scopeTrigger.press("Enter");
+    // Tracked projects are tri-state buttons; the board opens scoped to Aster.
+    await expect(scopeMenu.getByRole("button", { name: /^Aster\b.*, selected\./ }))
+      .toHaveAttribute("data-scope-filter-state", "include");
+    await scan(factory, "Factory board and project scope menu");
     await factory.keyboard.press("Escape");
+    await expect(scopeMenu).toBeHidden();
+    await expect(scopeTrigger).toBeFocused();
     await row.click();
     const drawer = factory.getByRole("complementary");
     await expect(drawer.getByRole("heading", { name: factoryBranch, exact: true })).toBeFocused();
@@ -813,6 +843,114 @@ registerSharedAudit({
       await expect(app.window.locator(".live-strip__item")).toHaveCount(4);
       await settleSidebarPointer(app.window);
       await scan(app.window, "sub-agents strip expanded rows");
+    });
+  },
+});
+
+// Cross-machine thread handoff. No fixture can connect a real peer, so the
+// main process serves a contrived connected machine over the real health
+// channel, and a held handoff over the real handoff channel: the renderer
+// draws exactly what it draws for a live send. The moved-thread lock is
+// written through the app's own overlay store, as a Move writes it.
+const HANDOFF_AUDIT_PEER = {
+  id: "pwr_fixture_studio",
+  label: "Studio Mac",
+  role: "client",
+  status: "connected",
+  capabilities: [
+    "thread_handoff", "thread_handoff_continuation_v1", "turn_control", "environment_actions", "file_push",
+  ],
+  receiverPermissions: { filePush: true },
+};
+
+registerSharedAudit({
+  key: "thread-handoff",
+  title: "thread handoff dialogs and moved-thread lock card have no violations",
+  launch: (appearance) => launchAuditApp({ ...appearance, env: NO_FORGE_ACCESS }),
+  exercise: async (app, scan) => {
+    await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, peer) => {
+      ipcMain.removeHandler("federation:get-health");
+      ipcMain.handle("federation:get-health", () => ({
+        health: {
+          enabled: true, role: "dual", status: "connected", instanceId: "pwr_fixture_local",
+          localLabel: "Travel laptop", peers: [peer], activeConnections: [],
+        },
+      }));
+      // A send that never settles, parked in its summarize step: the dialog's
+      // running state, as it looks while a turn wraps up.
+      ipcMain.removeHandler("federation:handoff-thread");
+      ipcMain.handle("federation:handoff-thread", (event, request: { handoffId: string; sourceThreadId: string }) => {
+        event.sender.send("federation:handoff-thread-progress", {
+          handoffId: request.handoffId, sourceThreadId: request.sourceThreadId, phase: "summarize",
+          summarize: "wait", waitingSince: Date.now(), link: "connected", cancelable: true, transport: "resumable",
+        });
+        return new Promise(() => undefined);
+      });
+    }, HANDOFF_AUDIT_PEER));
+    await app.window.reload();
+    await app.window.emulateMedia({ reducedMotion: "reduce" });
+    const smokeThread = app.window.getByRole("button", { name: /Replay smoke thread/i }).first();
+    await expect(smokeThread).toBeVisible();
+
+    await test.step("send dialog setup", async () => {
+      await smokeThread.click({ button: "right" });
+      await app.window.getByRole("menuitem", { name: "Send to Another Machine…", exact: true }).click();
+      const dialog = app.window.getByRole("dialog", { name: "Send to Another Machine" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("radio", { name: /^Studio Mac/ })).toBeVisible();
+      await expect(dialog.getByText("Continue with", { exact: true })).toBeVisible();
+      await scan(app.window, "Send to Another Machine setup");
+    });
+
+    await test.step("send dialog running", async () => {
+      const dialog = app.window.getByRole("dialog", { name: "Send to Another Machine" });
+      await dialog.getByRole("button", { name: /^(Copy|Move) to Studio Mac$/ }).click();
+      await expect(app.window.getByRole("list", { name: /steps$/ })).toBeVisible();
+      await expect(app.window.getByText("Waiting for the current turn", { exact: true })).toBeVisible();
+      await scan(app.window, "Send to Another Machine running");
+      await app.window.keyboard.press("Escape");
+      await expect(app.window.getByRole("dialog", { name: "Send to Another Machine" })).toBeHidden();
+    });
+
+    await test.step("move work dialog preflight", async () => {
+      await retryTransientRpcCall(() => app.electronApp.evaluate(({ BrowserWindow }) => {
+        for (const window of BrowserWindow.getAllWindows()) window.webContents.send("window:open-evacuation", {});
+      }));
+      const dialog = app.window.getByRole("dialog", { name: "Move Work to Another Machine" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("radio", { name: /^Studio Mac/ })).toBeVisible();
+      await scan(app.window, "Move Work to Another Machine preflight");
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(dialog).toBeHidden();
+    });
+
+    await test.step("moved-thread lock card", async () => {
+      const stateDb = StateDb.open(stateDbPathForHomeRoot(app.homeRoot), { profileName: "default" });
+      try {
+        await new SqliteOverlayStore(stateDb).setThreadLock({
+          backend: "codex",
+          threadId: "thread-smoke",
+          lock: {
+            note: "Moved to Studio Mac. Continue in “Replay smoke thread” there.",
+            lockedAt: Date.now(),
+            source: "handoff",
+            continuation: {
+              instanceId: "pwr_fixture_studio", backend: "claude", threadId: "thread-continued",
+              handoffId: "0f0e0d0c-0b0a-4908-8706-050403020100", instanceLabel: "Studio Mac",
+              title: "Replay smoke thread", movedAt: Date.now(),
+            },
+          },
+        });
+      } finally {
+        stateDb.close();
+      }
+      // The renderer does not re-poll after a direct database write.
+      await app.window.reload();
+      await app.window.getByRole("button", { name: /Replay smoke thread/i }).first().click();
+      await expect(app.window.getByRole("heading", { name: "Moved to Studio Mac" })).toBeVisible();
+      await expect(app.window.getByRole("img", { name: "Moved to Studio Mac" }).first()).toBeVisible();
+      await settleSidebarPointer(app.window);
+      await scan(app.window, "moved-thread lock card");
     });
   },
 });
@@ -1128,6 +1266,73 @@ registerSharedAudit({
       .toContainText("Check the nightly benchmark");
     // Scan the window because the dialog is portalled outside the bell's subtree.
     await scan(window, "agent notices bell and Notifications list");
+  },
+});
+
+// Updated with pins on top draws two section headers: the Pinned group's and
+// the list's, each with a count and, folded, the Attention readouts. With no
+// pin neither header mounts, which is how both shipped failing
+// `label-content-name-mismatch` (WCAG 2.5.3) with no block to catch it. The
+// Directories fixture already carries the seeded pins; here they gather into
+// the group instead of a project's pinned lane.
+registerSharedAudit({
+  key: "updated-pinned-group",
+  title: "Updated lens Pinned group and list headers have no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    fixturePath: DIRECTORIES_FIXTURE,
+    preLaunchHook: seedDirectoriesPins,
+  }),
+  exercise: async ({ window }, scan) => {
+    // Startup selects the newest thread; let that settle before the lens moves.
+    await expect(window.getByRole("heading", { level: 2, name: "Directories lens thread 01" })).toBeVisible();
+    await window.getByRole("tab", { name: "Updated", exact: true }).click();
+
+    // By class, not by name: the names are part of what the scans check.
+    const group = window.locator(".pinned-group:not(.recents-group)");
+    const groupHeader = group.locator(".pinned-group__summary");
+    const listHeader = window.locator(".pinned-group.recents-group .pinned-group__summary");
+    await expect(groupHeader).toHaveAttribute("aria-expanded", "true");
+    await expect(listHeader).toHaveAttribute("aria-expanded", "true");
+    await expect(listHeader).toContainText("Updated");
+    // Precondition, not decoration: a group with no rows would scan clean
+    // while gating nothing about the pins.
+    await expect(group.locator(".thread-row-shell")).toHaveCount(DIRECTORIES_PINNED_THREAD_IDS.length);
+    await expect(groupHeader).toHaveAccessibleName(`Pinned ${DIRECTORIES_PINNED_THREAD_IDS.length}, ${DIRECTORIES_PINNED_THREAD_IDS.length} threads`);
+    await settleSidebarPointer(window);
+    await scan(window, "Updated with the Pinned group and list open");
+
+    // Folded, each header adds the Attention readouts' digits.
+    await groupHeader.click();
+    await listHeader.click();
+    await expect(groupHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(listHeader).toHaveAttribute("aria-expanded", "false");
+    await expect(groupHeader.locator("[data-attention-review-count]")).toBeVisible();
+    await expect(listHeader.locator("[data-attention-review-count]")).toBeVisible();
+    // Off the headers, as a click leaves it on one. Not `settleSidebarPointer`:
+    // it waits on a row's time, and folded, no row is drawn.
+    await window.mouse.move(0, 0);
+    await scan(window, "Updated with the Pinned group and list folded");
+  },
+});
+
+// A Directories project header with activity counts. The Directories block's
+// fixture has no active or unread thread, so its headers carry no count, and
+// the counted header shipped failing `label-content-name-mismatch` there too.
+// The Star Map fixture's active threads link PwrAgent and PwrSnap, one each.
+registerSharedAudit({
+  key: "directories-header-counts",
+  title: "Directories project header with activity counts has no violations",
+  launch: (appearance) => launchAuditApp({ ...appearance, fixturePath: STAR_MAP_FIXTURE }),
+  exercise: async ({ window }, scan) => {
+    await window.getByRole("tab", { name: "directories" }).click();
+    // Anchored: a count adds ", 1, 1 active thread" after the project name.
+    const header = window.getByRole("button", { name: /^PwrAgent(,|$)/ });
+    // Precondition: with no drawn count this scan would gate nothing new.
+    await expect(header.locator("[data-active-thread-count]")).toHaveAttribute("data-active-thread-count", "1");
+    await expect(header).toHaveAccessibleName(/^PwrAgent, 1, 1 active thread\b/);
+    await window.mouse.move(0, 0);
+    await scan(window, "Directories project header with activity counts");
   },
 });
 
@@ -1672,35 +1877,13 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
       const app = await launchAuditApp({
         fixturePath: DIRECTORIES_FIXTURE,
         ...appearance,
-        // Pins are desktop-local overlay state, not `thread/list` data, so no
-        // fixture can produce them and the only UI path is a native context
-        // menu. Without a pinned lane the directory renders undivided and the
+        // Without a pinned lane the directory renders undivided and the
         // "Unpinned" disclosure never mounts — the disclosure is what
         // needs a pin, not the pin-drop boundary, which mounts off
         // `onReorderThreadPins && directoryUnpinnedThreadCount > 0` and does
         // not read the pinned count at all. Two rather than one so the lane
         // has an order to get wrong.
-        //
-        // Through the app's own `setThreadPin` rather than a hand-written row:
-        // the storage key format and the overlay payload shape then have one
-        // owner instead of two that can drift apart silently.
-        preLaunchHook: async (homeRoot) => {
-          const stateDb = StateDb.open(stateDbPathForHomeRoot(homeRoot), {
-            profileName: "default",
-          });
-          try {
-            const overlay = new SqliteOverlayStore(stateDb);
-            for (const [index, threadId] of DIRECTORIES_PINNED_THREAD_IDS.entries()) {
-              await overlay.setThreadPin({
-                backend: "codex",
-                threadId,
-                pinnedRank: String((index + 1) * 1024),
-              });
-            }
-          } finally {
-            stateDb.close();
-          }
-        },
+        preLaunchHook: seedDirectoriesPins,
       });
       try {
         // The initial exact selection owns automatic directory expansion.
@@ -1712,8 +1895,8 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
         // substring by default and "Open new thread launchpad for PwrAgent"
         // is a sibling control on the same row. Anchored rather than `exact`
         // because the header's label is built by joining the directory name
-        // with its state (`[label, "not configured on this instance",
-        // activeCount, reviewCount].filter(Boolean).join(", ")`). `(,|$)`
+        // with what it shows and then its state (`[label, "Paused 1 2",
+        // "not configured on this instance", ...].filter(Boolean).join(", ")`). `(,|$)`
         // rather than `\b`, which only stops a WORD character — `^PwrAgent\b`
         // also matches a sibling checkout called "PwrAgent-docs".
         const directory = app.window.getByRole("button", {

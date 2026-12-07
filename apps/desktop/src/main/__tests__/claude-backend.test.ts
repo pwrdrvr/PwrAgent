@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +15,11 @@ import {
   CLAUDE_SESSION_STILL_PRESENT_MESSAGE, ClaudeBackend, ClaudeTurnActiveError,
   type ClaudeBackendOptions,
 } from "../claude/claude-backend";
+import type { WebContents } from "electron";
+import { subscribeToAgentEventFrames, subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { FederationAccountingStream } from "../federation/federation-event-stream";
+import { deliverRendererAgentEvent, forgetRendererAgentEvents, startRendererPlanStream } from "../shell/renderer-agent-event-delivery";
 import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
 import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
@@ -171,6 +177,287 @@ async function fixture(messages?: (options: Options, prompt: AsyncIterable<SDKUs
 }
 
 describe("Claude SDK backend", () => {
+  describe("shipped SDK event sequences", () => {
+    const previous = "00000000-0000-4000-8000-000000000001";
+    const conversation = "00000000-0000-4000-8000-000000000002";
+    const confirmed = "00000000-0000-4000-8000-000000000003";
+    const success = { type: "result", subtype: "success", is_error: false, result: "Ready" } as SDKMessage;
+
+    // Bundled 0.3.331 /clear capture: reset.session_id, new_conversation_id
+    // and the following init.session_id were three different UUIDs.
+    it.each([false, true])("resumes safely after reset with later init = %s", async (laterInit) => {
+      const f = await fixture(async function* () {
+        yield { type: "system", subtype: "init", session_id: previous } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "before-reset",
+          content: [{ type: "text", text: "Earlier answer" }] } } as SDKMessage;
+        yield { type: "conversation_reset", uuid: conversation, new_conversation_id: conversation, session_id: previous };
+        if (laterInit) yield { type: "system", subtype: "init", session_id: confirmed } as SDKMessage;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "/clear" }] });
+      await f.waitForTurn();
+      const entries = await f.store.entries(threadId);
+      expect(entries).toContainEqual(expect.objectContaining({ text: "Earlier answer" }));
+      expect.soft(entries).toContainEqual(expect.objectContaining({ type: "activity", summary: expect.stringMatching(/reset|clear/i) }));
+      expect.soft((await f.store.read(threadId)).sdkSessionId).toBe(laterInit ? confirmed : undefined);
+      // A cold reader still finds the sub-agent under the discarded session.
+      const reopened = f.openBackend({ ...f.backendOptions, getSubagentMessages: async (id) =>
+        id === previous ? [{ type: "assistant", uuid: "child", session_id: id, parent_tool_use_id: "call",
+          parent_agent_id: null, message: { role: "assistant", content: [{ type: "text", text: "Earlier report" }] } }] : [],
+      });
+      expect((await reopened.readSubAgentTranscript(threadId, "agent")).lastAssistantMessage).toBe("Earlier report");
+      await reopened.startTurn({ threadId, input: [{ type: "text", text: "Next" }] });
+      await f.waitForTurn();
+      expect(f.queries[1].resume).toBe(laterInit ? confirmed : undefined);
+      if (!laterInit) {
+        expect(f.queries[1].sessionId).toBeTruthy();
+        expect([threadId, previous, conversation]).not.toContain(f.queries[1].sessionId);
+      }
+    });
+
+    it.each([false, true])("reports transcript loss at EOF when saving the warning fails = %s", async (rejectNotice) => {
+      // Exercise the shipped SDK's stdin/stdout handling. Only the CLI process
+      // is simulated: it flushes the warning once the SDK closes its input.
+      const sdk = await import("@anthropic-ai/claude-agent-sdk");
+      const f = await fixture();
+      if (rejectNotice) {
+        const append = f.store.append.bind(f.store);
+        vi.spyOn(f.store, "append").mockImplementation(async (id, entries, end) => {
+          if (entries.some((row) => row.id === `notice:${conversation}`)) throw new Error("EDQUOT");
+          await append(id, entries, end);
+        });
+      }
+      const backend = f.openBackend({ ...f.backendOptions, query: ({ prompt, options }) => sdk.query({
+        prompt, options: { ...options, spawnClaudeCodeProcess: () => {
+          const child = Object.assign(new EventEmitter(), {
+            stdin: new PassThrough(), stdout: new PassThrough(), exitCode: null as number | null,
+            killed: false, kill: () => true,
+          });
+          const send = (message: object) => child.stdout.write(JSON.stringify({
+            uuid: conversation, session_id: confirmed, ...message,
+          }) + "\n");
+          createInterface({ input: child.stdin }).on("line", (line: string) => {
+            const message = JSON.parse(line) as { type: string; request_id?: string };
+            if (message.type === "control_request") send({ type: "control_response", response: {
+              subtype: "success", request_id: message.request_id, response: { mcp_servers_applied: true },
+            } });
+            if (message.type === "user") send(success);
+          });
+          child.stdin.once("end", () => {
+            send({ type: "system", subtype: "session_writes_lost",
+              lost: ["transcript", "global_config"], error_code: "EDQUOT", transcript_session_ids: [previous] });
+            child.stdout.end();
+            child.exitCode = 0;
+            child.emit("exit", 0, null);
+          });
+          return child;
+        } },
+      }) });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }] });
+      await f.waitForTurn();
+      const warnings = f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []).join(" ");
+      for (const detail of ["EDQUOT", "transcript", "config", previous]) expect(warnings).toContain(detail);
+      expect(f.events.filter((e) => e.notification.method.startsWith("turn/") && e.notification.method !== "turn/started")
+        .map((e) => e.notification.method)).toEqual(["turn/completed"]);
+    });
+
+    it("explains compaction and plugin load failures while the turn continues", async () => {
+      const f = await fixture(async function* () {
+        yield { type: "system", subtype: "init", session_id: previous, uuid: previous, plugin_errors: [
+          { plugin: "inline[0]", type: "path-not-found", message: "Path not found: missing-plugin" },
+        ] } as unknown as SDKMessage;
+        yield { type: "system", subtype: "status", status: null, compact_result: "failed",
+          compact_error: "Too little context to compact", uuid: confirmed, session_id: previous };
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "/compact" }] });
+      await f.waitForTurn();
+      const explanations = f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []).join(" ");
+      expect.soft(explanations).toContain("inline[0]");
+      expect.soft(explanations).toContain("missing-plugin");
+      expect(explanations).toContain("Too little context to compact");
+      expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
+    });
+
+    it.each([false, true])("settles each task row from its own run when A's first notification is delayed = %s", async (delayed) => {
+      const f = await fixture(async function* () {
+        for (const run of ["A", "B"]) {
+          const start = { type: "system", subtype: "task_started", task_id: "same", run_id: run,
+            tool_use_id: `call-${run}`, description: run, is_backgrounded: true } as SDKMessage;
+          if (delayed && run === "A") yield start;
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: run, content: [
+            { type: "tool_use", id: `call-${run}`, name: "Bash", input: { command: "sleep 1" } },
+          ] } } as SDKMessage;
+          if (!delayed || run !== "A") yield start;
+          yield { type: "user", message: { content: [
+            { type: "tool_result", tool_use_id: `call-${run}`, content: "Running" },
+          ] }, tool_use_result: { backgroundTaskId: "same" } } as SDKMessage;
+          if (run === "A" && delayed) {
+            // The old row also has to survive its desktop turn.
+            yield success;
+            yield { type: "system", subtype: "init", session_id: confirmed } as SDKMessage;
+            continue;
+          }
+          if (run === "B") {
+            for (const tool_use_id of [undefined, "call-B"]) {
+              yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id,
+                run_id: "A", status: "failed", summary: "Mismatched receipt" } as SDKMessage;
+            }
+            yield { type: "system", subtype: "task_notification", task_id: "same", tool_use_id: "call-A",
+              run_id: "A", status: "completed", summary: "finished A" } as SDKMessage;
+          }
+          yield { type: "system", subtype: "task_notification", task_id: "same", run_id: run,
+            status: "completed", summary: `finished ${run}` } as SDKMessage;
+        }
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run twice" }] });
+      await f.waitForTurn();
+      if (delayed) await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const entries = await f.store.entries(threadId);
+      for (const run of ["A", "B"]) {
+        const row = entries.find((entry) => entry.id === `call-${run}`);
+        expect(row).toMatchObject({ status: "completed" });
+        expect(JSON.stringify(row)).toContain(`finished ${run}`);
+      }
+    });
+
+    it.each(["completed", "failed", "stopped"] as const)("keeps the %s task outcome when its launch receipt arrives late", async (status) => {
+      const f = await fixture(async function* () {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "call", name: "Bash", input: { command: "pwd" } },
+        ] } } as SDKMessage;
+        yield { type: "system", subtype: "task_started", task_id: "task", tool_use_id: "call",
+          description: "command", is_backgrounded: true } as SDKMessage;
+        yield { type: "system", subtype: "task_notification", task_id: "task", tool_use_id: "call",
+          status, summary: "Terminal report" } as SDKMessage;
+        yield { type: "user", message: { content: [
+          { type: "tool_result", tool_use_id: "call", content: "Background launch" },
+        ] }, ...(status === "stopped" ? {} : { tool_use_result: { backgroundTaskId: "task" } }) } as SDKMessage;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }] });
+      await f.waitForTurn();
+      const row = (await f.store.entries(threadId)).find((entry) => entry.id === "call");
+      expect(row).toMatchObject({ status: status === "stopped" ? "cancelled" : status });
+      expect(JSON.stringify(row)).toContain("Terminal report");
+      expect(f.events.filter(({ notification }) => notification.method === "item/completed"
+        && getNotificationItem(notification.params)?.id === "call")).toHaveLength(1);
+    });
+
+    it("publishes task progress without walking settled session history", async () => {
+      let visits = 0;
+      const history = 16;
+      const burst = 8;
+      const f = await fixture(async function* () {
+        for (let i = 0; i <= history; i++) {
+          yield { type: "system", subtype: "task_started", task_id: String(i), description: "Agent",
+            task_type: "local_agent", is_backgrounded: false } as SDKMessage;
+          if (i < history) yield { type: "system", subtype: "task_notification", task_id: String(i),
+            status: "completed", summary: "Done" } as SDKMessage;
+        }
+        // Count work inside the real publisher, after warming both the task
+        // history and its saved cards. Only one agent's activity changes.
+        const sessions = (f.backend as unknown as { sessions: Map<string, { tasks: { tasks: Map<string, unknown> } }> }).sessions;
+        const tracker = [...sessions.values()][0].tasks;
+        const tasks = tracker.tasks;
+        const values = tasks.values.bind(tasks);
+        tasks.values = function* (): MapIterator<unknown> {
+          for (const task of values()) {
+            visits += 1;
+            yield task;
+          }
+        };
+        for (let n = 0; n < burst; n++) {
+          yield { type: "system", subtype: "task_progress", task_id: String(history),
+            description: `Reading file ${n}`, usage: { tool_uses: n, total_tokens: 1, duration_ms: 1 } } as SDKMessage;
+        }
+        tasks.values = values;
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Run agents" }] });
+      await f.waitForTurn();
+      expect(f.events.filter(({ notification }) => notification.method === "thread/subAgentActivity/updated")).toHaveLength(burst + 1);
+      expect(visits).toBe(0);
+    });
+
+    it("marks an unfinished detached call failed when its process exits", async () => {
+      const exit = Promise.withResolvers<void>();
+      const f = await fixture(async function* () {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "unfinished", name: "WebFetch", input: { url: "https://example.org" } },
+        ] } } as SDKMessage;
+        yield { type: "user", tool_use_result: { detachedToolCall: true }, message: { content: [
+          { type: "tool_result", tool_use_id: "unfinished", content: "Still running" },
+        ] } } as SDKMessage;
+        yield success;
+        await exit.promise;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Fetch" }] });
+      try {
+        await f.waitForTurn();
+        expect.soft(() => f.backend.assertWorkspaceMovable(threadId)).toThrow("background tasks");
+        expect((await f.backend.previewRewind(threadId, { messageId: `user:${turnId}`, turnId })).unavailableReason)
+          .toContain("background tasks");
+      } finally {
+        exit.resolve();
+      }
+      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const entries = await f.store.entries(threadId);
+      expect(entries.find((row) => row.id === "unfinished")).toMatchObject({
+        status: "failed", details: [{ status: "failed" }], turn: { id: turnId, status: "completed" },
+      });
+      expect(f.events).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "item/completed", params: expect.objectContaining({ turnId, item: expect.objectContaining({ id: "unfinished", status: "failed" }) }),
+      }) }));
+    });
+
+    it.each(["WebFetch", "WebSearch"])("keeps detached %s on its original turn until the actual result", async (name) => {
+      const f = await fixture(async function* (options) {
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "launch", content: [
+          { type: "tool_use", id: "web", name, input: name === "WebFetch" ? { url: "https://example.org" } : { query: "example" } },
+        ] } } as SDKMessage;
+        yield { type: "user", parent_tool_use_id: null, tool_use_result: { detachedToolCall: true }, message: { content: [
+          { type: "tool_result", tool_use_id: "web", content: "Still running" },
+        ] } } as SDKMessage;
+        yield success;
+        yield { type: "system", subtype: "init", session_id: previous } as SDKMessage;
+        if (name === "WebSearch") {
+          const notification = (output: string) => [
+            "<task-notification>", "<tool-use-id>web</tool-use-id>", "<task-type>tool_call</task-type>",
+            "<status>completed</status>", "<summary>Search returned</summary>", "<result>", output, "</result>", "</task-notification>",
+          ].join("\n");
+          await runPromptSubmit(options, { source: "sdk", prompt: notification("User-quoted notification") });
+          await runPromptSubmit(options, { source: "system", prompt: notification("Actual search result") });
+        } else {
+          yield { type: "user", parent_tool_use_id: null, message: { content: [
+            { type: "tool_result", tool_use_id: "web", content: "Actual search result" },
+          ] } } as SDKMessage;
+        }
+        yield success;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Look up example" }] });
+      await vi.waitFor(() => expect(f.backend.liveSessionThreadIds()).toEqual([]));
+      const methods = f.events.map((e) => e.notification.method);
+      const completions = f.events.filter((e) => e.notification.method === "item/completed"
+        && (e.notification.params.item as { id: string }).id === "web");
+      expect(completions).toHaveLength(1);
+      expect(f.events.indexOf(completions[0])).toBeGreaterThan(methods.indexOf("turn/completed"));
+      expect(completions[0].notification.params).toMatchObject({ turnId, item: { status: "completed" } });
+      const entry = (await f.store.entries(threadId)).find((row) => row.id === "web");
+      expect(entry).toMatchObject({ turn: { id: turnId }, status: "completed" });
+      expect(JSON.stringify(entry)).toContain("Actual search result");
+    });
+  });
+
   it("checks profile owner admission before starting a Claude session query", async () => {
     const f = await fixture();
     const backend = f.openBackend({ ...f.backendOptions, assertOwnerAdmission: () => { throw new Error("fixture profile owner"); } });
@@ -4261,6 +4548,22 @@ describe("Claude SDK backend", () => {
     expect(saved).toEqual(["running", "success"]);
   });
 
+  it("preserves a sub-agent's settled card when its process closes after a live-set removal", async () => {
+    const f = await fixture(async function* () {
+      const snapshot = { type: "system", subtype: "background_tasks_changed", session_id: "session" } as const;
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000001", tasks: [
+        { task_id: "agent", description: "Check", task_type: "local_agent" },
+      ] };
+      yield { ...snapshot, uuid: "00000000-0000-4000-8000-000000000002", tasks: [] };
+      yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check" }] });
+    await f.waitForTurn();
+    expect(f.subAgentRecords.flatMap(({ subAgents }) => subAgents.map((card) => card.status)))
+      .toEqual(["running", "success"]);
+  });
+
   it("ends a running sub-agent's card when Claude's process ends without settling it", async () => {
     const f = await fixture(async function* () {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
@@ -4320,6 +4623,27 @@ describe("Claude SDK backend", () => {
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
+  it("drains the pending read when the task follow-up grace expires", async () => {
+    const closed = Promise.withResolvers<void>();
+    const f = await fixture(async function* (_options, prompt) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield { type: "system", subtype: "task_started", task_id: "one", description: "Run", is_backgrounded: true } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Started" } as SDKMessage;
+      yield { type: "system", subtype: "task_notification", task_id: "one", status: "completed", summary: "Done" } as SDKMessage;
+      await input.next(); // CLI waits for stdin EOF while PwrAgent awaits its next output.
+      yield { type: "system", subtype: "session_writes_lost", uuid: "00000000-0000-4000-8000-000000000001",
+        session_id: "one", error_code: "ENOSPC", lost: ["transcript"], transcript_session_ids: ["one"] };
+    });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 1 });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Run" }], onSessionClosed: closed.resolve });
+    await closed.promise;
+    expect(f.events.flatMap(({ notification }) => notification.method === "warning" ? [notification.params.message] : []))
+      .toContainEqual(expect.stringContaining("ENOSPC"));
+    expect(f.events.filter(({ notification }) => notification.method === "turn/completed")).toHaveLength(1);
+  });
+
   it("closes the session when Claude runs no follow-up for a settled task", async () => {
     const f = await fixture(async function* () {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
@@ -4330,7 +4654,7 @@ describe("Claude SDK backend", () => {
       // The CLI stays connected; nothing else arrives.
       await new Promise<void>(() => {});
     });
-    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50 });
+    const backend = f.openBackend({ ...f.backendOptions, taskFollowUpGraceMs: 50, exitNoticeDrainMs: 10 });
     const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
     const started = Date.now();
     await backend.startTurn({ threadId, input: [{ type: "text", text: "Sleep" }] });
@@ -4622,12 +4946,14 @@ describe("Claude permission bridge", () => {
     });
     await expect(handler("AskUserQuestion", { questions: [{
       question: "Colors?", header: "Colors", multiSelect: true,
-      options: [{ label: "Blue", description: "" }, { label: "Green", description: "" }],
+      options: [{ label: "Blue", description: "", preview: "x".repeat(5000) }, { label: "Green", description: "" }],
     }] }, { signal: new AbortController().signal, toolUseID: "question", requestId: "sdk-request" }))
       .resolves.toMatchObject({ behavior: "allow", updatedInput: { answers: { "Colors?": "Blue, Green" } } });
     expect(request.mock.lastCall![0]).toMatchObject({
       method: "item/tool/requestUserInput",
-      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true }] },
+      params: { questions: [{ id: "0", question: "Colors?", multiSelect: true, options: [
+        { label: "Blue", preview: "x".repeat(4095) + "…" }, { label: "Green" },
+      ] }] },
     });
   });
 });
@@ -4937,6 +5263,173 @@ describe("Claude transcript fidelity", () => {
     ].join("\n"));
   });
 
+  it("publishes the CLI's successful task results in order, live and on replay", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield call("create", "TaskCreate", { subject: "Proposed name" });
+      yield answer("create", "Acknowledged", { task: { id: "7", subject: "Saved name" } });
+      yield call("failed", "TaskUpdate", { taskId: "7", status: "completed" });
+      yield answer("failed", "Task not found", { success: false, taskId: "7", updatedFields: [] });
+      yield call("update", "TaskUpdate", { taskId: "other", status: "completed" });
+      yield answer("update", "Acknowledged", {
+        success: true, taskId: "7", updatedFields: ["status"], statusChange: { from: "pending", to: "in_progress" },
+      });
+      yield call("missing", "TaskList", {});
+      yield answer("missing", "#9 [completed] Never parse display text");
+      yield call("wrong-shape", "TaskList", {});
+      yield answer("wrong-shape", "Listed", { tasks: [{ id: "3", subject: "Invalid", status: "failed" }] });
+      yield call("rejected", "TaskList", {});
+      yield { type: "user", parent_tool_use_id: null, tool_use_result: { tasks: [] },
+        message: { content: [{ type: "tool_result", tool_use_id: "rejected", is_error: true, content: "Rejected" }] } } as SDKMessage;
+      yield call("list", "TaskList", {});
+      yield answer("list", "Listed", { tasks: [{ id: "3", subject: "Actual list", status: "completed", blockedBy: [] }] });
+      yield call("delete", "TaskUpdate", {});
+      yield answer("delete", "Updated", {
+        success: true, taskId: "3", updatedFields: ["deleted"], statusChange: { from: "completed", to: "deleted" },
+      });
+      yield call("new", "TaskCreate", {});
+      yield answer("new", "Created", { task: { id: "9", subject: "Temporary" } });
+      yield call("clear", "TaskList", {});
+      yield answer("clear", "No tasks", { tasks: [] });
+      yield call("confirm", "TaskList", {});
+      yield answer("confirm", "Still empty", { tasks: [] });
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const plans = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? [notification.params.plan] : []);
+    expect(plans).toEqual([
+      { steps: [{ step: "Saved name", status: "pending" }] },
+      { steps: [{ step: "Saved name", status: "in_progress" }] },
+      { steps: [{ step: "Actual list", status: "completed" }] },
+      { steps: [] },
+      { steps: [{ step: "Temporary", status: "pending" }] },
+      { steps: [] },
+    ]);
+    expect((await f.backend.readThread(threadId)).entries.filter((entry) => entry.type === "plan"))
+      .toMatchObject([{ steps: [] }]);
+  });
+
+  it("bounds cumulative checklist bytes through replay, Federation, IPC and the context bridge", async () => {
+    const count = 40;
+    const stringify = JSON.stringify;
+    let serializedSteps = 0;
+    const serialization = vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+      if (value?.type === "plan" && Array.isArray(value.steps)) serializedSteps += value.steps.length;
+      return stringify(value, ...args);
+    });
+    onTestFinished(() => serialization.mockRestore());
+    const f = await fixture(async function* () {
+      yield init;
+      for (let i = 0; i < count; i++) {
+        yield call(`call-${i}`, "TaskCreate", {});
+        yield answer(`call-${i}`, "Created", { task: { id: String(i), subject: `Task ${i}` } });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Track tasks" }] });
+    await f.waitForTurn();
+    const lines = (await readFile(path.join(f.root, `${threadId}.jsonl`), "utf8")).trimEnd().split("\n");
+    const bytes = lines.filter((line) => JSON.parse(line).id === `plan:${turnId}`)
+      .reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+    expect(bytes).toBeLessThan(300 * count);
+    expect(serializedSteps).toBeLessThanOrEqual(count);
+    const steps = f.events.flatMap(({ notification }) => notification.method === "turn/plan/updated"
+      ? (notification.params.plan as { steps: object[] }).steps : []);
+    expect(new Set(steps).size).toBe(count);
+    const sender = new FederationAccountingStream();
+    const receiver = new FederationAccountingStream();
+    let wireBytes = 0;
+    let ipcBytes = 0;
+    let bridgeBytes = 0;
+    let sequence = 0;
+    let deliver!: (frame: PlanStreamFrame) => void;
+    const preload = subscribeToDecodedAgentEvents((listener) => {
+      deliver = listener;
+      return () => undefined;
+    });
+    const frames = subscribeToAgentEventFrames(preload);
+    const renderer = subscribeToDecodedAgentEvents((listener) => frames((frame) => {
+      const serialized = JSON.stringify(frame);
+      bridgeBytes += Buffer.byteLength(serialized);
+      listener(JSON.parse(serialized));
+    }));
+    let rendered: AgentEvent | undefined;
+    const unsubscribe = renderer((event) => { rendered = event; });
+    const contents = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      send: (_channel: string, frame: PlanStreamFrame, generation: string) => {
+        expect(generation).toBe("document");
+        ipcBytes += Buffer.byteLength(JSON.stringify([frame, generation]));
+        deliver(structuredClone(frame));
+      },
+    }) as unknown as WebContents;
+    startRendererPlanStream(contents, "document");
+    onTestFinished(() => { unsubscribe(); forgetRendererAgentEvents(contents); });
+    for (const event of f.events.filter(({ notification }) => notification.method === "turn/plan/updated")) {
+      const wire = JSON.stringify(sender.encode(event, { epoch: "tasks", sequence: ++sequence }, true));
+      wireBytes += Buffer.byteLength(wire);
+      const remote = receiver.decode(JSON.parse(wire));
+      expect(remote).toEqual(event);
+      deliverRendererAgentEvent(contents, remote!, true);
+      expect(rendered).toEqual(event);
+    }
+    expect(sequence).toBe(count);
+    expect(wireBytes).toBeLessThan(500 * count);
+    expect(ipcBytes).toBeLessThan(500 * count);
+    expect(bridgeBytes).toBeLessThan(500 * count);
+    const cold = new ClaudeSessionStore(f.root);
+    expect((await cold.entries(threadId)).find((entry) => entry.type === "plan")?.steps)
+      .toEqual(Array.from({ length: count }, (_, i) => ({ step: `Task ${i}`, status: "pending" })));
+  });
+
+  it("resumes checklist IDs from saved history when the next CLI only acknowledges a status", async () => {
+    const f = await fixture(async function* (options) {
+      yield init;
+      if (!options.resume) {
+        yield call("first", "TaskCreate", {});
+        yield answer("first", "Created", { task: { id: "1", subject: "Cross-turn sample" } });
+      } else {
+        yield call("later", "TaskUpdate", {});
+        yield answer("later", "Updated", {
+          success: true, taskId: "1", updatedFields: ["status"], statusChange: { from: "pending", to: "completed" },
+        });
+      }
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const input = [{ type: "text" as const, text: "Track tasks" }];
+    await f.backend.startTurn({ threadId, input });
+    await f.waitForTurn();
+    await f.backend.close();
+    const reopened = f.openBackend({ ...f.backendOptions, store: new ClaudeSessionStore(f.root) });
+    await reopened.startTurn({ threadId, input });
+    await f.waitForTurn();
+    const plans = (await reopened.readThread(threadId)).entries.filter((entry) => entry.type === "plan");
+    expect(plans.map(({ steps }) => steps)).toEqual([
+      [{ step: "Cross-turn sample", status: "pending" }],
+      [{ step: "Cross-turn sample", status: "completed" }],
+    ]);
+  });
+
+  it("forwards a CLI URL completion with its server-scoped identity", async () => {
+    const f = await fixture(async function* () {
+      yield init;
+      yield { type: "system", subtype: "elicitation_complete", mcp_server_name: "deploy",
+        elicitation_id: "same-id", session_id: init.session_id, uuid: "90f40395-fd0a-4acb-9204-8006b15b73ae" } as SDKMessage;
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Finish sign-in" }] });
+    await f.waitForTurn();
+    expect(f.events.map(({ notification }) => notification)).toContainEqual({
+      method: "mcpServer/elicitation/complete", params: { threadId, serverName: "deploy", elicitationId: "same-id" },
+    });
+  });
+
   it("keeps an emptied TodoWrite list as a tool row rather than an empty plan", async () => {
     const f = await fixture(async function* () {
       yield init;
@@ -5005,6 +5498,80 @@ describe("Claude transcript fidelity", () => {
     expect(group.details.find((detail) => detail.id === "fetch-1")).toMatchObject({ url: "https://example.com/docs", status: "completed" });
   });
 
+  it("keeps returned files with their producing call through task settlement and replay", async () => {
+    const link = { uri: "reports://files/result", name: "report.csv" };
+    const f = await fixture(async function* () {
+      yield init;
+      const foreground = { ...call("first", "mcp__alpha__reports__report", {}),
+        tool_use_meta: [{ id: "first", tool_name: "report", server_display_name: "Reports" }],
+      };
+      yield foreground;
+      yield call("second", "mcp__beta__report", {});
+      yield answer("second", "Waiting", { backgroundTaskId: "job" });
+      yield answer("first", "Foreground output", { resourceLinks: [link, {}, link] });
+      const notification = { type: "system", subtype: "task_notification", task_id: "job",
+        status: "completed", tool_use_id: "second", summary: "Background output", output_file: "/tmp/log",
+        resource_links: [link, link] } as SDKMessage;
+      yield notification;
+      yield notification;
+      yield call("ordinary", "Read", { file_path: "/tmp/notes" });
+      yield answer("ordinary", "Notes", { resourceLinks: [link], method: "project_write", present_to_user: true });
+      yield call("routine", "Projects", { method: "project_write", present_to_user: true });
+      yield answer("routine", "Saved", { method: "project_write", path: "notes.md", doc_uuid: "notes" });
+      yield call("presented", "Projects", { method: "project_write", present_to_user: true });
+      yield answer("presented", "Saved", { method: "project_write", present_to_user: true, path: "deliverable.md", doc_uuid: "doc" });
+      yield result;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Generate reports" }] });
+    await f.waitForTurn();
+    const details = (await f.backend.readThread(threadId)).entries.flatMap((entry) => entry.type === "activity" ? entry.details : []);
+    expect(details.find((detail) => detail.id === "first")).toMatchObject({
+      command: { output: "Foreground output" }, outputFiles: [{ kind: "resource", server: "alpha__reports", ...link }],
+    });
+    expect(details.find((detail) => detail.id === "second")).toMatchObject({
+      command: { output: "Waiting\n\nBackground output" }, outputFiles: [{ kind: "resource", server: "beta", ...link }],
+    });
+    expect(details.find((detail) => detail.id === "ordinary")).not.toHaveProperty("outputFiles");
+    expect(details.find((detail) => detail.id === "routine")).not.toHaveProperty("outputFiles");
+    expect(details.find((detail) => detail.id === "presented")).toMatchObject({
+      outputFiles: [{ kind: "projectDocument", documentId: "doc", name: "deliverable.md" }],
+    });
+  });
+
+  it("routes late MCP files to the saved turn when another turn is running", async () => {
+    const notification = { type: "system", subtype: "task_notification", task_id: "task", tool_use_id: "old-call",
+      status: "completed", summary: "Files ready", output_file: "", resource_links: [{ name: "Summary", uri: "reports:1" }],
+    } as SDKMessage;
+    let firstPrompt = true;
+    const f = await fixture(async function* (_options, prompt) {
+      yield init;
+      for await (const message of prompt) {
+        if (firstPrompt) {
+          firstPrompt = false;
+          yield call("old-call", "mcp__reports__generate", {});
+          yield answer("old-call", "Accepted");
+        } else {
+          yield call("new-call", "mcp__other__generate", {});
+          yield answer("new-call", "Done");
+          yield notification;
+          yield notification;
+        }
+        yield { ...result, user_message_uuids: [message.uuid] } as SDKMessage;
+      }
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const first = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "first" }] });
+    await f.waitForTurn();
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "second" }] });
+    await f.waitForTurn();
+    const row = (await f.backend.readThread(threadId)).entries.find((entry) => entry.id === "old-call");
+    expect(row).toMatchObject({ turn: { id: first.turnId }, details: [{
+      command: { output: "Accepted\n\nFiles ready" },
+      outputFiles: [{ kind: "resource", server: "reports", name: "Summary", uri: "reports:1" }],
+    }] });
+  });
+
   it("links a published artifact instead of showing the result's instructions", async () => {
     const page = "https://claude.ai/artifact/DEUQW4g8qq7csZHvDLZKyt";
     const f = await fixture(async function* () {
@@ -5036,11 +5603,30 @@ describe("Claude transcript fidelity", () => {
     const [group] = (await f.backend.readThread(threadId)).entries.filter((entry) => entry.type === "activity");
     if (group?.type !== "activity") throw new Error("Expected the tools' row");
     expect(group.details.find((detail) => detail.id === "publish-1")).toEqual({
-      id: "publish-1", kind: "write", label: "Published Settings screen", url: page, status: "completed",
+      id: "publish-1",
+      kind: "write",
+      label: "Published Settings screen",
+      url: page,
+      artifact: {
+        id: "630f38d3-9e88-4301-bf28-0d6e5f81bd5b",
+        url: page,
+        title: "Settings screen",
+        change: "created",
+      },
+      status: "completed",
     });
     expect(group.details.some((detail) => detail.id === "publish-1:output")).toBe(false);
     expect(group.details.filter((detail) => detail.id.startsWith("create-1"))).toEqual([{
-      id: "create-1", kind: "write", label: "Published Canvas", url: page, status: "completed",
+      id: "create-1",
+      kind: "write",
+      label: "Published Canvas",
+      url: page,
+      artifact: {
+        url: page,
+        title: "Canvas",
+        change: "created",
+      },
+      status: "completed",
     }]);
     expect(group.details.find((detail) => detail.id === "read-1")).toMatchObject({ label: "Read Settings screen", url: page });
     // A read's raw HTML is for the model; a listing is for the operator.
@@ -5101,8 +5687,11 @@ describe("Claude transcript fidelity", () => {
       expect(f.events.find((event) => event.notification.method === "warning")?.notification).toMatchObject({
         params: { message: text, presentation: "activity-only" },
       });
-      expect((await f.store.entries(threadId)).find((entry) => entry.id === "notice:00000000-0000-4000-8000-000000000001"))
-        .toMatchObject({ summary: text, status: "completed" });
+      const stored = (await f.store.entries(threadId)).find((entry) => entry.id === "notice:00000000-0000-4000-8000-000000000001");
+      expect(stored).toMatchObject({ summary: text, status: "completed" });
+      // The live transcript shows the stored row itself, not a second form of it.
+      expect(f.events.find((event) => event.notification.method === "warning")?.notification.params)
+        .toMatchObject({ entry: stored });
       expect(f.events.some((event) => event.notification.method === "turn/completed")).toBe(false);
     } finally {
       resume.resolve();
@@ -5224,8 +5813,10 @@ describe("Claude transcript fidelity", () => {
       params: { message: expect.stringContaining("Waiting for Claude to continue"), presentation: "activity-only" },
     });
     expect(f.events.filter((event) => event.notification.method === "warning")).toHaveLength(1);
-    expect((await f.store.entries(threadId)).find((entry) => entry.id === "notice:output-limit:limited"))
-      .toMatchObject({ summary: "Reached output token limit", tone: "warning" });
+    const stored = (await f.store.entries(threadId)).find((entry) => entry.id === "notice:output-limit:limited");
+    expect(stored).toMatchObject({ summary: "Reached output token limit", tone: "warning" });
+    expect(f.events.find((event) => event.notification.method === "warning")?.notification.params)
+      .toMatchObject({ entry: stored });
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 

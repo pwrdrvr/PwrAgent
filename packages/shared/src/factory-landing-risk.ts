@@ -37,13 +37,15 @@ export function riskRange(points: Partial<Record<RiskCategory, RiskPoints>>): Ri
 
 export type SensitiveKind = "auth" | "payments" | "secrets" | "personal data" | "migration" | "dependencies" | "infrastructure";
 
+// First match wins. A manifest or lockfile is a dependency change wherever it lives, so
+// `packages/schema/package.json` must not read as a migration or `packages/auth/package.json` as auth.
 const SENSITIVE: [SensitiveKind, RegExp][] = [
+  ["dependencies", /(^|\/)(package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lock[^/]*|Cargo\.(toml|lock)|go\.(mod|sum)|requirements[^/]*\.txt|Pipfile(\.lock)?|poetry\.lock|Gemfile(\.lock)?)$/],
   ["migration", /(^|\/)(migrations?|schema)(\/|\.[a-z]+$)|(^|\/)[^/]*migration[^/]*$/i],
   ["auth", /(^|[/._-])(auth|authn|authz|oauth|permissions?|rbac|acl|credentials?|login)([/._-]|$)/i],
   ["payments", /(^|[/._-])(payments?|billing|stripe|invoices?|checkout)([/._-]|$)/i],
   ["secrets", /(^|[/._-])(secrets?|keychain|keystore)([/._-]|$)|(^|\/)\.env(\.|$)|\.(pem|p12|pfx|key)$/i],
   ["personal data", /(^|[/._-])(pii|privacy|gdpr)([/._-]|$)/i],
-  ["dependencies", /(^|\/)(package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.(toml|lock)|go\.(mod|sum)|requirements[^/]*\.txt|Pipfile(\.lock)?|poetry\.lock|Gemfile(\.lock)?)$/],
   ["infrastructure", /(^|\/)(\.github\/|infra\/|deploy\/|helm\/|k8s\/|terraform\/)|(^|\/)Dockerfile[^/]*$|(^|\/)docker-compose[^/]*$|\.tf$/i],
 ];
 

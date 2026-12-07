@@ -23,6 +23,12 @@ import { OPENAI_DECISIONS_PROVIDER } from "@pwragent/shared/openai-decisions";
 
 export const OPENAI_DECISIONS_USAGE_FLUSH_MS = 60_000;
 export const OPENAI_DECISIONS_USAGE_FLUSH_COUNT = 50;
+/**
+ * Finest Usage Activity chart and rollup boundary (15 minutes). Never merge
+ * requests across this boundary so batched monitor rows cannot straddle
+ * chart bars, hour cuts in multi-piece reads, or midnight window starts.
+ */
+export const OPENAI_DECISIONS_USAGE_BUCKET_MS = 15 * 60_000;
 
 export type OpenAIDecisionsUsageGroup = { decisionId: string; version: number };
 
@@ -65,6 +71,7 @@ export class OpenAIDecisionsUsageBatcher {
 
   /** Adds one request's usage line. Nothing is written yet. */
   add(group: OpenAIDecisionsUsageGroup, line: ThreadUsageLineRecord): void {
+    const bucket = Math.floor(line.createdAt / OPENAI_DECISIONS_USAGE_BUCKET_MS);
     const key = JSON.stringify([
       line.backend,
       line.threadId,
@@ -74,6 +81,7 @@ export class OpenAIDecisionsUsageBatcher {
       line.model ?? null,
       line.priceStatus,
       line.pricingRateId ?? null,
+      bucket,
     ]);
     const existing = this.pending.get(key);
     if (existing) {
@@ -124,10 +132,10 @@ export class OpenAIDecisionsUsageBatcher {
     this.pending = new Map();
     this.pendingRequests = 0;
     const batchId = (this.options.newBatchId ?? randomUUID)();
-    const lines = groups.map(({ group, line }, index) => ({
+    const lines = groups.map(({ group, line, requests: groupRequests }, index) => ({
       ...line,
       usageLineId: `${OPENAI_DECISIONS_PROVIDER}:${batchId}:${index}`,
-      sourceItemId: `${group.decisionId}:${group.version}:batch:${batchId}`,
+      sourceItemId: `${group.decisionId}:${group.version}:batch:${batchId}:${groupRequests}`,
     }));
     this.writing = this.writing.then(async () => {
       try {

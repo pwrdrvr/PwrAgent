@@ -7,6 +7,7 @@ export type ClaudeTaskStatus = "running" | "completed" | "failed" | "stopped";
 
 export type ClaudeTask = {
   taskId: string;
+  runId?: string;
   toolUseId?: string;
   taskType?: string;
   subagentType?: string;
@@ -29,6 +30,9 @@ export type ClaudeTask = {
   /** The live background set has named this task. */
   namedLive?: boolean;
 };
+
+/** Preserve first-seen ordering across a task ID's runs, as the session history does. */
+type TrackedTask = ClaudeTask & { order: number };
 
 /** The Sub-agents card for one Claude sub-agent (an Agent tool task). */
 export type ClaudeSubAgentCard = {
@@ -80,20 +84,49 @@ export type ClaudeTaskSettlement = {
  * never in the set; its edges alone describe it.
  */
 export class ClaudeTaskTracker {
-  private readonly tasks = new Map<string, ClaudeTask>();
+  private readonly tasks = new Map<string, TrackedTask>();
+  private readonly running = new Map<string, TrackedTask>();
+  private readonly foreground = new Map<string, TrackedTask>();
+  private readonly changedCardIds = new Set<string>();
   /** Tasks holding an activity line, so reading the lines skips settled history. */
   private readonly linedTaskIds = new Set<string>();
   private liveBackground?: Set<string>;
 
   constructor(private readonly now: () => number = Date.now) {}
 
+  /** Run IDs sort in opening order. A resumed task owns fresh state even
+   * when its snapshot or progress arrives before its start. Older CLIs
+   * identify the whole lifecycle by task ID alone.
+   */
+  private acceptRun(taskId: string, runId?: string): boolean {
+    const current = this.tasks.get(taskId);
+    if (current?.runId !== undefined && (runId === undefined || runId < current.runId)) return false;
+    if (runId !== undefined && current?.runId !== runId) {
+      if (current && current.runId === undefined) {
+        current.runId = runId;
+      } else {
+        this.linedTaskIds.delete(taskId);
+        this.tasks.set(taskId, {
+          taskId, runId, order: current?.order ?? this.tasks.size, description: "", ambient: false, backgrounded: false,
+          status: "running", startedAt: this.now(),
+        });
+      }
+    }
+    return true;
+  }
+
   /** Returns the task a notification settled. */
   apply(message: SDKMessage): { settled?: ClaudeTaskSettlement } {
     if (message.type !== "system") return {};
+    const taskEdge = message.subtype === "task_started" || message.subtype === "task_updated"
+      || message.subtype === "task_progress" || message.subtype === "task_notification";
+    if (taskEdge && !this.acceptRun(message.task_id, message.run_id)) return {};
     let settled: ClaudeTaskSettlement | undefined;
     if (message.subtype === "task_started") {
       const previous = this.tasks.get(message.task_id);
       this.tasks.set(message.task_id, {
+        ...previous,
+        order: previous?.order ?? this.tasks.size,
         taskId: message.task_id,
         toolUseId: message.tool_use_id ?? previous?.toolUseId,
         taskType: message.task_type ?? previous?.taskType,
@@ -104,7 +137,7 @@ export class ClaudeTaskTracker {
         // or workflow the live set already names is a background task.
         backgrounded: message.is_backgrounded
           ?? (previous?.backgrounded === true || this.liveBackground?.has(message.task_id) === true),
-        status: "running",
+        status: message.run_id === undefined ? "running" : previous?.status ?? "running",
         startedAt: previous?.startedAt ?? this.now(),
       });
     } else if (message.subtype === "task_updated") {
@@ -119,6 +152,7 @@ export class ClaudeTaskTracker {
     } else if (message.subtype === "task_progress") {
       const task = this.tasks.get(message.task_id);
       if (task) {
+        task.toolUseId ??= message.tool_use_id;
         const progress = message.summary
           ?? (message.last_tool_name ? `${message.usage.tool_uses} tool uses · last ${message.last_tool_name}` : undefined);
         if (progress) task.progress = progress;
@@ -134,24 +168,32 @@ export class ClaudeTaskTracker {
       }
     } else if (message.subtype === "task_notification") {
       const task = this.tasks.get(message.task_id) ?? {
-        taskId: message.task_id, toolUseId: message.tool_use_id, description: "",
+        order: this.tasks.size, taskId: message.task_id, toolUseId: message.tool_use_id, description: "",
         ambient: false, backgrounded: true, status: "running" as const, startedAt: this.now(),
       };
-      task.toolUseId ??= message.tool_use_id;
+      task.toolUseId = message.tool_use_id ?? task.toolUseId;
       task.ambient ||= message.ambient === true || message.skip_transcript === true;
       task.status = message.status;
       if (message.summary) task.summary = message.summary;
       this.tasks.set(task.taskId, task);
       settled = { task, summary: message.summary };
     } else if (message.subtype === "background_tasks_changed") {
-      this.liveBackground = new Set(message.tasks.map((entry) => entry.task_id));
+      const nextLive = new Set<string>();
       for (const entry of message.tasks) {
+        if (!this.acceptRun(entry.task_id, entry.run_id)) {
+          // This row describes an earlier run. It says nothing about whether
+          // the current one joined or left the background set.
+          if (!this.liveBackground || this.liveBackground.has(entry.task_id)) nextLive.add(entry.task_id);
+          continue;
+        }
+        nextLive.add(entry.task_id);
         const task = this.tasks.get(entry.task_id);
         if (task) {
           // A finishing task leaves the set after its notification; the set
           // never revives a task that already settled.
           task.backgrounded = true;
           task.namedLive = true;
+          task.description ||= entry.description;
           task.taskType ??= entry.task_type;
           task.subagentType ??= entry.subagent_type;
           task.ambient ||= entry.ambient === true;
@@ -159,20 +201,49 @@ export class ClaudeTaskTracker {
           // Started before this process was observed, or a CLI that sends
           // no edge for this task type.
           this.tasks.set(entry.task_id, {
-            taskId: entry.task_id, taskType: entry.task_type, subagentType: entry.subagent_type,
+            order: this.tasks.size, taskId: entry.task_id, taskType: entry.task_type, subagentType: entry.subagent_type,
             description: entry.description, ambient: entry.ambient === true,
             backgrounded: true, status: "running", startedAt: this.now(), namedLive: true,
           });
         }
+        this.updateIndexes(entry.task_id);
       }
+      for (const id of this.liveBackground ?? []) {
+        if (!nextLive.has(id)) this.markCardChanged(id);
+      }
+      this.liveBackground = nextLive;
+    }
+    if (taskEdge) {
+      // Progress can introduce a new run, but its activity line is never saved on a card.
+      this.updateIndexes(message.task_id, message.subtype !== "task_progress");
     }
     return { settled };
   }
 
+  private updateIndexes(id: string, cardChanged = true): void {
+    const task = this.tasks.get(id);
+    if (task?.status === "running") this.running.set(id, task);
+    else this.running.delete(id);
+    if (task?.status === "running" && !task.backgrounded) this.foreground.set(id, task);
+    else this.foreground.delete(id);
+    if (cardChanged) this.markCardChanged(id);
+  }
+
+  private markCardChanged(id: string): void {
+    const task = this.tasks.get(id);
+    if (task && isClaudeSubAgentTask(task) && !task.ambient) this.changedCardIds.add(id);
+  }
+
   /** Running tasks an operator would call activity, oldest first. */
   active(): ClaudeTask[] {
-    return [...this.tasks.values()].filter((task) => task.status === "running" && !task.ambient
-      && (!task.backgrounded || !this.liveBackground || this.liveBackground.has(task.taskId)));
+    // A task dropped by a snapshot can still await a terminal receipt. Only
+    // enumerate the foreground and the SDK's current set on the hot read path.
+    const candidates = this.liveBackground ? [...this.foreground.values()] : [...this.running.values()];
+    for (const id of this.liveBackground ?? []) {
+      const task = this.running.get(id);
+      if (task?.backgrounded) candidates.push(task);
+    }
+    return candidates.filter((task) => !task.ambient).sort((a, b) => a.order - b.order);
   }
 
   /** Running tasks the Actions panel lists: commands, never sub-agents. */
@@ -185,8 +256,8 @@ export class ClaudeTaskTracker {
    * the task, or until the live set that named it drops it, which ends it the
    * way a foreground task ends with its call.
    */
-  subAgentCards(): ClaudeSubAgentCard[] {
-    return [...this.tasks.values()].flatMap((task) => {
+  subAgentCards(tasks: Iterable<ClaudeTask> = this.tasks.values()): ClaudeSubAgentCard[] {
+    return Array.from(tasks).flatMap((task) => {
       if (!isClaudeSubAgentTask(task) || task.ambient) return [];
       const status = this.cardStatus(task);
       const lastMessage = task.summary;
@@ -200,6 +271,17 @@ export class ClaudeTaskTracker {
         ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
       }];
     });
+  }
+
+  /** Drain card candidates before awaiting storage, so later changes stay pending. */
+  takeChangedSubAgentCards(): ClaudeSubAgentCard[] {
+    const tasks = Array.from(this.changedCardIds, (id) => this.tasks.get(id)!);
+    this.changedCardIds.clear();
+    return this.subAgentCards(tasks);
+  }
+
+  retrySubAgentCards(cards: ClaudeSubAgentCard[]): void {
+    for (const card of cards) this.markCardChanged(card.taskId);
   }
 
   /**
@@ -230,8 +312,12 @@ export class ClaudeTaskTracker {
 
   /** Ends every running sub-agent when Claude's process goes away. */
   endRunningSubAgents(status: "stopped" | "failed"): void {
-    for (const task of this.tasks.values()) {
-      if (isClaudeSubAgentTask(task) && task.status === "running") task.status = status;
+    for (const task of this.running.values()) {
+      if (!isClaudeSubAgentTask(task)) continue;
+      // The SDK can remove an agent from its live set without sending a
+      // terminal edge. Its card already finished before the process exited.
+      task.status = this.cardStatus(task) === "success" ? "completed" : status;
+      this.updateIndexes(task.taskId);
     }
   }
 
@@ -240,21 +326,26 @@ export class ClaudeTaskTracker {
    * its native turn; a foreground CLI task need not send a notification.
    */
   settleForeground(toolUseId?: string): void {
-    for (const task of this.tasks.values()) {
-      if (task.status !== "running" || task.backgrounded || this.liveBackground?.has(task.taskId)) continue;
-      if (toolUseId === undefined || task.toolUseId === toolUseId) task.status = "completed";
+    for (const task of this.foreground.values()) {
+      if (this.liveBackground?.has(task.taskId)) continue;
+      if (toolUseId !== undefined && task.toolUseId !== toolUseId) continue;
+      task.status = "completed";
+      this.updateIndexes(task.taskId);
     }
   }
 
-  /** Whether the call launched a task that now runs in the background. */
-  isBackgroundToolUse(toolUseId: string): boolean {
-    return [...this.tasks.values()].some((task) => task.toolUseId === toolUseId && task.backgrounded && task.status === "running");
+  /** The running background task launched by this tool call, when registered. */
+  backgroundTaskForToolUse(toolUseId: string): ClaudeTask | undefined {
+    for (const task of this.running.values()) {
+      if (task.toolUseId === toolUseId && task.backgrounded) return task;
+    }
+    return undefined;
   }
 
   /** Tool calls whose task has not settled, whether or not it is activity. */
   runningToolUseIds(): Set<string> {
-    return new Set([...this.tasks.values()].flatMap((task) =>
-      task.status === "running" && task.toolUseId ? [task.toolUseId] : []));
+    return new Set([...this.running.values()].flatMap((task) =>
+      task.toolUseId ? [task.toolUseId] : []));
   }
 }
 

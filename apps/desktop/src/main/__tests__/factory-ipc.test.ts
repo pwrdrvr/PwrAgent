@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  FACTORY_MERGE_PR_CHANNEL, FACTORY_READY_PR_CHANNEL, FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
@@ -236,4 +237,27 @@ it("accepts Factory UI command results only from the top-level Factory window wi
   invoke(FACTORY_UI_COMMAND_RESULT_CHANNEL, factory, validResult);
   await expect(pending).resolves.toEqual(validResult.response);
   resetFactoryCommandBus();
+});
+
+it("requires a local operator top frame for each fleet and PR action", () => {
+  const merge = vi.fn();
+  const ready = vi.fn();
+  const batch = vi.fn();
+  registerFactoryIpcHandlers({
+    readFactoryProject: read, listFactoryProjects: list,
+    mergeFactoryPullRequest: merge, markFactoryPullRequestReady: ready, readFactoryProjectsBatch: batch,
+  });
+  const local = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const remote = windowFrame(WINDOW_KIND_MAIN, true);
+  for (const [channel, action] of [
+    [FACTORY_MERGE_PR_CHANNEL, merge], [FACTORY_READY_PR_CHANNEL, ready], [FACTORY_PROJECTS_BATCH_CHANNEL, batch],
+  ] as const) {
+    for (const denied of [remote, { ...local, senderFrame: {} }]) {
+      expect(() => invoke(channel, denied, {})).toThrow("local operator");
+    }
+    invoke(channel, local, { from: "local" });
+    invoke(channel, factory, { from: "factory" });
+    expect(action.mock.calls).toEqual([[{ from: "local" }], [{ from: "factory" }]]);
+  }
 });

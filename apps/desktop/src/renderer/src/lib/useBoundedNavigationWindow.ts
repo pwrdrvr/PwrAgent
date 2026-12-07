@@ -12,7 +12,12 @@ import type {
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "./desktop-api";
 import { federationTargetsEqual } from "./federated-thread-events";
-import { addVisibleMountedOwnerDemand, buildNavigationWindowDemand, visibleDisclosedNavigationParents } from "./navigation-window-demand";
+import {
+  addVisibleMountedOwnerDemand,
+  buildNavigationWindowDemand,
+  DRAFT_REACTIONS_RESOURCE_PREFIX,
+  visibleDisclosedNavigationParents,
+} from "./navigation-window-demand";
 import { navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity } from "./navigation-query-state";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { prepareNavigationDemand, NavigationWindowQueries, type NavigationWindowQueriesState } from "./navigation-window-queries";
@@ -195,6 +200,9 @@ export function useBoundedNavigationWindow(params: Demand & {
   const presentationReady = useMemo(() => {
     if (!controllerRef.current?.matchesDemand(demand, state)) return false;
     for (const resource of state.resources.values()) {
+      // The Drafts card's counts, read off the Drafts lens, are no part of
+      // the list being presented.
+      if (resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) continue;
       if (!(resource.state.page || resource.state.error)) return false;
     }
     return true;
@@ -322,13 +330,18 @@ export function useBoundedNavigationWindow(params: Demand & {
   const rebaseline = useCallback((id: string, anchor: NavigationQueryAnchor) => controllerRef.current?.rebaseline(id, anchor) ?? Promise.resolve(), []);
   const restart = useCallback((id: string) => controllerRef.current?.restart(id) ?? Promise.resolve(), []);
   const setVisibleAnchor = useCallback((id: string, anchor: NavigationQueryAnchor | undefined) => controllerRef.current?.setVisibleAnchor(id, anchor), []);
+  const snapshotReadSequences = useCallback(() => controllerRef.current?.snapshotReadSequences() ?? new Map(), []);
+  const readSequences: { snapshotReadSequences?: typeof snapshotReadSequences } = useMemo(
+    () => ({ snapshotReadSequences }),
+    [snapshotReadSequences],
+  );
   const selectionPresentation = useMemo<{ selectionAncestry?: NavigationQueryPage | null }>(
     () => ({ selectionAncestry: presentedSelection ?? null }), [presentedSelection]);
   const connectionError = !connected && connection?.target === targetKey ? connection.error : undefined;
   // The controller publishes immutable resource snapshots. Unrelated shell
   // state must not give every navigation consumer a new wrapper.
   return useMemo(() => ({ ...state, ...selectionPresentation, presentationReady, directories, selectedDirectoryKeys, connected,
-    ...(connectionError ? { connectionError } : {}), invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor }),
+    ...(connectionError ? { connectionError } : {}), invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor, ...readSequences }),
   [state, selectionPresentation, presentationReady, directories, selectedDirectoryKeys, connected, connectionError,
-    invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor]);
+    invalidate, refresh, loadMore, rebaseline, restart, setVisibleAnchor, readSequences]);
 }

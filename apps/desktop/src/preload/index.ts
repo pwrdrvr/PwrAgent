@@ -1,4 +1,10 @@
-import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
+import type {
+  FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
+  FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+} from "@pwragent/shared/factory-proof";
+import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import { subscribeToAgentEventFrames, subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
 import type {
   UndoThreadPlacementRequest,
   UndoThreadPlacementResponse,
@@ -120,6 +126,11 @@ import {
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
 import { WORKTREE_REFLINK_CAPABILITIES_CHANNEL, WORKTREE_REFLINK_RUN_CHANNEL } from "../shared/ipc";
+import { PROJECT_FORGE_LINKS_READ_CHANNEL } from "../shared/ipc";
+import type {
+  ReadProjectForgeLinksRequest,
+  ReadProjectForgeLinksResponse,
+} from "@pwragent/shared/contracts/project-forge-links";
 import {
   THREAD_GIT_COMMIT_AND_PUSH_CHANNEL,
   THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL,
@@ -153,12 +164,31 @@ import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
   FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_LIST_SNOOZES_CHANNEL,
+  FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_UNSNOOZE_PR_CHANNEL,
+  FACTORY_READY_PR_CHANNEL,
+  FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
+  FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
 } from "../shared/ipc";
-import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
+import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryListProjectSkillsRequestPayload,
+  FactoryLocalItem,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryProjectSkillsResponse,
+  FactoryReadLocalItemsRequest,
+  FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../shared/ipc";
 import {
   USAGE_ACTIVITY_OPEN_THREAD_CHANNEL,
@@ -173,6 +203,8 @@ import type {
   ListThreadTodoProjectsRequest,
   ListThreadTodosRequest,
   ListThreadTodosResponse,
+  ResolveThreadTodoBatchRequest,
+  ResolveThreadTodoBatchResponse,
   ResolveThreadTodoRequest,
   RunThreadTodoActionRequest,
   SetThreadTodoItemCheckedRequest,
@@ -253,11 +285,7 @@ import {
   isDesktopTextSize,
 } from "@pwragent/shared/contracts/settings";
 import { normalizeNavigationResumeState } from "@pwragent/shared/navigation-resume-state";
-import {
-  createEventSubscriptionMultiplexer,
-} from "./event-subscription-multiplexer";
 import type {
-  AgentEvent,
   ApplyThreadModelMigrationRequest,
   ApplyThreadModelMigrationResponse,
   ReadQueuedTurnRequest,
@@ -287,6 +315,9 @@ import type {
   StopSubAgentResponse,
   ListCodexMcpServersRequest,
   ListCodexMcpServersResponse,
+  ReadMcpAppRequest,
+  ReadMcpAppResponse,
+  CallMcpAppToolRequest,
   ListThreadMcpServersRequest,
   ListThreadMcpServersResponse,
   MaterializeDirectoryLaunchpadRequest,
@@ -344,6 +375,7 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
   OpenTranscriptPdfRequest,
@@ -394,6 +426,10 @@ import type {
   AuthorizeMcpConnectionRequest,
   CancelMcpConnectionAuthorizationRequest,
   AuthorizeMcpConnectionResponse,
+  SubmitMcpAuthorizationCallbackRequest,
+  SubmitMcpAuthorizationCallbackResponse,
+  ResolveMcpConnectionIconsRequest,
+  ResolveMcpConnectionIconsResponse,
   CreateMcpConnectionRequest,
   CreateMcpConnectionResponse,
   UpdateMcpConnectionRequest,
@@ -892,6 +928,10 @@ import type {
   HandoffInstanceThreadResult,
   CancelThreadHandoffRequest,
   RetryThreadHandoffNowRequest,
+  StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
+  ThreadEvacuationIdRequest,
+  ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import type {
@@ -1006,6 +1046,7 @@ import {
   THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL,
   THREAD_TODOS_LIST_PROJECTS_CHANNEL,
   THREAD_TODOS_RESOLVE_CHANNEL,
+  THREAD_TODOS_RESOLVE_BATCH_CHANNEL,
   THREAD_TODOS_RUN_ACTION_CHANNEL,
   THREAD_PULL_REQUEST_MERGE_CHANNEL,
   THREAD_PULL_REQUEST_READ_MERGE_CHANNEL,
@@ -1028,12 +1069,15 @@ import {
   AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL,
   AGENT_APPLY_THREAD_MODEL_MIGRATION_CHANNEL,
   AGENT_EVENT_CHANNEL,
+  AGENT_PLAN_STREAM_CHANNEL,
   AGENT_FORK_THREAD_CHANNEL,
   AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL,
   APPEARANCE_CHANGED_EVENT_CHANNEL,
   AGENT_CHECK_THREAD_BRANCH_DRIFT_CHANNEL,
   AGENT_COMPACT_THREAD_CHANNEL,
   AGENT_CONTROL_THREAD_GOAL_CHANNEL,
+  AGENT_READ_MCP_APP_CHANNEL,
+  AGENT_CALL_MCP_APP_TOOL_CHANNEL,
   AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL,
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
@@ -1238,6 +1282,13 @@ import {
   FEDERATION_COMPOSER_FILE_PUSH_PROGRESS_CHANNEL,
   FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
+  FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
+  FEDERATION_EVACUATION_CANCEL_CHANNEL,
+  FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL,
+  FEDERATION_EVACUATION_SNAPSHOT_CHANNEL,
+  FEDERATION_EVACUATION_START_CHANNEL,
+  FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
+  WINDOW_OPEN_EVACUATION_CHANNEL,
   FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL,
   FEDERATION_SET_CELESTIAL_ICON_CHANNEL,
   FEDERATION_SET_SHORT_NAME_CHANNEL,
@@ -1298,6 +1349,7 @@ import {
   MCP_CONNECTION_SET_BOAT_CLEANUP_ON_PR_CLOSE_CHANNEL,
   MCP_CONNECTION_SET_BOAT_SANDBOX_POLICY_CHANNEL,
   MCP_CONNECTION_AUTHORIZE_CHANNEL,
+  MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL,
   MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL,
   MCP_CONNECTION_CREATE_CHANNEL,
   MCP_CONNECTION_DISCONNECT_CHANNEL,
@@ -1319,6 +1371,7 @@ import {
   MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL,
   MCP_CONNECTION_UPDATE_CHANNEL,
   MCP_CONNECTION_PROBE_CHANNEL,
+  MCP_CONNECTION_RESOLVE_ICONS_CHANNEL,
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
@@ -1370,6 +1423,7 @@ import {
   NAVIGATION_PICK_REFERENCE_FROM_DISK_CHANNEL,
   NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL,
   NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
+  NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL,
   NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL,
   NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL,
   NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL,
@@ -1636,13 +1690,20 @@ recordStartupProfileRendererEvent("preload-start", {
 
 const isDevelopment = process.env.NODE_ENV !== "production";
 
-const subscribeToAgentEvent = createEventSubscriptionMultiplexer<AgentEvent>(
+const subscribeToAgentEvent = subscribeToDecodedAgentEvents(
   (callback) => {
-    const listener = (_event: Electron.IpcRendererEvent, payload: AgentEvent) =>
-      deliverFileChangeDeltaParts(payload, callback);
+    const generation = crypto.randomUUID();
+    const listener = (_event: Electron.IpcRendererEvent, frame: PlanStreamFrame, sourceGeneration?: string) => {
+      if (sourceGeneration !== undefined && sourceGeneration !== generation) return;
+      callback(frame);
+    };
     ipcRenderer.on(AGENT_EVENT_CHANNEL, listener);
+    void ipcRenderer.invoke(AGENT_PLAN_STREAM_CHANNEL, generation, true)
+      .catch((error) => recordPreloadLog("warn", "Could not enable compact plan delivery", String(error)));
     return () => {
       ipcRenderer.off(AGENT_EVENT_CHANNEL, listener);
+      void ipcRenderer.invoke(AGENT_PLAN_STREAM_CHANNEL, generation, false)
+        .catch((error) => recordPreloadLog("warn", "Could not close compact plan delivery", String(error)));
     };
   },
 );
@@ -1722,6 +1783,10 @@ const desktopApi = Object.freeze({
     request: AuthorizeMcpConnectionRequest,
   ): Promise<AuthorizeMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_AUTHORIZE_CHANNEL, request),
+  submitMcpAuthorizationCallback: async (
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ): Promise<SubmitMcpAuthorizationCallbackResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL, request),
   cancelMcpConnectionAuthorization: async (
     request: CancelMcpConnectionAuthorizationRequest,
   ): Promise<MutateMcpConnectionResponse> =>
@@ -1742,6 +1807,10 @@ const desktopApi = Object.freeze({
     request: ProbeMcpConnectionRequest,
   ): Promise<ProbeMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_PROBE_CHANNEL, request),
+  resolveMcpConnectionIcons: async (
+    request: ResolveMcpConnectionIconsRequest = {},
+  ): Promise<ResolveMcpConnectionIconsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_RESOLVE_ICONS_CHANNEL, request),
   testMcpStdioConnection: async (
     request: TestMcpStdioConnectionRequest,
   ): Promise<TestMcpStdioConnectionResponse> =>
@@ -2183,6 +2252,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL, request),
   retryThreadHandoffNow: async (request: RetryThreadHandoffNowRequest): Promise<void> =>
     await ipcRenderer.invoke(FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL, request),
+  stopThreadHandoffWait: async (request: StopThreadHandoffWaitRequest): Promise<void> =>
+    await ipcRenderer.invoke(FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL, request),
   onThreadHandoffProgress: (
     callback: (progress: ThreadHandoffProgress) => void,
   ): (() => void) => {
@@ -2193,6 +2264,42 @@ const desktopApi = Object.freeze({
     ipcRenderer.on(FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL, listener);
     return () => {
       ipcRenderer.off(FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL, listener);
+    };
+  },
+  startThreadEvacuation: async (
+    request: StartThreadEvacuationRequest,
+  ): Promise<ThreadEvacuationSnapshot> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_START_CHANNEL, request),
+  cancelThreadEvacuation: async (request: ThreadEvacuationIdRequest): Promise<void> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_CANCEL_CHANNEL, request),
+  retryFailedThreadEvacuation: async (
+    request: ThreadEvacuationIdRequest,
+  ): Promise<ThreadEvacuationSnapshot> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL, request),
+  readThreadEvacuation: async (): Promise<ThreadEvacuationSnapshot | null> =>
+    await ipcRenderer.invoke(FEDERATION_EVACUATION_SNAPSHOT_CHANNEL),
+  onThreadEvacuationUpdated: (
+    callback: (snapshot: ThreadEvacuationSnapshot) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: ThreadEvacuationSnapshot,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL, listener);
+    };
+  },
+  onOpenEvacuation: (
+    callback: (request: { quitWhenDone?: boolean; targetInstanceId?: string }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { quitWhenDone?: boolean; targetInstanceId?: string },
+    ) => callback(payload ?? {});
+    ipcRenderer.on(WINDOW_OPEN_EVACUATION_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(WINDOW_OPEN_EVACUATION_CHANNEL, listener);
     };
   },
   pushComposerFile: async (
@@ -2943,12 +3050,30 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_LANDING_CHANNEL, request),
   factoryAdmission: async (request: unknown): Promise<unknown> =>
     await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
-  factoryAutopilot: async (request: FactoryAutopilotCommand): Promise<unknown> =>
+  factoryAutopilot: async <C extends FactoryAutopilotCommand>(request: C): Promise<FactoryAutopilotCommandResult<C>> =>
     await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
   factoryDeliveryLoop: async (request: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopSnapshot> =>
     await ipcRenderer.invoke(FACTORY_DELIVERY_LOOP_CHANNEL, request),
+  mergeFactoryPullRequest: (request: FactoryMergeRequest): Promise<FactoryMergeResult> => ipcRenderer.invoke(FACTORY_MERGE_PR_CHANNEL, request),
+  listFactoryQueueSnoozes: (): Promise<FactoryQueueSnoozeRecord[]> => ipcRenderer.invoke(FACTORY_LIST_SNOOZES_CHANNEL),
+  snoozeFactoryPullRequest: (request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord> => ipcRenderer.invoke(FACTORY_SNOOZE_PR_CHANNEL, request),
+  unsnoozeFactoryPullRequest: (request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }> => ipcRenderer.invoke(FACTORY_UNSNOOZE_PR_CHANNEL, request),
+  markFactoryPullRequestReady: (request: FactoryPullRequestAction): Promise<FactoryReadyResult> => ipcRenderer.invoke(FACTORY_READY_PR_CHANNEL, request),
+  readFactoryProjectsBatch: (request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> => ipcRenderer.invoke(FACTORY_PROJECTS_BATCH_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
     await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
+  readFactoryLocalItems: (request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> =>
+    ipcRenderer.invoke(FACTORY_READ_LOCAL_ITEMS_CHANNEL, request),
+  advanceFactoryLocalStep: (request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload> =>
+    ipcRenderer.invoke(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, request),
+  openFactoryLocalPullRequest: (request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload> =>
+    ipcRenderer.invoke(FACTORY_OPEN_LOCAL_PR_CHANNEL, request),
+  listFactoryProjectSkills: (request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse> =>
+    ipcRenderer.invoke(FACTORY_LIST_PROJECT_SKILLS_CHANNEL, request),
+  readFactoryWorkflowLibrary: (): Promise<FactoryWorkflowLibrarySnapshot> =>
+    ipcRenderer.invoke(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL),
+  saveFactoryWorkflowLibrary: (library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot> =>
+    ipcRenderer.invoke(FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, library),
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
@@ -3094,6 +3219,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(AGENT_CONTROL_THREAD_GOAL_CHANNEL, { threadId, confirmedObjective, action: "clear" }),
   cancelThreadGoalActivation: async (threadId: string) =>
     await ipcRenderer.invoke(AGENT_CONTROL_THREAD_GOAL_CHANNEL, { threadId, action: "cancel" }),
+  readMcpApp: async (request: ReadMcpAppRequest): Promise<ReadMcpAppResponse> =>
+    await ipcRenderer.invoke(AGENT_READ_MCP_APP_CHANNEL, request),
+  callMcpAppTool: async (request: CallMcpAppToolRequest): Promise<unknown> =>
+    await ipcRenderer.invoke(AGENT_CALL_MCP_APP_TOOL_CHANNEL, request),
   listThreadMcpServers: async (
     request: ListThreadMcpServersRequest,
   ): Promise<ListThreadMcpServersResponse> =>
@@ -3170,6 +3299,10 @@ const desktopApi = Object.freeze({
     request: ResolveThreadTodoRequest,
   ): Promise<ThreadTodoMutationResponse> =>
     await ipcRenderer.invoke(THREAD_TODOS_RESOLVE_CHANNEL, request),
+  resolveThreadTodosBatch: async (
+    request: ResolveThreadTodoBatchRequest,
+  ): Promise<ResolveThreadTodoBatchResponse> =>
+    await ipcRenderer.invoke(THREAD_TODOS_RESOLVE_BATCH_CHANNEL, request),
   runThreadTodoAction: async (
     request: RunThreadTodoActionRequest,
   ): Promise<ThreadTodoMutationResponse> =>
@@ -3826,6 +3959,10 @@ const desktopApi = Object.freeze({
     request: RunWorktreeReflinkRequest,
   ): Promise<RunWorktreeReflinkResponse> =>
     await ipcRenderer.invoke(WORKTREE_REFLINK_RUN_CHANNEL, request),
+  readProjectForgeLinks: async (
+    request: ReadProjectForgeLinksRequest,
+  ): Promise<ReadProjectForgeLinksResponse> =>
+    await ipcRenderer.invoke(PROJECT_FORGE_LINKS_READ_CHANNEL, request),
   switchThreadBranch: async (
     request: SwitchThreadBranchRequest,
   ): Promise<SwitchThreadBranchResponse> =>
@@ -3911,6 +4048,8 @@ const desktopApi = Object.freeze({
       NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
       request,
     ),
+  readTranscriptAudio: async (request: ReadTranscriptAudioRequest): Promise<string> =>
+    await ipcRenderer.invoke(NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL, request),
   renderTranscriptPdfCover: async (
     request: RenderTranscriptPdfCoverRequest,
   ): Promise<RenderTranscriptPdfCoverResponse> =>
@@ -4151,6 +4290,7 @@ const desktopApi = Object.freeze({
   getWindowPointerSnapshot: async (): Promise<WindowPointerSnapshot> =>
     await ipcRenderer.invoke(WINDOW_POINTER_SNAPSHOT_CHANNEL),
   onAgentEvent: subscribeToAgentEvent,
+  onAgentEventFrame: subscribeToAgentEventFrames(subscribeToAgentEvent),
   onPrAutoDispatchBudgetChanged: (
     callback: (status: PrAutoDispatchBudgetStatus) => void,
   ): (() => void) => {

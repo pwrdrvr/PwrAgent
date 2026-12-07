@@ -3,7 +3,6 @@ import {
   buildThreadIdentityKey,
   isAppServerBackendKind,
   parseThreadIdentityKey,
-  resolvePullRequestIdentity,
   type NavigationThreadSummary,
   type ThreadOverlayState,
 } from "@pwragent/shared/contracts/navigation";
@@ -50,6 +49,7 @@ export interface FactoryLocalPrStatePorts {
   cachedThreadMeta?: (identity: { backend: AppServerBackendKind; threadId: string }) => {
     title?: string;
     model?: string;
+    updatedAt?: number;
   } | undefined;
   /** True when the thread is archived and should be omitted from active Factory links. */
   isArchived: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
@@ -187,6 +187,7 @@ function summarizeFederatedPrThread(
   const title = cleanCachedThreadTitle(thread.title, thread.titleSource, thread.id);
   const harnessLabel = formatFactoryHarnessLabel(thread.source, cleanCachedModel(thread.model));
   return {
+    updatedAt: thread.updatedAt,
     threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, instanceId }),
     running,
     snoozed,
@@ -304,6 +305,44 @@ export function summarizeFactoryLocalPrState(input: {
   };
 }
 
+/** One snapshot of owner-wide activity, indexed by full PR identity for concurrent fleet reads. */
+export function createFactoryActivitySnapshot() {
+  let snapshot: ReturnType<typeof indexFactoryActivity> | undefined;
+  return (ports: FactoryLocalPrStatePorts, now: number) => snapshot ??= indexFactoryActivity(ports, now);
+}
+
+async function indexFactoryActivity(ports: FactoryLocalPrStatePorts, now: number, pageKeys?: Set<string>) {
+  const livePrKeys = new Set<string>();
+  const unnamed = new Map<string, Set<string>>();
+  for (const live of ports.liveReviews()) {
+    if (live.pullRequests?.length) {
+      for (const pr of live.pullRequests) {
+        const key = buildPullRequestStatusKey(pr);
+        if (!pageKeys || pageKeys.has(key)) livePrKeys.add(key);
+      }
+    } else {
+      const key = buildThreadIdentityKey(live.parentBackend, live.parentThreadId);
+      const heads = unnamed.get(key) ?? new Set<string>();
+      heads.add(live.headCommit?.toLowerCase() ?? "");
+      unnamed.set(key, heads);
+    }
+  }
+  const federated = new Map<string, Map<string, FactoryLinkedThreadSummary>>();
+  for (const thread of await ports.federatedThreads?.() ?? []) {
+    if (!thread.prs?.length) continue;
+    const summary = summarizeFederatedPrThread(thread, now);
+    if (!summary) continue;
+    for (const pr of thread.prs) {
+      const key = buildPullRequestStatusKey(pr);
+      if (pageKeys && !pageKeys.has(key)) continue;
+      const threads = federated.get(key) ?? new Map<string, FactoryLinkedThreadSummary>();
+      if (!threads.has(summary.threadRef)) threads.set(summary.threadRef, summary);
+      federated.set(key, threads);
+    }
+  }
+  return { livePrKeys, unnamed, federated };
+}
+
 /**
  * Collects bounded local PwrAgent thread and managed-review state for one page
  * of open Factory PRs using O(PRs + linkedThreads) indexed lookups and zero
@@ -314,49 +353,23 @@ export async function collectFactoryLocalPrStates(
   pullRequests: readonly FactoryLocalPrSubject[],
   now: number,
   ports: FactoryLocalPrStatePorts,
+  fleetSnapshot?: ReturnType<typeof createFactoryActivitySnapshot>,
 ): Promise<Map<number, FactoryLocalPullRequestState>> {
   const result = new Map<number, FactoryLocalPullRequestState>();
   if (pullRequests.length === 0) return result;
 
-  // Map live reviews once: exact PR matches when named, or head-scoped parent-thread fallback when unnamed.
-  const liveReviewPrNumbers = new Set<number>();
-  const liveUnnamedReviewsByParent = new Map<string, Array<{ headCommit?: string }>>();
-  const prNumbersInPage = new Set(pullRequests.map((pr) => pr.number));
-  for (const live of ports.liveReviews()) {
-    const namedPrs = live.pullRequests ?? [];
-    if (namedPrs.length === 0) {
-      const parentKey = buildThreadIdentityKey(live.parentBackend, live.parentThreadId);
-      let entries = liveUnnamedReviewsByParent.get(parentKey);
-      if (!entries) {
-        entries = [];
-        liveUnnamedReviewsByParent.set(parentKey, entries);
-      }
-      entries.push({ headCommit: live.headCommit?.toLowerCase() });
-      continue;
-    }
-    for (const candidate of namedPrs) {
-      if (
-        candidate.provider === repository.host
-        && candidate.org.toLowerCase() === repository.owner.toLowerCase()
-        && candidate.repo.toLowerCase() === repository.name.toLowerCase()
-        && prNumbersInPage.has(candidate.number)
-      ) {
-        liveReviewPrNumbers.add(candidate.number);
-      }
-    }
-  }
+  const keyFor = (number: number) => buildPullRequestStatusKey({
+    provider: repository.host, org: repository.owner, repo: repository.name, number,
+  });
+  const activity = fleetSnapshot ? await fleetSnapshot(ports, now)
+    : await indexFactoryActivity(ports, now, new Set(pullRequests.map((pr) => keyFor(pr.number))));
 
   // Gather linked non-archived thread identities per PR, prioritizing running threads before capping.
   type ScannedIdentity = { key: string; backend: AppServerBackendKind; threadId: string; running: boolean };
   const threadsByPr = new Map<number, ScannedIdentity[]>();
   const idsByBackend = new Map<AppServerBackendKind, Set<string>>();
   for (const pr of pullRequests) {
-    const prKey = buildPullRequestStatusKey({
-      provider: repository.host,
-      org: repository.owner,
-      repo: repository.name,
-      number: pr.number,
-    });
+    const prKey = keyFor(pr.number);
     const rawKeys = ports.linkedThreadKeys(prKey);
     if (!rawKeys || rawKeys.size === 0) continue;
     const runningIdentities: ScannedIdentity[] = [];
@@ -366,7 +379,7 @@ export async function collectFactoryLocalPrStates(
       if (!identity || ports.isArchived(identity)) continue;
       const running = ports.hasActiveTurn(identity);
       const entry: ScannedIdentity = { key, backend: identity.backend, threadId: identity.threadId, running };
-      if (running || liveUnnamedReviewsByParent.has(key)) {
+      if (running || activity.unnamed.has(key)) {
         runningIdentities.push(entry);
       } else {
         idleIdentities.push(entry);
@@ -398,7 +411,7 @@ export async function collectFactoryLocalPrStates(
   }));
 
   // Cache in-memory navigation metadata per unique thread so stacked PRs sharing a thread look it up once.
-  const metaByThreadKey = new Map<string, { title?: string; model?: string } | undefined>();
+  const metaByThreadKey = new Map<string, { title?: string; model?: string; updatedAt?: number } | undefined>();
   const getCachedThreadMeta = (identity: { key: string; backend: AppServerBackendKind; threadId: string }) => {
     if (!ports.cachedThreadMeta) return undefined;
     if (metaByThreadKey.has(identity.key)) return metaByThreadKey.get(identity.key);
@@ -421,44 +434,6 @@ export async function collectFactoryLocalPrStates(
     return cached;
   };
 
-  // Index synchronized federated PR-attached threads once in O(F) without peer RPCs.
-  const federatedByPr = new Map<number, FactoryLinkedThreadSummary[]>();
-  if (ports.federatedThreads) {
-    const repoOwnerLower = repository.owner.toLowerCase();
-    const repoNameLower = repository.name.toLowerCase();
-    const seenByPr = new Map<number, Set<string>>();
-    const federatedList = await ports.federatedThreads();
-    for (const thread of federatedList) {
-      if (!thread.prs?.length) continue;
-      const summary = summarizeFederatedPrThread(thread, now);
-      if (!summary) continue;
-      for (const pr of thread.prs) {
-        const identity = resolvePullRequestIdentity(pr);
-        if (
-          identity.provider !== repository.host
-          || identity.org.toLowerCase() !== repoOwnerLower
-          || identity.repo.toLowerCase() !== repoNameLower
-          || !prNumbersInPage.has(pr.number)
-        ) {
-          continue;
-        }
-        let seen = seenByPr.get(pr.number);
-        if (!seen) {
-          seen = new Set();
-          seenByPr.set(pr.number, seen);
-        }
-        if (seen.has(summary.threadRef)) continue;
-        seen.add(summary.threadRef);
-        let list = federatedByPr.get(pr.number);
-        if (!list) {
-          list = [];
-          federatedByPr.set(pr.number, list);
-        }
-        list.push(summary);
-      }
-    }
-  }
-
   type LocalReviewState = {
     managedReview?: "settled" | "open_findings";
     openReviewFindings?: number;
@@ -472,13 +447,14 @@ export async function collectFactoryLocalPrStates(
   }> = [];
   for (const pr of pullRequests) {
     const identities = threadsByPr.get(pr.number) ?? [];
-    const federatedSummaries = federatedByPr.get(pr.number) ?? [];
+    const prKey = keyFor(pr.number);
+    const federatedSummaries = [...activity.federated.get(prKey)?.values() ?? []];
     const prHeadLower = pr.headOid?.toLowerCase();
-    let liveReviewRunning = liveReviewPrNumbers.has(pr.number);
+    let liveReviewRunning = activity.livePrKeys.has(prKey);
     const pairedSummaries = identities.map((identity) => {
       const overlay = overlaysByKey.get(identity.key);
-      const unnamed = liveUnnamedReviewsByParent.get(identity.key);
-      if (unnamed?.some((live) => !live.headCommit || !prHeadLower || live.headCommit === prHeadLower)) {
+      const unnamed = activity.unnamed.get(identity.key);
+      if (unnamed && (!prHeadLower || unnamed.has("") || unnamed.has(prHeadLower))) {
         liveReviewRunning = true;
       }
       const settled = overlay?.settledAt !== undefined;
@@ -511,6 +487,7 @@ export async function collectFactoryLocalPrStates(
         : (cachedTitle ?? overlayTitle);
       const model = cleanCachedModel(meta?.model) ?? cleanCachedModel(entry.overlay?.model);
       const harnessLabel = model || meta ? formatFactoryHarnessLabel(entry.identity.backend, model) : undefined;
+      if (meta?.updatedAt) entry.summary.updatedAt = meta.updatedAt;
       if (title) entry.summary.title = title;
       if (harnessLabel) entry.summary.harnessLabel = harnessLabel;
     }
@@ -534,12 +511,17 @@ export async function collectFactoryLocalPrStates(
           matching.push(review);
         }
       }
-      const covering = matching.filter((review) => reviewCoversHead(review, head));
+      const covering = matching.filter((review) => !review.couldNotRun && reviewCoversHead(review, head));
       const openCount = covering.reduce((total, review) => total + openFindingCount(review), 0);
       if (openCount > 0) return { managedReview: "open_findings", openReviewFindings: openCount };
       // A handled review of this exact head decides, as it always has.
       // Otherwise the newest review of the PR is the anchor.
-      const exactHandled = covering.find((review) => review.status === "handled" && !review.couldNotRun);
+      let exactHandled: ThreadReview | undefined;
+      for (const review of covering) {
+        if (review.status === "handled" && (!exactHandled || review.createdAt > exactHandled.createdAt)) {
+          exactHandled = review;
+        }
+      }
       const anchor = (exactHandled ? selectReviewCoverageAnchor([exactHandled]) : undefined)
         ?? selectReviewCoverageAnchor(matching);
       if (!anchor) return {};

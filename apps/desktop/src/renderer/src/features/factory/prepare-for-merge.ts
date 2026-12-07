@@ -37,7 +37,8 @@ export function factoryThreadTargetUrl(target: FactoryThreadTarget): string {
 }
 
 /** Builds a navigation thread URL for a local or federated to-do card. */
-export function threadTodoUrl(card: Pick<ThreadTodo, "backend" | "threadId" | "federationTarget">): string {
+export function threadTodoUrl(card: Pick<ThreadTodo, "backend" | "threadId" | "federationTarget" | "ownerKind">): string | undefined {
+  if (card.ownerKind === "project") return undefined;
   return buildThreadUrl({
     backend: card.backend,
     threadId: card.threadId,
@@ -174,7 +175,7 @@ export function formatFactoryError(cause: unknown, fallback: string): string {
  * `start_review`, otherwise the step's short message.
  */
 export async function sendFactoryPrAction(params: {
-  action: Exclude<FactoryPrActionKind, "start_thread">;
+  action: Exclude<FactoryPrActionKind, "start_thread" | "merge" | "mark_ready">;
   target: FactoryThreadTarget;
   prUrl: string;
   state: FactoryPrState;

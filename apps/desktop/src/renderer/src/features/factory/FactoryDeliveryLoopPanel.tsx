@@ -204,6 +204,7 @@ function CapMeterRow(props: {
 function DeliveryLoopIssueCard(props: {
   issue: FactoryDeliveryLoopIssueInput;
   planned?: FactoryDeliveryLoopPlannedAction;
+  observedAt?: number;
   dryRun: boolean;
   selected: boolean;
   onSelect: (issueId: string) => void;
@@ -238,6 +239,7 @@ function DeliveryLoopIssueCard(props: {
             number={issue.pr.number}
             title={issue.pr.title}
             summary={prSummary}
+            observedAt={props.observedAt}
           />
         ) : null}
       </span>
@@ -293,18 +295,24 @@ function DeliveryLoopIssueCard(props: {
 
 export type FactorySurfaceMode = "board" | "policy" | "delivery_loop";
 
+export type FactoryDeliveryLoopCommandOutcome =
+  | { ok: true; snapshot: FactoryDeliveryLoopSnapshot }
+  | { ok: false; error: string };
+
 export function useFactoryDeliveryLoop(options: {
   command?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   projectKey?: string;
   linearTeamKey?: string;
   refreshNonce: number;
+  refreshOnSync?: boolean;
 }): {
   snapshot?: FactoryDeliveryLoopSnapshot;
   busy: boolean;
   error?: string;
   runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<boolean>;
+  runCommandResult: (cmd: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopCommandOutcome>;
 } {
-  const { command, projectKey, linearTeamKey, refreshNonce } = options;
+  const { command, projectKey, linearTeamKey, refreshNonce, refreshOnSync } = options;
   const [snapshot, setSnapshot] = useState<FactoryDeliveryLoopSnapshot>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -323,6 +331,7 @@ export function useFactoryDeliveryLoop(options: {
       action: "snapshot",
       projectKey: requestedKey,
       ...(linearTeamKey ? { linearTeamKey } : {}),
+      ...(refreshOnSync ? { refresh: true } : {}),
     }).then(
       (result) => {
         if (!active || activeKeyRef.current !== requestedKey) return;
@@ -335,33 +344,51 @@ export function useFactoryDeliveryLoop(options: {
       },
     );
     return () => { active = false; };
-  }, [command, projectKey, linearTeamKey, refreshNonce]);
+  }, [command, projectKey, linearTeamKey, refreshNonce, refreshOnSync]);
 
-  const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
-    if (!command || !projectKey) return false;
+  const runCommandResult = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<FactoryDeliveryLoopCommandOutcome> => {
+    if (!command || !projectKey) return { ok: false, error: "Delivery loop is not available for this project." };
     const requestedKey = projectKey;
     setBusy(true);
     setError(undefined);
     try {
-      const next = await command(cmd);
+      let next = await command(cmd);
+      if (refreshOnSync && cmd.action === "set_trackers" && activeKeyRef.current === requestedKey) {
+        try {
+          next = await command({
+            action: "snapshot",
+            projectKey: requestedKey,
+            ...(linearTeamKey ? { linearTeamKey } : {}),
+            refresh: true,
+          });
+        } catch {
+          // Keep the saved tracker configuration snapshot if read-only refresh fails.
+        }
+      }
       if (activeKeyRef.current === requestedKey) {
         setSnapshot(next);
       }
-      return true;
+      return { ok: true, snapshot: next };
     } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not update delivery loop.";
       if (activeKeyRef.current === requestedKey) {
-        setError(cause instanceof Error ? cause.message : "Could not update delivery loop.");
+        setError(message);
       }
-      return false;
+      return { ok: false, error: message };
     } finally {
       if (activeKeyRef.current === requestedKey) {
         setBusy(false);
       }
     }
-  }, [command, projectKey]);
+  }, [command, linearTeamKey, projectKey, refreshOnSync]);
+
+  const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
+    const result = await runCommandResult(cmd);
+    return result.ok;
+  }, [runCommandResult]);
 
   const matched = snapshot && projectKey && snapshot.projectKey === projectKey ? snapshot : undefined;
-  return { snapshot: matched, busy, error, runCommand };
+  return { snapshot: matched, busy, error, runCommand, runCommandResult };
 }
 
 export function FactoryDeliveryLoopPanel(props: {
@@ -656,6 +683,7 @@ export function FactoryDeliveryLoopPanel(props: {
                       key={item.id}
                       issue={item}
                       planned={plannedByIssueId.get(item.id)}
+                      observedAt={lastTick?.evaluatedAt}
                       dryRun={dryRun}
                       selected={selectedIssue?.id === item.id}
                       onSelect={setSelectedIssueId}
@@ -690,7 +718,7 @@ export function FactoryDeliveryLoopPanel(props: {
                   <tbody>
                     {lastTick.actions.map((row) => {
                       const isDispatch = row.action.startsWith("dispatch_") && !row.deferredByTickCap;
-                      const isHold = row.action === "hold" || row.action === "escalate";
+                      const isHold = row.action === "hold" || row.action === "escalate" || row.action === "cancel_task";
                       const tone = isDispatch ? "dispatch" : isHold ? "hold" : "wait";
                       return (
                         <tr key={row.issueId}>

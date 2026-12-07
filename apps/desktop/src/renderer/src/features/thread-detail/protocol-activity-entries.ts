@@ -19,13 +19,15 @@ import {
  * notice updates its own row: MCP status merges per server, a warning is one
  * row per distinct text, and model routing is one row per turn. Codex reports
  * each automatic approval review as a warning; those share one collapsed row,
- * which takes the warning tone only once a review is not approved.
+ * which takes the warning tone only once a review is not approved. A warning
+ * that the backend also stores carries that stored row, which shows under its
+ * own id, so the transcript's copy replaces it rather than doubling it.
  */
 export type ProtocolActivityNotice =
   | { method: "mcpServer/startupStatus/updated"; params: Record<string, unknown> }
   | { method: "mcpServer/oauthLogin/completed"; params: Record<string, unknown> }
   | { method: "hook/completed"; params: Record<string, unknown> }
-  | { method: "warning"; params: { message?: unknown } }
+  | { method: "warning"; params: { message?: unknown; entry?: unknown } }
   | ModelRoutingNotification;
 
 export interface ProtocolActivityNoticeContext {
@@ -36,6 +38,7 @@ export interface ProtocolActivityNoticeContext {
 
 export type ProtocolActivityTurnEnd = "completed" | "failed" | "cancelled";
 
+const LIVE_ENTRY_ID_PREFIX = "live-";
 const MCP_PROTOCOL_ENTRY_ID = "live-mcp-protocol-status";
 const WARNING_ENTRY_ID_PREFIX = "live-warning-";
 const HOOK_ENTRY_ID_PREFIX = "live-hook-";
@@ -87,6 +90,9 @@ export function applyProtocolActivityNotice(
       return entry ? upsertEntry(entries, entry.id, () => entry) : entries;
     }
     case "warning": {
+      const stored = storedWarningEntry(notice.params.entry);
+      // A later version of the stored row replaces the earlier one.
+      if (stored) return upsertEntry(entries, stored.id, () => stored);
       const message = typeof notice.params.message === "string" ? notice.params.message : "";
       const review = buildAutoReviewActivityDetail(message);
       if (review) {
@@ -121,7 +127,8 @@ export function applyProtocolActivityNotice(
  * Deferred rows are retained by id, so MCP and warning rows, whose live ids
  * do not name a turn, take the turn's id, or the time the row first arrived
  * when the turn is unknown. Otherwise the same warning or MCP row in a later
- * turn would replace this turn's row.
+ * turn would replace this turn's row. A stored warning row keeps its stored
+ * id and turn, so the transcript's copy of it replaces it.
  */
 export function protocolActivityEntriesAtTurnEnd(
   entries: readonly AppServerThreadActivityEntry[],
@@ -135,12 +142,12 @@ export function protocolActivityEntriesAtTurnEnd(
     );
   if (!turn) {
     return kept.map((entry) =>
-      isModelRoutingActivityEntry(entry)
+      isModelRoutingActivityEntry(entry) || isStoredActivityEntry(entry)
         ? entry
         : { ...entry, id: `${entry.id}@${entry.createdAt ?? "unknown-turn"}` }
     );
   }
-  return kept.map((entry) => ({
+  return kept.map((entry) => isStoredActivityEntry(entry) ? entry : ({
     ...entry,
     id: isModelRoutingActivityEntry(entry) ? entry.id : `${entry.id}@${turn.id}`,
     turn,
@@ -158,15 +165,34 @@ export function isAutoReviewActivityEntry(entry: AppServerThreadEntry): boolean 
 }
 
 export function isHookActivityEntry(entry: AppServerThreadEntry): boolean {
-  return entry.type === "activity" && entry.id.startsWith(HOOK_ENTRY_ID_PREFIX);
+  return entry.type === "activity" && (entry.hookPrompt === true || entry.id.startsWith(HOOK_ENTRY_ID_PREFIX));
 }
 
 function isWarningActivityEntry(entry: AppServerThreadActivityEntry): boolean {
   return (
-    entry.id.startsWith(WARNING_ENTRY_ID_PREFIX)
+    isStoredActivityEntry(entry)
+    || entry.id.startsWith(WARNING_ENTRY_ID_PREFIX)
     || entry.id.startsWith(HOOK_ENTRY_ID_PREFIX)
     || entry.id === AUTO_REVIEW_ENTRY_ID
   );
+}
+
+/** Every row built here has a `live-` id; any other came from a stored warning. */
+function isStoredActivityEntry(entry: AppServerThreadActivityEntry): boolean {
+  return !entry.id.startsWith(LIVE_ENTRY_ID_PREFIX);
+}
+
+function storedWarningEntry(value: unknown): AppServerThreadActivityEntry | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const entry = value as Partial<AppServerThreadActivityEntry>;
+  return entry.type === "activity"
+    && typeof entry.id === "string"
+    && entry.id !== ""
+    && !entry.id.startsWith(LIVE_ENTRY_ID_PREFIX)
+    && typeof entry.summary === "string"
+    && Array.isArray(entry.details)
+    ? entry as AppServerThreadActivityEntry
+    : undefined;
 }
 
 /** Replaces the row with `id` in place, or appends it, so rows keep arrival order. */
@@ -221,7 +247,7 @@ function mergeMcpProtocolActivityEntry(
   }
 
   return buildMcpProtocolActivityEntry(
-    mergeActivityDetails(current.details, next.details),
+    mergeActivityDetails(current.details, next.details, { allowStatusRegression: true }),
     current.createdAt ?? next.createdAt ?? Date.now(),
   );
 }

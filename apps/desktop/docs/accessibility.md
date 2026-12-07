@@ -97,6 +97,16 @@ Things to know when extending the audit:
   entrance that starts at `opacity: 0` to be settled by a `reduce` rule
   later in the file, unless its keyframes keep their motion frames under
   `no-preference`, which makes them a fade by design.
+- **A control's visible text is its text nodes joined with nothing between.**
+  `label-content-name-mismatch` (WCAG 2.5.3, Label in Name) requires that
+  visible text, `aria-hidden` digits included, to appear as a run of whole
+  words in the accessible name. Adjacent spans with no whitespace between
+  them read as one word: the Updated lens's section headers read "Pinned1"
+  until `{" "}` went between their pieces. Whitespace-only text renders
+  nothing inside a flex or grid container. Open the `aria-label` with that
+  run, then spell out what it means. `pinned-group.test.tsx` and the
+  Directories header case in `sidebar.test.tsx` hold the oracle; the
+  `updated-pinned-group` and `directories-header-counts` blocks gate it.
 - **Keep runner state out of the audit.** A fixture with PRs reads a token
   from the runner's `gh`: at once when its thread is selected, and on the
   status poller's 15s ticks. Launch it with the forges off

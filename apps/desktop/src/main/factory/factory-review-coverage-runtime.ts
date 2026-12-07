@@ -29,12 +29,14 @@ import {
   type DecisionSettingsReader,
 } from "../openai-decisions/decision-provider-targets";
 import { postOpenAIDecision } from "../openai-decisions/openai-decisions-client";
+import type { OpenAIDecisionsUsageRecorder } from "../openai-decisions/openai-decisions-service";
 import {
   buildSystemOneDecisionRequest,
   postSystemOneDecision,
   type RegisteredDecisionAnswer,
 } from "../openai-decisions/system-one-decisions";
 import type { FactoryReviewCoverageVerdictRow } from "../storage/factory-admission-storage";
+import type { OpenAIDecisionCaller } from "../storage/openai-decision-store";
 import {
   buildReviewCoverageInterdiffExcerpt,
   readReviewCoverageDelta,
@@ -89,7 +91,7 @@ export interface ReviewCoverageVerdictStore {
 export interface FactoryReviewCoverageRuntimePorts {
   /** Settings → Factory: "Require review strictly on the exact final commit". */
   operatorRequiresExactHead: () => boolean;
-  /** The default branch's `.pwragent/factory.toml` `[review] coverage` and always-human globs. */
+  /** The default branch's `.pwragent/FACTORY.md` `review.coverage` and always-human globs. */
   readRepositoryPolicy?: (projectDir: string) => Promise<{
     coverage?: FactoryReviewCoverageMode;
     alwaysHuman: readonly string[];
@@ -137,12 +139,28 @@ export interface ReviewCoverageRequest {
   waitUntil?: number;
   /** Wait for the model's answer however long it takes. */
   waitForModel?: boolean;
+  /** Fleet reads may join existing work, but never start a model job or persist a verdict. */
+  readOnly?: boolean;
   /**
    * Called once when a Decision Model answer this read did not wait for
    * lands, so a caller can re-evaluate instead of blocking on the model.
    */
   onSettled?: () => void;
+  /**
+   * Optional deduplication key for `onSettled` on an in-flight model job.
+   * Repeated reads with the same key attach at most one listener per job.
+   */
+  onSettledKey?: string;
 }
+
+export interface FactoryReviewCoverageEvaluationRequest extends Omit<ReviewCoverageRequest, "turnCursor"> {
+  /** Optional registered project key used to resolve `projectDir` when omitted. */
+  projectKey?: string;
+}
+
+export type EvaluateFactoryReviewCoverage = (
+  request: FactoryReviewCoverageEvaluationRequest,
+) => Promise<FactoryReviewCoverageSummary>;
 
 /**
  * The review whose coverage counts: the newest settled (handled, no open
@@ -208,6 +226,7 @@ export class FactoryReviewCoverageRuntime {
    */
   private readonly latestInScope = new Map<string, ModelVerdict>();
   private readonly inFlight = new Map<string, Promise<ModelVerdict>>();
+  private readonly inFlightNotifiers = new Map<string, Set<string>>();
   private readonly policies = new Map<string, {
     at: number;
     value: Promise<{ coverage?: FactoryReviewCoverageMode; alwaysHuman: readonly string[] }>;
@@ -225,6 +244,10 @@ export class FactoryReviewCoverageRuntime {
 
   private now(): number {
     return this.ports.now?.() ?? Date.now();
+  }
+
+  invalidatePolicy(projectDir: string): void {
+    this.policies.delete(projectDir);
   }
 
   private async policy(projectDir: string | undefined) {
@@ -325,18 +348,55 @@ export class FactoryReviewCoverageRuntime {
     }
 
     let job = this.inFlight.get(cacheKey);
+    if (!job && request.readOnly) {
+      if (previous) return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
+      return summary("needs_review", "decision_model_pending", "Review coverage needs evaluation", "pending");
+    }
     if (!job) {
       job = this.judge(request, anchor, result.files, result.logicLines, delta, policy.alwaysHuman, cacheKey, scopeKey)
-        .finally(() => this.inFlight.delete(cacheKey));
+        .finally(() => {
+          this.inFlight.delete(cacheKey);
+          this.inFlightNotifiers.delete(cacheKey);
+        });
       this.inFlight.set(cacheKey, job);
     }
-    const notifyWhenSettled = () => {
+    const notifyWhenSettled = (servedPrevious?: ModelVerdict) => {
       const onSettled = request.onSettled;
-      if (onSettled) void job.then(() => onSettled(), () => onSettled());
+      if (!onSettled) return;
+      const listenerKey = request.onSettledKey;
+      if (listenerKey !== undefined) {
+        let keys = this.inFlightNotifiers.get(cacheKey);
+        if (keys?.has(listenerKey)) return;
+        if (!keys) {
+          keys = new Set();
+          this.inFlightNotifiers.set(cacheKey, keys);
+        }
+        keys.add(listenerKey);
+      }
+      const fire = (settled?: ModelVerdict) => {
+        if (
+          servedPrevious
+          && settled
+          && (settled.retryAt !== undefined
+            || (settled.verdict === servedPrevious.verdict
+              && settled.reasonCode === servedPrevious.reasonCode
+              && settled.reason === servedPrevious.reason))
+        ) {
+          return;
+        }
+        try {
+          onSettled();
+        } catch (error) {
+          this.ports.log?.("review coverage settled listener failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      };
+      void job.then((settled) => fire(settled), () => fire());
     };
     // Same code, newer turns: keep serving the last answer while re-asking.
     if (previous && !request.waitForModel) {
-      notifyWhenSettled();
+      notifyWhenSettled(previous);
       return summary(previous.verdict, previous.reasonCode, previous.reason, "decision_model");
     }
     const waitMs = request.waitForModel
@@ -347,12 +407,14 @@ export class FactoryReviewCoverageRuntime {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const answered = waitMs === undefined
       ? await job
-      : await Promise.race([
-        job,
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), waitMs);
-        }),
-      ]).finally(() => clearTimeout(timer));
+      : waitMs === 0
+        ? await Promise.race([job, Promise.resolve(undefined)])
+        : await Promise.race([
+          job,
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => resolve(undefined), waitMs);
+          }),
+        ]).finally(() => clearTimeout(timer));
     if (!answered) {
       notifyWhenSettled();
       return summary("needs_review", "decision_model_pending", "Checking whether the review covers the new head", "pending");
@@ -591,6 +653,13 @@ export function readReviewCoverageAnswers(answers: readonly unknown[]): ReviewCo
   return out;
 }
 
+/** System caller identity for Factory's internal Decision Model usage lines. */
+export const FACTORY_DECISIONS_USAGE_CALLER: OpenAIDecisionCaller = {
+  backend: "system",
+  threadId: "Factory",
+};
+export const FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID = "system:factory-review-coverage";
+
 /**
  * The configured Decision Model for coverage questions: the operator's
  * active model first, then other credentialed providers. Never a heuristic:
@@ -599,6 +668,7 @@ export function readReviewCoverageAnswers(answers: readonly unknown[]): ReviewCo
 export async function resolveReviewCoverageDecisionPort(options: {
   settings: DecisionSettingsReader;
   fetchImpl?: typeof globalThis.fetch;
+  recordUsage?: OpenAIDecisionsUsageRecorder;
 }): Promise<ReviewCoverageDecisionPort | undefined> {
   const questions = questionsForProviders();
   const prefix = `${FACTORY_REVIEW_COVERAGE_DECISION_V1.instructions}`;
@@ -650,6 +720,13 @@ export async function resolveReviewCoverageDecisionPort(options: {
           signal,
           timeoutMs: MODEL_TIMEOUT_MS,
           maxRetries: 0,
+        });
+        options.recordUsage?.({
+          caller: FACTORY_DECISIONS_USAGE_CALLER,
+          decisionId: FACTORY_REVIEW_COVERAGE_USAGE_DECISION_ID,
+          version: FACTORY_REVIEW_COVERAGE_DECISION_V1.version,
+          apiKey,
+          attempts: result.attempts,
         });
         if (!result.ok) throw new Error(`OpenAI Decisions failed (${result.code}).`);
         const answers = result.body.answers;

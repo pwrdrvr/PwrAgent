@@ -15,6 +15,7 @@ export function buildTokenMiserToolDefinitions(
   store?: TokenMiserStore,
   focused?: TokenMiserFocusedSummaries,
   capture?: BoundedCommandCapture,
+  options?: { directDelivery?: boolean },
 ): AgentToolDefinition[] {
   if (!store) {
     return boundedCommandTools(capture);
@@ -59,6 +60,7 @@ export function buildTokenMiserToolDefinitions(
                 matchCount: result.matches.length,
               },
               visibleText: JSON.stringify(result, null, 2),
+              directDelivery: options?.directDelivery,
             })
           : notFound();
       },
@@ -96,7 +98,9 @@ export function buildTokenMiserToolDefinitions(
             byteOffset: offset,
           });
           return page ? await retrievalSuccess({ store, context, objectId,
-            structuredContent: page, visibleText: JSON.stringify(page) }) : notFound();
+            structuredContent: page, visibleText: JSON.stringify(page),
+            directDelivery: options?.directDelivery,
+          }) : notFound();
         }
         const result = await store.readLines({
           objectId,
@@ -117,6 +121,7 @@ export function buildTokenMiserToolDefinitions(
                 totalLines: result.totalLines,
               },
               visibleText: result.text,
+              directDelivery: options?.directDelivery,
             })
           : notFound();
       },
@@ -182,6 +187,7 @@ export function buildTokenMiserToolDefinitions(
                 truncated: result.truncated,
               },
               visibleText: JSON.stringify(result, null, 2),
+              directDelivery: options?.directDelivery,
             })
           : notFound();
       },
@@ -220,11 +226,12 @@ export function buildTokenMiserToolDefinitions(
                 totalLines: result.totalLines,
               },
               visibleText: result.text,
+              directDelivery: options?.directDelivery,
             })
           : notFound();
       },
     },
-    ...buildFocusedTokenMiserTools(store, focused),
+    ...buildFocusedTokenMiserTools(store, focused, options),
   ];
 }
 

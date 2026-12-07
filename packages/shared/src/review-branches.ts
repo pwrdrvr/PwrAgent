@@ -136,12 +136,27 @@ export function buildReviewBranchOptions(params: {
 
   // A PR target is more specific than Git's conventional-base heuristic. In
   // particular, it prevents stacked PR reviews from re-reviewing their parent
-  // branch's commits as though they were changes against main.
-  pushInferredBaseBranch(
+  // branch's commits as though they were changes against main. When Git
+  // already resolved the remote-qualified ref matching that PR target (e.g.
+  // `upstream/main` for a PR into `main`), keep that remote qualifier ahead
+  // of `origin/main`.
+  const prBaseBranch =
     pullRequestForCurrentBranch?.baseRefName
-    ?? soleOpenPullRequest?.baseRefName,
-  );
-  pushInferredBaseBranch(params.thread?.gitWorkingState?.baseBranch);
+    ?? soleOpenPullRequest?.baseRefName;
+  const inferredBaseBranch = params.thread?.gitWorkingState?.baseBranch?.trim();
+  const trimmedPrBase = prBaseBranch?.trim();
+  const inferredRemotePrefix =
+    trimmedPrBase && inferredBaseBranch && inferredBaseBranch.endsWith(`/${trimmedPrBase}`)
+      ? inferredBaseBranch.slice(0, inferredBaseBranch.length - trimmedPrBase.length - 1)
+      : undefined;
+  if (
+    inferredRemotePrefix
+    && !/(?:^|\/)(?:release|releases|stable|support|maintenance)$/.test(inferredRemotePrefix)
+  ) {
+    pushInferredBaseBranch(inferredBaseBranch);
+  }
+  pushInferredBaseBranch(prBaseBranch);
+  pushInferredBaseBranch(inferredBaseBranch);
   pushDirectoryDefault();
   for (const branch of REVIEW_PREFERRED_BASE_BRANCHES) {
     pushPreferredDefault(branch);

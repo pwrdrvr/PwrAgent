@@ -55,6 +55,8 @@ export function ExperimentalSettings(props: {
     ?? { value: false, source: "default" as const };
   const researchEnabled = props.snapshot.experimental.researchEnabled
     ?? { value: false, source: "default" as const };
+  const fileOutlineEnabled = props.snapshot.experimental.fileOutlineEnabled
+    ?? { value: false, source: "default" as const };
   const resourceCheckoutsEnabled = props.snapshot.experimental.resourceCheckoutsEnabled
     ?? { value: false, source: "default" as const };
   const tokenMiserLegacy = useTokenMiserLegacyState(props.snapshot);
@@ -95,6 +97,21 @@ export function ExperimentalSettings(props: {
             help="Applies to new Codex threads. Each thread keeps the tool transport it started with."
             source={sourceBadge(codexAgentToolsMcp)}
             onChange={props.onCodexAgentToolsMcpChange}
+          />
+        </div>
+      </SettingsSection>
+
+      <SettingsSection title="Source file outlines" eyebrow="Experimental">
+        <div className="settings-fields">
+          <ToggleField
+            checked={fileOutlineEnabled.value}
+            disabled={props.saving}
+            label="Enable file outlines"
+            help="Give new threads a tool to find symbols and line ranges in JavaScript, TypeScript, Python, Go, and Rust files."
+            source={sourceBadge(fileOutlineEnabled)}
+            onChange={async (enabled) => {
+              await props.onWriteConfig({ experimental: { fileOutlineEnabled: enabled } });
+            }}
           />
         </div>
       </SettingsSection>

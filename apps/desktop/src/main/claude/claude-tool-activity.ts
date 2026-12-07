@@ -1,11 +1,19 @@
 import path from "node:path";
+import type { ArtifactInput, ArtifactOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import type {
   AppServerThreadActivityDetail,
   AppServerThreadActivityEntry,
+  AppServerThreadArtifactDetail,
   AppServerThreadFileDiff,
   AppServerThreadImagePart,
   AppServerThreadPlanStep,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  extractCodeArtifactUuid,
+  formatArtifactVersion,
+  httpsArtifactUrl,
+  normalizeArtifactId,
+} from "@pwragent/shared/thread-artifacts";
 import { formatToolIdentifier, formatToolInvocation } from "../../shared/tool-activity";
 import { renderUnifiedFileDiff, unifiedDiffFileName } from "../../shared/unified-file-diff";
 
@@ -19,20 +27,110 @@ function stringField(input: Record<string, unknown>, key: string): string | unde
   return typeof value === "string" && value.trim() ? value : undefined;
 }
 
+function stringOrNumberField(input: Record<string, unknown>, key: string): string | undefined {
+  const value = input[key];
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
 function inPath(input: Record<string, unknown>): string {
   const target = stringField(input, "path");
   return target ? ` in ${path.basename(target)}` : "";
 }
 
-/** An https link the row may open. A link carrying credentials is not one. */
-function httpsUrl(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password ? value : undefined;
-  } catch {
-    return undefined;
+function htmlFileBasename(filePath: string | undefined): string | undefined {
+  if (!filePath || !/\.html$/iu.test(filePath)) return undefined;
+  return path.basename(filePath);
+}
+
+function stripHtmlExtension(filename: string): string {
+  return filename.replace(/(?:\.dc)?\.html$/iu, "").trim();
+}
+
+function normalizeForTitleMatch(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/gu, " ").trim();
+}
+
+/**
+ * Page a publish changed, for its meta line, work row and link: only when the
+ * publish sent exactly one `.html` file (`file_path` or a `files` key) other
+ * than the artifact's own page. `file` is the file's basename; `name` drops
+ * `.html` or `.dc.html`, and is absent when it only repeats the title.
+ */
+function publishedArtifactPage(
+  input: Record<string, unknown> | undefined,
+  title: string | undefined,
+): { name?: string; file: string } | undefined {
+  if (!input) return undefined;
+  const htmlFromFiles: string[] = [];
+  const files = input.files;
+  if (Array.isArray(files)) {
+    for (const entry of files) {
+      if (typeof entry === "string" && /\.html$/iu.test(entry)) {
+        htmlFromFiles.push(entry);
+      }
+    }
+  } else if (files && typeof files === "object") {
+    for (const key of Object.keys(files as Record<string, unknown>)) {
+      if (/\.html$/iu.test(key)) {
+        htmlFromFiles.push(key);
+      }
+    }
   }
+  const filePath = stringField(input, "file_path");
+  const hasFilesMap = htmlFromFiles.length > 0 || (files !== undefined && typeof files === "object");
+  const rawCandidates = [...htmlFromFiles];
+  if (filePath && /\.html$/iu.test(filePath)) {
+    // A lone plain `.html` `file_path` without `files` and without `.dc.html`
+    // is a single-page artifact's own page, not a sub-page.
+    if (hasFilesMap || /\.dc\.html$/iu.test(filePath)) {
+      rawCandidates.push(filePath);
+    }
+  }
+  if (rawCandidates.length === 0) return undefined;
+  const normalizedTitle = title ? normalizeForTitleMatch(title) : undefined;
+  const seen = new Set<string>();
+  const pages: { name: string; file: string }[] = [];
+  const titled: { file: string }[] = [];
+  for (const candidate of rawCandidates) {
+    const file = path.basename(candidate);
+    const stripped = stripHtmlExtension(file);
+    if (!stripped) continue;
+    const norm = normalizeForTitleMatch(stripped);
+    if (!norm || norm === "index" || seen.has(norm)) continue;
+    seen.add(norm);
+    // A page named like the artifact is still the page to link to.
+    if (normalizedTitle && norm === normalizedTitle) {
+      titled.push({ file });
+    } else {
+      pages.push({ name: stripped, file });
+    }
+  }
+  if (pages.length === 1) return pages[0];
+  return pages.length === 0 && titled.length === 1 ? titled[0] : undefined;
+}
+
+/**
+ * A design canvas opens on its entry page, so a link to the page a publish
+ * changed needs the canvas's `#page-<name>` fragment: the page's file name
+ * without `.html` or `.dc.html`, every other character as `-`. A canvas page
+ * is a `.dc.html` file, or any `.html` file published with the canvas's page
+ * list (`compat.json`). Other artifacts keep their link, since a fragment
+ * there is the page's own.
+ */
+function artifactPageUrl(
+  url: string,
+  page: { file: string } | undefined,
+  input: Record<string, unknown> | undefined,
+): string {
+  if (!page) return url;
+  const pageList = path.basename(stringField(input ?? {}, "file_path") ?? "") === "compat.json";
+  if (!pageList && !/\.dc\.html$/iu.test(page.file)) return url;
+  const slug = page.file.replace(/(?:\.dc)?\.html$/iu, "").replace(/[^A-Za-z0-9]/gu, "-");
+  if (!/[A-Za-z0-9]/u.test(slug)) return url;
+  const hash = url.indexOf("#");
+  return `${hash < 0 ? url : url.slice(0, hash)}#page-${slug}`;
 }
 
 /**
@@ -45,19 +143,45 @@ export const CLAUDE_ARTIFACT_TOOLS: ReadonlySet<string> = new Set([
 
 type ArtifactRow = { kind: "read" | "write"; label: string };
 
-/** `Artifact` actions, as the bundled Claude Code 2.1.303 names them. */
-const ARTIFACT_ACTIONS: Record<string, ArtifactRow> = {
+type SdkArtifactAction = NonNullable<ArtifactInput["action"]>;
+/** Live Claude Code artifact actions not yet named by the SDK's `ArtifactInput`. */
+type ExtraArtifactAction =
+  | "open"
+  | "quickstart"
+  | "describe_type"
+  | "list_files"
+  | "read_file"
+  | "comments"
+  | "reply"
+  | "resolve"
+  | "read_page_data"
+  | "read_db"
+  | "write_db"
+  | "verify"
+  | "preview"
+  | "delete"
+  | "share";
+type KnownArtifactAction = SdkArtifactAction | ExtraArtifactAction;
+
+/** `Artifact` actions keyed by `ArtifactInput["action"]` plus live-only actions. */
+const ARTIFACT_ACTIONS: Record<Exclude<KnownArtifactAction, "publish">, ArtifactRow> = {
   list: { kind: "read", label: "Listed artifacts" },
   read: { kind: "read", label: "Read an artifact" },
   list_types: { kind: "read", label: "Listed artifact types" },
+  watch: { kind: "read", label: "Watched an artifact" },
+  unwatch: { kind: "read", label: "Unwatched an artifact" },
+  status: { kind: "read", label: "Checked artifact watches" },
+  upload_asset: { kind: "write", label: "Uploaded a file to an artifact" },
+  list_assets: { kind: "read", label: "Listed an artifact's files" },
+  read_asset: { kind: "read", label: "Read an artifact's file" },
+  delete_asset: { kind: "write", label: "Deleted a file from an artifact" },
+  pin: { kind: "write", label: "Pinned an artifact" },
+  unpin: { kind: "write", label: "Unpinned an artifact" },
+  open: { kind: "read", label: "Opened an artifact" },
   quickstart: { kind: "read", label: "Read how to start an artifact" },
   describe_type: { kind: "read", label: "Read an artifact type" },
   list_files: { kind: "read", label: "Listed an artifact's files" },
   read_file: { kind: "read", label: "Read an artifact's file" },
-  list_assets: { kind: "read", label: "Listed an artifact's files" },
-  read_asset: { kind: "read", label: "Read an artifact's file" },
-  upload_asset: { kind: "write", label: "Uploaded a file to an artifact" },
-  delete_asset: { kind: "write", label: "Deleted a file from an artifact" },
   comments: { kind: "read", label: "Read artifact comments" },
   reply: { kind: "write", label: "Replied to an artifact comment" },
   resolve: { kind: "write", label: "Resolved an artifact comment" },
@@ -67,8 +191,6 @@ const ARTIFACT_ACTIONS: Record<string, ArtifactRow> = {
   verify: { kind: "read", label: "Checked an artifact" },
   preview: { kind: "read", label: "Previewed an artifact" },
   delete: { kind: "write", label: "Deleted an artifact" },
-  pin: { kind: "write", label: "Pinned an artifact" },
-  unpin: { kind: "write", label: "Unpinned an artifact" },
   share: { kind: "write", label: "Changed who can see an artifact" },
 };
 
@@ -90,34 +212,123 @@ export function claudeArtifactAction(name: string, input: Record<string, unknown
 /**
  * An artifact call's row. A deleted artifact's link no longer opens, so it
  * gets none. No row takes the source file as its path: publishing does not
- * change the file.
+ * change the file. Non-HTML basenames such as `compat.json` are never titles.
  */
 function claudeArtifactDetail(params: {
   id: string; name: string; input: Record<string, unknown>; status: ActivityStatus;
 }): AppServerThreadActivityDetail | undefined {
   const { id, name, input, status } = params;
   const action = claudeArtifactAction(name, input);
-  const url = action === "delete" ? undefined : httpsUrl(input.url);
+  const url = action === "delete" ? undefined : httpsArtifactUrl(input.url);
   if (action === "publish") {
-    const file = stringField(input, "file_path");
-    const title = stringField(input, "title") ?? (file ? path.basename(file) : undefined);
+    const title = stringField(input, "title") ?? htmlFileBasename(stringField(input, "file_path"));
     return { id, kind: "write", label: title ? `Published ${title}` : "Published an artifact", ...(url ? { url } : {}), status };
   }
-  const row = ARTIFACT_ACTIONS[action];
+  const row = (ARTIFACT_ACTIONS as Record<string, ArtifactRow | undefined>)[action];
   return row ? { id, kind: row.kind, label: row.label, ...(url ? { url } : {}), status } : undefined;
 }
 
 function resultRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+type SdkPublishOutput = Extract<ArtifactOutput, { url: string; path: string }>;
+type SdkReadOutput = Extract<ArtifactOutput, { read: unknown }>;
+type SdkPinOutput = Extract<ArtifactOutput, { pin: unknown }>;
+type SdkWatchOutput = Extract<ArtifactOutput, { watch: unknown }>;
+type SdkUnwatchOutput = Extract<ArtifactOutput, { unwatch: unknown }>;
+type SdkStatusOutput = Extract<ArtifactOutput, { watches: unknown }>;
+type SdkAssetUploadOutput = Extract<ArtifactOutput, { asset_upload: unknown }>;
+type SdkAssetUploadsOutput = Extract<ArtifactOutput, { asset_uploads: unknown }>;
+type SdkAssetDeleteOutput = Extract<ArtifactOutput, { asset_delete: unknown }>;
+
+function isPublishOutput(record: Record<string, unknown>): record is SdkPublishOutput & Record<string, unknown> {
+  return typeof record.url === "string" && !("read" in record) && !("pin" in record)
+    && !("watch" in record) && !("unwatch" in record) && !("artifact_delete" in record);
+}
+
+function isReadOutput(record: Record<string, unknown>): record is SdkReadOutput & Record<string, unknown> {
+  return Boolean(resultRecord(record.read));
+}
+
+function artifactOpenPage(result: unknown): { url: string; title?: string; id?: string } | undefined {
+  const record = resultRecord(result);
+  if (!record) return undefined;
+  const page = resultRecord(record.open) ?? record;
+  const url = httpsArtifactUrl(page.url);
+  if (!url) return undefined;
+  const id = normalizeArtifactId(stringField(page, "artifact_id") ?? stringField(record, "artifact_id"))
+    ?? extractCodeArtifactUuid(url);
+  return { url, title: stringField(page, "title"), ...(id ? { id } : {}) };
+}
+
+function artifactDeletedTarget(result: unknown): { url?: string; title?: string; id?: string } | undefined {
+  const record = resultRecord(result);
+  if (!record) return undefined;
+  const del = resultRecord(record.artifact_delete) ?? record;
+  if (del.deleted !== true) return undefined;
+  const url = httpsArtifactUrl(del.url) ?? httpsArtifactUrl(record.url);
+  const id = normalizeArtifactId(stringField(del, "artifact_id") ?? stringField(record, "artifact_id"))
+    ?? extractCodeArtifactUuid(url);
+  return { ...(url ? { url } : {}), ...(id ? { id } : {}), ...(stringField(del, "title") ? { title: stringField(del, "title") } : {}) };
+}
+
+const ARTIFACT_TOUCH_ACTIONS = new Set([
+  "upload_asset", "delete_asset", "pin", "unpin", "watch", "unwatch", "status",
+  "comments", "reply", "resolve", "read_db", "write_db", "data",
+]);
+
+function artifactTouchedTarget(
+  action: string,
+  result: unknown,
+): { url: string; id?: string; title?: string } | undefined {
+  if (!ARTIFACT_TOUCH_ACTIONS.has(action)) return undefined;
+  const record = resultRecord(result);
+  if (!record) return undefined;
+  let rawUrl: unknown;
+  let title: string | undefined;
+  if (action === "upload_asset") {
+    const single = record as Partial<SdkAssetUploadOutput>;
+    const batch = record as Partial<SdkAssetUploadsOutput>;
+    rawUrl = resultRecord(single.written)?.url ?? resultRecord(batch.asset_uploads)?.url;
+  } else if (action === "delete_asset") {
+    const del = record as Partial<SdkAssetDeleteOutput>;
+    rawUrl = resultRecord(del.written)?.url;
+  } else if (action === "pin" || action === "unpin") {
+    const pin = resultRecord((record as Partial<SdkPinOutput>).pin);
+    rawUrl = pin?.url;
+    title = pin ? stringField(pin, "title") : undefined;
+  } else if (action === "watch") {
+    rawUrl = resultRecord((record as Partial<SdkWatchOutput>).watch)?.url;
+  } else if (action === "unwatch") {
+    rawUrl = resultRecord((record as Partial<SdkUnwatchOutput>).unwatch)?.url;
+  } else if (action === "status") {
+    rawUrl = (record as Partial<SdkStatusOutput>).filter_url;
+  } else {
+    rawUrl = resultRecord(record.written)?.url ?? record.url;
+  }
+  const url = httpsArtifactUrl(rawUrl);
+  if (!url) return undefined;
+  const id = normalizeArtifactId(stringField(record, "artifact_id")) ?? extractCodeArtifactUuid(url);
+  return { url, ...(id ? { id } : {}), ...(title ? { title } : {}) };
 }
 
 /** The page a publish or read result names. */
 function artifactPage(action: string, result: unknown): { url: string; title?: string } | undefined {
-  if (action !== "publish" && action !== "read") return undefined;
   const record = resultRecord(result);
-  const page = resultRecord(action === "read" ? record?.read : record);
-  const url = httpsUrl(page?.url);
-  return page && url ? { url, title: stringField(page, "title") } : undefined;
+  if (!record) return undefined;
+  if (action === "publish" && isPublishOutput(record)) {
+    const url = httpsArtifactUrl(record.url);
+    return url ? { url, title: stringField(record, "title") } : undefined;
+  }
+  if (action === "read" && isReadOutput(record)) {
+    const page = resultRecord(record.read);
+    const url = httpsArtifactUrl(page?.url);
+    return page && url ? { url, title: stringField(page, "title") } : undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -133,28 +344,122 @@ const ARTIFACT_OPERATOR_OUTPUT = new Set([
 /**
  * Whether a successful artifact call's row shows the result text: when the
  * text is for the operator, or when the result does not confirm what the
- * row says. A publish or read with no readable page keeps the text that
+ * row says. A publish, read or open with no readable page keeps the text that
  * names it, and a delete keeps it unless the result says it deleted.
  */
 export function claudeArtifactShowsOutput(action: string, result: unknown): boolean {
   if (ARTIFACT_OPERATOR_OUTPUT.has(action)) return true;
   if (action === "publish" || action === "read") return !artifactPage(action, result);
-  if (action === "delete") return resultRecord(resultRecord(result)?.artifact_delete)?.deleted !== true;
+  if (action === "open") return !artifactOpenPage(result);
+  if (action === "delete") return !artifactDeletedTarget(result);
   return false;
 }
 
 /**
- * The row of an artifact call Claude Code answered. A publish, including one
- * that creates an artifact from a type, names the page and links to it. A
- * read names the page it read.
+ * The row of an artifact call Claude Code answered, including structured
+ * `artifact` metadata parsed against `ArtifactOutput` for the turn-end card,
+ * Details › Changes › Artifacts, and rich work-row formatting.
  */
 export function claudeArtifactResult(
-  detail: AppServerThreadActivityDetail, action: string, result: unknown,
+  detail: AppServerThreadActivityDetail,
+  action: string,
+  result: unknown,
+  input?: Record<string, unknown>,
 ): AppServerThreadActivityDetail | undefined {
-  const page = artifactPage(action, result);
-  if (!page) return undefined;
-  const verb = action === "read" ? "Read" : "Published";
-  return { ...detail, url: page.url, ...(page.title ? { label: `${verb} ${page.title}` } : {}) };
+  const record = resultRecord(result);
+  if (!record) return undefined;
+
+  if (action === "publish" && isPublishOutput(record)) {
+    const url = httpsArtifactUrl(record.url);
+    if (!url) return undefined;
+    const unchanged = record.unchanged === true;
+    const updated = !unchanged && record.updated === true;
+    const change: AppServerThreadArtifactDetail["change"] =
+      unchanged ? "unchanged" : updated ? "updated" : "created";
+    const id = normalizeArtifactId(stringField(record, "artifact_id")) ?? extractCodeArtifactUuid(url);
+    const version = formatArtifactVersion(stringOrNumberField(record, "version"));
+    const title = stringField(record, "title")
+      ?? (input ? stringField(input, "title") ?? htmlFileBasename(stringField(input, "file_path")) : undefined);
+    const page = publishedArtifactPage(input, title);
+    const pageName = page?.name;
+    const pageUrl = artifactPageUrl(url, page, input);
+    const artifact: AppServerThreadArtifactDetail = {
+      ...(id ? { id } : {}),
+      url: pageUrl,
+      ...(title ? { title } : {}),
+      ...(version ? { version } : {}),
+      change,
+      ...(pageName ? { pageName } : {}),
+    };
+    let label: string;
+    if (unchanged) {
+      label = title ? `Published ${title} · no changes` : "Published an artifact · no changes";
+    } else if (updated) {
+      const base = title ? `Updated ${title}` : "Updated an artifact";
+      label = [base, version, pageName].filter(Boolean).join(" · ");
+    } else if (title) {
+      label = [`Published ${title}`, pageName].filter(Boolean).join(" · ");
+    } else {
+      label = detail.label;
+    }
+    return { ...detail, url: pageUrl, label, artifact };
+  }
+
+  if (action === "read" && isReadOutput(record)) {
+    const page = resultRecord(record.read);
+    const url = httpsArtifactUrl(page?.url);
+    if (!page || !url) return undefined;
+    const id = normalizeArtifactId(stringField(record, "artifact_id") ?? stringField(page, "artifact_id"))
+      ?? extractCodeArtifactUuid(url);
+    const title = stringField(page, "title") ?? (input ? stringField(input, "title") : undefined);
+    const artifact: AppServerThreadArtifactDetail = {
+      ...(id ? { id } : {}),
+      url,
+      ...(title ? { title } : {}),
+      change: "read",
+    };
+    return { ...detail, url, ...(title ? { label: `Read ${title}` } : {}), artifact };
+  }
+
+  if (action === "open") {
+    const page = artifactOpenPage(record);
+    if (!page) return undefined;
+    const title = page.title ?? (input ? stringField(input, "title") : undefined);
+    const artifact: AppServerThreadArtifactDetail = {
+      ...(page.id ? { id: page.id } : {}),
+      url: page.url,
+      ...(title ? { title } : {}),
+      change: "opened",
+    };
+    return { ...detail, url: page.url, label: title ? `Opened ${title}` : "Opened an artifact", artifact };
+  }
+
+  if (action === "delete") {
+    const deleted = artifactDeletedTarget(record);
+    if (!deleted || (!deleted.url && !deleted.id)) return undefined;
+    const title = deleted.title ?? (input ? stringField(input, "title") : undefined);
+    const artifact: AppServerThreadArtifactDetail = {
+      ...(deleted.id ? { id: deleted.id } : {}),
+      url: deleted.url ?? "",
+      ...(title ? { title } : {}),
+      change: "deleted",
+    };
+    const { url: _droppedUrl, ...withoutUrl } = detail;
+    return { ...withoutUrl, label: title ? `Deleted ${title}` : "Deleted an artifact", artifact };
+  }
+
+  const touched = artifactTouchedTarget(action, record);
+  if (touched) {
+    const artifact: AppServerThreadArtifactDetail = {
+      ...(touched.id ? { id: touched.id } : {}),
+      url: touched.url,
+      ...(touched.title ? { title: touched.title } : {}),
+      change: "touched",
+    };
+    return { ...detail, artifact };
+  }
+
+  return undefined;
 }
 
 /**

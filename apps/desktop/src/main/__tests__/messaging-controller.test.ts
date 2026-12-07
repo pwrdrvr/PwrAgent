@@ -659,6 +659,88 @@ describe("MessagingController", () => {
     });
   });
 
+  it.each(["allowed", "reply-revoked", "full-access-revoked", "resume-disabled"] as const)(
+    "rechecks a bound Full Access reply after asynchronous policy resolution: %s", async (outcome) => {
+      const permissions: MessagingPermissionId[] = ["message.reply", "thread.resume", "thread.execution.full_access"];
+      const navigation = buildNavigationSnapshot();
+      navigation.threads = [{ ...navigation.threads[0]!, executionMode: "full-access" }];
+      let replying = false;
+      const harness = await createHarness({
+        navigation,
+        rbacPolicy: rbacProviderGranting(permissions),
+        fullAccessControls: async () => {
+          if (replying && outcome.endsWith("revoked")) {
+            const permission = outcome === "reply-revoked" ? "message.reply" : "thread.execution.full_access";
+            permissions.splice(permissions.indexOf(permission), 1);
+          }
+          return { allowEscalation: true, allowThreadResume: !replying || outcome !== "resume-disabled", warningPolicy: "dismissable" };
+        },
+      });
+      await bindThread(harness);
+      replying = true;
+      await harness.controller.handleInboundEvent(buildTextEvent("Fixture reply"));
+      expect(harness.startTurn).toHaveBeenCalledTimes(outcome === "allowed" ? 1 : 0);
+      if (outcome === "allowed") expect(harness.startTurn).toHaveBeenCalledWith(expect.objectContaining({ executionMode: "full-access" }));
+    },
+  );
+
+  it("enforces global resume controls when Full Access comes from binding fallback settings", async () => {
+    const harness = await createHarness({
+      getThreadAdmissionState: async () => ({ threadStatus: "idle" }),
+      fullAccessControls: { allowEscalation: true, allowThreadResume: false, warningPolicy: "dismissable" },
+    });
+    const event = buildTextEvent("Fixture reply");
+    await harness.store.upsertBinding({
+      id: "fallback-access-binding", backend: "codex", threadId: "thread-1", channel: event.channel,
+      authorizedActorIds: ["user-1"], createdAt: 1000, updatedAt: 1000,
+      preferences: { executionMode: "full-access", updatedAt: 1000 },
+    });
+    await harness.controller.handleInboundEvent(event);
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(harness.delivered).toContainEqual(expect.objectContaining({ kind: "error", title: "Full Access blocked" }));
+  });
+
+  it("does not dispatch a Full Access reply after legacy actor admission is revoked during preparation", async () => {
+    const navigation = buildNavigationSnapshot();
+    navigation.threads[0]!.executionMode = "full-access";
+    let replying = false;
+    const harness = await createHarness({ navigation, fullAccessControls: async () => {
+      if (replying) harness.controller.updateAuthorizedActorIds([]);
+      return { allowEscalation: true, allowThreadResume: true, warningPolicy: "dismissable" };
+    } });
+    await bindThread(harness);
+    replying = true;
+    await harness.controller.handleInboundEvent(buildTextEvent("Fixture reply"));
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("takes Full Access reply grants from one current snapshot without yielding before dispatch", async () => {
+    const navigation = buildNavigationSnapshot();
+    navigation.threads[0]!.executionMode = "full-access";
+    const permissions = new Set<MessagingPermissionId>(["message.reply", "thread.resume", "thread.execution.full_access"]);
+    let finalCheck = false;
+    let queuedRevocation = false;
+    const harness = await createHarness({ navigation,
+      logger: { info: (message) => { if (message === "messaging starting turn") finalCheck = true; } },
+      rbacPolicy: { isEnforcing: () => true, resolve: () => {
+        const snapshot = new Set(permissions);
+        if (finalCheck && !queuedRevocation) {
+          queuedRevocation = true;
+          queueMicrotask(() => permissions.delete("message.reply"));
+        }
+        return { permissions: snapshot, roleIds: ["fixture"], matchedSubjects: [], rejected: false };
+      } },
+      startTurn: async (request) => {
+        expect(permissions.has("message.reply"), "dispatch must use grants that are still current").toBe(true);
+        return { backend: request.backend, threadId: request.threadId, turnId: "fixture-turn" };
+      },
+    });
+    await bindThread(harness);
+    await harness.controller.handleInboundEvent(buildTextEvent("Fixture reply"));
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    expect(harness.delivered).not.toContainEqual(expect.objectContaining({ title: "Turn could not start" }));
+  });
+
   it("attributes Full Access policy latency to bounded policy subspans", async () => {
     let clock = 1_000;
     const info = vi.fn();
@@ -11060,6 +11142,20 @@ describe("MessagingController", () => {
       (intent) => intent.kind === "error" && intent.title === "Turn failed",
     );
     expect(errorNotices).toHaveLength(1);
+  });
+
+  it("clears the cached plan artifact after the last checklist item is removed", async () => {
+    const harness = await createHarness();
+    await bindThread(harness);
+    for (const steps of [[{ step: "Deleted task", status: "pending" as const }], []]) {
+      await harness.controller.handleBackendEvent({ backend: "codex", notification: {
+        method: "turn/plan/updated", params: { threadId: "thread-1", turnId: "turn-1", plan: { steps } },
+      } });
+    }
+    await harness.controller.handleBackendEvent({ backend: "codex", notification: { method: "turn/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+    } });
+    expect(harness.delivered.filter((intent) => "artifactDelivery" in intent)).toEqual([]);
   });
 
   it("delivers a completed plan artifact as markdown attachment plus inline preview", async () => {
@@ -23248,6 +23344,16 @@ describe("MessagingController", () => {
         now: 1000,
       }),
     ).toHaveLength(1);
+
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi", notification: {
+        method: "mcpServer/elicitation/complete",
+        params: { threadId: "acp-thread-1", serverName: "another", elicitationId: "acp-elicit-1" },
+      },
+    });
+    expect(await harness.store.findActivePendingIntentsForRequest({
+      backend: "acp:kimi", threadId: "acp-thread-1", requestId: "acp-login-1", now: 1000,
+    })).toHaveLength(1);
 
     await harness.controller.handleBackendEvent({
       backend: "acp:kimi",

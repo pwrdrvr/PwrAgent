@@ -31,7 +31,7 @@ export function FactorySettings(props: {
             checked={requireExactHead.value}
             disabled={props.saving}
             label="Require review strictly on the exact final commit"
-            help={'Only a review of the PR\'s current head commit counts. A repository\'s .pwragent/factory.toml [review] coverage = "exact_head" requires this whatever this setting says.'}
+            help={'Only a review of the PR\'s current head commit counts. A repository\'s .pwragent/FACTORY.md (review.coverage: exact_head) requires this whatever this setting says.'}
             source={sourceBadge(requireExactHead)}
             onChange={props.onRequireExactHeadReviewChange}
           />

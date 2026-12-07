@@ -11,6 +11,7 @@ import {
 } from "react";
 import {
   BanIcon,
+  BranchIcon,
   CheckIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -339,7 +340,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
   const handleAgentActivate = useCallback((agent: FactoryTimelineActiveAgent) => {
     if (agent.rowKey) {
       const matched = rowsByKeyRef.current.get(agent.rowKey);
-      if (matched && matched.row.pr) {
+      if (matched && (matched.row.pr || matched.row.localItem)) {
         onSelectRef.current(matched.row);
         return;
       }
@@ -389,13 +390,15 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
         data-testid="factory-timeline-scroll"
       >
         <div className="factory-timeline__left" ref={leftRailRef}>
-          <div className="factory-timeline__axis-left">
-            <span className="factory-timeline__legend-inline">
-              <span><i className="factory-timeline__swatch-bar" data-bucket="agent" aria-hidden="true" />agent</span>
-              <span><i className="factory-timeline__swatch-bar" data-bucket="ci" aria-hidden="true" />CI</span>
-              <span><i className="factory-timeline__swatch-bar" data-bucket="review" aria-hidden="true" />review</span>
-              <span><i className="factory-timeline__swatch-bar" data-bucket="you" aria-hidden="true" />you</span>
-              <span><i className="factory-timeline__swatch-bar" data-bucket="blocked" aria-hidden="true" />blocked</span>
+          <div className="factory-timeline__axis-left" data-testid="factory-timeline-axis-left">
+            <span className="factory-timeline__axis-left-label">
+              {projection.prCount > 0 && projection.localCount > 0
+                ? `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"} · ${projection.localCount} local`
+                : projection.localCount > 0
+                  ? `${projection.localCount} local ${projection.localCount === 1 ? "thread" : "threads"}`
+                  : projection.prCount > 0
+                    ? `${projection.prCount} ${projection.prCount === 1 ? "PR" : "PRs"}`
+                    : "Timeline"}
             </span>
           </div>
 
@@ -451,17 +454,22 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
             data-testid="factory-timeline-canvas"
           >
             <div className="factory-timeline__axis" aria-hidden="true">
-              {projection.ticks.map((tick) => (
-                <span
-                  key={tick.hourOffset}
-                  className="factory-timeline__tick"
-                  data-minor={tick.minor ? "true" : "false"}
-                  data-day={tick.day ? "true" : "false"}
-                  style={{ "--h": tick.hourOffset } as CSSProperties}
-                >
-                  <span>{tick.label}</span>
-                </span>
-              ))}
+              {projection.ticks.map((tick) => {
+                const distFromNow = Math.abs(tick.hourOffset - projection.spanHours);
+                return (
+                  <span
+                    key={tick.hourOffset}
+                    className="factory-timeline__tick"
+                    data-minor={tick.minor ? "true" : "false"}
+                    data-day={tick.day ? "true" : "false"}
+                    data-near-now={distFromNow < 1.25 ? "true" : undefined}
+                    data-very-near-now={distFromNow < 0.7 ? "true" : undefined}
+                    style={{ "--h": tick.hourOffset } as CSSProperties}
+                  >
+                    <span>{tick.label}</span>
+                  </span>
+                );
+              })}
               <span className="factory-timeline__now-pill">{projection.nowLabel}</span>
             </div>
 
@@ -607,7 +615,7 @@ function CalloutIcon({ icon }: { icon: FactoryTimelineCallout["icon"] }) {
 
 const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: FactoryTimelineProjection }) {
   const { projection } = props;
-  const { totals, callouts, prCount, spanHours } = projection;
+  const { totals, callouts, prCount, localCount, spanHours } = projection;
   const headingId = useId();
   const barLabel = totals.totalMs > 0
     ? FACTORY_DWELL_BUCKETS.map((bucket) => {
@@ -615,13 +623,18 @@ const DwellSummaryBand = memo(function DwellSummaryBand(props: { projection: Fac
         return `${bucket.label} ${pct}%`;
       }).join(", ")
     : "No observed dwell time";
+  const scopeCountLabel = localCount > 0
+    ? prCount > 0
+      ? `${prCount} ${prCount === 1 ? "PR" : "PRs"} and ${localCount} ${localCount === 1 ? "local thread" : "local threads"}`
+      : `${localCount} ${localCount === 1 ? "local thread" : "local threads"}`
+    : `${prCount} ${prCount === 1 ? "PR" : "PRs"}`;
 
   return (
     <section className="factory-timeline__dwell" aria-labelledby={headingId}>
       <div className="factory-timeline__dwell-top">
         <h2 id={headingId}>Where the last {spanHours} hours went</h2>
         <span className="factory-timeline__dwell-aside">
-          {formatDwellDurationMs(totals.totalMs)} across {prCount} {prCount === 1 ? "PR" : "PRs"} ·{" "}
+          {formatDwellDurationMs(totals.totalMs)} across {scopeCountLabel} ·{" "}
           {totals.waitingPercent}% waiting · computed from observed transitions
         </span>
       </div>
@@ -749,7 +762,11 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
       }}
       onBlur={(event) => onFocusOut(event.relatedTarget, event.target)}
     >
-      <PullRequestIcon size={14} className="factory-timeline__row-icon" />
+      {item.row.localItem ? (
+        <BranchIcon size={14} className="factory-timeline__row-icon" />
+      ) : (
+        <PullRequestIcon size={14} className="factory-timeline__row-icon" />
+      )}
       <button
         type="button"
         className="factory-timeline__row-open"
@@ -778,6 +795,10 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
             summary={prSummary}
             onHoverChange={(chipHovered) => onChipHover(item, chipHovered)}
           />
+        ) : item.row.localItem ? (
+          <span className="factory-timeline__local-branch factory-mono">
+            {item.row.localItem.branch || "HEAD"} · no PR
+          </span>
         ) : (
           <span>{item.row.branch ? "Branch" : "Run"}</span>
         )}{" "}
@@ -966,6 +987,16 @@ const TimelineFooterBar = memo(function TimelineFooterBar(props: {
           Now
         </button>
       </div>
+
+      <span className="factory-timeline__legend-inline" data-testid="factory-timeline-bucket-legend">
+        <span><i className="factory-timeline__swatch-bar" data-bucket="agent" aria-hidden="true" />agent</span>
+        <span><i className="factory-timeline__swatch-bar" data-bucket="ci" aria-hidden="true" />CI</span>
+        <span><i className="factory-timeline__swatch-bar" data-bucket="review" aria-hidden="true" />review</span>
+        <span><i className="factory-timeline__swatch-bar" data-bucket="you" aria-hidden="true" />you</span>
+        <span><i className="factory-timeline__swatch-bar" data-bucket="blocked" aria-hidden="true" />blocked</span>
+      </span>
+
+      <span className="factory-timeline__legend-divider" aria-hidden="true" />
 
       <span className="factory-timeline__legend-inline">
         <span><i className="factory-timeline__task-swatch" data-role="impl" aria-hidden="true" />impl</span>

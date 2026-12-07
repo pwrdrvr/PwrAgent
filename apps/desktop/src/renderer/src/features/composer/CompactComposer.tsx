@@ -1,3 +1,4 @@
+import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
 import {
   useCallback,
@@ -108,6 +109,8 @@ export type CompactComposerProps = {
   canSteer?: boolean;
   canAttachLocalFiles?: boolean;
   disabled?: boolean;
+  /** Extra class on the root, for a host that sizes the field differently. */
+  className?: string;
   /** Shared draft store for a failed submission displaced by newer text. */
   draftStore?: ComposerDraftStore;
   draftScopeKey?: string;
@@ -131,6 +134,8 @@ export type CompactComposerProps = {
    * explicit `false` gates paste, drop, and send.
    */
   imagesSupported?: boolean;
+  /** Absent for non-Codex composers. */
+  codexAudioSupported?: boolean;
   /** Model/runtime label used in the image-capability feedback. */
   imagesUnsupportedLabel?: string;
   /**
@@ -169,6 +174,10 @@ export type CompactComposerProps = {
   ) => void | boolean | Promise<boolean | void>;
   pastedImageMaxPatches?: number;
   placeholder?: string;
+  /** The field's accessible name. Defaults to `Message <threadTitle>`. */
+  label?: string;
+  /** The primary button's idle text. Defaults to Send (Queue while busy). */
+  sendLabel?: string;
   /** Rendered at the bottom of the settings chip's menu. */
   secondaryActions?: CompactComposerAction[];
   /** Access and the menu's open hook; see the type's doc comment. */
@@ -622,8 +631,16 @@ export function CompactComposer(props: CompactComposerProps) {
     [fetchLinearPastedImages, imagesSupported, onAttachmentError],
   );
 
+  // A disabled composer takes no attachments, as its editor takes no text.
+  // One that did let a screenshot arrive mid-send, and a failed send then
+  // treated it as a newer draft and dropped what the operator had typed.
+  const disabled = props.disabled;
   const onPaste = useCallback(
     (event: ClipboardEvent<HTMLElement>) => {
+      if (disabled) {
+        event.preventDefault();
+        return;
+      }
       if (attachTransferredFiles(event.clipboardData)) {
         event.preventDefault();
         return;
@@ -634,22 +651,27 @@ export function CompactComposer(props: CompactComposerProps) {
         void attachLinearPastedImages(text);
       }
     },
-    [attachLinearPastedImages, attachTransferredFiles],
+    [attachLinearPastedImages, attachTransferredFiles, disabled],
   );
 
   const onDragOver = useCallback((event: DragEvent<HTMLElement>) => {
     if (!hasAnyFiles(event.dataTransfer)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
-  }, []);
+    event.dataTransfer.dropEffect = disabled ? "none" : "copy";
+  }, [disabled]);
 
   const onDrop = useCallback(
     (event: DragEvent<HTMLElement>) => {
+      if (disabled) {
+        // Still claimed, so the window never navigates to the dropped file.
+        if (hasAnyFiles(event.dataTransfer)) event.preventDefault();
+        return;
+      }
       if (attachTransferredFiles(event.dataTransfer)) {
         event.preventDefault();
       }
     },
-    [attachTransferredFiles],
+    [attachTransferredFiles, disabled],
   );
 
   // The editor forwards the keys it does not claim itself: Enter without
@@ -755,7 +777,7 @@ export function CompactComposer(props: CompactComposerProps) {
   ) : null;
 
   return (
-    <div className="compact-composer">
+    <div className={["compact-composer", props.className].filter(Boolean).join(" ")}>
       <div className="compact-composer__field">
         <ComposerTiptapInput
           ref={mentions.inputRef}
@@ -766,7 +788,7 @@ export function CompactComposer(props: CompactComposerProps) {
           inlineHint={mentions.commandInlineHint}
           disabled={props.disabled}
           id={inputId}
-          label={`Message ${props.threadTitle}`}
+          label={props.label ?? `Message ${props.threadTitle}`}
           markdownConversion
           onChange={mentions.handleChange}
           onDragOver={onDragOver}
@@ -827,6 +849,9 @@ export function CompactComposer(props: CompactComposerProps) {
             <span className="compact-composer__file" key={attachment.id}>
               <span className="compact-composer__file-label">
                 {attachment.label}
+                {props.codexAudioSupported !== undefined && codexAudioAttachmentLabel(
+                  attachment.label, attachment.originalInput?.mimeType, props.codexAudioSupported,
+                )}
               </span>
               <button
                 aria-label={`Remove ${attachment.label}`}
@@ -963,7 +988,7 @@ export function CompactComposer(props: CompactComposerProps) {
               ? "Sending…"
               : props.busy
                 ? "Queue"
-                : "Send"}
+                : props.sendLabel ?? "Send"}
         </button>
         {queueTooltip.tooltipNode}
       </div>

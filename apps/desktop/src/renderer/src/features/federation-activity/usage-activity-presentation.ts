@@ -8,13 +8,19 @@ import { formatUsedPercent as usagePercent } from "../../lib/backend-status-form
 import { projectLimit, type LimitPoint, type LimitProjection, type LimitSeries } from "./usage-limits";
 import { usageAccountKey, usageProviderLabel } from "./usage-activity-accounts";
 
-export const usageMoney = (micros: number) => new Intl.NumberFormat(undefined, {
-  style: "currency", currency: "USD", minimumFractionDigits: 2,
-  maximumFractionDigits: micros > 0 && micros < 10_000 ? 4 : 2,
-}).format(micros / 1_000_000);
-export const usageCount = (value: number) => new Intl.NumberFormat(undefined, {
+const USD_STANDARD_FORMAT = new Intl.NumberFormat(undefined, {
+  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2,
+});
+const USD_SUBCENT_FORMAT = new Intl.NumberFormat(undefined, {
+  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 4,
+});
+const COMPACT_COUNT_FORMAT = new Intl.NumberFormat(undefined, {
   notation: "compact", maximumFractionDigits: 1,
-}).format(value);
+});
+
+export const usageMoney = (micros: number) =>
+  (micros > 0 && micros < 10_000 ? USD_SUBCENT_FORMAT : USD_STANDARD_FORMAT).format(micros / 1_000_000);
+export const usageCount = (value: number) => COMPACT_COUNT_FORMAT.format(value);
 export const usageClock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
 const HOUR = 3_600_000;
@@ -97,8 +103,10 @@ export function usageNotCountedReason(row: OwnedUsageRow, from: number, to: numb
 }
 
 const ROLLUP_LABELS: Record<string, string> = {
-  "token-miser": "Token Miser", "token-miser-focused": "Token Miser, focused", "title-helper": "Title helper",
+  "token-miser": "Token Miser", "token-miser-focused": "Token Miser, focused", "token-miser-capture": "Token Miser, capture",
+  "title-helper": "Title helper",
   "queued-message-titles": "Queued message titles",
+  "factory-review-coverage": "Factory review coverage", "factory-review-triage": "Factory review triage",
 };
 /** "Token Miser · 42 runs" for a summed background-helper line. */
 export function usageRollupLabel(rollup: UsageActivityRollup): string {
@@ -168,10 +176,19 @@ export function usageBucketBounds(from: number, to: number): Array<{ from: numbe
   return bounds;
 }
 
-const bucketIndex = (at: number | undefined, bounds: Array<{ from: number; to: number }>) => {
-  if (at === undefined) return undefined;
-  const index = bounds.findIndex((bound) => at >= bound.from && at < bound.to);
-  return index < 0 ? undefined : index;
+const bucketIndex = (at: number | undefined, bounds: ReadonlyArray<{ from: number; to: number }>) => {
+  if (at === undefined || bounds.length === 0) return undefined;
+  if (at < bounds[0].from || at >= bounds[bounds.length - 1].to) return undefined;
+  let low = 0;
+  let high = bounds.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const bound = bounds[mid];
+    if (at < bound.from) high = mid - 1;
+    else if (at >= bound.to) low = mid + 1;
+    else return mid;
+  }
+  return undefined;
 };
 
 const hourText = (at: number) => {
@@ -200,8 +217,8 @@ export function usageCompletionBuckets(rows: OwnedUsageRow[], from: number, to: 
   memberOf: (row: OwnedUsageRow) => { key: string; thread: string } = (row) => {
     const thread = JSON.stringify([row.owner, row.line.backend, row.line.threadId]);
     return { key: thread, thread };
-  }): UsageBucket[] {
-  const bounds = usageBucketBounds(from, to);
+  },
+  bounds: ReadonlyArray<{ from: number; to: number }> = usageBucketBounds(from, to)): UsageBucket[] {
   const buckets = bounds.map((bound) => ({ ...bound, cost: 0, rows: 0, series: Array<number>(USAGE_SERIES).fill(0), other: 0,
     members: [] as UsageBucketMember[] }));
   const members = bounds.map(() => new Map<string, UsageBucketMember & { threadKeys: Set<string>; ownerNames: Set<string> }>());
@@ -235,8 +252,12 @@ export function usageCompletionBuckets(rows: OwnedUsageRow[], from: number, to: 
 }
 
 /** A thread's spend per chart bucket, for the row's "when" strip. */
-export function usageSpendStrip(rows: OwnedUsageRow[], from: number, to: number): number[] {
-  const bounds = usageBucketBounds(from, to);
+export function usageSpendStrip(
+  rows: OwnedUsageRow[],
+  from: number,
+  to: number,
+  bounds: ReadonlyArray<{ from: number; to: number }> = usageBucketBounds(from, to),
+): number[] {
   const strip = Array<number>(bounds.length).fill(0);
   for (const row of rows) {
     const index = bucketIndex(row.line.completedAt, bounds);

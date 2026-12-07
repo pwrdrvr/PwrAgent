@@ -1011,9 +1011,6 @@
     "apps/desktop/src/renderer/src/features/federation-activity/__tests__/usage-overview-filter-names.property.test.tsx": {
       "heavyFixture": 1
     },
-    "apps/desktop/src/renderer/src/features/federation/__tests__/thread-handoff-transfer.property.test.ts": {
-      "highNumRunsWithoutComment": 1
-    },
     "apps/desktop/src/renderer/src/features/maintenance/__tests__/ThreadMaintenanceDialog.test.tsx": {
       "heavyFixture": 4,
       "highNumRunsWithoutComment": 3

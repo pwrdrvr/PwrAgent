@@ -3,19 +3,52 @@ import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { isOperatorFocusFactory } from "@pwragent/shared/contracts/factory-tools";
 import { OPERATOR_FOCUS_VIEWS, type OperatorFocusFactory, type OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 
-/**
- * Latest published operator focus, per local main window.
- *
- * In memory only: focus changes on every thread click, and nothing about it
- * needs to survive a restart. Reads serve the most recent publish, and a
- * window republishes when it gains focus, so the answer tracks the window the
- * operator last used rather than the one that changed last in the background.
- */
-type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number; seq: number };
+type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number };
+type WindowState = {
+  webContents: WebContents;
+  kind?: "main" | "factory";
+  newer?: WindowState;
+  older?: WindowState;
+  publication?: Entry;
+};
 
-const entries = new Map<number, Entry>();
+const windows = new Map<number, WindowState>();
 const observers = new Set<(entry: Entry) => void>();
-let publishSeq = 0;
+// Native focus events move a window to the front. Destruction unlinks it in constant work.
+let newest: WindowState | undefined;
+
+function unlink(window: WindowState): void {
+  if (window.newer) window.newer.older = window.older;
+  if (window.older) window.older.newer = window.newer;
+  if (newest === window) newest = window.older;
+  window.newer = undefined;
+  window.older = undefined;
+}
+
+function stateFor(webContents: WebContents): WindowState {
+  const existing = windows.get(webContents.id);
+  if (existing) return existing;
+  const id = webContents.id;
+  const state: WindowState = { webContents };
+  windows.set(id, state);
+  webContents.once("destroyed", () => {
+    unlink(state);
+    if (windows.get(id) === state) windows.delete(id);
+  });
+  return state;
+}
+
+/** Native window activation determines which renderer's publications to serve. */
+export function recordOperatorWindowFocus(webContents: WebContents, kind: "main" | "factory"): void {
+  if (webContents.isDestroyed()) return;
+  const state = stateFor(webContents);
+  state.kind = kind;
+  if (newest === state) return;
+  unlink(state);
+  state.older = newest;
+  if (newest) newest.newer = state;
+  newest = state;
+}
 
 /** Observe selection acknowledgements without polling or persisting UI state. */
 export function observeOperatorFocus(observer: (entry: Entry) => void): () => void {
@@ -29,50 +62,42 @@ export function publishOperatorFocus(params: {
   now?: number;
 }): void {
   if (params.webContents.isDestroyed()) return;
-  const id = params.webContents.id;
-  if (!entries.has(id)) params.webContents.once("destroyed", () => { entries.delete(id); });
   const entry = {
     focus: copyOperatorFocus(params.focus),
     webContents: params.webContents,
     receivedAt: params.now ?? Date.now(),
-    seq: ++publishSeq,
   };
-  entries.set(id, entry);
+  stateFor(params.webContents).publication = entry;
   for (const observer of observers) observer(entry);
 }
 
 export function readOperatorFocus(): { focus: OperatorFocusSnapshot; receivedAt: number } | undefined {
-  const latest = latestOperatorFocusEntry();
+  const latest = lastFocusedWindow()?.publication;
   return latest ? { focus: latest.focus, receivedAt: latest.receivedAt } : undefined;
 }
 
 /** Use the same local window for a navigation command as for "this thread". */
 export function currentOperatorFocusWebContents(): WebContents | undefined {
-  return latestOperatorFocusEntry()?.webContents;
+  return lastFocusedWindow()?.webContents;
 }
 
 /** Latest main-window (non-Factory) focus target, so `open_thread` never targets the Factory window. */
 export function currentLocalMainOperatorFocusWebContents(): WebContents | undefined {
-  return latestOperatorFocusEntry((entry) => entry.focus.view !== "factory")?.webContents;
+  return lastFocusedWindow("main")?.webContents;
 }
 
-function latestOperatorFocusEntry(predicate?: (entry: Entry) => boolean): Entry | undefined {
-  let latest: Entry | undefined;
-  for (const [id, entry] of entries) {
-    if (entry.webContents.isDestroyed()) {
-      entries.delete(id);
-      continue;
+function lastFocusedWindow(kind?: "main"): WindowState | undefined {
+  let window = newest;
+  while (window) {
+    const older = window.older;
+    if (window.webContents.isDestroyed()) {
+      unlink(window);
+    } else if (!kind || window.kind === kind) {
+      return window;
     }
-    if (predicate && !predicate(entry)) continue;
-    if (
-      !latest
-      || entry.receivedAt > latest.receivedAt
-      || (entry.receivedAt === latest.receivedAt && entry.seq > latest.seq)
-    ) {
-      latest = entry;
-    }
+    window = older;
   }
-  return latest;
+  return undefined;
 }
 
 function copyFocusFactory(factory: OperatorFocusFactory): OperatorFocusFactory {
@@ -82,6 +107,23 @@ function copyFocusFactory(factory: OperatorFocusFactory): OperatorFocusFactory {
     ...(factory.repository !== undefined ? { repository: factory.repository } : {}),
     ...(factory.focusedTodoId !== undefined ? { focusedTodoId: factory.focusedTodoId } : {}),
     ...(factory.queuePrNumbers !== undefined ? { queuePrNumbers: [...factory.queuePrNumbers] } : {}),
+    ...(factory.queueSummary
+      ? {
+          queueSummary: {
+            readyCount: factory.queueSummary.readyCount,
+            cantUndoCount: factory.queueSummary.cantUndoCount,
+            blockedCount: factory.queueSummary.blockedCount,
+            needsReviewCount: factory.queueSummary.needsReviewCount,
+            backgroundCount: factory.queueSummary.backgroundCount,
+            ...(factory.queueSummary.readyPrNumbers !== undefined
+              ? { readyPrNumbers: [...factory.queueSummary.readyPrNumbers] }
+              : {}),
+            ...(factory.queueSummary.needsYouPrNumbers !== undefined
+              ? { needsYouPrNumbers: [...factory.queueSummary.needsYouPrNumbers] }
+              : {}),
+          },
+        }
+      : {}),
     ...(factory.focusedPr
       ? {
           focusedPr: {
@@ -122,7 +164,8 @@ function copyOperatorFocus(focus: OperatorFocusSnapshot): OperatorFocusSnapshot 
 
 /** Test seam: drop every published focus. */
 export function resetOperatorFocusRegistry(): void {
-  entries.clear();
+  windows.clear();
+  newest = undefined;
 }
 
 const MAX_TEXT = 500;

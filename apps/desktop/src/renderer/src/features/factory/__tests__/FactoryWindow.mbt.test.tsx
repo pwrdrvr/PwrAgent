@@ -7,7 +7,8 @@ import type {
   FactoryAutopilotProjectSnapshot,
   FactoryPolicy,
 } from "@pwragent/shared/factory-autopilot";
-import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import * as queueModel from "../factory-queue-model";
 import { FactoryWindow } from "../FactoryWindow";
 
 const asterKey = "directory:/example/aster";
@@ -17,7 +18,7 @@ const borealProject = { key: borealKey, label: "Boreal", path: "/example/boreal"
 
 function makePolicy(mode: FactoryAutopilotMode): FactoryPolicy {
   return {
-    source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/factory.toml", found: true },
+    source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/FACTORY.md", found: true },
     autopilot: { mode, dailySpendUsd: 60, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: false },
     triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
@@ -136,21 +137,26 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
     });
 
     render(<FactoryWindow />);
-    const asterOption = await screen.findByRole("option", { name: /^Aster\b/ });
-    await act(async () => { fireEvent.click(asterOption); });
+    // Narrow to Aster via the v3.1 project scope menu.
+    const scopeTrigger = await screen.findByTestId("factory-scope");
+    await act(async () => { fireEvent.click(scopeTrigger); });
+    const asterFilter = await screen.findByTestId("factory-scope-filter");
+    await act(async () => { fireEvent.change(asterFilter, { target: { value: "Aster" } }); });
+    await act(async () => { fireEvent.keyDown(asterFilter, { key: "Enter" }); });
     await screen.findByText(/Autopilot · Enforce/);
 
-    // Open PR #1 drawer and trigger Pause (leaves Aster's post-action snapshot in flight).
+    // Switch to Board to select PR #1 (active run is in background) and trigger Pause.
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: /^Board/ })); });
     const prRow = await screen.findByRole("button", { name: /Aster PR/ });
     await act(async () => { fireEvent.click(prRow); });
-    const pauseButton = await screen.findByRole("button", { name: "Pause run" });
+    const pauseButton = await screen.findByRole("button", { name: "Pause" });
     await act(async () => { fireEvent.click(pauseButton); });
 
     // Switch immediately to Boreal while Aster's post-action snapshot is STILL in flight.
-    const picker = screen.getByRole("button", { name: "Project: Aster" });
-    await act(async () => { fireEvent.click(picker); });
-    const borealOption = await screen.findByRole("option", { name: /^Boreal\b/ });
-    await act(async () => { fireEvent.click(borealOption); });
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    const borealFilter = await screen.findByTestId("factory-scope-filter");
+    await act(async () => { fireEvent.change(borealFilter, { target: { value: "Boreal" } }); });
+    await act(async () => { fireEvent.keyDown(borealFilter, { key: "Enter" }); });
 
     // Titlebar MUST NOT keep showing Aster's "Enforce" / "$12.00" while Boreal is loading!
     expect(screen.queryByText(/Autopilot · Enforce/)).toBeNull();
@@ -211,8 +217,6 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
     });
 
     render(<FactoryWindow />);
-    const asterOption = await screen.findByRole("option", { name: /^Aster\b/ });
-    await act(async () => { fireEvent.click(asterOption); });
     await waitFor(() => expect(syncAttempts).toBe(1));
 
     // Clicking Refresh must re-read Autopilot snapshot AND retry sync_inventory since the first failed.
@@ -221,5 +225,120 @@ describe("FactoryWindow Autopilot UX race and refresh invariants", () => {
 
     await waitFor(() => expect(snapshotCalls).toBeGreaterThanOrEqual(2));
     await waitFor(() => expect(syncAttempts).toBeGreaterThanOrEqual(2));
+  });
+
+  it("keeps multi-project queue projection linear under staggered snapshots and avoids work on unchanged window focus", async () => {
+    const P = 8;
+    const M = 10;
+    const projects: FactoryProjectOption[] = Array.from({ length: P }, (_, i) => ({
+      key: `directory:/example/proj-${i}`,
+      label: `Proj ${i}`,
+      path: `/example/proj-${i}`,
+      tracked: true,
+      origin: { owner: "northwind-labs", repository: `proj-${i}` },
+    }));
+    const makeProj = (projectKey: string, idx: number): FactoryProjectProjection => ({
+      projectKey,
+      repository: { host: "github.com", owner: "northwind-labs", name: `proj-${idx}`, id: `repo-${idx}` },
+      authority: { source: "local_owner_github", observedAt: 1_790_000_000_000 },
+      inventory: "observed",
+      truncated: false,
+      pullRequests: Array.from({ length: M }, (_, j) => ({
+        number: j + 1,
+        title: `Proj ${idx} PR #${j + 1}`,
+        url: `https://github.com/northwind-labs/proj-${idx}/pull/${j + 1}`,
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: (idx * 100 + j + 1).toString(16).padStart(40, "a"), baseOid: "b".repeat(40) },
+        activity: {
+          author: "alice",
+          checks: "passed",
+          review: "approved",
+          mergeable: "clean",
+          updatedAt: 1_790_000_000_000 - j * 1000,
+          changedFiles: ["src/index.ts"],
+          files: [{ path: "src/index.ts", additions: 5, deletions: 1 }],
+        },
+      })),
+    });
+
+    const buildSpy = vi.spyOn(queueModel, "buildFactoryQueueItem");
+    const listFactoryProjects = vi.fn(async () => projects.map((p) => ({ ...p })));
+    const readFactoryProjectsBatch = vi.fn(async (req: { projects: Array<{ projectKey: string }> }) =>
+      req.projects.map((entry) => {
+        const idx = projects.findIndex((p) => p.key === entry.projectKey);
+        return { projectKey: entry.projectKey, ok: true as const, projection: makeProj(entry.projectKey, idx) };
+      }),
+    );
+    const readFactoryProject = vi.fn(async (req: FactoryProjectReadRequest) => {
+      const idx = projects.findIndex((p) => p.key === req.projectKey);
+      return makeProj(req.projectKey, idx);
+    });
+
+    let snapshotCalls = 0;
+    let syncCalls = 0;
+    const pendingAutopilot = new Map<string, ReturnType<typeof deferred<FactoryAutopilotProjectSnapshot>>>();
+    const factoryAutopilot = vi.fn(async (cmd: FactoryAutopilotCommand) => {
+      if (cmd.action === "snapshot") {
+        snapshotCalls += 1;
+        const gate = deferred<FactoryAutopilotProjectSnapshot>();
+        pendingAutopilot.set(`snapshot:${cmd.projectKey}`, gate);
+        return gate.promise;
+      }
+      if (cmd.action === "sync_inventory") {
+        syncCalls += 1;
+        const gate = deferred<FactoryAutopilotProjectSnapshot>();
+        pendingAutopilot.set(`sync:${cmd.projectKey}`, gate);
+        return gate.promise;
+      }
+      return makeSnapshot(cmd.projectKey, "observe", 0, []);
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects,
+      readFactoryProject,
+      readFactoryProjectsBatch,
+      factoryAutopilot,
+      openFactoryThread: vi.fn(async () => {}),
+    });
+
+    render(<FactoryWindow />);
+
+    // Resolve each project's Autopilot response in its own React commit to expose O(P^2 * M) rebuilds.
+    while (syncCalls < P || pendingAutopilot.size > 0) {
+      await waitFor(() => expect(pendingAutopilot.size).toBeGreaterThan(0));
+      const [entryKey, gate] = pendingAutopilot.entries().next().value!;
+      pendingAutopilot.delete(entryKey);
+      const projectKey = entryKey.slice(entryKey.indexOf(":") + 1);
+      await act(async () => {
+        gate.resolve(makeSnapshot(projectKey, "observe", 0, []));
+        await Promise.resolve();
+      });
+    }
+    await waitFor(() => expect(syncCalls).toBe(P));
+    // Queued snapshots claimed by sync_inventory are skipped rather than duplicated.
+    expect(snapshotCalls).toBeLessThanOrEqual(P);
+
+    // Per-project memoization keeps total builds strictly O(P * M):
+    // inventory (P*M) + sync (P*M) + early snapshots + 1 auto-detail (M) <= 3.5 * P * M.
+    // Without per-project memoization, P staggered snapshot commits alone exceed P^2 * M (640+).
+    expect(buildSpy.mock.calls.length).toBeLessThanOrEqual(4 * P * M);
+
+    // Unchanged window focus must trigger 0 extra autopilot snapshots/syncs and 0 item rebuilds.
+    buildSpy.mockClear();
+    const listBeforeFocus = listFactoryProjects.mock.calls.length;
+    const snapshotsBeforeFocus = snapshotCalls;
+    const syncsBeforeFocus = syncCalls;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(listFactoryProjects.mock.calls.length).toBeGreaterThan(listBeforeFocus));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(snapshotCalls).toBe(snapshotsBeforeFocus);
+    expect(syncCalls).toBe(syncsBeforeFocus);
+    expect(buildSpy.mock.calls.length).toBe(0);
   });
 });

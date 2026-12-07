@@ -2397,9 +2397,10 @@ it.each([true, false])("bounds cold and repeated navigation stack discovery with
       expect(result.stacks?.[0]?.layers[0]?.pullRequest?.state).toBe("passing");
     }
     if (process.env.STACK_FLEET_SIZE) console.info(JSON.stringify({ size, extension, observations }));
-    // A verified roster plus matching alias identity bounds checkout Git by
-    // the number of clones, even when protected config is sampled anew.
-    expect(observations.map(({ checkoutPaths }) => checkoutPaths)).toEqual([1, 1, 1, 1]);
+    // A verified roster cached by disk config/worktree witnesses plus matching
+    // alias identity bounds cold checkout discovery to one seed lookup and
+    // keeps subsequent warm reads at zero checkout Git launches.
+    expect(observations.map(({ checkoutPaths }) => checkoutPaths)).toEqual([1, 0, 0, 0]);
     expect(observations.every(({ checkout, checkoutAliases }) => checkout <= 4 && checkoutAliases === 0)).toBe(true);
     if (process.platform !== "win32") {
       expect(observations.map(({ pr }) => pr)).toEqual([2, 2, 2, 2]);

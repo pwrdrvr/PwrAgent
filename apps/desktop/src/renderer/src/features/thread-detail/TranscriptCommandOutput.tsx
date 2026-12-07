@@ -98,6 +98,7 @@ export function TranscriptThreadToolActivity(props: {
   createdAt?: number;
   desktopApi?: TranscriptCommandOutputProps["desktopApi"];
   detail: AppServerThreadActivityDetail;
+  directoryPaths?: string[];
   expanded: boolean;
   fileViewerContext?: MarkdownFileViewerContext;
   skills?: AppServerSkillSummary[];
@@ -165,6 +166,7 @@ export function TranscriptThreadToolActivity(props: {
               <ThreadMarkdown
                 applications={props.applications}
                 desktopApi={props.desktopApi}
+                directoryPaths={props.directoryPaths}
                 fileViewerContext={props.fileViewerContext}
                 skills={props.skills}
                 text={presentation.prompt}
@@ -200,6 +202,7 @@ export function TranscriptThreadToolActivity(props: {
                 <ThreadMarkdown
                   applications={props.applications}
                   desktopApi={props.desktopApi}
+                  directoryPaths={props.directoryPaths}
                   fileViewerContext={props.fileViewerContext}
                   skills={props.skills}
                   text={message.text}
@@ -590,6 +593,10 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
         />
       </code>
     </pre>
+  ) : command.outputDeferred ? (
+    <p>Command output is available on expansion.</p>
+  ) : rawOutput ? (
+    <p>Output contains only terminal control characters.</p>
   ) : (
     <p>No output captured.</p>
   );

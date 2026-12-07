@@ -74,6 +74,7 @@ import { ThreadDependencyStore } from "./thread-dependency-store";
 import { readTokenMiserLegacyReplayCounts } from "./token-miser-legacy-replays";
 import { prepareSubthreadGroup } from "./subthread-group-sqlite";
 import { ThreadUsageActivityTable } from "./thread-usage-activities";
+import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 import { CodexEnvironmentLiveOutput } from "./codex-environment-live-output";
 import type {
   NavigationLaunchpadAgent,
@@ -116,6 +117,7 @@ import type {
   AppServerThreadMessageOrigin,
   AppServerThreadSummary,
   AppServerThreadTurnMetadata,
+  CodexNativeSubAgentSummary,
   LinkedDirectorySummary,
   ThreadExecutionMode,
   ThreadGitWorkingState,
@@ -152,8 +154,14 @@ import type {
 } from "@pwragent/shared/contracts/star-map";
 import {
   ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+  CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+  CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
   type SubAgentLens,
 } from "@pwragent/shared/subagent-kind";
+import {
+  CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS,
+  isCodexNativeSubAgentVisibleInNavigation,
+} from "@pwragent/shared/subagent-visibility";
 import type { FailedSubAgentAttempt } from "@pwragent/shared/contracts/agent";
 import type { TokenMiserGateAccountingTotals } from "@pwragent/shared/token-miser-savings-summary";
 import {
@@ -375,6 +383,15 @@ type RemoteThreadPinSnapshotUpdate = {
   ref: FederatedThreadRef;
   summary: NavigationThreadSummary;
   instanceLabel: string;
+};
+
+type LocalThreadPrAttachment = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  title?: string;
+  snoozedUntil?: number;
+  settledAt?: number;
+  prs: PrSummary[];
 };
 
 type RemoteThreadTargetRow = {
@@ -975,11 +992,15 @@ function stripFederationStamp(
 }
 
 const NAVIGATION_UNREAD_BASELINE_KEY = "navigation-unread-baseline-v2";
+type NavigationLiveNativeSubAgent = Pick<CodexNativeSubAgentSummary, "threadId" | "threadStatus" | "createdAt" | "updatedAt">;
 type NavigationThreadInputs = {
   measureRow?: (key: string, bytes: number) => void;
   measureDirectories?: (bytes: number) => void;
   backend: AppServerBackendScope;
-  threads: (AppServerThreadSummary & { nativeSubAgentCount?: number })[];
+  threads: (AppServerThreadSummary & {
+    nativeSubAgentCount?: number;
+    liveNativeSubAgents?: readonly NavigationLiveNativeSubAgent[];
+  })[];
   workspaceRoots?: string[];
   /** Physical checkout identity to verified primary for separate Git dirs. */
   worktreeRepositoryAliases?: ReadonlyMap<string, { adminPath: string; path: string; label: string }>;
@@ -1030,9 +1051,36 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }>();
 
   private usageActivityCache?: {
-    from: number; to: number; dataVersion: number; changes: number;
-    activity: { rows: UsageActivityRow[]; truncated: boolean; limitHistory: UsageLimitObservation[] };
+    dataVersion: number;
+    activityVersion: number;
+    entries: Map<string, { rows: UsageActivityRow[]; truncated: boolean; limitHistory: UsageLimitObservation[] }>;
   };
+
+  /**
+   * Per-thread memo for `boundPrecedingThreadUsageSync`: once a Codex turn
+   * establishes boundaries for its cumulative baseline, subsequent live
+   * observations of the same turn with unchanged baseline cannot discover any
+   * new unbounded predecessors while no other thread usage row has changed.
+   */
+  private readonly codexUsageBoundaryMemo = new Map<string, {
+    turnId: string;
+    baseline: number;
+    cumulativeTotalTokens: number;
+    totalTokensPositive: boolean;
+    ledgerVersion: number;
+    dataVersion: number;
+  }>();
+
+  /**
+   * Per-thread memo for threads whose unpriced batch made zero pricing
+   * progress at a given `(ledgerVersion, dataVersion)`. Avoids repeating
+   * `repriceThreadUsageHistory` on every spend/pricing read for permanently
+   * unpriceable modeled rows (e.g. local or custom models).
+   */
+  private readonly unrepriceableThreadLedgerVersions = new Map<string, {
+    ledgerVersion: number;
+    dataVersion: number;
+  }>();
 
   private readonly knownNavigationKeys = new WeakMap<string[], ReadonlySet<string>>();
   private readonly navigationContextHashes = new Map<AppServerBackendScope, string>();
@@ -1048,14 +1096,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   private localThreadPrAttachmentsCache?: {
     dataVersion: number;
     threadChanges: number;
-    rows: Array<{
-      backend: AppServerBackendKind;
-      threadId: string;
-      title?: string;
-      snoozedUntil?: number;
-      settledAt?: number;
-      prs: PrSummary[];
-    }>;
+    rows: LocalThreadPrAttachment[];
+    byPr?: Map<string, LocalThreadPrAttachment[]>;
   };
   private readonly subAgentTable: ThreadSubAgentTable;
   private readonly usageActivityTable: ThreadUsageActivityTable;
@@ -1347,13 +1389,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     // Explicit projection before materialization prevents provider additions
     // from silently expanding retained navigation metadata.
     let inputBytes = 0;
-    const nativeCounts = new Map<string, number>();
+    const now = params.inboxClock?.now ?? Date.now();
+    const visibleNativeSubAgentSince = now - CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS;
+    const rawThreadsByKey = new Map<string, AppServerThreadSummary & {
+      nativeSubAgentCount?: number;
+      liveNativeSubAgents?: readonly NavigationLiveNativeSubAgent[];
+    }>();
     const providerRows: AppServerThreadSummary[] = [];
     const keys: string[] = [];
     for (const thread of params.threads) {
       const key = buildThreadIdentityKey(thread.source, thread.id);
       if (managed.has(key)) { measured?.set(key, 0); continue; }
-      nativeCounts.set(key, thread.codexNativeSubAgents?.length ?? thread.nativeSubAgentCount ?? 0);
+      rawThreadsByKey.set(key, thread);
       const row = compactNavigationProviderRow(thread);
       const bytes = Buffer.byteLength(JSON.stringify(row), "utf8");
       measured?.set(key, bytes);
@@ -1361,6 +1408,58 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       if (inputBytes > NAVIGATION_INDEX_MAX_INPUT_BYTES) throw new Error("Owner navigation metadata exceeds its 32 MiB admission budget.");
       providerRows.push(row);
       keys.push(encodeThreadIdentityKeyForStorage(key));
+    }
+    const persistedNativeSubAgentIds = new Map<string, Set<string>>();
+    for (const worker of this.subAgentTable.listVisibleHarnessNavigationWorkers(keys, visibleNativeSubAgentSince)) {
+      const key = normalizeThreadIdentityKey(worker.threadId) ?? worker.threadId;
+      const source = rawThreadsByKey.get(key)?.source;
+      let workerId: string | undefined;
+      if (source === "codex" && worker.monitorId.startsWith(CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX) && worker.monitorThreadId) {
+        workerId = worker.monitorThreadId;
+      } else if (source === "claude" && worker.monitorId.startsWith(CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+        workerId = worker.monitorId;
+      } else if (source && isAcpBackendId(source) && worker.monitorId.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+        workerId = worker.monitorId;
+      }
+      if (!workerId) continue;
+      if (worker.terminal && worker.activityAt !== null) {
+        params.inboxClock?.observeSnooze(worker.activityAt + CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS);
+      }
+      const existing = persistedNativeSubAgentIds.get(key);
+      if (existing) existing.add(workerId);
+      else persistedNativeSubAgentIds.set(key, new Set([workerId]));
+    }
+    const nativeCounts = new Map<string, number>();
+    const addVisibleLiveAgents = (
+      union: Set<string>,
+      agents: readonly NavigationLiveNativeSubAgent[],
+    ) => {
+      for (const agent of agents) {
+        if (!isCodexNativeSubAgentVisibleInNavigation(agent, now)) continue;
+        union.add(agent.threadId);
+        if (agent.threadStatus !== "active") {
+          const activityAt = agent.updatedAt ?? agent.createdAt;
+          if (activityAt !== undefined) {
+            params.inboxClock?.observeSnooze(activityAt + CODEX_NATIVE_SUBAGENT_NAVIGATION_RETENTION_MS);
+          }
+        }
+      }
+    };
+    for (const [key, thread] of rawThreadsByKey) {
+      const persisted = persistedNativeSubAgentIds.get(key);
+      if (thread.codexNativeSubAgents !== undefined) {
+        const union = new Set<string>(persisted);
+        addVisibleLiveAgents(union, thread.codexNativeSubAgents);
+        nativeCounts.set(key, union.size);
+      } else if (thread.liveNativeSubAgents !== undefined) {
+        const union = new Set<string>(persisted);
+        addVisibleLiveAgents(union, thread.liveNativeSubAgents);
+        nativeCounts.set(key, union.size);
+      } else if (thread.source === "codex" && thread.nativeSubAgentCount !== undefined) {
+        nativeCounts.set(key, Math.max(persisted?.size ?? 0, thread.nativeSubAgentCount));
+      } else {
+        nativeCounts.set(key, persisted?.size ?? 0);
+      }
     }
     const overlays: Record<string, ThreadOverlayState | undefined> = {};
     const handoffSources = new Map<string, { sourceBackend: AppServerBackendKind; sourceThreadId: string }>();
@@ -2524,6 +2623,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     lines: ThreadUsageLineRecord[];
     fromReplay?: boolean;
     acpCompletions?: AcpUsageTurnCompletion[];
+    limitObservations?: Record<string, UsageLimitObservation>;
   }): Promise<{
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
@@ -2540,11 +2640,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const lines = [...latestLinesById.values()].map((line) =>
       repriceTokenUsageLine(normalizeThreadUsageLine(line, now)),
     );
+    const db = this.stateDb.raw;
+    const ledgerVersions = !db.inTransaction ? sqliteUsageLedgerVersions(db) : undefined;
     // Finalized rows and summaries are immutable to this path. A fully stale
     // batch is read-only and must not open even an empty SQLite transaction.
     const finalizedBatch = lines.map((line) => this.readProtectedThreadUsageSync(line));
     if (
       !params.acpCompletions?.length
+      && !params.limitObservations
       && finalizedBatch.every((entry) => entry !== undefined)
       && finalizedBatch.every((entry, index) =>
         !enrichProtectedThreadUsage(entry.line, lines[index]!),
@@ -2590,10 +2693,23 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       );
     };
     const unchangedSummaries = new Map<string, ThreadPricingSummary>();
+    let preserveLiveSelect: BetterSqlite3.Statement | undefined;
+    let preserveLiveUpdate: BetterSqlite3.Statement | undefined;
+    let supersedeLiveUpdate: BetterSqlite3.Statement | undefined;
     let usageTurnUpsert: BetterSqlite3.Statement | undefined;
     let usageLineUpsert: BetterSqlite3.Statement | undefined;
     let liveUsageLineUpdate: BetterSqlite3.Statement | undefined;
     let liveUsageLineTouch: BetterSqlite3.Statement | undefined;
+    let anyMutation = false;
+    const singleTurnMemoCandidates = new Map<string, { threadId: string; turnId: string } | null>();
+    const stagedBoundaryMemos = new Map<string, {
+      turnId: string;
+      baseline: number;
+      cumulativeTotalTokens: number;
+      totalTokensPositive: boolean;
+      ledgerVersion: number;
+      dataVersion: number;
+    }>();
     const upsertLine = (
       inputLine: ThreadUsageLineRecord,
     ): ThreadUsageLineRecord => {
@@ -2612,7 +2728,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         // and finalized price fields still come from the authoritative row.
         line = enriched;
       }
-      this.boundPrecedingThreadUsageSync(line);
+      if (this.boundPrecedingThreadUsageSync(line, ledgerVersions, stagedBoundaryMemos)) {
+        anyMutation = true;
+      }
       const existingRow = this.selectThreadUsageLineSync(line.usageLineId);
       const existing = existingRow && threadUsageLineFromRow(existingRow);
       if (existing && !finalized) {
@@ -2627,8 +2745,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         (line.source === "hydration" || line.source === "backfill") &&
         line.turnId &&
         line.scope !== "turn"
-          ? this.stateDb.raw
-              .prepare(
+          ? ((preserveLiveSelect ??= this.stateDb.raw.prepare(
                 `SELECT usage_line_id
                  FROM thread_usage_lines
                  WHERE provider = ?
@@ -2640,17 +2757,44 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
                    AND (turn_usage_attributed IS NULL OR turn_usage_attributed = 1)
                  ORDER BY updated_at DESC
                  LIMIT 1`,
-              )
-              .get(
+              )).get(
                 line.provider,
                 line.backend,
                 line.threadId,
                 line.turnId,
-              ) as { usage_line_id: string } | undefined
+              ) as { usage_line_id: string } | undefined)
           : undefined;
+      let supersededOtherRows = false;
       if (preservedLiveTurnAggregate) {
-        this.stateDb.raw
-          .prepare(
+        const needsSupersede = Boolean(
+          prepareSqliteRead(
+            this.stateDb.raw,
+            `SELECT 1
+             FROM thread_usage_lines
+             WHERE provider = ?
+               AND backend = ?
+               AND thread_id = ?
+               AND turn_id = ?
+               AND (
+                 (usage_line_id = ? AND status != 'pending')
+                 OR (
+                   usage_line_id != ?
+                   AND (source = 'hydration' OR source = 'backfill')
+                   AND status != 'superseded'
+                 )
+               )
+             LIMIT 1`,
+          ).get(
+            line.provider,
+            line.backend,
+            line.threadId,
+            line.turnId,
+            preservedLiveTurnAggregate.usage_line_id,
+            preservedLiveTurnAggregate.usage_line_id,
+          ),
+        );
+        if (needsSupersede) {
+          const { changes } = (preserveLiveUpdate ??= this.stateDb.raw.prepare(
             `UPDATE thread_usage_lines
              SET status = CASE
                    WHEN usage_line_id = ? THEN 'pending'
@@ -2662,12 +2806,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
                AND thread_id = ?
                AND turn_id = ?
                AND (
-                 usage_line_id = ?
-                 OR source = 'hydration'
-                 OR source = 'backfill'
+                 (usage_line_id = ? AND status != 'pending')
+                 OR (usage_line_id != ? AND (source = 'hydration' OR source = 'backfill') AND status != 'superseded')
                )`,
-          )
-          .run(
+          )).run(
             preservedLiveTurnAggregate.usage_line_id,
             now,
             line.provider,
@@ -2675,14 +2817,41 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             line.threadId,
             line.turnId,
             preservedLiveTurnAggregate.usage_line_id,
+            preservedLiveTurnAggregate.usage_line_id,
           );
+          if (changes > 0) {
+            supersededOtherRows = true;
+            anyMutation = true;
+          }
+        }
         line = { ...line, status: "superseded" };
       } else if (
         (line.source === "hydration" || line.source === "backfill") &&
         line.turnId
       ) {
-        this.stateDb.raw
-          .prepare(
+        const hasLiveToSupersede = Boolean(
+          prepareSqliteRead(
+            this.stateDb.raw,
+            `SELECT 1
+             FROM thread_usage_lines
+             WHERE provider = ?
+               AND backend = ?
+               AND thread_id = ?
+               AND turn_id = ?
+               AND source = 'live'
+               AND status != 'superseded'
+               AND usage_line_id != ?
+             LIMIT 1`,
+          ).get(
+            line.provider,
+            line.backend,
+            line.threadId,
+            line.turnId,
+            line.usageLineId,
+          ),
+        );
+        if (hasLiveToSupersede) {
+          const { changes } = (supersedeLiveUpdate ??= this.stateDb.raw.prepare(
             `UPDATE thread_usage_lines
              SET status = 'superseded', updated_at = ?
              WHERE provider = ?
@@ -2690,9 +2859,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
                AND thread_id = ?
                AND turn_id = ?
                AND source = 'live'
+               AND status != 'superseded'
                AND usage_line_id != ?`,
-          )
-          .run(
+          )).run(
             now,
             line.provider,
             line.backend,
@@ -2700,12 +2869,24 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             line.turnId,
             line.usageLineId,
           );
+          if (changes > 0) {
+            supersededOtherRows = true;
+            anyMutation = true;
+          }
+        }
       }
-      const rowParams = toThreadUsageLineRowParams(line);
+      const limitObservation = params.limitObservations?.[line.usageLineId];
+      const rowParams: Record<string, unknown> = {
+        ...toThreadUsageLineRowParams(line),
+        rateLimitSnapshot: limitObservation ? JSON.stringify(limitObservation) : null,
+      };
       // A billing refresh usually leaves turn metadata unchanged. Avoid
       // touching the turn and its indexes for an updated_at-only refresh.
-      const { changes: turnChanges } = (usageTurnUpsert ??= this.stateDb.raw.prepare(
-          `INSERT INTO thread_usage_turns (
+      // Turn-less OpenAI Decisions monitor batches carry no turn metadata;
+      // omitting their turn row avoids dead rows and index writes.
+      const turnChanges = rowParams.usageTurnId !== null
+        ? (usageTurnUpsert ??= this.stateDb.raw.prepare(
+            `INSERT INTO thread_usage_turns (
             usage_turn_id,
             provider,
             backend,
@@ -2728,6 +2909,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             final_context_tokens,
             peak_context_tokens,
             model_context_window,
+            rate_limit_snapshot,
             updated_at
           ) VALUES (
             @usageTurnId,
@@ -2752,6 +2934,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             @finalContextTokens,
             @peakContextTokens,
             @modelContextWindow,
+            @rateLimitSnapshot,
             @updatedAt
           )
           ON CONFLICT(usage_turn_id) DO UPDATE SET
@@ -2799,6 +2982,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
               ELSE MAX(thread_usage_turns.peak_context_tokens, excluded.peak_context_tokens)
             END,
             model_context_window = COALESCE(excluded.model_context_window, thread_usage_turns.model_context_window),
+            rate_limit_snapshot = COALESCE(thread_usage_turns.rate_limit_snapshot, excluded.rate_limit_snapshot),
             updated_at = excluded.updated_at
           WHERE (thread_usage_turns.provider, thread_usage_turns.backend, thread_usage_turns.thread_id,
               thread_usage_turns.parent_thread_id, thread_usage_turns.turn_id)
@@ -2818,32 +3002,66 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             OR (excluded.observed_hot_replay_count IS NOT NULL AND thread_usage_turns.observed_hot_replay_count IS NOT excluded.observed_hot_replay_count)
             OR (excluded.final_context_tokens IS NOT NULL AND thread_usage_turns.final_context_tokens IS NOT excluded.final_context_tokens)
             OR (excluded.peak_context_tokens IS NOT NULL AND (thread_usage_turns.peak_context_tokens IS NULL OR excluded.peak_context_tokens > thread_usage_turns.peak_context_tokens))
-            OR (excluded.model_context_window IS NOT NULL AND thread_usage_turns.model_context_window IS NOT excluded.model_context_window)`,
-      )).run(rowParams);
+            OR (excluded.model_context_window IS NOT NULL AND thread_usage_turns.model_context_window IS NOT excluded.model_context_window)
+            OR (excluded.rate_limit_snapshot IS NOT NULL AND thread_usage_turns.rate_limit_snapshot IS NULL)`,
+          )).run(rowParams).changes
+        : 0;
+      if (turnChanges > 0) anyMutation = true;
 
-      if (line.source === "live" && line.scope === "turn" && line.turnId
-        && !params.fromReplay && existingRow
-        && usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_STABLE_BINDINGS)
-      ) {
+      let wroteLine = false;
+      if (existingRow && usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_STABLE_BINDINGS)) {
         const changedReplayTally = THREAD_USAGE_LINE_REPLAY_BINDINGS.some(([column, parameter]) =>
           rowParams[parameter] !== null && existingRow[column] !== rowParams[parameter],
         );
         if (changedReplayTally || !usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_ACCOUNTING_BINDINGS)) {
           (liveUsageLineUpdate ??= this.stateDb.raw.prepare(UPDATE_LIVE_THREAD_USAGE_SQL)).run(rowParams);
-        } else if (turnChanges > 0 && existingRow.updated_at !== rowParams.updatedAt) {
+          wroteLine = true;
+        } else if (
+          line.source === "live" && line.scope === "turn" && line.turnId
+          && !params.fromReplay && turnChanges > 0 && existingRow.updated_at !== rowParams.updatedAt
+        ) {
           // Startup repair uses the line timestamp to detect recent usage.
           // A genuine metadata change is a fresh observation even when the
           // accounting values match. Exact repeats skip both writes.
           (liveUsageLineTouch ??= this.stateDb.raw.prepare(
             "UPDATE thread_usage_lines SET updated_at = @updatedAt WHERE usage_line_id = @usageLineId",
           )).run(rowParams);
+          wroteLine = true;
+        }
+      } else if (existingRow && usageLineConflictIsNoOp(existingRow, rowParams)) {
+        if (turnChanges > 0 && !params.fromReplay && existingRow.updated_at !== rowParams.updatedAt) {
+          (liveUsageLineTouch ??= this.stateDb.raw.prepare(
+            "UPDATE thread_usage_lines SET updated_at = @updatedAt WHERE usage_line_id = @usageLineId",
+          )).run(rowParams);
+          wroteLine = true;
         }
       } else {
         (usageLineUpsert ??= this.stateDb.raw.prepare(THREAD_USAGE_LINE_UPSERT_SQL)).run(rowParams);
+        wroteLine = true;
+      }
+      if (wroteLine) {
+        anyMutation = true;
+        // Updating only this turn's own row cannot create a new unbounded
+        // predecessor for `turn_id != line.turnId`. Track single-turn updates
+        // so we can keep the boundary memo's ledger version current after
+        // summary initialization runs at the end of this transaction.
+        if (ledgerVersions && line.backend === "codex" && line.scope === "turn" && line.turnId) {
+          const memoKey = `${line.provider}\0${line.backend}\0${line.threadId}`;
+          const prev = singleTurnMemoCandidates.get(memoKey);
+          if (supersededOtherRows) {
+            singleTurnMemoCandidates.set(memoKey, null);
+          } else if (prev === undefined) {
+            singleTurnMemoCandidates.set(memoKey, { threadId: line.threadId, turnId: line.turnId });
+          } else if (prev !== null && prev.turnId !== line.turnId) {
+            singleTurnMemoCandidates.set(memoKey, null);
+          }
+        }
       }
 
       if (existing?.totalTokens === 0 && line.totalTokens > 0) {
-        this.boundPrecedingThreadUsageSync(line);
+        if (this.boundPrecedingThreadUsageSync(line, ledgerVersions, stagedBoundaryMemos)) {
+          anyMutation = true;
+        }
       }
       if (existing) {
         const existingRollupThreadId = existing.parentThreadId ?? existing.threadId;
@@ -2918,17 +3136,21 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       // stale update can overwrite its predecessor earlier in the same batch.
       if (lines.length > 1) {
         for (const line of lines) {
-          this.boundPrecedingThreadUsageSync(line);
+          if (this.boundPrecedingThreadUsageSync(line, ledgerVersions, stagedBoundaryMemos)) {
+            anyMutation = true;
+          }
         }
       }
       for (let index = 0; index < lines.length; index += 1) {
         lines[index] = upsertLine(lines[index]!);
       }
       for (const completion of params.acpCompletions ?? []) {
-        this.persistCompletedAcpContext(completion);
+        if (this.persistCompletedAcpContext(completion)) {
+          anyMutation = true;
+        }
       }
 
-      return [
+      const summaries = [
         ...[...unchangedSummaries.entries()]
           .filter(([key]) => !summaryTargets.has(key))
           .map(([, summary]) => summary),
@@ -2936,10 +3158,34 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           this.readOrInitializeThreadPricingSummarySync(target),
         ),
       ];
+      if (ledgerVersions) {
+        for (const [memoKey, candidate] of singleTurnMemoCandidates) {
+          if (!candidate) continue;
+          const memo = stagedBoundaryMemos.get(memoKey) ?? this.codexUsageBoundaryMemo.get(memoKey);
+          if (memo && memo.turnId === candidate.turnId) {
+            stagedBoundaryMemos.set(memoKey, {
+              ...memo,
+              ledgerVersion: ledgerVersions.get(candidate.threadId) ?? 0,
+            });
+          }
+        }
+      }
+      return summaries;
     });
 
     const summaries = upsert();
-    if (params.fromReplay && summaryTargets.size) this.pricingRepairGeneration++;
+    // Apply staged boundary memos only after the SQLite transaction commits,
+    // and never inside a caller-owned outer transaction that could roll back.
+    if (!db.inTransaction && stagedBoundaryMemos.size > 0) {
+      for (const [memoKey, memo] of stagedBoundaryMemos) {
+        this.codexUsageBoundaryMemo.delete(memoKey);
+        this.codexUsageBoundaryMemo.set(memoKey, memo);
+      }
+      while (this.codexUsageBoundaryMemo.size > 512) {
+        this.codexUsageBoundaryMemo.delete(this.codexUsageBoundaryMemo.keys().next().value!);
+      }
+    }
+    if (params.fromReplay && anyMutation && summaryTargets.size) this.pricingRepairGeneration++;
     return { lines, summaries };
   }
 
@@ -2976,7 +3222,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }): boolean {
     // The ledger link is authoritative even across provider or thread identities.
     const turn = this.stateDb.raw.prepare(
-      `SELECT turn.completed_at, turn.completed_at_inferred FROM thread_usage_turns AS turn
+      `SELECT turn.completed_at, turn.completed_at_inferred, turn.rate_limit_snapshot FROM thread_usage_turns AS turn
         WHERE turn.backend = ? AND turn.thread_id = ? AND turn.turn_id = ?
           AND EXISTS (
             SELECT 1 FROM thread_usage_lines AS line
@@ -2987,9 +3233,34 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     ).get(params.backend, params.threadId, params.turnId) as {
       completed_at: number | null;
       completed_at_inferred: number | null;
+      rate_limit_snapshot: string | null;
     } | undefined;
-    if (!turn || (turn.completed_at !== null && turn.completed_at_inferred !== 1)) {
+    if (!turn) {
       return false;
+    }
+    const alreadyObservedEnd = turn.completed_at !== null && turn.completed_at_inferred !== 1;
+    if (alreadyObservedEnd) {
+      if (
+        !params.limitObservation
+        || turn.rate_limit_snapshot !== null
+        || turn.completed_at !== params.completedAt
+      ) {
+        return false;
+      }
+      const result = this.stateDb.raw.prepare(
+        `UPDATE thread_usage_turns
+            SET rate_limit_snapshot = ?, updated_at = ?
+          WHERE backend = ? AND thread_id = ? AND turn_id = ?
+            AND completed_at = ? AND rate_limit_snapshot IS NULL`,
+      ).run(
+        JSON.stringify(params.limitObservation),
+        Date.now(),
+        params.backend,
+        params.threadId,
+        params.turnId,
+        params.completedAt,
+      );
+      return result.changes > 0;
     }
     const result = this.stateDb.raw.prepare(
       `UPDATE thread_usage_turns
@@ -3400,21 +3671,45 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }> {
     validateUsageActivityWindow(request);
     const db = this.stateDb.raw;
-    // total_changes catches local SQL, including title and automation writes;
-    // data_version catches every other connection, including older builds.
+    // Table-scoped TEMP triggers track only the tables materializeUsageActivity
+    // reads, so unrelated writes (overlays, meta, tool invocations, PR status)
+    // do not bust the cache; data_version catches every other connection.
     // Never cache a transaction's snapshot or expose a cached object to callers.
     const dataVersion = db.pragma("data_version", { simple: true }) as number;
-    const { changes } = db.prepare("SELECT total_changes() AS changes").get() as { changes: number };
+    const activityVersion = sqliteUsageActivityChangeVersion(db);
+    const windowKey = `${request.from}:${request.to}`;
     const cached = this.usageActivityCache;
-    if (!db.inTransaction && cached && cached.from === request.from && cached.to === request.to
-      && cached.dataVersion === dataVersion && cached.changes === changes) {
-      return structuredClone(cached.activity);
+    if (
+      !db.inTransaction
+      && activityVersion !== undefined
+      && cached
+      && cached.dataVersion === dataVersion
+      && cached.activityVersion === activityVersion
+    ) {
+      const hit = cached.entries.get(windowKey);
+      if (hit) {
+        cached.entries.delete(windowKey);
+        cached.entries.set(windowKey, hit);
+        return structuredClone(hit);
+      }
     }
     // The version checks and all dependent reads share one read snapshot.
     // A writer committing between the checks and BEGIN only invalidates the
     // cache early on the next read; it cannot leave stale data cached as current.
     const activity = db.transaction(() => this.materializeUsageActivity(request))();
-    if (!db.inTransaction) this.usageActivityCache = { ...request, dataVersion, changes, activity };
+    if (!db.inTransaction && activityVersion !== undefined) {
+      const entries = cached && cached.dataVersion === dataVersion && cached.activityVersion === activityVersion
+        ? cached.entries
+        : new Map<string, { rows: UsageActivityRow[]; truncated: boolean; limitHistory: UsageLimitObservation[] }>();
+      entries.delete(windowKey);
+      entries.set(windowKey, activity);
+      while (entries.size > 8) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      this.usageActivityCache = { dataVersion, activityVersion, entries };
+    }
     return structuredClone(activity);
   }
 
@@ -3424,75 +3719,200 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     type ActivityRow = ThreadUsageLineRow & {
       activity_started_at: number | null; activity_completed_at: number | null;
       activity_rate_limit_snapshot: string | null;
+      rollup_count?: number;
     };
-    // Read PwrAgent's ledger once, without parent-thread joins that duplicate
-    // helper costs. Candidate timestamps are not used to apportion turn cost.
+    type CombinedActivityRow = ThreadUsageLineRow & {
+      activity_started_at: number | null;
+      activity_completed_at: number | null;
+      activity_rate_limit_snapshot: string | null;
+      row_updated_at: number;
+      rollup_count: number | null;
+      sum_input_tokens: number | null;
+      sum_cached_input_tokens: number | null;
+      sum_uncached_input_tokens: number | null;
+      sum_cache_write_input_tokens: number | null;
+      sum_output_tokens: number | null;
+      sum_reasoning_output_tokens: number | null;
+      sum_total_tokens: number | null;
+      sum_cached_input_cost_micros: number | null;
+      sum_uncached_input_cost_micros: number | null;
+      sum_cache_write_input_cost_micros: number | null;
+      sum_output_cost_micros: number | null;
+      sum_total_cost_micros: number | null;
+    };
+    // Read PwrAgent's ledger once in a single scan, without parent-thread joins
+    // that duplicate helper costs. Candidate timestamps are not used to
+    // apportion turn cost.
     //
     // A monitor line is written already finalized and never gets a completion
     // time, so its write time is its completion. An open row whose last update
     // predates the window recorded no usage inside it: a turn whose completion
     // was never observed would otherwise match every later window.
     //
-    // Background helpers (Token Miser, title generation) write one monitor
-    // line per run, hundreds a day, each worth a fraction of a cent. The
-    // contained ones are read separately and rolled up per parent thread, so
-    // they cannot spend the row bound meant for turns.
-    const rows = this.stateDb.raw.prepare(`
-      SELECT l.*, COALESCE(t.started_at, l.created_at) AS activity_started_at,
-        COALESCE(t.completed_at, l.completed_at,
-          CASE WHEN l.scope = 'monitor' AND l.status = 'finalized' THEN l.created_at END) AS activity_completed_at,
-        t.rate_limit_snapshot AS activity_rate_limit_snapshot
-      FROM thread_usage_lines l
-        LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
-       WHERE l.status != 'superseded'
-         AND activity_started_at < @to
-         AND CASE WHEN activity_completed_at IS NULL THEN l.updated_at >= @from
-                  ELSE activity_completed_at >= @from END
-         AND NOT (l.scope = 'monitor' AND l.status = 'finalized'
-           AND COALESCE(l.source_item_id, '') LIKE 'system:%'
-           AND activity_started_at >= @from AND activity_completed_at < @to)
-       ORDER BY l.updated_at DESC, l.usage_line_id
-       LIMIT 5001
-    `).all({ from: request.from, to: request.to }) as ActivityRow[];
-    // Aggregate in SQLite. Only one representative ledger row per group
-    // crosses into JS, including in a window containing thousands of helpers.
-    const helperRows = this.stateDb.raw.prepare(`
-      WITH candidates AS (
-        SELECT l.*,
+    // Background helpers (Token Miser, title generation, Factory decisions)
+    // write monitor lines that are aggregated in SQLite from the same window
+    // scan so they cannot spend the 5,000-row bound meant for turns and only
+    // one representative ledger row per group crosses into JS.
+    const combined = this.stateDb.raw.prepare(`
+      WITH candidate_turn_ids(usage_turn_id, backend, thread_id) AS MATERIALIZED (
+        SELECT usage_turn_id, backend, thread_id
+        FROM thread_usage_turns INDEXED BY idx_thread_usage_turns_activity_completed
+        WHERE completed_at IS NOT NULL AND completed_at >= @from
+      ),
+      candidate_line_rowids(line_rowid) AS MATERIALIZED (
+        SELECT rowid
+        FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_activity_completed
+        WHERE status != 'superseded'
+          AND (completed_at IS NOT NULL OR (scope = 'monitor' AND status = 'finalized'))
+          AND COALESCE(completed_at, created_at) >= @from
+        UNION
+        SELECT rowid
+        FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_activity_open
+        WHERE status != 'superseded'
+          AND completed_at IS NULL
+          AND NOT (scope = 'monitor' AND status = 'finalized')
+          AND updated_at >= @from
+        UNION
+        SELECT l.rowid
+        FROM candidate_turn_ids ct
+        CROSS JOIN thread_usage_lines l INDEXED BY idx_thread_usage_lines_completion_turn
+          ON l.usage_turn_id = ct.usage_turn_id
+        WHERE l.source = 'live' AND l.scope = 'turn' AND l.parent_thread_id IS NULL
+          AND l.status != 'superseded' AND l.usage_turn_id IS NOT NULL
+        UNION
+        SELECT l.rowid
+        FROM candidate_turn_ids ct
+        CROSS JOIN thread_usage_lines l INDEXED BY idx_thread_usage_lines_gate_usage_turn
+          ON l.backend = ct.backend AND l.thread_id = ct.thread_id AND l.usage_turn_id = ct.usage_turn_id
+        WHERE l.status != 'superseded' AND l.usage_turn_id IS NOT NULL
+      ),
+      windowed AS MATERIALIZED (
+        SELECT l.usage_line_id, l.backend, l.provider, l.thread_id, l.parent_thread_id,
+          l.source, l.source_item_id, l.scope, l.status, l.model, l.price_status, l.currency,
+          l.account_key, l.updated_at,
+          l.input_tokens, l.cached_input_tokens, l.uncached_input_tokens, l.cache_write_input_tokens,
+          l.output_tokens, l.reasoning_output_tokens, l.total_tokens,
+          l.cached_input_cost_micros, l.uncached_input_cost_micros, l.cache_write_input_cost_micros,
+          l.output_cost_micros, l.total_cost_micros,
           COALESCE(t.started_at, l.created_at) AS activity_started_at,
-          COALESCE(t.completed_at, l.completed_at, l.created_at) AS activity_completed_at
-        FROM thread_usage_lines l
-          LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
-        WHERE l.scope = 'monitor' AND l.status = 'finalized'
-          AND COALESCE(l.source_item_id, '') LIKE 'system:%'
-          AND activity_started_at >= @from AND activity_completed_at < @to
-      ), groups AS (
-        SELECT MIN(l.usage_line_id) AS representative,
-          MIN(l.activity_started_at) AS activity_started_at, MAX(l.activity_completed_at) AS activity_completed_at,
-          MAX(l.updated_at) AS updated_at, COUNT(*) AS rollup_count,
-          SUM(l.input_tokens) AS input_tokens, SUM(l.cached_input_tokens) AS cached_input_tokens,
-          SUM(l.uncached_input_tokens) AS uncached_input_tokens,
-          SUM(l.cache_write_input_tokens) AS cache_write_input_tokens,
-          SUM(l.output_tokens) AS output_tokens, SUM(l.reasoning_output_tokens) AS reasoning_output_tokens,
-          SUM(l.total_tokens) AS total_tokens,
-          SUM(l.cached_input_cost_micros) AS cached_input_cost_micros,
-          SUM(l.uncached_input_cost_micros) AS uncached_input_cost_micros,
-          SUM(l.cache_write_input_cost_micros) AS cache_write_input_cost_micros,
-          SUM(l.output_cost_micros) AS output_cost_micros, SUM(l.total_cost_micros) AS total_cost_micros
-        FROM candidates l
-        GROUP BY l.backend, l.provider,
-          COALESCE(NULLIF(CASE WHEN instr(substr(l.source_item_id, 8), ':') > 0
-            THEN substr(l.source_item_id, 8, instr(substr(l.source_item_id, 8), ':') - 1)
-            ELSE substr(l.source_item_id, 8) END, ''), 'helper'),
-          COALESCE(l.parent_thread_id, l.thread_id), COALESCE(l.model, ''), l.price_status, l.currency,
-          COALESCE(l.account_key, ''),
-          CAST(l.activity_completed_at / @step AS INTEGER)
-            - (l.activity_completed_at < 0 AND l.activity_completed_at % @step != 0)
+          COALESCE(t.completed_at, l.completed_at,
+            CASE WHEN l.scope = 'monitor' AND l.status = 'finalized' THEN l.created_at END) AS activity_completed_at,
+          t.rate_limit_snapshot AS activity_rate_limit_snapshot,
+          (l.scope = 'monitor' AND l.status = 'finalized'
+            AND COALESCE(l.source_item_id, '') LIKE 'system:%'
+            AND COALESCE(t.started_at, l.created_at) >= @from
+            AND COALESCE(t.completed_at, l.completed_at, l.created_at) < @to) AS is_helper
+        FROM candidate_line_rowids c
+        CROSS JOIN thread_usage_lines l ON l.rowid = c.line_rowid
+        LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
+        WHERE l.status != 'superseded'
+          AND activity_started_at < @to
+          AND CASE WHEN activity_completed_at IS NULL THEN l.updated_at >= @from
+                   ELSE activity_completed_at >= @from END
+      ),
+      visible AS (
+        SELECT w.usage_line_id AS row_id, w.activity_started_at, w.activity_completed_at,
+          w.activity_rate_limit_snapshot, w.updated_at AS row_updated_at,
+          NULL AS rollup_count,
+          NULL AS sum_input_tokens, NULL AS sum_cached_input_tokens, NULL AS sum_uncached_input_tokens,
+          NULL AS sum_cache_write_input_tokens, NULL AS sum_output_tokens, NULL AS sum_reasoning_output_tokens,
+          NULL AS sum_total_tokens, NULL AS sum_cached_input_cost_micros, NULL AS sum_uncached_input_cost_micros,
+          NULL AS sum_cache_write_input_cost_micros, NULL AS sum_output_cost_micros, NULL AS sum_total_cost_micros
+        FROM windowed w
+        WHERE w.is_helper = 0
+        ORDER BY w.updated_at DESC, w.usage_line_id
+        LIMIT 5001
+      ),
+      helpers AS (
+        SELECT MIN(w.usage_line_id) AS row_id,
+          MIN(w.activity_started_at) AS activity_started_at,
+          MAX(w.activity_completed_at) AS activity_completed_at,
+          NULL AS activity_rate_limit_snapshot,
+          MAX(w.updated_at) AS row_updated_at,
+          SUM(
+            CASE
+              WHEN w.source = 'openai_decisions'
+                AND instr(w.source_item_id, ':batch:') > 0
+                AND instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') > 0
+                AND substr(
+                  substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7),
+                  instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') + 1
+                ) GLOB '[1-9]*'
+                AND substr(
+                  substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7),
+                  instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') + 1
+                ) NOT GLOB '*[^0-9]*'
+              THEN CAST(
+                substr(
+                  substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7),
+                  instr(substr(w.source_item_id, instr(w.source_item_id, ':batch:') + 7), ':') + 1
+                ) AS INTEGER
+              )
+              ELSE 1
+            END
+          ) AS rollup_count,
+          SUM(w.input_tokens) AS sum_input_tokens,
+          SUM(w.cached_input_tokens) AS sum_cached_input_tokens,
+          SUM(w.uncached_input_tokens) AS sum_uncached_input_tokens,
+          SUM(w.cache_write_input_tokens) AS sum_cache_write_input_tokens,
+          SUM(w.output_tokens) AS sum_output_tokens,
+          SUM(w.reasoning_output_tokens) AS sum_reasoning_output_tokens,
+          SUM(w.total_tokens) AS sum_total_tokens,
+          SUM(w.cached_input_cost_micros) AS sum_cached_input_cost_micros,
+          SUM(w.uncached_input_cost_micros) AS sum_uncached_input_cost_micros,
+          SUM(w.cache_write_input_cost_micros) AS sum_cache_write_input_cost_micros,
+          SUM(w.output_cost_micros) AS sum_output_cost_micros,
+          SUM(w.total_cost_micros) AS sum_total_cost_micros
+        FROM windowed w
+        WHERE w.is_helper = 1
+        GROUP BY w.backend, w.provider,
+          COALESCE(NULLIF(CASE WHEN instr(substr(w.source_item_id, 8), ':') > 0
+            THEN substr(w.source_item_id, 8, instr(substr(w.source_item_id, 8), ':') - 1)
+            ELSE substr(w.source_item_id, 8) END, ''), 'helper'),
+          COALESCE(w.parent_thread_id, w.thread_id), COALESCE(w.model, ''), w.price_status, w.currency,
+          COALESCE(w.account_key, ''),
+          CAST(w.activity_completed_at / @step AS INTEGER)
+            - (w.activity_completed_at < 0 AND w.activity_completed_at % @step != 0)
       )
-      SELECT l.*, g.* FROM groups g
-        JOIN thread_usage_lines l ON l.usage_line_id = g.representative
-      ORDER BY g.representative
-    `).all({ from: request.from, to: request.to, step: usageRollupStep(request.from, request.to) }) as ActivityRow[];
+      SELECT l.*, r.activity_started_at, r.activity_completed_at, r.activity_rate_limit_snapshot,
+        r.row_updated_at, r.rollup_count,
+        r.sum_input_tokens, r.sum_cached_input_tokens, r.sum_uncached_input_tokens,
+        r.sum_cache_write_input_tokens, r.sum_output_tokens, r.sum_reasoning_output_tokens,
+        r.sum_total_tokens, r.sum_cached_input_cost_micros, r.sum_uncached_input_cost_micros,
+        r.sum_cache_write_input_cost_micros, r.sum_output_cost_micros, r.sum_total_cost_micros
+      FROM (
+        SELECT 0 AS branch_order, * FROM visible
+        UNION ALL
+        SELECT 1 AS branch_order, * FROM helpers
+      ) r
+      JOIN thread_usage_lines l ON l.usage_line_id = r.row_id
+      ORDER BY r.branch_order, CASE WHEN r.branch_order = 0 THEN -r.row_updated_at END, r.row_id
+    `).all({ from: request.from, to: request.to, step: usageRollupStep(request.from, request.to) }) as CombinedActivityRow[];
+    const rows: ActivityRow[] = [];
+    const helperRows: ActivityRow[] = [];
+    for (const row of combined) {
+      if (row.rollup_count === null) {
+        rows.push({ ...row, rollup_count: undefined });
+      } else {
+        helperRows.push({
+          ...row,
+          updated_at: row.row_updated_at,
+          rollup_count: row.rollup_count,
+          input_tokens: row.sum_input_tokens ?? row.input_tokens,
+          cached_input_tokens: row.sum_cached_input_tokens ?? row.cached_input_tokens,
+          uncached_input_tokens: row.sum_uncached_input_tokens ?? row.uncached_input_tokens,
+          cache_write_input_tokens: row.sum_cache_write_input_tokens ?? row.cache_write_input_tokens,
+          output_tokens: row.sum_output_tokens ?? row.output_tokens,
+          reasoning_output_tokens: row.sum_reasoning_output_tokens ?? row.reasoning_output_tokens,
+          total_tokens: row.sum_total_tokens ?? row.total_tokens,
+          cached_input_cost_micros: row.sum_cached_input_cost_micros ?? row.cached_input_cost_micros,
+          uncached_input_cost_micros: row.sum_uncached_input_cost_micros ?? row.uncached_input_cost_micros,
+          cache_write_input_cost_micros: row.sum_cache_write_input_cost_micros ?? row.cache_write_input_cost_micros,
+          output_cost_micros: row.sum_output_cost_micros ?? row.output_cost_micros,
+          total_cost_micros: row.sum_total_cost_micros ?? row.total_cost_micros,
+        });
+      }
+    }
     const visibleRows = rows.slice(0, 5000);
     const identityFor = (row: { backend: string; thread_id: string }) => buildLegacyEncodedThreadIdentityKey(
       row.backend as AppServerBackendKind, row.thread_id,
@@ -3654,11 +4074,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return structuredClone(this.readStoredThreadPricing(params));
   }
 
-  private readStoredThreadPricing(params: ThreadPricingReadParams, ownedSnapshot = false): ThreadPricingLedgerRead {
+  private readStoredThreadPricing(
+    params: ThreadPricingReadParams,
+    ownedSnapshot = false,
+    onRepairNeeded?: () => void,
+  ): ThreadPricingLedgerRead {
     const db = this.stateDb.raw;
     const ledgerVersions = sqliteUsageLedgerVersions(db);
     if (!ledgerVersions || (db.inTransaction && !ownedSnapshot)) {
-      return this.withOmittedAntigravitySubAgentCount(params, this.materializeThreadPricing(params));
+      return this.withOmittedAntigravitySubAgentCount(
+        params,
+        this.materializeThreadPricing(params, { allowLazyReprice: !ownedSnapshot, onRepairNeeded }),
+      );
     }
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const dataVersion = db.pragma("data_version", { simple: true }) as number;
@@ -3685,21 +4112,30 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       });
       return pricing;
     }
-    const basePricing = this.materializeThreadPricing(params);
-    const pricing = this.withOmittedAntigravitySubAgentCount(params, basePricing);
-    // Lazy repricing may have written; record the version after it.
-    this.threadPricingCache.set(key, {
-      dataVersion,
-      ledgerVersion: ledgerVersions.get(params.threadId) ?? 0,
-      subAgentRevision: this.readAntigravitySubAgentRevision(params),
-      basePricing,
-      pricing,
+    let repairNeeded = false;
+    const basePricing = this.materializeThreadPricing(params, {
+      allowLazyReprice: !ownedSnapshot,
+      onRepairNeeded: () => {
+        repairNeeded = true;
+        onRepairNeeded?.();
+      },
     });
-    for (const staleKey of this.threadPricingCache.keys()) {
-      if (this.threadPricingCache.size <= THREAD_PRICING_CACHE_THREADS) {
-        break;
+    const pricing = this.withOmittedAntigravitySubAgentCount(params, basePricing);
+    if (!repairNeeded) {
+      // Lazy repricing may have written; record the version after it.
+      this.threadPricingCache.set(key, {
+        dataVersion,
+        ledgerVersion: ledgerVersions.get(params.threadId) ?? 0,
+        subAgentRevision: this.readAntigravitySubAgentRevision(params),
+        basePricing,
+        pricing,
+      });
+      for (const staleKey of this.threadPricingCache.keys()) {
+        if (this.threadPricingCache.size <= THREAD_PRICING_CACHE_THREADS) {
+          break;
+        }
+        this.threadPricingCache.delete(staleKey);
       }
-      this.threadPricingCache.delete(staleKey);
     }
     return pricing;
   }
@@ -3714,7 +4150,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const { backend, threadId } = params;
     const key = buildThreadIdentityKey(backend, threadId);
     let entry = this.openPricingPages.get(key);
-    if (entry?.index && entry.dirty.size && this.firstUnpricedBatchHasModel(params)) {
+    const currentDataVersion = db.pragma("data_version", { simple: true }) as number;
+    const needsRepriceCheck = !entry?.index
+      || entry.dirty.size > 0
+      || entry.version !== currentDataVersion
+      || entry.accountingOwner !== params.overlay?.accountingOwner
+      || entry.decorationKey !== params.overlay?.decorationKey;
+    if (
+      needsRepriceCheck
+      && !this.isThreadRepriceUnchanged(params)
+      && this.firstUnpricedBatchHasModel(params)
+    ) {
       await this.repriceThreadUsageHistory(params);
       entry = this.openPricingPages.get(key);
     }
@@ -3777,7 +4223,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         }
         page.index = undefined;
       }
-      return db.transaction(() => {
+      let needsExternalReprice = false;
+      const readSnapshot = db.transaction((allowRetry: boolean) => {
         const version = db.pragma("data_version", { simple: true }) as number;
         const overlay = params.overlay;
         page.liveLines.sync(overlay?.lines, page.dirty);
@@ -3857,7 +4304,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           page.cards = new PricingPageCards();
           page.dirtyCards.clear();
           page.localIds.clear();
-          const baseline = this.readStoredThreadPricing(params, true);
+          const baseline = this.readStoredThreadPricing(params, true, () => {
+            needsExternalReprice = true;
+          });
+          if (needsExternalReprice && allowRetry) {
+            return undefined;
+          }
           if (page.accounting) {
             page.accounting.reset();
             page.prices = new PricingPagePrices(threadId);
@@ -3922,7 +4374,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           }
         }
         return { ...history, tokenMiserGateTotals };
-      })();
+      });
+      let result = readSnapshot(true);
+      if (needsExternalReprice) {
+        await this.repriceThreadUsageHistory(params);
+        if (this.openPricingPages.get(key) !== page) return undefined;
+        needsExternalReprice = false;
+        result = readSnapshot(false);
+      }
+      return result;
     } catch (error) {
       page.stop();
       this.openPricingPages.delete(key);
@@ -3942,7 +4402,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       direct_ceiling: number | null; parent_ceiling: number | null; direct_replacement: number | null; parent_replacement: number | null;
     };
     let summary = readSummary();
-    if (summary.unpriced && this.firstUnpricedBatchHasModel(params)) {
+    if (
+      summary.unpriced
+      && !this.isThreadRepriceUnchanged(params)
+      && this.firstUnpricedBatchHasModel(params)
+    ) {
       // A better-sqlite3 transaction callback cannot await. Complete the repair
       // and total on its snapshot before returning the promise to the caller.
       const pending = this.repriceThreadUsageHistory(params);
@@ -4071,7 +4535,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       ({ id, startedAt: startedAt ?? undefined, completedAt: completedAt ?? undefined }));
   }
 
-  private materializeThreadPricing(params: ThreadPricingReadParams): ThreadPricingLedgerRead {
+  private materializeThreadPricing(
+    params: ThreadPricingReadParams,
+    options?: { allowLazyReprice?: boolean; onRepairNeeded?: () => void },
+  ): ThreadPricingLedgerRead {
     const lineRows = this.stateDb.raw
       .prepare(
         `SELECT *
@@ -4147,8 +4614,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
 
       if (repairs.length > 0) {
-        this.persistThreadUsagePricingRepairsSync(repairs, params.onRepriced);
-        return this.materializeThreadPricing(params);
+        if (options?.allowLazyReprice === false) {
+          options.onRepairNeeded?.();
+        } else {
+          this.persistThreadUsagePricingRepairsSync(repairs, params.onRepriced);
+          return this.materializeThreadPricing(params, options);
+        }
       }
     }
 
@@ -4440,7 +4911,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     };
 
     const changedTurns: ThreadUsageLineRecord[] = [];
-    this.stateDb.raw.transaction(() => {
+    const applyRepairs = this.stateDb.raw.transaction(() => {
       for (const { existing, repaired } of repairs) {
         const result = updateLine.run({
           cacheWriteInputCostMicros:
@@ -4482,7 +4953,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       for (const target of summaryTargets.values()) {
         this.readOrInitializeThreadPricingSummarySync(target);
       }
-    })();
+    });
+    if (this.stateDb.raw.inTransaction) applyRepairs();
+    else applyRepairs.immediate();
     this.pricingRepairGeneration++;
     if (onRepriced) changedTurns.forEach(onRepriced);
   }
@@ -4734,6 +5207,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     invocation: ThreadToolInvocationRecord;
   }): Promise<ThreadToolInvocationRecord> {
     return this.upsertThreadToolInvocationSync(params);
+  }
+
+  async upsertThreadToolInvocations(params: {
+    invocations: readonly ThreadToolInvocationRecord[];
+  }): Promise<ThreadToolInvocationRecord[]> {
+    if (params.invocations.length === 0) {
+      return [];
+    }
+    return this.stateDb.raw.transaction(() =>
+      params.invocations.map((invocation) => this.upsertThreadToolInvocationSync({ invocation })),
+    )();
   }
 
   private upsertThreadToolInvocationSync(params: {
@@ -5336,10 +5820,43 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
    * staged. Page in ledger order and yield between groups, with one repair
    * transaction per pass, exactly as materializeThreadPricing does.
    */
+  private isThreadRepriceUnchanged(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+  }): boolean {
+    const db = this.stateDb.raw;
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    const memo = this.unrepriceableThreadLedgerVersions.get(key);
+    if (!memo) return false;
+    const versions = sqliteUsageLedgerVersions(db);
+    if (!versions) return false;
+    const ledgerVersion = versions.get(params.threadId) ?? 0;
+    const dataVersion = db.pragma("data_version", { simple: true }) as number;
+    return memo.ledgerVersion === ledgerVersion && memo.dataVersion === dataVersion;
+  }
+
+  private markThreadRepriceUnchanged(
+    params: { backend: ThreadOverlayState["backend"]; threadId: string },
+    ledgerVersion: number,
+    dataVersion: number,
+  ): void {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    this.unrepriceableThreadLedgerVersions.delete(key);
+    this.unrepriceableThreadLedgerVersions.set(key, { ledgerVersion, dataVersion });
+    while (this.unrepriceableThreadLedgerVersions.size > 1_024) {
+      this.unrepriceableThreadLedgerVersions.delete(
+        this.unrepriceableThreadLedgerVersions.keys().next().value!,
+      );
+    }
+  }
+
   private repriceThreadUsageHistory(
     params: ThreadPricingReadParams,
     readRequestedRepairs?: () => Set<string>,
   ): void | Promise<void> {
+    if (!readRequestedRepairs && this.isThreadRepriceUnchanged(params)) {
+      return;
+    }
     const batches = this.threadUsagePricingRepairBatches(params, readRequestedRepairs);
     if (batches.next().done) return;
     // Only a repair outside a caller-owned transaction yields a batch.
@@ -5407,7 +5924,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         }
       }
       if (stale) continue;
-      if (repairs.length === 0) return;
+      if (repairs.length === 0) {
+        if (!readRequestedRepairs && !db.inTransaction && versions) {
+          this.markThreadRepriceUnchanged(params, version, dataVersion as number);
+        }
+        return;
+      }
       this.persistThreadUsagePricingRepairsSync(repairs, params.onRepriced);
       if (requested?.size === 0) return;
       // Repairs regroup the remaining unpriced rows. The old recursive full
@@ -5764,14 +6286,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
    * Lists non-archived, non-tombstoned local threads that carry at least one
    * pull-request attachment, along with their snooze/settle state. Read-only.
    */
-  listLocalThreadPullRequestAttachments(): Array<{
-    backend: AppServerBackendKind;
-    threadId: string;
-    title?: string;
-    snoozedUntil?: number;
-    settledAt?: number;
-    prs: PrSummary[];
-  }> {
+  listLocalThreadPullRequestAttachments(): LocalThreadPrAttachment[] {
     const inTransaction = this.stateDb.raw.inTransaction;
     const dataVersion = this.stateDb.raw.pragma("data_version", { simple: true }) as number;
     const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
@@ -5807,14 +6322,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       settled_at: number | null;
       prs: string | null;
     }>;
-    const results: Array<{
-      backend: AppServerBackendKind;
-      threadId: string;
-      title?: string;
-      snoozedUntil?: number;
-      settledAt?: number;
-      prs: PrSummary[];
-    }> = [];
+    const results: LocalThreadPrAttachment[] = [];
     for (const row of rows) {
       let parsedPrs: unknown;
       try {
@@ -5842,6 +6350,24 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       this.localThreadPrAttachmentsCache = { dataVersion, threadChanges, rows: results };
     }
     return results;
+  }
+
+  /** Reuse the overlay snapshot and its invalidation for PR-scoped notice ownership. */
+  readLocalThreadAttachmentsForPr(key: string): readonly LocalThreadPrAttachment[] {
+    const rows = this.listLocalThreadPullRequestAttachments();
+    const cache = this.localThreadPrAttachmentsCache;
+    if (cache?.rows === rows && cache.byPr) return cache.byPr.get(key) ?? [];
+    const byPr = new Map<string, LocalThreadPrAttachment[]>();
+    for (const row of rows) {
+      for (const pr of row.prs) {
+        const prKey = buildPullRequestStatusKey(pr);
+        const owners = byPr.get(prKey);
+        if (owners) owners.push(row);
+        else byPr.set(prKey, [row]);
+      }
+    }
+    if (cache?.rows === rows) cache.byPr = byPr;
+    return byPr.get(key) ?? [];
   }
 
   /**
@@ -11903,7 +12429,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   async listDirectoryLaunchpads(): Promise<DirectoryLaunchpadOverlayState[]> {
     const rows = this.stateDb.raw
-      .prepare("SELECT payload FROM directory_launchpads")
+      .prepare("SELECT payload FROM directory_launchpads ORDER BY updated_at DESC, directory_path ASC")
       .all() as { payload: string }[];
     return rows.map((r) =>
       projectNavigationLaunchpadProviderSettings(
@@ -13183,9 +13709,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     );
   }
 
-  private boundPrecedingThreadUsageSync(input: ThreadUsageLineRecord): void {
+  private boundPrecedingThreadUsageSync(
+    input: ThreadUsageLineRecord,
+    ledgerVersions?: ReadonlyMap<string, number>,
+    stagedBoundaryMemos?: Map<string, {
+      turnId: string;
+      baseline: number;
+      cumulativeTotalTokens: number;
+      totalTokensPositive: boolean;
+      ledgerVersion: number;
+      dataVersion: number;
+    }>,
+  ): boolean {
     if (this.readProtectedThreadUsageSync(input)) {
-      return;
+      return false;
     }
     const line = this.readThreadUsageLineSync(input.usageLineId) ?? input;
     if (
@@ -13194,10 +13731,35 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && line.cumulativeTotalTokens !== undefined
       && line.cumulativeTotalTokens >= line.totalTokens
     ) {
+      const db = this.stateDb.raw;
+      const baseline = line.cumulativeTotalTokens - line.totalTokens;
+      const totalTokensPositive = line.totalTokens > 0;
+      const memoKey = `${line.provider}\0${line.backend}\0${line.threadId}`;
+      const currentLedgerVersion = ledgerVersions ? (ledgerVersions.get(line.threadId) ?? 0) : undefined;
+      const dataVersion = currentLedgerVersion !== undefined
+        ? (db.pragma("data_version", { simple: true }) as number)
+        : undefined;
+      if (currentLedgerVersion !== undefined && dataVersion !== undefined) {
+        const memo = stagedBoundaryMemos?.get(memoKey) ?? this.codexUsageBoundaryMemo.get(memoKey);
+        if (
+          memo
+          && memo.turnId === line.turnId
+          && memo.ledgerVersion === currentLedgerVersion
+          && memo.dataVersion === dataVersion
+          && baseline <= memo.baseline
+          && (
+            memo.totalTokensPositive
+            || (!totalTokensPositive && line.cumulativeTotalTokens <= memo.cumulativeTotalTokens)
+          )
+        ) {
+          return false;
+        }
+      }
       // The successor's per-turn delta excludes this durable cumulative
       // prefix. Finalize only non-overlapping, attributed turn aggregates;
       // elapsed time, turn ids, and replay order are not ordering evidence.
-      const predecessor = this.stateDb.raw.prepare(
+      const predecessor = prepareSqliteRead(
+        db,
         `SELECT 1 FROM thread_usage_lines l
          WHERE provider = ? AND backend = ? AND thread_id = ? AND turn_id != ?
            AND scope = 'turn' AND status != 'superseded'
@@ -13213,28 +13775,55 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
          LIMIT 1`,
       ).get(
         line.provider, line.backend, line.threadId, line.turnId,
-        line.cumulativeTotalTokens, line.cumulativeTotalTokens - line.totalTokens,
+        line.cumulativeTotalTokens, baseline,
       );
-      if (!predecessor) {
-        return;
+      let inserted = false;
+      if (predecessor) {
+        const result = db.prepare(
+          `INSERT OR IGNORE INTO thread_usage_boundaries
+             (provider, backend, thread_id, turn_id, usage_line_id, successor_usage_line_id, cumulative_total_tokens)
+           SELECT l.provider, l.backend, l.thread_id, l.turn_id, l.usage_line_id, ?, ?
+           FROM thread_usage_lines l
+           WHERE l.provider = ? AND l.backend = ? AND l.thread_id = ? AND l.turn_id != ?
+             AND l.scope = 'turn' AND l.status != 'superseded'
+             AND COALESCE(l.turn_usage_attributed, 1) = 1 AND l.total_tokens >= 0
+             AND (l.total_tokens > 0 OR l.cumulative_total_tokens < ?)
+             AND l.cumulative_total_tokens >= l.total_tokens
+             AND l.cumulative_total_tokens <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM thread_usage_boundaries f
+               WHERE f.provider = l.provider AND f.backend = l.backend
+                 AND f.thread_id = l.thread_id AND f.turn_id = l.turn_id
+             )`,
+        ).run(
+          line.usageLineId, baseline,
+          line.provider, line.backend, line.threadId, line.turnId,
+          line.cumulativeTotalTokens, baseline,
+        );
+        inserted = result.changes > 0;
       }
-      this.stateDb.raw.prepare(
-        `INSERT OR IGNORE INTO thread_usage_boundaries
-           (provider, backend, thread_id, turn_id, usage_line_id, successor_usage_line_id, cumulative_total_tokens)
-         SELECT provider, backend, thread_id, turn_id, usage_line_id, ?, ?
-         FROM thread_usage_lines
-         WHERE provider = ? AND backend = ? AND thread_id = ? AND turn_id != ?
-           AND scope = 'turn' AND status != 'superseded'
-           AND COALESCE(turn_usage_attributed, 1) = 1 AND total_tokens >= 0
-           AND (total_tokens > 0 OR cumulative_total_tokens < ?)
-           AND cumulative_total_tokens >= total_tokens
-           AND cumulative_total_tokens <= ?`,
-      ).run(
-        line.usageLineId, line.cumulativeTotalTokens - line.totalTokens,
-        line.provider, line.backend, line.threadId, line.turnId,
-        line.cumulativeTotalTokens, line.cumulativeTotalTokens - line.totalTokens,
-      );
+      if (currentLedgerVersion !== undefined && dataVersion !== undefined) {
+        const nextMemo = {
+          turnId: line.turnId,
+          baseline,
+          cumulativeTotalTokens: line.cumulativeTotalTokens,
+          totalTokensPositive,
+          ledgerVersion: ledgerVersions!.get(line.threadId) ?? 0,
+          dataVersion,
+        };
+        if (stagedBoundaryMemos) {
+          stagedBoundaryMemos.set(memoKey, nextMemo);
+        } else if (!db.inTransaction) {
+          this.codexUsageBoundaryMemo.delete(memoKey);
+          this.codexUsageBoundaryMemo.set(memoKey, nextMemo);
+          while (this.codexUsageBoundaryMemo.size > 512) {
+            this.codexUsageBoundaryMemo.delete(this.codexUsageBoundaryMemo.keys().next().value!);
+          }
+        }
+      }
+      return inserted;
     }
+    return false;
   }
 
   private readProtectedThreadUsageSync(
@@ -13971,14 +14560,28 @@ function normalizeThreadUsageLine(
     totalTokens,
     uncachedInputTokens,
     provider: line.provider || "openai",
-    usageTurnId:
-      line.usageTurnId ||
-      [
-        line.provider || "openai",
-        line.backend,
-        line.threadId,
-        line.turnId ?? line.usageLineId,
-      ].join(":"),
+    ...(line.usageTurnId
+      ? { usageTurnId: line.usageTurnId }
+      : line.source === "openai_decisions"
+          && line.scope === "monitor"
+          && !line.turnId
+          && line.startedAt === undefined
+          && line.observedColdReplayCount === undefined
+          && line.observedColdReplayUncachedTokens === undefined
+          && line.observedHotReplayCachedTokens === undefined
+          && line.observedHotReplayCount === undefined
+          && line.finalContextTokens === undefined
+          && line.peakContextTokens === undefined
+          && line.modelContextWindow === undefined
+        ? {}
+        : {
+            usageTurnId: [
+              line.provider || "openai",
+              line.backend,
+              line.threadId,
+              line.turnId ?? line.usageLineId,
+            ].join(":"),
+          }),
   };
 }
 
@@ -14393,6 +14996,30 @@ function usageLineBindingsMatch(
   bindings: UsageLineBinding[],
 ): boolean {
   return bindings.every(([column, parameter]) => row[column] === values[parameter]);
+}
+
+function usageLineConflictIsNoOp(
+  row: ThreadUsageLineRow,
+  values: Record<string, unknown>,
+): boolean {
+  for (const [column, parameter] of THREAD_USAGE_LINE_STABLE_BINDINGS) {
+    if (column === "account_key") {
+      if (row.account_key === null && values[parameter] !== null) return false;
+      continue;
+    }
+    if (column === "created_at") {
+      if (typeof values[parameter] === "number" && values[parameter] < row.created_at) return false;
+      continue;
+    }
+    if (row[column] !== values[parameter]) return false;
+  }
+  if (!usageLineBindingsMatch(row, values, THREAD_USAGE_LINE_ACCOUNTING_BINDINGS)) {
+    return false;
+  }
+  for (const [column, parameter] of THREAD_USAGE_LINE_REPLAY_BINDINGS) {
+    if (values[parameter] !== null && row[column] !== values[parameter]) return false;
+  }
+  return true;
 }
 
 function toThreadUsageLineRowParams(line: ThreadUsageLineRecord): Record<string, unknown> {
@@ -15049,6 +15676,7 @@ export type OverlayStoreLike = Pick<
   listRecentThreadLockNotes?: SqliteOverlayStore["listRecentThreadLockNotes"];
   rememberRecentThreadLockNote?: SqliteOverlayStore["rememberRecentThreadLockNote"];
   forgetRecentThreadLockNote?: SqliteOverlayStore["forgetRecentThreadLockNote"];
+  readLocalThreadAttachmentsForPr?: SqliteOverlayStore["readLocalThreadAttachmentsForPr"];
   listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
   readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
 };

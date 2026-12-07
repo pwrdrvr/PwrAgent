@@ -1,3 +1,4 @@
+import { createFactoryLinkedThreadReader } from "../factory/factory-linked-threads";
 import { describe, expect, it, vi } from "vitest";
 import {
   FactoryAutopilotEngine,
@@ -12,7 +13,6 @@ import {
   fetchGithubPrLiveSnapshot,
   mapFactoryPrAssessmentToJevOverrides,
   postGithubPrUndoComment,
-  resolveLinkedThreadsForPrUrls,
 } from "../factory/factory-autopilot-live-pr";
 
 class MemoryStore implements FactoryAutopilotStore {
@@ -248,6 +248,7 @@ describe("createClientAutoMergeCoordinator", () => {
       repositoryId: "repo-A",
       prNumber: 205,
       title: "Harden cache eviction",
+      changedFiles: ["src/cache.ts"],
       url: "https://github.com/northwind-labs/Aster/pull/205",
       policy,
       headOid: HEAD_A,
@@ -272,10 +273,19 @@ describe("createClientAutoMergeCoordinator", () => {
   it("refuses merge while checks are pending or conflicts exist, then squash-merges once checks pass on exact head", async () => {
     const { engine, run } = setupRun("semi_auto");
     const squashMergePullRequest = vi.fn(async () => ({ merged: true, summary: "Squash merged #205" }));
+    const fresh = { headOid: HEAD_A, draft: false, lifecycle: "open" as const, mergeableState: "clean" as const,
+      checksPassedAtHead: false, repositoryId: "repo-A" };
     const coordinator = createClientAutoMergeCoordinator(engine, {
+      readLiveState: async () => fresh,
       readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
       squashMergePullRequest,
     });
+
+    await coordinator.evaluateRun(run, { headOid: HEAD_A, lifecycle: "open", draft: false,
+      checksState: "passed", mergeableState: "clean" });
+    expect(squashMergePullRequest).not.toHaveBeenCalled();
+    expect(engine.readRun(run.projectKey, run.id)?.clientMergeQueue?.status).toBe("waiting");
+    fresh.checksPassedAtHead = true;
 
     // Pending checks -> does not merge.
     await coordinator.evaluateRun(run, {
@@ -338,6 +348,7 @@ describe("createClientAutoMergeCoordinator", () => {
     const { engine, run } = setupRun("semi_auto");
     const squashMergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
     const coordinator = createClientAutoMergeCoordinator(engine, {
+      readLiveState: async () => undefined,
       readGuards: () => ({ handsOff: false, mergeHeld: true, forgeAutomationPaused: false }),
       squashMergePullRequest,
     });
@@ -418,6 +429,29 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
     expect(snap?.reviewComments[0]?.body).toBe("Guard empty cache key");
   });
 
+  it.each([
+    [HEAD_A, "SUCCESS", true], [HEAD_B, "SUCCESS", false], [HEAD_A, "PENDING", false], [HEAD_A, "FAILURE", false],
+  ] as const)("uses only successful live checks for the pinned head (%s, %s)", async (oid, state, expected) => {
+    const snap = await fetchGithubPrLiveSnapshot({
+      repository: "org/repo", prNumber: 3,
+      requestGithub: async () => ({ data: { repository: { pullRequest: {
+        state: "OPEN", isDraft: false, headRefOid: HEAD_A,
+        commits: { nodes: [{ commit: { oid, statusCheckRollup: { state } } }] },
+      } } } }),
+    });
+    expect(snap?.checksPassedAtHead).toBe(expected);
+  });
+
+  it.each(["BEHIND", "UNSTABLE", "BLOCKED"])("holds %s heads and retains incomplete-file and repository evidence", async (state) => {
+    const snapshot = await fetchGithubPrLiveSnapshot({
+      repository: "org/repo", prNumber: 3,
+      requestGithub: async () => ({ data: { repository: { id: "repo-node", pullRequest: {
+        state: "OPEN", isDraft: false, headRefOid: HEAD_A, mergeable: "MERGEABLE", mergeStateStatus: state,
+      } } } }),
+    });
+    expect(snapshot).toMatchObject({ repositoryId: "repo-node", mergeableState: "blocked", changedFilesTruncated: true });
+  });
+
   it("maps FACTORY_PR_PRESET answers conservatively into LandingRiskJevOverrides", () => {
     const low = mapFactoryPrAssessmentToJevOverrides({
       answers: { impact: "limited", evidence_coverage: "comprehensive", regression_risk: "low" },
@@ -438,8 +472,8 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
   });
 
   it("computes canCloseAndSettle strictly from open PR count and posts undo comments", async () => {
-    const resolved = resolveLinkedThreadsForPrUrls({
-      attachments: [
+    const linked = createFactoryLinkedThreadReader({
+      readAttachments: () => [
         {
           backend: "codex",
           threadId: "t-single",
@@ -462,10 +496,11 @@ describe("GitHub live PR snapshot, Jev overrides, undo comment, and linked threa
       isThreadRunning: () => false,
     });
 
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/1"]?.canCloseAndSettle).toBe(true);
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/1"]?.openPrCount).toBe(1);
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/3"]?.canCloseAndSettle).toBe(false);
-    expect(resolved.byPrUrl["https://github.com/northwind-labs/aster/pull/3"]?.openPrCount).toBe(2);
+    const resolved = linked.readSnapshot("northwind-labs/Aster", []);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/1"]?.canCloseAndSettle).toBe(true);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/1"]?.openPrCount).toBe(1);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/3"]?.canCloseAndSettle).toBe(false);
+    expect(resolved["https://github.com/northwind-labs/aster/pull/3"]?.openPrCount).toBe(2);
 
     const requestGithub = vi.fn(async () => ({}));
     await postGithubPrUndoComment({

@@ -4,6 +4,7 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   createAcpAgentStoreMock,
+  createKimiAgentRecord,
   createAcpSessionStoreMock,
   createKimiAcpRegistry,
   toTestRepositoryPath,
@@ -40,7 +41,7 @@ import type {
   AppServerThreadSummary,
   LinkedDirectorySummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { ThreadTodoFeed } from "../thread-todos/thread-todo-feed";
 import { listLocalTodoOwnerThreads } from "../thread-todos/thread-todo-operations";
@@ -357,31 +358,22 @@ describe("DesktopBackendRegistry", () => {
   it("caches ACP commands reported by a live session under its repository", async () => {
     const repositoryPath = toTestRepositoryPath("/repo");
     const worktreePath = toTestRepositoryPath("/worktrees/ab12/repo");
-    const commands: AppServerAvailableCommandSummary[] = [
-      {
-        name: "compact",
-        backend: "acp:grok",
-        scope: "session",
-        source: "provider",
-      },
-    ];
+    const backend = "acp:grok";
+    const sessionId = "grok-session-1";
+    const commands = [{ name: "compact", backend, scope: "session", source: "provider" }];
+    const transport = new FakeAcpAgentTransport({
+      "session/new": { sessionId },
+      "_x.ai/skills/list": { result: { skills: [] } },
+    });
     const acpAvailableCommandsStore = createAcpAvailableCommandsStoreMock();
-    const { registry } = createKimiAcpRegistry({
-      acpBackendId: "acp:grok" as AcpBackendId,
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend), registryId: "grok", name: "Grok" }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
       acpAvailableCommandsStore,
-      sessionId: "grok-session-1",
-      sessions: [
-        {
-          backendId: "acp:grok" as AcpBackendId,
-          sessionId: "grok-session-1",
-          title: "Grok session",
-          cwd: worktreePath,
-          createdAt: 1000,
-          updatedAt: 1000,
-          executionMode: "default",
-          status: "idle",
-        },
-      ],
       acpWorktreeRepositoryResolver: async (cwd) =>
         path.resolve(cwd) === path.resolve(worktreePath)
           ? {
@@ -393,17 +385,12 @@ describe("DesktopBackendRegistry", () => {
             }
           : undefined,
     });
+    onTestFinished(() => registry.close());
 
-    (
-      registry as unknown as {
-        rememberAcpAvailableCommands(event: AgentEvent): void;
-      }
-    ).rememberAcpAvailableCommands({
-      backend: "acp:grok" as AppServerBackendKind,
-      notification: {
-        method: "thread/availableCommands/updated",
-        params: { threadId: "grok-session-1", commands },
-      },
+    await registry.startThread({ backend, cwd: worktreePath, executionMode: "default" });
+    transport.emitSessionUpdate(sessionId, {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [{ name: "compact" }],
     });
     await vi.waitFor(() => {
       expect(acpAvailableCommandsStore.records).toEqual([
@@ -411,14 +398,10 @@ describe("DesktopBackendRegistry", () => {
       ]);
     });
 
-    // The draft on the checkout now answers from what the worktree session saw.
-    await expect(
-      registry.listSkills({
-        backend: "acp:grok" as AppServerBackendKind,
-        cwd: "/repo",
-        cwds: ["/repo"],
-      }),
-    ).resolves.toEqual({ data: [{ skills: [], commands }] });
+    // The draft on the checkout reuses the worktree's advertisement without opening a probe session.
+    await expect(registry.listSkills({ backend, cwd: repositoryPath }))
+      .resolves.toEqual({ data: [{ skills: [], commands }] });
+    expect(transport.requests.filter(({ method }) => method === "session/new")).toHaveLength(1);
   });
 
   it("leaves Codex launchpad skill requests on the Codex client path", async () => {

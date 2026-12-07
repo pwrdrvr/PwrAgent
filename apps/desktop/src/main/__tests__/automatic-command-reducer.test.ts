@@ -8,6 +8,7 @@ import {
   AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES,
   AutomaticCommandTokenMiser,
   buildAutomaticCommandWrapper,
+  buildAutomaticHelperInput,
   buildDeterministicCommandDigest,
   classifyAutomaticCommandEligibility,
   isInspectionCommand,
@@ -17,6 +18,7 @@ import {
   TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES,
   TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES,
   TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES,
+  TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
 } from "../token-miser/token-miser-types";
 import { createClaudePermissionHandler } from "../claude/claude-permissions";
 import { claudeTokenMiserHooks } from "../claude/claude-token-miser-hooks";
@@ -151,6 +153,8 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     { backend: "acp:antigravity" as const, exitCode: 1, expectedCap: TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES },
     { backend: "claude" as const, exitCode: 0, expectedCap: TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES },
     { backend: "claude" as const, exitCode: 1, expectedCap: TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES },
+    { backend: "codex" as const, exitCode: 0, expectedCap: TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES },
+    { backend: "codex" as const, exitCode: 1, expectedCap: TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES },
   ])("reduces noisy $backend command (exit $exitCode), preserves exit status & error details, and commits only on confirmation", async ({
     backend,
     exitCode,
@@ -162,7 +166,11 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       store,
       isEnabledForThread: async () => true,
       resolveParentModel: async () => ({
-        model: backend === "claude" ? "claude-sonnet-5-5" : "gemini-4-neon",
+        model: backend === "claude"
+          ? "claude-sonnet-5-5"
+          : backend === "codex"
+            ? "gpt-5.4"
+            : "gemini-4-neon",
       }),
     });
     cleanups.push(() => reducer.close());
@@ -171,7 +179,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     await fs.writeFile(
       fixturePath,
       [
-        "for (let i = 1; i <= 400; i++) {",
+        "for (let i = 1; i <= 500; i++) {",
         "  console.log(`ok ${i} - verbose noisy test output line number ${i} padding-0123456789abcdef0123456789`);",
         "}",
         ...(exitCode !== 0
@@ -189,7 +197,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       threadId: "t-noisy",
       turnId: "turn-1",
       toolUseId: "call-noisy",
-      toolName: backend === "claude" ? "Bash" : "run_command",
+      toolName: backend === "acp:antigravity" ? "run_command" : "Bash",
       command: `node ${JSON.stringify(fixturePath)}`,
     });
     expect(prepared).toBeDefined();
@@ -226,7 +234,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const rows = await store.listMetadata("t-noisy");
     expect(rows).toHaveLength(1);
     const row = rows[0]!;
-    expect(row.backend).toBe(backend);
+    expect(row.backend ?? "codex").toBe(backend);
     expect(row.disposition).toBe("summarized");
     expect(row.baselineParentTokens).toBe(estimateTokenCount(expectedCap));
     expect(row.replacementCharacters).toBeLessThan(expectedCap);
@@ -250,9 +258,14 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       expect(multiModelPriced!.savingsMicros).toBeGreaterThan(0);
     }
 
-    // Exact retrieval via MCP tools works for both claude and acp:antigravity without Codex XML wrapper,
-    // and confirms retrievedCharacters.
-    const tools = buildTokenMiserToolDefinitions(store);
+    // Exact retrieval via MCP/direct delivery works for codex, claude, and acp:antigravity
+    // without the legacy Codex XML wrapper, and confirms retrievedCharacters.
+    const tools = buildTokenMiserToolDefinitions(
+      store,
+      undefined,
+      undefined,
+      backend === "codex" ? { directDelivery: true } : undefined,
+    );
     const searchTool = tools.find((tool) => tool.name === "search_token_miser_output")!;
     const readTool = tools.find((tool) => tool.name === "read_token_miser_output")!;
     const searchResult = await searchTool.dispatch(
@@ -1128,5 +1141,630 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const stored = await store.listMetadata("t-claude");
     expect(stored).toHaveLength(1);
     expect(stored[0]?.disposition).toBe("summarized");
+  });
+
+  it("reduces Claude Glob and default Grep (files_with_matches) filenames[] responses in PostToolUse", async () => {
+    const dir = await makeTempDir("tm-claude-glob-grep-");
+    const store = new TestTokenMiserStore(dir);
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+    });
+    cleanups.push(() => reducer.close());
+
+    const hooks = claudeTokenMiserHooks({
+      prepareBashCommand: async () => undefined,
+      confirmBashCompletion: async () => undefined,
+      reducePostToolUseOutput: async (params) => reducer.reducePostToolUseOutput({
+        backend: "claude",
+        threadId: "t-claude-glob",
+        turnId: "turn-1",
+        ...params,
+      }),
+    });
+    const postHook = hooks.PostToolUse?.[0]?.hooks[0];
+    expect(postHook).toBeDefined();
+
+    const filenames = Array.from(
+      { length: 220 },
+      (_, idx) => `apps/desktop/src/renderer/src/features/example-feature-${idx}/Component_${idx}.tsx`,
+    );
+    expect(Buffer.byteLength(filenames.join("\n"), "utf8")).toBeGreaterThan(5_000);
+
+    // 1. Glob returns GlobOutput ({ filenames, numFiles, durationMs, truncated }) without `content`.
+    const globResult = await postHook!(
+      {
+        hook_event_name: "PostToolUse",
+        tool_name: "Glob",
+        tool_use_id: "toolu_glob_1",
+        tool_input: { pattern: "**/*.tsx", path: "apps/desktop" },
+        tool_response: {
+          durationMs: 12,
+          numFiles: filenames.length,
+          filenames,
+          truncated: false,
+        },
+        session_id: "sess-1",
+        transcript_path: "/tmp/t.jsonl",
+        cwd: dir,
+      } as never,
+      "toolu_glob_1",
+      { signal: new AbortController().signal },
+    );
+    const globUpdated = (globResult as {
+      hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[]; numFiles?: number } };
+    }).hookSpecificOutput?.updatedToolOutput;
+    expect(globUpdated?.filenames).toHaveLength(1);
+    expect(globUpdated?.filenames?.[0]).toContain("Output reference:");
+    expect(globUpdated?.numFiles).toBe(filenames.length);
+
+    // 2. Grep in default files_with_matches mode returns GrepOutput without `content`.
+    const grepResult = await postHook!(
+      {
+        hook_event_name: "PostToolUse",
+        tool_name: "Grep",
+        tool_use_id: "toolu_grep_1",
+        tool_input: { pattern: "useEffect", path: "apps/desktop" },
+        tool_response: {
+          mode: "files_with_matches",
+          numFiles: filenames.length,
+          filenames,
+        },
+        session_id: "sess-1",
+        transcript_path: "/tmp/t.jsonl",
+        cwd: dir,
+      } as never,
+      "toolu_grep_1",
+      { signal: new AbortController().signal },
+    );
+    const grepUpdated = (grepResult as {
+      hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[]; mode?: string } };
+    }).hookSpecificOutput?.updatedToolOutput;
+    expect(grepUpdated?.filenames).toHaveLength(1);
+    expect(grepUpdated?.filenames?.[0]).toContain("Output reference:");
+    expect(grepUpdated?.mode).toBe("files_with_matches");
+
+    // 3. Grep with empty or short unreduced `content` alongside oversized `filenames[]` falls through to `filenames[]`.
+    const grepEmptyContentResult = await postHook!(
+      {
+        hook_event_name: "PostToolUse",
+        tool_name: "Grep",
+        tool_use_id: "toolu_grep_empty_content",
+        tool_input: { pattern: "useMemo", path: "apps/desktop" },
+        tool_response: {
+          mode: "files_with_matches",
+          content: "",
+          numFiles: filenames.length,
+          filenames,
+        },
+        session_id: "sess-1",
+        transcript_path: "/tmp/t.jsonl",
+        cwd: dir,
+      } as never,
+      "toolu_grep_empty_content",
+      { signal: new AbortController().signal },
+    );
+    const grepEmptyUpdated = (grepEmptyContentResult as {
+      hookSpecificOutput?: { updatedToolOutput?: { filenames?: string[]; content?: string } };
+    }).hookSpecificOutput?.updatedToolOutput;
+    expect(grepEmptyUpdated?.filenames).toHaveLength(1);
+    expect(grepEmptyUpdated?.filenames?.[0]).toContain("Output reference:");
+
+    const stored = await store.listMetadata("t-claude-glob");
+    expect(stored.map((entry) => entry.toolName).sort()).toEqual(["Glob", "Grep", "Grep"]);
+  });
+
+  it("skips PreToolUse Bash wrapping in Claude auto mode, reduces Bash in PostToolUse via updatedToolOutput, and preserves full-access wrapping", async () => {
+    const dir = await makeTempDir("tm-claude-auto-");
+    const store = new TestTokenMiserStore(dir);
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveParentModel: async () => ({ model: "claude-sonnet-5-5" }),
+    });
+    cleanups.push(() => reducer.close());
+
+    let permissionMode: "auto" | "bypassPermissions" | "default" = "auto";
+    const hooks = claudeTokenMiserHooks({
+      isAutoPermissionMode: () => permissionMode === "auto",
+      hasPendingBashSlot: (toolUseId) => reducer.getOriginalCommand("claude", "t-auto", toolUseId) !== undefined,
+      prepareBashCommand: async (params) =>
+        await reducer.prepareCommand({
+          backend: "claude",
+          threadId: "t-auto",
+          turnId: "turn-1",
+          toolUseId: params.toolUseId,
+          toolName: "Bash",
+          command: params.command,
+          runInBackground: params.runInBackground,
+        }),
+      confirmBashCompletion: async (params) => {
+        await reducer.confirmToolCompletion({
+          backend: "claude",
+          threadId: "t-auto",
+          toolUseId: params.toolUseId,
+          output: params.output,
+          rejected: params.rejected,
+        });
+      },
+      reducePostToolUseOutput: async (params) =>
+        await reducer.reducePostToolUseOutput({
+          backend: "claude",
+          threadId: "t-auto",
+          turnId: "turn-1",
+          toolUseId: params.toolUseId,
+          toolName: params.toolName,
+          commandLabel: params.commandLabel,
+          output: params.output,
+        }),
+    });
+
+    const preHook = hooks.PreToolUse![0]!.hooks[0]!;
+    const postHook = hooks.PostToolUse![0]!.hooks[0]!;
+    const failHook = hooks.PostToolUseFailure![0]!.hooks[0]!;
+    store.startTurn("t-auto", "turn-1", "claude");
+
+    // 1. In `auto` mode, PreToolUse must NOT rewrite Bash input or create a slot.
+    const autoPre = await preHook(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node --test noisy.test.mjs" },
+        tool_use_id: "tu-auto-1",
+      },
+      "tu-auto-1",
+      { signal: new AbortController().signal },
+    );
+    expect(autoPre).toEqual({});
+    expect(reducer.activeSlotCount).toBe(0);
+
+    // 2. PostToolUse reduces oversized inline BashOutput object via updatedToolOutput,
+    //    preserving BashOutput fields (including returnCodeInterpretation) without
+    //    fabricating "exited 0" when PostToolUse has no exit code.
+    const noisyStdout = Array.from(
+      { length: 450 },
+      (_, idx) => `ok ${idx + 1} - noisy passing test output line padding-0123456789abcdef\n`,
+    ).join("");
+    const autoPost = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node --test noisy.test.mjs" },
+        tool_response: {
+          stdout: noisyStdout,
+          stderr: "deprecation warning\n",
+          interrupted: false,
+          returnCodeInterpretation: "Files differ",
+        },
+        tool_use_id: "tu-auto-1",
+      },
+      "tu-auto-1",
+      { signal: new AbortController().signal },
+    );
+    const updatedBashObj = (autoPost as {
+      hookSpecificOutput?: { hookEventName?: string; updatedToolOutput?: Record<string, unknown> };
+    }).hookSpecificOutput;
+    expect(updatedBashObj?.hookEventName).toBe("PostToolUse");
+    expect(typeof updatedBashObj?.updatedToolOutput?.stdout).toBe("string");
+    const reducedStdout = updatedBashObj!.updatedToolOutput!.stdout as string;
+    expect(reducedStdout).toContain("[Token Miser] node --test noisy.test.mjs — ");
+    expect(reducedStdout).not.toContain("exited 0");
+    expect(reducedStdout).toContain("Output reference: o1");
+    expect(Buffer.byteLength(reducedStdout, "utf8")).toBeLessThan(Buffer.byteLength(noisyStdout, "utf8"));
+    expect(updatedBashObj!.updatedToolOutput!.stderr).toBe("");
+    expect(updatedBashObj!.updatedToolOutput!.interrupted).toBe(false);
+    expect(updatedBashObj!.updatedToolOutput!.returnCodeInterpretation).toBe("Files differ");
+
+    // Stored original is committed and retrievable via Token Miser MCP tools.
+    const storedAfterAuto = await store.listMetadata("t-auto");
+    expect(storedAfterAuto).toHaveLength(1);
+    expect(storedAfterAuto[0]?.toolName).toBe("Bash");
+    expect(storedAfterAuto[0]?.disposition).toBe("summarized");
+    const tools = buildTokenMiserToolDefinitions(store);
+    const searchTool = tools.find((tool) => tool.name === "search_token_miser_output")!;
+    const searchRes = await searchTool.dispatch(
+      { objectId: "o1", query: "ok 321" },
+      { backend: "claude", threadId: "t-auto", turnId: "turn-1", transport: "mcp" },
+    );
+    expect(searchRes.ok).toBe(true);
+    const searchText = searchRes.contentItems?.[0]?.type === "inputText" ? searchRes.contentItems[0].text : "";
+    expect(searchText).toContain("ok 321");
+
+    // 3. Auto mode still protects instruction/literal file reads, v2 captures,
+    //    image/background outputs, and under-10KB inspection commands.
+    for (const [id, command, output] of [
+      ["tu-auto-agents", "cat AGENTS.md", noisyStdout],
+      ["tu-auto-literal", "sed -n '1,300p' apps/desktop/src/main/claude/claude-backend.ts", noisyStdout],
+      ["tu-auto-v2", "pwragent-capture-12345", noisyStdout],
+      ["tu-auto-small-diff", "git diff", "+line of diff code 0123456789\n".repeat(220)],
+    ] as const) {
+      const res = await postHook(
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "s-auto",
+          transcript_path: "/tmp/t",
+          cwd: dir,
+          permission_mode: "auto",
+          tool_name: "Bash",
+          tool_input: { command },
+          tool_response: { stdout: output, stderr: "", interrupted: false },
+          tool_use_id: id,
+        },
+        id,
+        { signal: new AbortController().signal },
+      );
+      expect(res).toEqual({});
+    }
+    const imageRes = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node render.mjs" },
+        tool_response: { stdout: noisyStdout, stderr: "", interrupted: false, isImage: true },
+        tool_use_id: "tu-auto-img",
+      },
+      "tu-auto-img",
+      { signal: new AbortController().signal },
+    );
+    expect(imageRes).toEqual({});
+
+    // Persisted/truncated Bash outputs must NOT be reduced so Claude keeps its
+    // pointer to the full persisted file and TokenMiserStore never stores a
+    // truncated preview as exact retrievable lines.
+    for (const [id, response] of [
+      [
+        "tu-auto-persisted",
+        {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          persistedOutputPath: "/tmp/claude/tool-results/tu-auto-persisted.txt",
+          persistedOutputSize: Buffer.byteLength(noisyStdout, "utf8") + 50_000,
+        },
+      ],
+      [
+        "tu-auto-raw-path",
+        {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          rawOutputPath: "/tmp/claude/tool-results/tu-auto-raw.txt",
+        },
+      ],
+      [
+        "tu-auto-truncated-size",
+        {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          persistedOutputSize: Buffer.byteLength(noisyStdout, "utf8") + 1,
+        },
+      ],
+    ] as const) {
+      const persistedRes = await postHook(
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "s-auto",
+          transcript_path: "/tmp/t",
+          cwd: dir,
+          permission_mode: "auto",
+          tool_name: "Bash",
+          tool_input: { command: "node --test noisy.test.mjs" },
+          tool_response: response,
+          tool_use_id: id,
+        },
+        id,
+        { signal: new AbortController().signal },
+      );
+      expect(persistedRes).toEqual({});
+    }
+
+    // Over-10KB `git diff` in auto mode IS reduced via updatedToolOutput (string response shape).
+    const bigDiff = "+line of huge diff code 0123456789abcdef\n".repeat(400);
+    const bigDiffRes = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "git diff" },
+        tool_response: bigDiff,
+        tool_use_id: "tu-auto-big-diff",
+      },
+      "tu-auto-big-diff",
+      { signal: new AbortController().signal },
+    );
+    const bigDiffOut = (bigDiffRes as { hookSpecificOutput?: { updatedToolOutput?: string } }).hookSpecificOutput?.updatedToolOutput;
+    expect(typeof bigDiffOut).toBe("string");
+    expect(bigDiffOut).toContain("Output reference: o2");
+
+    // PostToolUseFailure in auto mode returns {} cleanly (SDK has no updatedToolOutput on failure).
+    const failRes = await failHook(
+      {
+        hook_event_name: "PostToolUseFailure",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node --test failing.test.mjs" },
+        tool_use_id: "tu-auto-fail",
+        error: "Exit code 1\nAssertionError",
+      },
+      "tu-auto-fail",
+      { signal: new AbortController().signal },
+    );
+    expect(failRes).toEqual({});
+
+    // 4. Switching to `bypassPermissions` (full-access) restores PreToolUse shell wrapping,
+    //    and PostToolUse confirms the slot without double-reducing even if switched back to `auto` mid-call.
+    permissionMode = "bypassPermissions";
+    const fullPre = await preHook(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "bypassPermissions",
+        tool_name: "Bash",
+        tool_input: { command: "node --test noisy.test.mjs" },
+        tool_use_id: "tu-full-1",
+      },
+      "tu-full-1",
+      { signal: new AbortController().signal },
+    );
+    const fullWrapped = (fullPre as { hookSpecificOutput?: { updatedInput?: { command?: string } } })
+      .hookSpecificOutput?.updatedInput?.command;
+    expect(fullWrapped).toBeDefined();
+    expect(fullWrapped).toContain("pwragent-tm-");
+    expect(reducer.activeSlotCount).toBe(1);
+
+    // Mid-command switch back to auto must still confirm the wrapped slot and NOT double-reduce.
+    permissionMode = "auto";
+    const fullPost = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: fullWrapped! },
+        tool_response: { stdout: noisyStdout, stderr: "", interrupted: false },
+        tool_use_id: "tu-full-1",
+      },
+      "tu-full-1",
+      { signal: new AbortController().signal },
+    );
+    expect(fullPost).toEqual({});
+    expect(reducer.activeSlotCount).toBe(0);
+    // Only the 2 auto-mode PostToolUse reductions exist in the store; wrapped call was not double-reduced.
+    expect(await store.listMetadata("t-auto")).toHaveLength(2);
+
+    // 5. Structured Bash outputs are skipped, and redelivered PostToolUse events
+    //    (both auto-mode and previously wrapped slots) are strict no-ops.
+    const structuredRes = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node structured.mjs" },
+        tool_response: {
+          stdout: noisyStdout,
+          stderr: "",
+          interrupted: false,
+          structuredContent: [{ type: "text", text: "structured payload" }],
+        },
+        tool_use_id: "tu-auto-structured",
+      },
+      "tu-auto-structured",
+      { signal: new AbortController().signal },
+    );
+    expect(structuredRes).toEqual({});
+
+    const dupAutoPost = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node --test noisy.test.mjs" },
+        tool_response: { stdout: noisyStdout, stderr: "", interrupted: false },
+        tool_use_id: "tu-auto-1",
+      },
+      "tu-auto-1",
+      { signal: new AbortController().signal },
+    );
+    expect(dupAutoPost).toEqual({});
+
+    const dupWrappedPost = await postHook(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-auto",
+        transcript_path: "/tmp/t",
+        cwd: dir,
+        permission_mode: "auto",
+        tool_name: "Bash",
+        tool_input: { command: "node --test noisy.test.mjs" },
+        tool_response: { stdout: noisyStdout, stderr: "", interrupted: false },
+        tool_use_id: "tu-full-1",
+      },
+      "tu-full-1",
+      { signal: new AbortController().signal },
+    );
+    expect(dupWrappedPost).toEqual({});
+    expect(await store.listMetadata("t-auto")).toHaveLength(2);
+  });
+
+  it("aborts in-flight PostToolUse reduction on endTurn/close without committing stale metadata and preserves >1MiB head+tail UTF-8", async () => {
+    const dir = await makeTempDir("tm-post-mbt-reg-");
+    const store = new TestTokenMiserStore(dir);
+    let aborted = false;
+    let standaloneCalls = 0;
+    let releaseHelper!: () => void;
+    let markHelperStarted!: () => void;
+    const helperStarted = new Promise<void>((resolve) => { markHelperStarted = resolve; });
+
+    const raceReducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "slow-fixture",
+        label: "slow fixture helper",
+        enrich: async () => undefined,
+        evaluateAutomatic: async (_evidence, signal) => {
+          signal.addEventListener("abort", () => { aborted = true; });
+          markHelperStarted();
+          await new Promise<void>((resolve) => { releaseHelper = resolve; });
+          return {
+            action: "summarize",
+            summary: "Summary: arrived after endTurn",
+            scores: { miss: 0, summary: 0.9, noise: 0.9 },
+            helperUsage: {
+              model: "gpt-6-luna",
+              tokenUsage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+            },
+            recordStandaloneUsage: async () => { standaloneCalls += 1; },
+          };
+        },
+      }),
+    });
+    cleanups.push(() => raceReducer.close());
+
+    store.startTurn("t-post-race", "turn-1", "claude");
+    const noisy = "ok line padding 0123456789abcdef\n".repeat(300);
+    const inFlight = raceReducer.reducePostToolUseOutput({
+      backend: "claude",
+      threadId: "t-post-race",
+      turnId: "turn-1",
+      toolUseId: "tu-post-race",
+      toolName: "Bash",
+      commandLabel: "pnpm test",
+      output: noisy,
+    });
+    await helperStarted;
+    await raceReducer.endTurn("claude", "t-post-race", "turn-1");
+    releaseHelper();
+
+    expect(await inFlight).toBeUndefined();
+    expect(aborted).toBe(true);
+    expect(await store.listMetadata("t-post-race")).toEqual([]);
+    expect(standaloneCalls).toBe(1);
+
+    // Oversized (>1MiB) CJK/Arabic/emoji PostToolUse output preserves both head and tail
+    // in TokenMiserStore without U+FFFD and formats helper summaries in bounded space.
+    const bigReducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "fast-fixture",
+        label: "fast fixture helper",
+        enrich: async () => undefined,
+        evaluateAutomatic: async (evidence) => ({
+          action: "summarize",
+          summary: `Summary: helper saw tail=${evidence.helperInput?.includes("TAIL_SENTINEL_1300KB") === true}`,
+          scores: { miss: 0, summary: 0.9, noise: 0.9 },
+        }),
+      }),
+    });
+    cleanups.push(() => bigReducer.close());
+
+    store.startTurn("t-post-big", "turn-1", "claude");
+    const cjkLine = "日本語العربية👨‍👩‍👧‍👦𠮷 noisy warning padding 0123456789\n";
+    const repeats = Math.ceil(1_300_000 / Buffer.byteLength(cjkLine, "utf8"));
+    const hugeOutput = `HEAD_SENTINEL_1300KB\n${cjkLine.repeat(repeats)}AssertionError: TAIL_SENTINEL_1300KB\n`;
+    const reduced = await bigReducer.reducePostToolUseOutput({
+      backend: "claude",
+      threadId: "t-post-big",
+      turnId: "turn-1",
+      toolUseId: "tu-post-big",
+      toolName: "Bash",
+      commandLabel: "node big-cjk.mjs",
+      output: hugeOutput,
+    });
+    expect(reduced).toBeDefined();
+    expect(reduced).toContain("helper saw tail=true");
+    expect(reduced).toContain("TAIL_SENTINEL_1300KB");
+    const handle = reduced!.match(/Output reference: (o\d+) \(/)![1]!;
+    const stored = await store.readAll({ objectId: handle, threadId: "t-post-big", backend: "claude" });
+    expect(stored).toBeDefined();
+    expect(stored!.text.includes("\uFFFD")).toBe(false);
+    expect(stored!.text).toContain("HEAD_SENTINEL_1300KB");
+    expect(stored!.text).toContain("TAIL_SENTINEL_1300KB");
+
+    // buildAutomaticHelperInput keeps ANSI-heavy inputs under maxBytes whole without duplicating content.
+    const ansiDense = "\u001b[33m\u001b[1mA\u001b[0m".repeat(120);
+    const cleanedDense = buildAutomaticHelperInput({ output: ansiDense, maxBytes: 1_000 });
+    expect(cleanedDense).toBe("A".repeat(120));
+  });
+
+  it.skipIf(process.platform === "win32")("subshell wrapper fails open cleanly with zero stderr when temp files are unwritable (read-only sandbox)", async () => {
+    const dir = await makeTempDir("tm-ro-sandbox-");
+    const outPath = path.join(dir, "ro.out");
+    const donePath = path.join(dir, "ro.done");
+    const respPath = path.join(dir, "ro.resp");
+    const readyPath = path.join(dir, "ro.ready");
+    await Promise.all([outPath, donePath, respPath, readyPath].map((p) => fs.writeFile(p, "", { mode: 0o400 })));
+    cleanups.push(async () => {
+      await Promise.all([outPath, donePath, respPath, readyPath].map((p) => fs.chmod(p, 0o600).catch(() => {})));
+    });
+
+    const wrapped = buildAutomaticCommandWrapper({
+      command: "printf 'direct-ro-output\\n'; exit 7",
+      shellMode: "subshell",
+      outPath,
+      donePath,
+      respPath,
+      readyPath,
+      thresholdBytes: 10,
+      maxWaitIterations: 2,
+    });
+
+    let stdout: string;
+    let stderr: string;
+    let code = 0;
+    try {
+      const res = await execFileAsync("/bin/sh", ["-c", wrapped], { encoding: "utf8" });
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (error) {
+      const err = error as { stdout?: string; stderr?: string; code?: number };
+      stdout = err.stdout ?? "";
+      stderr = err.stderr ?? "";
+      code = typeof err.code === "number" ? err.code : -1;
+    }
+    expect(code).toBe(7);
+    expect(stdout).toBe("direct-ro-output\n");
+    expect(stderr).toBe("");
+    expect((await fs.stat(outPath)).size).toBe(0);
+    expect((await fs.stat(donePath)).size).toBe(0);
+  });
+
+  it("skips interactive Codex tty sessions cleanly", () => {
+    expect(classifyAutomaticCommandEligibility({
+      backend: "codex",
+      command: "pnpm test",
+      tty: true,
+      platform: "darwin",
+    })).toEqual({ eligible: false, reason: "interactive_tty" });
   });
 });

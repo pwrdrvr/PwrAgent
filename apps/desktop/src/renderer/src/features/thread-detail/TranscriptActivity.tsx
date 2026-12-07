@@ -3,6 +3,7 @@ import {
   useForgetTranscriptDisclosure, useTranscriptDisclosure,
 } from "./transcript-disclosure-state";
 import { Fragment, memo, useId } from "react";
+import { TranscriptMcpApp } from "./TranscriptMcpApp";
 import { useDiffIntent } from "./transcript-diff-reads";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
 import type {
@@ -17,6 +18,7 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
+import { formatArtifactVersion, httpsArtifactUrl } from "@pwragent/shared/thread-artifacts";
 import { formatBrowserUrlDisplay } from "@pwragent/shared/codex-browser-use";
 import {
   containsRtlOrBidi,
@@ -41,6 +43,7 @@ import {
   TranscriptThreadToolActivity,
 } from "./TranscriptCommandOutput";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { TranscriptTime } from "./TranscriptTime";
 import { TranscriptDiff } from "./TranscriptDiff";
 import { TranscriptGuardianReview } from "./TranscriptGuardianReview";
 import { TranscriptImageGrid } from "./TranscriptImageTile";
@@ -114,7 +117,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
   const prWatch = directDetail && !entry.detailsRef
     ? describePullRequestWatchTool(directDetail)
     : undefined;
-  if (directDetail && prWatch) {
+  if (directDetail && !directDetail.mcpAppResourceUri && prWatch) {
     return (
       <TranscriptPullRequestWatchActivity
         createdAt={entry.createdAt}
@@ -132,13 +135,14 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
     );
   }
 
-  if (directDetail && !entry.detailsRef && isThreadReferenceToolDetail(directDetail)) {
+  if (directDetail && !directDetail.mcpAppResourceUri && !entry.detailsRef && isThreadReferenceToolDetail(directDetail)) {
     return (
       <TranscriptThreadToolActivity
         applications={props.applications}
         createdAt={entry.createdAt}
         desktopApi={props.desktopApi}
         detail={directDetail}
+        directoryPaths={props.directoryPaths}
         expanded={isExpanded}
         fileViewerContext={props.fileViewerContext}
         skills={props.skills}
@@ -255,14 +259,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
                 text={activityCopyText}
               />
               {entry.createdAt ? (
-                <time className="transcript-activity__time tooltip-target" dateTime={new Date(entry.createdAt).toISOString()} data-tooltip={new Date(entry.createdAt).toISOString()}>
-                  {new Intl.DateTimeFormat(undefined, {
-                    month: "short",
-                    day: "numeric",
-                    hour: "numeric",
-                    minute: "2-digit"
-                  }).format(entry.createdAt)}
-                </time>
+                <TranscriptTime className="transcript-activity__time" timestamp={entry.createdAt} />
               ) : null}
             </span>
           </>
@@ -282,14 +279,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
                 text={activityCopyText}
               />
               {entry.createdAt ? (
-                <time className="transcript-activity__time tooltip-target" dateTime={new Date(entry.createdAt).toISOString()} data-tooltip={new Date(entry.createdAt).toISOString()}>
-                  {new Intl.DateTimeFormat(undefined, {
-                    month: "short",
-                    day: "numeric",
-                    hour: "numeric",
-                    minute: "2-digit"
-                  }).format(entry.createdAt)}
-                </time>
+                <TranscriptTime className="transcript-activity__time" timestamp={entry.createdAt} />
               ) : null}
             </span>
           </>
@@ -437,6 +427,7 @@ function renderActivityDetails(params: {
   if (hasDetails && directDetail && isExpanded) {
     return (
       <div id={detailsId} className="transcript-activity__detail-body">
+        {directDetail.mcpAppResourceUri && <TranscriptMcpApp turnId={entry.turn?.id} itemId={directDetail.id} resourceUri={directDetail.mcpAppResourceUri} />}
         {directDetail.fileDiff ? (
           <TranscriptDiff
             hideHeader
@@ -464,6 +455,7 @@ function renderActivityDetails(params: {
         {entry.details.map((detail) => (
           <TranscriptActivityDetailRow
             key={detail.id}
+            turnId={entry.turn?.id}
             applications={props.applications}
             desktopApi={props.desktopApi}
             detail={detail}
@@ -503,6 +495,7 @@ export const TranscriptActivityRun = memo(function TranscriptActivityRun(
             {entry.details.map(detail => (
               <TranscriptActivityDetailRow
                 key={detail.id}
+                turnId={entry.turn?.id}
                 applications={props.applications}
                 desktopApi={props.desktopApi}
                 detail={detail}
@@ -522,6 +515,7 @@ export const TranscriptActivityRun = memo(function TranscriptActivityRun(
 TranscriptActivityRun.displayName = "TranscriptActivityRun";
 
 function TranscriptActivityDetailRow(props: {
+  turnId?: string;
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: TranscriptActivityProps["desktopApi"];
   detail: AppServerThreadActivityDetail;
@@ -553,28 +547,23 @@ function TranscriptActivityDetailRow(props: {
         applications={props.applications}
         className="transcript-activity__detail-markdown"
         desktopApi={props.desktopApi}
+        directoryPaths={props.directoryPaths}
         fileViewerContext={props.fileViewerContext}
         skills={props.skills}
         text={markdown}
         threadLinkSource={props.threadLinkSource}
       />
     ) : null;
-  const label = detail.url && !hasNestedDetails ? (
-    <a
-      className="transcript-activity__detail-label"
-      href={detail.url}
-      target="_blank"
-      rel="noreferrer"
-    >
-      {displayLabel}
-    </a>
-  ) : (
-    <ActivityLabelText
-      className="transcript-activity__detail-label"
-      parts={detailPathParts}
-      text={displayLabel}
-    />
-  );
+  const artifactDetail = !hasNestedDetails ? detail.artifact : undefined;
+  const safeDetailUrl = httpsArtifactUrl(detail.url);
+  const label = renderDetailLabel({
+    artifactDetail,
+    detailUrl: detail.url,
+    safeDetailUrl,
+    hasNestedDetails,
+    displayLabel,
+    detailPathParts,
+  });
 
   return (
     <li
@@ -582,7 +571,7 @@ function TranscriptActivityDetailRow(props: {
       data-expanded={hasNestedDetails && isDetailExpanded ? "true" : undefined}
     >
       {markdownContent && !detail.fileDiff && !detail.status ? (
-        markdownContent
+        detail.hookRunId ? <div>{label}{markdownContent}</div> : markdownContent
       ) : (
         <div className="transcript-activity__detail-row">
           {hasNestedDetails ? (
@@ -642,6 +631,7 @@ function TranscriptActivityDetailRow(props: {
       )}
       {hasNestedDetails && isDetailExpanded ? (
         <div id={nestedId} className="transcript-activity__detail-body">
+          {detail.mcpAppResourceUri && <TranscriptMcpApp turnId={props.turnId} itemId={detail.id} resourceUri={detail.mcpAppResourceUri} />}
           {detail.fileDiff ? (
             <TranscriptDiff
               hideHeader
@@ -746,6 +736,107 @@ function renderBidiSafeFileName(fileName: string) {
   );
 }
 
+function renderDetailLabel(params: {
+  artifactDetail: AppServerThreadActivityDetail["artifact"];
+  detailUrl?: string;
+  safeDetailUrl?: string;
+  hasNestedDetails: boolean;
+  displayLabel: string;
+  detailPathParts: ReturnType<typeof parseActivityPathLabel>;
+}) {
+  const { artifactDetail, detailUrl, safeDetailUrl, hasNestedDetails, displayLabel, detailPathParts } = params;
+  if (artifactDetail && !hasNestedDetails) {
+    if (artifactDetail.change === "deleted") {
+      return (
+        <span className="transcript-activity__detail-label">
+          {displayLabel}
+        </span>
+      );
+    }
+    if (safeDetailUrl && artifactDetail.change !== "touched") {
+      if (artifactDetail.change === "read" && artifactDetail.title) {
+        return (
+          <span className="transcript-activity__detail-label transcript-activity__artifact-detail">
+            <span className="transcript-activity__artifact-prefix">Read </span>
+            <a
+              className="transcript-activity__artifact-link"
+              href={safeDetailUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {artifactDetail.title}
+            </a>
+          </span>
+        );
+      }
+      const version = artifactDetail.change === "updated"
+        ? formatArtifactVersion(artifactDetail.version)
+        : undefined;
+      const pageName = artifactDetail.pageName?.trim() || undefined;
+      const linkText =
+        artifactDetail.change === "updated"
+          ? artifactDetail.title
+            ? `Updated ${artifactDetail.title}`
+            : "Updated an artifact"
+          : artifactDetail.change === "opened"
+            ? artifactDetail.title
+              ? `Opened ${artifactDetail.title}`
+              : "Opened an artifact"
+            : artifactDetail.title
+              ? `Published ${artifactDetail.title}`
+              : artifactDetail.change === "unchanged" || artifactDetail.change === "created"
+                ? "Published an artifact"
+                : displayLabel;
+      return (
+        <span className="transcript-activity__detail-label transcript-activity__artifact-detail">
+          <a
+            className="transcript-activity__artifact-link"
+            href={safeDetailUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            {linkText}
+          </a>
+          {artifactDetail.change === "unchanged" ? (
+            <span className="transcript-activity__artifact-meta">{" · no changes"}</span>
+          ) : (
+            <>
+              {version ? (
+                <span className="transcript-activity__artifact-meta">{` · ${version}`}</span>
+              ) : null}
+              {pageName ? (
+                <>
+                  <span className="transcript-activity__artifact-meta">{" · "}</span>
+                  <span className="transcript-activity__artifact-page">{pageName}</span>
+                </>
+              ) : null}
+            </>
+          )}
+        </span>
+      );
+    }
+  }
+  if (detailUrl && !hasNestedDetails) {
+    return (
+      <a
+        className="transcript-activity__detail-label"
+        href={detailUrl}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {displayLabel}
+      </a>
+    );
+  }
+  return (
+    <ActivityLabelText
+      className="transcript-activity__detail-label"
+      parts={detailPathParts}
+      text={displayLabel}
+    />
+  );
+}
+
 function hasOnlyRepeatedLabel(entry: AppServerThreadActivityEntry): boolean {
   const detail = entry.details.length === 1 ? entry.details[0] : undefined;
   if (!detail || detail.label.trim() !== entry.summary.trim()) {
@@ -765,6 +856,7 @@ function hasOnlyRepeatedLabel(entry: AppServerThreadActivityEntry): boolean {
   const isPathOnlyEdit = detail.kind === "write"
     && (detail.status === undefined || detail.status === "completed");
   return !hasCommandDetails
+    && !detail.mcpAppResourceUri
     && !detail.browserUse
     && !detail.guardianReview
     && !detail.imageGeneration

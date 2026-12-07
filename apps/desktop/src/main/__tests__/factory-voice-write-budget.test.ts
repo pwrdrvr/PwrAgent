@@ -9,6 +9,7 @@ import { createFactoryConditionalMergeCoordinator } from "../factory/factory-con
 import {
   publishOperatorFocus,
   readOperatorFocus,
+  recordOperatorWindowFocus,
   resetOperatorFocusRegistry,
 } from "../shell/native-voice/operator-focus-registry";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -47,6 +48,7 @@ it("adds zero SQLite commits from 100 Factory focus publishes and reads", async 
   }) as unknown as WebContents;
 
   const { writes } = await measureSqliteWrites(() => {
+    recordOperatorWindowFocus(webContents, "factory");
     for (let i = 0; i < 100; i += 1) {
       publishOperatorFocus({
         webContents,

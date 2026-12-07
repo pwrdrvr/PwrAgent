@@ -1,7 +1,7 @@
 import { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
-import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
@@ -11,9 +11,14 @@ import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNav
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
 import { NavigationDirectoryMembership, type DirectoryLifecycleEdit } from "./navigation-directory-membership";
+import { isPersistedNativeSubAgentRow } from "./codex-native-subagents";
 import { isDeepStrictEqual } from "node:util";
 
-type ProviderRow = AppServerThreadSummary & { nativeSubAgentCount?: number };
+type CompactLiveNativeSubAgent = Pick<CodexNativeSubAgentSummary, "threadId" | "threadStatus" | "createdAt" | "updatedAt">;
+type ProviderRow = AppServerThreadSummary & {
+  nativeSubAgentCount?: number;
+  liveNativeSubAgents?: CompactLiveNativeSubAgent[];
+};
 type ApplyViewer = (index: NavigationQueryIndex) => NavigationQueryIndex;
 export type NavigationViewerProjection = {
   source: object;
@@ -68,6 +73,7 @@ type Source = {
   recheckMs?: number;
   visibility?(observedAt: number): (index: NavigationQueryIndex, edit?: DirectoryLifecycleEdit) => void;
   version(): string;
+  summaryCheckpoint?(): number | undefined;
   sqlite(rows: ProviderRow[]): Promise<ProviderRow[]>;
   changedKeys(before: string, after: string): string[] | undefined;
   list(scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean, archiveDisplay?: ArchiveDisplayDemand): Promise<Listing>;
@@ -91,7 +97,7 @@ type Source = {
     userInputRequestThreadKeys: ReadonlySet<string>;
   };
   openQuestionKeys?(): ReadonlySet<string>;
-  notify(row?: NavigationIdentity): void;
+  notify(row?: NavigationIdentity, options?: { localOnly?: boolean }): void;
   retentionChanged?(bytes: number): void;
   failed(error: unknown): void;
 };
@@ -114,8 +120,41 @@ function directoryActivityBytes({ latestUpdatedAt, needsAttentionCount }: Naviga
   return jsonBytes({ latestUpdatedAt, needsAttentionCount });
 }
 
+function compactLiveNativeSubAgents(row: ProviderRow): CompactLiveNativeSubAgent[] | undefined {
+  // Claude and ACP native sub-agents come exclusively from SQLite `thread_sub_agents`;
+  // never cache persisted SQLite card IDs on the provider row, or deleted/expired cards
+  // would stay pinned across SQLite-only re-projections.
+  if (row.source !== "codex") return undefined;
+  if (row.codexNativeSubAgents !== undefined) {
+    const live = row.codexNativeSubAgents
+      .filter((agent) => !isPersistedNativeSubAgentRow(agent))
+      .map((agent): CompactLiveNativeSubAgent => ({
+        threadId: agent.threadId,
+        ...(agent.threadStatus ? { threadStatus: agent.threadStatus } : {}),
+        ...(agent.createdAt !== undefined ? { createdAt: agent.createdAt } : {}),
+        ...(agent.updatedAt !== undefined ? { updatedAt: agent.updatedAt } : {}),
+      }));
+    return live.length > 0 ? live : undefined;
+  }
+  return row.liveNativeSubAgents?.length
+    ? row.liveNativeSubAgents.map((agent) => ({ ...agent }))
+    : undefined;
+}
+
 function compact(row: ProviderRow): ProviderRow {
-  return structuredClone({ ...compactNavigationProviderRow(row), nativeSubAgentCount: row.codexNativeSubAgents?.length ?? row.nativeSubAgentCount ?? 0 });
+  const liveNativeSubAgents = compactLiveNativeSubAgents(row);
+  const explicitCount = row.source === "codex"
+    && row.codexNativeSubAgents === undefined
+    && row.liveNativeSubAgents === undefined
+    && row.nativeSubAgentCount !== undefined
+    && row.nativeSubAgentCount > 0
+    ? row.nativeSubAgentCount
+    : undefined;
+  return structuredClone({
+    ...compactNavigationProviderRow(row),
+    ...(liveNativeSubAgents ? { liveNativeSubAgents } : {}),
+    ...(explicitCount !== undefined ? { nativeSubAgentCount: explicitCount } : {}),
+  });
 }
 
 function key(row: AppServerThreadSummary): string {
@@ -152,6 +191,9 @@ export class LiveNavigationIndex {
   private directoryReconciliation = false;
   private background?: ReturnType<typeof Promise.withResolvers<void>>;
   private version: string;
+  private summaryCheckpoint?: number;
+  private staleServedToFederation = false;
+  private unannouncedGap = false;
   private disposed = false;
   private needsRetry = false;
   private scheduled?: NodeJS.Immediate;
@@ -346,11 +388,14 @@ export class LiveNavigationIndex {
     if (this.directoryReconciliation) this.visibilityChanged = true;
     if (version.split(/[|:]/, 1)[0] !== before.split(/[|:]/, 1)[0]) {
       this.gaps.add("saved");
+      this.unannouncedGap = true;
       return;
     }
     const keys = this.source.changedKeys(before, version);
-    if (!keys) this.gaps.add("overlay");
-    else this.refreshRows(keys);
+    if (!keys) {
+      this.gaps.add("overlay");
+      this.unannouncedGap = true;
+    } else this.refreshRows(keys);
   }
 
   private hasExpiredSnoozeIn(index: NavigationQueryIndex | undefined, now: number): boolean {
@@ -381,7 +426,7 @@ export class LiveNavigationIndex {
     if (found) this.snoozeExpiredAt = Math.max(this.snoozeExpiredAt ?? 0, now);
   }
 
-  async read(displayCaller?: string): Promise<NavigationQueryIndex> {
+  async read(displayCaller?: string, options?: { federated?: boolean }): Promise<NavigationQueryIndex> {
     this.observeVersion();
     const now = Date.now();
     if (this.hasExpiredSnooze(now)) {
@@ -389,6 +434,7 @@ export class LiveNavigationIndex {
     }
     if (this.needsRetry || (this.snapshot && this.source.recheckMs && now - this.lastDiscovery >= this.source.recheckMs)) {
       this.gaps.add(this.source.backend);
+      this.unannouncedGap = true;
     }
     if (displayCaller) {
       this.archiveObservation?.request(displayCaller);
@@ -403,6 +449,7 @@ export class LiveNavigationIndex {
       }
     }
     if (this.snapshot && (this.gaps.size || this.reconciling)) {
+      if (options?.federated) this.staleServedToFederation = true;
       this.schedule();
       return this.snapshot;
     }
@@ -412,8 +459,26 @@ export class LiveNavigationIndex {
       // A row edit normally completes before this read. Structural edits can
       // discover physical checkouts, in which case the last observation wins.
       await Promise.race([pending, this.background!.promise]);
+      if (options?.federated && this.reconciling) this.staleServedToFederation = true;
     }
     return this.snapshot!;
+  }
+
+  /** Return the published snapshot immediately only when it is complete, settled, and current. */
+  readSettled(displayCaller?: string): NavigationQueryIndex | undefined {
+    const index = this.snapshot;
+    if (!index || index.coverage?.state !== "complete" || this.needsRetry) return undefined;
+    const now = Date.now();
+    if (this.source.recheckMs && now - this.lastDiscovery >= this.source.recheckMs) return undefined;
+    if (this.summaryCheckpoint !== this.source.summaryCheckpoint?.()) return undefined;
+    if (!this.isCurrent(index)) return undefined;
+    if (displayCaller) this.archiveObservation?.request(displayCaller);
+    return index;
+  }
+
+  publishedRow(ref: NavigationIdentity): NavigationThreadSummary | undefined {
+    const position = this.publishedPositions.get(buildThreadIdentityKey(ref.backend, ref.threadId));
+    return position === undefined ? undefined : this.snapshot?.threads[position];
   }
 
   /** Checks the published snapshot and in-memory reconciliation state. */
@@ -461,7 +526,10 @@ export class LiveNavigationIndex {
           this.viewerBytes = index === owner ? 0 : this.charge(index);
           this.reportRetention();
         }
-        if (serveStale && this.viewers.get(viewer.source) === observation && !this.disposed) this.source.notify();
+        if (serveStale && this.viewers.get(viewer.source) === observation && !this.disposed) {
+          // Viewer-mounted remote pins only affect this host's local sidebar projection.
+          this.source.notify(undefined, { localOnly: true });
+        }
       }).catch((error: unknown) => {
         if (this.viewers.get(viewer.source) === observation) {
           if (previous?.apply) this.viewers.set(viewer.source, previous);
@@ -554,6 +622,7 @@ export class LiveNavigationIndex {
     this.background = Promise.withResolvers<void>();
     this.pending = Promise.resolve().then(() => this.drain()).catch((error: unknown) => {
       this.needsRetry = true;
+      this.unannouncedGap = true;
       throw error;
     }).finally(() => {
       // Only a successful initial publication with verification still queued
@@ -584,6 +653,9 @@ export class LiveNavigationIndex {
     this.lifecycleEdit = undefined;
     this.needsRetry = false;
     this.observeVersion();
+    this.summaryCheckpoint = this.source.summaryCheckpoint?.();
+    const unannouncedGap = this.unannouncedGap;
+    this.unannouncedGap = false;
     const gaps = [...this.gaps];
     this.gaps.clear();
     const seedVerification = this.seedVerification;
@@ -617,7 +689,10 @@ export class LiveNavigationIndex {
         const patch: RowPatch = { rows: new Map(), directories: new Map() };
         index = this.publishRowPatch(await this.apply(index, changes, patch), patch);
         // A scoped success cannot certify coverage of another provider.
-        if (observed.coverage?.state !== "complete" || index.coverage?.state !== "complete") this.gaps.add(this.source.backend);
+        if (observed.coverage?.state !== "complete" || index.coverage?.state !== "complete") {
+          this.gaps.add(this.source.backend);
+          this.unannouncedGap = true;
+        }
       }
     } else if (!index || gaps.length) {
       const scopes = !index || gaps.includes(this.source.backend) ? [this.source.backend] : gaps;
@@ -655,6 +730,7 @@ export class LiveNavigationIndex {
               if (listing.verifyAfterSeed) this.nextArchiveDisplay = display;
             }
             this.gaps.add(verify);
+            this.unannouncedGap = true;
           }
         }
       }
@@ -672,7 +748,10 @@ export class LiveNavigationIndex {
         seedCurrent);
       if (this.disposed) throw new Error("Navigation source was replaced.");
       if (!prior && coverage && coverage.state !== "checking") {
-        if (!this.gaps.size && this.source.verifySeedDirectories?.(joined)) this.gaps.add("geometry");
+        if (!this.gaps.size && this.source.verifySeedDirectories?.(joined)) {
+          this.gaps.add("geometry");
+          this.unannouncedGap = true;
+        }
         if (this.gaps.has("geometry") || this.gaps.has("checkout")) {
           this.seedCoverage = coverage;
           if (coverage.state === "complete") coverage = { state: "checking" };
@@ -703,7 +782,11 @@ export class LiveNavigationIndex {
     if (prior && this.directoryReconciliation && this.gaps.size) {
       // A gap discovered while staging this observation has no authority to
       // publish a partial result. Rebuild the writer's staged maps as well.
-      if (index !== prior || patch.rows.size || patch.directories.size) this.gaps.add("overlay");
+      if (unannouncedGap) this.unannouncedGap = true;
+      if (index !== prior || patch.rows.size || patch.directories.size) {
+        this.gaps.add("overlay");
+        this.unannouncedGap = true;
+      }
       return;
     }
     if (index) index = this.publishRowPatch(index, patch);
@@ -721,13 +804,28 @@ export class LiveNavigationIndex {
       this.reportRetention();
     }
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
+    const staleServedToFederation = this.staleServedToFederation;
+    this.staleServedToFederation = false;
     // A delayed point observation can settle without changing any rows.
     // A discovery gap still needs to announce that verification finished.
     if (prior && (this.reconciling || replays.size) && (gaps.length || index !== prior)) {
       const rows = !gaps.length && !this.directoryReconciliation && index
         ? this.reconciledReplayRows(prior, index, replays) : undefined;
       if (rows) for (const row of rows) this.source.notify({ backend: row.source, threadId: row.id });
-      else this.source.notify();
+      else {
+        const rowsEqual = <T>(left: readonly T[], right: readonly T[]): boolean =>
+          left.length === right.length && left.every((item, pos) => item === right[pos] || JSON.stringify(item) === JSON.stringify(right[pos]));
+        const ownerStateChanged = unannouncedGap && index !== undefined && (
+          prior.coverage?.state !== index.coverage?.state
+          || !setsEqual(prior.inputRequestThreadKeys, index.inputRequestThreadKeys)
+          || !setsEqual(prior.openQuestionThreadKeys, index.openQuestionThreadKeys)
+          || !setsEqual(prior.approvalRequestThreadKeys, index.approvalRequestThreadKeys)
+          || !setsEqual(prior.userInputRequestThreadKeys, index.userInputRequestThreadKeys)
+          || !rowsEqual(prior.threads, index.threads)
+          || !rowsEqual(prior.directories, index.directories)
+        );
+        this.source.notify(undefined, { localOnly: !staleServedToFederation && !ownerStateChanged });
+      }
     }
     this.directoryReconciliation = false;
   }
@@ -900,7 +998,12 @@ export class LiveNavigationIndex {
         provider.title = fresh.title;
         provider.titleSource = fresh.titleSource;
       }
-      if (fresh && change.workers) provider.nativeSubAgentCount = fresh.codexNativeSubAgents?.length ?? 0;
+      if (fresh && change.workers) {
+        const live = compactLiveNativeSubAgents(fresh);
+        if (live) provider.liveNativeSubAgents = live;
+        else delete provider.liveNativeSubAgents;
+        delete provider.nativeSubAgentCount;
+      }
       if (change.directoriesChanged && cached) {
         provider.projectKey = cached.projectKey;
         provider.linkedDirectories = structuredClone(cached.linkedDirectories);

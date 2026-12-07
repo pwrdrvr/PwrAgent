@@ -6,6 +6,7 @@ import type {
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { ThreadMarkdown } from "./ThreadMarkdown";
+import { TranscriptTime } from "./TranscriptTime";
 
 type TranscriptPlanProps = {
   applications?: DesktopApplicationsSnapshot;
@@ -13,6 +14,7 @@ type TranscriptPlanProps = {
     DesktopApi,
     "openApplication" | "openMarkdownFileViewer" | "readMarkdownFile"
   >;
+  directoryPaths?: readonly string[];
   entry: AppServerThreadPlanEntry;
   fileViewerContext?: MarkdownFileViewerContext;
   threadLinkSource?: ThreadLinkSource;
@@ -49,14 +51,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
           ) : null}
         </div>
         {props.entry.createdAt ? (
-          <time className="transcript-message__time">
-            {new Intl.DateTimeFormat(undefined, {
-              month: "short",
-              day: "numeric",
-              hour: "numeric",
-              minute: "2-digit"
-            }).format(props.entry.createdAt)}
-          </time>
+          <TranscriptTime className="transcript-message__time" timestamp={props.entry.createdAt} />
         ) : null}
       </header>
 
@@ -83,6 +78,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
           applications={props.applications}
           className="transcript-plan__markdown"
           desktopApi={props.desktopApi}
+          directoryPaths={props.directoryPaths}
           fileViewerContext={props.fileViewerContext}
           text={props.entry.markdown}
           threadLinkSource={props.threadLinkSource}

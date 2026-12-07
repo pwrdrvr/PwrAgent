@@ -4,6 +4,7 @@ import {
   type ReadUsageActivityResponse,
   type UsageAnalysisModelBackend,
 } from "@pwragent/shared/contracts/usage-activity";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type DesktopHelperModelSettings } from "@pwragent/shared/helper-models";
 import { formatFederationPeerDisplayLabelParts, type FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -23,7 +24,7 @@ import {
 import { UsageInspector, analysisModelKey, defaultAnalysisModel, parseAnalysisModelKey,
   type AnalysisModelChoice, type AnalysisScope, type UsageAnalysis } from "./UsageInspector";
 import { UsageSignals, groupSignals } from "./UsageSignals";
-import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS, USAGE_SERIES, usageBucketLabel, usageCompletionBuckets, usageDimensionValue, type UsageDimension, usageNotCountedReason, usageSpendStrip, usageMoney as money, usageCount as compact, usageClock } from "./usage-activity-presentation";
+import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS, USAGE_SERIES, usageBucketBounds, usageBucketLabel, usageCompletionBuckets, usageDimensionValue, type UsageDimension, usageNotCountedReason, usageSpendStrip, usageMoney as money, usageCount as compact, usageClock } from "./usage-activity-presentation";
 import { buildLimitAccounts, fiveHourSeries, limitLabel, projectLimit, seriesStart, sinceResetSeries, type LimitAccount, type LimitSeries } from "./usage-limits";
 import { accountTokenUsageAccountKey, buildAccountTokenAccounts, type AccountTokenAccount } from "./usage-account-tokens";
 import { Select } from "../../components/Select";
@@ -39,6 +40,7 @@ const DAY = 86_400_000;
 const MAX_WINDOW = 90 * DAY;
 /** A focused window rereads when its data is older than this. */
 const STALE_AFTER = 60_000;
+const LOCAL_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const time = (value: number) => new Date(value).toLocaleString();
 const localDate = (date: Date) => new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 const sourceId = (target: FederationTarget) => target.scope === "local" ? "local" : target.instanceId;
@@ -175,9 +177,17 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   const [dismissedCoverage, setDismissedCoverage] = useState<string>();
   const [resultsHeight, setResultsHeight] = useState(readStoredUsageResultsHeight);
   const resultsRef = useRef<HTMLDivElement>(null);
+  const dragHeightRef = useRef<number | undefined>(undefined);
+  const resizeCleanupRef = useRef<(() => void) | undefined>(undefined);
   const mounted = useRef(true);
   const readSeq = useRef(0);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      resizeCleanupRef.current?.();
+    };
+  }, []);
 
   const discoverPeers = useCallback(() => {
     if (!desktopApi?.readFederationActivity) return;
@@ -226,15 +236,23 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   const selectedAccount = usageAccounts.find((account) => account.key === accountFilter) ?? rememberedAccount;
   // A selected historical account may have no usage in the next period. Keep
   // its selection and show zero, rather than silently broadening to all accounts.
-  const accountChoices = rememberedAccount && !usageAccounts.some((account) => account.key === rememberedAccount.key)
-    ? [...usageAccounts, rememberedAccount] : usageAccounts;
-  const accountLabels = new Map(accountChoices.map((account) => [account.key, account.label]));
+  const accountChoices = useMemo(
+    () => rememberedAccount && !usageAccounts.some((account) => account.key === rememberedAccount.key)
+      ? [...usageAccounts, rememberedAccount] : usageAccounts,
+    [usageAccounts, rememberedAccount],
+  );
+  const accountLabels = useMemo(() => new Map(accountChoices.map((account) => [account.key, account.label])), [accountChoices]);
   // Spend per account over the whole period, for the account menu.
-  const accountCosts = new Map<string, number>();
-  for (const row of allSummary?.groups.flatMap((group) => group.rows) ?? []) {
-    const key = usageAccountKey(row);
-    accountCosts.set(key, (accountCosts.get(key) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
-  }
+  const accountCosts = useMemo(() => {
+    const costs = new Map<string, number>();
+    for (const group of allSummary?.groups ?? []) {
+      for (const row of group.rows) {
+        const key = usageAccountKey(row);
+        costs.set(key, (costs.get(key) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
+      }
+    }
+    return costs;
+  }, [allSummary]);
   // Spend by account, and the account on each thread row, only when there is more than one to tell apart.
   const multipleAccounts = accountCosts.size > 1;
   // Deduplicate before filtering: an unkeyed monitor copy must not become a
@@ -420,43 +438,47 @@ export function UsageActivity({ desktopApi, initialProvider }: {
     return () => window.removeEventListener("focus", onFocus);
   }, [discoverPeers]);
 
-  const accountRows = summary?.groups.flatMap((group) => group.rows) ?? [];
-  const included = scopedSummary?.groups.flatMap((group) => group.rows) ?? [];
+  const accountRows = useMemo(() => summary?.groups.flatMap((group) => group.rows) ?? [], [summary]);
+  const included = useMemo(() => scopedSummary?.groups.flatMap((group) => group.rows) ?? [], [scopedSummary]);
+  const bucketBounds = useMemo(() => snapshot ? usageBucketBounds(snapshot.from, snapshot.to) : [], [snapshot]);
   const instances = (snapshot?.sources ?? []).filter((source) => source.data).length;
   const shownDimension: UsageDimension = (dimension === "instance" && instances < 2) || (dimension === "account" && !multipleAccounts)
     ? "thread" : dimension;
   // The five most expensive threads (or models, providers, instances) get
   // chart colors; a thread keeps its color in every row, strip, and legend entry.
-  const seriesIndex = new Map(shownDimension === "thread"
-    ? (scopedSummary?.groups ?? []).slice(0, USAGE_SERIES).map((group, index) => [group.key, index]) : []);
-  const rowSeries = new Map<OwnedUsageRow, number>();
-  let facets: Array<{ value: string; cost: number }> = [];
-  if (shownDimension === "thread") {
-    for (const group of scopedSummary?.groups ?? []) {
-      const index = seriesIndex.get(group.key);
-      if (index !== undefined) for (const row of group.rows) rowSeries.set(row, index);
+  const { seriesIndex, rowSeries, facets, rowThread } = useMemo(() => {
+    const seriesIndex = new Map(shownDimension === "thread"
+      ? (scopedSummary?.groups ?? []).slice(0, USAGE_SERIES).map((group, index) => [group.key, index]) : []);
+    const nextRowSeries = new Map<OwnedUsageRow, number>();
+    let nextFacets: Array<{ value: string; cost: number }> = [];
+    if (shownDimension === "thread") {
+      for (const group of scopedSummary?.groups ?? []) {
+        const index = seriesIndex.get(group.key);
+        if (index !== undefined) for (const row of group.rows) nextRowSeries.set(row, index);
+      }
+    } else {
+      const costs = new Map<string, number>();
+      for (const row of included) {
+        const value = usageDimensionValue(row, shownDimension);
+        costs.set(value, (costs.get(value) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
+      }
+      nextFacets = [...costs].map(([value, cost]) => ({ value, cost })).sort((a, b) => b.cost - a.cost);
+      const index = new Map(nextFacets.slice(0, USAGE_SERIES).map((item, position) => [item.value, position]));
+      for (const row of included) {
+        const position = index.get(usageDimensionValue(row, shownDimension));
+        if (position !== undefined) nextRowSeries.set(row, position);
+      }
     }
-  } else {
-    const costs = new Map<string, number>();
-    for (const row of included) {
-      const value = usageDimensionValue(row, shownDimension);
-      costs.set(value, (costs.get(value) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
-    }
-    facets = [...costs].map(([value, cost]) => ({ value, cost })).sort((a, b) => b.cost - a.cost);
-    const index = new Map(facets.slice(0, USAGE_SERIES).map((item, position) => [item.value, position]));
-    for (const row of included) {
-      const position = index.get(usageDimensionValue(row, shownDimension));
-      if (position !== undefined) rowSeries.set(row, position);
-    }
-  }
+    // A bucket member is the row's thread, model, provider or instance; its
+    // thread is the group it rolls up to, so a helper counts as its parent.
+    const nextRowThread = new Map((scopedSummary?.groups ?? []).flatMap((group) => group.rows.map((row) => [row, group.key] as const)));
+    return { seriesIndex, rowSeries: nextRowSeries, facets: nextFacets, rowThread: nextRowThread };
+  }, [scopedSummary, included, shownDimension]);
   const activeFacet = shownDimension !== "thread" && facet !== undefined && facets.some((item) => item.value === facet) ? facet : undefined;
-  // A bucket member is the row's thread, model, provider or instance; its
-  // thread is the group it rolls up to, so a helper counts as its parent.
-  const rowThread = new Map((scopedSummary?.groups ?? []).flatMap((group) => group.rows.map((row) => [row, group.key] as const)));
-  const buckets = snapshot ? usageCompletionBuckets(included, snapshot.from, snapshot.to, (row) => rowSeries.get(row), (row) => {
+  const buckets = useMemo(() => snapshot ? usageCompletionBuckets(included, snapshot.from, snapshot.to, (row) => rowSeries.get(row), (row) => {
     const thread = rowThread.get(row) ?? "";
     return { key: shownDimension === "thread" ? thread : usageDimensionValue(row, shownDimension), thread };
-  }) : undefined;
+  }, bucketBounds) : undefined, [snapshot, included, rowSeries, rowThread, shownDimension, bucketBounds]);
   const selectedInterval = bucket === undefined ? undefined : buckets?.[bucket];
   const clearOverviewFilters = () => {
     setProviderFilters({});
@@ -466,18 +488,60 @@ export function UsageActivity({ desktopApi, initialProvider }: {
     ...Object.entries(providerFilters).map(([label, mode]) => `${mode === "include" ? "+" : "−"}${label}`),
     ...Object.entries(modelFilters).map(([name, mode]) => `${mode === "include" ? "+" : "−"}${name}`),
   ].join(", ");
-  const filteredSummary = snapshot && (selectedInterval || activeFacet !== undefined)
+  const filteredSummary = useMemo(() => snapshot && (selectedInterval || activeFacet !== undefined)
     ? summarizeUsageActivity(included.filter((row) => (!selectedInterval
       || (row.line.completedAt! >= selectedInterval.from && row.line.completedAt! < selectedInterval.to))
       && (activeFacet === undefined || usageDimensionValue(row, shownDimension as Exclude<UsageDimension, "thread">) === activeFacet)),
     snapshot.from, snapshot.to)
-    : scopedSummary;
-  const matches = (text: string) => text.toLocaleLowerCase().includes(search.toLocaleLowerCase());
-  const groups = [...(filteredSummary?.groups ?? [])].filter((group) => matches(`${group.title} ${group.rows[0].owner} ${group.rows[0].line.threadId}`))
-    .sort((a, b) => sort === "tokens" ? (b.uncached + b.cached + b.output) - (a.uncached + a.cached + a.output)
-      : sort === "recent" ? Math.max(...b.rows.map((row) => row.line.completedAt!)) - Math.max(...a.rows.map((row) => row.line.completedAt!)) : b.cost - a.cost);
-  const excluded = (summary?.excluded ?? []).filter((row) => matches(`${row.title} ${row.owner}`));
-  const total = summary?.groups.reduce((value, group) => value + group.cost, 0) ?? 0;
+    : scopedSummary, [snapshot, scopedSummary, included, selectedInterval, activeFacet, shownDimension]);
+  const normalizedSearch = search.toLocaleLowerCase();
+  const groups = useMemo(() => {
+    const base = filteredSummary?.groups ?? [];
+    const matched = normalizedSearch
+      ? base.filter((group) => `${group.title} ${group.rows[0].owner} ${group.rows[0].line.threadId}`.toLocaleLowerCase().includes(normalizedSearch))
+      : [...base];
+    return matched.sort((a, b) => sort === "tokens" ? (b.uncached + b.cached + b.output) - (a.uncached + a.cached + a.output)
+      : sort === "recent" ? b.latestCompletedAt - a.latestCompletedAt : b.cost - a.cost);
+  }, [filteredSummary, normalizedSearch, sort]);
+  const excluded = useMemo(() => {
+    const base = summary?.excluded ?? [];
+    return normalizedSearch
+      ? base.filter((row) => `${row.title} ${row.owner}`.toLocaleLowerCase().includes(normalizedSearch))
+      : base;
+  }, [summary, normalizedSearch]);
+  const groupPresentation = useMemo(() => {
+    const map = new Map<string, {
+      strip: number[];
+      stripMax: number;
+      signals: ReturnType<typeof groupSignals>;
+      modelNames: string;
+      accountKeys: string[];
+    }>();
+    if (!snapshot || !filteredSummary) return map;
+    for (const group of filteredSummary.groups) {
+      const strip = usageSpendStrip(group.rows, snapshot.from, snapshot.to, bucketBounds);
+      const stripMax = Math.max(1, ...strip);
+      const signals = groupSignals(group);
+      const helperSet = new Set(group.helperRows);
+      const modelSet = new Set<string>();
+      const accountSet = new Set<string>();
+      for (const item of group.rows) {
+        if (!helperSet.has(item) && !item.rollup) {
+          modelSet.add(item.line.modelLabel ?? item.line.model ?? "Unknown model");
+        }
+        accountSet.add(usageAccountKey(item));
+      }
+      map.set(group.key, {
+        strip,
+        stripMax,
+        signals,
+        modelNames: [...modelSet].join(", "),
+        accountKeys: [...accountSet],
+      });
+    }
+    return map;
+  }, [filteredSummary, snapshot, bucketBounds]);
+  const total = useMemo(() => summary?.groups.reduce((value, group) => value + group.cost, 0) ?? 0, [summary]);
   const failures = (snapshot?.sources ?? []).filter((source) => source.error)
     .map((source) => ({ ...source, kind: unavailableKind(source.error!) }));
   const outdated = failures.filter((source) => source.kind === "outdated").map((source) => source.label);
@@ -506,7 +570,7 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   // Only a window anchored on the limit ends now and belongs beside its reset.
   const forecast = snapshot?.preset === "reset" || (snapshot?.preset === "five" && fiveHour) ? limitForecast(lineSeries) : undefined;
   const coverageKey = coverage.join("|");
-  const openThread = (row: OwnedUsageRow) => desktopApi?.openUsageThreadInMainWindow
+  const openThread = (row: OwnedUsageRow) => desktopApi?.openUsageThreadInMainWindow && isAppServerBackendKind(row.line.backend)
     ? () => void desktopApi.openUsageThreadInMainWindow!({
       backend: row.line.backend as AppServerBackendKind, threadId: row.line.threadId,
       ...row.target.scope === "remote" ? { federationTarget: row.target } : {},
@@ -516,7 +580,7 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   // A thread opens in the main window; a model, provider or instance narrows
   // the thread list to itself, and an account scopes the page. The legend and
   // the slice card both name members this way.
-  const groupsByKey = new Map((scopedSummary?.groups ?? []).map((group) => [group.key, group]));
+  const groupsByKey = useMemo(() => new Map((scopedSummary?.groups ?? []).map((group) => [group.key, group])), [scopedSummary]);
   const chartMember = (key: string): UsageChartMember => {
     if (shownDimension === "thread") {
       const group = groupsByKey.get(key);
@@ -590,19 +654,51 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   };
   // The grip under the thread list sets its height; double-click returns it to filling the window.
   const resizeResults = (event: ReactPointerEvent<HTMLDivElement>) => {
+    resizeCleanupRef.current?.();
     const grip = event.currentTarget;
     const startY = event.clientY;
     const startHeight = resultsRef.current?.getBoundingClientRect().height ?? USAGE_RESULTS_MIN_HEIGHT;
     let latest: number | undefined;
+    let frameId: number | undefined;
     grip.setPointerCapture?.(event.pointerId);
-    const move = (next: PointerEvent) => { latest = clampUsageResultsHeight(startHeight + next.clientY - startY); setResultsHeight(latest); };
-    const end = () => {
+    const applyLiveHeight = () => {
+      frameId = undefined;
+      if (latest === undefined || !mounted.current) return;
+      const resultsEl = resultsRef.current;
+      if (resultsEl) {
+        resultsEl.style.flex = "none";
+        resultsEl.style.height = `${latest}px`;
+      }
+      grip.setAttribute("aria-valuenow", String(Math.round(latest)));
+    };
+    const move = (next: PointerEvent) => {
+      latest = clampUsageResultsHeight(startHeight + next.clientY - startY);
+      dragHeightRef.current = latest;
+      if (frameId === undefined) {
+        frameId = window.requestAnimationFrame(applyLiveHeight);
+      }
+    };
+    const cleanup = () => {
+      if (frameId !== undefined) {
+        window.cancelAnimationFrame(frameId);
+        frameId = undefined;
+      }
+      dragHeightRef.current = undefined;
       grip.removeEventListener("pointermove", move);
       grip.removeEventListener("pointerup", end);
       grip.removeEventListener("pointercancel", end);
-      // A click without a drag leaves a list that fills the window as it was.
-      if (latest !== undefined) writeStoredUsageResultsHeight(latest);
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = undefined;
     };
+    const end = () => {
+      cleanup();
+      // A click without a drag leaves a list that fills the window as it was.
+      if (latest !== undefined) {
+        applyLiveHeight();
+        if (mounted.current) setResultsHeight(latest);
+        writeStoredUsageResultsHeight(latest);
+      }
+    };
+    resizeCleanupRef.current = cleanup;
     grip.addEventListener("pointermove", move);
     grip.addEventListener("pointerup", end);
     grip.addEventListener("pointercancel", end);
@@ -619,8 +715,10 @@ export function UsageActivity({ desktopApi, initialProvider }: {
     return next;
   });
 
+  const effectiveResultsHeight = dragHeightRef.current ?? resultsHeight;
+
   return <div className="usage-workspace" aria-label="Usage Activity" aria-busy={pending}>
-    <div className="usage-controls" title={`Times in ${Intl.DateTimeFormat().resolvedOptions().timeZone}`}>
+    <div className="usage-controls" title={`Times in ${LOCAL_TIME_ZONE}`}>
       <div className="usage-instances" role="group" aria-label="Instances">
         {sources.map((source) => {
           const id = sourceId(source.target);
@@ -644,7 +742,7 @@ export function UsageActivity({ desktopApi, initialProvider }: {
       {preset === "custom" ? <><label className="usage-date">From <input type="datetime-local" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
         <label className="usage-date">To <input type="datetime-local" value={to} onChange={(event) => setTo(event.target.value)} /></label></> : null}
       <span className="usage-controls__spacer" />
-      <span className="usage-controls__asof">{snapshot ? `Read ${usageClock(snapshot.readAt)}` : Intl.DateTimeFormat().resolvedOptions().timeZone}</span>
+      <span className="usage-controls__asof">{snapshot ? `Read ${usageClock(snapshot.readAt)}` : LOCAL_TIME_ZONE}</span>
       <button type="button" className="usage-button" disabled={pending || !desktopApi?.readUsageActivity} onClick={() => void refresh()}>{pending ? "Reading…" : "Refresh"}</button>
     </div>
     {error ? <p role="alert" className="usage-error">{error}</p> : null}
@@ -706,7 +804,7 @@ export function UsageActivity({ desktopApi, initialProvider }: {
         limit={lineSeries ? { label: limitLabel(lineSeries), points: lineSeries.points, resets: lineSeries.resets } : undefined}
         forecast={forecast} /> : null}
       <div className={`usage-results${inspected ? " has-inspector" : ""}`} ref={resultsRef}
-        style={resultsHeight === undefined ? undefined : { flex: "none", height: resultsHeight }}>
+        style={effectiveResultsHeight === undefined ? undefined : { flex: "none", height: effectiveResultsHeight }}>
         <section className="usage-results__main" aria-label="Usage results">
           <div className="usage-results__toolbar">
             {lens === "threads" ? <span className="usage-results__title"><span className="usage-eyebrow">Threads</span> <span className="usage-subtle">{filteredSummary?.groups.length ?? 0}{filteredSummary !== summary ? ` of ${summary.groups.length}` : ""}</span></span>
@@ -728,12 +826,12 @@ export function UsageActivity({ desktopApi, initialProvider }: {
             {lens === "threads" ? groups.slice(0, 250).map((group) => {
               const row = group.rows[0];
               const series = seriesIndex.get(group.key);
-              const strip = usageSpendStrip(group.rows, snapshot.from, snapshot.to);
-              const stripMax = Math.max(1, ...strip);
-              const signals = groupSignals(group);
-              const modelNames = [...new Set(group.rows.filter((item) => !group.helperRows.includes(item) && !item.rollup)
-                .map((item) => item.line.modelLabel ?? item.line.model ?? "Unknown model"))].join(", ");
-              const groupAccounts = multipleAccounts && !accountFilter ? [...new Set(group.rows.map(usageAccountKey))] : [];
+              const presentation = groupPresentation.get(group.key);
+              const strip = presentation?.strip ?? [];
+              const stripMax = presentation?.stripMax ?? 1;
+              const signals = presentation?.signals ?? [];
+              const modelNames = presentation?.modelNames ?? "";
+              const groupAccounts = multipleAccounts && !accountFilter ? (presentation?.accountKeys ?? []) : [];
               const accountName = groupAccounts.length === 1 ? accountLabels.get(groupAccounts[0])
                 : groupAccounts.length > 1 ? `${groupAccounts.length} accounts` : undefined;
               return <button type="button" key={group.key} className={`usage-thread usage-thread--series-${series ?? "other"}`}
@@ -766,10 +864,10 @@ export function UsageActivity({ desktopApi, initialProvider }: {
           scope={scope} onScope={setScope}
           models={models} defaultModel={defaultModel} model={selectedModel} onModel={setModel}
           entryLimit={entryLimit} onEntryLimit={setEntryLimit} characterLimit={characterLimit} onCharacterLimit={setCharacterLimit}
-          analysis={analysis?.key === currentAnalysisKey ? analysis : undefined} analyzing={analyzing} canAnalyze={Boolean(desktopApi?.analyzeUsageActivity)} onAnalyze={runAnalysis} /> : null}
+          analysis={analysis?.key === currentAnalysisKey ? analysis : undefined} analyzing={analyzing} canAnalyze={Boolean(desktopApi?.analyzeUsageActivity && isAppServerBackendKind(inspected.line.backend))} onAnalyze={runAnalysis} /> : null}
       </div>
       <div className="usage-results-grip" role="separator" aria-orientation="horizontal" aria-label="Resize thread list"
-        aria-valuenow={Math.round(resultsHeight ?? resultsRef.current?.getBoundingClientRect().height ?? USAGE_RESULTS_MIN_HEIGHT)}
+        aria-valuenow={Math.round(effectiveResultsHeight ?? resultsRef.current?.getBoundingClientRect().height ?? USAGE_RESULTS_MIN_HEIGHT)}
         aria-valuemin={USAGE_RESULTS_MIN_HEIGHT} aria-valuemax={USAGE_RESULTS_MAX_HEIGHT} tabIndex={0}
         title="Drag to resize. Double-click to fit the window."
         onPointerDown={resizeResults}

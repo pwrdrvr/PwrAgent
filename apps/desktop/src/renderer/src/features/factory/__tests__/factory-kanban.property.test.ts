@@ -24,7 +24,7 @@ const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
 
 const POLICY: FactoryPolicy = {
-  source: { ref: "refs/remotes/origin/main", commitOid: HEAD, path: ".pwragent/factory.toml", found: true },
+  source: { ref: "refs/remotes/origin/main", commitOid: HEAD, path: ".pwragent/FACTORY.md", found: true },
   autopilot: { mode: "enforce", dailySpendUsd: 60, maxConcurrentRuns: 3 },
   intake: { label: "factory", redMain: true },
   triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },

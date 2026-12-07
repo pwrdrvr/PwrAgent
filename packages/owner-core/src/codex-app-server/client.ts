@@ -1,3 +1,9 @@
+import { createHash } from "node:crypto";
+import { ReplayConversationMessages } from "./replay-conversation-messages";
+import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
+import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
+import { codexAudioFilePart, codexTurnAudioMime } from "@pwragent/shared/codex-audio";
+import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { isAgentMemoryContext, stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
 import type {
@@ -38,6 +44,7 @@ import {
   codexMentionFilePart,
   isCodexFileReferencePreamble,
 } from "@pwragent/shared/attached-file-references";
+import { readAnswerDisplay, withAnswerText } from "./answer-display";
 import { normalizeAutoReviewNotification } from "./auto-review";
 import { isBlockedCapturedShellEnvironmentKey } from "../agent-setup-variables";
 import { rememberBoundedMap } from "../bounded-map";
@@ -64,7 +71,8 @@ import {
   subAgentActivitySummaryParts,
   subAgentTargetLabel,
 } from "@pwragent/shared/subagent-activity";
-import { formatCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
+import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
+import { formatCodexProviderModelId, parseCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
 import {
   isLegacyPwrSnapMediaUrl,
@@ -84,9 +92,12 @@ import {
   type ThreadUsageTokenBreakdown,
 } from "@pwragent/shared/token-usage-pricing";
 import {
+  formatCommandLabel as formatSharedCommandLabel,
   formatExplorationSummary,
   formatSearchCommandActionLabel,
-  formatWebSearchLabel,
+  describeWebSearchAction,
+  normalizeCommandText,
+  unwrapAutomaticTokenMiserCommand,
 } from "@pwragent/shared/command-action-labels";
 import {
   buildProviderResponseBlockEntry,
@@ -104,11 +115,16 @@ import {
   type HelperModelResolution,
 } from "@pwragent/shared/helper-models";
 import {
+  buildCodexHookPromptEntry,
+  codexFileImagePlaceholder,
+  codexItemTimes,
+  codexMemoryCitation,
   buildCodexImageGenerationDetail,
   buildCodexReasoningEntry,
   buildCodexSleepDetail,
   hasReasoningEntryText,
 } from "@pwragent/shared/codex-protocol-items";
+import { ActivityGroupLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
 import type {
@@ -127,6 +143,7 @@ import type {
   AppServerThreadFilePart,
   AppServerThreadImagePart,
   AppServerThreadMessagePart,
+  AppServerThreadMessage,
   AppServerThreadMessageEntry,
   AppServerTranscriptPhase,
   AppServerThreadPlanEntry,
@@ -168,6 +185,7 @@ import type {
   InitializeResponse as CodexInitializeResponse,
   ReasoningEffort as CodexReasoningEffort,
   ReasoningSummary as CodexReasoningSummary,
+  ServerNotification as CodexServerNotification,
   ServerRequest as CodexServerRequest,
 } from "@pwrdrvr/codex-app-server-protocol";
 import type {
@@ -232,7 +250,7 @@ import {
   isPwrAgentInlineReviewPrompt,
   normalizeReviewDisplayText,
 } from "@pwragent/shared/review-command";
-import { normalizeReviewOutputRecord, reviewFieldsFromItem, reviewOutputFromItem } from "@pwragent/shared/review-output";
+import { normalizeReviewOutputRecord, parsePlainReview, reviewFieldsFromItem, reviewOutputFromItem } from "@pwragent/shared/review-output";
 import {
   extractCodexBrowserUseDetail,
   formatCodexBrowserUseDetailLabel,
@@ -268,6 +286,7 @@ import type {
 import {
   codexVersionFromUserAgent,
   normalizeCompatibleApprovalPolicy,
+  requiresInlineCodexReview,
   resolveCodexProtocolCompatibility,
   serializeCompatibleDynamicTools,
   usesGeneratedCodexModelListResponse,
@@ -285,6 +304,9 @@ const CODEX_APP_SERVER_EXITED_MID_TURN =
 // 30-second startup budgets. Full inventory also lists resources with a
 // 300-second request budget. Leave headroom for auth discovery and processing.
 // These are bounded defaults, not a ceiling on configurable/paginated MCP work.
+// Codex enforces each MCP server's configured tool timeout. The JSON-RPC
+// transport requires a timer, so give execution the longest Node supports.
+const MCP_TOOL_TRANSPORT_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_MCP_INVENTORY_TIMEOUT_MS = 120_000;
 const DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS = 420_000;
 const ARCHIVED_THREAD_METADATA_REFRESH_INTERVAL_MS = 60_000;
@@ -701,52 +723,138 @@ type CodexThreadNameRecord = {
 };
 
 type CodexClientRequestMethod = CodexClientRequest["method"];
+type CodexServerNotificationMethod = CodexServerNotification["method"];
 type CodexServerRequestMethod = CodexServerRequest["method"];
 
-const GENERATED_CODEX_NOTIFICATION_METHODS = new Set<string>([
-  "error",
-  "warning",
-  "configWarning",
-  "thread/started",
-  "turn/started",
-  "turn/completed",
-  "item/agentMessage/delta",
-  "item/started",
-  "item/completed",
-  "item/plan/delta",
-  "turn/plan/updated",
-  "turn/diff/updated",
-  "serverRequest/resolved",
-  "thread/compacted",
-  "thread/reverted",
-  "thread/archived",
-  "thread/deleted",
-  "thread/unarchived",
-  "skills/changed",
-  "thread/name/updated",
-  "thread/goal/updated",
-  "thread/goal/cleared",
-  "thread/status/changed",
-  "thread/tokenUsage/updated",
-  "account/updated",
-  "account/rateLimits/updated",
-  "item/commandExecution/outputDelta",
-  "item/commandExecution/terminalInteraction",
-  "item/fileChange/outputDelta",
-  "item/fileChange/patchUpdated",
-  "item/autoApprovalReview/started",
-  "item/autoApprovalReview/completed",
-  "autoApprovalReview/strictReviewRequired",
-  "guardianWarning",
-  "hook/started",
-  "hook/completed",
-  "mcpServer/oauthLogin/completed",
-  "mcpServer/startupStatus/updated",
-  "model/safetyBuffering/updated",
-  "model/rerouted",
-  "model/verification",
-  "windows/worldWritableWarning",
-]);
+type LiteralNotificationMethod<T> = T extends { method: infer Method }
+  ? string extends Method
+    ? never
+    : Method
+  : never;
+
+type DirectCodexNotificationMethod = Extract<
+  CodexServerNotificationMethod,
+  LiteralNotificationMethod<AppServerNotification>
+>;
+type DefaultCodexOptOutNotificationMethod =
+  (typeof DEFAULT_CODEX_OPT_OUT_NOTIFICATION_METHODS)[number];
+type CodexNotificationDisposition =
+  | "known"
+  | "handled-early"
+  | "opt-out"
+  | "unmodeled";
+
+/**
+ * Exhaustive classification of every `@pwrdrvr/codex-app-server-protocol`
+ * `ServerNotification` method:
+ * - `known`: modeled directly or translated/handled by this client (no unknown warning).
+ * - `handled-early`: consumed before `isKnownCodexNotificationMethod` (`deprecationNotice`, `thread/realtime/*`).
+ * - `opt-out`: suppressed via `DEFAULT_CODEX_OPT_OUT_NOTIFICATION_METHODS`; still warns once if an older Codex sends it.
+ * - `unmodeled`: not yet modeled by PwrAgent; warns once per connection so newly emitted payloads stay visible.
+ *
+ * TypeScript enforces that every protocol notification method is classified here,
+ * every Codex method present in `AppServerNotification` is marked `known`, and
+ * every default opt-out method is marked `opt-out`.
+ */
+const CODEX_SERVER_NOTIFICATION_DISPOSITIONS = {
+  error: "known",
+  warning: "known",
+  configWarning: "known",
+  "thread/started": "known",
+  "turn/started": "known",
+  "turn/completed": "known",
+  "item/agentMessage/delta": "known",
+  "item/started": "known",
+  "item/completed": "known",
+  "item/plan/delta": "known",
+  "item/mcpToolCall/progress": "known",
+  "item/reasoning/summaryTextDelta": "known",
+  "item/reasoning/summaryPartAdded": "known",
+  "item/reasoning/textDelta": "known",
+  "turn/plan/updated": "known",
+  "turn/diff/updated": "known",
+  "serverRequest/resolved": "known",
+  "thread/closed": "known",
+  "thread/compacted": "known",
+  "thread/reverted": "known",
+  "thread/settings/updated": "known",
+  "thread/archived": "known",
+  "thread/deleted": "known",
+  "thread/unarchived": "known",
+  "skills/changed": "known",
+  "thread/name/updated": "known",
+  "thread/goal/updated": "known",
+  "thread/goal/cleared": "known",
+  "thread/status/changed": "known",
+  "thread/tokenUsage/updated": "known",
+  "account/updated": "known",
+  "account/rateLimits/updated": "known",
+  "item/commandExecution/outputDelta": "known",
+  "item/commandExecution/terminalInteraction": "known",
+  "item/fileChange/outputDelta": "known",
+  "item/fileChange/patchUpdated": "known",
+  "item/autoApprovalReview/started": "known",
+  "item/autoApprovalReview/completed": "known",
+  "autoApprovalReview/strictReviewRequired": "known",
+  guardianWarning: "known",
+  "hook/started": "known",
+  "hook/completed": "known",
+  "mcpServer/oauthLogin/completed": "known",
+  "mcpServer/startupStatus/updated": "known",
+  "model/safetyBuffering/updated": "known",
+  "model/rerouted": "known",
+  "model/verification": "known",
+  "windows/worldWritableWarning": "known",
+  deprecationNotice: "handled-early",
+  "turn/moderationMetadata": "handled-early",
+  "thread/realtime/started": "handled-early",
+  "thread/realtime/itemAdded": "handled-early",
+  "thread/realtime/item/started": "handled-early",
+  "thread/realtime/item/transcript/delta": "handled-early",
+  "thread/realtime/item/completed": "handled-early",
+  "thread/realtime/transcript/delta": "handled-early",
+  "thread/realtime/transcript/done": "handled-early",
+  "thread/realtime/outputAudio/delta": "handled-early",
+  "thread/realtime/sdp": "handled-early",
+  "thread/realtime/error": "handled-early",
+  "thread/realtime/closed": "handled-early",
+  "remoteControl/status/changed": "opt-out",
+  "thread/readState/changed": "opt-out",
+  "thread/queue/changed": "opt-out",
+  "project/changed": "opt-out",
+  "thread/project/updated": "opt-out",
+  "thread/prediction/updated": "opt-out",
+  "app/list/updated": "opt-out",
+  "fs/changed": "opt-out",
+  "thread/search/partial": "unmodeled",
+  "thread/section/changed": "unmodeled",
+  "thread/attachment/updated": "unmodeled",
+  "thread/environment/connected": "unmodeled",
+  "thread/environment/disconnected": "unmodeled",
+  "rawResponseItem/completed": "handled-early",
+  "rawResponse/completed": "handled-early",
+  "command/exec/outputDelta": "unmodeled",
+  "process/outputDelta": "unmodeled",
+  "process/exited": "unmodeled",
+  "mcpServer/event/stream/notification": "unmodeled",
+  "account/gatewayOAuth/changed": "unmodeled",
+  "externalAgentConfig/import/progress": "unmodeled",
+  "externalAgentConfig/import/completed": "unmodeled",
+  "modelProvider/authRecoveryStarted": "unmodeled",
+  "modelProvider/authRecoveryCompleted": "unmodeled",
+  "fuzzyFileSearch/sessionUpdated": "unmodeled",
+  "fuzzyFileSearch/sessionCompleted": "unmodeled",
+  "windowsSandbox/setupCompleted": "unmodeled",
+  "account/login/completed": "unmodeled",
+} as const satisfies Record<CodexServerNotificationMethod, CodexNotificationDisposition>
+  & Record<DirectCodexNotificationMethod, "known">
+  & Record<DefaultCodexOptOutNotificationMethod, "opt-out">;
+
+const GENERATED_CODEX_NOTIFICATION_METHODS = new Set<string>(
+  Object.entries(CODEX_SERVER_NOTIFICATION_DISPOSITIONS)
+    .filter(([, disposition]) => disposition === "known")
+    .map(([method]) => method),
+);
 const GENERATED_CODEX_SERVER_REQUEST_METHODS = new Set<CodexServerRequestMethod>([
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
@@ -783,14 +891,17 @@ function isHandledServerRequestMethod(method: string): boolean {
 
 /** How long after a thread/name/set its echo is still recognized. */
 const THREAD_NAME_ECHO_WINDOW_MS = 60_000;
+/**
+ * Bounded history of unsubscribed ephemeral helper threads on this connection
+ * so asynchronous `thread/closed` and trailing turn notifications stay isolated
+ * from downstream listeners without blocking idle recycling.
+ */
+const RETIRED_HELPER_THREAD_MAX_SIZE = 256;
 
 function isKnownCodexNotificationMethod(
   method: string
 ): boolean {
-  return (
-    GENERATED_CODEX_NOTIFICATION_METHODS.has(method) ||
-    method === "thread/settings/updated"
-  );
+  return GENERATED_CODEX_NOTIFICATION_METHODS.has(method);
 }
 
 function isKnownCodexServerRequestMethod(
@@ -1441,6 +1552,10 @@ function pickStringAllowEmpty(
   return undefined;
 }
 
+function usageCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function pickNumber(
   record: Record<string, unknown>,
   keys: string[]
@@ -1768,10 +1883,11 @@ function tagProviderBlockedError(
   return error && block ? { ...error, block } : undefined;
 }
 
-type LiveAgentMessagePhase = {
+type LiveItemMetadata = {
   threadId: string;
   turnId?: string;
-  phase: AppServerTranscriptPhase;
+  phase?: AppServerTranscriptPhase;
+  startedAtMs?: number;
 };
 
 function decodeThreadGoal(value: unknown, threadId: string): ThreadGoalView {
@@ -1841,7 +1957,9 @@ function normalizeWindowsWorldWritableWarningNotification(
 function normalizeServerNotification(
   method: string,
   params: unknown,
-  liveMessagePhases: Map<string, LiveAgentMessagePhase>,
+  liveMessageMetadata: Map<string, LiveItemMetadata>,
+  liveToolStarts: Map<string, LiveItemMetadata>,
+  holdAgentText: boolean,
   guardianDenialLimitMessage?: string,
 ): AppServerNotification {
   const autoReview = normalizeAutoReviewNotification(method, params);
@@ -1856,13 +1974,18 @@ function normalizeServerNotification(
     metadata.threadId
     && (method === "turn/completed" || method === "turn/failed" || method === "thread/closed")
   ) {
-    for (const [key, value] of liveMessagePhases) {
+    for (const [key, value] of liveMessageMetadata) {
       if (
         value.threadId === metadata.threadId
         && (method === "thread/closed" || value.turnId === metadata.turnId)
       ) {
-        liveMessagePhases.delete(key);
+        liveMessageMetadata.delete(key);
       }
+    }
+  }
+  if (method === "thread/closed" && metadata.threadId) {
+    for (const [key, value] of liveToolStarts) {
+      if (value.threadId === metadata.threadId) liveToolStarts.delete(key);
     }
   }
   // A revert from any client replaces the thread's history. Downstream
@@ -1893,10 +2016,12 @@ function normalizeServerNotification(
   // extraction all already key on `turn/failed`. Doing the alias here keeps the
   // Codex-specific shape out of every downstream consumer.
   const turnRecord = asRecord(record.turn);
-  const turnWithSafeItems = turnRecord && Array.isArray(turnRecord.items)
-    ? { ...turnRecord, items: turnRecord.items.map((value) => {
-      const item = asRecord(value);
-      return item ? withoutAgentMemoryInput(item) : value;
+  const turnWithSafeItems = turnRecord && projectNotificationTurn(reconcileAnswerCopies([turnRecord])[0]!);
+  const thread = asRecord(record.thread);
+  const threadWithSafeTurns = thread && Array.isArray(thread.turns)
+    ? { ...thread, turns: reconcileAnswerCopies(thread.turns).map((turn) => {
+      const wrapped = asRecord(turn);
+      return wrapped ? projectNotificationTurn(wrapped) : turn;
     }) }
     : undefined;
   const failedTurn = normalizeFailedTurnCompletedNotification(
@@ -1912,25 +2037,32 @@ function normalizeServerNotification(
   const itemRecord = asRecord(record.item);
   const normalizedItem =
     itemRecord && (method === "item/started" || method === "item/completed")
-      ? normalizeLiveNotificationItem(itemRecord)
+      ? normalizeLiveNotificationItem(method === "item/started" && holdAgentText && itemRecord.type === "agentMessage"
+        ? withAnswerText(itemRecord, "") : itemRecord)
       : undefined;
-  // Codex deltas omit phase. Carry the item's phase so every live consumer
-  // applies the same interim-answer policy as thread/read replay.
-  const itemId = normalizedItem?.type === "agentMessage"
-    ? pickString(normalizedItem, ["id"])
+  // Some lifecycle envelopes date only their own edge. Deltas omit the
+  // message phase and start time. Keep those fields scoped to this item.
+  const itemId = normalizedItem ? pickString(normalizedItem, ["id"])
     : method === "item/agentMessage/delta" ? pickString(record, ["itemId"]) : undefined;
-  const phaseKey = metadata.threadId && itemId
+  const key = metadata.threadId && itemId
     ? JSON.stringify([metadata.threadId, metadata.turnId, itemId])
     : undefined;
-  const phase = normalizeAgentMessagePhase(
-    pickString(normalizedItem ?? record, ["phase"]),
-  ) ?? (phaseKey ? liveMessagePhases.get(phaseKey)?.phase : undefined);
-  if (phaseKey && metadata.threadId && phase) {
-    rememberBoundedMap(liveMessagePhases, phaseKey, {
-      threadId: metadata.threadId,
-      turnId: metadata.turnId,
-      phase,
-    }, 1_000);
+  // Tool completions can be redelivered or arrive after turn/completed.
+  // Keep their starts bounded separately from turn-scoped message phases.
+  const liveItemMetadata = normalizedItem && normalizedItem.type !== "agentMessage"
+    ? liveToolStarts
+    : liveMessageMetadata;
+  const previous = key ? liveItemMetadata.get(key) : undefined;
+  const phase = normalizeAgentMessagePhase(pickString(normalizedItem ?? record, ["phase"])) ?? previous?.phase;
+  const times = normalizedItem ? codexItemTimes(normalizedItem, record) : undefined;
+  const startedAtMs = times?.startedAtMs ?? previous?.startedAtMs;
+  if (key && metadata.threadId && (phase || startedAtMs !== undefined)
+    && (!previous || previous.phase !== phase || previous.startedAtMs !== startedAtMs)) {
+    rememberBoundedMap(liveItemMetadata, key, { threadId: metadata.threadId, turnId: metadata.turnId, phase, startedAtMs }, 1_000);
+  }
+  if (normalizedItem && times) {
+    Object.assign(normalizedItem, times);
+    if (startedAtMs !== undefined) normalizedItem.startedAtMs = startedAtMs;
   }
 
   const configWarningMetadata =
@@ -1944,6 +2076,7 @@ function normalizeServerNotification(
     params: {
       ...record,
       ...(turnWithSafeItems ? { turn: turnWithSafeItems } : {}),
+      ...(threadWithSafeTurns ? { thread: threadWithSafeTurns } : {}),
       ...(configWarningMetadata ?? {}),
       ...(blockedError ? { error: blockedError } : {}),
       ...(normalizedItem ? {
@@ -1952,6 +2085,7 @@ function normalizeServerNotification(
           : normalizedItem,
       } : {}),
       ...(method === "item/agentMessage/delta" && phase ? { phase } : {}),
+      ...(method === "item/agentMessage/delta" && startedAtMs !== undefined ? { startedAtMs } : {}),
       ...(metadata.threadId ? { threadId: metadata.threadId } : {}),
       ...(metadata.turnId ? { turnId: metadata.turnId } : {}),
       ...(metadata.requestId ? { requestId: metadata.requestId } : {}),
@@ -2071,10 +2205,127 @@ function extractConfigWarningMetadata(
   };
 }
 
-function normalizeLiveNotificationItem(
-  item: Record<string, unknown>
+function hasTypedAnswerDecision(value: unknown): value is Record<string, unknown> & { type: "agentMessage" } {
+  const item = asRecord(value);
+  return item?.type === "agentMessage" && item.moderation != null;
+}
+
+type ReviewAnswerDisplay = { text: string; restricted: boolean };
+
+function reviewRoot(turn: Record<string, unknown>): string | Record<string, unknown> {
+  return pickString(turn, ["rootTurnId", "root_turn_id", "id", "turnId", "turn_id"]) ?? turn;
+}
+
+/** Resolve copies before either replay reader or a live snapshot can traverse their bodies.
+ * Native review answers and exits may occupy separate turns with the same root. */
+function reconcileAnswerCopies(turns: Record<string, unknown>[]): Record<string, unknown>[];
+function reconcileAnswerCopies(turns: unknown[]): unknown[];
+function reconcileAnswerCopies(turns: unknown[]): unknown[] {
+  const groups = new Map<ReturnType<typeof reviewRoot>, {
+    ids: Set<string>;
+    answers: Record<string, unknown>[];
+    reviews?: Map<string, ReviewAnswerDisplay>;
+  }>();
+  for (const value of turns) {
+    const turn = asRecord(value);
+    if (!Array.isArray(turn?.items)) continue;
+    for (const candidate of turn.items) {
+      if (!hasTypedAnswerDecision(candidate)) continue;
+      const item = candidate;
+      const root = reviewRoot(turn);
+      let group = groups.get(root);
+      if (!group) {
+        group = { ids: new Set(), answers: [] };
+        groups.set(root, group);
+      }
+      if (typeof item.id === "string") group.ids.add(item.id);
+      group.answers.push(item);
+    }
+  }
+  if (!groups.size) return turns;
+  return turns.map((value) => {
+    const turn = asRecord(value);
+    if (!Array.isArray(turn?.items)) return value;
+    const group = groups.get(reviewRoot(turn));
+    if (!group) return value;
+    const items = turn.items.flatMap((candidate: unknown) => {
+      const item = asRecord(candidate);
+      if (!item) return [candidate];
+      const message = item.type === "event_msg" || item.type === "response_item" ? asRecord(item.payload) : item;
+      if (message && !hasTypedAnswerDecision(message)) {
+        const role = normalizeConversationRole(pickString(message, ["role", "author", "speaker", "source", "type"]));
+        const id = pickString(message, ["id", "messageId", "message_id", "itemId", "item_id"]);
+        if (role === "assistant" && (id ? group.ids.has(id) : message.type !== "agentMessage")) return [];
+      }
+      const review = normalizeReviewEventItem(item);
+      if (review?.event !== "exitedreviewmode") return [item];
+      group.reviews ??= indexReviewAnswers(group.answers);
+      return [presentReviewCopy(item, review.item, group.reviews)];
+    });
+    // An output alias can also be on the outer half of a split review.
+    const result: Record<string, unknown> = { ...turn, items };
+    delete result.output;
+    return result;
+  });
+}
+
+function indexReviewAnswers(answers: Record<string, unknown>[]): Map<string, ReviewAnswerDisplay> {
+  // A review artifact can carry the answer, just its summary, or both plain
+  // and structured copies. A restriction wins when two source texts coincide.
+  const decisions = new Map<string, ReviewAnswerDisplay>();
+  for (const item of answers) {
+    const { moderation, ...ordinary } = item;
+    const decision = readAnswerDisplay(moderation);
+    if (!decision) continue;
+    const body = buildMessageContent(ordinary).text;
+    const shown = "replacement" in decision
+      ? { text: decision.replacement, restricted: true }
+      : { text: [body, decision.annotation].filter(Boolean).join("\n\n"), restricted: false };
+    for (const text of new Set([item.text, body, parsePlainReview(body).explanation])) {
+      if (typeof text !== "string" || !text.trim()) continue;
+      const key = normalizeSuppressionText(text);
+      if (shown.restricted || !decisions.has(key)) decisions.set(key, shown);
+    }
+  }
+  return decisions;
+}
+
+function presentReviewCopy(
+  item: Record<string, unknown>,
+  review: Record<string, unknown>,
+  decisions: Map<string, ReviewAnswerDisplay>,
 ): Record<string, unknown> {
-  const normalized = { ...withoutAgentMemoryInput(item) };
+  const rawText = pickRawString(review, ["review", "text"]) ?? "";
+  const fields = reviewFieldsFromItem(review, rawText);
+  const matches = [rawText, fields.review, fields.output?.overall_explanation].map((text) =>
+    text ? decisions.get(normalizeSuppressionText(text)) : undefined);
+  const shown = matches.find((match) => match?.restricted) ?? matches.find((match) => match !== undefined);
+  if (shown === undefined) return item;
+  return {
+    ...withAnswerText(item, shown.text),
+    type: "exitedReviewMode",
+    id: pickString(item, ["id", "itemId", "item_id"]) ?? pickString(review, ["id", "itemId", "item_id"]),
+    review: shown.text,
+    ...(!shown.restricted && fields.output ? { reviewOutput: fields.output } : {}),
+    ...(!shown.restricted && fields.couldNotRun ? { data: { couldNotRun: fields.couldNotRun } } : {}),
+  };
+}
+
+function projectNotificationTurn(turn: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(turn.items)) return turn;
+  const items = turn.items.map((value) => {
+    const item = asRecord(value);
+    if (!item) return value;
+    return withoutAgentMemoryInput(presentCodexAgentMessage(item));
+  });
+  return { ...turn, items };
+}
+
+function normalizeLiveNotificationItem(
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  const item = withoutAgentMemoryInput(presentCodexAgentMessage(raw));
+  const normalized = { ...item };
   if (item.type === "agentMessage") {
     const phase = normalizeAgentMessagePhase(pickString(item, ["phase"]));
     if (phase) normalized.phase = phase;
@@ -2757,7 +3008,10 @@ function normalizeSuppressionText(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-function collectReviewSuppressionTexts(value: unknown): Set<string> {
+function collectReviewSuppressionTexts(
+  value: unknown,
+  displayedAnswers?: Map<string, Record<string, unknown>>,
+): Set<string> {
   const output = new Set<string>();
 
   const visit = (node: unknown): void => {
@@ -2766,10 +3020,10 @@ function collectReviewSuppressionTexts(value: unknown): Set<string> {
       return;
     }
 
-    const record = asRecord(node);
-    if (!record) {
-      return;
-    }
+    const raw = asRecord(node);
+    if (!raw) return;
+    const record = presentCodexAgentMessage(raw);
+    if (record !== raw && typeof record.id === "string") displayedAnswers?.set(record.id, record);
 
     const role = normalizeConversationRole(
       pickString(record, ["role", "author", "speaker", "source", "type"])
@@ -3064,6 +3318,9 @@ function extractStructuredMessageParts(value: unknown): AppServerThreadMessagePa
     return text ? [{ type: "text", text }] : [];
   }
 
+  const audio = codexAudioFilePart(record);
+  if (audio) return [audio];
+
   const imagePart = buildImagePartFromUrl(
     pickString(record, [
       "image_url",
@@ -3093,6 +3350,9 @@ function extractStructuredMessageParts(value: unknown): AppServerThreadMessagePa
     }
     return [imagePart];
   }
+
+  const placeholder = codexFileImagePlaceholder(record);
+  if (placeholder) return [placeholder];
 
   if (normalizedType === "mention") {
     const filePart = codexMentionFilePart(record);
@@ -3152,15 +3412,39 @@ function withoutAgentMemoryInput(item: Record<string, unknown>): Record<string, 
   return result;
 }
 
+function presentCodexAgentMessage(item: Record<string, unknown>): Record<string, unknown> {
+  if (item.type !== "agentMessage" || item.moderation == null) return item;
+  const { moderation, ...ordinary } = item;
+  const decision = readAnswerDisplay(moderation);
+  if (!decision) return ordinary;
+  if ("replacement" in decision) return withAnswerText(item, decision.replacement);
+
+  // Preserve attachments and the provider's part shapes. A structured body
+  // takes precedence over top-level text in exactly the same way on replay.
+  const structuredText = messagePartsText(structuredMessageParts(ordinary));
+  const body = structuredText ?? collectLegacyMessageText(ordinary);
+  const text = [body, decision.annotation].filter(Boolean).join("\n\n");
+  if (ordinary.content == null && ordinary.parts == null) return { ...ordinary, text };
+  const parts = Array.isArray(ordinary.parts) ? ordinary.parts : ordinary.parts == null ? [] : [ordinary.parts];
+  return { ...ordinary, text, parts: [...parts, { type: "text", text: structuredText ? decision.annotation : text }] };
+}
+
+function structuredMessageParts(record: Record<string, unknown>): AppServerThreadMessagePart[] {
+  return [...extractStructuredMessageParts(record.content), ...extractStructuredMessageParts(record.parts)];
+}
+
+function messagePartsText(parts: AppServerThreadMessagePart[]): string | undefined {
+  return dedupeJoinedText(parts.flatMap((part) => part.type === "text" ? [part.text] : []));
+}
+
 /** The text and parts a replay message gets from one raw message item. */
 export function buildMessageContent(item: Record<string, unknown>): {
   parts?: AppServerThreadMessagePart[];
   text: string;
 } {
-  const { item: record, mimeTypes } = withoutCodexFileReferencePreamble(withoutAgentMemoryInput(item));
+  const { item: record, mimeTypes } = withoutCodexFileReferencePreamble(withoutAgentMemoryInput(presentCodexAgentMessage(item)));
   const structuredParts = [
-    ...extractStructuredMessageParts(record.content),
-    ...extractStructuredMessageParts(record.parts),
+    ...structuredMessageParts(record),
     ...extractDirectImageParts(record)
   ].map((part) => {
     const mimeType = part.type === "file" && !part.mimeType && part.path
@@ -3170,10 +3454,7 @@ export function buildMessageContent(item: Record<string, unknown>): {
   });
 
   if (structuredParts.length > 0) {
-    const text =
-      dedupeJoinedText(
-        structuredParts.flatMap((part) => (part.type === "text" ? [part.text] : []))
-      ) ?? collectLegacyMessageText(record);
+    const text = messagePartsText(structuredParts) ?? collectLegacyMessageText(record);
     const parts =
       structuredParts.some((part) => part.type === "text") || !text
         ? structuredParts
@@ -3189,121 +3470,11 @@ export function buildMessageContent(item: Record<string, unknown>): {
   return { text };
 }
 
-function hasThreadMessageImages(
-  message: Pick<AppServerThreadMessageEntry, "parts">
-): boolean {
-  return threadMessageImageUrls(message).length > 0;
-}
-
-function threadMessageImageUrls(
-  message: Pick<AppServerThreadMessageEntry, "parts">
-): string[] {
-  return (
-    message.parts
-      ?.filter((part): part is Extract<AppServerThreadMessagePart, { type: "image" }> =>
-        part.type === "image"
-      )
-      .map((part) => part.url) ?? []
-  );
-}
-
-function imageUrlsMatch(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((url, index) => url === right[index]);
-}
-
-function imageUrlsAreRawEventMirror(left: string[], right: string[]): boolean {
-  if (left.length === 0 || left.length !== right.length) {
-    return false;
-  }
-
-  const leftDataUrls = left.every((url) => url.startsWith("data:image/"));
-  const rightDataUrls = right.every((url) => url.startsWith("data:image/"));
-  const leftFileUrls = left.every((url) => url.startsWith("file://"));
-  const rightFileUrls = right.every((url) => url.startsWith("file://"));
-
-  return (leftDataUrls && rightFileUrls) || (leftFileUrls && rightDataUrls);
-}
-
-function messageTimestampsAreWithin(
-  left: AppServerThreadReplay["messages"][number],
-  right: AppServerThreadReplay["messages"][number],
-  windowMs: number
-): boolean {
-  if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-    return false;
-  }
-
-  return Math.abs(left.createdAt - right.createdAt) <= windowMs;
-}
-
-function messagesAreNearDuplicateImagePrompts(
-  left: AppServerThreadReplay["messages"][number],
-  right: AppServerThreadReplay["messages"][number]
-): boolean {
-  if (left.role !== right.role || left.text !== right.text) {
-    return false;
-  }
-
-  const leftImageUrls = threadMessageImageUrls(left);
-  const rightImageUrls = threadMessageImageUrls(right);
-  const leftHasImages = leftImageUrls.length > 0;
-  const rightHasImages = rightImageUrls.length > 0;
-
-  if (!leftHasImages && !rightHasImages) {
-    if (left.role !== "assistant") {
-      return false;
-    }
-
-    if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-      return true;
-    }
-
-    return messageTimestampsAreWithin(left, right, 1_000);
-  }
-
-  if (leftHasImages && rightHasImages) {
-    if (imageUrlsMatch(leftImageUrls, rightImageUrls)) {
-      return (
-        typeof left.createdAt !== "number" ||
-        typeof right.createdAt !== "number" ||
-        messageTimestampsAreWithin(left, right, 1_000)
-      );
-    }
-
-    return (
-      imageUrlsAreRawEventMirror(leftImageUrls, rightImageUrls) &&
-      messageTimestampsAreWithin(left, right, 100)
-    );
-  }
-
-  if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-    return true;
-  }
-
-  return messageTimestampsAreWithin(left, right, 1_000);
-}
-
-function appendConversationMessage(
-  output: AppServerThreadReplay["messages"],
-  message: AppServerThreadReplay["messages"][number]
-): void {
-  const existingIndex = output.findIndex((candidate) =>
-    messagesAreNearDuplicateImagePrompts(candidate, message)
-  );
-  if (existingIndex === -1) {
-    output.push(message);
-    return;
-  }
-
-  const existing = output[existingIndex];
-  if (existing && !hasThreadMessageImages(existing) && hasThreadMessageImages(message)) {
-    output[existingIndex] = message;
-  }
-}
-
 function extractConversationMessages(value: unknown): AppServerThreadReplay["messages"] {
-  const output: AppServerThreadReplay["messages"] = [];
-  const suppressedAssistantTexts = collectReviewSuppressionTexts(value);
+  const output = new ReplayConversationMessages();
+  const displayedAnswers = new Map<string, Record<string, unknown>>();
+  const suppressedAssistantTexts = collectReviewSuppressionTexts(value, displayedAnswers);
+  const emittedAnswers = new Set<string>();
   const nativeReviewTurnIds = collectNativeReviewTurnIds(value);
   const timestampKeys = [
     "createdAt",
@@ -3314,22 +3485,37 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
     "time",
   ];
 
-  const visit = (node: unknown, inheritedCreatedAt?: number, nativeReviewTurn = false): void => {
+  const visit = (
+    node: unknown, inheritedCreatedAt?: number, nativeReviewTurn = false,
+    hasTypedAnswers = displayedAnswers.size > 0,
+  ): void => {
     if (Array.isArray(node)) {
-      node.forEach((entry) => visit(entry, inheritedCreatedAt, nativeReviewTurn));
+      node.forEach((entry) => visit(entry, inheritedCreatedAt, nativeReviewTurn, hasTypedAnswers));
       return;
     }
 
-    const record = asRecord(node);
-    if (!record) {
-      return;
-    }
-    const recordCreatedAt = normalizeEpochTimestamp(
+    const raw = asRecord(node);
+    if (!raw) return;
+    // Legacy message mirrors can omit the typed item decision. Resolve them by
+    // id before visiting their parts; equal replacement text is not identity.
+    const role = normalizeConversationRole(pickString(raw, ["role", "author", "speaker", "source", "type"]));
+    const messageId = role ? pickString(raw, ["id", "messageId", "message_id", "itemId", "item_id"]) : undefined;
+    if (hasTypedAnswers && role === "assistant" && !messageId && raw.type !== "agentMessage") return;
+    const answer = role === "assistant" && messageId ? displayedAnswers.get(messageId) : undefined;
+    if (answer && messageId && (raw.moderation == null || emittedAnswers.has(messageId))) return;
+    const record = answer ?? presentCodexAgentMessage(raw);
+    const times = codexItemTimes(record);
+    const recordCreatedAt = times.startedAtMs ?? times.completedAtMs ?? normalizeEpochTimestamp(
       pickNumber(record, timestampKeys)
     );
     const createdAt = recordCreatedAt ?? inheritedCreatedAt;
 
     const items = Array.isArray(record.items) ? record.items : [];
+    // A legacy-only turn still owns its messages when another turn on the page
+    // carries a typed decision. Unscoped mirrors cannot override a typed page.
+    const childHasTypedAnswers = Array.isArray(record.items)
+      ? items.some(hasTypedAnswerDecision)
+      : hasTypedAnswers;
     const recordRootTurnId = pickString(record, ["rootTurnId", "root_turn_id"]);
     const isReviewTurn =
       nativeReviewTurn
@@ -3338,25 +3524,32 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
         return candidate && normalizeReviewEventItem(candidate) !== undefined;
       })
       || (recordRootTurnId !== undefined && nativeReviewTurnIds.has(recordRootTurnId));
-    const role = normalizeConversationRole(
-      pickString(record, ["role", "author", "speaker", "source", "type"])
-    );
-    const content = buildMessageContent(record);
+    const citation = role === "assistant" ? codexMemoryCitation(record.memoryCitation) : {};
+    const content = role ? buildMessageContent(record) : undefined;
     if (
-      role &&
-      (content.text || content.parts?.length) &&
-      !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn)
+      role && content &&
+      (content.text || content.parts?.length || citation.memoryCitation) &&
+      ((answer && readAnswerDisplay(raw.moderation))
+        || !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn))
     ) {
-      appendConversationMessage(output, {
-        id:
-          pickString(record, ["id", "messageId", "message_id", "itemId", "item_id"]) ??
-          `message-${output.length + 1}`,
+      const message: AppServerThreadMessage = {
+        id: messageId ?? `message-${output.messages.length + 1}`,
         role,
         text: content.text,
+        ...times,
+        ...citation,
         ...(role === "assistant" ? asyncQuestionMetadata(record) : {}),
         ...(content.parts ? { parts: content.parts } : {}),
-        createdAt
-      });
+        createdAt,
+      };
+      if (answer) {
+        emittedAnswers.add(message.id);
+        output.messages.push(message);
+      } else {
+        const protocolItem = typeof record.id === "string" && record.id.length > 0
+          && (record.type === "agentMessage" || record.type === "userMessage");
+        output.append(message, protocolItem);
+      }
     }
 
     for (const key of [
@@ -3376,12 +3569,12 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
       "response",
       "result"
     ]) {
-      visit(record[key], createdAt, isReviewTurn);
+      visit(record[key], createdAt, isReviewTurn, childHasTypedAnswers);
     }
   };
 
   visit(value);
-  return output;
+  return output.messages;
 }
 
 function asyncQuestionMetadata(record: Record<string, unknown>): Pick<
@@ -3839,15 +4032,12 @@ function reviewDisplayText(item: Record<string, unknown>): string | undefined {
 function pushActivityDetail(
   details: AppServerThreadActivityDetail[],
   detailsByKey: Map<string, AppServerThreadActivityDetail>,
-  detail: AppServerThreadActivityDetail
+  detail: AppServerThreadActivityDetail,
+  preserveItemId: boolean,
 ): void {
-  const key = JSON.stringify(
-    detail.images?.length
-      ? ["image", detail.id]
-      : detail.browserUse
-        ? ["browserUse", detail.id]
-        : ["label", detail.label],
-  );
+  const keepItemId = preserveItemId || detail.startedAtMs !== undefined || detail.completedAtMs !== undefined
+    || Boolean(detail.images?.length || detail.browserUse || detail.mcpAppResourceUri);
+  const key = JSON.stringify(keepItemId ? ["item", detail.id] : ["label", detail.label]);
   const existing = detailsByKey.get(key);
   if (existing) {
     if (!existing.status || existing.status === "completed") {
@@ -4107,19 +4297,7 @@ function formatByteSize(bytes: number): string {
 }
 
 function formatCommandLabel(command: string | undefined): string {
-  if (!command) {
-    return "Ran command";
-  }
-
-  const stripped = command
-    .replace(/^\/bin\/[a-z]+ -lc /, "")
-    .replace(/^['"]|['"]$/g, "");
-  const collapsed = stripped.replace(/\s+/g, " ").trim();
-  if (!collapsed) {
-    return "Ran command";
-  }
-
-  return collapsed.length > 72 ? `${collapsed.slice(0, 69)}...` : collapsed;
+  return formatSharedCommandLabel(command);
 }
 
 function stripShellWrapper(command: string | undefined): string | undefined {
@@ -4127,11 +4305,7 @@ function stripShellWrapper(command: string | undefined): string | undefined {
     return undefined;
   }
 
-  const stripped = command
-    .replace(/^\/bin\/[a-z]+ -lc /, "")
-    .replace(/^['"]|['"]$/g, "");
-  const collapsed = stripped.replace(/\s+/g, " ").trim();
-  return collapsed || undefined;
+  return normalizeCommandText(command) || undefined;
 }
 
 /**
@@ -4616,10 +4790,10 @@ function readActivityElapsedMs(item: Record<string, unknown>): number | undefine
     return direct;
   }
 
-  const startedAt = normalizeEpochTimestamp(
+  const startedAt = pickFiniteNumber(item, ["startedAtMs"]) ?? normalizeEpochTimestamp(
     pickNumber(item, ["startedAt", "started_at"])
   );
-  const completedAt = normalizeEpochTimestamp(
+  const completedAt = pickFiniteNumber(item, ["completedAtMs"]) ?? normalizeEpochTimestamp(
     pickNumber(item, ["completedAt", "completed_at"])
   );
   return typeof startedAt === "number" &&
@@ -4795,6 +4969,7 @@ function summarizeContextCompactionActivity(
     type: "activity",
     id,
     summary,
+    ...codexItemTimes(item),
     ...(entryCreatedAt !== undefined ? { createdAt: entryCreatedAt } : {}),
     status,
     ...(status === "failed" ? { tone: "warning" as const } : {}),
@@ -5302,10 +5477,12 @@ function buildCommandDetail(params: {
   }
 
   const cwd = pickString(params.item, ["cwd", "workingDirectory", "working_directory"]);
-  const output = readActivityOutputText(params.item);
+  const output = readActivityOutputText(params.item)
+    ?? (typeof params.item.aggregatedOutput === "string" ? params.item.aggregatedOutput : undefined);
   const exitCode = readActivityExitCode(params.item);
   return {
     displayCommand,
+    ...(params.item.outputDeferred === true ? { outputDeferred: true } : {}),
     ...(params.command ? { rawCommand: params.command } : {}),
     ...(cwd ? { cwd } : {}),
     ...(output ? { output } : {}),
@@ -5317,7 +5494,9 @@ function buildCommandDetail(params: {
 function summarizeActivityItems(
   items: Record<string, unknown>[],
   createdAt?: number,
-  turn?: AppServerThreadTurnMetadata
+  turn?: AppServerThreadTurnMetadata,
+  threadId?: string,
+  resolvingOutput = false,
 ): AppServerThreadActivityEntry | undefined {
   if (items.length === 0) {
     return undefined;
@@ -5328,6 +5507,7 @@ function summarizeActivityItems(
   const readPaths = new Set<string>();
   let searches = 0;
   let listings = 0;
+  let openedPages = 0;
   let commandsRun = 0;
   let changedFiles = 0;
   let changedFileAdditions = 0;
@@ -5337,17 +5517,21 @@ function summarizeActivityItems(
   let spawnedAgents = 0;
   let waitedAgents = 0;
   let failedCollabCalls = 0;
-  let status: AppServerThreadActivityStatus | undefined;
+  const lifecycle = new ActivityGroupLifecycle();
 
   for (const item of items) {
+    const times = codexItemTimes(item);
+    const hasWebAction = item.type === "webSearch" && Boolean(asRecord(item.action));
+    const pushDetail = (detail: AppServerThreadActivityDetail, byInvocation = false): void => {
+      Object.assign(detail, times);
+      pushActivityDetail(details, detailsByKey, detail, hasWebAction || byInvocation);
+    };
     // Path-based worker reports. The renderer's live transcript builds the
     // same row from the same shared builder, so the two merge by id.
     const subAgentActivity = readSubAgentActivity(item);
     if (subAgentActivity) {
-      status ??= "completed";
-      pushActivityDetail(
-        details,
-        detailsByKey,
+      lifecycle.include("completed", times);
+      pushDetail(
         buildSubAgentActivityDetail(subAgentActivity),
       );
       continue;
@@ -5355,101 +5539,87 @@ function summarizeActivityItems(
 
     const itemId =
       pickString(item, ["id", "itemId", "item_id"]) ?? `activity-${details.length + 1}`;
-    const itemStatus = normalizeActivityStatus(pickString(item, ["status"]));
-    if (itemStatus === "failed") {
-      status = "failed";
-    } else if (!status) {
-      status = itemStatus;
-    }
-
     const itemType = pickString(item, ["type"]);
     const normalizedItemType = normalizeItemType(itemType);
+    if (normalizedItemType === "imagegeneration" || normalizedItemType === "sleep") {
+      const detail = normalizedItemType === "sleep"
+        ? buildCodexSleepDetail(item)
+        : buildCodexImageGenerationDetail(item, { toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString() });
+      toolCalls += 1;
+      lifecycle.include(detail.status, times);
+      pushDetail(detail);
+      continue;
+    }
+    const itemStatus = normalizeActivityStatus(pickString(item, ["status"]))
+      ?? (item.type === "webSearch" && times.completedAtMs !== undefined ? "completed"
+        : item.type === "webSearch" && times.startedAtMs !== undefined && turn?.status === "in_progress" ? "in_progress"
+        : undefined);
+    lifecycle.include(itemStatus, times);
+
     const elapsedMs = readActivityElapsedMs(item);
     if (normalizedItemType === "commandexecution") {
-      const command = pickString(item, ["command"]);
-      const actions = Array.isArray(item.commandActions)
-        ? item.commandActions
-            .map((entry) => asRecord(entry))
-            .filter((entry): entry is Record<string, unknown> => entry !== null)
-        : [];
+      const rawCommand = pickString(item, ["command"]);
+      const unwrappedTokenMiserCommand = rawCommand
+        ? unwrapAutomaticTokenMiserCommand(rawCommand)
+        : undefined;
+      const command = unwrappedTokenMiserCommand ?? rawCommand;
+      const actions = unwrappedTokenMiserCommand !== undefined
+        ? []
+        : Array.isArray(item.commandActions)
+          ? item.commandActions
+              .map((entry) => asRecord(entry))
+              .filter((entry): entry is Record<string, unknown> => entry !== null)
+          : [];
 
+      // Distinct invocations may have the same label but different bodies or failures.
+      const byInvocation = resolvingOutput || item.outputDeferred === true || itemStatus === "failed";
       if (actions.length === 0) {
         commandsRun += 1;
-        pushActivityDetail(details, detailsByKey, {
+        pushDetail({
           id: itemId,
           kind: "command",
           label: appendElapsedLabel(formatCommandLabel(command), elapsedMs),
           command: buildCommandDetail({ item, command, elapsedMs }),
           status: itemStatus
-        });
+        }, byInvocation);
         continue;
       }
 
+      let commandAttached = false;
       for (const [index, action] of actions.entries()) {
         const actionType = pickString(action, ["type"]);
         const actionPath = pickString(action, ["path"]);
         const actionQuery = pickString(action, ["query"]);
-        const fallbackName = pickString(action, ["name"]);
-        const detailId = `${itemId}-${index + 1}`;
+        const detail: AppServerThreadActivityDetail = {
+          id: `${itemId}-${index + 1}`,
+          kind: "read",
+          label: "",
+          ...(actionPath ? { path: actionPath } : {}),
+          status: itemStatus,
+        };
 
         if (actionType === "read" && actionPath) {
           readPaths.add(actionPath);
-          pushActivityDetail(details, detailsByKey, {
-            id: detailId,
-            kind: "read",
-            label: appendElapsedLabel(
-              `Read ${path.basename(actionPath) || actionPath}`,
-              elapsedMs
-            ),
-            path: actionPath,
-            status: itemStatus
-          });
-          continue;
-        }
-
-        if (actionType === "search") {
+          detail.label = `Read ${path.basename(actionPath) || actionPath}`;
+        } else if (actionType === "search") {
           searches += 1;
-          pushActivityDetail(details, detailsByKey, {
-            id: detailId,
-            kind: "read",
-            label: appendElapsedLabel(
-              formatSearchCommandActionLabel({
-                path: actionPath,
-                query: actionQuery,
-              }),
-              elapsedMs
-            ),
-            ...(actionPath ? { path: actionPath } : {}),
-            status: itemStatus
-          });
-          continue;
-        }
-
-        if (actionType === "listFiles") {
+          detail.label = formatSearchCommandActionLabel({ path: actionPath, query: actionQuery });
+        } else if (actionType === "listFiles") {
           listings += 1;
-          const label = actionPath
-            ? `Listed ${path.basename(actionPath) || actionPath}`
-            : "Listed files";
-          pushActivityDetail(details, detailsByKey, {
-            id: detailId,
-            kind: "read",
-            label: appendElapsedLabel(label, elapsedMs),
-            ...(actionPath ? { path: actionPath } : {}),
-            status: itemStatus
-          });
-          continue;
+          detail.label = actionPath ? `Listed ${path.basename(actionPath) || actionPath}` : "Listed files";
+        } else {
+          commandsRun += 1;
+          detail.kind = "command";
+          detail.label = pickString(action, ["name"]) ?? formatCommandLabel(command);
         }
-
-        commandsRun += 1;
-        const label = fallbackName?.trim() || formatCommandLabel(command);
-        pushActivityDetail(details, detailsByKey, {
-          id: detailId,
-          kind: "command",
-          label: appendElapsedLabel(label, elapsedMs),
-          ...(actionPath ? { path: actionPath } : {}),
-          command: buildCommandDetail({ item, command, elapsedMs }),
-          status: itemStatus
-        });
+        detail.label = appendElapsedLabel(detail.label, elapsedMs);
+        // The shell returns one aggregate result for the whole invocation.
+        // Ordinary exploration rows retain their label-only presentation.
+        if (!commandAttached && (byInvocation || detail.kind === "command")) {
+          detail.command = buildCommandDetail({ item, command, elapsedMs });
+          commandAttached = true;
+        }
+        pushDetail(detail, byInvocation);
       }
       continue;
     }
@@ -5483,7 +5653,7 @@ function summarizeActivityItems(
         changedFiles += 1;
         changedFileAdditions += diffSummary?.additions ?? 0;
         changedFileRemovals += diffSummary?.removals ?? 0;
-        pushActivityDetail(details, detailsByKey, {
+        pushDetail({
           id: `${itemId}-${index + 1}`,
           kind: "write",
           label: `${changeType[0]?.toUpperCase() ?? "U"}${changeType.slice(1)} ${
@@ -5521,7 +5691,7 @@ function summarizeActivityItems(
       const commandDetail = functionName === "exec_command"
         ? buildCommandDetail({ item, command, elapsedMs })
         : undefined;
-      pushActivityDetail(details, detailsByKey, {
+      pushDetail({
         id: itemId,
         kind: "command",
         label: appendElapsedLabel(
@@ -5555,7 +5725,7 @@ function summarizeActivityItems(
         receiverThreadIds,
         tool,
       });
-      pushActivityDetail(details, detailsByKey, {
+      pushDetail({
         id: itemId,
         kind: "command",
         label: appendElapsedLabel(label, elapsedMs),
@@ -5565,30 +5735,13 @@ function summarizeActivityItems(
       continue;
     }
 
-    if (normalizedItemType === "imagegeneration") {
-      toolCalls += 1;
-      pushActivityDetail(
-        details,
-        detailsByKey,
-        buildCodexImageGenerationDetail(item, {
-          toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString(),
-        }),
-      );
-      continue;
-    }
-
-    if (normalizedItemType === "sleep") {
-      toolCalls += 1;
-      pushActivityDetail(details, detailsByKey, buildCodexSleepDetail(item));
-      continue;
-    }
-
     if (
       normalizedItemType === "mcptoolcall" ||
       normalizedItemType === "dynamictoolcall" ||
       normalizedItemType === "websearch" ||
       normalizedItemType === "imageview"
     ) {
+      const mcpAppResourceUri = codexMcpAppResourceUri(item);
       const browserUse =
         normalizedItemType === "mcptoolcall"
           ? extractCodexBrowserUseDetail(item)
@@ -5603,10 +5756,16 @@ function summarizeActivityItems(
               toolName,
             )
           : undefined;
+      const args = parseToolArguments(item);
+      const query = pickString(item, ["query"]) ?? pickString(args ?? {}, ["query", "q"]);
+      const webAction = normalizedItemType === "websearch"
+        ? describeWebSearchAction(item.action, query, itemStatus === "in_progress")
+        : undefined;
       // A web search explores, as its live row does: it counts as a search,
       // not a tool, so the header reads the same after the turn is read back.
-      if (normalizedItemType === "websearch") {
-        searches += 1;
+      if (webAction) {
+        if (webAction.pageOpen) openedPages += 1;
+        else searches += 1;
       } else if (!browserUse) {
         if (isCodexBrowserBatchAuxiliaryTool(mcpIdentifier)) {
           browserAuxiliaryToolCalls += 1;
@@ -5614,11 +5773,9 @@ function summarizeActivityItems(
           toolCalls += 1;
         }
       }
-      const args = parseToolArguments(item);
-      const query =
-        pickString(item, ["query"]) ??
-        pickString(args ?? {}, ["query", "q"]);
+      const subject = webAction?.subject ?? query;
       const explicitTitle = pickString(args ?? {}, ["title"]);
+      const outputFiles = normalizedItemType === "mcptoolcall" ? codexMcpOutputFiles(item) : undefined;
       const mcpCommandDetail =
         normalizedItemType === "mcptoolcall" && toolName
           ? buildMcpToolCommandDetail({ item, toolName, elapsedMs })
@@ -5639,8 +5796,8 @@ function summarizeActivityItems(
             ? [{ type: "image" as const, url: pathToFileURL(item.path).toString(), sourceUrl: pathToFileURL(item.path).toString(), alt: path.basename(item.path) }]
           : [];
       const label =
-        normalizedItemType === "websearch"
-        ? formatWebSearchLabel(itemStatus === "in_progress")
+        webAction
+        ? webAction.label
         : browserUse
           ? formatCodexBrowserUseDetailLabel(browserUse, explicitTitle)
         : (normalizedItemType === "mcptoolcall" || normalizedItemType === "dynamictoolcall")
@@ -5652,20 +5809,22 @@ function summarizeActivityItems(
               toolName,
             )}`
           : toolName ?? "Used tool";
-      pushActivityDetail(details, detailsByKey, {
+      pushDetail({
         id: itemId,
         kind: normalizedItemType === "websearch" ? "read" : "command",
         label: [
           appendElapsedLabel(label, elapsedMs),
-          query ? `: ${query}` : "",
+          subject ? `: ${subject}` : "",
         ].join(""),
         ...(images.length > 0 ? { images } : {}),
+        ...(outputFiles?.length ? { outputFiles } : {}),
         ...(mcpCommandDetail || dynamicCommandDetail
           ? { command: mcpCommandDetail ?? dynamicCommandDetail }
           : {}),
+        ...(mcpAppResourceUri ? { mcpAppResourceUri } : {}),
         ...(browserUse ? { browserUse } : {}),
         status: itemStatus
-      });
+      }, normalizedItemType === "mcptoolcall");
     }
   }
 
@@ -5674,6 +5833,7 @@ function summarizeActivityItems(
     files: readPaths.size,
     searches,
     lists: listings,
+    items: openedPages,
   });
   if (exploration) {
     summaryParts.push(exploration);
@@ -5718,20 +5878,33 @@ function summarizeActivityItems(
     return undefined;
   }
 
+  const entryId = `activity-${pickString(items[0] ?? {}, ["id", "itemId", "item_id"]) ?? "1"}`;
+  const deferred = items.some((item) => item.outputDeferred === true);
+  // These canonical items are self-contained. Other groups can include a
+  // legacy call and a separate output, so expand them through full turn history.
+  const itemIds = items.length <= 100 && items.every((item) =>
+    (item.type === "commandExecution" || (deferred && item.type === "mcpToolCall"))
+    && typeof item.id === "string" && item.id.length > 0)
+    ? items.map((item) => item.id as string) : undefined;
   return {
     type: "activity",
-    id: `activity-${pickString(items[0] ?? {}, ["id", "itemId", "item_id"]) ?? "1"}`,
-    // Only canonical command groups are self-contained here. Legacy calls can
-    // depend on separate output items, and detail IDs can be synthesized.
-    ...(items.length <= 100 && items.every((item) => item.type === "commandExecution"
-      && typeof item.id === "string" && item.id.length > 0)
-      ? { itemIds: items.map((item) => item.id as string) } : {}),
+    id: entryId,
+    ...(itemIds && !deferred ? { itemIds } : {}),
+    ...(deferred && threadId && turn?.id ? { detailsRef: {
+      backend: "codex", threadId, turnId: turn.id, entryId,
+      // A command can finish after the turn. Its newly available result must
+      // displace details cached under the same turn and item IDs.
+      revision: createHash("sha256").update(JSON.stringify([turn.completedAt,
+        items.map((item) => [item.id, item.status, item.outputDeferred === true]),
+      ])).digest("hex"),
+      ...(itemIds ? { itemIds } : {}),
+    } } : {}),
     summary:
       summaryParts.length > 0
         ? formatActivitySummary(summaryParts)
         : `Recorded ${details.length} activity item${details.length === 1 ? "" : "s"}`,
     createdAt,
-    status,
+    ...lifecycle.summary(),
     details,
     ...(turn ? { turn } : {})
   };
@@ -5949,7 +6122,8 @@ function extractTokenUsageEntries(
       return inheritedPricingContext;
     }
 
-    const recordCreatedAt = normalizeEpochTimestamp(
+    const times = codexItemTimes(record);
+    const recordCreatedAt = times.startedAtMs ?? times.completedAtMs ?? normalizeEpochTimestamp(
       pickNumber(record, ["createdAt", "created_at", "timestamp", "time"])
     );
     const createdAt = recordCreatedAt ?? inheritedCreatedAt;
@@ -6019,14 +6193,15 @@ function sortEntriesByCreatedAt(entries: AppServerThreadEntry[]): AppServerThrea
 }
 
 function timestampFromRecord(record: Record<string, unknown>): number | undefined {
-  return normalizeEpochTimestamp(
+  const times = codexItemTimes(record);
+  return times.startedAtMs ?? times.completedAtMs ?? normalizeEpochTimestamp(
     pickNumber(record, ["createdAt", "created_at", "timestamp", "time"])
   );
 }
 
 function extractThreadEntries(
   value: unknown,
-  options: { threadId?: string } = {},
+  options: { threadId?: string; resolvingOutput?: boolean } = {},
 ): AppServerThreadEntry[] {
   const record = asRecord(value);
   const thread = asRecord(record?.thread);
@@ -6069,6 +6244,7 @@ function extractThreadEntries(
       ? turn.items
           .map((entry) => asRecord(entry))
           .filter((entry): entry is Record<string, unknown> => entry !== null)
+          .map(presentCodexAgentMessage)
       : [];
     const assistantImageParts = dedupeImageParts(
       rawItems.flatMap((item) => [
@@ -6095,7 +6271,9 @@ function extractThreadEntries(
       const activity = summarizeActivityItems(
         pendingActivityItems,
         pendingActivityCreatedAt,
-        turnMetadata
+        turnMetadata,
+        threadId,
+        options.resolvingOutput,
       );
       pendingActivityItems.length = 0;
       pendingActivityById.clear();
@@ -6118,7 +6296,8 @@ function extractThreadEntries(
           continue;
         }
         const content = buildMessageContent(item);
-        if (!content.text && !content.parts?.length) {
+        const citation = role === "assistant" ? codexMemoryCitation(item.memoryCitation) : {};
+        if (!content.text && !content.parts?.length && !citation.memoryCitation) {
           continue;
         }
         flushActivityItems();
@@ -6138,12 +6317,21 @@ function extractThreadEntries(
             `message-${entries.length + 1}`,
           role,
           text: content.text,
+          ...codexItemTimes(item),
+          ...citation,
           ...(role === "assistant" ? asyncQuestionMetadata(item) : {}),
           ...(content.parts ? { parts: content.parts } : {}),
           createdAt: messageCreatedAt,
           ...(turnMetadata ? { turn: turnMetadata } : {}),
           ...(phase ? { phase } : {})
         });
+        continue;
+      }
+
+      const hook = buildCodexHookPromptEntry(item, turnMetadata);
+      if (hook) {
+        flushActivityItems();
+        pushEntry(hook);
         continue;
       }
 
@@ -6163,7 +6351,7 @@ function extractThreadEntries(
       const planEntry = extractPlanEntryFromItem(item, itemCreatedAt, turnMetadata);
       if (planEntry) {
         flushActivityItems();
-        pushEntry(planEntry);
+        pushEntry({ ...planEntry, ...codexItemTimes(item) });
         continue;
       }
 
@@ -6183,14 +6371,11 @@ function extractThreadEntries(
                 })
               )
             : undefined;
-        pushEntry(
-          assistantReviewText
-            ? {
-                ...reviewEntry,
-                review: assistantReviewText,
-              }
-            : reviewEntry
-        );
+        pushEntry({
+          ...reviewEntry,
+          ...codexItemTimes(item),
+          ...(assistantReviewText ? { review: assistantReviewText } : {}),
+        });
         continue;
       }
 
@@ -6275,7 +6460,169 @@ function extractThreadEntries(
     }
   }
 
-  return entries;
+  return reconcileSplitNativeReviewEntries(entries);
+}
+
+function isTerminalTurnMetadata(
+  turn: AppServerThreadTurnMetadata | undefined,
+): boolean {
+  return Boolean(
+    turn
+    && (turn.status === "completed"
+      || turn.status === "failed"
+      || turn.status === "cancelled"
+      || turn.status === "interrupted"
+      || typeof turn.completedAt === "number"
+      || typeof turn.durationMs === "number"),
+  );
+}
+
+/**
+ * Inline native Codex reviews split work onto a child turn (`rootTurnId`
+ * naming the outer review turn) and can emit the child turn before the outer
+ * review turn (or leave the child turn marked `in_progress` after the outer
+ * turn completes). Align child entries between `enteredReviewMode` and
+ * `exitedReviewMode` and settle still-running child metadata from the
+ * completed outer review turn in O(N).
+ */
+function reconcileSplitNativeReviewEntries(
+  entries: AppServerThreadEntry[],
+): AppServerThreadEntry[] {
+  const outerReviews = new Map<string, {
+    enteredIndex?: number;
+    exitedIndex?: number;
+    turn?: AppServerThreadTurnMetadata;
+  }>();
+
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.type !== "review" || !entry.turn?.id) {
+      continue;
+    }
+    const outerTurnId = entry.turn.id;
+    let info = outerReviews.get(outerTurnId);
+    if (!info) {
+      info = {};
+      outerReviews.set(outerTurnId, info);
+    }
+    const isStart = entry.displayText !== undefined && !entry.output;
+    if (isStart) {
+      if (info.enteredIndex === undefined) {
+        info.enteredIndex = index;
+      }
+    } else if (info.exitedIndex === undefined) {
+      info.exitedIndex = index;
+    }
+    if (!info.turn || isTerminalTurnMetadata(entry.turn)) {
+      info.turn = entry.turn;
+    }
+  }
+
+  if (outerReviews.size === 0) {
+    return entries;
+  }
+
+  let settledAny = false;
+  const repositionedRoots = new Set<string>();
+  const settledEntries = entries.map((entry, index): AppServerThreadEntry => {
+    const rootTurnId =
+      typeof entry.turn?.rootTurnId === "string"
+      && entry.turn.rootTurnId !== entry.turn.id
+        ? entry.turn.rootTurnId
+        : undefined;
+    if (!rootTurnId) {
+      return entry;
+    }
+    const outer = outerReviews.get(rootTurnId);
+    if (!outer) {
+      return entry;
+    }
+    if (
+      outer.enteredIndex !== undefined
+      && (index < outer.enteredIndex
+        || (outer.exitedIndex !== undefined && index > outer.exitedIndex))
+    ) {
+      repositionedRoots.add(rootTurnId);
+    }
+    if (
+      entry.turn
+      && outer.turn
+      && isTerminalTurnMetadata(outer.turn)
+      && !isTerminalTurnMetadata(entry.turn)
+    ) {
+      settledAny = true;
+      return {
+        ...entry,
+        turn: {
+          ...entry.turn,
+          ...(outer.turn.status ? { status: outer.turn.status } : {}),
+          ...(entry.turn.startedAt === undefined && outer.turn.startedAt !== undefined
+            ? { startedAt: outer.turn.startedAt }
+            : {}),
+          ...(outer.turn.completedAt !== undefined
+            ? { completedAt: outer.turn.completedAt }
+            : {}),
+          ...(outer.turn.durationMs !== undefined
+            ? { durationMs: outer.turn.durationMs }
+            : {}),
+        },
+      };
+    }
+    return entry;
+  });
+
+  if (repositionedRoots.size === 0) {
+    return settledAny ? settledEntries : entries;
+  }
+
+  const movedByRoot = new Map<string, AppServerThreadEntry[]>();
+  for (const entry of settledEntries) {
+    const rootTurnId =
+      typeof entry.turn?.rootTurnId === "string"
+      && entry.turn.rootTurnId !== entry.turn.id
+        ? entry.turn.rootTurnId
+        : undefined;
+    if (!rootTurnId || !repositionedRoots.has(rootTurnId)) {
+      continue;
+    }
+    let bucket = movedByRoot.get(rootTurnId);
+    if (!bucket) {
+      bucket = [];
+      movedByRoot.set(rootTurnId, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const enteredIndexToRoot = new Map<number, string>();
+  for (const rootTurnId of repositionedRoots) {
+    const enteredIndex = outerReviews.get(rootTurnId)?.enteredIndex;
+    if (enteredIndex !== undefined) {
+      enteredIndexToRoot.set(enteredIndex, rootTurnId);
+    }
+  }
+
+  const reordered: AppServerThreadEntry[] = [];
+  for (let index = 0; index < settledEntries.length; index += 1) {
+    const entry = settledEntries[index]!;
+    const rootTurnId =
+      typeof entry.turn?.rootTurnId === "string"
+      && entry.turn.rootTurnId !== entry.turn.id
+        ? entry.turn.rootTurnId
+        : undefined;
+    if (rootTurnId && repositionedRoots.has(rootTurnId)) {
+      continue;
+    }
+    reordered.push(entry);
+    const anchoredRoot = enteredIndexToRoot.get(index);
+    if (anchoredRoot) {
+      const moved = movedByRoot.get(anchoredRoot);
+      if (moved) {
+        reordered.push(...moved);
+      }
+    }
+  }
+
+  return reordered;
 }
 
 function extractReplayPagination(value: unknown): AppServerThreadReplayPagination {
@@ -6303,8 +6650,14 @@ function extractReplayPagination(value: unknown): AppServerThreadReplayPaginatio
 
 export function extractThreadReplayFromReadResult(
   value: unknown,
-  options: { threadId?: string } = {}
+  options: { threadId?: string; resolvingOutput?: boolean } = {}
 ): AppServerThreadReplay {
+  const record = asRecord(value);
+  const thread = asRecord(record?.thread);
+  if (thread && Array.isArray(thread.turns)) {
+    const turns = reconcileAnswerCopies(thread.turns);
+    if (turns !== thread.turns) value = { ...record, thread: { ...thread, turns } };
+  }
   const entries = extractThreadEntries(value, options);
   const messages = mergeEntryMetadataIntoReplayMessages(
     extractConversationMessages(value),
@@ -6636,6 +6989,7 @@ function extractModelOptions(value: unknown): BackendModelOption[] {
           "supportsSteering",
           "supports_steering",
         ]),
+        ...(Array.isArray(inputModalities) && inputModalities.includes("audio") ? { supportsAudio: true } : {}),
         // Prefer explicit capabilities, including a text-only modality list.
         // Older servers without either retain the known Spark exclusion.
         supportsImage:
@@ -6800,7 +7154,7 @@ function parseConsumedCodexModelListResponse(
     }
 
     const unsupportedModalities = [...new Set(entry.inputModalities.filter(
-      (modality) => modality !== "text" && modality !== "image",
+      (modality) => modality !== "text" && modality !== "image" && modality !== "audio",
     ))];
     if (unsupportedModalities.length > 0) {
       logger.warn("model/list ignored unsupported input modalities", {
@@ -6849,6 +7203,7 @@ function extractGeneratedModelOptions(
         supportsFast:
           serviceTierIds.includes("priority")
           || additionalSpeedTiers.includes("fast"),
+        ...(model.inputModalities.includes("audio") ? { supportsAudio: true } : {}),
         supportsImage: model.inputModalities.includes("image"),
       },
     ];
@@ -8023,8 +8378,13 @@ function toCodexUserInput(
   };
 }
 
+function audioMimeForTurnInput(input: AppServerFileInputItem | AppServerLocalFileInputItem): string | undefined {
+  return codexTurnAudioMime(input.type === "file" ? input.name : input.path, input.mimeType);
+}
+
 /** Exported for its round-trip property test. */
 export async function prepareCodexUserInput(params: {
+  supportsAudio?: boolean;
   input: AppServerTurnInputItem[];
   onInputTextPrepared?: (text: string | undefined) => void;
 }): Promise<CodexUserInput[]> {
@@ -8032,6 +8392,15 @@ export async function prepareCodexUserInput(params: {
   const fileReferences: string[] = [];
 
   for (const input of params.input) {
+    if (params.supportsAudio && (input.type === "file" || input.type === "localFile")) {
+      const mimeType = audioMimeForTurnInput(input);
+      if (mimeType) {
+        prepared.push(input.type === "localFile"
+          ? { type: "localAudio", path: input.path }
+          : { type: "audio", url: `data:${mimeType};base64,${input.data}` });
+        continue;
+      }
+    }
     if (input.type === "localFile") {
       const name = input.name?.trim() || path.basename(input.path);
       fileReferences.push(
@@ -8199,11 +8568,16 @@ function buildTurnStartPayload(params: {
   return base;
 }
 
+type LegacyDetachedReviewParams = Omit<CodexReviewStartParams, "delivery"> & { delivery: "detached" };
+
 function buildReviewStartPayload(params: {
   threadId: string;
   target: AppServerReviewTarget;
   delivery?: AppServerReviewDelivery;
-}): CodexReviewStartParams {
+}, userAgent?: string): CodexReviewStartParams | LegacyDetachedReviewParams {
+  if (params.delivery === "detached" && requiresInlineCodexReview(userAgent)) {
+    throw new Error("This Codex version runs native reviews inline. Start a separate review thread or select PwrAgent Sub Agent.");
+  }
   return {
     threadId: params.threadId,
     target: nativeReviewTarget(params.target),
@@ -8267,45 +8641,21 @@ function threadReadResultIncludesTurns(value: unknown): boolean {
   return Array.isArray(thread?.turns) && thread.turns.length > 0;
 }
 
-async function requestCodexThreadItemsPage(params: {
-  client: Pick<JsonRpcConnection, "request">;
-  payload: CodexThreadItemsListParams;
-  timeoutMs: number;
-}): Promise<CodexThreadItemsListResponse> {
-  try {
-    return await requestWithThreadMetadataReadRetry(async () => {
-      return await requestWithFallbacks({
-        client: params.client,
-        methods: ["thread/items/list"],
-        payloads: [params.payload],
-        timeoutMs: params.timeoutMs,
-      }) as CodexThreadItemsListResponse;
-    });
-  } catch (error) {
-    if (!isMethodUnavailableError(error, "thread/items/list")) {
-      throw error;
-    }
-  }
-
-  return await requestWithThreadMetadataReadRetry(async () => {
-    return await requestWithFallbacks({
-      client: params.client,
-      methods: ["thread/turns/items/list"],
-      payloads: [params.payload],
-      timeoutMs: params.timeoutMs,
-    }) as CodexThreadItemsListResponse;
-  });
-}
+type ListedCodexThreadItem = CodexThreadItem & { outputDeferred?: true };
 
 async function listCodexThreadItems(params: {
   client: Pick<JsonRpcConnection, "request">;
   threadId: string;
   timeoutMs: number;
   turnId: string;
-}): Promise<CodexThreadItem[]> {
-  const items: CodexThreadItem[] = [];
+  itemId?: string;
+  deferCommandOutput?: boolean;
+}): Promise<ListedCodexThreadItem[]> {
+  const items: ListedCodexThreadItem[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
+  let method: "thread/items/list" | "thread/turns/items/list" = "thread/items/list";
+  let deferCommandOutput = params.deferCommandOutput;
 
   while (true) {
     const payload = {
@@ -8314,26 +8664,51 @@ async function listCodexThreadItems(params: {
       ...(cursor ? { cursor } : {}),
       limit: CODEX_THREAD_HISTORY_PAGE_SIZE,
       sortDirection: "asc",
+      ...(deferCommandOutput ? { deferOutput: { commandExecution: true } } : {}),
     } satisfies CodexThreadItemsListParams;
-    const page = await requestCodexThreadItemsPage({
-      client: params.client,
-      payload,
-      timeoutMs: params.timeoutMs,
-    });
+    let page: CodexThreadItemsListResponse;
+    try {
+      page = await requestWithThreadMetadataReadRetry(async () =>
+        await params.client.request(method, payload, params.timeoutMs),
+      ) as CodexThreadItemsListResponse;
+    } catch (error) {
+      if (method === "thread/items/list" && isMethodUnavailableError(error, method)) {
+        method = "thread/turns/items/list";
+      } else if (!deferCommandOutput || !/unknown field.*deferOutput|deferOutput.*not supported/i.test(String(error))) {
+        throw error;
+      }
+      // Retry this cursor and continue the walk with the supported shape.
+      deferCommandOutput = false;
+      continue;
+    }
     // Newer servers wrap thread-wide item pages in { turnId, item }, while
     // the legacy turn-items endpoint (and older servers) return items directly.
     // Unwrap at this protocol boundary so message boundaries still split tool
     // activity groups exactly as they do in thread/turns/list's full view.
-    items.push(...page.data.map((value) => {
+    for (const value of page.data) {
       const record = asRecord(value);
       const item = typeof record?.type === "string" ? record : asRecord(record?.item);
       if (!item || typeof item.type !== "string") throw new Error("Invalid Codex thread item page.");
-      return item as CodexThreadItem;
-    }));
-    const nextCursor = page.nextCursor ?? undefined;
-    if (!nextCursor || seenCursors.has(nextCursor)) {
-      break;
+      if (params.itemId !== undefined && typeof record?.type !== "string" && record?.turnId !== params.turnId) {
+        throw new Error("Codex returned an app item outside the requested turn.");
+      }
+      if (record?.turnId !== undefined && record.turnId !== params.turnId) throw new Error("Invalid Codex item turn.");
+      if (params.itemId !== undefined && item.id !== params.itemId) continue;
+      const hydrated = item === record ? item : { ...item, ...codexItemTimes(item, record ?? undefined) };
+      if (record?.outputDeferred === true) {
+        if (!deferCommandOutput || record.turnId !== params.turnId || item.type !== "commandExecution"
+          || item.status !== "completed" || (typeof item.exitCode === "number" && item.exitCode !== 0)
+          || typeof item.id !== "string" || !item.id) {
+          throw new Error("Codex returned an unresolved item output.");
+        }
+        items.push({ ...(hydrated as CodexThreadItem), outputDeferred: true });
+      } else {
+        items.push(hydrated as CodexThreadItem);
+      }
     }
+    const nextCursor = page.nextCursor ?? undefined;
+    if (!nextCursor) break;
+    if (seenCursors.has(nextCursor)) throw new Error("Codex repeated a thread item cursor before the turn was complete.");
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
@@ -8342,6 +8717,7 @@ async function listCodexThreadItems(params: {
 }
 
 async function hydrateCodexThreadHistory(params: {
+  deferCommandOutput?: boolean;
   before?: string;
   client: Pick<JsonRpcConnection, "request">;
   limit?: number;
@@ -8371,14 +8747,22 @@ async function hydrateCodexThreadHistory(params: {
       sortDirection: "desc",
       itemsView: "full",
     } satisfies CodexThreadTurnsListParams;
-    const page = await requestWithThreadMetadataReadRetry(async () => {
+    const readPage = async (request: CodexThreadTurnsListParams) => await requestWithThreadMetadataReadRetry(async () => {
       return await requestWithFallbacks({
         client: params.client,
         methods: ["thread/turns/list"],
-        payloads: [payload],
+        payloads: [request],
         timeoutMs: params.timeoutMs,
       });
     }) as CodexThreadTurnsListResponse;
+    // Discover a single visible turn without pulling its outputs across stdio.
+    // Multi-turn pages continue to use one bulk read rather than one RPC per turn.
+    const probe = params.deferCommandOutput && !cursor && requestedLimit !== undefined
+      ? await readPage({ ...payload, itemsView: "notLoaded", limit: Math.min(2, payload.limit) })
+      : undefined;
+    const page = probe && (probe.data.length === 0 || (probe.data.length === 1 && probe.data[0].status === "completed"))
+      && (!probe.nextCursor || requestedLimit === 1)
+      ? probe : await readPage(payload);
     turns.push(...page.data);
     nextCursor = page.nextCursor ?? undefined;
     if (!nextCursor || seenCursors.has(nextCursor)) {
@@ -8404,6 +8788,7 @@ async function hydrateCodexThreadHistory(params: {
             threadId: params.threadId,
             timeoutMs: params.timeoutMs,
             turnId: turn.id,
+            deferCommandOutput: params.deferCommandOutput && turns.length === 1 && turn.status === "completed",
           }),
           itemsView: "full" as const,
         },
@@ -8659,6 +9044,7 @@ export class CodexAppServerClient {
     model?: string;
     serviceTier?: string;
   }>();
+  private readonly activityReadsByTurn = new Map<string, Promise<Map<string, AppServerThreadActivityEntry>>>();
   private readonly pricingSnapshotReads = new Map<string, Promise<ThreadPricingSnapshot>>();
   // Bumped whenever a turn may have ended (a terminal, a thread status change,
   // a helper turn's cleanup, or a close). History recovery waits on it rather
@@ -8721,15 +9107,16 @@ export class CodexAppServerClient {
   private initialized = false;
   private tokenMiserActivationNegotiated = false;
   private initializationPromise: Promise<void> | null = null;
+  private holdProvisionalAgentText = true;
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
-  private availableHelperModels: BackendModelOption[] = [];
+  private modelCatalog: BackendModelOption[] = [];
   private readonly realtimeListeners = new Set<(event: NativeVoiceNotification) => void>();
   private readonly realtimeDisconnectListeners = new Set<() => void>();
   /** A `model/list` completed, so an empty catalog really is empty. */
-  private helperModelsRead = false;
-  /** The first helper turn's catalog read, shared by turns that start with it. */
-  private helperModelsReading: Promise<unknown> | null = null;
+  private hasReadModelCatalog = false;
+  /** Concurrent turns share the first catalog request for this app-server. */
+  private initialModelCatalogRead: Promise<unknown> | null = null;
   /** Skipped helper models already logged since the last catalog read. */
   private readonly helperModelWarnings = new Set<string>();
   private readonly notificationListeners = new Set<
@@ -8794,7 +9181,9 @@ export class CodexAppServerClient {
   private readonly pendingFirstTurnThreadResults = new Map<string, unknown>();
   private readonly pendingFirstTurnShellEnvironments = new Map<string, string | undefined>();
   private readonly helperThreadIds = new Set<string>();
+  private readonly retiredHelperThreadIds = new Map<string, true>();
   private readonly pendingHelperThreadStarts = new Set<Promise<string | undefined>>();
+  private warnedHelperGlobalInstructionSource = false;
   private readonly helperTurnWaiters = new Map<
     string,
     {
@@ -8838,7 +9227,12 @@ export class CodexAppServerClient {
 
   /** Unknown notification methods already warned about on this connection. */
   private readonly reportedUnknownNotificationMethods = new Set<string>();
-  private readonly liveMessagePhases = new Map<string, LiveAgentMessagePhase>();
+  private readonly liveMessageMetadata = new Map<string, LiveItemMetadata>();
+  private readonly liveToolStarts = new Map<string, LiveItemMetadata>();
+  private readonly liveReviewCopies = new Map<string, Map<string, {
+    answers: Map<string, Record<string, unknown>>;
+    exits: Map<string, Record<string, unknown>>;
+  }>>();
 
   constructor(private readonly options: CodexClientOptions, private readonly host: CodexClientHost) {
     this.restartPolicy = new CodexAppServerRestartPolicy(options.appServerRestartPolicy);
@@ -8933,6 +9327,16 @@ export class CodexAppServerClient {
       const params = this.modelProviderTranslator
         ? this.modelProviderTranslator.translateNotification(method, rawParams)
         : rawParams;
+      // Some provider builds backport the item contract before their version reaches 0.174.
+      if (!this.holdProvisionalAgentText && method === "item/started") {
+        const item = asRecord(asRecord(params)?.item);
+        if (item?.type === "agentMessage" && Object.hasOwn(item, "moderation")) this.holdProvisionalAgentText = true;
+      }
+      // The opaque turn envelope can contain private classifier data. Codex puts the
+      // authoritative, item-scoped public decision on the completed answer.
+      // Opt-in raw Response events also contain the original model body.
+      if (method === "turn/moderationMetadata" || method === "rawResponseItem/completed"
+        || method === "rawResponse/completed") return;
       if (method === "deprecationNotice") {
         // Protocol migration guidance belongs in diagnostics, not thread UI.
         const notice = asRecord(params) ?? {};
@@ -8966,8 +9370,12 @@ export class CodexAppServerClient {
         const status = readStringFromRecord(params, "status");
         const error = readStringFromRecord(params, "error");
         const threadId = extractRequestMetadata(params).threadId;
+        const isHelperThread = Boolean(
+          threadId && (this.helperThreadIds.has(threadId) || this.retiredHelperThreadIds.has(threadId)),
+        );
         if (
-          name
+          !isHelperThread
+          && name
           && (status === "starting"
             || status === "ready"
             || status === "failed"
@@ -9016,19 +9424,62 @@ export class CodexAppServerClient {
         ? normalizeGoalNotification(method, params)
         : undefined;
       if (goalEvent === null) return;
+      const review = this.holdProvisionalAgentText ? this.reconcileLiveReview(method, params) : undefined;
+      if (review === null) {
+        this.noteLiveTurnActivity();
+        return;
+      }
       const normalized = goalEvent ?? modelRouting ?? normalizeServerNotification(
         method,
-        params,
-        this.liveMessagePhases,
+        review?.params ?? params,
+        this.liveMessageMetadata,
+        this.liveToolStarts,
+        this.holdProvisionalAgentText,
         this.takeGuardianDenialLimitMessage(method, params),
       );
+      const helperThreadId = extractThreadIdFromNotification(normalized, params);
+      const isThreadUnloadedNotice = method === "thread/closed"
+        || (method === "thread/status/changed" && readThreadStatus(params) === "notLoaded");
+      if (helperThreadId && this.helperThreadIds.has(helperThreadId)) {
+        if (isThreadUnloadedNotice) {
+          this.subscribedThreads.delete(helperThreadId);
+          this.keptSubAgentThreads.delete(helperThreadId);
+          this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
+        }
+        for (const exit of review?.exits ?? []) this.handleHelperThreadNotification(exit.method, exit);
+        this.handleHelperThreadNotification(normalized.method, normalized);
+        if (isLiveTurnActivityMethod(method, normalized.method)) {
+          this.noteLiveTurnActivity();
+        }
+        return;
+      }
+      if (helperThreadId && this.retiredHelperThreadIds.has(helperThreadId)) {
+        if (isThreadUnloadedNotice) {
+          this.subscribedThreads.delete(helperThreadId);
+          this.keptSubAgentThreads.delete(helperThreadId);
+          this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
+        }
+        if (isLiveTurnActivityMethod(method, normalized.method)) {
+          this.noteLiveTurnActivity();
+        }
+        return;
+      }
+      // Codex can send startup warnings before thread/start returns its ID.
+      // Wait only for startup notices, then suppress those belonging to the
+      // helper. Interactive turn traffic continues while the RPC is pending.
+      if (helperThreadId
+        && (normalized.method === "warning" || method === "thread/started")
+        && this.pendingHelperThreadStarts.size > 0) {
+        const startedHelperIds = await Promise.all([...this.pendingHelperThreadStarts]);
+        if (startedHelperIds.includes(helperThreadId)) return;
+      }
       if (navigationQueryEventRequiresRefresh(method)) this.invalidateThreadListings(normalized);
       if (method === "thread/name/updated" && this.consumeThreadNameEcho(params)) return;
-      const helperThreadId = extractThreadIdFromNotification(normalized, params);
       if (helperThreadId && method === "thread/closed") {
         // Codex unloaded it; the next operation must resume it first.
         this.subscribedThreads.delete(helperThreadId);
         this.keptSubAgentThreads.delete(helperThreadId);
+        this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         this.noteThreadUnloaded(helperThreadId);
         this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
           kind: "turn-ended",
@@ -9038,16 +9489,6 @@ export class CodexAppServerClient {
       } else if (helperThreadId && this.subscribedThreads.has(helperThreadId)) {
         this.subscribedThreads.set(helperThreadId, this.now());
       }
-      // Codex can send startup warnings before thread/start returns its ID.
-      // Wait only for startup notices, then suppress those belonging to the
-      // helper. Interactive turn traffic continues while the RPC is pending.
-      if (helperThreadId
-        && !this.helperThreadIds.has(helperThreadId)
-        && (normalized.method === "warning" || method === "thread/started")
-        && this.pendingHelperThreadStarts.size > 0) {
-        const startedHelperIds = await Promise.all([...this.pendingHelperThreadStarts]);
-        if (startedHelperIds.includes(helperThreadId)) return;
-      }
       if (helperThreadId && (normalized.method === "turn/started" || method === "thread/closed")) {
         this.threadsAwaitingFirstTurn.delete(helperThreadId);
         this.freshNativeVoiceThreads.delete(helperThreadId);
@@ -9056,13 +9497,6 @@ export class CodexAppServerClient {
         if (method === "thread/closed" || !this.ownedRealtimeThreads.has(helperThreadId)) {
           this.admittedNativeVoiceThreads.delete(helperThreadId);
         }
-      }
-      if (helperThreadId && this.helperThreadIds.has(helperThreadId)) {
-        this.handleHelperThreadNotification(normalized.method, normalized);
-        if (isLiveTurnActivityMethod(method, normalized.method)) {
-          this.noteLiveTurnActivity();
-        }
-        return;
       }
 
       // Retain totals in the owning connection before listener work. Read-only
@@ -9129,10 +9563,16 @@ export class CodexAppServerClient {
         this.noteLiveTurnActivity();
       }
 
+      // A 0.174 delta can precede its moderation decision. It still counts as
+      // watchdog progress, but only item/completed releases the answer to listeners.
+      if (this.holdProvisionalAgentText && method === "item/agentMessage/delta") return;
       if (method === "thread/started") {
         await this.recordThreadNameWithCodex(params);
       }
 
+      for (const exit of review?.exits ?? []) {
+        for (const listener of this.notificationListeners) await listener(exit);
+      }
       for (const listener of this.notificationListeners) {
         await listener(normalized);
       }
@@ -9891,6 +10331,72 @@ export class CodexAppServerClient {
     });
   }
 
+  /** An inline review can finish its exit item before the corresponding answer.
+   * Keep that copy at the owner until the root turn settles. */
+  private reconcileLiveReview(method: string, params: unknown): {
+    params: unknown;
+    exits: AppServerNotification[];
+  } | null | undefined {
+    const record = asRecord(params);
+    if (!record) return;
+    if (method === "thread/closed" || (method === "thread/status/changed" && readThreadStatus(record) === "notLoaded")) {
+      const { threadId } = extractRequestMetadata(record);
+      if (threadId) this.liveReviewCopies.delete(threadId);
+      return;
+    }
+    const item = asRecord(record.item);
+    const exit = item?.type === "exitedReviewMode";
+    const completedItem = method === "item/completed";
+    const decision = completedItem && hasTypedAnswerDecision(item) && readAnswerDisplay(item.moderation);
+    const terminal = method === "turn/completed" || method === "turn/failed" || method === "turn/cancelled";
+    if (!terminal && !decision && !(exit && (method === "item/started" || completedItem))) return;
+    if (exit && method === "item/started") return null;
+
+    const { threadId, turnId } = extractRequestMetadata(record);
+    if (!threadId || !turnId) return exit ? null : undefined;
+    const turn = asRecord(record.turn);
+    const root = pickString(turn ?? {}, ["rootTurnId", "root_turn_id"])
+      ?? this.turnRoots.get(`${threadId}:${turnId}`) ?? turnId;
+    let roots = this.liveReviewCopies.get(threadId);
+    let state = roots?.get(root);
+    if (!terminal && item && typeof item.id === "string") {
+      if (!roots) {
+        roots = new Map();
+        this.liveReviewCopies.set(threadId, roots);
+      }
+      if (!state) {
+        state = { answers: new Map(), exits: new Map() };
+        roots.set(root, state);
+      }
+      if (exit) state.exits.set(item.id, record);
+      else state.answers.set(item.id, item);
+      return exit ? null : undefined;
+    }
+    if (!terminal || !state || !roots) return exit ? null : undefined;
+    if (turnId === root) {
+      roots.delete(root);
+      if (!roots.size) this.liveReviewCopies.delete(threadId);
+    }
+    const pending = turnId === root ? [...state.exits.values()] : [];
+    if (!pending.length && !(Array.isArray(turn?.items) && turn.items.some((value) => {
+      const item = asRecord(value);
+      return item && normalizeReviewEventItem(item)?.event === "exitedreviewmode";
+    }))) return;
+    // 0.174 can omit the exit or an earlier completed item from the terminal
+    // snapshot. Project all three sources together, then emit only the original rows.
+    const [snapshot, , projected] = reconcileAnswerCopies([
+      { ...turn, rootTurnId: root },
+      { rootTurnId: root, items: [...state.answers.values()] },
+      { rootTurnId: root, items: pending.map((entry) => entry.item) },
+    ]);
+    const items = projected!.items as unknown[];
+    return {
+      params: turn ? { ...record, turn: snapshot } : record,
+      exits: pending.map((entry, index) => normalizeServerNotification("item/completed",
+        { ...entry, item: items[index] }, this.liveMessageMetadata, this.liveToolStarts, true)),
+    };
+  }
+
   private async closeConnection(): Promise<void> {
     this.resetConnectionState(new Error("codex app server client closed"));
     await this.stopTransport();
@@ -9904,12 +10410,16 @@ export class CodexAppServerClient {
     this.silentWatchdog = INITIAL_CODEX_SILENT_WATCHDOG_STATE;
     this.guardianDenialLimitsByThread.clear();
     this.liveUsageSnapshots.clear();
-    this.liveMessagePhases.clear();
+    this.liveMessageMetadata.clear();
+    this.liveToolStarts.clear();
+    this.liveReviewCopies.clear();
     this.initializationPromise = null;
     this.initializeResult = null;
+    this.holdProvisionalAgentText = true;
     this.threadGoalSupport = "unknown";
-    this.availableHelperModels = [];
-    this.helperModelsRead = false;
+    this.modelCatalog = [];
+    this.hasReadModelCatalog = false;
+    this.warnedHelperGlobalInstructionSource = false;
     this.rejectHelperTurnWaiters(helperTurnError);
     this.invalidateThreadListings();
     this.threadListTextCache.clear();
@@ -9928,6 +10438,7 @@ export class CodexAppServerClient {
     this.keptSubAgentThreads.clear();
     this.threadUnloadGenerations.clear();
     this.helperThreadIds.clear();
+    this.retiredHelperThreadIds.clear();
     this.helperThreadToolHandlers.clear();
     this.helperToolTurnThreadIds.clear();
     this.completedHelperTurnResults.clear();
@@ -10848,7 +11359,10 @@ export class CodexAppServerClient {
    * notification on this connection. Existing readers keep their ownership;
    * callers after the fence cannot join the affected inventory's pre-mutation read.
    */
-  invalidateThreadListings(notification?: AppServerNotification, scope: "active" | "all" = "all"): void {
+  invalidateThreadListings(
+    notification?: AppServerNotification,
+    scope: "active" | "all" | { activeThreadIds: Iterable<string> } = "all",
+  ): void {
     if (notification) {
       if (this.threadListingInvalidations.has(notification)) return;
       this.threadListingInvalidations.add(notification);
@@ -10867,11 +11381,17 @@ export class CodexAppServerClient {
       "thread/started", "thread/status/changed", "navigation/thread/seen", "thread/pin/added", "thread/pin/removed",
       "thread/pin/reordered"].includes(notification.method)) {
       this.archivedThreadListingGeneration += 1;
-      // A pre-mutation observation can neither decorate active rows nor
-      // satisfy freshness after the archive generation advances.
+      const unfiltered = this.archivedThreadMetadataByFilter.get("");
       this.archivedThreadMetadataByFilter.clear();
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
+      // A thread can be archived and restored between active observations.
+      // Reuse fresh display metadata only if it overlaps no current active ID.
+      if (typeof scope !== "object" || !unfiltered || !this.isArchivedThreadMetadataFresh(unfiltered.refreshedAt)) return;
+      for (const id of scope.activeThreadIds) {
+        if (unfiltered.rows.has(id)) return;
+      }
+      this.archivedThreadMetadataByFilter.set("", unfiltered);
     }
   }
 
@@ -11217,7 +11737,11 @@ export class CodexAppServerClient {
   /** Archive safety reads own their cursor and pace each page and discovery
    * separately. No navigation overlays, native-worker reconciliation or
    * scheduled archived metadata walk belongs on this read-only path. */
-  async readArchiveCleanupThreadSummary(threadId: string, checkpoint: () => Promise<void>): Promise<AppServerThreadSummary> {
+  async readArchiveCleanupThreadSummary(
+    threadId: string,
+    checkpoint: () => Promise<void>,
+    options?: { directoryFilter?: (cwd: string | undefined) => Promise<boolean> },
+  ): Promise<AppServerThreadSummary> {
     await this.ensureInitialized();
     await checkpoint();
     const result = await requestWithThreadMetadataReadRetry(async () =>
@@ -11227,7 +11751,12 @@ export class CodexAppServerClient {
     const rows = extractThreadsFromValue({ data: [asRecord(result)?.thread] }, this.threadListTextCache);
     const raw = rows.find((row) => row.id === threadId);
     if (!raw) throw new Error(`Thread metadata was not found: ${threadId}`);
-    const threads = await this.enrichRawThreadDirectories([raw], "thread-list", { checkpoint, strict: true, concurrency: 1 });
+    const threads = await this.enrichRawThreadDirectories([raw], "thread-list", {
+      checkpoint,
+      strict: true,
+      concurrency: 1,
+      ...(options?.directoryFilter ? { directoryFilter: options.directoryFilter } : {}),
+    });
     return threads[0]!;
   }
 
@@ -11472,6 +12001,69 @@ export class CodexAppServerClient {
     return extractSkillCatalog(result);
   }
 
+  private async resolveMcpApp(
+    request: ReadMcpAppRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { backend, threadId, turnId, itemId } = request;
+    if (backend !== "codex" || ![threadId, turnId, itemId].every(id => typeof id === "string" && id.trim())) {
+      throw new Error("Missing Codex app invocation.");
+    }
+    await this.ensureInitialized();
+    if (!this.getProtocolCompatibility().supportsThreadScopedMcpServerStatus) {
+      throw new Error("Update Codex to open apps with thread-scoped permissions.");
+    }
+    const timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const rpc = (method: string, params: object) => {
+      let deadline = timeoutMs;
+      if (method === "mcpServerStatus/list") deadline = this.options.mcpInventoryTimeoutMs ?? DEFAULT_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/resource/read") deadline = DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/tool/call") deadline = MCP_TOOL_TRANSPORT_TIMEOUT_MS;
+      return this.connection.request(method, params, deadline);
+    };
+    const preflight = async () => {
+      let item: CodexThreadItem | undefined;
+      try {
+        const response = await rpc("thread/items/read", { threadId, turnId, itemIds: [itemId] } satisfies CodexThreadItemsReadParams) as CodexThreadItemsReadResponse;
+        const entry = response.data.length === 1 ? response.data[0] : undefined;
+        if (entry?.turnId === turnId && entry.item.id === itemId) item = entry.item;
+      } catch (error) {
+        if (!isMethodUnavailableError(error, "thread/items/read")) throw error;
+        const matches = await listCodexThreadItems({ client: this.connection, threadId, turnId, itemId, timeoutMs });
+        if (matches.length === 1) item = matches[0];
+      }
+      const app = resolveMcpAppItem(item);
+      const registration = await readMcpAppRegistration(rpc, threadId, app.item);
+      return { ...app, registration, rpc };
+    };
+    try {
+      return await preflight();
+    } catch (error) {
+      if (!isThreadNotFoundError(error)) throw error;
+      await requestWithFallbacks({
+        client: this.createThreadOperationConnection(), methods: ["thread/resume"],
+        payloads: buildThreadResumePayloads({ ...await resume(), threadId }, this.getProtocolCompatibility()), timeoutMs,
+      });
+      return await preflight();
+    }
+  }
+
+  async readMcpApp(
+    request: ReadMcpAppRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { item, uri, registration, rpc } = await this.resolveMcpApp(request, resume);
+    return await readMcpAppDocument(rpc, request, item, uri, registration);
+  }
+
+  async callMcpAppTool(
+    request: CallMcpAppToolRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { item, registration, rpc } = await this.resolveMcpApp(request, resume);
+    return await callMcpAppTool(rpc, request, item, registration);
+  }
+
   async listMcpServers(params: {
     threadId?: string;
     detail: CodexMcpInventoryDetail;
@@ -11629,26 +12221,12 @@ export class CodexAppServerClient {
     model?: string;
     reasoningEffort?: string;
   }): Promise<HelperModelResolution> {
-    // A completed read that offered nothing stays read; only a failed or
-    // missing read is retried, and concurrent helper turns share one.
-    if (!this.helperModelsRead) {
-      this.helperModelsReading ??= this.listModels()
-        .catch((error: unknown) => {
-          this.host.logger.warn("model/list for helper model failed", {
-            helper: params.helper,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        })
-        .finally(() => {
-          this.helperModelsReading = null;
-        });
-      await this.helperModelsReading;
-    }
+    await this.ensureModelCatalog();
     const resolution = resolveHelperModel({
       helper: params.helper,
       settings: this.options.readHelperModelSettings?.(),
-      models: this.availableHelperModels,
-      catalogRead: this.helperModelsRead,
+      models: this.modelCatalog,
+      catalogRead: this.hasReadModelCatalog,
       requestedModel: params.model,
       requestedReasoningEffort: params.reasoningEffort,
     });
@@ -11669,6 +12247,27 @@ export class CodexAppServerClient {
     return resolution;
   }
 
+  private async ensureModelCatalog(): Promise<void> {
+    // A successful empty catalog is authoritative. A failed read can be retried.
+    if (this.hasReadModelCatalog) return;
+    this.initialModelCatalogRead ??= this.listModels()
+      .catch((error: unknown) => {
+        this.host.logger.warn("model/list for turn input failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => { this.initialModelCatalogRead = null; });
+    await this.initialModelCatalogRead;
+  }
+
+  private async supportsTurnAudio(input: AppServerTurnInputItem[], model: string | undefined): Promise<boolean> {
+    if (!model || !input.some((item) => (item.type === "file" || item.type === "localFile")
+      && audioMimeForTurnInput(item))) return false;
+    await this.ensureModelCatalog();
+    const upstreamModel = parseCodexProviderModelId(model).model;
+    return this.modelCatalog.some((entry) => entry.id === upstreamModel && entry.supportsAudio === true);
+  }
+
   async listModels(
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<BackendModelOption[]> {
@@ -11687,8 +12286,8 @@ export class CodexAppServerClient {
     if (usesGeneratedCodexModelListResponse(this.initializeResult?.userAgent)) {
       const parsedResult = parseConsumedCodexModelListResponse(result, this.host.logger);
       const models = extractGeneratedModelOptions(parsedResult);
-      this.availableHelperModels = models;
-      this.helperModelsRead = true;
+      this.modelCatalog = models;
+      this.hasReadModelCatalog = true;
       this.helperModelWarnings.clear();
       this.host.logger.info("model/list", {
         durationMs: Math.round(performance.now() - startedAt),
@@ -11701,8 +12300,8 @@ export class CodexAppServerClient {
     }
 
     const models = extractModelOptions(result);
-    this.availableHelperModels = models;
-    this.helperModelsRead = true;
+    this.modelCatalog = models;
+    this.hasReadModelCatalog = true;
     this.helperModelWarnings.clear();
     this.host.logger.info("model/list", {
       durationMs: Math.round(performance.now() - startedAt),
@@ -11770,11 +12369,29 @@ export class CodexAppServerClient {
     return this.modelProviderTranslator?.reportedProviderForThread(threadId);
   }
 
-  async readThreadPricingSnapshot(threadId: string): Promise<ThreadPricingSnapshot> {
+  private async readReportedThreadUsage(threadId: string) {
+    let usage: Record<string, unknown> | undefined;
+    try {
+      const result = asRecord(await this.connection.request("account/usage/read", { threadId },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+      const reported = asRecord(result?.threadUsage);
+      if (reported?.threadId === threadId) usage = reported;
+    } catch (error) {
+      this.host.logger.debug("thread pricing snapshot unavailable", { threadId, error: String(error) });
+    }
+    return { usage, nativeUsageUsdMicros: usageCount(usage?.nativeUsageUsdMicros) };
+  }
+
+  async readThreadPricingSnapshot(threadId: string, scope: "full" | "native-usage" = "full"): Promise<ThreadPricingSnapshot> {
     await this.ensureInitialized();
-    const existing = this.pricingSnapshotReads.get(threadId);
+    const key = `${scope}:${threadId}`;
+    const existing = this.pricingSnapshotReads.get(key);
     if (existing) return await existing;
     const pending = this.runAdmittedRequest(async () => {
+      if (scope === "native-usage") {
+        const { nativeUsageUsdMicros } = await this.readReportedThreadUsage(threadId);
+        return nativeUsageUsdMicros === undefined ? {} : { nativeUsageUsdMicros };
+      }
       const result = await this.connection.request("thread/read", { threadId, includeTurns: false },
         this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       const thread = asRecord(asRecord(result)?.thread);
@@ -11784,74 +12401,56 @@ export class CodexAppServerClient {
         model && modelProvider && modelProvider !== "openai" && !model.startsWith("@")
           ? formatCodexProviderModelId(modelProvider, model) : model;
       const model = qualifyModel(pickString(thread, ["model"]));
+      const { usage, nativeUsageUsdMicros } = await this.readReportedThreadUsage(threadId);
+      const estimatedCostMicros = usageCount(usage?.estimatedUsageUsdMicros);
+      const snapshot: ThreadPricingSnapshot = {
+        model,
+        ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),
+        ...(estimatedCostMicros !== undefined ? { estimatedCostMicros, pricingSource: "provider" } : {}),
+      };
+      // A live notification may arrive (or invalidate the tokens) during the read.
       const live = this.liveUsageSnapshots.get(threadId);
       if (live?.tokens) return {
-        model: model ?? live.model, tokens: live.tokens,
+        ...snapshot, model: model ?? live.model, tokens: live.tokens,
         ...(live.serviceTier ? { serviceTier: live.serviceTier } : {}),
       };
-
-      // account/usage/read supports thread estimates without loading a thread
-      // or acquiring its writer. Some billing routes/older servers supply no
-      // threadUsage; keep unknown counts unknown instead of resuming to get it.
-      try {
-        const usageResult = asRecord(await this.connection.request("account/usage/read", { threadId },
-          this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
-        // A live notification may arrive while the read is in flight.
-        const latest = this.liveUsageSnapshots.get(threadId);
-        if (latest?.tokens) return {
-          model: model ?? latest.model, tokens: latest.tokens,
-          ...(latest.serviceTier ? { serviceTier: latest.serviceTier } : {}),
-        };
-        const usage = asRecord(usageResult?.threadUsage);
-        if (usage?.threadId !== threadId || !Array.isArray(usage.groups) || usage.groups.length === 0) return { model };
-        const groups = usage.groups.map((group) => asRecord(group) ?? {});
-        const sum = (key: string): number | undefined => {
-          let total = 0;
-          for (const group of groups) {
-            const count = pickNumber(group, [key]);
-            if (count === undefined || !Number.isSafeInteger(count) || count < 0) return undefined;
-            total += count;
-          }
-          return Number.isSafeInteger(total) ? total : undefined;
-        };
-        const tokens: ThreadUsageTokenBreakdown = {
-          inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
-          uncachedInputTokens: sum("netNewInputTokens"), outputTokens: sum("outputTokens"), totalTokens: sum("totalTokens"),
-        };
-        const estimatedCostMicros = pickNumber(usage, ["estimatedUsageUsdMicros"]);
-        const hasEstimate = estimatedCostMicros !== undefined && Number.isSafeInteger(estimatedCostMicros) && estimatedCostMicros >= 0;
-        const count = (group: Record<string, unknown>, key: string): number | undefined => {
-          const value = pickNumber(group, [key]);
-          return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-        };
-        return { model, tokens, pricingSource: "provider" as const,
-          ...(hasEstimate
-            ? { estimatedCostMicros } : {}),
-          ...(!hasEstimate ? { groups: groups.map((group) => {
-            const recordedModel = pickString(group, ["model"]);
-            const speed = pickString(group, ["speed"]);
-            return {
-              // A provider's plain model id must not borrow OpenAI's price.
-              model: qualifyModel(recordedModel),
-              serviceTier: speed === "fast" ? "priority" : speed,
-              tokens: {
-                inputTokens: count(group, "inputTokens"), cachedInputTokens: count(group, "cachedInputTokens"),
-                uncachedInputTokens: count(group, "netNewInputTokens"), outputTokens: count(group, "outputTokens"),
-                totalTokens: count(group, "totalTokens"),
-              },
-            };
-          }) } : {}),
-        };
-      } catch (error) {
-        this.host.logger.debug("historical pricing snapshot unavailable", { threadId, error: String(error) });
-        return { model };
-      }
+      if (!Array.isArray(usage?.groups) || !usage.groups.length) return snapshot;
+      const groups = usage.groups.map((group) => asRecord(group) ?? {});
+      const sum = (key: string): number | undefined => {
+        let total = 0;
+        for (const group of groups) {
+          const value = usageCount(group[key]);
+          if (value === undefined) return undefined;
+          total += value;
+        }
+        return usageCount(total);
+      };
+      const tokens: ThreadUsageTokenBreakdown = {
+        inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
+        uncachedInputTokens: sum("netNewInputTokens"), outputTokens: sum("outputTokens"), totalTokens: sum("totalTokens"),
+      };
+      return { ...snapshot, tokens, pricingSource: "provider" as const,
+        ...(estimatedCostMicros === undefined ? { groups: groups.map((group) => {
+          const recordedModel = pickString(group, ["model"]);
+          const speed = pickString(group, ["speed"]);
+          return {
+            // A provider's plain model id must not borrow OpenAI's price.
+            model: qualifyModel(recordedModel),
+            serviceTier: speed === "fast" ? "priority" : speed,
+            tokens: {
+              inputTokens: usageCount(group.inputTokens), cachedInputTokens: usageCount(group.cachedInputTokens),
+              uncachedInputTokens: usageCount(group.netNewInputTokens), outputTokens: usageCount(group.outputTokens),
+              totalTokens: usageCount(group.totalTokens),
+            },
+          };
+        }) } : {}),
+      };
     });
-    this.pricingSnapshotReads.set(threadId, pending);
+    this.pricingSnapshotReads.set(key, pending);
     try {
       return await pending;
     } finally {
-      this.pricingSnapshotReads.delete(threadId);
+      this.pricingSnapshotReads.delete(key);
     }
   }
 
@@ -11893,6 +12492,7 @@ export class CodexAppServerClient {
   async readThreadTurn(params: {
     threadId: string;
     turnId: string;
+    resolvingOutput?: boolean;
   }): Promise<AppServerThreadReplay> {
     await this.ensureInitialized();
     const items = await listCodexThreadItems({
@@ -11903,7 +12503,7 @@ export class CodexAppServerClient {
     });
     return extractThreadReplayFromReadResult({ thread: {
       id: params.threadId, turns: [{ id: params.turnId, items }],
-    } }, { threadId: params.threadId });
+    } }, { threadId: params.threadId, resolvingOutput: params.resolvingOutput });
   }
 
   /** A single invocation's bodies, with no claim about its transcript group. */
@@ -11924,8 +12524,8 @@ export class CodexAppServerClient {
           this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
       ) as CodexThreadItemsReadResponse;
       const entry = Array.isArray(response?.data) && response.data.length === 1 ? response.data[0] : undefined;
-      if (entry?.turnId === params.turnId && entry.item?.id === params.itemId && entry.item.type === "commandExecution") {
-        items = [entry.item];
+      if (entry?.turnId === params.turnId && !entry.outputDeferred && entry.item?.id === params.itemId && entry.item.type === "commandExecution") {
+        items = [{ ...entry.item, ...codexItemTimes(entry.item, entry) }];
       }
     } catch (error) {
       if (!isMethodUnavailableError(error, "thread/items/read")) throw error;
@@ -11964,14 +12564,15 @@ export class CodexAppServerClient {
         ) as CodexThreadItemsReadResponse;
         const remaining = new Set(ids);
         const valid = Array.isArray(response?.data) && response.data.length === ids.length
-          && response.data.every((entry) => entry?.turnId === params.turnId
-            && entry.item?.type === "commandExecution" && remaining.delete(entry.item.id));
+          && response.data.every((entry) => entry?.turnId === params.turnId && !entry.outputDeferred
+            && (entry.item?.type === "commandExecution" || entry.item?.type === "mcpToolCall")
+            && remaining.delete(entry.item.id));
         if (valid) {
           // Envelopes arrive in canonical stored order, not request order.
           // The viewer retains the original row's timestamps and turn status.
           const replay = extractThreadReplayFromReadResult({ thread: { id: params.threadId,
-            turns: [{ id: params.turnId, items: response.data.map((entry) => entry.item) }],
-          } }, { threadId: params.threadId });
+            turns: [{ id: params.turnId, items: response.data.map((entry) => ({ ...entry.item, ...codexItemTimes(entry.item, entry) })) }],
+          } }, { threadId: params.threadId, resolvingOutput: true });
           const entry = replay.entries.find((candidate) => candidate.type === "activity" && candidate.id === params.entryId);
           if (entry?.type === "activity") return entry;
         }
@@ -11980,9 +12581,24 @@ export class CodexAppServerClient {
       }
     }
     // No transcript file, whole-thread replay, or accounting read is needed.
-    const replay = await this.readThreadTurn(params);
-    const entry = replay.entries.find((candidate) => candidate.type === "activity" && candidate.id === params.entryId);
-    if (!entry || entry.type !== "activity") throw new Error("Activity details are no longer available. Reload the thread.");
+    // Several rows or viewers can expand the same turn before its last page
+    // arrives. Share that walk and its index only while the read is pending.
+    const key = JSON.stringify([this.closeGeneration, params.threadId, params.turnId]);
+    let pending = this.activityReadsByTurn.get(key);
+    if (!pending) {
+      pending = this.readThreadTurn({ threadId: params.threadId, turnId: params.turnId, resolvingOutput: true })
+        .then((replay) => {
+          const activities = new Map<string, AppServerThreadActivityEntry>();
+          for (const entry of replay.entries) {
+            if (entry.type === "activity") activities.set(entry.id, entry);
+          }
+          return activities;
+        })
+        .finally(() => this.activityReadsByTurn.delete(key));
+      this.activityReadsByTurn.set(key, pending);
+    }
+    const entry = (await pending).get(params.entryId);
+    if (!entry) throw new Error("Activity details are no longer available. Reload the thread.");
     return entry;
   }
 
@@ -12256,6 +12872,7 @@ export class CodexAppServerClient {
 
   async readThread(params: {
     threadId: string;
+    deferCommandOutput?: boolean;
     includeTurns?: boolean;
     before?: string;
     limit?: number;
@@ -12297,6 +12914,8 @@ export class CodexAppServerClient {
         };
       } else if (!threadReadResultIncludesTurns(result)) {
         result = await hydrateCodexThreadHistory({
+          deferCommandOutput: params.deferCommandOutput && !params.before && params.limit !== undefined
+            && this.getProtocolCompatibility().supportsDeferredCommandOutput,
           before: params.before,
           client: this.connection,
           limit: params.limit,
@@ -13039,48 +13658,49 @@ export class CodexAppServerClient {
           });
     }
 
+    const resumedModel = extractStringProperty(resumeResult, "model");
+    const payload = buildTurnStartPayload(
+      {
+        threadId: params.threadId,
+        clientUserMessageId: params.clientUserMessageId,
+        additionalContext: params.additionalContext,
+        input: [],
+        parentTurnId: params.parentTurnId,
+        rootTurnId: params.rootTurnId,
+        cwd: params.cwd,
+        model: params.model,
+        reasoningEffort: params.reasoningEffort,
+        reasoningSummary: params.reasoningSummary,
+        serviceTier: params.serviceTier,
+        fastMode: params.fastMode,
+        approvalPolicy: params.approvalPolicy,
+        approvalsReviewer: params.approvalsReviewer,
+        sandbox: params.sandbox,
+        sandboxPolicy: this.buildSandboxPolicy(params.sandbox, params.cwd),
+        collaborationMode: params.collaborationMode,
+        collaborationFallbackModel: params.model?.trim() || resumedModel,
+        collaborationFallbackReasoningEffort: extractStringProperty(
+          resumeResult,
+          "reasoningEffort",
+          "reasoning_effort"
+        ),
+      },
+      this.getProtocolCompatibility(),
+    );
     const codexInput = await prepareCodexUserInput({
+      supportsAudio: await this.supportsTurnAudio(params.input, payload.model ?? resumedModel),
       input: params.input,
       onInputTextPrepared: params.onInputTextPrepared,
     });
+    payload.input = params.agentMemoryContext
+      ? [...codexInput, { type: "text", text: params.agentMemoryContext, text_elements: [] }]
+      : codexInput;
     if (restoreFactoryConfig) this.factoryConfiguredThreads.delete(params.threadId);
     params.onFactoryBuilderConfigReplaced?.();
     const result = await requestWithFallbacks({
       client: connection,
       methods: ["turn/start"],
-      payloads: [
-        buildTurnStartPayload(
-          {
-            threadId: params.threadId,
-            clientUserMessageId: params.clientUserMessageId,
-            additionalContext: params.additionalContext,
-            input: params.agentMemoryContext
-              ? [...codexInput, { type: "text", text: params.agentMemoryContext, text_elements: [] }]
-              : codexInput,
-            parentTurnId: params.parentTurnId,
-            rootTurnId: params.rootTurnId,
-            cwd: params.cwd,
-            model: params.model,
-            reasoningEffort: params.reasoningEffort,
-            reasoningSummary: params.reasoningSummary,
-            serviceTier: params.serviceTier,
-            fastMode: params.fastMode,
-            approvalPolicy: params.approvalPolicy,
-            approvalsReviewer: params.approvalsReviewer,
-            sandbox: params.sandbox,
-            sandboxPolicy: this.buildSandboxPolicy(params.sandbox, params.cwd),
-            collaborationMode: params.collaborationMode,
-            collaborationFallbackModel:
-              params.model?.trim() || extractStringProperty(resumeResult, "model"),
-            collaborationFallbackReasoningEffort: extractStringProperty(
-              resumeResult,
-              "reasoningEffort",
-              "reasoning_effort"
-            ),
-          },
-          this.getProtocolCompatibility(),
-        ),
-      ],
+      payloads: [payload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     });
 
@@ -13395,10 +14015,22 @@ export class CodexAppServerClient {
         // AGENTS.md. The helper cwd and project-doc budget still exclude
         // project instructions, while the remaining global source is bounded
         // to one fresh copy because every helper uses a new ephemeral thread.
-        this.host.logger.warn("codex helper thread retained global instruction source", {
+        const logPayload = {
           threadId: helperThreadId,
           instructionSourceCount: instructionSources.length,
-        });
+        };
+        if (instructionSources.length > 1 || !this.warnedHelperGlobalInstructionSource) {
+          if (instructionSources.length === 1) {
+            this.warnedHelperGlobalInstructionSource = true;
+          }
+          this.host.logger.warn("codex helper thread retained global instruction source", logPayload);
+        } else {
+          logCodexClientDebug(
+            this.host.logger,
+            "codex helper thread retained global instruction source",
+            logPayload,
+          );
+        }
       }
       if (protocolCompatibility.supportsThreadScopedMcpServerStatus) {
         await this.attestHelperHasNoMcpTools(
@@ -13537,7 +14169,16 @@ export class CodexAppServerClient {
           this.helperTurnTitleObjects.delete(helperTurnKey);
           this.helperTurnTokenUsage.delete(helperTurnKey);
         }
+        rememberBoundedMap(
+          this.retiredHelperThreadIds,
+          helperThreadId,
+          true,
+          RETIRED_HELPER_THREAD_MAX_SIZE,
+        );
         this.helperThreadIds.delete(helperThreadId);
+        this.subscribedThreads.delete(helperThreadId);
+        this.keptSubAgentThreads.delete(helperThreadId);
+        this.mcpStartupStatusByContext.delete(`thread:${helperThreadId}`);
         this.helperThreadPredicates.delete(helperThreadId);
         this.helperThreadToolHandlers.delete(helperThreadId);
         this.helperToolTurnThreadIds.delete(helperThreadId);
@@ -13558,7 +14199,10 @@ export class CodexAppServerClient {
       threadId = extractThreadIdFromValue(result);
       // Own notifications before instruction validation and MCP attestation
       // await further RPCs. Tool handlers still require successful attestation.
-      if (threadId) this.helperThreadIds.add(threadId);
+      if (threadId) {
+        this.retiredHelperThreadIds.delete(threadId);
+        this.helperThreadIds.add(threadId);
+      }
       return result;
     } finally {
       resolveStarted(threadId);
@@ -13582,6 +14226,7 @@ export class CodexAppServerClient {
   }): Promise<{ threadId: string; reviewThreadId: string; turnId: string }> {
     params = this.withAgentEnvironmentPolicy(params);
     await this.ensureInitialized();
+    const reviewPayload = buildReviewStartPayload(params, this.initializeResult?.userAgent);
     const connection = this.createThreadOperationConnection();
 
     // Resume and settings updates can mutate the loaded thread even when
@@ -13640,7 +14285,7 @@ export class CodexAppServerClient {
     const result = await requestWithFallbacks({
       client: connection,
       methods: ["review/start"],
-      payloads: [buildReviewStartPayload(params)],
+      payloads: [reviewPayload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     });
     const record = asRecord(result);
@@ -14031,7 +14676,7 @@ export class CodexAppServerClient {
       ? (method, submit) => method === "turn/steer" ? admit(submit) : submit()
       : undefined);
 
-    await requestWithFallbacks({
+    const resumeResult = await requestWithFallbacks({
       client: connection,
       methods: ["thread/resume"],
       payloads: buildThreadResumePayloads(
@@ -14044,6 +14689,7 @@ export class CodexAppServerClient {
     }).catch(() => undefined);
 
     const codexInput = await prepareCodexUserInput({
+      supportsAudio: await this.supportsTurnAudio(params.input, extractStringProperty(resumeResult, "model")),
       input: params.input,
       onInputTextPrepared: params.onInputTextPrepared,
     });
@@ -14387,6 +15033,8 @@ export class CodexAppServerClient {
         const result = await this.rawConnection.request("initialize", initializeParams);
         assertNotClosed();
         this.initializeResult = parseInitializeResponse(result);
+        this.holdProvisionalAgentText = this.getProtocolCompatibility().supportsAnswerModeration
+          || !codexVersionFromUserAgent(this.initializeResult?.userAgent);
         this.tokenMiserActivationNegotiated = Boolean(activationNonce);
       } catch (error) {
         if (!isAlreadyInitializedError(error)) {

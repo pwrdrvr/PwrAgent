@@ -1,6 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
-import type { OperatorFocusFactoryMode, OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+import { expect, it, vi } from "vitest";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryRow } from "../factory-board";
 import {
@@ -14,13 +13,6 @@ const PROJECT_A: FactoryProjectOption = {
   label: "Aster",
   path: "/example/aster",
   origin: { owner: "northwind-labs", repository: "Aster" },
-};
-
-const PROJECT_B: FactoryProjectOption = {
-  key: "directory:/example/beacon",
-  label: "Beacon",
-  path: "/example/beacon",
-  origin: { owner: "northwind-labs", repository: "Beacon" },
 };
 
 function makeRow(num: number): FactoryRow {
@@ -40,223 +32,146 @@ function makeRow(num: number): FactoryRow {
   } as unknown as FactoryRow;
 }
 
-type UiStep =
-  | { kind: "mode"; mode: OperatorFocusFactoryMode }
-  | { kind: "focusPr"; prNumber: number }
-  | { kind: "focusTodo"; todoId: string }
-  | { kind: "advance"; direction: "next" | "previous" }
-  | { kind: "switchProject"; projectKey: string; prNumber?: number };
+function queueCommands(numbers: readonly number[], visit = () => {}) {
+  // Each project can have its own PR with the same number.
+  const projects = numbers.map((_, index) => ({ ...PROJECT_A, key: String(index), origin: { owner: "team", repository: String(index) } }));
+  const rows = numbers.map((number, index) => {
+    const row = makeRow(number);
+    row.key = `github:${index}:${number}`;
+    const pr = { ...row.pr!, url: `https://github.com/team/${index}/pull/${number}` };
+    Object.defineProperty(pr, "number", { get: () => { visit(); return number; } });
+    return { ...row, pr };
+  });
+  const owners = new Map(rows.map((row, i) => [row.key, { projectKey: String(i), repositorySlug: `team/${i}` }]));
+  let selected: FactoryRow | undefined = rows[0];
+  const ctx: FactoryUiCommandContext = {
+    currentMode: "queue", projectOptions: projects, rows, queueRows: rows,
+    ownerForRow: (row) => owners.get(row.key), focusedRow: rows[0],
+    navigate: vi.fn(({ project, mode, row }) => {
+      if (project) ctx.projectKey = project.key;
+      if (mode) ctx.currentMode = mode;
+      if (row) selected = row;
+      ctx.focusedRow = ctx.currentMode === "queue" || ctx.currentMode === "board" ? selected : undefined;
+      return buildFactoryFocusSnapshot({
+        projectKey: ctx.projectKey, mode: ctx.currentMode, focusedRow: ctx.focusedRow,
+        focusedRowOwner: ctx.focusedRow && owners.get(ctx.focusedRow.key), queueRows: ctx.queueRows,
+      });
+    }),
+    publishOperatorFocus: vi.fn(async () => {}),
+  };
+  return { ctx, rows, call: (args: Parameters<typeof runFactoryUiCommand>[0]["args"]) =>
+    runFactoryUiCommand({ kind: "focus_item", requestId: "queue", args }, ctx) };
+}
 
-const uiStepArb: fc.Arbitrary<UiStep> = fc.oneof(
-  fc.record({
-    kind: fc.constant("mode" as const),
-    mode: fc.constantFrom("board", "prepare", "todos", "walkthrough", "policy", "brief") as fc.Arbitrary<OperatorFocusFactoryMode>,
-  }),
-  fc.record({ kind: fc.constant("focusPr" as const), prNumber: fc.constantFrom(1, 2) }),
-  fc.record({ kind: fc.constant("focusTodo" as const), todoId: fc.constantFrom("todo-1", "todo-2") }),
-  fc.record({ kind: fc.constant("advance" as const), direction: fc.constantFrom("next", "previous") }),
-  fc.record({
-    kind: fc.constant("switchProject" as const),
-    projectKey: fc.constantFrom(PROJECT_A.key, PROJECT_B.key),
-    prNumber: fc.option(fc.constantFrom(1, 7), { nil: undefined }),
-  }),
-);
-
-async function replayUiCommands(initialPrCount: number, steps: UiStep[]): Promise<void> {
-  const initialRows = Array.from({ length: initialPrCount }, (_, i) => makeRow(i + 1));
-  let project = PROJECT_A;
-  let showPolicy = false;
-  let task: "prepare" | "decisions" | "brief" | undefined;
-  let walkthroughQueue: "needs_you" | undefined;
-  let selectedKey: string | undefined;
-  let selectedTodoId: string | undefined;
-  const passedKeys = new Set<string>();
-  let publishedSnapshots: OperatorFocusSnapshot[] = [];
-  const selections: Array<{ key: string; number?: number; repositoryId?: string } | undefined> = [];
-
-  function currentRows(): FactoryRow[] {
-    return project.key === PROJECT_A.key ? initialRows : [];
-  }
-
-  function remainingWalkthroughRows(): FactoryRow[] {
-    return currentRows().filter((row) => !passedKeys.has(row.key));
-  }
-
-  function currentMode(): OperatorFocusFactoryMode {
-    if (showPolicy) return "policy";
-    if (walkthroughQueue) return "walkthrough";
-    if (task === "prepare") return "prepare";
-    if (task === "decisions") return "todos";
-    if (task === "brief") return "brief";
-    return "board";
-  }
-
-  for (const [index, step] of steps.entries()) {
-    const mode = currentMode();
-    const rows = currentRows();
-    const wtRows = remainingWalkthroughRows();
-    const queueRows = walkthroughQueue ? wtRows : rows;
-    const selectedRow = rows.find((r) => r.key === selectedKey);
-    const focusedRow = (mode === "board" || mode === "walkthrough")
-      ? (selectedRow ?? (walkthroughQueue ? wtRows[0] : undefined))
-      : undefined;
-
-    const ctx: FactoryUiCommandContext = {
-      projectOptions: [PROJECT_A, PROJECT_B],
-      projectKey: project.key,
-      currentRepositorySlug: project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined,
-      currentMode: mode,
-      rows,
-      queueRows,
-      focusedRow,
-      walkthroughQueue,
-      walkthroughPartition: {
-        queues: {
-          needs_you: wtRows.map((row) => ({ row, candidate: {} as never })),
-          ready_to_merge: [],
-          snoozed: [],
-          agents_working: [],
-          waiting: [],
-          intake: [],
-        },
-        counts: {
-          needs_you: wtRows.length,
-          ready_to_merge: 0,
-          snoozed: 0,
-          agents_working: 0,
-          waiting: 0,
-          intake: 0,
-        },
-      } as never,
-      selectedTodoId,
-      repositoryId: project.key === PROJECT_A.key ? "repo-a" : "repo-b",
-      selectProject: (next) => {
-        project = next;
-        selectedKey = undefined;
-        selectedTodoId = undefined;
-        walkthroughQueue = undefined;
-        task = undefined;
-        showPolicy = false;
-      },
-      select: (row) => { selectedKey = row.key; },
-      setSelection: (sel) => {
-        selections.push(sel);
-        selectedKey = sel?.key;
-      },
-      setTask: (next) => { task = next; },
-      setWalkthroughQueue: (next) => { walkthroughQueue = next as "needs_you" | undefined; },
-      setSelectedTodoId: (next) => { selectedTodoId = next; },
-      markPassed: (key) => { passedKeys.add(key); },
-      readPr: vi.fn(),
-      onTogglePolicy: (show) => { showPolicy = show; },
-      onFactoryFocusChange: () => {},
-      publishOperatorFocus: async (snapshot) => { publishedSnapshots.push(snapshot); },
-    };
-
-    const args = step.kind === "mode"
-      ? { mode: step.mode }
-      : step.kind === "focusPr"
-        ? { prNumber: step.prNumber }
-        : step.kind === "focusTodo"
-          ? { todoId: step.todoId }
-          : step.kind === "advance"
-            ? { advance: step.direction }
-            : { projectKey: step.projectKey, ...(step.prNumber !== undefined ? { prNumber: step.prNumber } : {}) };
-
-    publishedSnapshots = [];
-    const result = await runFactoryUiCommand({ requestId: `req-${index}`, kind: "focus_item", args }, ctx);
-
-    if (!result.response.ok) continue;
-    const focus = result.response.data.focus;
-    // Invariant 1: Every successful focus command publishes the exact snapshot before returning.
-    expect(publishedSnapshots.at(-1)).toEqual(focus);
-    expect(focus.view).toBe("factory");
-    const factory = focus.factory!;
-
-    // Invariant 2: Non-PR modes (policy, todos, prepare, brief) must NEVER expose a stale focusedPr!
-    if (factory.mode !== "board" && factory.mode !== "walkthrough") {
-      expect(factory.focusedPr).toBeUndefined();
-    }
-    // Invariant 3: Non-todos modes must NEVER expose a stale focusedTodoId!
-    if (factory.mode !== "todos") {
-      expect(factory.focusedTodoId).toBeUndefined();
-    }
-    // Invariant 4: In walkthrough mode, a passed row must NEVER be reported as focusedPr!
-    if (factory.mode === "walkthrough" && factory.focusedPr) {
-      expect(passedKeys.has(`pr:${factory.focusedPr.number}`)).toBe(false);
-    }
-    // Invariant 5: Switching project + focusing PR must never attach the previous project's repositoryId!
-    if (step.kind === "switchProject" && step.projectKey !== PROJECT_A.key && step.prNumber !== undefined) {
-      expect(selections.at(-1)?.repositoryId).not.toBe("repo-a");
-    }
+async function checkQueueSteps(numbers: number[], directions: Array<"next" | "previous">) {
+  const { rows, ctx, call } = queueCommands(numbers);
+  let index = 0;
+  for (const advance of directions) {
+    index = (index + (advance === "next" ? 1 : -1) + rows.length) % rows.length;
+    const { response } = await call({ advance });
+    expect(ctx.focusedRow?.key).toBe(rows[index]!.key);
+    expect(response.ok && response.data.focus.factory?.projectKey).toBe(String(index));
   }
 }
 
-describe("Factory Voice focus command MBT (paper-cut bug hunt)", () => {
-  it("pinned: switching to policy or todos clears stale focusedPr from OperatorFocusSnapshot", async () => {
-    await replayUiCommands(2, [
-      { kind: "focusPr", prNumber: 1 },
-      { kind: "mode", mode: "policy" },
-      { kind: "focusPr", prNumber: 2 },
-      { kind: "mode", mode: "todos" },
-    ]);
-  });
+it("advances past the second repository with the same PR number", async () => {
+  await checkQueueSteps([42, 42], ["next", "next"]);
+});
 
-  it("pinned: focusing a PR after viewing a to-do clears stale focusedTodoId", async () => {
-    await replayUiCommands(2, [
-      { kind: "focusTodo", todoId: "todo-1" },
-      { kind: "focusPr", prNumber: 1 },
-    ]);
-  });
+it("matches the drawer position through forward and backward steps across repositories", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 1, max: 4 }), { minLength: 1, maxLength: 12 }),
+    fc.array(fc.constantFrom("next" as const, "previous" as const), { minLength: 1, maxLength: 20 }),
+    checkQueueSteps), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+});
 
-  it("pinned: advancing next on a 1-item walkthrough queue does not report the just-passed PR as focusedPr", async () => {
-    await replayUiCommands(1, [
-      { kind: "mode", mode: "walkthrough" },
-      { kind: "advance", direction: "next" },
-    ]);
-  });
+it("requires a repository for an ambiguous PR number and selects the qualified row", async () => {
+  const { call, ctx, rows } = queueCommands([42, 42]);
+  const ambiguous = await call({ prNumber: 42 });
+  expect(ambiguous.response).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
+  expect(ctx.navigate).not.toHaveBeenCalled();
+  const qualified = await call({ repository: "team/1", prNumber: 42 });
+  expect(qualified.response).toMatchObject({ ok: true, data: { focus: { factory: { repository: "team/1", focusedPr: { url: rows[1]!.pr.url } } } } });
+  expect(ctx.focusedRow?.key).toBe(rows[1]!.key);
+});
 
-  it("pinned: advancing again on an emptied walkthrough queue does not resurrect a passed PR from board rows", async () => {
-    await replayUiCommands(1, [
-      { kind: "mode", mode: "walkthrough" },
-      { kind: "advance", direction: "next" },
-      { kind: "advance", direction: "next" },
-    ]);
+it("requires an unambiguous project when two owners have the same repository name", async () => {
+  const { ctx, call } = queueCommands([42, 42]);
+  ctx.projectOptions = ctx.projectOptions.map((project) => ({
+    ...project, origin: { owner: project.key, repository: "shared" },
+  }));
+  expect((await call({ repository: "shared", prNumber: 42 })).response).toMatchObject({
+    ok: false, error: { code: "invalid_arguments" },
   });
+  expect((await call({ projectKey: "0", repository: "1/shared", prNumber: 42 })).response.ok).toBe(false);
+  expect(ctx.navigate).not.toHaveBeenCalled();
+  expect((await call({ repository: "1/shared", prNumber: 42 })).response.ok).toBe(true);
+  expect(ctx.focusedRow?.key).toBe(ctx.rows[1]?.key);
+});
 
-  it("pinned: explicitly focusing a passed PR exits walkthrough mode onto board instead of reporting a passed PR in walkthrough", async () => {
-    await replayUiCommands(1, [
-      { kind: "mode", mode: "walkthrough" },
-      { kind: "advance", direction: "next" },
-      { kind: "focusPr", prNumber: 1 },
-    ]);
-  });
+it("keeps row visits linear over a full traversal of an unchanged queue", async () => {
+  const size = 24;
+  let visits = 0;
+  const { call } = queueCommands(Array.from({ length: size }, (_, i) => i + 1), () => { visits++; });
+  for (let step = 0; step < size; step++) await call({ advance: "next" });
+  expect(visits).toBeLessThanOrEqual(size * 8);
+});
 
-  it("pinned: switching project with a PR number does not bind the old project's repositoryId", async () => {
-    await replayUiCommands(2, [
-      { kind: "switchProject", projectKey: PROJECT_B.key, prNumber: 7 },
-    ]);
-  });
+it("reindexes navigation and the published numbers when a queue refresh replaces its rows", async () => {
+  const { ctx, rows, call } = queueCommands([10, 20, 30]);
+  await call({ advance: "next" });
+  const refreshed = [rows[1]!, rows[0]!];
+  ctx.rows = refreshed;
+  ctx.queueRows = refreshed;
+  const { response } = await call({ advance: "next" });
+  expect(response).toMatchObject({ ok: true, data: { focus: { factory: {
+    projectKey: "0", focusedPr: { number: 10 }, queuePrNumbers: [20, 10],
+  } } } });
+});
 
-  it("pinned: buildFactoryFocusSnapshot drops focusedPr in non-PR modes even if a row is passed", () => {
-    const snap = buildFactoryFocusSnapshot({
-      projectKey: PROJECT_A.key,
-      repository: "northwind-labs/Aster",
-      mode: "policy",
-      focusedRow: makeRow(1),
-      queueRows: [makeRow(1)],
-    });
-    expect(snap.factory?.focusedPr).toBeUndefined();
-  });
+it("follows the visible queue across legacy mode changes, repeated steps and rejected card selections", async () => {
+  const commands = ["walkthrough", "todos", "queue", "backlog", "next", "previous", "card", "missingPr", "policy", "brief", "prepare", "board"] as const;
+  const operations = fc.constantFrom(...commands);
+  await fc.assert(fc.asyncProperty(fc.array(operations, { minLength: 1, maxLength: 30, size: "max" }), async (steps) => {
+    const { ctx, call } = queueCommands([42, 42, 7]);
+    let expectedMode = "queue";
+    let position = 0;
+    for (const step of steps) {
+      if (step === "card" || step === "missingPr") {
+        const original = vi.mocked(ctx.navigate).mock.calls.length;
+        const args = step === "card" ? { projectKey: "1", todoId: "card" } : { prNumber: 999 };
+        expect((await call(args)).response.ok).toBe(false);
+        expect(ctx.navigate).toHaveBeenCalledTimes(original);
+        continue;
+      }
+      const advancing = step === "next" || step === "previous";
+      if (advancing) {
+        if (expectedMode === "queue" || expectedMode === "board") {
+          position = (position + (step === "next" ? 1 : 2)) % 3;
+        } else {
+          expectedMode = "board";
+          position = step === "next" ? 0 : 2;
+        }
+      } else {
+        expectedMode = step === "walkthrough" ? "queue" : step === "todos" ? "backlog" : step;
+      }
+      const { response } = await call(advancing ? { advance: step } : { mode: step });
+      expect(response.ok).toBe(true);
+      if (!response.ok) throw new Error(response.error.message);
+      expect(response.data.focus.factory?.mode).toBe(expectedMode);
+      const visible = expectedMode === "board" || expectedMode === "queue";
+      expect(response.data.focus.factory?.focusedPr?.number).toBe(visible ? [42, 42, 7][position] : undefined);
+      if (visible) expect(response.data.focus.factory?.projectKey).toBe(String(position));
+      expect(response.data.focus.factory?.focusedTodoId).toBeUndefined();
+      expect(ctx.publishOperatorFocus).toHaveBeenLastCalledWith(response.data.focus);
+    }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+});
 
-  it("property: arbitrary Factory UI command sequences preserve focus snapshot invariants", async () => {
-    await fc.assert(
-      fc.asyncProperty(
-        fc.integer({ min: 0, max: 3 }),
-        fc.array(uiStepArb, { minLength: 1, maxLength: 12, size: "max" }),
-        replayUiCommands,
-      ),
-      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
-    );
+it("refuses a receipt when the displayed drawer belongs to another project with the same PR number", async () => {
+  const { ctx, call } = queueCommands([42, 42]);
+  ctx.navigate = () => ({ view: "factory", factory: { mode: "queue", projectKey: "0", focusedPr: { number: 42 } } });
+  expect((await call({ mode: "queue", projectKey: "1", prNumber: 42 })).response).toMatchObject({
+    ok: false, error: { code: "focus_mismatch" },
   });
+  expect(ctx.publishOperatorFocus).not.toHaveBeenCalled();
 });

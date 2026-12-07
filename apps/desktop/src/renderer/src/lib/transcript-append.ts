@@ -1,14 +1,30 @@
-// The producer records the exact immutable input it extended. A stale render,
-// a fork of that input, or a replacement of the same length cannot match.
-const appendBases = new WeakMap<readonly unknown[], WeakRef<readonly unknown[]>>();
+// The producer records how much of its immutable input the result retains.
+const prefixes = new WeakMap<readonly unknown[], { base: WeakRef<readonly unknown[]>; length: number }>();
 
-export function recordTranscriptAppend<T>(base: readonly T[], result: T[]): T[] {
-  appendBases.set(result, new WeakRef(base));
+export function recordTranscriptPrefix<T>(base: readonly T[], result: T[], length: number): T[] {
+  prefixes.set(result, { base: new WeakRef(base), length });
   return result;
 }
 
+export function recordTranscriptAppend<T>(base: readonly T[], result: T[]): T[] {
+  return recordTranscriptPrefix(base, result, base.length);
+}
+
 export function isRecordedTranscriptAppend(base: readonly unknown[], result: readonly unknown[]): boolean {
-  return result.length > base.length && appendBases.get(result)?.deref() === base;
+  const prefix = prefixes.get(result);
+  return result.length > base.length && prefix?.length === base.length && prefix.base.deref() === base;
+}
+
+export function commonTranscriptPrefixLength(left: readonly unknown[], right: readonly unknown[]): number {
+  if (left === right) return left.length;
+  const a = prefixes.get(left);
+  const b = prefixes.get(right);
+  const leftBase = a?.base.deref();
+  if (a && leftBase === right) return a.length;
+  if (!b) return 0;
+  const rightBase = b.base.deref();
+  if (rightBase === left) return b.length;
+  return a && leftBase && leftBase === rightBase ? Math.min(a.length, b.length) : 0;
 }
 
 // A dense, read-only Array view with a captured length. A zero-length proxy

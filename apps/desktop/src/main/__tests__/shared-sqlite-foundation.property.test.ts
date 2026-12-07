@@ -79,12 +79,16 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_publications"
     && row.tbl_name !== "factory_landings"
     && row.tbl_name !== "factory_review_coverage_verdicts"
+    && row.tbl_name !== "factory_queue_snoozes"
+    && row.tbl_name !== "factory_workflow_runs"
     && row.tbl_name !== "factory_standing_grants"
     && row.tbl_name !== "factory_standing_jobs"
     && row.tbl_name !== "factory_autopilot_runs"
     && row.tbl_name !== "factory_autopilot_observe_ledger"
     && row.tbl_name !== "factory_delivery_loop_projects"
     && row.tbl_name !== "factory_delivery_loop_issues"
+    && row.tbl_name !== "factory_work_item_dag_nodes"
+    && row.tbl_name !== "factory_work_item_dag_edges"
     && row.name !== "idx_thread_dependencies_merge_holds"
     && row.tbl_name !== "openai_decision_versions"
     && row.tbl_name !== "thread_compaction_recovery_guards"
@@ -102,7 +106,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.name !== "app_update_notice_deliveries"
     && row.name !== "app_update_notice_eligible_agents"
     && row.name !== "app_update_notice_remove_ineligible_agent"
-    && row.name !== "idx_thread_usage_lines_identity"
+    && row.name !== "idx_thread_usage_lines_activity_completed"
+    && row.name !== "idx_thread_usage_lines_activity_open"
+    && row.name !== "idx_thread_usage_turns_activity_completed"
     && row.name !== "idx_operator_open_questions_backend"
     && row.name !== "idx_operator_open_questions_thread"
     && row.name !== "idx_thread_todos_backend"
@@ -180,6 +186,10 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
             "(provider, backend, thread_id, turn_id)",
           ),
         };
+      case "idx_thread_usage_lines_parent":
+        return { ...row, sql: row.sql?.replace("\n  WHERE parent_thread_id IS NOT NULL", "") };
+      case "idx_thread_usage_lines_summary_parent":
+        return { ...row, sql: row.sql?.replace("parent_thread_id IS NOT NULL AND ", "") };
       case "idx_thread_usage_lines_read_parent":
         return { ...row, sql: row.sql?.replace("parent_thread_id IS NOT NULL AND ", "") };
       case "thread_sub_agents_by_lens_v3":
@@ -250,6 +260,21 @@ const upgrades = [
   { version: 82, sql: "ALTER TABLE thread_usage_lines DROP COLUMN request_pricing; DROP TABLE thread_automatic_wake_guards; DROP TABLE thread_automatic_wake_admissions; DROP TABLE thread_automatic_wake_reviews" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP INDEX idx_pr_status_watches_retry; DROP INDEX idx_pr_status_watches_history" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP INDEX idx_thread_usage_turns_pending_acp_compaction; DROP INDEX idx_thread_usage_turns_acp_context; ALTER TABLE thread_usage_turns DROP COLUMN acp_compaction_before_tokens" },
+  {
+    version: 89,
+    sql: [
+      "CREATE INDEX idx_thread_usage_lines_identity ON thread_usage_lines(backend, thread_id)",
+      "DROP INDEX idx_thread_usage_lines_parent",
+      "CREATE INDEX idx_thread_usage_lines_parent ON thread_usage_lines(provider, backend, parent_thread_id, created_at DESC)",
+      "DROP INDEX idx_thread_usage_lines_summary_parent",
+      "CREATE INDEX idx_thread_usage_lines_summary_parent ON thread_usage_lines(provider, backend, currency, parent_thread_id) WHERE status != 'superseded'",
+      "DROP INDEX idx_thread_usage_lines_activity_completed",
+      "DROP INDEX idx_thread_usage_lines_activity_open",
+      "DROP INDEX idx_thread_usage_turns_activity_completed",
+      "DROP TRIGGER thread_pricing_summary_delta_update",
+      "CREATE TRIGGER thread_pricing_summary_delta_update AFTER UPDATE OF total_cost_micros, updated_at ON thread_usage_lines BEGIN SELECT 1; END",
+    ].join("; "),
+  },
 ] as const;
 
 it.each(upgrades)("upgrades v$version ($sql) and reopens without losing metadata or adding writes", async ({ version, sql }) => {

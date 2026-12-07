@@ -77,7 +77,7 @@ export function startProfileRuntimeHeartbeat(
   };
   const markerDir = options.markerDir;
   fs.mkdirSync(markerDir, { recursive: true });
-  const markerPath = path.join(markerDir, `${processId}-${marker.instanceId}.json`);
+  const markerPath = runtimeMarkerPath(markerDir, marker);
   const intervalRef: { current?: ReturnType<typeof setInterval> } = {};
   const writeMarker = (): void => {
     marker.heartbeatAt = now();
@@ -142,16 +142,13 @@ export function findLiveProfileRuntimeMarkers(
   const now = options?.now ?? Date.now();
   const markers: ProfileRuntimeMarker[] = [];
   for (const entry of fs.readdirSync(markerDir)) {
+    if (!entry.endsWith(".json")) continue;
     const markerPath = path.join(markerDir, entry);
     const marker = readProfileRuntimeMarker(markerPath);
     if (!marker || marker.profileName !== normalizedProfileName) {
       continue;
     }
-    if (now - marker.heartbeatAt > PROFILE_RUNTIME_HEARTBEAT_TTL_MS) {
-      fs.rmSync(markerPath, { force: true });
-      continue;
-    }
-    if (!isProcessAlive(marker.processId)) {
+    if (!isLiveMarker(marker, now)) {
       fs.rmSync(markerPath, { force: true });
       continue;
     }
@@ -189,20 +186,30 @@ export function isProfileRuntimeIdentityLive(
   identity: ProfileRuntimeIdentity,
   options: { markerDir: string; now?: number },
 ): boolean {
-  const markers = findLiveProfileRuntimeMarkers(profileName, options);
   if (!identity.instanceId.startsWith(PROFILE_RUNTIME_IDENTITY_PREFIX)) {
     // Runtime rows written before identity-aware leases used an unrelated
     // random ID for the profile marker. A fresh PwrAgent marker at the same
     // PID remains a bounded compatibility signal: after a crash it expires
     // even if the OS has already reassigned that PID to another process.
-    return markers.some((marker) => marker.processId === identity.processId);
+    return findLiveProfileRuntimeMarkers(profileName, options).some((marker) => marker.processId === identity.processId);
   }
-  return markers.some(
-    (marker) =>
-      marker.instanceId === identity.instanceId
-      && marker.processId === identity.processId
-      && marker.startedAt === identity.startedAt,
-  );
+  const profile = normalizeProfileName(profileName);
+  if (!profile || /[/\\]/.test(identity.instanceId)) return false;
+  const marker = readProfileRuntimeMarker(runtimeMarkerPath(options.markerDir, identity));
+  return marker !== undefined
+    && marker.profileName === profile
+    && marker.instanceId === identity.instanceId
+    && marker.processId === identity.processId
+    && marker.startedAt === identity.startedAt
+    && isLiveMarker(marker, options.now ?? Date.now());
+}
+
+function runtimeMarkerPath(markerDir: string, identity: ProfileRuntimeIdentity): string {
+  return path.join(markerDir, `${identity.processId}-${identity.instanceId}.json`);
+}
+
+function isLiveMarker(marker: ProfileRuntimeMarker, now: number): boolean {
+  return now - marker.heartbeatAt <= PROFILE_RUNTIME_HEARTBEAT_TTL_MS && isProcessAlive(marker.processId);
 }
 
 function readProfileRuntimeMarker(markerPath: string): ProfileRuntimeMarker | undefined {

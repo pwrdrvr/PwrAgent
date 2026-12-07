@@ -22,7 +22,8 @@ import {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { copyText } from "../../../lib/copy-text";
 import type { NavigationDirectoryView } from "../../../lib/navigation-loaded-rows";
-import { PrChip } from "../../pr-status/PrChip";
+import { needsRepoPrefix } from "../../navigation/ThreadRow";
+import { ThreadRowPrChip } from "../../navigation/ThreadRowPrChips";
 import { BranchPicker, buildLocalBranchPickerOptions } from "../../composer/BranchPicker";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../../composer/native-picker-boundary";
 import { ProjectPicker } from "../../composer/ProjectPicker";
@@ -95,6 +96,8 @@ type DetailsFoldersSectionProps = {
   /** The primary folder's Auto-fix control, beside its PR. */
   autoFix?: ReactNode;
   onPortaledInteractionChange?: (open: boolean) => void;
+  /** Holds an unpinned rail open while a PR chip's card, outside it, is open. */
+  onPrCardOpenChange?: (open: boolean) => void;
   /** Tracked projects, which Attach folder offers before the disk picker. */
   trackedDirectories?: readonly NavigationDirectoryView[];
   /** The owner's read of each of the thread's folders, from its selected detail. */
@@ -593,7 +596,17 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
           ) : null}
           {targetPrs.map((pr, index) => (
             <li key={`${pr.provider}/${pr.org}/${pr.repo}#${pr.number}`} className="details-row details-row--pr">
-              <PrChip pr={pr} showRepoPrefix={false} onOpen={openExternalUrl} />
+              {/* The sidebar row's chip and card, opening beside the chip: the
+                  thread's PRs are its attachments, so the card can merge them. */}
+              <ThreadRowPrChip
+                thread={props.thread}
+                pr={pr}
+                showRepoPrefix={needsRepoPrefix(props.thread, pr, props.thread.prs ?? [])}
+                cardPlacement="inline"
+                // The card sits partly outside an unpinned rail.
+                onCardOpenChange={props.onPrCardOpenChange}
+                onOpen={openExternalUrl}
+              />
               <span className="details-row__text">
                 {props.onShowPullRequests ? (
                   <button type="button" className="details-row__title details-row__title-button"

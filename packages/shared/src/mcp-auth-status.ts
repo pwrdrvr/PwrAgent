@@ -3,6 +3,7 @@ import {
   isSandboxerAccountLimited,
   type McpConnectionStatus,
 } from "./contracts/mcp-connections";
+import { isMcpIpcUrl } from "./mcp-ipc-url";
 import { describeGithubMcpAccount, githubMcpAccountHeadline } from "./github-mcp";
 
 /**
@@ -95,7 +96,7 @@ export function formatMcpAuthStatus(status: CodexMcpAuthStatus): string {
  * PwrAgent here, Codex there.
  */
 export function describeMcpConnectionAuth(
-  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "sandboxerCliState" | "detail" | "github" | "githubAccount">>,
+  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "serverUrl" | "headers" | "oauthClient" | "sandboxerCliState" | "detail" | "github" | "githubAccount">>,
 ): McpAuthStatusPresentation {
   if (connection.kind === "pwrsnap" || connection.kind === "pwrgit") {
     // PwrAgent starts the app's bundled relay, and the app asks the operator
@@ -154,6 +155,38 @@ export function describeMcpConnectionAuth(
         };
   }
   if (connection.authMode === "none") {
+    if (connection.kind === "remote") {
+      if (connection.serverUrl && isMcpIpcUrl(connection.serverUrl)) {
+        return {
+          label: "Local IPC",
+          description: "Connects over a local socket or named pipe on this computer. Access is approved in the server app.",
+          tone: "ok",
+          canSignIn: false,
+        };
+      }
+      const hasHeaders = Boolean(connection.headers?.length);
+      if (hasHeaders) {
+        return connection.configured
+          ? {
+              label: "HTTP headers",
+              description: "PwrAgent sends this server's configured HTTP headers on each request. Secret headers are stored encrypted and never exposed to agents.",
+              tone: "ok",
+              canSignIn: false,
+            }
+          : {
+              label: "Secret missing",
+              description: connection.detail ?? "A stored secret header for this server could not be read. Edit it and enter the header value again.",
+              tone: "warn",
+              canSignIn: false,
+            };
+      }
+      return {
+        label: "No sign-in",
+        description: "This remote MCP server connects over HTTP without authentication.",
+        tone: "ok",
+        canSignIn: false,
+      };
+    }
     // A local command signs in to nothing. What it can be missing is a
     // stored secret that encrypted storage no longer gives back.
     return connection.configured
@@ -191,8 +224,9 @@ export function describeMcpConnectionAuth(
   if (signedIn) {
     return {
       ...PRESENTATIONS.oAuth,
-      description:
-        "PwrAgent holds OAuth credentials for this server, encrypted in this profile, and refreshes them itself.",
+      description: connection.oauthClient?.clientId
+        ? "PwrAgent holds OAuth credentials for this server using your configured OAuth client, encrypted in this profile, and refreshes them itself."
+        : "PwrAgent holds OAuth credentials for this server, encrypted in this profile, and refreshes them itself.",
     };
   }
   return {

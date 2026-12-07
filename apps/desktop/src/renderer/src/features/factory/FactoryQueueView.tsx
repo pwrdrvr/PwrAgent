@@ -1,0 +1,510 @@
+import { useRef, useState, type MutableRefObject } from "react";
+import type { FactoryQueueDecision } from "@pwragent/shared/factory-proof";
+import { BranchIcon, CheckIcon, ClockIcon, MergeIcon } from "../../icons";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { formatRelativeTime } from "../navigation/thread-time";
+import {
+  effectiveQueueRuntimeEntry,
+  type groupFactoryRailNeeds,
+  isTombstonePhase,
+  type FactoryQueueItem,
+  type FactoryQueuePartition,
+  type FactoryQueueReasonKind,
+  type FactoryQueueRuntimeEntry,
+} from "./factory-queue-model";
+
+type ReasonPillKind = FactoryQueueReasonKind | "ready" | "draft_ready";
+
+const REASON_LABELS: Record<ReasonPillKind, string> = {
+  cant_undo: "Can't undo",
+  blocked: "Blocked",
+  needs_review: "Needs review",
+  draft_ready: "Draft ready",
+  ready: "Ready",
+};
+
+const READY_REASON_LABELS: Record<NonNullable<FactoryQueueDecision["readyReason"]>, string> = {
+  github_approved: "Approved",
+  reviewed: "Reviewed",
+  low_risk: "Low-risk",
+};
+
+export function FactoryReasonPill({
+  reason,
+  readyReason,
+}: {
+  reason: ReasonPillKind;
+  readyReason?: FactoryQueueDecision["readyReason"];
+}) {
+  const label = reason === "ready" && readyReason
+    ? READY_REASON_LABELS[readyReason]
+    : REASON_LABELS[reason];
+  return (
+    <span className="factory-reason-pill" data-reason={reason}>
+      {label}
+    </span>
+  );
+}
+
+export function FactoryRepoPill({ label }: { label: string }) {
+  return <span className="factory-repo-pill" data-testid="factory-repo-pill">{label}</span>;
+}
+
+function QueueRailRow(props: {
+  item: FactoryQueueItem;
+  selected: boolean;
+  showRepo: boolean;
+  runtime?: FactoryQueueRuntimeEntry;
+  onSelect: (id: string, pointer: boolean) => void;
+  rowRef: (el: HTMLButtonElement | null) => void;
+}) {
+  const { item, selected, showRepo, runtime, onSelect, rowRef } = props;
+  const tomb = isTombstonePhase(runtime?.phase);
+  const pr = item.row.pr;
+  const local = item.localItem;
+  const updatedAt = local?.lastActivityAt ?? pr?.activity?.updatedAt ?? item.row.run?.updatedAt;
+  const ageText = updatedAt ? formatRelativeTime(updatedAt) : "";
+  const botAuthor = item.author ? item.author.replace(/\[bot\]$/i, "") : "bot";
+  const selectLabel = [
+    showRepo ? item.projectLabel : undefined,
+    pr ? `#${pr.number}` : local ? (local.branch || "local") : undefined,
+    item.row.title,
+    tomb ? (runtime?.tombLabel ?? "Done") : item.reasonLine,
+  ].filter(Boolean).join(" · ");
+
+  const localBadges = local?.badges ?? [];
+  const visibleLocalBadges = localBadges.slice(0, 2);
+  const hiddenLocalBadgeCount = Math.max(0, localBadges.length - visibleLocalBadges.length);
+  const localStageLabel = local
+    ? (local.disposition.pill || local.disposition.nextStep?.step.label || "Local")
+    : undefined;
+  const localDiffLabel = local && (local.git.dirtyAdditions > 0 || local.git.dirtyDeletions > 0)
+    ? `+${local.git.dirtyAdditions} −${local.git.dirtyDeletions}`
+    : undefined;
+  const ahead = local?.git.baseAheadCommitCount ?? 0;
+  const behind = local?.git.baseBehindCommitCount ?? 0;
+  const localCommitLabel = local && (ahead > 0 || behind > 0)
+    ? [
+      ahead > 0 ? `↑${ahead}` : "",
+      behind > 0 ? `↓${behind}` : "",
+    ].filter(Boolean).join(" ")
+    : undefined;
+
+  return (
+    <li
+      className="factory-rail-row"
+      data-selected={selected ? "true" : "false"}
+      data-tombstone={tomb ? "true" : "false"}
+      data-bot={item.isBot ? "true" : "false"}
+      data-local={local ? "true" : undefined}
+      data-testid="factory-queue-row"
+      data-item-id={item.id}
+    >
+      <button
+        ref={rowRef}
+        type="button"
+        className="factory-rail-row__select"
+        aria-pressed={selected}
+        aria-label={selectLabel}
+        onClick={() => onSelect(item.id, true)}
+      />
+      <div className="factory-rail-row__title-wrap">
+        {showRepo ? <FactoryRepoPill label={item.projectLabel} /> : null}
+        {pr ? (
+          <span className="factory-rail-row__num factory-mono">#{pr.number}</span>
+        ) : local ? (
+          <span className="factory-rail-row__branch-mark" title={local.branch || "Detached HEAD"}>
+            <BranchIcon size={12} />
+          </span>
+        ) : (
+          <span className="factory-spec-chip">spec</span>
+        )}
+        <span className="factory-rail-row__title">{item.row.title}</span>
+      </div>
+      <div className="factory-rail-row__line">
+        {tomb ? (
+          <span className="factory-rail-row__receipt">
+            {runtime?.phase === "merged" ? (
+              <MergeIcon size={12} />
+            ) : runtime?.phase === "snoozed" ? (
+              <ClockIcon size={12} />
+            ) : (
+              <CheckIcon size={12} />
+            )}
+            <span>{runtime?.tombLabel ?? "Done"}</span>
+          </span>
+        ) : local ? (
+          <>
+            <span
+              className="factory-reason-pill"
+              data-reason={item.section === "needs_you" ? (item.reasonKind ?? "needs_review") : "local_stage"}
+              data-local="true"
+            >
+              {localStageLabel}
+            </span>
+            {visibleLocalBadges.length === 0 ? (
+              <span className="factory-rail-row__reason">{item.reasonLine}</span>
+            ) : null}
+            {visibleLocalBadges.map((badge) => (
+              <span
+                key={`${badge.stepId}:${badge.label}`}
+                className="factory-step-badge"
+                data-stale={badge.stale ? "true" : "false"}
+                title={badge.stale ? `${badge.label} (stale — new commits since run)` : `${badge.label} (verified at HEAD)`}
+              >
+                {badge.stale ? "↻" : "✓"} {badge.label}
+              </span>
+            ))}
+            {hiddenLocalBadgeCount > 0 ? (
+              <span className="factory-step-badge factory-step-badge--more">+{hiddenLocalBadgeCount}</span>
+            ) : null}
+            {localDiffLabel ? (
+              <span className="factory-rail-row__git-stat factory-mono">{localDiffLabel}</span>
+            ) : null}
+            {localCommitLabel ? (
+              <span className="factory-rail-row__git-stat factory-mono">{localCommitLabel}</span>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <FactoryReasonPill
+              reason={item.row.pr?.draft
+                ? "draft_ready"
+                : item.section === "ready"
+                  ? "ready"
+                  : (item.reasonKind ?? "blocked")}
+              readyReason={item.section === "ready" ? item.decision.readyReason : undefined}
+            />
+            <span className="factory-rail-row__reason">{item.reasonLine}</span>
+          </>
+        )}
+        {item.isBot ? (
+          <span
+            className="factory-bot-pill tooltip-target"
+            data-tooltip={`Opened by ${botAuthor}`}
+          >
+            bot
+          </span>
+        ) : null}
+        {item.hostLabel ? (
+          <span className="factory-rail-host" data-live={item.live ? "true" : "false"}>
+            {item.hostLabel}
+          </span>
+        ) : null}
+        {ageText ? <span className="factory-rail-row__age">{ageText}</span> : null}
+      </div>
+    </li>
+  );
+}
+
+export interface FactoryQueueRailProps {
+  partition: FactoryQueuePartition;
+  showRepo: boolean;
+  selectedId?: string;
+  runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>;
+  hideBots?: boolean;
+  onToggleHideBots?: (hide: boolean) => void;
+  needsGroups: ReturnType<typeof groupFactoryRailNeeds>;
+  showQuiet: boolean;
+  onToggleQuiet: () => void;
+  failedProjects?: readonly { projectKey: string; label: string; error: string }[];
+  onRetryProject?: (projectKey: string) => void;
+  onSelect: (id: string, pointer: boolean) => void;
+  onMergeAll: () => void;
+  onJumpBoard: (subView: "kanban" | "timeline") => void;
+  onAdoptDraft?: (item: FactoryQueueItem) => void;
+  rowRefs: MutableRefObject<Record<string, HTMLButtonElement | null>>;
+}
+
+export function FactoryQueueRail(props: FactoryQueueRailProps) {
+  const {
+    partition,
+    showRepo,
+    selectedId,
+    runtime,
+    hideBots = false,
+    onToggleHideBots,
+    needsGroups: { visibleNeeds, quietNeeds, botNeedsCount },
+    showQuiet,
+    onToggleQuiet,
+    failedProjects,
+    onRetryProject,
+    onSelect,
+    onMergeAll,
+    onJumpBoard,
+    onAdoptDraft,
+    rowRefs,
+  } = props;
+
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  const draftsTriggerRef = useRef<HTMLButtonElement>(null);
+  const draftsPopoverRef = useRef<HTMLDivElement>(null);
+
+  useDismissableLayer({
+    open: draftsOpen,
+    surfaceRef: draftsPopoverRef,
+    triggerRef: draftsTriggerRef,
+    onDismiss: () => setDraftsOpen(false),
+  });
+
+  const { ready, needs, prePr, activeBackgroundCount, draftItems, draftCount } = partition;
+  const snoozeNow = Date.now();
+  const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
+  const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
+  const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
+  const waitingCount = readyOpenCount + needsOpenCount;
+  const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
+
+  return (
+    <section className="factory-rail" aria-label="Decision queue" data-testid="factory-queue-rail">
+      <div className="factory-rail__scroll">
+        {isEmpty ? (
+          <div className="factory-rail-empty" data-testid="factory-queue-empty">
+            <h3>Inbox zero</h3>
+            <p>
+              {activeBackgroundCount > 0
+                ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
+                : "Nothing needs your decision right now."}
+            </p>
+            <div className="factory-rail-empty__actions">
+              <button
+                type="button"
+                className="button button--secondary factory-btn--sm"
+                onClick={() => onJumpBoard("kanban")}
+              >
+                View Board
+              </button>
+              <button
+                type="button"
+                className="button button--ghost factory-btn--sm"
+                onClick={() => onJumpBoard("timeline")}
+              >
+                Timeline
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {ready.length > 0 ? (
+          <section aria-label="Ready to land">
+            <div className="factory-rail-section__head">
+              <span>Ready to land</span>
+              <span className="factory-rail-section__count">{readyOpenCount}</span>
+              {readyOpenCount >= 2 ? (
+                <button
+                  type="button"
+                  className="button button--primary factory-rail-merge-all"
+                  data-testid="factory-merge-all"
+                  onClick={onMergeAll}
+                >
+                  <MergeIcon size={12} />
+                  Merge all ready ({readyOpenCount})
+                </button>
+              ) : null}
+            </div>
+            <ul className="factory-rail-list">
+              {ready.map((item) => (
+                <QueueRailRow
+                  key={item.id}
+                  item={item}
+                  selected={item.id === selectedId}
+                  showRepo={showRepo}
+                  runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
+                  onSelect={onSelect}
+                  rowRef={(el) => { rowRefs.current[item.id] = el; }}
+                />
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
+        {needs.length > 0 ? (
+          <section aria-label="Needs you">
+            <div className="factory-rail-section__head">
+              <span>Needs you</span>
+              <span className="factory-rail-section__count">{needsOpenCount}</span>
+              {botNeedsCount > 0 && onToggleHideBots ? (
+                <label className="factory-rail-bot-filter" data-testid="factory-hide-bots">
+                  <input
+                    type="checkbox"
+                    checked={hideBots}
+                    onChange={(event) => onToggleHideBots(event.target.checked)}
+                  />
+                  <span>Hide bots ({botNeedsCount})</span>
+                </label>
+              ) : null}
+            </div>
+            {visibleNeeds.length > 0 ? (
+              <ul className="factory-rail-list">
+                {visibleNeeds.map((item) => (
+                  <QueueRailRow
+                    key={item.id}
+                    item={item}
+                    selected={item.id === selectedId}
+                    showRepo={showRepo}
+                    runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
+                    onSelect={onSelect}
+                    rowRef={(el) => { rowRefs.current[item.id] = el; }}
+                  />
+                ))}
+              </ul>
+            ) : hideBots && botNeedsCount > 0 ? (
+              <div className="factory-rail-note">
+                Only bot pull requests are waiting ({botNeedsCount} hidden).
+              </div>
+            ) : null}
+            {quietNeeds.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  className="factory-quiet-toggle"
+                  data-testid="factory-quiet-toggle"
+                  aria-expanded={showQuiet}
+                  onClick={onToggleQuiet}
+                >
+                  {showQuiet ? "▾" : "▸"} Quiet 10d+ · {quietNeeds.length} with no activity
+                </button>
+                {showQuiet ? (
+                  <ul className="factory-rail-list">
+                    {quietNeeds.map((item) => (
+                      <QueueRailRow
+                        key={item.id}
+                        item={item}
+                        selected={item.id === selectedId}
+                        showRepo={showRepo}
+                        runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
+                        onSelect={onSelect}
+                        rowRef={(el) => { rowRefs.current[item.id] = el; }}
+                      />
+                    ))}
+                  </ul>
+                ) : null}
+              </>
+            ) : null}
+          </section>
+        ) : null}
+
+        {prePr.length > 0 ? (
+          <section aria-label="Pre-PR · local" data-testid="factory-prepr-section">
+            <div className="factory-rail-section__head">
+              <span>Pre-PR · local</span>
+              <span className="factory-rail-section__count">{prePrOpenCount}</span>
+            </div>
+            <ul className="factory-rail-list">
+              {prePr.map((item) => (
+                <QueueRailRow
+                  key={item.id}
+                  item={item}
+                  selected={item.id === selectedId}
+                  showRepo={showRepo}
+                  runtime={effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)}
+                  onSelect={onSelect}
+                  rowRef={(el) => { rowRefs.current[item.id] = el; }}
+                />
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
+        {failedProjects && failedProjects.length > 0 ? (
+          <div className="factory-rail-errors" role="status">
+            {failedProjects.map((entry) => (
+              <div key={entry.projectKey} className="factory-rail-error-row">
+                <span>{entry.label}: could not read</span>
+                {onRetryProject ? (
+                  <button
+                    type="button"
+                    className="factory-rail-error-retry"
+                    onClick={() => onRetryProject(entry.projectKey)}
+                  >
+                    Retry
+                  </button>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="factory-pacing" data-testid="factory-pacing">
+        <strong className="factory-num">{waitingCount}</strong>
+        <span>waiting on you ·</span>
+        {prePrOpenCount > 0 ? (
+          <>
+            <button type="button" onClick={() => onJumpBoard("kanban")}>
+              {prePrOpenCount} local
+            </button>
+            <span>·</span>
+          </>
+        ) : null}
+        <button type="button" onClick={() => onJumpBoard("timeline")}>
+          {activeBackgroundCount} {prePrOpenCount > 0 ? "in background" : "active in background"}
+        </button>
+        {draftCount > 0 ? (
+          <>
+            <span>·</span>
+            <button
+              ref={draftsTriggerRef}
+              type="button"
+              data-testid="factory-drafts"
+              aria-haspopup="dialog"
+              aria-expanded={draftsOpen}
+              onClick={() => setDraftsOpen((open) => !open)}
+            >
+              Drafts ({draftCount})
+            </button>
+          </>
+        ) : null}
+      </div>
+
+      {draftsOpen && draftItems.length > 0 ? (
+        <div
+          ref={draftsPopoverRef}
+          className="factory-drafts-pop"
+          role="dialog"
+          aria-label="Draft pull requests"
+          data-testid="factory-drafts-popover"
+        >
+          <div className="factory-drafts-pop__head">
+            <span>Drafts with no active thread</span>
+            <span className="factory-num">{draftItems.length}</span>
+          </div>
+          <ul className="factory-drafts-pop__list">
+            {draftItems.map((draft) => {
+              const pr = draft.row.pr;
+              const age = draft.sortTimestamp ? formatRelativeTime(draft.sortTimestamp) : undefined;
+              return (
+                <li key={draft.id} className="factory-drafts-pop__row">
+                  <div className="factory-drafts-pop__main">
+                    <div className="factory-drafts-pop__title">
+                      {pr ? <span className="factory-mono factory-drafts-pop__num">#{pr.number}</span> : null}
+                      <span>{draft.row.title}</span>
+                    </div>
+                    <div className="factory-drafts-pop__meta">
+                      Draft · {draft.hasOwningThread ? "thread idle" : "no thread"}
+                      {age ? ` · last push ${age}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="button button--secondary factory-btn--sm"
+                    onClick={() => {
+                      setDraftsOpen(false);
+                      if (onAdoptDraft) onAdoptDraft(draft);
+                      else onJumpBoard("kanban");
+                    }}
+                  >
+                    Adopt
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="factory-drafts-pop__foot">
+            A draft enters Needs you only when its thread finished in the last 48h.
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}

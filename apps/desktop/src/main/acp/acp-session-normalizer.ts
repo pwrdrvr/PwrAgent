@@ -1,3 +1,4 @@
+import { isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { createHash } from "node:crypto";
 import type { AcpSessionNormalizer } from "@pwrdrvr/agent-acp";
 import {
@@ -129,6 +130,7 @@ export function acpReplayPromptTextDigest(text: string): string {
 }
 
 export type AcpSessionReplayNormalizerOptions = ReadAcpFileEditOptions & {
+  grok?: boolean;
   replayKit?: AcpReplayKit;
   surfaceThoughtsAsMessages?: boolean;
   /** Scope provider message IDs after a handoff, keeping the original segment's IDs intact. */
@@ -159,6 +161,7 @@ export function acpSessionReplayNormalizerOptions(
   return {
     wholeFileDiffContent: acpDiffContentIsWholeFile(backendId),
     antigravity: backendId === "acp:antigravity",
+    grok: backendId === "acp:grok",
     ...(cwd ? { cwd } : {}),
   };
 }
@@ -239,6 +242,9 @@ export function isGrokTransientUpdateKind(kind: string | undefined): boolean {
     kind === "tool_call_delta_chunk"
     || kind === "pending_interaction"
     || kind === "interaction_resolved"
+    // Folder trust reloads workspace configuration even while the thread is idle.
+    || kind === "hooks_changed"
+    || kind === "plugins_changed"
     // Grok publishes this after its canonical `turn_completed` update as
     // session metadata. It is not a second lifecycle event or transcript item.
     || kind === "last_turn_summary"
@@ -676,7 +682,7 @@ export class AcpSessionReplayNormalizer {
   private readonly messageIndexes = new Map<string, number>();
   private readonly entryIndexes = new Map<string, number>();
   private readonly typedEntryIndexes = new Map<string, number>();
-  private readonly turnEntryIndexes = new Map<string, number[]>();
+  private readonly turnEntryIndexes = new Map<string, Set<number>>();
   private lastUserMessageIndex?: number;
   private lastAssistantMessageIndex?: number;
   private status: AppServerThreadStatus = "idle";
@@ -690,6 +696,7 @@ export class AcpSessionReplayNormalizer {
   private currentResponseReasoningId?: string;
   private activeReasoningChunkBoundary = false;
   private activeStreamStartMs?: number;
+  private lastVendorTaskActivity?: AppServerThreadActivityEntry;
   private lastAppliedReasoningDelta?: AcpSessionReasoningDelta;
   private assistantMessageSequence = 0;
   private reasoningSequence = 0;
@@ -962,6 +969,24 @@ export class AcpSessionReplayNormalizer {
     }
   }
 
+  private beginTurn(turnId: string, createdAt: number): void {
+    this.settleOpenRetry("completed");
+    this.settleOpenCompaction("cancelled");
+    this.removeCurrentAgentWaitingActivity();
+    this.endActiveModelResponse(createdAt);
+    this.currentTurnId = turnId;
+    this.currentTurnStartedAt = createdAt;
+    this.assistantMessageSequence = 0;
+    this.reasoningSequence = 0;
+    this.knownToolCallIds.clear();
+    // A call's identity matters only while its updates arrive. Keeping every
+    // call's for the whole session would grow without bound.
+    this.providerTools.clear();
+    this.fileReads.clear();
+    this.invokeSubAgents.clear();
+    this.status = "active";
+  }
+
   recordUserPrompt(params: {
     sessionId: string;
     prompt: string;
@@ -973,20 +998,7 @@ export class AcpSessionReplayNormalizer {
     const createdAt = params.receivedAt ?? Date.now();
     const id = `user:${params.turnId}`;
     const normalizedPrompt = normalizeUserPrompt(params.prompt, params.parts);
-    this.settleOpenRetry("completed");
-    this.settleOpenCompaction("cancelled");
-    this.removeCurrentAgentWaitingActivity();
-    this.endActiveModelResponse(createdAt);
-    this.currentTurnId = params.turnId;
-    this.currentTurnStartedAt = createdAt;
-    this.assistantMessageSequence = 0;
-    this.reasoningSequence = 0;
-    this.knownToolCallIds.clear();
-    // A call's identity matters only while its updates arrive. Keeping every
-    // call's for the whole session would grow without bound.
-    this.providerTools.clear();
-    this.fileReads.clear();
-    this.invokeSubAgents.clear();
+    this.beginTurn(params.turnId, createdAt);
     this.upsertMessage({
       id,
       role: "user",
@@ -997,7 +1009,6 @@ export class AcpSessionReplayNormalizer {
     if (params.waitingForAgent) {
       this.upsertAgentWaitingActivity(params.turnId, createdAt);
     }
-    this.status = "active";
     return this.replay();
   }
 
@@ -1169,6 +1180,7 @@ export class AcpSessionReplayNormalizer {
   }
 
   apply(update: AcpSessionUpdate): AppServerThreadReplay {
+    this.lastVendorTaskActivity = undefined;
     this.lastAppliedReasoningDelta = undefined;
     const kind = readKind(update.update);
     if (this.providerPromptReplay?.pendingText && kind !== "user_message_chunk" && !isAcpSessionMetadataUpdateKind(kind)
@@ -1181,6 +1193,20 @@ export class AcpSessionReplayNormalizer {
       ?? (kind === "user_message_chunk" ? undefined : this.providerPromptReplay?.localPromptAt)
       ?? update.receivedAt
       ?? Date.now();
+    if (this.options.grok) {
+      const meta = asRecord(update.update._meta);
+      if (kind === "user_message_chunk" && meta?.syntheticPrompt === true && meta.hideFromScrollback === true) {
+        return this.replay();
+      }
+      // Live queue snapshots aren't replayed. Grok retains the same prompt
+      // identity on historical assistant chunks, including folded messages.
+      const id = kind === "turn_started" ? update.update.turnId : meta?.promptId;
+      if (isGrokWakePrompt(id) && id !== this.currentTurnId
+        && (kind === "turn_started" || kind === "agent_message_chunk" || kind === "agent_thought_chunk"
+          || kind === "tool_call" || kind === "tool_call_update")) {
+        this.beginTurn(id, createdAt);
+      }
+    }
     if (this.openRetry && isAcpModelProgressUpdate(kind, update.update)) {
       // Any output after a retry means the model answered.
       this.settleOpenRetry("completed");
@@ -1316,7 +1342,6 @@ export class AcpSessionReplayNormalizer {
       this.removeCurrentAgentWaitingActivity();
       this.upsertNoticeActivity(update, createdAt);
     } else if (isGrokVendorTaskUpdate(update.update)) {
-      this.removeCurrentAgentWaitingActivity();
       this.upsertVendorTaskActivity(update, createdAt);
     } else if (kind === "state_update") {
       this.applyV2StateUpdate(update, createdAt);
@@ -1341,10 +1366,16 @@ export class AcpSessionReplayNormalizer {
       // session/prompt request resolves. The client defers the live idle
       // transition until prompt resolution so queued work cannot overlap.
       if (!update.deferTurnCompletion) {
+        const reason = update.update.stopReason ?? update.update.stop_reason;
+        const promptId = update.update.prompt_id;
+        if (this.options.grok && isGrokWakePrompt(promptId) && isGrokWakeFailure(reason)) {
+          return this.recordTurnFailed({ sessionId: update.sessionId, turnId: promptId,
+            receivedAt: createdAt, error: `Grok native turn ended with ${reason}` });
+        }
         this.recordTurnFinished(
           undefined,
           createdAt,
-          update.update.stopReason === "cancelled" ? "interrupted" : "completed",
+          reason === "cancelled" ? "interrupted" : "completed",
         );
       }
     } else if (readAcpTopicTitle(update.update)) {
@@ -2296,8 +2327,7 @@ export class AcpSessionReplayNormalizer {
     if (activeAssistantIndex !== undefined) {
       // A mid-response thought that begins after assistant text already opened
       // belongs to that same response without splitting or trailing the answer.
-      this.entries.splice(activeAssistantIndex, 0, created);
-      this.rebuildEntryIndexes();
+      this.insertEntry(activeAssistantIndex, created);
     } else {
       this.appendEntry(created);
     }
@@ -2326,6 +2356,12 @@ export class AcpSessionReplayNormalizer {
     const delta = this.lastAppliedReasoningDelta;
     this.lastAppliedReasoningDelta = undefined;
     return delta;
+  }
+
+  consumeVendorTaskActivity(): AppServerThreadActivityEntry | undefined {
+    const activity = this.lastVendorTaskActivity;
+    this.lastVendorTaskActivity = undefined;
+    return activity;
   }
 
   /** Read a message entry by its replay id so live completions match replay. */
@@ -2583,9 +2619,7 @@ export class AcpSessionReplayNormalizer {
       this.entryIndexes.delete(id);
       this.typedEntryIndexes.delete(`${entry.type}:${id}`);
       const turnIndexes = entry.turn?.id ? this.turnEntryIndexes.get(entry.turn.id) : undefined;
-      if (turnIndexes && turnIndexes[turnIndexes.length - 1] === index) {
-        turnIndexes.pop();
-      }
+      turnIndexes?.delete(index);
       return;
     }
     this.entries = this.entries.filter((candidate) => candidate.id !== id);
@@ -2793,26 +2827,33 @@ export class AcpSessionReplayNormalizer {
     const id = `acp-task:${update.sessionId}:${task.taskId}`;
     const index = this.typedEntryIndexes.get(`activity:${id}`);
     const existing = index === undefined ? undefined : this.entries[index];
-    const hasDistinctDetail = Boolean(
-      task.detail && task.detail.trim() && task.detail.trim() !== task.title.trim(),
-    );
-    this.upsertEntry({
+    if (existing?.type === "activity" && existing.status !== "in_progress") return;
+    const activity: AppServerThreadActivityEntry = {
       type: "activity",
       id,
       createdAt: existing?.createdAt ?? createdAt,
       summary: task.title,
       status: task.status,
-      details: hasDistinctDetail
-        ? [
-            {
-              id: `${id}:detail`,
-              kind: "command",
-              label: task.detail!,
-              status: task.status,
-            },
-          ]
-        : [],
-    });
+      details: [{
+        id,
+        kind: "command",
+        label: task.command ?? task.detail ?? task.title,
+        status: task.status,
+        ...(task.command ? { command: {
+          displayCommand: task.command, cwd: task.cwd, output: task.detail, exitCode: task.exitCode,
+        } } : {}),
+      }],
+    };
+    if (existing?.type === "activity" && index !== undefined) {
+      if (existing.status === activity.status && existing.summary === activity.summary
+        && existing.details[0]?.label === activity.details[0]?.label) return;
+      // The command can finish while another turn owns the foreground.
+      this.lastVendorTaskActivity = { ...activity, turn: existing.turn };
+      this.entries[index] = this.lastVendorTaskActivity;
+    } else {
+      this.lastVendorTaskActivity = task.status === "in_progress" ? this.withCurrentTurn(activity) : activity;
+      this.appendEntry(this.lastVendorTaskActivity);
+    }
   }
 
   private applyV2StateUpdate(update: AcpSessionUpdate, createdAt: number): void {
@@ -3180,18 +3221,33 @@ export class AcpSessionReplayNormalizer {
     this.entries[index] = entryWithTurn;
     if (previousType !== entryWithTurn.type) {
       this.rebuildEntryIndexes();
-    } else if (entryWithTurn.turn?.id && entryWithTurn.turn.id !== previousTurnId) {
-      this.indexTurnEntry(entryWithTurn.turn.id, index);
+    } else if (entryWithTurn.turn?.id !== previousTurnId) {
+      if (previousTurnId) this.turnEntryIndexes.get(previousTurnId)?.delete(index);
+      if (entryWithTurn.turn?.id) this.indexTurnEntry(entryWithTurn.turn.id, index);
     }
   }
 
   private indexTurnEntry(turnId: string, index: number): void {
     const turnIndexes = this.turnEntryIndexes.get(turnId);
     if (turnIndexes) {
-      turnIndexes.push(index);
+      turnIndexes.add(index);
     } else {
-      this.turnEntryIndexes.set(turnId, [index]);
+      this.turnEntryIndexes.set(turnId, new Set([index]));
     }
+  }
+
+  private insertEntry(index: number, entry: AppServerThreadEntry): void {
+    // Keep first matches in the unchanged prefix. Re-index only the inserted
+    // row and those displaced by the splice, in their new transcript order.
+    for (let i = index; i < this.entries.length; i++) {
+      const displaced = this.entries[i]!;
+      if (this.entryIndexes.get(displaced.id) === i) this.entryIndexes.delete(displaced.id);
+      const key = `${displaced.type}:${displaced.id}`;
+      if (this.typedEntryIndexes.get(key) === i) this.typedEntryIndexes.delete(key);
+      if (displaced.turn) this.turnEntryIndexes.get(displaced.turn.id)?.delete(i);
+    }
+    this.entries.splice(index, 0, entry);
+    for (let i = index; i < this.entries.length; i++) this.indexEntry(this.entries[i]!, i);
   }
 
   private appendEntry(entry: AppServerThreadEntry): void {
@@ -3348,7 +3404,7 @@ export class AcpSessionReplayNormalizer {
     completedAt: number,
   ): void {
     const indexes = this.turnEntryIndexes.get(turnId);
-    if (!indexes || indexes.length === 0) {
+    if (!indexes || indexes.size === 0) {
       return;
     }
     for (const index of indexes) {

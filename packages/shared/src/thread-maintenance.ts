@@ -189,6 +189,23 @@ export type ThreadMaintenanceScanStep = Exclude<ThreadMaintenanceStep, "expired"
 
 export const THREAD_MAINTENANCE_SCAN_STEPS: readonly ThreadMaintenanceScanStep[] = ["threads", "hibernate", "checkouts"];
 
+/** Items a maintenance run works on at once: the rows its status keeps. */
+export const THREAD_MAINTENANCE_RUN_CONCURRENCY = 4;
+
+/** One item a scan is checking now, and what that item alone is doing. */
+export type ThreadMaintenanceScanLane = {
+  /** Its row, from 0; held from the item's start to its end. */
+  slot: number;
+  /** A thread title or a checkout path. */
+  name: string;
+  /** When the item started, in epoch milliseconds. */
+  startedAt: number;
+  /** What this item is doing now, e.g. "Finding Cargo build profiles". */
+  detail?: string;
+  /** The folder this item is reading now. */
+  root?: string;
+};
+
 /** Where a scan is, for the dialog's live status. Sent to the window that
  * asked for the scan; never stored. */
 export type ThreadMaintenanceScanProgress = {
@@ -203,6 +220,10 @@ export type ThreadMaintenanceScanProgress = {
   total: number;
   /** What is being checked now: thread titles, or checkout paths. */
   inFlight: string[];
+  /** How many items the step checks at once: the rows its status keeps. */
+  laneCount?: number;
+  /** Each item in flight, in the lane it holds until it ends. */
+  lanes?: ThreadMaintenanceScanLane[];
   /** What the step is doing now, in words, e.g. "Listing worktrees". */
   detail?: string;
   /** Items found so far while the stage is "listing". */

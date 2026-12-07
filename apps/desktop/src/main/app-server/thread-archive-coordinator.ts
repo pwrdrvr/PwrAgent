@@ -320,6 +320,10 @@ export class ThreadArchiveCoordinator {
     return this.archiveCleanupReads.generation(backend);
   }
 
+  invalidateNonCodexArchiveCleanupReads(): void {
+    this.archiveCleanupReads.invalidateExcept("codex");
+  }
+
   /** A turn start refuses a thread whose workspace an archive owns. */
   assertArchiveWorkspaceUsable(key: string): void {
     this.archiveWorkspaceOwnership.assertUsable(key);
@@ -373,7 +377,12 @@ export class ThreadArchiveCoordinator {
   private readonly observedActiveThreadWorkspaces = new Map<string, {
     projectKey: string;
     linkedWorktrees: Set<string>;
+    enriched: boolean;
   }>();
+
+  /** Thread-info observation sequence at which an identity was archived or deleted.
+   * Active listings reserved before this sequence are stale for that identity. */
+  private readonly archivedObservationSequences = new Map<string, number>();
 
   private readonly archiveWorktreeRemovalAdmissions = new Set<ArchiveWorktreeRemovalAdmission>();
 
@@ -1190,6 +1199,7 @@ export class ThreadArchiveCoordinator {
             worktreePath: target.worktreePath,
             repositoryPath: target.repositoryPath,
             capSnapshotBytes: policy.maxSnapshotMb * 1024 * 1024,
+            deferIgnoredDependencies: Boolean(options.context),
             onStage: options.onStage,
             beforeRemove: async () => {
               options.onStage?.("checking");
@@ -1669,6 +1679,12 @@ export class ThreadArchiveCoordinator {
       activePrWatches: watches,
       mergeHeld: this.readMergeHeldThreadKeys().has(buildThreadIdentityKey(backend, threadId)),
     };
+    if (options.deferOwnership && !refreshed.managedWorktreePath && candidate.managedWorktreePath) {
+      const worktreePath = primaryThreadWorktree(resolved)?.worktreePath;
+      if (worktreePath && path.resolve(worktreePath) === path.resolve(candidate.managedWorktreePath)) {
+        refreshed.managedWorktreePath = candidate.managedWorktreePath;
+      }
+    }
     if (!options.deferOwnership && !refreshed.managedWorktreePath && primaryThreadWorktree(resolved)?.worktreeOwnership === "external") {
       const all = await this.readAutoArchiveCandidates();
       refreshed.managedWorktreePath = await this.managedMaintenanceCheckout(resolved, this.maintenanceOwnershipInventory(all, refreshed));
@@ -2127,7 +2143,7 @@ export class ThreadArchiveCoordinator {
     });
   }
 
-  private async withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {
+  async withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {
     const release = this.archiveCleanupQueue.retainBatch();
     try { return await work(); }
     finally {
@@ -2833,7 +2849,11 @@ export class ThreadArchiveCoordinator {
     }
     this.activeObservationsByBackend.set(params.backend, active);
     if (addedActiveThread || missingThreadIds.size > 0) {
-      this.invalidateArchiveCleanupReads(params.backend, undefined, false);
+      this.archiveCleanupReads.invalidate(params.backend);
+      if (params.backend === "codex") {
+        this.context.providers.codex.invalidateThreadListings?.(undefined,
+          params.completeInventory && missingThreadIds.size === 0 ? { activeThreadIds: active.keys() } : "all");
+      }
     }
     if (!params.completeInventory) return;
     const store = this.resolveMessagingArchiveCleanupStore();
@@ -3417,8 +3437,8 @@ export class ThreadArchiveCoordinator {
     return this.readThreadArchivePolicy();
   }
 
-  refreshArchiveCandidate(candidate: ThreadArchiveCandidate): Promise<ThreadArchiveCandidate> {
-    return this.refreshAutoArchiveCandidate(candidate);
+  refreshArchiveCandidate(candidate: ThreadArchiveCandidate, options?: { deferOwnership?: boolean }): Promise<ThreadArchiveCandidate> {
+    return this.refreshAutoArchiveCandidate(candidate, options);
   }
 
   isArchiveCandidateBusy(candidate: ThreadArchiveCandidate): boolean {
@@ -3517,23 +3537,46 @@ export class ThreadArchiveCoordinator {
             error: error instanceof Error ? error.message : String(error) });
         }
       };
+      const identityOnlyRead = Boolean(options.dryRun || options.select);
       inventory = await this.cleanupInventory.readPacedArchiveCleanupInventory({
         backend: "codex", threadId: "", context,
-        ...(options.dryRun ? { identityOnly: true } : {}),
+        ...(identityOnlyRead ? { identityOnly: true } : {}),
         onDiscoveryProgress: options.onDiscoveryProgress,
       });
-      if (options.dryRun) {
+      const selectedCanonical = options.select && !options.select.emptyFolders
+        ? new Set(await Promise.all([...options.select.worktreePaths].map(async (value) =>
+          await canonical(value).catch(() => normalizeWorktreePathForComparison(value)))))
+        : undefined;
+      const matchesSelectedCanonical = async (value: string | undefined): Promise<boolean> => {
+        if (!selectedCanonical || !value) return !selectedCanonical;
+        const resolved = await canonical(value).catch(() => normalizeWorktreePathForComparison(value));
+        if (selectedCanonical.has(resolved)) return true;
+        for (const target of selectedCanonical) {
+          if (resolved.startsWith(`${target}${path.sep}`) || target.startsWith(`${resolved}${path.sep}`)) return true;
+        }
+        return false;
+      };
+      if (identityOnlyRead) {
         // Identity pages are read at the provider's maximum page size with
         // no per-row Git subprocess. Resolve cwd metadata once per checkout
         // in bounded slices instead of serially enriching thousands of rows.
+        // When removing a reviewed subset (without empty-folder pruning), only
+        // rows near the selected paths need preliminary Git metadata here;
+        // every removal still takes fresh fleet admission before Git dispatch.
         const observations = new Map<string, Promise<LinkedDirectorySummary | undefined>>();
         let found = 0;
         for (const rows of [inventory.activeThreads, inventory.archivedThreads]) {
           for (let offset = 0; offset < rows.length; offset += ARCHIVE_CLEANUP_SLICE_SIZE) {
             await checkpoint();
             options.onDiscoveryProgress?.({ detail: "Resolving checkout ownership from Git metadata", found });
-            const resolved = await Promise.all(rows.slice(offset, offset + ARCHIVE_CLEANUP_SLICE_SIZE).map(async (thread) =>
-              await this.maintenanceThreadWorkspace(thread, inventory.overlaysByThreadKey?.get(buildThreadIdentityKey(thread.source, thread.id)), observations)));
+            const resolved = await Promise.all(rows.slice(offset, offset + ARCHIVE_CLEANUP_SLICE_SIZE).map(async (thread) => {
+              const overlay = inventory.overlaysByThreadKey?.get(buildThreadIdentityKey(thread.source, thread.id));
+              if (selectedCanonical) {
+                const cwd = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories ?? []);
+                if (!await matchesSelectedCanonical(cwd)) return thread;
+              }
+              return await this.maintenanceThreadWorkspace(thread, overlay, observations);
+            }));
             rows.splice(offset, resolved.length, ...resolved);
             found += resolved.length;
           }
@@ -3562,7 +3605,9 @@ export class ThreadArchiveCoordinator {
         }
       }
       report.discoveredWorktrees = ownersByPath.size;
-      const owners = [...ownersByPath];
+      const owners = selectedCanonical
+        ? [...ownersByPath].filter(([canonicalKey]) => selectedCanonical.has(canonicalKey))
+        : [...ownersByPath];
       const summary = report;
       const containerInspections = new Map<string, Promise<WorktreeContainerCleanup | undefined>>();
       let activeChecks = 0, checked = 0, foundCandidates = 0;
@@ -3682,71 +3727,71 @@ export class ThreadArchiveCoordinator {
     const total = report.candidates.length + report.emptyContainerCandidates.length;
     options.onProgress?.(0, total, report);
     let completed = 0;
-    await runMaintenanceItems(report.candidates, async (candidate) => {
-      assertCurrent();
-      if (options.stopped?.()) {
-        report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false, skippedReason: "Stopped before removing" });
-        options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: "Stopped before removing" });
-        options.onProgress?.(++completed, total, report);
-        return;
-      }
-      const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
-      const expectedOwner = options.select?.expectedOwners?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
-      const candidateOwners = ownerKeysByPath.get(canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath)) ?? "");
-      if (expectedOwner !== undefined && !candidateOwners?.has(expectedOwner)) {
-        report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
-          worktreeState: "present", skippedReason: ARCHIVED_OWNER_CHANGED_REASON });
-        options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: ARCHIVED_OWNER_CHANGED_REASON });
-        options.onProgress?.(++completed, total, report);
-        return;
-      }
-      options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "waiting" });
-      const completion = this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
-        options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "checking" });
-        // This complete inventory is preliminary only. archiveThreadWorktrees
-        // still performs a fresh authoritative ownership scan before removal.
-        const candidateKey = canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath))!;
-        const owner = ownersByPath.get(candidateKey)!.thread;
-        const thread = { ...owner, linkedDirectories: owner.linkedDirectories.filter((directory) => {
-          const worktreePath = linkedDirectoryWorktreePath(directory);
-          return worktreePath !== undefined && canonicalKeys.get(normalizeWorktreePathForComparison(worktreePath)) === candidateKey;
-        }) };
-        if (thread.linkedDirectories.length === 0) throw new Error("Archived thread no longer owns the repair candidate; the worktree was kept.");
-        // The operator reviewed this checkout's size. The approval is passed
-        // with this one removal, never stored on the thread: another checkout
-        // of the same thread may be removed concurrently.
-        const snapshotLimit = options.select?.snapshotLimits?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
-        const approvedLockReason = options.select?.lockApprovals?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
-        return {
-          backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
-          cleanup: await this.archiveThreadWorktrees({
-            ...inventory, backend: candidate.backend, thread, context,
-            ...(snapshotLimit !== undefined ? { snapshotLimitBytes: snapshotLimit } : {}),
-            ...(approvedLockReason !== undefined ? { approvedLockReason } : {}),
-            onStage: (stage) => options.onItem?.({ path: candidate.worktreePath, status: "running", stage }),
-          }),
-        };
-      });
-      try {
-        const result = await this.observeArchiveCleanupCompletion(completion, {
-          backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
-        });
-        report.cleanup.push(...result.cleanup);
-        for (const item of result.cleanup) {
-          if (!item.worktreePath) continue;
-          options.onItem?.({ path: item.worktreePath, status: item.removedWorktree ? "done" : item.error ? "failed" : "kept",
-            reason: item.error ? "Removal failed" : item.skippedReason, detail: item.error,
-            ...(item.kept ? { lockReason: item.kept.lockReason } : {}) });
-        }
-      } catch (error) {
+    await this.withArchiveCleanupBatch(async () => {
+      await runMaintenanceItems(report.candidates, async (candidate) => {
         assertCurrent();
-        report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
-          error: error instanceof Error ? error.message : String(error) });
-        options.onItem?.({ path: candidate.worktreePath, status: "failed", reason: "Removal failed", detail: error instanceof Error ? error.message : String(error) });
-      }
-      options.onProgress?.(++completed, total, report);
-    });
-    if (report.emptyContainerCandidates.length) await this.withArchiveCleanupBatch(async () => {
+        if (options.stopped?.()) {
+          report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false, skippedReason: "Stopped before removing" });
+          options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: "Stopped before removing" });
+          options.onProgress?.(++completed, total, report);
+          return;
+        }
+        const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
+        const expectedOwner = options.select?.expectedOwners?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
+        const candidateOwners = ownerKeysByPath.get(canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath)) ?? "");
+        if (expectedOwner !== undefined && !candidateOwners?.has(expectedOwner)) {
+          report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
+            worktreeState: "present", skippedReason: ARCHIVED_OWNER_CHANGED_REASON });
+          options.onItem?.({ path: candidate.worktreePath, status: "kept", reason: ARCHIVED_OWNER_CHANGED_REASON });
+          options.onProgress?.(++completed, total, report);
+          return;
+        }
+        options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "waiting" });
+        const completion = this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
+          options.onItem?.({ path: candidate.worktreePath, status: "running", stage: "checking" });
+          // This complete inventory is preliminary only. archiveThreadWorktrees
+          // still performs a fresh authoritative ownership scan before removal.
+          const candidateKey = canonicalKeys.get(normalizeWorktreePathForComparison(candidate.worktreePath))!;
+          const owner = ownersByPath.get(candidateKey)!.thread;
+          const thread = { ...owner, linkedDirectories: owner.linkedDirectories.filter((directory) => {
+            const worktreePath = linkedDirectoryWorktreePath(directory);
+            return worktreePath !== undefined && canonicalKeys.get(normalizeWorktreePathForComparison(worktreePath)) === candidateKey;
+          }) };
+          if (thread.linkedDirectories.length === 0) throw new Error("Archived thread no longer owns the repair candidate; the worktree was kept.");
+          // The operator reviewed this checkout's size. The approval is passed
+          // with this one removal, never stored on the thread: another checkout
+          // of the same thread may be removed concurrently.
+          const snapshotLimit = options.select?.snapshotLimits?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
+          const approvedLockReason = options.select?.lockApprovals?.get(normalizeWorktreePathForComparison(candidate.worktreePath));
+          return {
+            backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
+            cleanup: await this.archiveThreadWorktrees({
+              ...inventory, backend: candidate.backend, thread, context,
+              ...(snapshotLimit !== undefined ? { snapshotLimitBytes: snapshotLimit } : {}),
+              ...(approvedLockReason !== undefined ? { approvedLockReason } : {}),
+              onStage: (stage) => options.onItem?.({ path: candidate.worktreePath, status: "running", stage }),
+            }),
+          };
+        });
+        try {
+          const result = await this.observeArchiveCleanupCompletion(completion, {
+            backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(),
+          });
+          report.cleanup.push(...result.cleanup);
+          for (const item of result.cleanup) {
+            if (!item.worktreePath) continue;
+            options.onItem?.({ path: item.worktreePath, status: item.removedWorktree ? "done" : item.error ? "failed" : "kept",
+              reason: item.error ? "Removal failed" : item.skippedReason, detail: item.error,
+              ...(item.kept ? { lockReason: item.kept.lockReason } : {}) });
+          }
+        } catch (error) {
+          assertCurrent();
+          report.cleanup.push({ worktreePath: candidate.worktreePath, removedWorktree: false, deletedBranch: false,
+            error: error instanceof Error ? error.message : String(error) });
+          options.onItem?.({ path: candidate.worktreePath, status: "failed", reason: "Removal failed", detail: error instanceof Error ? error.message : String(error) });
+        }
+        options.onProgress?.(++completed, total, report);
+      });
       for (const candidate of report.emptyContainerCandidates) {
         assertCurrent();
         if (options.stopped?.()) break;
@@ -4842,39 +4887,102 @@ export class ThreadArchiveCoordinator {
     return this.archiveCleanupQueue.whenCheckpointPending();
   }
 
-  observeActiveThreadWorkspace(thread: AppServerThreadSummary, enriched: boolean): void {
+  isActiveObservationStale(
+    identity: { backend: AppServerBackendKind; threadId: string },
+    observationSequence: number | undefined,
+  ): boolean {
+    if (observationSequence === undefined) return false;
+    const archivedSequence = this.archivedObservationSequences.get(
+      buildThreadIdentityKey(identity.backend, identity.threadId),
+    );
+    return archivedSequence !== undefined && observationSequence < archivedSequence;
+  }
+
+  observeActiveThreadWorkspace(
+    thread: AppServerThreadSummary,
+    enriched: boolean,
+    observationSequence?: number,
+  ): void {
+    if (this.isActiveObservationStale({ backend: thread.source, threadId: thread.id }, observationSequence)) {
+      return;
+    }
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const previous = this.observedActiveThreadWorkspaces.get(key);
     const projectKey = thread.projectKey ? normalizeWorktreePathForComparison(thread.projectKey) : "";
-    // Unenriched rows can omit linked directories. Keep the last observed
-    // ownership evidence in that case so display refreshes do not look like
-    // workspace changes. An enriched row or explicit directories replaces it.
-    const linkedWorktrees = !enriched && thread.linkedDirectories.length === 0
-      ? previous?.linkedWorktrees ?? new Set<string>()
-      : new Set(thread.linkedDirectories.flatMap((directory) => {
-        const worktreePath = linkedDirectoryWorktreePath(directory);
-        return worktreePath === undefined ? [] : [JSON.stringify([
-          normalizeWorktreePathForComparison(worktreePath),
-          directory.worktreeOwnership === "external",
-        ])];
-      }));
+    const observedWorktrees = new Set(thread.linkedDirectories.flatMap((directory) => {
+      const worktreePath = linkedDirectoryWorktreePath(directory);
+      return worktreePath === undefined ? [] : [JSON.stringify([
+        normalizeWorktreePathForComparison(worktreePath),
+        directory.worktreeOwnership === "external",
+      ])];
+    }));
+    // Unenriched rows can omit worktree classification (for example a synthetic
+    // local entry from buildProjectKeyLinkedDirectories). Keep the last
+    // observed worktrees when projectKey did not change so display refreshes do
+    // not look like workspace changes.
+    const linkedWorktrees = !enriched && observedWorktrees.size === 0 && previous?.projectKey === projectKey
+      ? previous.linkedWorktrees
+      : observedWorktrees;
+    const exactFleetPaths: string[] = [];
+    const enclosingWorktreePaths: string[] = [];
+    if (thread.projectKey) exactFleetPaths.push(thread.projectKey);
+    for (const directory of thread.linkedDirectories) {
+      const directoryPath = linkedDirectoryWorktreePath(directory) ?? directory.path;
+      if (!directoryPath) continue;
+      const normalizedDirectory = normalizeWorktreePathForComparison(directoryPath);
+      const prefix = normalizedDirectory.endsWith(path.sep) ? normalizedDirectory : `${normalizedDirectory}${path.sep}`;
+      if (projectKey && projectKey.startsWith(prefix)) {
+        enclosingWorktreePaths.push(directoryPath);
+      } else {
+        exactFleetPaths.push(directoryPath);
+      }
+    }
+    const externalFleetPaths = thread.linkedDirectories
+      .filter((directory) => directory.worktreeOwnership === "external")
+      .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+      .filter((value): value is string => Boolean(value));
     // A navigation observation can reveal an owner missing from the final
-    // inventory even when it matches an older row. Record its canonical scope;
-    // unrelated observations must not invalidate another checkout's removal.
-    this.recordArchiveWorkspaceChange(key, archiveWorkspacePaths(thread), true);
-    if (
-      !previous
-      || previous.projectKey !== projectKey
-      || previous.linkedWorktrees.size !== linkedWorktrees.size
-      || [...linkedWorktrees].some((worktree) => !previous.linkedWorktrees.has(worktree))
-    ) {
+    // inventory even when it matches an older row. Record its canonical scope
+    // for active admissions and dirty the fleet index only when this row
+    // reveals ownership evidence the index does not already hold.
+    this.notifyArchiveAdmissions(key, archiveWorkspacePaths(thread), true, false);
+    this.cleanupInventory.noteObservedActiveThread(
+      { backend: thread.source, threadId: thread.id },
+      exactFleetPaths,
+      externalFleetPaths,
+      enclosingWorktreePaths,
+    );
+    const workspaceChanged = Boolean(
+      previous
+      && (
+        previous.projectKey !== projectKey
+        || previous.linkedWorktrees.size !== linkedWorktrees.size
+        || [...linkedWorktrees].some((worktree) => !previous.linkedWorktrees.has(worktree))
+      ),
+    );
+    const initialEnrichment = Boolean(
+      previous
+      && !previous.enriched
+      && enriched
+      && previous.projectKey === projectKey
+      && [...previous.linkedWorktrees].every((worktree) => linkedWorktrees.has(worktree)),
+    );
+    if (!previous || workspaceChanged) {
       // A refresh can be the first evidence of another client's workspace
       // mutation, even when the active thread IDs are unchanged. Invalidate
       // pending removal admission synchronously before publishing that row.
       this.archiveWorkspaceRevision += 1;
-      this.recordArchiveWorkspaceChange(key, archiveWorkspacePaths(thread));
+      if (workspaceChanged && !initialEnrichment) {
+        this.recordArchiveWorkspaceChange(key, archiveWorkspacePaths(thread));
+      } else {
+        this.notifyArchiveAdmissions(key, archiveWorkspacePaths(thread), false, false);
+      }
     }
-    this.observedActiveThreadWorkspaces.set(key, { projectKey, linkedWorktrees });
+    this.observedActiveThreadWorkspaces.set(key, {
+      projectKey,
+      linkedWorktrees,
+      enriched: enriched || Boolean(previous?.enriched && previous.projectKey === projectKey),
+    });
   }
 
   private archiveWorkspaceMutationsFor(scope: ArchiveWorkspaceAdmission, mutations = this.archiveWorkspaceMutations()): ArchiveWorkspaceMutation[] {
@@ -4888,10 +4996,7 @@ export class ThreadArchiveCoordinator {
     );
   }
 
-  recordArchiveWorkspaceChange(key?: string, paths: readonly string[] = [], observation = false, archiving = false): void {
-    const identity = key ? parseThreadIdentityKey(key) : undefined;
-    this.cleanupInventory.noteArchiveFleetChange(identity ? { backend: identity.backend, threadId: identity.threadId } : undefined, "provider",
-      "workspace change without an identity");
+  private notifyArchiveAdmissions(key: string | undefined, paths: readonly string[], observation: boolean, archiving: boolean): void {
     for (const scope of new Set([...this.archiveWorktreeRemovalAdmissions].map((admission) => admission.scope))) {
       if (observation && key === scope.ownerKey) continue;
       if (key) this.cleanupInventory.observeArchiveFleetIdentity(scope, key);
@@ -4899,6 +5004,13 @@ export class ThreadArchiveCoordinator {
       if (observation && key) scope.observeThread(key, observedPaths);
       scope.changed(key, observedPaths, archiving);
     }
+  }
+
+  recordArchiveWorkspaceChange(key?: string, paths: readonly string[] = [], observation = false, archiving = false): void {
+    const identity = key ? parseThreadIdentityKey(key) : undefined;
+    this.cleanupInventory.noteArchiveFleetChange(identity ? { backend: identity.backend, threadId: identity.threadId } : undefined, "provider",
+      "workspace change without an identity");
+    this.notifyArchiveAdmissions(key, paths, observation, archiving);
   }
 
   /** Every directory writer enters here before its first asynchronous read.
@@ -4969,9 +5081,13 @@ export class ThreadArchiveCoordinator {
       const session = this.context.providers.acp.getSession(backend, threadId);
       if (session) thread = this.context.providers.acp.sessionToThreadSummary(session);
     } else if (backend === "claude") {
-      for (const archived of [false, true]) {
-        thread = (await this.context.providers.claude.listThreads({ archived })).find((row) => row.id === threadId);
-        if (thread) break;
+      if (this.context.providers.claude.readThreadSummary) {
+        thread = await this.context.providers.claude.readThreadSummary(threadId);
+      } else {
+        for (const archived of [false, true]) {
+          thread = (await this.context.providers.claude.listThreads({ archived })).find((row) => row.id === threadId);
+          if (thread) break;
+        }
       }
     }
     return thread ? archiveWorkspacePaths(thread) : [];
@@ -5028,8 +5144,22 @@ export class ThreadArchiveCoordinator {
     // Membership-only refreshes without an identity (navigation observing its
     // own archive) change no checkout user; their added identities are marked
     // through recordArchiveWorkspaceChange.
-    if (backend && threadId) this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
-    else if (workspaceChanged) this.cleanupInventory.noteArchiveFleetChange(undefined, change, "workspace change without an identity");
+    if (backend && threadId) {
+      const key = buildThreadIdentityKey(backend, threadId);
+      // Only a fresh archive/delete/active mutation updates the staleness fence
+      // and fleet index membership. An acknowledged duplicate `thread/archived`
+      // notification arrives with `workspaceChanged = false` after the local
+      // archive already recorded both, and must not advance the fence past
+      // post-archive listings or overwrite a subsequent restore back to archived.
+      if (workspaceChanged) {
+        if (change === "archived" || change === "deleted") {
+          this.archivedObservationSequences.set(key, this.host().threadInfoStore.reserveObservationSequence());
+        } else if (change === "active") {
+          this.archivedObservationSequences.delete(key);
+        }
+        this.cleanupInventory.noteArchiveFleetChange({ backend, threadId }, change, "identity change");
+      }
+    } else if (workspaceChanged) this.cleanupInventory.noteArchiveFleetChange(undefined, change, "workspace change without an identity");
     if (workspaceChanged) {
       this.archiveWorkspaceRevision += 1;
       this.recordArchiveWorkspaceChange(backend && threadId ? buildThreadIdentityKey(backend, threadId) : undefined, paths, false, change === "archived");

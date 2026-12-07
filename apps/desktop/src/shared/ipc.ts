@@ -23,6 +23,9 @@ export const FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL =
   "federation:handoff-thread-cancel";
 export const FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL =
   "federation:handoff-thread-retry-now";
+/** Stops the source turn a send waits on, and sends a transcript digest instead. */
+export const FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL =
+  "federation:handoff-thread-stop-wait";
 export const FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL =
   "federation:handoff-thread-progress";
 /**
@@ -30,6 +33,14 @@ export const FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL =
  * it, so the window can tell a cancel from a failure without reading prose.
  */
 export const THREAD_HANDOFF_CANCELLED_MESSAGE = "thread_handoff_cancelled";
+export const FEDERATION_EVACUATION_START_CHANNEL = "federation:evacuation-start";
+export const FEDERATION_EVACUATION_CANCEL_CHANNEL = "federation:evacuation-cancel";
+export const FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL = "federation:evacuation-retry-failed";
+export const FEDERATION_EVACUATION_SNAPSHOT_CHANNEL = "federation:evacuation-snapshot";
+/** Main → this machine's windows: a Move Work to Another Machine run changed. */
+export const FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL = "federation:evacuation-updated";
+/** Main → one main window: open Move Work to Another Machine (the quit dialog, the app menu). */
+export const WINDOW_OPEN_EVACUATION_CHANNEL = "window:open-evacuation";
 export const FEDERATION_PUSH_COMPOSER_FILE_CHANNEL =
   "federation:push-composer-file";
 export const FEDERATION_CANCEL_COMPOSER_FILE_PUSH_CHANNEL =
@@ -274,6 +285,7 @@ export const THREAD_REVIEWS_READ_AUTO_FIX_CHANNEL = "thread-reviews:read-auto-fi
 /** Don't auto-fix: turns Auto-fix off for one running review. */
 export const THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL = "thread-reviews:disarm-auto-fix";
 export const THREAD_TODOS_RESOLVE_CHANNEL = "thread-todos:resolve";
+export const THREAD_TODOS_RESOLVE_BATCH_CHANNEL = "thread-todos:resolve-batch";
 export const THREAD_TODOS_RUN_ACTION_CHANNEL = "thread-todos:run-action";
 export const THREAD_TODOS_LIST_PROJECTS_CHANNEL = "thread-todos:list-projects";
 export const THREAD_TODOS_SET_PROJECT_CHANNEL = "thread-todos:set-project";
@@ -312,6 +324,8 @@ export const OPERATOR_REQUESTS_CHANGED_EVENT_CHANNEL = "operator-requests:change
 export const AGENT_START_REVIEW_CHANNEL = "agent:start-review";
 export const AGENT_COMPACT_THREAD_CHANNEL = "agent:compact-thread";
 export const AGENT_CONTROL_THREAD_GOAL_CHANNEL = "agent:control-thread-goal";
+export const AGENT_READ_MCP_APP_CHANNEL = "agent:read-mcp-app";
+export const AGENT_CALL_MCP_APP_TOOL_CHANNEL = "agent:call-mcp-app-tool";
 export const AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL =
   "agent:list-thread-mcp-servers";
 export const AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL =
@@ -384,6 +398,7 @@ export const AGENT_SUBMIT_SERVER_REQUEST_CHANNEL = "agent:submit-server-request"
 export const AGENT_TRUST_CODEX_PROJECT_CHANNEL = "agent:trust-codex-project";
 export const AGENT_LATEST_CODEX_CONFIG_WARNING_CHANNEL =
   "agent:latest-codex-config-warning";
+export const AGENT_PLAN_STREAM_CHANNEL = "agent:planStream";
 export const AGENT_EVENT_CHANNEL = "agent:event";
 export const MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL =
   "mcp-connection:pwrsnap-status";
@@ -413,12 +428,15 @@ export const MCP_CONNECTION_LIST_CHANNEL = "mcp-connection:list";
 export const MCP_CONNECTIONS_CHANGED_EVENT_CHANNEL = "mcp-connections:changed";
 export const MCP_CONNECTION_CREATE_CHANNEL = "mcp-connection:create";
 export const MCP_CONNECTION_AUTHORIZE_CHANNEL = "mcp-connection:authorize";
+export const MCP_CONNECTION_SUBMIT_AUTHORIZE_CALLBACK_CHANNEL =
+  "mcp-connection:submit-authorize-callback";
 export const MCP_CONNECTION_CANCEL_AUTHORIZE_CHANNEL =
   "mcp-connection:cancel-authorize";
 export const MCP_CONNECTION_DISCONNECT_CHANNEL = "mcp-connection:disconnect";
 export const MCP_CONNECTION_REMOVE_CHANNEL = "mcp-connection:remove";
 export const MCP_CONNECTION_UPDATE_CHANNEL = "mcp-connection:update";
 export const MCP_CONNECTION_PROBE_CHANNEL = "mcp-connection:probe";
+export const MCP_CONNECTION_RESOLVE_ICONS_CHANNEL = "mcp-connection:resolve-icons";
 export const MCP_CONNECTION_TEST_STDIO_CHANNEL = "mcp-connection:test-stdio";
 export const MCP_CONNECTION_GITHUB_INSPECT_CHANNEL = "mcp-connection:github-inspect";
 export const MCP_CONNECTION_GITHUB_TEST_CHANNEL = "mcp-connection:github-test";
@@ -591,6 +609,7 @@ export const NAVIGATION_READ_WORKTREE_IMAGE_CHANNEL =
   "navigation:read-worktree-image";
 export const WORKTREE_REFLINK_CAPABILITIES_CHANNEL = "worktree-reflink:capabilities";
 export const WORKTREE_REFLINK_RUN_CHANNEL = "worktree-reflink:run";
+export const PROJECT_FORGE_LINKS_READ_CHANNEL = "project-forge-links:read";
 export const THREAD_GIT_SWITCH_BRANCH_CHANNEL = "thread-git:switch-branch";
 export const THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL = "thread-git:read-commit-push-plan";
 export const THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL = "thread-git:draft-commit-message";
@@ -827,6 +846,7 @@ export const NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL =
 export const NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL =
   "navigation:render-composer-pdf-preview";
 /** Cover image for a PDF the owner retained when it was sent in a turn. */
+export const NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL = "navigation:read-transcript-audio";
 export const NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL =
   "navigation:render-transcript-pdf-cover";
 /** Open a retained sent PDF in the default app; never an arbitrary path. */
@@ -1144,6 +1164,12 @@ export const NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL = "navigation:mark-directory
 export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-attention-view";
 
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
+export const FACTORY_MERGE_PR_CHANNEL = "factory:mergeFactoryPullRequest";
+export const FACTORY_LIST_SNOOZES_CHANNEL = "factory:list-snoozes";
+export const FACTORY_SNOOZE_PR_CHANNEL = "factory:snooze-pr";
+export const FACTORY_UNSNOOZE_PR_CHANNEL = "factory:unsnooze-pr";
+export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
+export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
@@ -1183,3 +1209,9 @@ export const FACTORY_LANDING_CHANNEL = "factory:landing";
 export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
 export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";
 export const FACTORY_DELIVERY_LOOP_CHANNEL = "factory:delivery-loop";
+export const FACTORY_READ_LOCAL_ITEMS_CHANNEL = "factory:readLocalItems";
+export const FACTORY_ADVANCE_LOCAL_STEP_CHANNEL = "factory:advanceLocalStep";
+export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";
+export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
+export const FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL = "factory:readWorkflowLibrary";
+export const FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL = "factory:saveWorkflowLibrary";

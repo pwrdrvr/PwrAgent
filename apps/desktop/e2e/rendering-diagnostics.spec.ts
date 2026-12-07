@@ -384,7 +384,7 @@ test("production usage warning settles without sustaining compositor frames", as
 });
 
 test("status dots dip from one shared timer and leave offscreen dots still", async () => {
-  // Four captures, 20 seconds of observation in all.
+  // Five captures, 25 seconds of observation in all.
   test.setTimeout(90_000);
   const app = await launchElectronApp({
     fixturePath: path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures/smoke/replay.fixture.json"),
@@ -413,14 +413,18 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     const strip = app.window.getByRole("button", { name: /^Active sub-agents, 6$/ });
     await strip.click();
     await expect(strip).toHaveAttribute("aria-expanded", "true");
+    await app.window.mouse.move(0, 0);
     const dots = app.window.locator(".live-strip__list .status-dot--blink");
     await expect(dots).toHaveCount(6);
     type PulseProbeWindow = Window & { statusPulseIterations: number[] };
     await app.window.evaluate(() => {
-      // Keep only the dots moving. The strip header's thinking scanner has its
-      // own loop, and the composer caret blinks on its own timer.
+      // Restoring normal motion replays the context panel's 220ms entrance.
+      // Its frames would fall in the offscreen dot capture before the baseline.
       const style = document.createElement("style");
-      style.textContent = ".thinking-scanner { display: none !important; }";
+      style.textContent = `
+        .thinking-scanner { display: none !important; }
+        .context-panel { animation-name: none; }
+      `;
       document.head.append(style);
       (document.activeElement as HTMLElement | null)?.blur();
 
@@ -515,7 +519,7 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     // former CSS loop is the positive control for unnecessary frame wakes.
     await app.window.evaluate(() => {
       const style = document.createElement("style");
-      style.textContent = ".live-strip__list .status-dot--blink { translate: 0 -10000px; }";
+      style.textContent = ".live-strip__list .status-dot { translate: 0 -10000px; }";
       document.head.append(style);
     });
     await expect.poll(() => dots.evaluateAll((elements) =>
@@ -537,8 +541,14 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     const pulsesOffscreen = await capture(5);
     expect(await takePulseStarts()).toEqual([]);
 
+    // BeginFrame counts the whole renderer. Keep the dots offscreen and
+    // motion enabled, then take only these six dots out of the pulse scan.
+    await dots.evaluateAll((elements) => elements.forEach((dot) => dot.classList.remove("status-dot--blink")));
+    const offscreenBaseline = await capture(5);
+    await expect(dots).toHaveCount(0);
+
     console.log(JSON.stringify({ statusPulseFramesPerSecond: {
-      still, pulses, formerOffscreen, pulsesOffscreen,
+      still, pulses, formerOffscreen, pulsesOffscreen, offscreenBaseline,
     } }, (key, value) => key === "animations" ? undefined : value));
 
     // The dips draw, and the compositor sleeps between them.
@@ -548,7 +558,7 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     // the shared timer starts no animation there at all.
     expect(formerOffscreen.beginFrames).toBeGreaterThan(30);
     expect(formerOffscreen.beginFrames).toBeGreaterThan(pulsesOffscreen.beginFrames * 4);
-    expect(pulsesOffscreen.beginFrames).toBeLessThanOrEqual(still.beginFrames + 3);
+    expect(pulsesOffscreen.beginFrames).toBeLessThanOrEqual(offscreenBaseline.beginFrames + 3);
     expect(pulsesOffscreen.animations.some(([name]) => name === "status-blink")).toBe(false);
   } finally {
     await app.close();

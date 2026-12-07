@@ -64,6 +64,25 @@ export function anchoredTooltipPosition(params: {
 }
 
 /**
+ * Under the target, its left edge lined up with the target's and slid back
+ * inside the bounds: a card that belongs to one of a row of tabs, opening
+ * under that tab rather than centred on it. Only when it does not fit below
+ * does it take `anchoredTooltipPosition`'s answer.
+ */
+export function belowTooltipPosition(params: {
+  target: TooltipRect;
+  width: number;
+  height: number;
+  bounds: TooltipRect;
+}): { left: number; top: number } {
+  const { target, width, height, bounds } = params;
+  const top = target.bottom + TOOLTIP_GAP;
+  if (top + height > bounds.bottom) return anchoredTooltipPosition(params);
+  const maxLeft = Math.max(bounds.left, bounds.right - width);
+  return { left: Math.min(maxLeft, Math.max(bounds.left, target.left)), top };
+}
+
+/**
  * The transparent strip an enterable card lays over the gap to its trigger,
  * in the card's own coordinates (its top-left corner is 0, 0).
  *

@@ -20,7 +20,7 @@ import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
 import { formatElapsedMs } from "./transcript-render-items";
 import { collectThreadImageGallery } from "./thread-image-gallery";
-import { buildWorkPhaseDisplayItems, continuesAssistantRun } from "./work-phase-display-items";
+import { buildWorkPhaseDisplayItems } from "./work-phase-display-items";
 
 type TranscriptWorkPhaseGroupProps = {
   active?: boolean;
@@ -108,7 +108,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
       )}
       {shouldRenderContent ? (
         <div id={hiddenRegionId} className="transcript-work-phase-group__content">
-          {displayItems.map((item, index) => item.type === "activityRun" ? (
+          {displayItems.map((item) => item.type === "activityRun" ? (
             <TranscriptActivityRun
               key={item.id}
               applications={props.applications}
@@ -123,11 +123,6 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
             <TranscriptDisclosureEntry.Provider key={item.entry.id} value={item.entry.id}>
               {renderEntry({
                 applications: props.applications,
-                continuesAssistantRun: continuesAssistantRun(
-                  displayItems[index - 1],
-                  item,
-                  props.parentThreadBackend,
-                ),
                 directoryPaths: props.directoryPaths,
                 desktopApi: props.desktopApi,
                 entry: item.entry,
@@ -195,7 +190,6 @@ function TranscriptWorkPhaseGroupLabel(props: {
 
 function renderEntry(params: {
   applications?: DesktopApplicationsSnapshot;
-  continuesAssistantRun: boolean;
   directoryPaths?: string[];
   desktopApi?: Pick<
     DesktopApi,
@@ -232,6 +226,7 @@ function renderEntry(params: {
       key={entry.id}
       applications={params.applications}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       entry={entry}
       fileViewerContext={params.fileViewerContext}
       threadLinkSource={params.threadLinkSource}
@@ -241,6 +236,7 @@ function renderEntry(params: {
       key={entry.id}
       applications={params.applications}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       entry={entry}
       expanded={params.expandedActivityIds?.has(entry.id)}
       fileViewerContext={params.fileViewerContext}
@@ -265,8 +261,8 @@ function renderEntry(params: {
     <TranscriptMessage
       key={entry.id}
       applications={params.applications}
-      continuesAssistantRun={params.continuesAssistantRun}
       desktopApi={params.desktopApi}
+      directoryPaths={params.directoryPaths}
       fileViewerContext={params.fileViewerContext}
       message={entry}
       parentThreadId={params.parentThreadId}

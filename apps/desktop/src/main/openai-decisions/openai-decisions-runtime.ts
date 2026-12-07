@@ -17,11 +17,18 @@ import { resolveActiveProfileName, resolvePwragentRoot } from "../profile";
 import type { OpenAIDecisionRegistryStorage } from "../storage/openai-decision-store";
 import { createOpenAIDecisionStorage } from "../storage/desktop-runtime-storage";
 import type { DecisionFileAccess } from "./decision-io-files";
-import { OpenAIDecisionsService, type OpenAIDecisionsServiceOptions } from "./openai-decisions-service";
+import {
+  OpenAIDecisionsService,
+  type OpenAIDecisionsAttemptsUsage,
+  type OpenAIDecisionsServiceOptions,
+  type OpenAIDecisionsUsageRecorder,
+} from "./openai-decisions-service";
 
 const openAIDecisionsLog = getMainLogger("pwragent:openai-decisions");
 
 let flushPendingUsage: (() => Promise<void>) | undefined;
+let flushUsageOnly: (() => Promise<void>) | undefined;
+let recordExternalUsage: OpenAIDecisionsUsageRecorder | undefined;
 
 /**
  * What the thread's Decisions tab and Settings → AI Providers → Decisions
@@ -60,8 +67,32 @@ export async function flushOpenAIDecisionsUsage(): Promise<void> {
   await flushPendingUsage?.();
 }
 
+/**
+ * Writes pending batched decision usage now without closing the batcher.
+ * Useful in unit and write-budget tests that run multiple batched phases.
+ */
+export async function flushPendingOpenAIDecisionsUsage(): Promise<void> {
+  await flushUsageOnly?.();
+}
+
+/** Whether this owner's shared OpenAI Decisions usage batcher is installed. */
+export function hasOpenAIDecisionsUsageRuntime(): boolean {
+  return recordExternalUsage !== undefined;
+}
+
+/**
+ * Records OpenAI Decisions HTTP usage from internal host callers (such as
+ * Factory or Token Miser command gates) through this owner's shared usage
+ * batcher when initialized.
+ */
+export function recordOpenAIDecisionsAttemptsUsage(params: OpenAIDecisionsAttemptsUsage): void {
+  recordExternalUsage?.(params);
+}
+
 export function disposeOpenAIDecisionsRuntime(): void {
   flushPendingUsage = undefined;
+  flushUsageOnly = undefined;
+  recordExternalUsage = undefined;
   rail = undefined;
 }
 
@@ -174,6 +205,8 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
     },
   });
   flushPendingUsage = async () => await service.close();
+  flushUsageOnly = async () => await service.flushUsage();
+  recordExternalUsage = (usageParams) => service.recordAttemptsUsage(usageParams);
   rail = {
     railSnapshot: async (caller) => await service.railSnapshot(caller),
     railActiveBatches: (caller) => service.railActiveBatches(caller),

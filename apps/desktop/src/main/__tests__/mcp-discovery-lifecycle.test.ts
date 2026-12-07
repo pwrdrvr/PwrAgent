@@ -118,12 +118,29 @@ afterEach(async () => {
 });
 
 describe("MCP discovery lifecycle with the real SDK and a fake HTTP endpoint", () => {
+  it("keeps routine discovery and HTTP traces out of the default log across pages", async () => {
+    const f = fixture();
+    f.configure({ pageCount: 3 });
+    await expect(f.run()).resolves.toHaveLength(3);
+    const traceMessages = [
+      "MCP initialization waiter joined",
+      "MCP discovery phase started",
+      "MCP discovery phase completed",
+      "MCP HTTP request started",
+    ];
+    for (const message of traceMessages) {
+      expect(logs.info.mock.calls.map(([name]) => name)).not.toContain(message);
+      expect(logs.debug.mock.calls.map(([name]) => name)).toContain(message);
+    }
+  });
+
   it("answers native startup after a 35-second initialize with accurate capabilities", async () => {
     const f = fixture();
     f.configure({ initializeMs: 35_000 });
     const startup = f.run("describe");
     await vi.advanceTimersByTimeAsync(35_000);
     await expect(startup).resolves.toMatchObject({ tools: true, resources: false, prompts: false });
+    expect(logs.info).toHaveBeenCalledWith("MCP discovery phase completed", expect.objectContaining({ phase: "initialize", elapsedMs: 35_000 }));
     expect(f.posts.some((post) => post.method === "tools/list")).toBe(false);
     await expect(f.run()).resolves.toMatchObject([{ toolName: "lookup_1" }]);
     expect(f.posts.filter((post) => post.method === "initialize")).toHaveLength(1);
@@ -277,6 +294,7 @@ describe("MCP discovery lifecycle with the real SDK and a fake HTTP endpoint", (
     expect(JSON.stringify(error)).not.toContain(secret);
     expect(JSON.stringify(logs.warn.mock.calls)).not.toContain(secret);
     expect(JSON.stringify(logs.info.mock.calls)).not.toContain(secret);
+    expect(JSON.stringify(logs.debug.mock.calls)).not.toContain(secret);
     expect(f.internals.upstreamStarts.size).toBe(0);
   });
 });

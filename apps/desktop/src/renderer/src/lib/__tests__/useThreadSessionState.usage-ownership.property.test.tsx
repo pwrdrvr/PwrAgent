@@ -147,3 +147,40 @@ it("persists exactly the usage of each turn whose completion arrived", () => {
     expectUsageOwnership,
   ), { numRuns: 25 });
 });
+
+it("renders one Grok wake answer and usage total without an operator prompt", async () => {
+  const backend = "acp:grok";
+  const turnId = "task-completed-command";
+  const itemId = `assistant:${turnId}:0`;
+  let emit!: (event: AgentEvent) => void;
+  const persist = vi.fn<NonNullable<DesktopApi["persistThreadUsageActivity"]>>()
+    .mockImplementation(async ({ backend, threadId, activity }) => ({ backend, threadId, activityId: activity.id, persisted: true }));
+  const desktopApi: DesktopApi = {
+    onAgentEvent: cb => { emit = cb; return () => undefined; }, persistThreadUsageActivity: persist,
+  };
+  const hook = renderHook(() => useThreadSessionState({ desktopApi, thread: { ...thread, source: backend } }));
+  const send = (method: string, params: Record<string, unknown>) => emit({ backend,
+    notification: { method, params: { threadId: thread.id, turnId, ...params } } as AgentEvent["notification"],
+  });
+  try {
+    act(() => send("turn/started", { turn: { id: turnId, status: "in_progress", startedAt: 100 } }));
+    expect(hook.result.current.activeTurnId).toBe(turnId);
+    const usage = { input_tokens: 19221, cached_input_tokens: 18944, output_tokens: 43, total_tokens: 19264 };
+    await act(async () => {
+      send("item/agentMessage/delta", { itemId, delta: "DONE" });
+      send("item/completed", { item: { id: itemId, type: "agentMessage", text: "DONE", phase: "final" } });
+      send("thread/tokenUsage/updated", { tokenUsage: { last_token_usage: usage, total_token_usage: usage } });
+      send("thread/tokenUsage/updated", { tokenUsage: { last_token_usage: usage } });
+      send("turn/completed", { turn: { id: turnId, status: "completed", output: [{ type: "text", text: "DONE" }] } });
+    });
+    expect(hook.result.current.entries.filter(e => e.type === "message")).toMatchObject([
+      { id: itemId, role: "assistant", text: "DONE", turn: { id: turnId } },
+    ]);
+    expect(persist.mock.calls.map(([p]) => p.activity)).toMatchObject([{
+      id: `live-turn-usage-${turnId}`, summary: "Turn usage: 277 uncached in · 18,944 cached · 43 out",
+    }]);
+    expect(hook.result.current.activeTurnId).toBeFalsy();
+  } finally {
+    hook.unmount();
+  }
+});

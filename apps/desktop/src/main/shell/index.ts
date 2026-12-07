@@ -221,6 +221,7 @@ import { isLocalMainWindowWebContents, subscribersForChannel } from "./window-ch
 import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
+import { requestOpenEvacuation } from "./window-open-evacuation";
 import { requestOpenSettings } from "./window-open-settings";
 import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { requestReplayOnboarding } from "./window-replay-onboarding";
@@ -351,7 +352,7 @@ let bootstrapGraduationPromise: Promise<ActivateGraduatedBootstrapProfileRespons
 let startupWindowCreated = false;
 let profileFocusRequestWatcher: ProfileFocusRequestWatcher | null = null;
 let unsubscribeFederationPeerStatus: (() => void) | undefined;
-let unsubscribeFederationShortNames: (() => void) | undefined;
+let unsubscribeFederationPeerLabels: (() => void) | undefined;
 let startupCpuProfilerForNewWindows: StartupCpuProfiler | undefined;
 
 // --- Boot failure surfacing -------------------------------------------------
@@ -517,8 +518,8 @@ function disposeMainProcessResourcesSync(options?: {
   profileFocusRequestWatcher = null;
   unsubscribeFederationPeerStatus?.();
   unsubscribeFederationPeerStatus = undefined;
-  unsubscribeFederationShortNames?.();
-  unsubscribeFederationShortNames = undefined;
+  unsubscribeFederationPeerLabels?.();
+  unsubscribeFederationPeerLabels = undefined;
   startupCpuProfilerForNewWindows = undefined;
   disposeAgentIpcHandlers();
   disposeScheduledActionIpcHandlers();
@@ -544,7 +545,7 @@ function disposeMainProcessResourcesSync(options?: {
   disposeQuitBlockerIpcHandlers();
   disposeRestartGateIpcHandlers();
   disposeProfilesIpcHandlers();
-  disposeSettingsIpcHandlers();
+  void disposeSettingsIpcHandlers();
   disposeCodexUserUpdateIpc();
   disposeKeybindingsIpcHandlers();
   disposeAppIconDragIpcHandlers();
@@ -1103,6 +1104,9 @@ function installApplicationMenu(): void {
       openThreadMaintenance: () => {
         requestOpenThreadMaintenance();
       },
+      openMoveWork: () => {
+        requestOpenEvacuation();
+      },
       openThreadSearch: () => {
         requestOpenMainView("search");
       },
@@ -1150,10 +1154,11 @@ function installApplicationMenu(): void {
 
 function installFederationMenuRefreshHandlers(): void {
   unsubscribeFederationPeerStatus?.();
-  unsubscribeFederationShortNames?.();
+  unsubscribeFederationPeerLabels?.();
   // Profiles → Remote Instances and remote window titles both draw peer
   // labels, which change with connectivity (a reconnect, or a sibling
-  // profile that adds a "/ <profile>" suffix) and with short names.
+  // profile that adds a "/ <profile>" suffix), advertised directory labels,
+  // and short names.
   const refreshPeerLabels = (): void => {
     refreshFederationWindowTitles(
       getDesktopFederationRuntime().connectedPeerTargets(),
@@ -1162,8 +1167,8 @@ function installFederationMenuRefreshHandlers(): void {
   };
   unsubscribeFederationPeerStatus =
     getDesktopFederationRuntime().onPeerStatusChanged(refreshPeerLabels);
-  unsubscribeFederationShortNames =
-    getDesktopFederationRuntime().onShortNamesChanged(refreshPeerLabels);
+  unsubscribeFederationPeerLabels =
+    getDesktopFederationRuntime().onPeerLabelsChanged(refreshPeerLabels);
 }
 
 function installWindowMenuRefreshHandlers(): void {
@@ -1381,8 +1386,10 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
   registerIntegratedTerminalIpcHandlers();
   registerMcpConnectionIpcHandlers();
   registerSettingsIpcHandlers(undefined, {
-    onConfigPatchWritten: async (patch, previousProviderDefaults) => {
-      await ownerServices.onConfigPatchWritten(patch, previousProviderDefaults);
+    isOwnerRunning: ownerServices.isRunning,
+    onConfigPatchWritten: async (patch) => {
+      await ownerServices.onConfigPatchWritten(patch);
+      if (!ownerServices.isRunning()) return;
       if (
         patch.general?.developerMode !== undefined ||
         patch.general?.hotCpuProfilingEnabled !== undefined ||
@@ -1463,10 +1470,11 @@ async function activateGraduatedBootstrapProfile(
     bootstrapGraduationInProgress = true;
     mainLog.info("graduating bootstrap profile in-process", { profile });
     try {
+      await disposeSettingsIpcHandlers();
       unsubscribeFederationPeerStatus?.();
       unsubscribeFederationPeerStatus = undefined;
-      unsubscribeFederationShortNames?.();
-      unsubscribeFederationShortNames = undefined;
+      unsubscribeFederationPeerLabels?.();
+      unsubscribeFederationPeerLabels = undefined;
       await disposeOwnerServicesForBootstrapGraduation();
       integratedTerminalShutdownPromise = undefined;
       if (quitInProgress || mainProcessShutdownPromise) {

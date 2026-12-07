@@ -314,6 +314,131 @@ it.each([
   }
 });
 
+it("honors a slash request while a Grok draft skill list is pending", async () => {
+  const draft = { ...launchpad(0, false), backend: "acp:grok" as const };
+  const gate = Promise.withResolvers<void>();
+  const calls: Array<string | undefined> = [];
+  const desktopApi: DesktopApi = { listSkills: async (request) => {
+    calls.push(request?.catalog);
+    if (request?.catalog === "skills") await gate.promise;
+    return { backend: draft.backend, fetchedAt: 1, data: [{ skills: [], commands: request?.catalog ? [] : [{ name: "compact" }] }] };
+  } };
+  const { result, unmount } = renderHook(() => useThreadSkills({ desktopApi, launchpad: draft }));
+  try {
+    await act(async () => {
+      const skills = result.current.ensureLoaded();
+      const slash = result.current.ensureLoaded({ includeCommands: true });
+      const again = result.current.ensureLoaded({ includeCommands: true });
+      gate.resolve();
+      await Promise.all([skills, slash, again]);
+    });
+    expect(calls).toEqual(["skills", undefined]);
+    expect(result.current.providerCommands.map(({ name }) => name)).toEqual(["compact"]);
+  } finally {
+    unmount();
+  }
+});
+
+it("rereads a Grok draft after workspace trust changes in a thread", async () => {
+  const draft = { ...launchpad(0, false), backend: "acp:grok" as const };
+  const file = { name: "loc-accounting", path: `${draft.directoryPath}/.agents/skills/loc-accounting/SKILL.md` };
+  let trusted = false;
+  const desktopApi: DesktopApi = {
+    listSkills: async () => ({ backend: draft.backend, fetchedAt: 1, data: [{ skills: trusted ? [file] : [] }] }),
+  };
+  const { result, rerender, unmount } = renderHook(
+    (open: boolean) => useThreadSkills({ desktopApi, launchpad: open ? draft : undefined }), { initialProps: true },
+  );
+  try {
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills).toEqual([]);
+    rerender(false);
+    trusted = true;
+    rerender(true);
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills.map((skill) => skill.path)).toEqual([file.path]);
+  } finally {
+    unmount();
+  }
+});
+
+it("reopens a background Grok thread with its latest owner catalog", async () => {
+  const first: NavigationThreadSummary = {
+    id: "one", source: "acp:grok", title: "First", titleSource: "explicit", inbox: { inInbox: false }, linkedDirectories: [],
+  };
+  const skill = { name: "release", path: "/old/SKILL.md" };
+  let available = [skill];
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = {
+    listSkills: async (request) => ({ backend: first.source, fetchedAt: 1, data: [{
+      skills: request?.federationTarget ? [{ name: "remote", path: "/peer/SKILL.md" }] : available,
+    }] }),
+    onAgentEvent: (listener) => { emit = listener; return () => {}; },
+  };
+  const { result, rerender, unmount } = renderHook((thread) => useThreadSkills({ thread, desktopApi }), { initialProps: first });
+  try {
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills.map(({ path }) => path)).toEqual([skill.path]);
+    // The peer has the same provider session ID and its own catalog.
+    rerender({ ...first, federation: { instanceLabel: "Peer", ref: {
+      backend: "acp:grok", threadId: first.id, target: { scope: "remote", instanceId: "peer" },
+    } } });
+    await act(async () => { await result.current.ensureLoaded(); });
+    available = [];
+    act(() => emit({ backend: first.source, notification: {
+      method: "thread/availableCommands/updated", params: { threadId: first.id, skills: [], commands: [] },
+    } }));
+    expect(result.current.skills.map(({ name }) => name)).toEqual(["remote"]);
+    const target = { scope: "remote" as const, instanceId: "peer" };
+    const reload = vi.spyOn(desktopApi, "listSkills");
+    await act(async () => { emit({ backend: first.source, federationTarget: target, notification: {
+      method: "skills/changed", params: { threadId: "other" },
+    } }); });
+    expect(reload).not.toHaveBeenCalled();
+    await act(async () => { emit({ backend: first.source, federationTarget: target, notification: {
+      method: "skills/changed", params: { threadId: first.id },
+    } }); });
+    expect(reload).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ federationTarget: target, threadId: first.id }));
+    rerender(first);
+    await act(async () => { await result.current.ensureLoaded(); });
+    expect(result.current.skills).toEqual([]);
+  } finally {
+    unmount();
+  }
+});
+
+it("keeps the latest Grok advertisement when an older refresh resolves, including an empty replacement", async () => {
+  const thread: NavigationThreadSummary = {
+    id: "grok-session", source: "acp:grok", title: "Release", titleSource: "explicit",
+    inbox: { inInbox: false }, linkedDirectories: [],
+  };
+  const skill = { name: "release", path: "/skills/release/SKILL.md" };
+  const stale = { backend: "acp:grok" as const, fetchedAt: 1, data: [{ skills: [] }] };
+  let finish!: (value: typeof stale) => void;
+  const listSkills = vi.fn(() => new Promise<typeof stale>((resolve) => { finish = resolve; }));
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = { listSkills, onAgentEvent: (listener) => { emit = listener; return () => {}; } };
+  const { result, unmount } = renderHook(() => useThreadSkills({ thread, desktopApi }));
+  const advertise = (skills: typeof skill[]) => emit({
+    backend: "acp:grok", notification: {
+      method: "thread/availableCommands/updated", params: { threadId: thread.id, commands: [{ name: "compact" }], skills },
+    },
+  });
+  try {
+    let request!: Promise<void>;
+    await act(async () => { request = result.current.ensureLoaded({ force: true }); });
+    await act(async () => { advertise([skill]); });
+    await act(async () => { finish(stale); await request; await result.current.ensureLoaded(); });
+    expect(result.current.skills.map(({ path }) => path)).toEqual([skill.path]);
+    expect(result.current.providerCommands.map(({ name }) => name)).toEqual(["compact"]);
+    expect(listSkills).toHaveBeenCalledTimes(1);
+    await act(async () => { advertise([]); });
+    expect(result.current.skills).toEqual([]);
+  } finally {
+    unmount();
+  }
+});
+
 it("loads Antigravity skills while an unopened launchpad's slash-command probe is pending", async () => {
   const draft = { ...launchpad(0, false), backend: "acp:antigravity" as const };
   const skill = { name: "prepare", path: "/project-0/.agents/skills/prepare/SKILL.md" };

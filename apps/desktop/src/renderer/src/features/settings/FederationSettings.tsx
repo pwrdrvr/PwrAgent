@@ -2072,6 +2072,7 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   service_forward_v2: "fast port forwarding",
   file_push: "file push protocol",
   thread_handoff: "transfer existing threads",
+  thread_handoff_continuation_v1: "continue threads from a handoff summary",
   file_pull: "File pull",
   event_subscriptions: "stream explicitly subscribed events",
   turn_input_blobs: "transfer turn attachments",

@@ -17,6 +17,7 @@ describe("Codex App Server protocol compatibility", () => {
       generatedModelList: false,
       exact: true,
       features: {
+        supportsAnswerModeration: false,
         supportsAutoReview: false,
         dynamicToolFormat: "flat",
         includePersistExtendedHistory: true,
@@ -26,12 +27,14 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadRevert: false,
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
+        supportsDeferredCommandOutput: false,
       },
     },
     {
       version: "codex-cli 0.136.0",
       exact: true,
       features: {
+        supportsAnswerModeration: false,
         supportsAutoReview: false,
         dynamicToolFormat: "flat",
         includePersistExtendedHistory: true,
@@ -41,12 +44,14 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadRevert: false,
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
+        supportsDeferredCommandOutput: false,
       },
     },
     {
       version: "codex-cli 0.137.0",
       exact: true,
       features: {
+        supportsAnswerModeration: false,
         supportsAutoReview: false,
         dynamicToolFormat: "flat",
         includePersistExtendedHistory: false,
@@ -56,12 +61,14 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadRevert: false,
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
+        supportsDeferredCommandOutput: false,
       },
     },
     {
       version: "codex-cli 0.141.0",
       exact: true,
       features: {
+        supportsAnswerModeration: false,
         supportsAutoReview: false,
         dynamicToolFormat: "namespaced",
         includePersistExtendedHistory: false,
@@ -71,6 +78,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadRevert: false,
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
+        supportsDeferredCommandOutput: false,
       },
     },
     {
@@ -78,6 +86,7 @@ describe("Codex App Server protocol compatibility", () => {
       generatedModelList: false,
       exact: true,
       features: {
+        supportsAnswerModeration: false,
         supportsAutoReview: false,
         dynamicToolFormat: "namespaced",
         includePersistExtendedHistory: false,
@@ -87,6 +96,7 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadRevert: false,
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
+        supportsDeferredCommandOutput: false,
       },
     },
     {
@@ -94,6 +104,7 @@ describe("Codex App Server protocol compatibility", () => {
       generatedModelList: true,
       exact: true,
       features: {
+        supportsAnswerModeration: false,
         supportsAutoReview: false,
         dynamicToolFormat: "namespaced",
         includePersistExtendedHistory: false,
@@ -103,9 +114,12 @@ describe("Codex App Server protocol compatibility", () => {
         supportsThreadRevert: false,
         supportsThreadGoals: false,
         supportsTurnAncestry: false,
+        supportsDeferredCommandOutput: false,
       },
     },
     { version: "0.164.0", features: { supportsThreadSkillExclusions: true } },
+    { version: "0.173.0", features: { supportsDeferredCommandOutput: false } },
+    { version: "0.174.0", features: { supportsDeferredCommandOutput: true } },
     { version: "unknown", features: { supportsTurnAncestry: false } },
     { version: "0.144.0", features: { supportsThreadRevert: false } },
     { version: "0.152.0", features: { supportsAutoReview: false } },
@@ -115,6 +129,8 @@ describe("Codex App Server protocol compatibility", () => {
     { version: "0.163.0", features: { supportsTurnAncestry: false, supportsThreadGoals: false } },
     { version: "0.164.0", features: { supportsTurnAncestry: true, supportsThreadGoals: true } },
     { version: "0.164.0-pwragent.1", features: { supportsTurnAncestry: true } },
+    { version: "0.173.0", features: { supportsAnswerModeration: false } },
+    { version: "0.174.0", features: { supportsAnswerModeration: true } },
     { version: "1.0.0", features: { supportsTurnAncestry: true } },
     { version: "codex-cli 1.0.0", generatedModelList: true },
   ];

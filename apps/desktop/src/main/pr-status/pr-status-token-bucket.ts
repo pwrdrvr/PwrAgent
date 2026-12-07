@@ -4,14 +4,27 @@ import type { ForgeKind } from "@pwragent/shared/forge-product";
 export const PR_STATUS_TOKEN_BUCKET_CAPACITY = 20;
 export const PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE = 20;
 
+export interface PrStatusTokenBucketOptions {
+  capacity?: number;
+  refillPerMinute?: number;
+}
+
 /**
  * Per-host PR request budget: scheduled lookups, by-URL fetches and agent
  * PR reads each spend one token from their target forge host's bucket, and
  * tokens refill continuously up to the capacity.
  */
 export class PrStatusTokenBucket {
-  private tokens = PR_STATUS_TOKEN_BUCKET_CAPACITY;
+  private readonly capacity: number;
+  private readonly refillPerMinute: number;
+  private tokens: number;
   private updatedAt = Date.now();
+
+  constructor(options?: PrStatusTokenBucketOptions) {
+    this.capacity = options?.capacity ?? PR_STATUS_TOKEN_BUCKET_CAPACITY;
+    this.refillPerMinute = options?.refillPerMinute ?? PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE;
+    this.tokens = this.capacity;
+  }
 
   get availableTokens(): number { return Math.floor(this.tokens); }
 
@@ -22,7 +35,9 @@ export class PrStatusTokenBucket {
 
   tryTake(now = Date.now(), minimumRemaining = 0): boolean {
     this.tokens = this.refilled(now);
-    this.updatedAt = now;
+    // Never rewind the high-water mark on a backward clock step, or returning to
+    // the prior time would mint refill tokens for elapsed time that never passed.
+    this.updatedAt = Math.max(this.updatedAt, now);
 
     if (this.tokens < 1 + minimumRemaining) {
       return false;
@@ -35,9 +50,9 @@ export class PrStatusTokenBucket {
   private refilled(now: number): number {
     const elapsedMs = Math.max(0, now - this.updatedAt);
     return Math.min(
-      PR_STATUS_TOKEN_BUCKET_CAPACITY,
+      this.capacity,
       this.tokens +
-        (elapsedMs * PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE) / 60_000,
+        (elapsedMs * this.refillPerMinute) / 60_000,
     );
   }
 }
@@ -49,11 +64,16 @@ export class PrStatusTokenBucket {
  */
 export class ForgeHostTokenBuckets {
   private readonly buckets = new Map<string, PrStatusTokenBucket>();
+  private readonly options?: PrStatusTokenBucketOptions;
+
+  constructor(options?: PrStatusTokenBucketOptions) {
+    this.options = options;
+  }
 
   forKey(key: string): PrStatusTokenBucket {
     let bucket = this.buckets.get(key);
     if (!bucket) {
-      bucket = new PrStatusTokenBucket();
+      bucket = new PrStatusTokenBucket(this.options);
       this.buckets.set(key, bucket);
     }
     return bucket;
@@ -73,8 +93,9 @@ export class ForgeHostTokenBuckets {
 
   /** Lowest remaining balance across active buckets (or full capacity if none). */
   peekMinimum(now = Date.now()): number {
-    if (this.buckets.size === 0) return PR_STATUS_TOKEN_BUCKET_CAPACITY;
-    let min = PR_STATUS_TOKEN_BUCKET_CAPACITY;
+    const defaultCapacity = this.options?.capacity ?? PR_STATUS_TOKEN_BUCKET_CAPACITY;
+    if (this.buckets.size === 0) return defaultCapacity;
+    let min = defaultCapacity;
     for (const bucket of this.buckets.values()) {
       min = Math.min(min, bucket.peek(now));
     }

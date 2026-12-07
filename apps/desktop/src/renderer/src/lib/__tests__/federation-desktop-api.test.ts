@@ -323,4 +323,68 @@ describe("scopeDesktopApiToFederationTarget", () => {
     expect(scoped.researchProfileRuns).toBeUndefined();
     expect(scoped.openResearchWindow).toBeUndefined();
   });
+
+  it("routes retained PDF cover/byte reads and Files window opens to the owner, never local default-app open", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.string({ minLength: 1, maxLength: 32 }).filter((id) => id.trim().length > 0),
+        fc.string({ minLength: 1, maxLength: 64 }),
+        fc.oneof(
+          fc.constant(undefined),
+          fc.constant({ scope: "local" as const }),
+          fc.constant({ scope: "remote" as const, instanceId: "other-peer" }),
+        ),
+        async (instanceId, filePath, spoofedTarget) => {
+          const target = { scope: "remote" as const, instanceId };
+          const renderTranscriptPdfCover = vi.fn(async () => ({
+            dataUrl: "data:image/png;base64,AQID",
+            width: 100,
+            height: 120,
+            pageCount: 1,
+          }));
+          const readTranscriptPdf = vi.fn(async () => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }));
+          const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+          const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+          const scoped = scopeDesktopApiToFederationTarget(
+            {
+              renderTranscriptPdfCover,
+              readTranscriptPdf,
+              openTranscriptPdf,
+              openMarkdownFileViewer,
+            },
+            target,
+          )!;
+
+          // Never hand a peer's owner-local path to this machine's OS default app.
+          expect(scoped.openTranscriptPdf).toBeUndefined();
+
+          await scoped.renderTranscriptPdfCover!({ path: filePath, federationTarget: spoofedTarget });
+          expect(renderTranscriptPdfCover).toHaveBeenCalledExactlyOnceWith({
+            path: filePath,
+            federationTarget: target,
+          });
+
+          await scoped.readTranscriptPdf!({ path: filePath, federationTarget: spoofedTarget });
+          expect(readTranscriptPdf).toHaveBeenCalledExactlyOnceWith({
+            path: filePath,
+            federationTarget: target,
+          });
+
+          await scoped.openMarkdownFileViewer!({
+            context: { key: "claude:t1", title: "Files", federationTarget: spoofedTarget },
+            file: { path: filePath, label: "Doc.pdf", viewerKind: "pdf" },
+          });
+          expect(openMarkdownFileViewer).toHaveBeenCalledExactlyOnceWith({
+            context: {
+              key: `remote:${instanceId}:claude:t1`,
+              title: "Files",
+              federationTarget: target,
+            },
+            file: { path: filePath, label: "Doc.pdf", viewerKind: "pdf" },
+          });
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
 });

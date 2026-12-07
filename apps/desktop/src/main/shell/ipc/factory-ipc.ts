@@ -1,9 +1,31 @@
+import type {
+  FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
+  FactoryMergeResult, FactoryReadyResult, FactoryProjectsBatchResult,
+  FactoryQueueSnoozeRecord, FactoryQueueSnoozeRequest, FactoryQueueUnsnoozeRequest,
+} from "@pwragent/shared/factory-proof";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { isFactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryListProjectSkillsRequestPayload,
+  FactoryLocalItem,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryProjectSkillsResponse,
+  FactoryReadLocalItemsRequest,
+  FactoryWorkflowLibrarySnapshot,
+} from "@pwragent/shared/factory-workflow";
 import {
+  FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_LIST_SNOOZES_CHANNEL,
+  FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_UNSNOOZE_PR_CHANNEL,
+  FACTORY_READY_PR_CHANNEL,
+  FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
@@ -13,6 +35,12 @@ import {
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
+  FACTORY_READ_LOCAL_ITEMS_CHANNEL,
+  FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
+  FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
+  FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
 } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { resolveFactoryUiCommand } from "../factory-command-bus";
@@ -22,6 +50,12 @@ import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLoc
 import { requestShowThread } from "../window-show-thread";
 
 const channels = [
+  FACTORY_MERGE_PR_CHANNEL,
+  FACTORY_LIST_SNOOZES_CHANNEL,
+  FACTORY_SNOOZE_PR_CHANNEL,
+  FACTORY_UNSNOOZE_PR_CHANNEL,
+  FACTORY_READY_PR_CHANNEL,
+  FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
@@ -31,6 +65,12 @@ const channels = [
   FACTORY_PROJECTS_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
+  FACTORY_READ_LOCAL_ITEMS_CHANNEL,
+  FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
+  FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
+  FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
 ];
 
 function isTopFrame(event: IpcMainInvokeEvent): boolean {
@@ -46,7 +86,19 @@ function requireFactoryWindow(event: IpcMainInvokeEvent): void {
 export function registerFactoryIpcHandlers(
   owner: {
     readFactoryProject(request: unknown): Promise<FactoryProjectProjection>;
+    mergeFactoryPullRequest?(request: FactoryMergeRequest): Promise<FactoryMergeResult>;
+    markFactoryPullRequestReady?(request: FactoryPullRequestAction): Promise<FactoryReadyResult>;
+    readFactoryProjectsBatch?(request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult>;
+    listFactoryQueueSnoozes?(): Promise<FactoryQueueSnoozeRecord[]>;
+    snoozeFactoryPullRequest?(request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord>;
+    unsnoozeFactoryPullRequest?(request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }>;
     listFactoryProjects(includePinned?: boolean): Promise<FactoryProjectOption[]>;
+    readFactoryLocalItems?(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]>;
+    advanceFactoryLocalStep?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
+    openFactoryLocalPullRequest?(request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload>;
+    listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
+    readFactoryWorkflowLibrary?(): Promise<FactoryWorkflowLibrarySnapshot>;
+    saveFactoryWorkflowLibrary?(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
   },
   admission?: Pick<FactoryAdmission, "command">,
   landing?: false | ((request: unknown) => Promise<unknown>),
@@ -91,6 +143,43 @@ export function registerFactoryIpcHandlers(
     }
     if (!landing) throw new Error("Factory landing requires an active owner profile.");
     return landing(request);
+  });
+  for (const [channel, method] of [
+    [FACTORY_MERGE_PR_CHANNEL, "mergeFactoryPullRequest"],
+    [FACTORY_READY_PR_CHANNEL, "markFactoryPullRequestReady"],
+    [FACTORY_PROJECTS_BATCH_CHANNEL, "readFactoryProjectsBatch"],
+    [FACTORY_SNOOZE_PR_CHANNEL, "snoozeFactoryPullRequest"],
+    [FACTORY_UNSNOOZE_PR_CHANNEL, "unsnoozeFactoryPullRequest"],
+    [FACTORY_READ_LOCAL_ITEMS_CHANNEL, "readFactoryLocalItems"],
+    [FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, "advanceFactoryLocalStep"],
+    [FACTORY_OPEN_LOCAL_PR_CHANNEL, "openFactoryLocalPullRequest"],
+    [FACTORY_LIST_PROJECT_SKILLS_CHANNEL, "listFactoryProjectSkills"],
+    [FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, "saveFactoryWorkflowLibrary"],
+  ] as const) {
+    ipcMain.handle(channel, (event, request) => {
+      if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
+        || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+        throw new Error("Factory actions require the local operator window.");
+      }
+      if (!owner[method]) throw new Error("Factory requires an active owner profile.");
+      return owner[method](request);
+    });
+  }
+  ipcMain.handle(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, (event) => {
+    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
+      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+      throw new Error("Factory actions require the local operator window.");
+    }
+    if (!owner.readFactoryWorkflowLibrary) return { workflows: [], snippets: [], assignments: {} };
+    return owner.readFactoryWorkflowLibrary();
+  });
+  ipcMain.handle(FACTORY_LIST_SNOOZES_CHANNEL, (event) => {
+    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
+      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+      throw new Error("Factory actions require the local operator window.");
+    }
+    if (!owner.listFactoryQueueSnoozes) return [];
+    return owner.listFactoryQueueSnoozes();
   });
   ipcMain.handle(FACTORY_PROJECT_READ_CHANNEL, (event, request: unknown) => {
     if (!isTopFrame(event)

@@ -2091,6 +2091,9 @@ describe("Composer", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
 
+      // Its rows' density is the menu's own class; composer-menu-density.test
+      // holds every other action menu to the rows this class gives.
+      expect(screen.getByRole("menu")).toHaveClass("composer-dropdown__menu--dense");
       expect(screen.getByRole("menu")).toHaveStyle({
         transform: "translateX(208px)",
       });
@@ -26922,9 +26925,10 @@ describe("Composer", () => {
     })));
   });
 
-  it("inserts skill markdown from autocomplete and sends it through startTurn", async () => {
+  it.each(["codex", "acp:grok"] as const)("inserts skill markdown from autocomplete and sends it through %s startTurn", async (backend) => {
+    const path = backend === "acp:grok" ? "/repo/.grok/skills/frontend-design/SKILL.md" : "/repo/.codex/skills/frontend-design/SKILL.md";
     const startTurn = vi.fn(async () => ({
-      backend: "codex" as const,
+      backend,
       threadId: "thread-1",
       turnId: "turn-1",
     }));
@@ -26939,15 +26943,15 @@ describe("Composer", () => {
           {
             name: "frontend-design",
             description: "Design and verify renderer UI work.",
-            path: "/Users/fixture-user/.codex/skills/frontend-design/SKILL.md",
+            path,
             enabled: true,
           },
         ]}
         thread={{
           id: "thread-1",
-          title: "Build Codex client",
+          title: "Build client",
           titleSource: "explicit",
-          source: "codex",
+          source: backend,
           linkedDirectories: [],
           inbox: { inInbox: false },
         }}
@@ -26969,12 +26973,12 @@ describe("Composer", () => {
 
     await waitFor(() => {
       expect(startTurn).toHaveBeenCalledWith({
-        backend: "codex",
+        backend,
         threadId: "thread-1",
         input: [
           {
             type: "text",
-            text: "Use [$frontend-design](/Users/fixture-user/.codex/skills/frontend-design/SKILL.md)",
+            text: `Use [$frontend-design](${path})`,
           },
         ],
       });
@@ -29609,7 +29613,10 @@ describe("Composer", () => {
     });
   });
 
-  it("attaches a dropped non-image file as a path-only reference and appends it to the sent text", async () => {
+  it.each([
+    { name: "notes.txt", mimeType: "text/plain", label: "notes.txt" },
+    { name: "clip.wav", mimeType: "audio/wav", label: "clip.wav · File reference (audio input unavailable)" },
+  ])("labels a dropped $name and sends it as a file reference without native model support", async ({ name, mimeType, label }) => {
     (window as unknown as { __pwragentHomeDir?: string }).__pwragentHomeDir =
       "/Users/fixture-user";
     try {
@@ -29618,7 +29625,7 @@ describe("Composer", () => {
         threadId: "thread-1",
         turnId: "turn-1",
       }));
-      const notesFile = new File(["notes"], "notes.txt", { type: "text/plain" });
+      const file = new File(["fixture"], name, { type: mimeType });
 
       render(
         <Composer
@@ -29646,12 +29653,12 @@ describe("Composer", () => {
         dataTransfer: {
           files: [],
           items: [
-            { kind: "file", type: "text/plain", getAsFile: () => notesFile },
+            { kind: "file", type: mimeType, getAsFile: () => file },
           ],
         },
       });
 
-      expect(await screen.findByText("notes.txt")).toBeInTheDocument();
+      expect(await screen.findByText(label)).toBeInTheDocument();
       expect(normalizeImageFile).not.toHaveBeenCalled();
 
       await clickButton("Send");
@@ -29662,12 +29669,12 @@ describe("Composer", () => {
             input: [
               {
                 type: "text",
-                text: "Look at this\n\n[@notes.txt](~/notes/notes.txt)",
+                text: `Look at this\n\n[@${name}](~/notes/${name})`,
               },
               {
                 type: "localFile",
-                name: "notes.txt",
-                path: "/Users/fixture-user/notes/notes.txt",
+                name,
+                path: `/Users/fixture-user/notes/${name}`,
               },
             ],
           })
@@ -29675,7 +29682,7 @@ describe("Composer", () => {
       });
       // The submitted draft clears, and the file pill clears with it.
       await waitFor(() =>
-        expect(screen.queryByText("notes.txt")).not.toBeInTheDocument()
+        expect(screen.queryByText(label)).not.toBeInTheDocument()
       );
     } finally {
       delete (window as unknown as { __pwragentHomeDir?: string })

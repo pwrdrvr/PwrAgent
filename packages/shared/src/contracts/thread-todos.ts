@@ -467,6 +467,8 @@ export function threadTodoCiDeploymentReviewRequest(
 
 export type ThreadTodo = {
   id: string;
+  /** Project-owned operator reminder. Use sourceProject for navigation. */
+  ownerKind?: "project";
   /** A projected tracked review, whose status is owned by review tracking. */
   reviewId?: string;
   /** Present only on a viewer projection; state remains on the owner. */
@@ -803,6 +805,24 @@ export type ResolveThreadTodoRequest = {
    * unchecked. Without it the main process refuses, naming the open steps.
    */
   allowOpenItems?: boolean;
+};
+
+export type ResolveThreadTodoBatchItem = {
+  id: string;
+  status: Exclude<ThreadTodoStatus, "open">;
+  resolution?: ThreadTodoResolution;
+  allowOpenItems?: boolean;
+};
+
+/** Resolve multiple open cards at once. Local cards commit in one SQLite transaction. */
+export type ResolveThreadTodoBatchRequest = {
+  federationTarget?: FederationRemoteTarget;
+  items: ResolveThreadTodoBatchItem[];
+};
+
+export type ResolveThreadTodoBatchResponse = {
+  todos: ThreadTodo[];
+  failed?: Array<{ id: string; error: string }>;
 };
 
 /** The operator ticks or unticks one step. One commit. */

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   defaultThreadMaintenanceRules,
+  THREAD_MAINTENANCE_RUN_CONCURRENCY,
   THREAD_MAINTENANCE_SCAN_STEPS,
   type ThreadMaintenanceArchivedCheckout,
   type ThreadMaintenanceBuildOutput,
@@ -14,6 +15,7 @@ import {
   type ThreadMaintenanceRun,
   type ThreadMaintenanceRunItem,
   type ThreadMaintenanceScan,
+  type ThreadMaintenanceScanLane,
   type ThreadMaintenanceScanProgress,
   type ThreadMaintenanceScanStep,
   type ThreadMaintenanceSpace,
@@ -29,7 +31,7 @@ import {
 } from "@pwragent/shared/thread-archive-policy";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { PendingSpinner } from "../../components/PendingSpinner";
-import { CloseIcon, MinimizeIcon } from "../../icons";
+import { CloseIcon, JumpToIcon, MinimizeIcon } from "../../icons";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -70,6 +72,7 @@ import {
   type ThreadMaintenanceStoredPhase,
 } from "./thread-maintenance-run-state";
 import {
+  assignLanes,
   hasRunItems,
   itemAfterUnlockAndRemove,
   offersUnlockAndRemove,
@@ -80,6 +83,9 @@ import {
   stageText,
 } from "./thread-maintenance-run-items";
 import type { ThreadMaintenanceSessionStatus } from "./thread-maintenance-session";
+import { ArchiveSettledFrame, type ArchiveSettledCleanup } from "./ArchiveSettledView";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
+import { archiveSettledArchiving, archiveSettledBusy, type ArchiveSettledController } from "./useArchiveSettledRun";
 import { groupKeptCheckouts, keptGuidance, pullRequestHref, spaceOf, type KeptGroup } from "./thread-maintenance-kept";
 
 type Phase = ThreadMaintenancePhase;
@@ -143,6 +149,18 @@ export function ThreadMaintenanceDialog(props: {
   minimized?: boolean;
   /** Tells the host where the session is, for its minimized notice. */
   onStatus?: (status: ThreadMaintenanceSessionStatus) => void;
+  /** Archive Settled: the Settled threads tab, and the sidebar's compact
+   * form for one project. Its run lives in the host, not the dialog. */
+  settled?: {
+    controller: ArchiveSettledController;
+    directories: readonly ArchiveSettledDirectory[];
+    cleanup?: ArchiveSettledCleanup;
+    project?: ArchiveSettledDirectory;
+    /** Open on the Settled threads tab. */
+    open: boolean;
+    compact: boolean;
+    onExpand?: () => void;
+  };
 }) {
   const api = props.desktopApi;
   const policy = useMemo(() => normalizeThreadArchivePolicy(props.policy), [props.policy]);
@@ -151,6 +169,9 @@ export function ThreadMaintenanceDialog(props: {
     [props.hibernationPolicy],
   );
   const [mode, setMode] = useState<ThreadMaintenanceMode>("combined");
+  const [settledTab, setSettledTab] = useState(props.settled?.open === true);
+  const settled = props.settled;
+  const onSettledTab = Boolean(settled && settledTab);
   const [plan, setPlan] = useState<ThreadMaintenancePlan>(DEFAULT_THREAD_MAINTENANCE_PLAN);
   const [rules, setRules] = useState<ThreadMaintenanceRules>(() => defaultThreadMaintenanceRules(policy));
   // This scan's idle days for hibernation. Settings, and the hourly sweep, keep
@@ -176,9 +197,12 @@ export function ThreadMaintenanceDialog(props: {
   // the dialog again shows it. With a host that keeps sessions, Escape
   // minimizes: an edited plan is worth keeping too. Only Close discards.
   const canMinimize = Boolean(props.onMinimize);
+  // The sidebar's compact Archive Settled is a confirmation: Escape cancels
+  // it, as Cancel does, except while it archives, when it only minimizes.
+  const escapeCloses = Boolean(settled && settledTab && settled.compact && !archiveSettledArchiving(settled.controller.state));
   const dialogRef = useModalDialog<HTMLDivElement>({
     open: !props.minimized,
-    onClose: () => (canMinimize ? props.onMinimize! : props.onClose)(),
+    onClose: () => (canMinimize && !escapeCloses ? props.onMinimize! : props.onClose)(),
   });
 
   // Every snapshot goes through newerRun, so a late apply reply cannot undo
@@ -285,8 +309,10 @@ export function ThreadMaintenanceDialog(props: {
   const statusDetail = phase === "finished" && run ? ` · ${receiptLine(run, scan)}` : headChip ? ` · ${headChip}` : "";
   const onStatus = props.onStatus;
   useEffect(() => {
+    // The Settled threads tab reports its own run.
+    if (onSettledTab) return;
     onStatus?.({ phase, ...(statusDetail ? { detail: statusDetail.slice(3) } : {}) });
-  }, [onStatus, phase, statusDetail]);
+  }, [onSettledTab, onStatus, phase, statusDetail]);
 
   const closeLabel = !props.onMinimize || phase === "finished"
     ? "Close thread maintenance"
@@ -303,6 +329,38 @@ export function ThreadMaintenanceDialog(props: {
     ...(scan ? { scanAt: scan.finishedAt ?? scan.startedAt } : {}),
     ...(props.onOpenThread ? { onOpenThread: props.onOpenThread } : {}),
   };
+
+  const settledLocked = Boolean(settled && (archiveSettledBusy(settled.controller.state)
+    || settled.controller.state.phase === "finding"));
+  const tabs = (
+    <ModeTabs mode={onSettledTab ? "settled" : mode} disabled={phase !== "plan" || settledLocked}
+      settled={Boolean(settled)}
+      onChange={(next) => {
+        if (next === "settled") setSettledTab(true);
+        else {
+          setSettledTab(false);
+          setMode(next);
+        }
+      }} />
+  );
+
+  if (settled && onSettledTab) {
+    return (
+      <div className="thread-maintenance-modal" hidden={props.minimized}>
+        <ArchiveSettledFrame dialogRef={dialogRef} compact={settled.compact}
+          {...(settled.compact ? {} : { tabs })}
+          controller={settled.controller} directories={settled.directories}
+          {...(settled.project ? { defaultProject: settled.project } : {})}
+          {...(settled.cleanup ? { cleanup: settled.cleanup } : {})}
+          {...(api ? { desktopApi: api } : {})}
+          onClose={props.onClose}
+          {...(props.onMinimize ? { onMinimize: props.onMinimize } : {})}
+          {...(settled.onExpand ? { onExpand: settled.onExpand } : {})}
+          {...(props.onOpenThread ? { onOpenThread: props.onOpenThread } : {})}
+          {...(props.onStatus ? { onStatus: props.onStatus } : {})} />
+      </div>
+    );
+  }
 
   return (
     <div className="thread-maintenance-modal" hidden={props.minimized}>
@@ -324,7 +382,7 @@ export function ThreadMaintenanceDialog(props: {
               type="button" onClick={props.onClose}><CloseIcon size={14} /></button>
           </div>
         </div>
-        <ModeTabs mode={mode} disabled={phase !== "plan"} onChange={setMode} />
+        {tabs}
         <div className="thread-maintenance__body">
           {phase === "plan" ? (
             <PlanView mode={mode} plan={plan} rules={rules} policy={policy} hibernationPolicy={hibernationPolicy}
@@ -385,10 +443,19 @@ export function ThreadMaintenanceDialog(props: {
 
 }
 
-function ModeTabs(props: { mode: ThreadMaintenanceMode; disabled: boolean; onChange: (mode: ThreadMaintenanceMode) => void }) {
+function ModeTabs(props: {
+  mode: ThreadMaintenanceMode | "settled";
+  disabled: boolean;
+  /** Offers the Settled threads tab, second, after Combined. */
+  settled: boolean;
+  onChange: (mode: ThreadMaintenanceMode | "settled") => void;
+}) {
+  const tabs: { mode: ThreadMaintenanceMode | "settled"; label: string }[] = props.settled
+    ? [MODE_TABS[0]!, { mode: "settled", label: "Settled threads" }, ...MODE_TABS.slice(1)]
+    : MODE_TABS;
   return (
     <div className="thread-maintenance__tabs" role="radiogroup" aria-label="Steps to run">
-      {MODE_TABS.map((tab) => (
+      {tabs.map((tab) => (
         <button key={tab.mode} aria-checked={props.mode === tab.mode} role="radio" type="button"
           className={`thread-maintenance__tab${props.mode === tab.mode ? " is-active" : ""}`}
           disabled={props.disabled} onClick={() => props.onChange(tab.mode)}>
@@ -566,8 +633,9 @@ function scanTitle(progress: ThreadMaintenanceScanProgress): string {
   }
 }
 
-/** The scan's live status: the step, how far it is, and what it is reading
- * now. Its height never changes, so the rows under it stay put. */
+/** The scan's live status: the step, how far it is, and one row per item
+ * it checks at once, each saying what that item alone is doing. Its height
+ * never changes within a scan, so the rows under it stay put. */
 function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMaintenanceScanProgress; startedAt?: number }) {
   const { progress } = props;
   const title = progress ? scanTitle(progress) : "Starting the scan…";
@@ -577,10 +645,17 @@ function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMain
   const count = checking ? `${progress.processed} of ${progress.total}`
     : progress?.found !== undefined ? `${progress.found} found`
       : `step ${stepNumber} of ${props.steps.length}`;
-  // What it reads now: the items in flight, else the listing's own words.
-  const now = progress?.inFlight.length ? `${progress.detail ? `${progress.detail} · ` : ""}now: ${progress.inFlight.join(" · ")}`
+  // The lane rows a scan has shown stay, so the card never shrinks mid-scan.
+  const [laneRows, setLaneRows] = useState(0);
+  const rows = Math.max(laneRows, progress?.laneCount ?? 0, progress?.lanes?.length ?? 0);
+  if (rows !== laneRows) setLaneRows(rows);
+  // The step's own words; the items in flight speak in their lanes. A sender
+  // without lanes still names its items on this line. Above the lanes an
+  // empty line is left out; without them it holds the card's height.
+  const now = !progress?.lanes && progress?.inFlight.length
+    ? `${progress.detail ? `${progress.detail} · ` : ""}now: ${progress.inFlight.join(" · ")}`
     : progress?.detail || progress?.root ? [progress.detail, progress.root].filter(Boolean).join(" · ")
-      : "\u00a0";
+      : rows ? undefined : "\u00a0";
   return (
     <div className="thread-maintenance__scan-card">
       <div className="thread-maintenance__progress-top">
@@ -596,9 +671,96 @@ function ScanStatus(props: { steps: readonly ReviewStep[]; progress?: ThreadMain
       <div aria-hidden="true" className={`thread-maintenance__bar${checking ? "" : " is-waiting"}`}>
         <span style={{ width: `${Math.round(100 * fraction)}%` }} />
       </div>
-      <p className="thread-maintenance__path thread-maintenance__scan-now">{now}</p>
+      {now !== undefined ? <p className="thread-maintenance__path thread-maintenance__scan-now">{now}</p> : null}
+      {rows ? <ScanLanes rows={rows} lanes={progress?.lanes ?? []} /> : null}
     </div>
   );
+}
+
+/** A scan lane running this long reads as slow, so a stuck checkout stands
+ * out. A scan item usually takes seconds. */
+const SLOW_SCAN_LANE_MS = 30_000;
+/** A run item saves a snapshot and often takes most of a minute, so a run
+ * lane reads as slow only well past that. */
+const SLOW_RUN_LANE_MS = 120_000;
+
+/** The folder a lane reads, cut to its last segments: the start of the path
+ * is the checkout the row already names. */
+function laneFolder(root: string): string {
+  const parts = root.split(/[\\/]+/).filter(Boolean);
+  // Keep the path's own separator, so a Windows path still reads as one.
+  const separator = root.includes("\\") && !root.includes("/") ? "\\" : "/";
+  return parts.length > 3 ? `…${separator}${parts.slice(-3).join(separator)}` : root;
+}
+
+/** One row per item the scan checks at once. An item keeps its row from start
+ * to end; a free row says so. Not a live region: the step title announces. */
+function ScanLanes(props: { rows: number; lanes: readonly ThreadMaintenanceScanLane[] }) {
+  const rows = Math.max(props.rows, ...props.lanes.map((lane) => lane.slot + 1));
+  const slots: (Lane | undefined)[] = Array.from({ length: rows }, () => undefined);
+  for (const lane of props.lanes) {
+    slots[lane.slot] = { key: `${lane.slot}:${lane.name}`, name: lane.name, doing: lane.detail, folder: lane.root, startedAt: lane.startedAt };
+  }
+  return <LaneList label={`Checking now: ${props.lanes.length} of ${rows}`} slots={slots} slowAfterMs={SLOW_SCAN_LANE_MS} />;
+}
+
+/** One item in a lane row: what it is, what it is doing, since when, and an
+ * optional action at the end of the row. */
+type Lane = { key: string; name: string; doing?: string; folder?: string; startedAt?: number; action?: ReactNode };
+
+/** Fixed rows for work running in parallel, one line each, so many items
+ * read at a glance and nothing jumps as items finish. Scan and run share it. */
+function LaneList(props: { label: string; slots: readonly (Lane | undefined)[]; slowAfterMs: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const actions = props.slots.some((lane) => lane?.action);
+  return (
+    <ol className={`thread-maintenance__lanes${actions ? " has-actions" : ""}`} aria-label={props.label}>
+      {props.slots.map((lane, slot) => {
+        if (!lane) {
+          return (
+            <li key={`free-${slot}`} className="thread-maintenance__lane is-idle">
+              <span aria-hidden="true" className="thread-maintenance__lane-dot" />
+              <span className="thread-maintenance__lane-name">free</span>
+            </li>
+          );
+        }
+        const elapsed = lane.startedAt !== undefined ? Math.max(0, now - lane.startedAt) : undefined;
+        const doing = [lane.doing, lane.folder ? laneFolder(lane.folder) : undefined].filter(Boolean).join(" · ");
+        return (
+          <li key={lane.key} className="thread-maintenance__lane" title={[lane.name, lane.doing, lane.folder].filter(Boolean).join("\n")}>
+            <span aria-hidden="true" className="thread-maintenance__lane-dot" />
+            <span className="thread-maintenance__lane-name">{lane.name}</span>
+            <span className="thread-maintenance__lane-doing">{doing}</span>
+            <span className={`thread-maintenance__lane-elapsed${elapsed !== undefined && elapsed >= props.slowAfterMs ? " is-slow" : ""}`}>
+              {elapsed !== undefined ? formatElapsed(elapsed) : ""}
+            </span>
+            {actions ? <span className="thread-maintenance__lane-action">{lane.action}</span> : null}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/**
+ * Gives each item a row it keeps until it leaves the list: a new item takes
+ * the lowest free row, so the items still running never move.
+ */
+function useStableSlots<T>(items: readonly T[], key: (item: T) => string, rows: number): (T | undefined)[] {
+  const ids = items.map(key);
+  const [assigned, setAssigned] = useState(() => assignLanes(new Map(), ids));
+  // Derive during render, as React does for state from props: the next
+  // assignment builds on the last one, never on a fresh map.
+  const current = ids.length === assigned.size && ids.every((id) => assigned.has(id)) ? assigned : assignLanes(assigned, ids);
+  if (current !== assigned) setAssigned(current);
+  const length = Math.max(rows, ...[...current.values()].map((slot) => slot + 1));
+  const slots: (T | undefined)[] = Array.from({ length }, () => undefined);
+  items.forEach((item, index) => { slots[current.get(ids[index]!)!] = item; });
+  return slots;
 }
 
 /** Time since `since`, counting up once a second, so a long step reads as
@@ -1711,11 +1873,37 @@ function RunItemGroup(props: {
       <div className="thread-maintenance__run-head">
         <p className="thread-maintenance__eyebrow">{props.title}</p>
       </div>
-      <ul className="thread-maintenance__run-rows">
-        {props.items.map((item) => <RunItemRow key={item.itemId} item={item} onOpenThread={props.onOpenThread}
-          unlock={props.unlock} />)}
-      </ul>
+      {props.tone === "active" ? <RunLanes items={props.items} onOpenThread={props.onOpenThread} /> : (
+        <ul className="thread-maintenance__run-rows">
+          {props.items.map((item) => <RunItemRow key={item.itemId} item={item} onOpenThread={props.onOpenThread}
+            unlock={props.unlock} />)}
+        </ul>
+      )}
     </section>
+  );
+}
+
+/** The items a run works on now, one lane each, like the scan's: its stage
+ * and the end of its path on one line, with its own time. */
+function RunLanes(props: { items: ThreadMaintenanceRunItem[]; onOpenThread?: OpenThread }) {
+  const slots = useStableSlots(props.items, (item) => item.itemId, THREAD_MAINTENANCE_RUN_CONCURRENCY);
+  return (
+    <LaneList label={`Working now: ${props.items.length} of ${slots.length}`} slowAfterMs={SLOW_RUN_LANE_MS} slots={slots.map((item) => item && {
+      key: item.itemId,
+      name: item.object,
+      doing: stageText(item),
+      ...(item.path && item.path !== item.object ? { folder: item.path } : {}),
+      ...(item.startedAt !== undefined ? { startedAt: item.startedAt } : {}),
+      ...(props.onOpenThread && item.backend && item.threadId ? {
+        action: (
+          <button aria-label={`Open thread ${item.object}`} className="thread-maintenance__lane-open tooltip-target"
+            data-tooltip="Open thread" type="button"
+            onClick={() => props.onOpenThread!({ backend: item.backend!, threadId: item.threadId! })}>
+            <JumpToIcon size={13} />
+          </button>
+        ),
+      } : {}),
+    })} />
   );
 }
 

@@ -33,6 +33,7 @@ import {
 import {
   publishOperatorFocus,
   readOperatorFocus,
+  recordOperatorWindowFocus,
   resetOperatorFocusRegistry,
 } from "../shell/native-voice/operator-focus-registry";
 
@@ -215,7 +216,8 @@ describe("Factory review-vs-logic staleness classification", () => {
       "apps/desktop/AGENTS.md",
       "CLAUDE.md",
       ".agents/skills/model-based-bug-hunt/SKILL.md",
-      ".pwragent/factory.toml",
+      ".pwragent/FACTORY.md",
+      ".pwragent/workflows/bugfix.md",
       ".github/workflows/ci.yml",
     );
 
@@ -255,14 +257,15 @@ describe("Factory review-vs-logic staleness classification", () => {
     );
   });
 
-  it("never downgrades AGENTS.md, CLAUDE.md, skills, factory.toml, or workflows to doc-only", () => {
+  it("never downgrades AGENTS.md, CLAUDE.md, skills, FACTORY.md, or workflows to doc-only", () => {
     for (const file of [
       "AGENTS.md",
       "apps/desktop/AGENTS.md",
       "CLAUDE.md",
       ".agents/skills/foo/SKILL.md",
       ".claude/skills/foo/SKILL.md",
-      ".pwragent/factory.toml",
+      ".pwragent/FACTORY.md",
+      ".pwragent/workflows/bugfix.md",
       ".github/workflows/release.yml",
     ]) {
       expect(classifyReviewChangedPath(file)).toBe("logic");
@@ -1316,6 +1319,7 @@ describe("focus_factory_item round-trip and FactoryCommandBus sender verificatio
         queuePrNumbers: [42, 43],
       },
     };
+    recordOperatorWindowFocus(factoryWc, "factory");
     publishOperatorFocus({ webContents: factoryWc, focus: updatedFocus });
     expect(resolveFactoryUiCommand({
       senderId: factoryWc.id,

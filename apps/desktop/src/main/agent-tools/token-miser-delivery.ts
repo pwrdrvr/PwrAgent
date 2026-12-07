@@ -20,9 +20,10 @@ export async function retrievalSuccess(params: {
   structuredContent: Record<string, unknown>;
   visibleText: string;
   kind?: "summary" | "source";
+  directDelivery?: boolean;
 }) {
-  if (params.context.backend && params.context.backend !== "codex") {
-    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.context.backend);
+  if (params.directDelivery || (params.context.backend && params.context.backend !== "codex")) {
+    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.context.backend ?? "codex");
     const maxBytes = params.maxResponseCharacters
       ? Math.min(params.maxResponseCharacters, providerCapBytes)
       : providerCapBytes;

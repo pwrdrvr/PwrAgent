@@ -3,9 +3,29 @@ import fc from "fast-check";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TranscriptUpdate } from "./transcript-fixture";
 
-async function open(page: Page) {
+const BUNDLED_TRANSCRIPT_FONTS = [
+  '400 13px "Geist Sans"',
+  '500 13px "Geist Sans"',
+  '600 13px "Geist Sans"',
+  '700 13px "Geist Sans"',
+  '800 13px "Geist Sans"',
+  '400 12px "Geist Mono"',
+  '500 12px "Geist Mono"',
+  '600 12px "Geist Mono"',
+  '700 12px "Geist Mono"',
+] as const;
+
+async function open(page: Page, options: { settleFonts?: boolean } = {}) {
   await page.goto("/transcript.html");
   await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  if (options.settleFonts !== false) {
+    // Load the bundled transcript faces before rendering so lazy font swaps
+    // cannot reflow rows between `before` and `after` measurements under CI load.
+    await page.evaluate(async (fonts) => {
+      await Promise.all(fonts.map((font) => document.fonts.load(font)));
+      await document.fonts.ready;
+    }, BUNDLED_TRANSCRIPT_FONTS);
+  }
 }
 
 type ReadingPosition = "gallery" | "near-tail" | "top";
@@ -529,11 +549,16 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
       id: "commentary-4",
       role: "assistant" as const,
       phase: "commentary" as const,
+      // Answers carry no visible role label, so this note supplies the room
+      // below the pinned command toggle. Without it, collapsing the command
+      // reaches the end of the scroll range and the browser clamps scrollTop,
+      // which moves the toggle for a reason this test does not cover.
       text: "Final pass checking the sticky header unsticks naturally once scrolled past the turn and preserves collapse state across streaming.\n\n"
         + "Additional verification notes:\n"
         + "- Active turn work stays anchored beneath the user prompt across live updates and cold thread/read replay.\n"
         + "- Clicking a pinned disclosure header collapses it in place and immediately re-opening it keeps the toggle under the pointer.\n"
-        + "- Keyboard Tab navigation clears the sticky header stack without nudging pinned headers.",
+        + "- Keyboard Tab navigation clears the sticky header stack without nudging pinned headers.\n"
+        + "- Collapsing a long command card under the sticky header leaves the rows below it where they were.",
       turn: activeTurn,
     },
     {
@@ -830,6 +855,80 @@ test("a measured transcript keeps the reading line and bottom-follow through dis
   await expect.poll(distance).toBeLessThanOrEqual(1);
 });
 
+test("command card disclosure controls keep their position when lazy fonts finish loading", async ({ page }) => {
+  let releaseFonts!: () => void;
+  const fontsGate = new Promise<void>((resolve) => {
+    releaseFonts = resolve;
+  });
+  let gatedRequests = 0;
+  await page.route("**/*.woff2", async (route) => {
+    const url = route.request().url();
+    if (url.includes("geist-mono") || url.includes("geist-sans-latin-700")) {
+      gatedRequests += 1;
+      await fontsGate;
+    }
+    await route.continue();
+  });
+
+  await open(page, { settleFonts: false });
+  try {
+    await page.evaluate(() => window.transcriptLayout.renderEntries([
+      {
+        type: "activity", id: "cmd-bare", summary: "Ran verification", status: "completed",
+        details: [{ kind: "command", id: "c1", label: "Ran verification",
+          command: { displayCommand: "verify", output: "result\n".repeat(35) } }],
+      },
+      {
+        type: "activity", id: "cmd-meta", summary: "Ran build", status: "completed",
+        details: [{ kind: "command", id: "c2", label: "Ran build",
+          command: { displayCommand: "pnpm build", cwd: "/repo/apps/desktop", exitCode: 0, output: "line\n".repeat(35) } }],
+      },
+    ], { height: 720 }));
+    // Settle the base sans face before opening command cards so only the gated
+    // command-card fonts can swap between `before` and `after`.
+    await page.evaluate(async () => {
+      await document.fonts.load('400 11px "Geist Sans"');
+      await document.fonts.ready;
+    });
+
+    const list = page.locator(".transcript-list__items");
+    for (const name of ["Ran verification", "Ran build"]) {
+      await list.getByRole("button", { name }).click();
+    }
+    const showMoreButtons = list.getByRole("button", { name: /Show \d+ more lines/ });
+    await expect(showMoreButtons).toHaveCount(2);
+    await expect.poll(() => gatedRequests).toBeGreaterThan(0);
+
+    const measure = () => list.evaluate((root) => ({
+      metas: Array.from(root.querySelectorAll(".transcript-command__meta"), (el) => {
+        const rect = el.getBoundingClientRect();
+        return { top: rect.top, height: rect.height };
+      }),
+      toggles: Array.from(root.querySelectorAll(".transcript-command__toggle"), (el) => {
+        const rect = el.getBoundingClientRect();
+        return { top: rect.top, left: rect.left, width: rect.width, height: rect.height };
+      }),
+    }));
+
+    const before = await measure();
+
+    releaseFonts();
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const monoLoaded = await page.evaluate(() =>
+      Array.from(document.fonts).some((font) => font.family.includes("Geist Mono") && font.status === "loaded"),
+    );
+    expect(monoLoaded).toBe(true);
+
+    const after = await measure();
+    expect(after).toEqual(before);
+  } finally {
+    releaseFonts();
+  }
+});
+
 test("live appends keep an open table viewer's source row mounted", async ({ page }) => {
   await open(page);
   await page.evaluate(() => window.transcriptLayout.renderEntries([
@@ -941,11 +1040,136 @@ test("restores the same reading row after losing measured heights on remount", a
     });
   }
   await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
-  // Settle initial measurements before leaving the thread.
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  // Settle fonts and initial measurements before leaving the thread.
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
   const before = await readingPosition();
   await page.evaluate(() => window.transcriptLayout.reopen());
   await expect.poll(readingPosition).toEqual(before);
+});
+
+test("settles bundled fonts before measuring remount position against a wider fallback", async ({ page }) => {
+  let releaseFonts!: () => void;
+  const fontsGate = new Promise<void>((resolve) => {
+    releaseFonts = resolve;
+  });
+  let fontRequests = 0;
+  await page.route("**/*.woff2", async (route) => {
+    fontRequests += 1;
+    await fontsGate;
+    await route.continue();
+  });
+  await page.addInitScript(() => {
+    const style = document.createElement("style");
+    style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
+    document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
+  });
+  let opening: Promise<void> | undefined;
+  try {
+    let opened = false;
+    opening = open(page).then(() => {
+      opened = true;
+    });
+    await expect.poll(() => fontRequests).toBeGreaterThan(0);
+    expect(opened).toBe(false);
+    releaseFonts();
+    await opening;
+    expect(opened).toBe(true);
+    const sansLoaded = await page.evaluate(() =>
+      Array.from(document.fonts).some((font) => font.family.includes("Geist Sans") && font.status === "loaded"),
+    );
+    expect(sansLoaded).toBe(true);
+
+    await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+      type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat(i % 7 * 20)}`,
+    })), { height: 360 }));
+    const list = page.locator(".transcript-list__items");
+    await list.evaluate(el => {
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+      el.scrollTop = el.scrollHeight / 2;
+    });
+    const readingPosition = () => list.evaluate(el => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.bottom >= top;
+      });
+      return { id: row?.dataset.entryId, offset: row && Math.round(row.getBoundingClientRect().top - top) };
+    });
+    await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const before = await readingPosition();
+    await page.evaluate(() => window.transcriptLayout.reopen());
+    await expect.poll(readingPosition).toEqual(before);
+  } finally {
+    releaseFonts();
+    await opening?.catch(() => undefined);
+  }
+});
+
+test("keeps the anchored row top pinned across remount when a lazy font shrinks the row", async ({ page }) => {
+  let releaseFonts!: () => void;
+  const fontsGate = new Promise<void>((resolve) => {
+    releaseFonts = resolve;
+  });
+  let fontRequests = 0;
+  await page.route("**/*.woff2", async (route) => {
+    fontRequests += 1;
+    await fontsGate;
+    await route.continue();
+  });
+  await page.addInitScript(() => {
+    const style = document.createElement("style");
+    style.textContent = ':root { --font-sans: "Geist Sans", Verdana, "DejaVu Sans", monospace !important; }';
+    document.addEventListener("DOMContentLoaded", () => document.head.append(style), { once: true });
+  });
+  try {
+    await open(page, { settleFonts: false });
+    await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+      type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat((i % 7 + 1) * 20)}`,
+    })), { height: 360 }));
+    const list = page.locator(".transcript-list__items");
+    await list.evaluate(el => {
+      el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+      el.scrollTop = el.scrollHeight / 2;
+    });
+    const rowBox = (id: string) => list.evaluate((el, entryId) => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = el.querySelector<HTMLElement>(`[data-entry-id="${entryId}"]`);
+      if (!row) return undefined;
+      const rect = row.getBoundingClientRect();
+      return { top: rect.top - top, height: rect.height };
+    }, id);
+    const readingRow = () => list.evaluate(el => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element =>
+        element.getBoundingClientRect().bottom >= top,
+      );
+      return row?.dataset.entryId;
+    });
+    // Any row in the middle half of the 80 will do: the half-height scroll
+    // lands where the measured tail and the 88px estimates for the rest put
+    // it, which moves whenever a message's height changes.
+    await expect.poll(readingRow).toMatch(/^[2-5]\d$/);
+    await expect.poll(() => fontRequests).toBeGreaterThan(0);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const anchoredId = (await readingRow())!;
+    const before = (await rowBox(anchoredId))!;
+
+    await page.evaluate(() => window.transcriptLayout.reopen());
+    releaseFonts();
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const after = (await rowBox(anchoredId))!;
+    expect(after.height).toBeLessThan(before.height);
+    expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(1);
+  } finally {
+    releaseFonts();
+  }
 });
 
 test("keeps Find counts and native highlights equal to rendered text through streamed Markdown edits", async ({ page }) => {
@@ -1031,4 +1255,768 @@ test("keeps Find counts and native highlights equal to rendered text through str
   await page.evaluate(() => window.transcriptLayout.find(true));
   await input.fill("kk");
   await check("kk");
+});
+
+test("keeps scroll position completely still while scrolled up in a windowed active thread as entries append", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const completedTurn = { id: "turn-1", status: "completed" as const, startedAt: 1_000, completedAt: 931_000, durationMs: 930_000 };
+    const activeTurn = { id: "turn-2", status: "in_progress" as const, startedAt: Date.now() - 60_000 };
+    const entries: AppServerThreadEntry[] = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        type: "message" as const,
+        id: `earlier-${i}`,
+        role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        text: `Earlier turn message ${i}\n\n${"Paragraph context for earlier turn. ".repeat(6)}`,
+        turn: { id: `turn-earlier-${Math.floor(i / 2)}`, status: "completed" as const },
+      })),
+      {
+        type: "message" as const,
+        id: "prompt-main",
+        role: "user" as const,
+        text: "Fix Codex thread/closed unknown notification warning.\n\nThis task's steps are a to-do card on this thread with the key \"plan\".",
+        turn: completedTurn,
+      },
+      ...Array.from({ length: 119 }, (_, i) => ({
+        type: "activity" as const,
+        id: `tool-${i}`,
+        summary: `Inspected file ${i}`,
+        status: "completed" as const,
+        details: [{ id: `detail-${i}`, kind: "read" as const, label: `Read file ${i}` }],
+        turn: completedTurn,
+      })),
+      {
+        type: "message" as const,
+        id: "audit-answer",
+        role: "assistant" as const,
+        phase: "final" as const,
+        text: Array.from({ length: 14 }, (_, i) => `### Section ${i + 1}\n\nDetailed audit finding ${i + 1} with code references and analysis.`).join("\n\n"),
+        turn: completedTurn,
+      },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        type: "message" as const,
+        id: `active-msg-${i}`,
+        role: "assistant" as const,
+        text: `Follow-up note ${i}\n\n${"Additional streamed context. ".repeat(4)}`,
+        turn: activeTurn,
+      })),
+    ];
+    window.transcriptLayout.renderEntries(entries, {
+      height: 460,
+      activeTurnId: activeTurn.id,
+      activeTurnStartedAt: activeTurn.startedAt,
+      pendingStatusText: "Working",
+      useWindow: true,
+    });
+  });
+
+  const list = page.locator(".transcript-list__items");
+  await expect(list.locator('[data-entry-id="active-msg-29"]')).toBeInViewport();
+
+  // Scroll up to read the audit-answer message (past the default window boundary).
+  await list.evaluate(async (scroller) => {
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+
+  // Scroll until audit-answer is visible in the viewport.
+  await expect.poll(async () => {
+    return list.evaluate((scroller) => {
+      const target = scroller.querySelector<HTMLElement>('[data-entry-id="audit-answer"]');
+      if (target) return true;
+      scroller.scrollTop = 0;
+      scroller.dispatchEvent(new Event("scroll"));
+      return false;
+    });
+  }).toBe(true);
+
+  const baseline = await list.evaluate(async (scroller) => {
+    const target = scroller.querySelector<HTMLElement>('[data-entry-id="audit-answer"]')!;
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 }));
+    scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 40;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const rect = target.getBoundingClientRect();
+    return {
+      top: rect.top - scroller.getBoundingClientRect().top,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+
+  // Append 25 new messages and tool updates at the bottom while scrolled up.
+  for (let i = 0; i < 25; i++) {
+    const after = await page.evaluate(async (idx) => {
+      window.transcriptLayout.appendEntry({
+        type: "message",
+        id: `live-append-${idx}`,
+        role: "assistant",
+        text: `Live appended message ${idx}\n\n${"Active work output line. ".repeat(8)}`,
+        turn: { id: "turn-2", status: "in_progress" },
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+      const target = scroller.querySelector<HTMLElement>('[data-entry-id="audit-answer"]');
+      return {
+        mounted: Boolean(target),
+        top: target ? target.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null,
+        scrollTop: scroller.scrollTop,
+      };
+    }, i);
+    expect(after.mounted, `append ${i}: audit-answer must remain mounted`).toBe(true);
+    expect(Math.abs((after.top ?? 9999) - baseline.top), `append ${i}: visual position shifted`).toBeLessThan(1);
+    expect(Math.abs(after.scrollTop - baseline.scrollTop), `append ${i}: scrollTop moved`).toBeLessThan(1);
+  }
+});
+
+test("keeps scroll position still when crossing the virtualization threshold (24 -> 25 rows) while scrolled up", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const entries: AppServerThreadEntry[] = Array.from({ length: 24 }, (_, i) => ({
+      type: "message",
+      id: `row-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `Row ${i}\n\n${"Tall variable content to diverge from estimated stride. ".repeat((i % 5) * 8 + 2)}`,
+    }));
+    window.transcriptLayout.renderEntries(entries, { height: 420, pendingStatusText: "Working" });
+  });
+
+  const list = page.locator(".transcript-list__items");
+  const baseline = await list.evaluate(async (scroller) => {
+    const target = scroller.querySelector<HTMLElement>('[data-entry-id="row-3"]')!;
+    const box = target.firstElementChild ?? target;
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -100 }));
+    scroller.scrollTop += box.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 36;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      top: box.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+  expect(baseline.top).toBeGreaterThanOrEqual(0);
+  expect(baseline.top).toBeLessThan(200);
+
+  // Cross 24 -> 25 (enables virtualization) and keep appending through 32.
+  for (let i = 24; i < 32; i++) {
+    const after = await page.evaluate(async (idx) => {
+      window.transcriptLayout.appendEntry({
+        type: "message",
+        id: `row-${idx}`,
+        role: "assistant",
+        text: `Appended row ${idx}\n\n${"More streamed text. ".repeat(12)}`,
+      });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+      const target = scroller.querySelector<HTMLElement>('[data-entry-id="row-3"]');
+      const box = target ? (target.firstElementChild ?? target) : null;
+      return {
+        mounted: Boolean(target),
+        top: box ? box.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null,
+        scrollTop: scroller.scrollTop,
+      };
+    }, i);
+    expect(after.mounted, `append ${i}: row-3 must stay mounted`).toBe(true);
+    expect(Math.abs((after.top ?? 9999) - baseline.top), `append ${i}: row-3 shifted on screen`).toBeLessThan(1);
+    expect(Math.abs(after.scrollTop - baseline.scrollTop), `append ${i}: scrollTop shifted`).toBeLessThan(1);
+  }
+});
+
+test("keeps scroll position still in a virtualized transcript during bottom appends and streaming edits", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const entries: AppServerThreadEntry[] = Array.from({ length: 80 }, (_, i) => ({
+      type: "message",
+      id: `vrow-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `Message ${i}\n\n${"Variable height markdown paragraph content. ".repeat((i % 7) * 6 + 1)}`,
+    }));
+    window.transcriptLayout.renderEntries(entries, { height: 420, pendingStatusText: "Working" });
+  });
+
+  const list = page.locator(".transcript-list__items");
+  await expect(list.locator('[data-entry-id="vrow-79"]')).toBeInViewport();
+
+  // Scroll up to the middle (unmeasured rows above).
+  await list.evaluate(async (scroller) => {
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
+    scroller.scrollTop = scroller.scrollHeight * 0.4;
+    scroller.dispatchEvent(new Event("scroll"));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+
+  const baseline = await list.evaluate((scroller) => {
+    const scrollerTop = scroller.getBoundingClientRect().top;
+    const rows = [...scroller.querySelectorAll<HTMLElement>("[data-entry-id]")];
+    const visible = rows.find((r) => {
+      const box = r.getBoundingClientRect();
+      return box.bottom > scrollerTop + 20 && box.top < scrollerTop + scroller.clientHeight - 20;
+    })!;
+    return {
+      entryId: visible.dataset.entryId!,
+      top: visible.getBoundingClientRect().top - scrollerTop,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+
+  for (let i = 0; i < 15; i++) {
+    const after = await page.evaluate(async ({ idx, entryId }) => {
+      window.transcriptLayout.editReply(`\n\nChunk ${idx} with several lines of markdown output.\n- bullet ${idx}`);
+      if (idx % 3 === 2) {
+        window.transcriptLayout.appendEntry({
+          type: "message",
+          id: `vrow-live-${idx}`,
+          role: "assistant",
+          text: `Live reply ${idx}\n\n${"More text ".repeat(20)}`,
+        });
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+      const target = scroller.querySelector<HTMLElement>(`[data-entry-id="${entryId}"]`);
+      return {
+        mounted: Boolean(target),
+        top: target ? target.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null,
+        scrollTop: scroller.scrollTop,
+      };
+    }, { idx: i, entryId: baseline.entryId });
+    expect(after.mounted, `step ${i}: ${baseline.entryId} must remain mounted`).toBe(true);
+    expect(Math.abs((after.top ?? 9999) - baseline.top), `step ${i}: visual top moved`).toBeLessThan(1);
+    expect(Math.abs(after.scrollTop - baseline.scrollTop), `step ${i}: scrollTop moved`).toBeLessThan(1);
+  }
+});
+
+test("stays scrolled up on overlay-scrollbar drag or focused-child PageUp during concurrent appends", async ({ page }) => {
+  await open(page);
+  for (const method of ["overlayScrollbar", "focusedChildPageUp"] as const) {
+    await page.evaluate(() => {
+      const entries: AppServerThreadEntry[] = Array.from({ length: 40 }, (_, i) =>
+        i === 38
+          ? {
+              type: "activity",
+              id: "focusable-activity",
+              summary: "Ran check",
+              status: "completed",
+              details: [{ id: "d-1", kind: "read", label: "Read file" }],
+            }
+          : {
+              type: "message",
+              id: `drag-${i}`,
+              role: i % 2 === 0 ? "user" : "assistant",
+              text: `Message ${i}\n\n${"Content line ".repeat(10)}`,
+            },
+      );
+      window.transcriptLayout.renderEntries(entries, { height: 400, pendingStatusText: "Working" });
+    });
+
+    const list = page.locator(".transcript-list__items");
+    await expect(list.locator('[data-entry-id="drag-39"]')).toBeInViewport();
+
+    const settled = await list.evaluate(async (scroller, mode) => {
+      const rect = scroller.getBoundingClientRect();
+      const scrollTopBeforeAppend = scroller.scrollTop;
+      if (mode === "overlayScrollbar") {
+        scroller.dispatchEvent(new PointerEvent("pointerdown", {
+          bubbles: true,
+          clientX: rect.right - 6,
+          clientY: rect.top + 80,
+        }));
+      } else {
+        const button = scroller.querySelector<HTMLElement>('[data-entry-id="focusable-activity"] button')!;
+        button.focus();
+        button.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "PageUp" }));
+      }
+      // Concurrent append grows scrollHeight right after the gesture starts.
+      // Without bottom-glue detachment, appendEntry snaps scrollTop forward.
+      window.transcriptLayout.appendEntry({
+        type: "message",
+        id: `concurrent-${mode}`,
+        role: "assistant",
+        text: "Concurrent streamed reply\n\n".repeat(12),
+      });
+      const scrollTopAfterAppend = scroller.scrollTop;
+      // Grow a trailing element in the DOM without running a React commit so
+      // syncScrollState also sees `resized === true` on the subsequent scroll.
+      const appended = scroller.querySelector<HTMLElement>(`[data-entry-id="concurrent-${mode}"]`);
+      if (appended) appended.style.minHeight = "480px";
+      const targetTop = Math.floor((scroller.scrollHeight - scroller.clientHeight) * 0.35);
+      scroller.scrollTop = targetTop;
+      scroller.dispatchEvent(new Event("scroll"));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return {
+        scrollTopBeforeAppend,
+        scrollTopAfterAppend,
+        scrollTop: scroller.scrollTop,
+        maxScroll: scroller.scrollHeight - scroller.clientHeight,
+      };
+    }, method);
+
+    expect(
+      settled.scrollTopAfterAppend,
+      `${method}: appendEntry must not snap scrollTop forward after gesture detached glue`,
+    ).toBeLessThanOrEqual(settled.scrollTopBeforeAppend + 1);
+    expect(settled.scrollTop, `${method} must stay scrolled up`).toBeLessThan(settled.maxScroll - 100);
+  }
+});
+
+// Message actions sit in a row UNDER each message, as in bb, t3code and
+// Claude: at the bubble's end edge under a message you typed, at the start
+// edge under an answer. The row never covers another entry, and while you
+// read a long answer whose end is out of view, its Copy stays in view and
+// clickable. Before this, your controls floated to the left of the bubble
+// and an answer's Copy hung below its last line, off screen. A hidden row
+// pins nowhere, so it never takes the pointer over the text.
+for (const useWindow of [false, true]) {
+  test(`message actions sit under each message and stay reachable on a long answer${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate((useWindow) => {
+      const turn = { id: "turn-actions", status: "completed" as const, startedAt: 1_000, completedAt: 9_000 };
+      const longAnswer = Array.from(
+        { length: 40 },
+        (_, index) => `Paragraph ${index + 1} of the summary, long enough to wrap across the transcript column at this width.`,
+      ).join("\n\n");
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "ask", role: "user", text: "Summarize the delivery loop changes.", turn, createdAt: 1_000 },
+        { type: "message", id: "long-answer", role: "assistant", phase: "final", text: longAnswer, turn, createdAt: 8_000 },
+        {
+          type: "message",
+          id: "follow-up",
+          role: "user",
+          text: "Now check the reconciliation path and the cancellation path, and tell me which one owns the worktree cleanup.",
+          createdAt: 9_500,
+        },
+        { type: "message", id: "short-answer", role: "assistant", phase: "final", text: "The reconciliation path owns it.", createdAt: 9_800 },
+      ], { height: 560, useWindow });
+    }, useWindow);
+    const scroller = page.locator(".transcript-list__items");
+
+    // Every article on screen, by entry id, so a row can be checked against
+    // all the others.
+    const geometry = (id: string) => page.evaluate((id) => {
+      const box = (element: Element | null | undefined) => {
+        if (!element) return undefined;
+        const rect = element.getBoundingClientRect();
+        return { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left };
+      };
+      const articles = [...document.querySelectorAll(`[data-entry-id="${id}"] article.transcript-message`)];
+      const last = articles.at(-1);
+      const row = last?.querySelector(":scope > .transcript-message__controls, :scope > .transcript-message__answer-actions");
+      const copy = row?.querySelector<HTMLElement>("[aria-label='Copy message']");
+      const copyBox = box(copy);
+      const hit = copyBox
+        ? document.elementFromPoint((copyBox.left + copyBox.right) / 2, (copyBox.top + copyBox.bottom) / 2)
+        : null;
+      const others = [...document.querySelectorAll("article.transcript-message")]
+        .filter((article) => !articles.includes(article))
+        .map((article) => box(article)!);
+      return {
+        message: box(last),
+        text: box(last?.querySelector(".transcript-message__text")),
+        row: box(row),
+        rowZ: row ? Number(getComputedStyle(row).zIndex) || 0 : 0,
+        fadeZ: Number(getComputedStyle(document.querySelector(".transcript-list__fade--bottom")!).zIndex),
+        copyHit: Boolean(copy && hit && copy.contains(hit)),
+        others,
+        scroller: box(document.querySelector(".transcript-list__items")),
+      };
+    }, id);
+    const overlaps = (a: { top: number; right: number; bottom: number; left: number }, b: typeof a) =>
+      Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5
+      && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5;
+
+    // Your messages: under the bubble, at its end edge, covering nothing.
+    for (const id of ["ask", "follow-up"]) {
+      const bubble = page.locator(`[data-entry-id="${id}"] article.transcript-message--user`);
+      await bubble.scrollIntoViewIfNeeded();
+      await bubble.hover();
+      const g = await geometry(id);
+      expect(g.row, `${id}: has an action row`).toBeDefined();
+      expect(g.row!.top, `${id}: row sits under the bubble`).toBeGreaterThanOrEqual(g.message!.bottom);
+      expect(Math.abs(g.row!.right - g.message!.right), `${id}: row ends at the bubble's end edge`).toBeLessThanOrEqual(1);
+      expect(g.row!.left, `${id}: row stays within the bubble's width`).toBeGreaterThanOrEqual(g.message!.left);
+      expect(g.copyHit, `${id}: Copy is clickable`).toBe(true);
+      for (const other of g.others) {
+        expect(overlaps(g.row!, other), `${id}: row covers another message`).toBe(false);
+      }
+    }
+
+    // A long answer read from its middle: Copy is in view and clickable.
+    await scroller.evaluate((element) => {
+      const answer = element.querySelector<HTMLElement>('[data-entry-id="long-answer"] article')!;
+      element.scrollTop += answer.getBoundingClientRect().top - element.getBoundingClientRect().top - 40;
+    });
+    // Hidden, the row pins nowhere: the text where it would pin, at the
+    // bottom-left of the view, stays the pointer's.
+    await page.mouse.move(1_500, 1_500);
+    const underHiddenRow = await scroller.evaluate((element) => {
+      const box = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + 30, box.bottom - 14);
+      return {
+        inRow: Boolean(hit?.closest(".transcript-message__answer-actions")),
+        inAnswer: Boolean(hit?.closest('[data-entry-id="long-answer"]')),
+      };
+    });
+    expect(underHiddenRow, "a hidden row leaves the text under it to the pointer").toEqual({ inRow: false, inAnswer: true });
+    const answer = page.locator('[data-entry-id="long-answer"] article.transcript-message--assistant').last();
+    await answer.hover({ position: { x: 200, y: 200 } });
+    await expect(answer.locator(".transcript-message__answer-actions")).toHaveCSS("opacity", "1");
+    const reading = await geometry("long-answer");
+    expect(reading.message!.bottom, "the answer runs past the view").toBeGreaterThan(reading.scroller!.bottom);
+    expect(reading.row!.top, "Copy is in view").toBeGreaterThanOrEqual(reading.scroller!.top);
+    expect(reading.row!.bottom, "Copy is in view").toBeLessThanOrEqual(reading.scroller!.bottom);
+    expect(reading.rowZ, "Copy rides above the bottom fade").toBeGreaterThan(reading.fadeZ);
+    expect(reading.copyHit, "Copy is clickable over the answer").toBe(true);
+
+    // Each answer, read to its end: the row sits under its text, at the
+    // start edge, covering no other message.
+    for (const id of ["long-answer", "short-answer"]) {
+      const last = page.locator(`[data-entry-id="${id}"] article.transcript-message--assistant`).last();
+      await last.evaluate((element) => element.scrollIntoView({ block: "end" }));
+      await scroller.evaluate((element) => { element.scrollTop += 40; });
+      // Point at its last line, so the hover does not scroll the answer.
+      const lastBox = (await last.boundingBox())!;
+      await last.hover({ position: { x: 20, y: lastBox.height - 34 } });
+      const g = await geometry(id);
+      expect(g.row!.top, `${id}: row sits under the text`).toBeGreaterThanOrEqual(g.text!.bottom);
+      expect(Math.abs(g.row!.left - g.text!.left), `${id}: row starts at the text's edge`).toBeLessThanOrEqual(1);
+      expect(g.copyHit, `${id}: Copy is clickable`).toBe(true);
+      for (const other of g.others) {
+        expect(overlaps(g.row!, other), `${id}: row covers another message`).toBe(false);
+      }
+    }
+  });
+}
+
+// An answer split around a wide table keeps its Copy under its last segment,
+// and hovering any segment shows it.
+for (const useWindow of [false, true]) {
+  test(`a split answer's Copy shows from any segment${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate((useWindow) => {
+      const turn = { id: "turn-split", status: "completed" as const, startedAt: 1_000, completedAt: 9_000 };
+      const intro = Array.from(
+        { length: 24 },
+        (_, index) => `Finding ${index + 1}: the harness setup differs by platform and by sign-in method.`,
+      ).join("\n\n");
+      const table = [
+        "| Harness | Executable | Install | First run |",
+        "|---|---|---|---|",
+        "| Alpha | `alpha` | Shell installer | Browser sign-in |",
+        "| Beta | `beta` | Package manager | API key |",
+      ].join("\n");
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "ask", role: "user", text: "Compare the harnesses.", turn, createdAt: 1_000 },
+        {
+          type: "message",
+          id: "split-answer",
+          role: "assistant",
+          phase: "final",
+          text: `${intro}\n\n${table}\n\nKeep the matrix scrollable.`,
+          turn,
+          createdAt: 8_000,
+        },
+      ], { height: 560, useWindow });
+    }, useWindow);
+    const scroller = page.locator(".transcript-list__items");
+    const segments = page.locator('[data-entry-id="split-answer"] article.transcript-message');
+    await expect(segments).toHaveCount(3);
+    const row = segments.last().locator(":scope > .transcript-message__answer-actions");
+    await expect(segments.first().locator(".transcript-message__answer-actions")).toHaveCount(0);
+
+    // Read the intro from its top: hovering it shows the Copy under the
+    // last segment.
+    await scroller.evaluate((element) => {
+      const answer = element.querySelector<HTMLElement>('[data-entry-id="split-answer"] article')!;
+      element.scrollTop += answer.getBoundingClientRect().top - element.getBoundingClientRect().top - 40;
+    });
+    await page.mouse.move(1_500, 1_500);
+    await expect(row).toHaveCSS("opacity", "0");
+    await segments.first().hover({ position: { x: 200, y: 60 } });
+    await expect(row).toHaveCSS("opacity", "1");
+    await segments.last().evaluate((element) => element.scrollIntoView({ block: "end" }));
+    await segments.last().hover({ position: { x: 20, y: 4 } });
+    const copy = row.getByRole("button", { name: "Copy message" });
+    const box = (await copy.boundingBox())!;
+    const hit = await page.evaluate(({ x, y }) => {
+      const element = document.elementFromPoint(x, y);
+      return element?.closest("[aria-label='Copy message']") !== null;
+    }, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
+    expect(hit, "Copy under the last segment is clickable").toBe(true);
+  });
+}
+
+// Shrunk from the action-row model search. A message split around a wide
+// table draws one article per segment and its row sits under the last one;
+// hovering any segment must show it. Both failed before useSegmentReveal:
+// the row keyed on its own article's hover, and your rewind and copy sat
+// under the first segment.
+const SPLIT_TABLE = [
+  "| Harness | Executable | Install | First run |",
+  "|---|---|---|---|",
+  "| Alpha | `alpha` | Shell installer | Browser sign-in |",
+].join("\n");
+
+for (const useWindow of [false, true]) {
+  test(`a split commentary in an open work group shows its Copy from its first segment${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate(({ useWindow, table }) => {
+      const turn = { id: "turn-work", status: "completed" as const, startedAt: 1_000, completedAt: 9_000 };
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "ask", role: "user", text: "Check the harnesses.", turn, createdAt: 1_000 },
+        { type: "message", id: "note", role: "assistant", phase: "commentary", text: `Comparing them.\n\n${table}\n\nAlpha needs a browser.`, turn, createdAt: 2_000 },
+        { type: "activity", id: "check", turn, summary: "Ran the check", status: "completed", details: [] },
+        { type: "message", id: "done", role: "assistant", phase: "final", text: "Done.", turn, createdAt: 3_000 },
+      ], { height: 560, useWindow });
+    }, { useWindow, table: SPLIT_TABLE });
+    await page.locator(".transcript-work-phase-group__toggle[aria-expanded='false']").click();
+    const segments = page.locator(".transcript-work-phase-group article.transcript-message");
+    await expect(segments).toHaveCount(3);
+    const row = segments.last().locator(":scope > .transcript-message__answer-actions");
+    await page.mouse.move(1_500, 1_500);
+    await expect(row).toHaveCSS("opacity", "0");
+    await segments.first().hover({ position: { x: 30, y: 8 } });
+    await expect(row).toHaveCSS("opacity", "1");
+    // Only this message's row: the final answer after the group stays hidden.
+    await expect(page.locator('[data-entry-id="done"] .transcript-message__answer-actions')).toHaveCSS("opacity", "0");
+  });
+
+  test(`your message split around a wide table keeps rewind and copy under its last segment${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate(({ useWindow, table }) => {
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "paste", role: "user", text: `Here is the matrix.\n\n${table}\n\nWhich one should we pick?`, createdAt: 1_000 },
+        { type: "message", id: "reply", role: "assistant", phase: "final", text: "Alpha.", createdAt: 2_000 },
+      ], { height: 560, useWindow });
+    }, { useWindow, table: SPLIT_TABLE });
+    const segments = page.locator('[data-entry-id="paste"] article.transcript-message');
+    await expect(segments).toHaveCount(3);
+    await expect(segments.first().locator(".transcript-message__controls")).toHaveCount(0);
+    const copy = segments.last().locator(":scope > .transcript-message__controls [aria-label='Copy message']");
+    await expect(copy).toHaveCount(1);
+    const bubble = (await segments.last().boundingBox())!;
+    const copyBox = (await copy.boundingBox())!;
+    expect(copyBox.y, "Copy sits under the last segment").toBeGreaterThanOrEqual(bubble.y + bubble.height);
+    await page.mouse.move(1_500, 1_500);
+    await expect(copy).toHaveCSS("opacity", "0");
+    await segments.first().hover({ position: { x: 30, y: 8 } });
+    await expect(copy).toHaveCSS("opacity", "1");
+  });
+}
+
+// Your side's time sits in the row under the bubble, first, with rewind and
+// copy, and the whole row shows only on hover, as an answer's row does.
+// Before, the time was tucked into the bubble's last line and always shown.
+for (const useWindow of [false, true]) {
+  test(`your row shows its time, rewind and copy together on hover${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    const image = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>').toString("base64")}`;
+    await page.evaluate(({ useWindow, table, image }) => {
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "typed", role: "user", text: "Ship it once CI is green.", createdAt: 1_000_000 },
+        { type: "message", id: "reply", role: "assistant", phase: "final", text: "Will do.", createdAt: 1_060_000 },
+        {
+          type: "message",
+          id: "shot",
+          role: "user",
+          text: `Here is the matrix.\n\n${table}\n\nWhich one?`,
+          parts: [
+            { type: "text", text: `Here is the matrix.\n\n${table}\n\nWhich one?` },
+            { type: "image", url: image, alt: "Matrix screenshot" },
+          ],
+          createdAt: 1_120_000,
+        },
+      ], { height: 700, useWindow });
+    }, { useWindow, table: SPLIT_TABLE, image });
+
+    // A message you typed: no time in the bubble; the row leads with it.
+    const bubble = page.locator('[data-entry-id="typed"] article.transcript-message--user');
+    const row = bubble.locator(":scope > .transcript-message__controls");
+    await expect(bubble.locator(".transcript-message__text time")).toHaveCount(0);
+    await expect(row.locator(":scope > *").first()).toHaveJSProperty("tagName", "TIME");
+    await page.mouse.move(1_500, 1_500);
+    await expect(row.locator("time")).toHaveCSS("opacity", "0");
+    await expect(row.getByRole("button", { name: "Copy message" })).toHaveCSS("opacity", "0");
+    await bubble.hover();
+    await expect(row.locator("time")).toHaveCSS("opacity", "1");
+    await expect(row.getByRole("button", { name: "Copy message" })).toHaveCSS("opacity", "1");
+    const bubbleBox = (await bubble.boundingBox())!;
+    const timeBox = (await row.locator("time").boundingBox())!;
+    expect(timeBox.y, "the time sits under the bubble").toBeGreaterThanOrEqual(bubbleBox.y + bubbleBox.height);
+
+    // Images above a text split around a wide table: the row sits under the
+    // last text segment, and hovering the first shows it.
+    const segments = page.locator('[data-entry-id="shot"] article.transcript-message');
+    await expect(segments).toHaveCount(3);
+    await expect(segments.first().locator(".transcript-message__controls")).toHaveCount(0);
+    const lastRow = segments.last().locator(":scope > .transcript-message__controls");
+    await expect(lastRow.locator("time")).toHaveCount(1);
+    await page.mouse.move(1_500, 1_500);
+    await segments.first().scrollIntoViewIfNeeded();
+    await segments.first().hover({ position: { x: 30, y: 8 } });
+    await expect(lastRow.locator("time")).toHaveCSS("opacity", "1");
+    await expect(lastRow.getByRole("button", { name: "Copy message" })).toHaveCSS("opacity", "1");
+  });
+}
+
+// Your prompt, then the open "Working" group of the turn it started. The
+// group's header is sticky and carries an opaque surface; at rest that
+// surface reached 4px up and painted over the foot of your row's buttons
+// (and their focus ring), which hang to the very top of the next entry.
+async function largestPixelDifference(page: Page, left: Buffer, right: Buffer): Promise<number> {
+  return page.evaluate(async (sources) => {
+    const pixels = await Promise.all(sources.map(async (source) => {
+      const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${source}`)).blob());
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const context = canvas.getContext("2d")!;
+      context.drawImage(bitmap, 0, 0);
+      return context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    }));
+    let largest = 0;
+    for (let index = 0; index < pixels[0]!.length; index += 1) {
+      largest = Math.max(largest, Math.abs(pixels[0]![index]! - pixels[1]![index]!));
+    }
+    return largest;
+  }, [left.toString("base64"), right.toString("base64")]);
+}
+
+// The buttons ease their colors in over 120ms; read them once that ends.
+async function settled(button: Locator) {
+  await expect.poll(() => button.evaluate((element) => element.getAnimations().length)).toBe(0);
+}
+
+async function renderPromptBeforeWork(page: Page, useWindow: boolean) {
+  await page.evaluate((useWindow) => {
+    const turn = { id: "turn-live", status: "in_progress" as const, startedAt: 1_000 };
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "ask", role: "user", text: "Make a PR", turn, createdAt: 1_000 },
+      { type: "message", id: "note", role: "assistant", phase: "commentary", text: "I'll verify the branch first.", turn, createdAt: 2_000 },
+      { type: "activity", id: "cmds", turn, summary: "Ran 3 commands", status: "completed", details: [] },
+    ], {
+      height: 560,
+      activeTurnId: "turn-live",
+      activeTurnStartedAt: 1_000,
+      rewind: { messageIds: ["ask"], disabledReason: "Wait for the active turn to finish before rewinding" },
+      useWindow,
+    });
+  }, useWindow);
+  await expect(page.locator(".transcript-work-phase-group[data-expanded='true']")).toHaveCount(1);
+  return page.locator('[data-entry-id="ask"] article.transcript-message--user');
+}
+
+for (const useWindow of [false, true]) {
+  test(`nothing in the next entry paints over your row's buttons${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    const bubble = await renderPromptBeforeWork(page, useWindow);
+    const row = bubble.locator(":scope > .transcript-message__controls");
+    const next = page.locator(".transcript-work-phase-group");
+    // The oracle: the row's pixels are the same with the next entry hidden.
+    // `visibility` keeps layout, so only what the entry paints can differ.
+    const unchangedWithoutNext = async (button: Locator, state: string) => {
+      await settled(button);
+      const box = (await button.boundingBox())!;
+      // The button's own box, where its frame and (inset) focus ring draw;
+      // past it, the next entry's own top edge is fair game.
+      const clip = { x: box.x, y: box.y, width: box.width, height: box.height };
+      const shown = await page.screenshot({ clip, animations: "disabled" });
+      await next.evaluate((element) => { element.style.visibility = "hidden"; });
+      const hidden = await page.screenshot({ clip, animations: "disabled" });
+      await next.evaluate((element) => { element.style.visibility = ""; });
+      // Rasterizing the SVG icon twice can differ by a level or two; a
+      // surface painted over the frame or ring differs by tens.
+      expect(await largestPixelDifference(page, shown, hidden), `${state}: the next entry paints over it`)
+        .toBeLessThanOrEqual(4);
+    };
+    const copy = row.getByRole("button", { name: "Copy message" });
+    const rewind = row.locator(".transcript-rewind-button");
+    await bubble.hover();
+    await copy.hover();
+    await expect(copy).toHaveCSS("opacity", "1");
+    await unchangedWithoutNext(copy, "hovered Copy");
+    await rewind.hover();
+    await unchangedWithoutNext(rewind, "hovered Rewind");
+    await page.mouse.move(1_500, 1_500);
+    await copy.focus();
+    await expect(copy).toHaveAttribute("data-focus-origin", "keyboard");
+    await unchangedWithoutNext(copy, "focused Copy");
+    // The ring itself stays above the next entry, which paints over it.
+    const ringReach = await copy.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
+    });
+    const copyBox = (await copy.boundingBox())!;
+    const nextTop = (await next.boundingBox())!.y;
+    expect(copyBox.y + copyBox.height + ringReach, "the focus ring ends above the next entry").toBeLessThanOrEqual(nextTop + 0.5);
+  });
+}
+
+// The same reach from an open activity row's pinned header, the other
+// sticky surface that can follow your prompt directly.
+test("an open activity under your prompt does not paint over your row's Copy", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "ask", role: "user", text: "Check the build", createdAt: 1_000 },
+      {
+        type: "activity",
+        id: "build",
+        summary: "Ran the build",
+        status: "completed",
+        details: [{ kind: "command", id: "build-command", label: "pnpm build" }],
+      },
+    ], { height: 560, rewind: { messageIds: ["ask"] } });
+  });
+  const activity = page.locator('[data-entry-id="build"] .transcript-activity').first();
+  await activity.locator(".transcript-activity__toggle").first().click();
+  await expect(activity).toHaveAttribute("data-expanded", "true");
+  const bubble = page.locator('[data-entry-id="ask"] article.transcript-message--user');
+  const copy = bubble.locator(":scope > .transcript-message__controls").getByRole("button", { name: "Copy message" });
+  const activityBox = (await activity.boundingBox())!;
+  await bubble.hover();
+  await copy.hover();
+  await settled(copy);
+  const box = (await copy.boundingBox())!;
+  expect(activityBox.y - (box.y + box.height), "the activity starts right under the row").toBeLessThan(4);
+  const clip = { x: box.x, y: box.y, width: box.width, height: box.height };
+  const shown = await page.screenshot({ clip, animations: "disabled" });
+  await activity.evaluate((element) => { element.style.visibility = "hidden"; });
+  const hidden = await page.screenshot({ clip, animations: "disabled" });
+  expect(await largestPixelDifference(page, shown, hidden), "the activity paints over Copy").toBeLessThanOrEqual(4);
+});
+
+// Rewind waits for the running turn. It stays a ghost beside Copy at rest,
+// and the pointer still finds it, so its reason (the title) has somewhere to
+// come from; the accent is Copy's, for a control that will act. Before, it
+// sat framed at rest and nothing changed under the pointer.
+test("an unavailable rewind is a ghost at rest and answers the pointer without the accent", async ({ page }) => {
+  await open(page);
+  const bubble = await renderPromptBeforeWork(page, false);
+  const row = bubble.locator(":scope > .transcript-message__controls");
+  const copy = row.getByRole("button", { name: "Copy message" });
+  const rewind = row.locator(".transcript-rewind-button");
+  await expect(rewind).toHaveAttribute("aria-disabled", "true");
+  await expect(rewind).toHaveAttribute("title", "Wait for the active turn to finish before rewinding");
+  const look = (locator: Locator) => locator.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { border: style.borderTopColor, background: style.backgroundColor, color: style.color };
+  });
+  await bubble.hover();
+  await settled(copy);
+  await settled(rewind);
+  const copyAtRest = await look(copy);
+  const rewindAtRest = await look(rewind);
+  expect(rewindAtRest.border, "frameless like Copy").toBe(copyAtRest.border);
+  expect(rewindAtRest.background, "frameless like Copy").toBe(copyAtRest.background);
+  expect(rewindAtRest.color, "dimmer than an available control").not.toBe(copyAtRest.color);
+
+  await rewind.hover();
+  await settled(rewind);
+  const rewindHovered = await look(rewind);
+  expect(rewindHovered.border, "a frame under the pointer").not.toBe(rewindAtRest.border);
+  await copy.hover();
+  await settled(copy);
+  const copyHovered = await look(copy);
+  expect(rewindHovered.border, "not Copy's accent").not.toBe(copyHovered.border);
+  expect(rewindHovered.color, "not Copy's accent").not.toBe(copyHovered.color);
 });

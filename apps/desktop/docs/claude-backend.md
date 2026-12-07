@@ -259,3 +259,29 @@ PwrAgent sets it.
   reaching `canUseTool` ("No one can answer in this session"). Default and
   Auto threads show the approval card. This is the CLI's rule; do not route
   around it.
+
+## Files returned by tools
+
+With Claude Code 2.1.332 and Agent SDK 0.3.331, a foreground MCP call
+returned one `tool_result` block with the originating `tool_use_id`. Its
+`user` envelope also carried `tool_use_result.resourceLinks`, with the
+original URI, name and MIME type. The ordinary text output still included
+the CLI's rendered description of the link.
+
+The SDK declares `resource_links` on a completed `system/task_notification`
+for a background MCP task. PwrAgent joins it to the earlier call and turn
+by tool-use ID. The local stdio probe negotiated ordinary tool calls and
+rejected the task handle. Background file delivery is covered by modeled
+SDK events, including a completion after the original turn was saved.
+
+In Default, Plan and Auto sessions, the init tool catalog omitted
+`Projects` and `ToolSearch select:Projects` returned no matches. These
+captures did not produce a project write. The SDK's `ProjectsOutput` type
+allows a `project_write` result to carry `present_to_user`. A successful
+write that returns that flag as `true`, a document UUID and a path appears
+as a named document. An input hint or a routine save alone produces no file.
+
+The turn and Details lists use the producing server and URI to identify a
+resource. HTTPS links without credentials open in the browser. Other resource
+URIs, including server-local file paths, can be copied. A project document
+uses its returned UUID and path and has no inferred browser URL.

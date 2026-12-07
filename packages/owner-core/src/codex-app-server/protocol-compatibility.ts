@@ -8,6 +8,7 @@ const THREAD_SCOPED_MCP_STATUS_MIN_VERSION = [0, 144, 0] as const;
 const THREAD_REVERT_MIN_VERSION = [0, 153, 0] as const;
 
 export type CodexProtocolCompatibility = {
+  supportsAnswerModeration: boolean;
   supportsAutoReview: boolean;
   dynamicToolFormat: "flat" | "namespaced";
   includePersistExtendedHistory: boolean;
@@ -17,6 +18,7 @@ export type CodexProtocolCompatibility = {
   supportsThreadRevert: boolean;
   supportsThreadGoals: boolean;
   supportsTurnAncestry: boolean;
+  supportsDeferredCommandOutput: boolean;
 };
 
 type ModernDynamicToolFunction = Extract<
@@ -74,6 +76,7 @@ export function resolveCodexProtocolCompatibility(
     version !== undefined && compareSemanticVersions(version, minimum) >= 0;
 
   return {
+    supportsAnswerModeration: isAtLeast([0, 174, 0]),
     // Conservative floor: the tested protocol supports live reviewer updates.
     supportsAutoReview: isAtLeast([0, 153, 0]),
     dynamicToolFormat: isAtLeast(NAMESPACED_DYNAMIC_TOOLS_MIN_VERSION)
@@ -89,6 +92,7 @@ export function resolveCodexProtocolCompatibility(
     supportsThreadSkillExclusions: isAtLeast([0, 164, 0]),
     supportsThreadGoals: isAtLeast([0, 164, 0]),
     supportsTurnAncestry: isAtLeast([0, 164, 0]),
+    supportsDeferredCommandOutput: isAtLeast([0, 174, 0]),
   };
 }
 
@@ -114,6 +118,16 @@ export function codexVersionFromUserAgent(
   return token?.includes("/") && version && /^\d+\.\d+\.\d+/.test(version)
     ? version
     : undefined;
+}
+
+/** The published review/start schema dropped detached delivery in 0.166.0-alpha.6. */
+export function requiresInlineCodexReview(userAgent?: string): boolean {
+  const release = codexVersionFromUserAgent(userAgent);
+  const version = parseSemanticVersion(release);
+  if (!release || !version) return false;
+  const alpha = /^0\.166\.0-alpha\.(\d+)(?:$|[.+-])/u.exec(release);
+  if (alpha) return Number(alpha[1]) >= 6;
+  return compareSemanticVersions(version, [0, 166, 0]) >= 0;
 }
 
 export function usesGeneratedCodexModelListResponse(

@@ -1,7 +1,7 @@
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
 import { describe, expect, it, vi } from "vitest";
-import { createEventSubscriptionMultiplexer } from "../event-subscription-multiplexer";
+import { createEventSubscriptionMultiplexer } from "@pwragent/shared/event-subscription-multiplexer";
 
 describe("createEventSubscriptionMultiplexer", () => {
   it("shares one source listener across more than ten consumers and releases it last", () => {

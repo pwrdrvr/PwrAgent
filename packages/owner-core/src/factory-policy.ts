@@ -1,15 +1,30 @@
 import {
   createFactoryGlobMatcher,
   FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
+  FACTORY_POLICY_PATH,
   type FactoryApprovalRecord,
   type FactoryAutopilotMode,
   type FactoryPolicy,
+  type FactoryLocalProjectPolicy,
   type FactoryPolicySource,
+  type FactoryRepoWorkflowDocument,
   type FactoryRiskBand,
   type FactorySeatCount,
   type FactorySeatEvaluation,
 } from "@pwragent/shared/factory-autopilot";
 import { isFactoryReviewCoverageMode } from "@pwragent/shared/factory-review-coverage";
+import {
+  FACTORY_WORKFLOW_GATES,
+  FACTORY_WORKFLOW_STEP_KINDS,
+  MAX_FACTORY_PROMPT_TEXT_LENGTH,
+  MAX_FACTORY_WORKFLOW_BADGE_LENGTH,
+  MAX_FACTORY_WORKFLOW_NAME_LENGTH,
+  MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH,
+  normalizeWorkflowSteps,
+  type FactoryWorkflowGate,
+  type FactoryWorkflowStep,
+  type FactoryWorkflowStepKind,
+} from "@pwragent/shared/factory-workflow";
 import {
   FACTORY_REVIEW_DEFAULT_CONCERN_THRESHOLD,
   FACTORY_REVIEW_DEFAULT_DRIFT_THRESHOLD,
@@ -18,23 +33,67 @@ import {
   FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT,
 } from "@pwragent/shared/factory-review-triage";
 
-type TomlTable = { [key: string]: TomlValue };
-type TomlValue = string | number | boolean | TomlValue[] | TomlTable;
+type YamlMapping = { [key: string]: YamlValue };
+type YamlValue = string | number | boolean | null | YamlValue[] | YamlMapping;
 
 const DEFAULT_DAILY_SPEND_USD = 60;
 const DEFAULT_MAX_CONCURRENT_RUNS = 3;
 const DEFAULT_SPEC_NEEDED_THRESHOLD = 0.6;
 const DEFAULT_REVIEW_MAX_ROUNDS = 3;
-const MAX_POLICY_TOML_BYTES = 128 * 1024;
+const MAX_POLICY_MARKDOWN_BYTES = 128 * 1024;
+const MAX_FACTORY_INSTRUCTIONS_LENGTH = 64 * 1024;
+const MAX_YAML_DEPTH = 16;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_INTAKE_TRACKERS = new Set(["local", "github", "linear"]);
+const REPO_FORBIDDEN_AUTHORITY_KEYS = [
+  "standing_merge",
+  "standing_authority",
+  "auto_merge",
+  "enrolled",
+  "credentials",
+  "connections",
+  "host_placement",
+  "live_mode",
+] as const;
+const AUTOPILOT_MODE_RANK: Record<FactoryAutopilotMode, number> = {
+  off: 0,
+  observe: 1,
+  semi_auto: 2,
+  enforce: 3,
+};
+
+function warnForbiddenRepoAuthorityKeys(
+  mapping: YamlMapping | undefined,
+  prefix: string,
+  warnings: string[],
+): void {
+  if (!mapping) return;
+  for (const key of REPO_FORBIDDEN_AUTHORITY_KEYS) {
+    if (Object.hasOwn(mapping, key) && mapping[key] !== undefined) {
+      const qualified = prefix ? `${prefix}.${key}` : key;
+      warnings.push(
+        `${FACTORY_POLICY_PATH} cannot grant profile-local authority ('${qualified}'); configure it in ~/.pwragent profile settings.`,
+      );
+    }
+  }
+}
 
 export interface ParsedFactoryPolicy {
   policy: FactoryPolicy;
+  warnings: string[];
+  workflowWarnings?: string[];
+}
+
+export interface ParsedFactoryWorkflowDocument {
+  workflow?: FactoryRepoWorkflowDocument;
   warnings: string[];
 }
 
 export function defaultFactoryPolicy(source: Omit<FactoryPolicySource, "path">): FactoryPolicy {
   return {
-    source: { ...source, path: ".pwragent/factory.toml" },
+    policySource: source.found ? "repo" : "default",
+    riskRouting: { allowGithubApprovedReady: true, allowLowRiskFastPath: true, lowRiskMaxLines: 80, lowRiskMaxFiles: 5 },
+    source: { ...source, path: FACTORY_POLICY_PATH },
     autopilot: {
       mode: source.found ? "observe" : "off",
       dailySpendUsd: DEFAULT_DAILY_SPEND_USD,
@@ -71,56 +130,139 @@ export function defaultFactoryPolicy(source: Omit<FactoryPolicySource, "path">):
 }
 
 /**
- * Parses `.pwragent/factory.toml` read from the repository's default branch.
- * Never reads from a PR branch or working tree. Mandatory human-seat paths and
- * `agent_approval_counts = false` are always enforced regardless of TOML input.
+ * Parses `.pwragent/FACTORY.md` (YAML frontmatter + Markdown instructions body)
+ * read from the repository's default branch. Never reads from a PR branch or
+ * working tree. Mandatory human-seat paths and `agent_approval_counts: false`
+ * are always enforced regardless of YAML input.
  */
 export function parseFactoryPolicy(
-  rawToml: string | undefined,
+  rawMarkdown: string | undefined,
   source: { ref: string; commitOid: string; found: boolean },
+  local?: FactoryLocalProjectPolicy,
 ): ParsedFactoryPolicy {
   const warnings: string[] = [];
   const base = defaultFactoryPolicy({
     ...source,
-    rawToml: rawToml && rawToml.length <= MAX_POLICY_TOML_BYTES ? rawToml : undefined,
+    rawMarkdown: rawMarkdown !== undefined && rawMarkdown.length <= MAX_POLICY_MARKDOWN_BYTES ? rawMarkdown : undefined,
   });
-  if (!source.found || rawToml === undefined) {
+  base.policySource = source.found ? "repo" : local ? "local" : "default";
+  base.riskRouting = { ...base.riskRouting, ...local?.riskRouting };
+  base.preferredBackend = local?.preferredBackend;
+  if (local?.autopilotMode) base.autopilot.mode = local.autopilotMode;
+  if (local?.dailySpendUsd !== undefined) base.autopilot.dailySpendUsd = local.dailySpendUsd;
+  if (local?.maxConcurrentRuns !== undefined) base.autopilot.maxConcurrentRuns = local.maxConcurrentRuns;
+  if (local?.linearTeam) base.intake.linearTeam = local.linearTeam;
+  if (local?.enabledTrackers !== undefined) {
+    const normalizedLocalTrackers = local.enabledTrackers.filter((entry) => VALID_INTAKE_TRACKERS.has(entry));
+    base.intake.trackers = [...new Set(normalizedLocalTrackers)];
+    base.intake.trackersSource = "profile";
+  }
+  if (local?.reviewPolicy) {
+    const { requiredReviewers, ...review } = local.reviewPolicy;
+    Object.assign(base.review, review);
+    for (const band of ["low", "medium", "high"] as const) {
+      const required = typeof requiredReviewers === "number" ? requiredReviewers : requiredReviewers?.[band];
+      if (required !== undefined) base.seats.byBand[band] = required;
+    }
+  }
+  if (!source.found || rawMarkdown === undefined) {
     return { policy: base, warnings };
   }
-  if (rawToml.length > MAX_POLICY_TOML_BYTES) {
-    warnings.push(".pwragent/factory.toml exceeds 128 KiB; falling back to observe defaults.");
+  if (rawMarkdown.length > MAX_POLICY_MARKDOWN_BYTES) {
+    if (AUTOPILOT_MODE_RANK[base.autopilot.mode] > AUTOPILOT_MODE_RANK.observe) {
+      base.autopilot.mode = "observe";
+    }
+    warnings.push(`${FACTORY_POLICY_PATH} exceeds 128 KiB; falling back to observe defaults.`);
     return { policy: base, warnings };
   }
 
-  let root: TomlTable;
+  let root: YamlMapping;
+  let body: string;
   try {
-    root = parseToml(rawToml);
+    const split = splitYamlFrontmatter(rawMarkdown);
+    root = split.hasFrontmatter ? parseYamlFrontmatter(split.frontmatter) : newMapping();
+    body = split.body;
   } catch (error) {
-    const detail = error instanceof Error ? error.message : "malformed TOML";
-    warnings.push(`Could not parse .pwragent/factory.toml (${detail}); falling back to observe defaults.`);
+    if (AUTOPILOT_MODE_RANK[base.autopilot.mode] > AUTOPILOT_MODE_RANK.observe) {
+      base.autopilot.mode = "observe";
+    }
+    const detail = error instanceof Error ? error.message : "malformed YAML frontmatter";
+    warnings.push(`Could not parse ${FACTORY_POLICY_PATH} (${detail}); falling back to observe defaults.`);
     return { policy: base, warnings };
   }
 
-  const autopilot = asTable(root.autopilot);
+  if (body.length > 0) {
+    if (body.length > MAX_FACTORY_INSTRUCTIONS_LENGTH) {
+      warnings.push(`${FACTORY_POLICY_PATH} instructions body exceeds 64 KiB; truncating.`);
+      base.instructionsMarkdown = body.slice(0, MAX_FACTORY_INSTRUCTIONS_LENGTH);
+    } else {
+      base.instructionsMarkdown = body;
+    }
+  }
+
+  warnForbiddenRepoAuthorityKeys(root, "", warnings);
+
+  const autopilot = asMapping(root.autopilot);
+  warnForbiddenRepoAuthorityKeys(autopilot, "autopilot", warnings);
+  if (!local?.preferredBackend && typeof autopilot?.preferred_backend === "string" && autopilot.preferred_backend.trim()) {
+    base.preferredBackend = autopilot.preferred_backend.trim();
+  }
+  const routing = asMapping(root.risk_routing);
+  if (routing) {
+    if (typeof routing.allow_github_approved_ready === "boolean") base.riskRouting.allowGithubApprovedReady = routing.allow_github_approved_ready;
+    if (typeof routing.allow_low_risk_fast_path === "boolean") base.riskRouting.allowLowRiskFastPath = routing.allow_low_risk_fast_path;
+    for (const [key, field] of [["low_risk_max_lines", "lowRiskMaxLines"], ["low_risk_max_files", "lowRiskMaxFiles"]] as const) {
+      const value = routing[key];
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) base.riskRouting[field] = value;
+    }
+  }
   if (autopilot) {
     const mode = parseMode(autopilot.mode, warnings);
-    if (mode) base.autopilot.mode = mode;
+    if (autopilot.mode !== undefined) {
+      const repoMode = mode ?? "observe";
+      if (local?.autopilotMode && AUTOPILOT_MODE_RANK[repoMode] > AUTOPILOT_MODE_RANK[local.autopilotMode]) {
+        warnings.push(
+          `autopilot.mode '${repoMode}' in ${FACTORY_POLICY_PATH} cannot exceed profile-local mode '${local.autopilotMode}'.`,
+        );
+        base.autopilot.mode = local.autopilotMode;
+      } else {
+        base.autopilot.mode = repoMode;
+      }
+    }
     if (typeof autopilot.daily_spend_usd === "number" && Number.isFinite(autopilot.daily_spend_usd) && autopilot.daily_spend_usd >= 0) {
-      base.autopilot.dailySpendUsd = Math.round(autopilot.daily_spend_usd * 100) / 100;
+      const repoSpend = Math.round(autopilot.daily_spend_usd * 100) / 100;
+      if (local?.dailySpendUsd !== undefined && repoSpend > local.dailySpendUsd) {
+        warnings.push(
+          `autopilot.daily_spend_usd (${repoSpend}) in ${FACTORY_POLICY_PATH} exceeds profile-local ceiling (${local.dailySpendUsd}); clamping to local ceiling.`,
+        );
+        base.autopilot.dailySpendUsd = local.dailySpendUsd;
+      } else {
+        base.autopilot.dailySpendUsd = repoSpend;
+      }
     } else if (autopilot.daily_spend_usd !== undefined) {
       warnings.push("autopilot.daily_spend_usd must be a non-negative number; using default.");
     }
     if (typeof autopilot.max_concurrent_runs === "number" && Number.isInteger(autopilot.max_concurrent_runs)
       && autopilot.max_concurrent_runs >= 1 && autopilot.max_concurrent_runs <= 20) {
-      base.autopilot.maxConcurrentRuns = autopilot.max_concurrent_runs;
+      if (local?.maxConcurrentRuns !== undefined && autopilot.max_concurrent_runs > local.maxConcurrentRuns) {
+        warnings.push(
+          `autopilot.max_concurrent_runs (${autopilot.max_concurrent_runs}) in ${FACTORY_POLICY_PATH} exceeds profile-local ceiling (${local.maxConcurrentRuns}); clamping to local ceiling.`,
+        );
+        base.autopilot.maxConcurrentRuns = local.maxConcurrentRuns;
+      } else {
+        base.autopilot.maxConcurrentRuns = autopilot.max_concurrent_runs;
+      }
     } else if (autopilot.max_concurrent_runs !== undefined) {
       warnings.push("autopilot.max_concurrent_runs must be an integer between 1 and 20; using default.");
     }
   }
 
-  const intake = asTable(root.intake);
+  warnForbiddenRepoAuthorityKeys(asMapping(root.landing), "landing", warnings);
+
+  const intake = asMapping(root.intake);
+  warnForbiddenRepoAuthorityKeys(intake, "intake", warnings);
   if (intake) {
-    if (typeof intake.linear_team === "string" && intake.linear_team.trim()) {
+    if (!local?.linearTeam && typeof intake.linear_team === "string" && intake.linear_team.trim()) {
       base.intake.linearTeam = intake.linear_team.trim();
     }
     if (typeof intake.label === "string" && intake.label.trim()) {
@@ -128,10 +270,41 @@ export function parseFactoryPolicy(
     }
     if (typeof intake.red_main === "boolean") {
       base.intake.redMain = intake.red_main;
+      base.intake.redMainSource = "repo";
+    }
+    if (intake.trackers !== undefined) {
+      const rawTrackers = asStringArray(intake.trackers);
+      if (rawTrackers) {
+        const validTrackers: Array<"local" | "github" | "linear"> = [];
+        for (const entry of rawTrackers) {
+          const normalized = entry.trim().toLowerCase();
+          if (VALID_INTAKE_TRACKERS.has(normalized)) {
+            if (!validTrackers.includes(normalized as "local" | "github" | "linear")) {
+              validTrackers.push(normalized as "local" | "github" | "linear");
+            }
+          } else {
+            warnings.push(`intake.trackers entry '${entry}' is not recognized (expected local, github, or linear).`);
+          }
+        }
+        if ((validTrackers.length > 0 || rawTrackers.length === 0) && local?.enabledTrackers === undefined) {
+          base.intake.trackers = validTrackers;
+          base.intake.trackersSource = "repo";
+        }
+      } else {
+        warnings.push("intake.trackers must be a list of tracker names (local, github, linear).");
+      }
+    }
+    if (intake.github_labels !== undefined) {
+      const githubLabels = asStringArray(intake.github_labels);
+      if (githubLabels) {
+        base.intake.githubLabels = [...new Set(githubLabels.map((entry) => entry.trim()).filter(Boolean))];
+      } else {
+        warnings.push("intake.github_labels must be a list of label strings.");
+      }
     }
   }
 
-  const triage = asTable(root.triage);
+  const triage = asMapping(root.triage);
   if (triage) {
     if (typeof triage.spec_needed_threshold === "number" && Number.isFinite(triage.spec_needed_threshold)
       && triage.spec_needed_threshold >= 0 && triage.spec_needed_threshold <= 1) {
@@ -144,7 +317,7 @@ export function parseFactoryPolicy(
     }
   }
 
-  const verify = asTable(root.verify);
+  const verify = asMapping(root.verify);
   if (verify) {
     const commands = asStringArray(verify.commands);
     if (commands) base.verify.commands = commands;
@@ -152,15 +325,15 @@ export function parseFactoryPolicy(
     if (uiPaths) base.verify.uiPaths = uiPaths;
   }
 
-  const review = asTable(root.review);
+  const review = asMapping(root.review);
   if (review) {
-    if (typeof review.max_rounds === "number" && Number.isInteger(review.max_rounds) && review.max_rounds >= 1) {
+    if (typeof review.max_rounds === "number" && Number.isInteger(review.max_rounds) && review.max_rounds >= 0) {
       if (review.max_rounds > DEFAULT_REVIEW_MAX_ROUNDS) {
         warnings.push(`review.max_rounds is capped at ${DEFAULT_REVIEW_MAX_ROUNDS}.`);
       }
       base.review.maxRounds = Math.min(DEFAULT_REVIEW_MAX_ROUNDS, review.max_rounds);
     } else if (review.max_rounds !== undefined) {
-      warnings.push("review.max_rounds must be a positive integer; using default 3.");
+      warnings.push("review.max_rounds must be a non-negative integer; using default 3.");
     }
     if (review.later_rounds === "new_diff" || review.later_rounds === "full_diff") {
       base.review.laterRounds = review.later_rounds;
@@ -231,9 +404,10 @@ export function parseFactoryPolicy(
     }
   }
 
-  const seats = asTable(root.seats);
+  const seats = asMapping(root.seats);
+  warnForbiddenRepoAuthorityKeys(seats, "seats", warnings);
   if (seats) {
-    const byBand = asTable(seats.by_band) ?? seats;
+    const byBand = asMapping(seats.by_band) ?? seats;
     for (const band of ["low", "medium", "high"] as const) {
       const value = byBand[band];
       if (value === 0 || value === 1 || value === 2) {
@@ -253,7 +427,119 @@ export function parseFactoryPolicy(
     }
   }
 
+  const workflow = asMapping(root.workflow);
+  if (workflow) {
+    const parsedSteps = parseWorkflowSteps(workflow.steps);
+    if (parsedSteps.length > 0) {
+      base.workflow = {
+        ...(typeof workflow.name === "string" && workflow.name.trim()
+          ? { name: workflow.name.trim().slice(0, MAX_FACTORY_WORKFLOW_NAME_LENGTH) }
+          : {}),
+        steps: normalizeWorkflowSteps(parsedSteps),
+      };
+    }
+  }
+
   return { policy: base, warnings };
+}
+
+/**
+ * Parses an optional `.pwragent/workflows/<name>.md` document read from the
+ * repository's default branch tip.
+ */
+export function parseFactoryWorkflowMarkdown(
+  filePath: string,
+  rawMarkdown: string,
+): ParsedFactoryWorkflowDocument {
+  const warnings: string[] = [];
+  if (rawMarkdown.length > MAX_POLICY_MARKDOWN_BYTES) {
+    warnings.push(`${filePath} exceeds 128 KiB; skipping workflow document.`);
+    return { warnings };
+  }
+  let root: YamlMapping;
+  let body: string;
+  try {
+    const split = splitYamlFrontmatter(rawMarkdown);
+    root = split.hasFrontmatter ? parseYamlFrontmatter(split.frontmatter) : newMapping();
+    body = split.body;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "malformed YAML frontmatter";
+    warnings.push(`Could not parse ${filePath} (${detail}); skipping workflow document.`);
+    return { warnings };
+  }
+
+  const stem = filePath.split("/").pop()?.replace(/\.md$/i, "").trim() || "workflow";
+  const name = typeof root.name === "string" && root.name.trim()
+    ? root.name.trim().slice(0, MAX_FACTORY_WORKFLOW_NAME_LENGTH)
+    : stem.slice(0, MAX_FACTORY_WORKFLOW_NAME_LENGTH);
+  const description = typeof root.description === "string" && root.description.trim()
+    ? root.description.trim().slice(0, 512)
+    : undefined;
+  const parsedSteps = parseWorkflowSteps(root.steps);
+  let instructionsMarkdown: string | undefined;
+  if (body.length > 0) {
+    if (body.length > MAX_FACTORY_INSTRUCTIONS_LENGTH) {
+      warnings.push(`${filePath} instructions body exceeds 64 KiB; truncating.`);
+      instructionsMarkdown = body.slice(0, MAX_FACTORY_INSTRUCTIONS_LENGTH);
+    } else {
+      instructionsMarkdown = body;
+    }
+  }
+
+  return {
+    workflow: {
+      path: filePath,
+      name,
+      ...(description ? { description } : {}),
+      ...(parsedSteps.length > 0 ? { steps: normalizeWorkflowSteps(parsedSteps) } : {}),
+      ...(instructionsMarkdown ? { instructionsMarkdown } : {}),
+    },
+    warnings,
+  };
+}
+
+function parseWorkflowSteps(rawValue: YamlValue | undefined): FactoryWorkflowStep[] {
+  const rawSteps = Array.isArray(rawValue) ? rawValue : [];
+  const parsedSteps: FactoryWorkflowStep[] = [];
+  for (const entry of rawSteps) {
+    const table = asMapping(entry);
+    if (!table) continue;
+    const id = typeof table.id === "string" && table.id.trim() ? table.id.trim().slice(0, 128) : undefined;
+    const kind = typeof table.kind === "string"
+      && (FACTORY_WORKFLOW_STEP_KINDS as readonly string[]).includes(table.kind)
+      ? table.kind as FactoryWorkflowStepKind
+      : undefined;
+    if (!id || !kind) continue;
+    const label = typeof table.label === "string" && table.label.trim()
+      ? table.label.trim().slice(0, MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH)
+      : kind;
+    const badge = typeof table.badge === "string" && table.badge.trim()
+      ? table.badge.trim().slice(0, MAX_FACTORY_WORKFLOW_BADGE_LENGTH)
+      : undefined;
+    const rawGate = typeof table.gate === "string"
+      && (FACTORY_WORKFLOW_GATES as readonly string[]).includes(table.gate)
+      ? table.gate as FactoryWorkflowGate
+      : undefined;
+    parsedSteps.push({
+      id,
+      kind,
+      label,
+      ...(badge ? { badge } : {}),
+      gate: kind === "open_pr" ? (rawGate === "auto" ? "auto" : "ask") : (rawGate === "pause" ? "pause" : "auto"),
+      enabled: typeof table.enabled === "boolean" ? table.enabled : true,
+      ...(table.when === "logic" || table.when === "always" ? { when: table.when } : {}),
+      ...(typeof table.text === "string" ? { text: table.text.slice(0, MAX_FACTORY_PROMPT_TEXT_LENGTH) } : {}),
+      ...(typeof table.auto_commit_idle_min === "number" && Number.isSafeInteger(table.auto_commit_idle_min)
+        && table.auto_commit_idle_min >= 5 && table.auto_commit_idle_min <= 60
+        ? { autoCommitIdleMin: table.auto_commit_idle_min } : {}),
+      ...(typeof table.resolve_findings === "boolean" ? { resolveFindings: table.resolve_findings } : {}),
+      ...(typeof table.fix_rounds === "number" && Number.isSafeInteger(table.fix_rounds)
+        && table.fix_rounds >= 1 && table.fix_rounds <= 3
+        ? { fixRounds: table.fix_rounds } : {}),
+      ...(typeof table.draft === "boolean" ? { draft: table.draft } : {}),
+    });
+  }
+  return parsedSteps;
 }
 
 export function matchAlwaysHumanPaths(files: readonly string[], policy: FactoryPolicy): string[] {
@@ -289,7 +575,7 @@ export interface EvaluateSeatsInput {
  * Non-negotiable invariants:
  * - An agent approval NEVER fills a seat.
  * - An approval covers ONLY one commit (`approval.commitOid === input.commitOid`).
- * - Always-human paths (AGENTS.md, CLAUDE.md, skills, workflows, factory.toml)
+ * - Always-human paths (AGENTS.md, CLAUDE.md, skills, workflows, FACTORY.md)
  *   ALWAYS require at least 1 human seat.
  * - Sensitive paths or high band ALWAYS require 2 human seats.
  * - A missing Jev answer uses the stricter seat count (at least high band / 2).
@@ -357,258 +643,743 @@ export function evaluateSeats(input: EvaluateSeatsInput): FactorySeatEvaluation 
   };
 }
 
-function parseMode(value: TomlValue | undefined, warnings: string[]): FactoryAutopilotMode | undefined {
-  if (value === undefined) return undefined;
+function parseMode(value: YamlValue | undefined, warnings: string[]): FactoryAutopilotMode | undefined {
+  if (value === undefined || value === null) return undefined;
   if (value === "off" || value === "observe" || value === "semi_auto" || value === "enforce") return value;
   warnings.push('autopilot.mode must be "off", "observe", "semi_auto", or "enforce"; using default.');
   return undefined;
 }
 
-function asTable(value: TomlValue | undefined): TomlTable | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+function asMapping(value: YamlValue | undefined): YamlMapping | undefined {
+  return value !== null && value !== undefined && typeof value === "object" && !Array.isArray(value)
+    ? value
+    : undefined;
 }
 
-function asStringArray(value: TomlValue | undefined): string[] | undefined {
+function asStringArray(value: YamlValue | undefined): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
 }
 
-// --- Minimal, null-prototype read-only TOML parser for .pwragent/factory.toml ---
+// --- Strict, null-prototype read-only YAML frontmatter parser for .pwragent/FACTORY.md ---
 
-const BARE_KEY = /[A-Za-z0-9_-]/;
-const NUMBER_RE = /^[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*)?$/;
-
-function newTable(): TomlTable {
-  return Object.create(null) as TomlTable;
+interface YamlLine {
+  lineNumber: number;
+  raw: string;
+  indent: number;
+  hasLeadingTab: boolean;
+  content: string;
 }
 
-function parseToml(source: string): TomlTable {
-  return new FactoryTomlParser(source.replace(/^\uFEFF/, "")).parseDocument();
+const NUMBER_RE = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const BLOCK_SCALAR_RE = /^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:[ \t]+#.*)?$/;
+
+function newMapping(): YamlMapping {
+  return Object.create(null) as YamlMapping;
 }
 
-class FactoryTomlParser {
-  private index = 0;
-  private line = 1;
+function assertSafeKey(key: string, lineNumber: number): string {
+  if (FORBIDDEN_KEYS.has(key)) {
+    throw new Error(`Forbidden key "${key}" on line ${lineNumber}`);
+  }
+  return key;
+}
 
-  constructor(private readonly text: string) {}
+function splitYamlFrontmatter(source: string): { hasFrontmatter: boolean; frontmatter: string; body: string } {
+  const normalized = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  if (!/^---[ \t]*$/.test(lines[0] ?? "")) {
+    return { hasFrontmatter: false, frontmatter: "", body: normalized.trim() };
+  }
+  for (let idx = 1; idx < lines.length; idx += 1) {
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[idx]!)) {
+      return {
+        hasFrontmatter: true,
+        frontmatter: lines.slice(1, idx).join("\n"),
+        body: lines.slice(idx + 1).join("\n").trim(),
+      };
+    }
+  }
+  throw new Error("Unterminated YAML frontmatter (missing closing ---)");
+}
 
-  parseDocument(): TomlTable {
-    const root = newTable();
-    let current = root;
+function parseYamlFrontmatter(frontmatter: string): YamlMapping {
+  const parser = new FactoryYamlParser(frontmatter);
+  return parser.parseRootMapping();
+}
+
+class FactoryYamlParser {
+  private readonly lines: YamlLine[];
+  private cursor = 0;
+
+  constructor(source: string) {
+    const rawLines = source.split("\n");
+    this.lines = rawLines.map((raw, idx) => {
+      const lineNumber = idx + 2; // Line 1 is the opening `---`.
+      let indent = 0;
+      while (indent < raw.length && raw[indent] === " ") {
+        indent += 1;
+      }
+      const hasLeadingTab = indent < raw.length && raw[indent] === "\t";
+      return { lineNumber, raw, indent, hasLeadingTab, content: raw.slice(indent) };
+    });
+  }
+
+  parseRootMapping(): YamlMapping {
+    this.skipEmpty();
+    const first = this.peek();
+    if (!first) return newMapping();
+    this.assertNoTabIndent(first);
+    if (first.content.startsWith("{")) {
+      const text = this.collectFlowText(first.lineNumber);
+      const parsed = parseFlowValue(text, first.lineNumber, 0);
+      this.skipEmpty();
+      if (this.peek()) {
+        throw new Error(`Unexpected trailing content on line ${this.peek()!.lineNumber}`);
+      }
+      const mapping = asMapping(parsed);
+      if (!mapping) throw new Error(`YAML frontmatter root must be a mapping on line ${first.lineNumber}`);
+      return mapping;
+    }
+    if (first.content.startsWith("[") || isSequenceContent(first.content)) {
+      throw new Error(`YAML frontmatter root must be a mapping on line ${first.lineNumber}`);
+    }
+    const result = this.parseBlockMapping(first.indent, 0);
+    this.skipEmpty();
+    if (this.peek()) {
+      this.assertNoTabIndent(this.peek()!);
+      throw new Error(`Unexpected indentation on line ${this.peek()!.lineNumber}`);
+    }
+    return result;
+  }
+
+  private assertNoTabIndent(line: YamlLine): void {
+    if (line.hasLeadingTab) {
+      throw new Error(`Tabs are not allowed for YAML indentation on line ${line.lineNumber}`);
+    }
+  }
+
+  private parseBlockNode(baseIndent: number, depth: number): YamlValue {
+    if (depth > MAX_YAML_DEPTH) {
+      throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+    }
+    const line = this.peek();
+    if (!line) return null;
+    this.assertNoTabIndent(line);
+    if (line.content.startsWith("{") || line.content.startsWith("[")) {
+      const text = this.collectFlowText(line.lineNumber);
+      return parseFlowValue(text, line.lineNumber, depth + 1);
+    }
+    if (isSequenceContent(line.content)) {
+      return this.parseBlockSequence(baseIndent, depth + 1);
+    }
+    return this.parseBlockMapping(baseIndent, depth + 1);
+  }
+
+  private parseBlockMapping(baseIndent: number, depth: number): YamlMapping {
+    if (depth > MAX_YAML_DEPTH) {
+      throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+    }
+    const mapping = newMapping();
     for (;;) {
-      this.skipSpaceAndComments(true);
-      if (this.index >= this.text.length) return root;
-      if (this.peek() === "[") {
-        this.index += 1;
-        this.skipSpaces();
-        const path = this.parseKeyPath();
-        this.skipSpaces();
-        if (this.peek() !== "]") this.fail("Expected ]");
-        this.index += 1;
-        current = this.openTable(root, path);
-      } else {
-        const path = this.parseKeyPath();
-        this.skipSpaces();
-        if (this.peek() !== "=") this.fail("Expected =");
-        this.index += 1;
-        this.skipSpaces();
-        const value = this.parseValue();
-        this.assign(current, path, value);
+      this.skipEmpty();
+      const line = this.peek();
+      if (!line) break;
+      if (line.indent < baseIndent) break;
+      this.assertNoTabIndent(line);
+      if (line.indent > baseIndent) {
+        throw new Error(`Unexpected indentation on line ${line.lineNumber}`);
       }
-      this.endLine();
-    }
-  }
-
-  private openTable(root: TomlTable, path: string[]): TomlTable {
-    let table = root;
-    for (const key of path) {
-      const existing = table[key];
-      if (existing === undefined) {
-        const next = newTable();
-        table[key] = next;
-        table = next;
-      } else if (asTable(existing)) {
-        table = existing as TomlTable;
-      } else {
-        this.fail(`"${path.join(".")}" is already a value`);
+      if (isSequenceContent(line.content)) break;
+      const entry = splitMappingLine(line.content, line.lineNumber);
+      if (!entry) {
+        throw new Error(`Expected "key: value" mapping entry on line ${line.lineNumber}`);
       }
+      this.cursor += 1;
+      mapping[entry.key] = this.parseMappingValue(entry.valueText, baseIndent, line.lineNumber, depth);
     }
-    return table;
+    return mapping;
   }
 
-  private assign(table: TomlTable, path: string[], value: TomlValue): void {
-    const parent = this.openTable(table, path.slice(0, -1));
-    const key = path[path.length - 1]!;
-    parent[key] = value;
+  private parseMappingValue(
+    rawValue: string,
+    ownerIndent: number,
+    lineNumber: number,
+    depth: number,
+  ): YamlValue {
+    const trimmed = stripInlineComment(rawValue).trim();
+    if (trimmed === "") {
+      this.skipEmpty();
+      const next = this.peek();
+      if (!next) return null;
+      if (next.indent > ownerIndent) {
+        this.assertNoTabIndent(next);
+        return this.parseBlockNode(next.indent, depth + 1);
+      }
+      if (next.indent === ownerIndent && !next.hasLeadingTab && isSequenceContent(next.content)) {
+        return this.parseBlockSequence(ownerIndent, depth + 1);
+      }
+      return null;
+    }
+    const blockMatch = BLOCK_SCALAR_RE.exec(rawValue.trim());
+    if (blockMatch) {
+      return this.parseBlockScalar(ownerIndent, blockMatch[1] as "|" | ">", blockMatch[2] ?? blockMatch[5], blockMatch[3] ?? blockMatch[4]);
+    }
+    if ((trimmed.startsWith("[") && !isBalancedFlow(trimmed)) || (trimmed.startsWith("{") && !isBalancedFlow(trimmed))) {
+      const combined = this.collectContinuationFlow(trimmed, lineNumber);
+      return parseFlowValue(combined, lineNumber, depth + 1);
+    }
+    return parseInlineScalarOrFlow(trimmed, lineNumber, depth + 1);
   }
 
-  private parseKeyPath(): string[] {
-    const parts: string[] = [];
+  private parseBlockSequence(baseIndent: number, depth: number): YamlValue[] {
+    if (depth > MAX_YAML_DEPTH) {
+      throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+    }
+    const items: YamlValue[] = [];
     for (;;) {
-      parts.push(this.parseKeySegment());
-      this.skipSpaces();
-      if (this.peek() !== ".") return parts;
-      this.index += 1;
-      this.skipSpaces();
+      this.skipEmpty();
+      const line = this.peek();
+      if (!line) break;
+      if (line.indent < baseIndent) break;
+      this.assertNoTabIndent(line);
+      if (line.indent > baseIndent) {
+        throw new Error(`Unexpected indentation on line ${line.lineNumber}`);
+      }
+      if (!isSequenceContent(line.content)) break;
+      this.cursor += 1;
+      const restWithSpaces = line.content.slice(1);
+      let spaces = 0;
+      while (spaces < restWithSpaces.length && restWithSpaces[spaces] === " ") spaces += 1;
+      const itemIndent = line.indent + 1 + spaces;
+      const afterDash = restWithSpaces.slice(spaces);
+      const trimmed = stripInlineComment(afterDash).trim();
+
+      if (trimmed === "") {
+        this.skipEmpty();
+        const next = this.peek();
+        if (next && next.indent > baseIndent) {
+          this.assertNoTabIndent(next);
+          items.push(this.parseBlockNode(next.indent, depth + 1));
+        } else {
+          items.push(null);
+        }
+        continue;
+      }
+
+      const blockMatch = BLOCK_SCALAR_RE.exec(afterDash.trim());
+      if (blockMatch) {
+        items.push(this.parseBlockScalar(baseIndent, blockMatch[1] as "|" | ">", blockMatch[2] ?? blockMatch[5], blockMatch[3] ?? blockMatch[4]));
+        continue;
+      }
+
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        const flowText = isBalancedFlow(trimmed)
+          ? trimmed
+          : this.collectContinuationFlow(trimmed, line.lineNumber);
+        items.push(parseFlowValue(flowText, line.lineNumber, depth + 1));
+        continue;
+      }
+
+      if (isSequenceContent(afterDash)) {
+        // Inline nested sequence item like `- - a`
+        const nested = [parseInlineScalarOrFlow(stripInlineComment(afterDash.slice(1)).trim(), line.lineNumber, depth + 1)];
+        this.skipEmpty();
+        while (this.peek() && !this.peek()!.hasLeadingTab && this.peek()!.indent === itemIndent && isSequenceContent(this.peek()!.content)) {
+          nested.push(...this.parseBlockSequence(itemIndent, depth + 1));
+        }
+        items.push(nested);
+        continue;
+      }
+
+      const inlineEntry = splitMappingLine(afterDash, line.lineNumber);
+      if (inlineEntry) {
+        const obj = newMapping();
+        obj[inlineEntry.key] = this.parseMappingValue(inlineEntry.valueText, itemIndent, line.lineNumber, depth + 1);
+        for (;;) {
+          this.skipEmpty();
+          const next = this.peek();
+          if (!next || next.indent < itemIndent) break;
+          this.assertNoTabIndent(next);
+          if (next.indent > itemIndent) {
+            throw new Error(`Unexpected indentation on line ${next.lineNumber}`);
+          }
+          if (isSequenceContent(next.content)) break;
+          const nextEntry = splitMappingLine(next.content, next.lineNumber);
+          if (!nextEntry) {
+            throw new Error(`Expected "key: value" mapping entry on line ${next.lineNumber}`);
+          }
+          this.cursor += 1;
+          obj[nextEntry.key] = this.parseMappingValue(nextEntry.valueText, itemIndent, next.lineNumber, depth + 1);
+        }
+        items.push(obj);
+        continue;
+      }
+
+      items.push(parseInlineScalarOrFlow(trimmed, line.lineNumber, depth + 1));
     }
+    return items;
   }
 
-  private parseKeySegment(): string {
-    const ch = this.peek();
-    if (ch === '"') return this.parseBasicString();
-    if (ch === "'") return this.parseLiteralString();
-    const start = this.index;
-    while (this.index < this.text.length && BARE_KEY.test(this.text[this.index]!)) this.index += 1;
-    if (this.index === start) this.fail("Expected key");
-    return this.text.slice(start, this.index);
+  private parseBlockScalar(
+    ownerIndent: number,
+    style: "|" | ">",
+    chomp: string | undefined,
+    explicitIndent: string | undefined,
+  ): string {
+    const collected: string[] = [];
+    let blockIndent = explicitIndent ? ownerIndent + Number(explicitIndent) : -1;
+
+    while (this.cursor < this.lines.length) {
+      const line = this.lines[this.cursor]!;
+      const isBlank = line.raw.trim() === "";
+      if (isBlank) {
+        collected.push("");
+        this.cursor += 1;
+        continue;
+      }
+      if (blockIndent < 0) {
+        if (line.indent <= ownerIndent) break;
+        blockIndent = line.indent;
+      } else if (line.indent < blockIndent) {
+        break;
+      }
+      collected.push(line.raw.slice(blockIndent));
+      this.cursor += 1;
+    }
+
+    let trailingBlanks = 0;
+    while (collected.length > 0 && collected[collected.length - 1] === "") {
+      collected.pop();
+      trailingBlanks += 1;
+    }
+
+    let body: string;
+    if (style === "|") {
+      body = collected.join("\n");
+    } else {
+      body = foldBlockScalarLines(collected);
+    }
+
+    if (chomp === "-") return body;
+    if (chomp === "+") {
+      return body + "\n".repeat(trailingBlanks + (collected.length > 0 ? 1 : 0));
+    }
+    return collected.length > 0 ? `${body}\n` : "";
   }
 
-  private parseValue(): TomlValue {
-    const ch = this.peek();
-    if (ch === '"') return this.parseBasicString();
-    if (ch === "'") return this.parseLiteralString();
-    if (ch === "[") return this.parseArray();
-    if (ch === "{") return this.parseInlineTable();
-    const start = this.index;
-    while (this.index < this.text.length && !/[\s,#\]}\r\n]/.test(this.text[this.index]!)) {
-      this.index += 1;
-    }
-    const token = this.text.slice(start, this.index);
-    if (token === "true") return true;
-    if (token === "false") return false;
-    if (NUMBER_RE.test(token)) {
-      const parsed = Number(token.replaceAll("_", ""));
-      if (Number.isFinite(parsed)) return parsed;
-    }
-    this.fail(`Unexpected token "${token}"`);
+  private collectFlowText(startLine: number): string {
+    const first = this.lines[this.cursor]!;
+    this.cursor += 1;
+    return this.collectContinuationFlow(stripInlineComment(first.content).trim(), startLine);
   }
 
-  private parseBasicString(): string {
-    this.index += 1;
-    let out = "";
-    while (this.index < this.text.length) {
-      const ch = this.text[this.index]!;
-      this.index += 1;
-      if (ch === '"') return out;
-      if (ch === "\n" || ch === "\r") this.fail("Unterminated string");
-      if (ch === "\\") {
-        const esc = this.text[this.index];
-        this.index += 1;
-        if (esc === '"') out += '"';
-        else if (esc === "\\") out += "\\";
-        else if (esc === "n") out += "\n";
-        else if (esc === "t") out += "\t";
-        else if (esc === "r") out += "\r";
-        else this.fail(`Unsupported escape \\${esc ?? ""}`);
-      } else {
-        out += ch;
+  private collectContinuationFlow(initial: string, startLine: number): string {
+    const parts = [initial];
+    const state: FlowBalanceState = { depth: 0, quote: undefined };
+    advanceFlowBalance(state, initial);
+    while (state.quote !== undefined || state.depth > 0) {
+      if (this.cursor >= this.lines.length) {
+        throw new Error(`Unterminated flow collection starting on line ${startLine}`);
+      }
+      const next = this.lines[this.cursor]!;
+      this.cursor += 1;
+      const chunk = stripInlineComment(next.content).trim();
+      if (chunk) {
+        parts.push(chunk);
+        advanceFlowBalance(state, chunk);
       }
     }
-    this.fail("Unterminated string");
+    return parts.join(" ");
   }
 
-  private parseLiteralString(): string {
-    this.index += 1;
-    const start = this.index;
-    while (this.index < this.text.length) {
-      const ch = this.text[this.index]!;
-      if (ch === "'") {
-        const value = this.text.slice(start, this.index);
-        this.index += 1;
-        return value;
-      }
-      if (ch === "\n" || ch === "\r") this.fail("Unterminated literal string");
-      this.index += 1;
-    }
-    this.fail("Unterminated literal string");
-  }
-
-  private parseArray(): TomlValue[] {
-    this.index += 1;
-    const items: TomlValue[] = [];
-    for (;;) {
-      this.skipSpaceAndComments(true);
-      if (this.peek() === "]") {
-        this.index += 1;
-        return items;
-      }
-      items.push(this.parseValue());
-      this.skipSpaceAndComments(true);
-      if (this.peek() === ",") {
-        this.index += 1;
-      } else if (this.peek() !== "]") {
-        this.fail("Expected , or ] in array");
-      }
-    }
-  }
-
-  private parseInlineTable(): TomlTable {
-    this.index += 1;
-    const table = newTable();
-    for (;;) {
-      this.skipSpaces();
-      if (this.peek() === "}") {
-        this.index += 1;
-        return table;
-      }
-      const path = this.parseKeyPath();
-      this.skipSpaces();
-      if (this.peek() !== "=") this.fail("Expected = in inline table");
-      this.index += 1;
-      this.skipSpaces();
-      this.assign(table, path, this.parseValue());
-      this.skipSpaces();
-      if (this.peek() === ",") {
-        this.index += 1;
-      } else if (this.peek() !== "}") {
-        this.fail("Expected , or } in inline table");
-      }
-    }
-  }
-
-  private skipSpaces(): void {
-    while (this.index < this.text.length && (this.text[this.index] === " " || this.text[this.index] === "\t")) {
-      this.index += 1;
-    }
-  }
-
-  private skipSpaceAndComments(allowNewlines: boolean): void {
-    while (this.index < this.text.length) {
-      const ch = this.text[this.index]!;
-      if (ch === " " || ch === "\t") {
-        this.index += 1;
-      } else if (allowNewlines && (ch === "\n" || ch === "\r")) {
-        if (ch === "\n") this.line += 1;
-        this.index += 1;
-      } else if (ch === "#") {
-        while (this.index < this.text.length && this.text[this.index] !== "\n") this.index += 1;
+  private skipEmpty(): void {
+    while (this.cursor < this.lines.length) {
+      const line = this.lines[this.cursor]!;
+      if (line.raw.trim() === "" || (!line.hasLeadingTab && line.content.startsWith("#"))) {
+        this.cursor += 1;
       } else {
         break;
       }
     }
   }
 
-  private endLine(): void {
-    this.skipSpaceAndComments(false);
-    if (this.index >= this.text.length) return;
-    const ch = this.text[this.index]!;
-    if (ch === "\r") {
-      this.index += 1;
-      if (this.text[this.index] === "\n") this.index += 1;
-      this.line += 1;
-    } else if (ch === "\n") {
-      this.index += 1;
-      this.line += 1;
+  private peek(): YamlLine | undefined {
+    return this.lines[this.cursor];
+  }
+}
+
+function isMoreIndentedLine(line: string): boolean {
+  return line.length > 0 && (line[0] === " " || line[0] === "\t");
+}
+
+function foldBlockScalarLines(lines: readonly string[]): string {
+  if (lines.length === 0) return "";
+  const parts: string[] = [];
+  let pendingBlanks = 0;
+  let prevNonEmpty: string | undefined;
+
+  for (const current of lines) {
+    if (current === "") {
+      pendingBlanks += 1;
+      continue;
+    }
+    if (prevNonEmpty === undefined) {
+      if (pendingBlanks > 0) parts.push("\n".repeat(pendingBlanks));
     } else {
-      this.fail(`Unexpected character "${ch}"`);
+      const moreIndented = isMoreIndentedLine(prevNonEmpty) || isMoreIndentedLine(current);
+      if (pendingBlanks === 0) {
+        parts.push(moreIndented ? "\n" : " ");
+      } else {
+        parts.push("\n".repeat(moreIndented ? pendingBlanks + 1 : pendingBlanks));
+      }
+    }
+    parts.push(current);
+    prevNonEmpty = current;
+    pendingBlanks = 0;
+  }
+  return parts.join("");
+}
+
+function isSequenceContent(content: string): boolean {
+  return content === "-" || content.startsWith("- ");
+}
+
+function splitMappingLine(content: string, lineNumber: number): { key: string; valueText: string } | undefined {
+  if (content.startsWith("{") || content.startsWith("[")) {
+    return undefined;
+  }
+  if (content.startsWith('"') || content.startsWith("'")) {
+    const quote: '"' | "'" = content[0] === '"' ? '"' : "'";
+    const end = findClosingQuote(content, 0, quote, lineNumber);
+    let idx = end + 1;
+    while (idx < content.length && (content[idx] === " " || content[idx] === "\t")) idx += 1;
+    if (content[idx] !== ":") return undefined;
+    const afterColon = content[idx + 1];
+    if (afterColon !== undefined && afterColon !== " " && afterColon !== "\t") return undefined;
+    const key = quote === '"'
+      ? parseDoubleQuoted(content.slice(0, end + 1), lineNumber)
+      : parseSingleQuoted(content.slice(0, end + 1), lineNumber);
+    return { key: assertSafeKey(key, lineNumber), valueText: content.slice(idx + 1) };
+  }
+
+  let quote: '"' | "'" | undefined;
+  let flowDepth = 0;
+  for (let idx = 0; idx < content.length; idx += 1) {
+    const ch = content[idx]!;
+    if (quote === '"') {
+      if (ch === "\\") idx += 1;
+      else if (ch === '"') quote = undefined;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (content[idx + 1] === "'") idx += 1;
+        else quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[" || ch === "{") {
+      flowDepth += 1;
+      continue;
+    }
+    if (ch === "]" || ch === "}") {
+      flowDepth = Math.max(0, flowDepth - 1);
+      continue;
+    }
+    if (flowDepth > 0) continue;
+    if (ch === "#" && idx > 0 && (content[idx - 1] === " " || content[idx - 1] === "\t")) {
+      return undefined;
+    }
+    if (ch === ":") {
+      const next = content[idx + 1];
+      if (next === undefined || next === " " || next === "\t") {
+        const key = content.slice(0, idx).trim();
+        if (!key) return undefined;
+        if (key.startsWith("&") || key.startsWith("*")) {
+          throw new Error(`YAML anchors and aliases are not supported on line ${lineNumber}`);
+        }
+        return { key: assertSafeKey(key, lineNumber), valueText: content.slice(idx + 1) };
+      }
+    }
+  }
+  return undefined;
+}
+
+function stripInlineComment(text: string): string {
+  let quote: '"' | "'" | undefined;
+  for (let idx = 0; idx < text.length; idx += 1) {
+    const ch = text[idx]!;
+    if (quote === '"') {
+      if (ch === "\\") {
+        idx += 1;
+      } else if (ch === '"') {
+        quote = undefined;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") {
+        if (text[idx + 1] === "'") idx += 1;
+        else quote = undefined;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (idx === 0 || text[idx - 1] === " " || text[idx - 1] === "\t")) {
+      return text.slice(0, idx);
+    }
+  }
+  return text;
+}
+
+interface FlowBalanceState {
+  depth: number;
+  quote: '"' | "'" | undefined;
+}
+
+function advanceFlowBalance(state: FlowBalanceState, text: string): void {
+  for (let idx = 0; idx < text.length; idx += 1) {
+    const ch = text[idx]!;
+    if (state.quote === '"') {
+      if (ch === "\\") idx += 1;
+      else if (ch === '"') state.quote = undefined;
+    } else if (state.quote === "'") {
+      if (ch === "'") {
+        if (text[idx + 1] === "'") idx += 1;
+        else state.quote = undefined;
+      }
+    } else if (ch === '"' || ch === "'") {
+      state.quote = ch;
+    } else if (ch === "[" || ch === "{") {
+      state.depth += 1;
+    } else if (ch === "]" || ch === "}") {
+      state.depth -= 1;
+    }
+  }
+}
+
+function isBalancedFlow(text: string): boolean {
+  const state: FlowBalanceState = { depth: 0, quote: undefined };
+  advanceFlowBalance(state, text);
+  return state.quote === undefined && state.depth <= 0;
+}
+
+function parseInlineScalarOrFlow(text: string, lineNumber: number, depth: number): YamlValue {
+  if (depth > MAX_YAML_DEPTH) {
+    throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+  }
+  if (text.startsWith("&") || text.startsWith("*")) {
+    throw new Error(`YAML anchors and aliases are not supported on line ${lineNumber}`);
+  }
+  if (text.startsWith("[") || text.startsWith("{")) {
+    return parseFlowValue(text, lineNumber, depth);
+  }
+  if (text.startsWith('"')) {
+    const end = findClosingQuote(text, 0, '"', lineNumber);
+    if (text.slice(end + 1).trim() !== "") {
+      throw new Error(`Unexpected trailing characters after quoted string on line ${lineNumber}`);
+    }
+    return parseDoubleQuoted(text.slice(0, end + 1), lineNumber);
+  }
+  if (text.startsWith("'")) {
+    const end = findClosingQuote(text, 0, "'", lineNumber);
+    if (text.slice(end + 1).trim() !== "") {
+      throw new Error(`Unexpected trailing characters after quoted string on line ${lineNumber}`);
+    }
+    return parseSingleQuoted(text.slice(0, end + 1), lineNumber);
+  }
+  return parsePlainScalar(text, lineNumber);
+}
+
+function parseFlowValue(text: string, lineNumber: number, depth: number): YamlValue {
+  const parser = new FlowYamlParser(text, lineNumber, depth);
+  const value = parser.parseValue();
+  parser.skipWs();
+  if (!parser.eof()) {
+    throw new Error(`Unexpected trailing token in flow collection on line ${lineNumber}`);
+  }
+  return value;
+}
+
+class FlowYamlParser {
+  private index = 0;
+
+  constructor(
+    private readonly text: string,
+    private readonly lineNumber: number,
+    private readonly baseDepth: number,
+  ) {}
+
+  eof(): boolean {
+    return this.index >= this.text.length;
+  }
+
+  skipWs(): void {
+    while (this.index < this.text.length && /\s/.test(this.text[this.index]!)) this.index += 1;
+  }
+
+  parseValue(depth = this.baseDepth): YamlValue {
+    if (depth > MAX_YAML_DEPTH) {
+      throw new Error(`YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})`);
+    }
+    this.skipWs();
+    const ch = this.text[this.index];
+    if (ch === undefined) throw new Error(`Expected value on line ${this.lineNumber}`);
+    if (ch === "[") return this.parseSequence(depth + 1);
+    if (ch === "{") return this.parseMapping(depth + 1);
+    if (ch === '"') return this.parseDoubleString();
+    if (ch === "'") return this.parseSingleString();
+    const start = this.index;
+    while (this.index < this.text.length && !/[,\]}]/.test(this.text[this.index]!)) {
+      this.index += 1;
+    }
+    const token = this.text.slice(start, this.index).trim();
+    if (!token) throw new Error(`Expected value on line ${this.lineNumber}`);
+    if (token.startsWith("&") || token.startsWith("*")) {
+      throw new Error(`YAML anchors and aliases are not supported on line ${this.lineNumber}`);
+    }
+    return parsePlainScalar(token, this.lineNumber);
+  }
+
+  private parseSequence(depth: number): YamlValue[] {
+    this.index += 1;
+    const items: YamlValue[] = [];
+    for (;;) {
+      this.skipWs();
+      if (this.text[this.index] === "]") {
+        this.index += 1;
+        return items;
+      }
+      items.push(this.parseValue(depth));
+      this.skipWs();
+      if (this.text[this.index] === ",") {
+        this.index += 1;
+      } else if (this.text[this.index] !== "]") {
+        throw new Error(`Expected , or ] in flow sequence on line ${this.lineNumber}`);
+      }
     }
   }
 
-  private peek(): string | undefined {
-    return this.text[this.index];
+  private parseMapping(depth: number): YamlMapping {
+    this.index += 1;
+    const obj = newMapping();
+    for (;;) {
+      this.skipWs();
+      if (this.text[this.index] === "}") {
+        this.index += 1;
+        return obj;
+      }
+      const key = this.parseFlowKey();
+      this.skipWs();
+      if (this.text[this.index] !== ":") {
+        throw new Error(`Expected : in flow mapping on line ${this.lineNumber}`);
+      }
+      this.index += 1;
+      obj[assertSafeKey(key, this.lineNumber)] = this.parseValue(depth);
+      this.skipWs();
+      if (this.text[this.index] === ",") {
+        this.index += 1;
+      } else if (this.text[this.index] !== "}") {
+        throw new Error(`Expected , or } in flow mapping on line ${this.lineNumber}`);
+      }
+    }
   }
 
-  private fail(reason: string): never {
-    throw new Error(`${reason} on line ${this.line}`);
+  private parseFlowKey(): string {
+    this.skipWs();
+    const ch = this.text[this.index];
+    if (ch === '"') return this.parseDoubleString();
+    if (ch === "'") return this.parseSingleString();
+    const start = this.index;
+    while (this.index < this.text.length && !/[:,\]}]/.test(this.text[this.index]!)) {
+      this.index += 1;
+    }
+    const key = this.text.slice(start, this.index).trim();
+    if (!key) throw new Error(`Expected key in flow mapping on line ${this.lineNumber}`);
+    return key;
   }
+
+  private parseDoubleString(): string {
+    const end = findClosingQuote(this.text, this.index, '"', this.lineNumber);
+    const out = parseDoubleQuoted(this.text.slice(this.index, end + 1), this.lineNumber);
+    this.index = end + 1;
+    return out;
+  }
+
+  private parseSingleString(): string {
+    const end = findClosingQuote(this.text, this.index, "'", this.lineNumber);
+    const out = parseSingleQuoted(this.text.slice(this.index, end + 1), this.lineNumber);
+    this.index = end + 1;
+    return out;
+  }
+}
+
+function findClosingQuote(text: string, start: number, quote: '"' | "'", lineNumber: number): number {
+  for (let idx = start + 1; idx < text.length; idx += 1) {
+    const ch = text[idx]!;
+    if (quote === '"') {
+      if (ch === "\\") {
+        idx += 1;
+      } else if (ch === '"') {
+        return idx;
+      }
+    } else if (ch === "'") {
+      if (text[idx + 1] === "'") {
+        idx += 1;
+      } else {
+        return idx;
+      }
+    }
+  }
+  throw new Error(`Unterminated ${quote === '"' ? "double" : "single"}-quoted string on line ${lineNumber}`);
+}
+
+function parseDoubleQuoted(quoted: string, lineNumber: number): string {
+  let out = "";
+  for (let idx = 1; idx < quoted.length - 1; idx += 1) {
+    const ch = quoted[idx]!;
+    if (ch === "\\") {
+      const esc = quoted[idx + 1];
+      idx += 1;
+      if (esc === '"') out += '"';
+      else if (esc === "\\") out += "\\";
+      else if (esc === "/") out += "/";
+      else if (esc === "n") out += "\n";
+      else if (esc === "t") out += "\t";
+      else if (esc === "r") out += "\r";
+      else if (esc === "u") {
+        const hex = quoted.slice(idx + 1, idx + 5);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+          throw new Error(`Invalid unicode escape \\u${hex} on line ${lineNumber}`);
+        }
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        idx += 4;
+      } else {
+        throw new Error(`Unsupported escape \\${esc ?? ""} on line ${lineNumber}`);
+      }
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function parseSingleQuoted(quoted: string, _lineNumber: number): string {
+  return quoted.slice(1, -1).replaceAll("''", "'");
+}
+
+function parsePlainScalar(token: string, lineNumber: number): YamlValue {
+  if (/:(?:[ \t]|$)/.test(token)) {
+    throw new Error(`Unquoted scalar containing ": " must be quoted on line ${lineNumber}`);
+  }
+  if (token === "true" || token === "True" || token === "TRUE") return true;
+  if (token === "false" || token === "False" || token === "FALSE") return false;
+  if (token === "null" || token === "Null" || token === "NULL" || token === "~") return null;
+  if (NUMBER_RE.test(token)) {
+    const parsed = Number(token);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return token;
 }

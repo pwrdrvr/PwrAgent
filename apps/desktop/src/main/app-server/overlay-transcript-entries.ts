@@ -26,6 +26,9 @@ const OVERLAY_OWNED_ENTRY_ID_PREFIXES = [
   "live-token-usage-",
   // Managed review rows, which live in a hidden child session's overlay.
   "managed-review:",
+  // Synthesized mid-review start rows for inline native reviews whose outer
+  // turn is omitted by the provider until review exit.
+  "native-review:",
   // Setup activity rebuilt from the overlay's Codex environment runtime.
   "codex-environment-setup-",
   // Sender-side delivery receipts have no provider item id.

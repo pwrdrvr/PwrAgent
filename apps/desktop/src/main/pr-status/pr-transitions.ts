@@ -38,6 +38,7 @@ export type PrStatusTransitionChanges = {
   mergeQueueState?: PrStatusFieldChange<PrMergeQueueState | undefined>;
   reviewState?: PrStatusFieldChange<PrReviewState | undefined>;
   title?: PrStatusFieldChange<string | undefined>;
+  viewerCanMerge?: PrStatusFieldChange<boolean | undefined>;
 };
 
 export type PrStatusTransition = {
@@ -75,6 +76,7 @@ const TRACKED_FIELDS = [
   "mergeQueueState",
   "reviewState",
   "title",
+  "viewerCanMerge",
 ] as const;
 
 /**
@@ -95,7 +97,7 @@ function readCheckState(pr: PrSummary): PrChipState | undefined {
 function readField(
   pr: PrSummary,
   field: (typeof TRACKED_FIELDS)[number],
-): PrChipState | PrLifecycleState | PrMergeState | PrMergeQueueState | PrReviewState | string | undefined {
+): PrChipState | PrLifecycleState | PrMergeState | PrMergeQueueState | PrReviewState | string | boolean | undefined {
   if (field === "checkState") {
     return readCheckState(pr);
   }
@@ -130,6 +132,11 @@ export function computePrStatusTransition(
     // head as hydration, not a new event, so an upgrade cannot auto-dispatch
     // every already-failing PR on its first poll.
     if ((field === "headSha" || field === "baseRefName") && (!from || !to)) {
+      continue;
+    }
+    // `undefined` and `true` both treat a PR as merge-permitted; only crossing
+    // into or out of `false` changes merge eligibility.
+    if (field === "viewerCanMerge" && (from !== false) === (to !== false)) {
       continue;
     }
     if (from !== to) {

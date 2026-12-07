@@ -371,7 +371,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     const children = trays.subtree(parentKey);
     const directChildKeys = trays.directChildKeys(parentKey);
     const directChildKeySet = new Set(directChildKeys);
-    const nativeSubAgentCount = parent.nativeSubAgentCount ?? parent.codexNativeSubAgents?.length ?? 0;
+    const hasParentNativeSubAgents = hasNativeSubAgents(parent);
     const subthreadsCollapsed = isSubthreadSectionCollapsed(parent);
     const canManageSubthreads = threadSupportsFederationCapability(
       parent,
@@ -387,7 +387,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     // it lands, so the row is already where it will be.
     const startsSubthread = trayEntries.length > children.length;
     if (
-      (((parent.ordinaryChildCount ?? children.length) === 0 && nativeSubAgentCount === 0)
+      (((parent.ordinaryChildCount ?? children.length) === 0 && !hasParentNativeSubAgents)
         || subthreadsCollapsed)
       && !startsSubthread
     ) {
@@ -399,7 +399,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
         {/* The parent's own workers lead its tray. Trailing them after every
             child read as the last child's workers and buried them under a
             long child list. */}
-        {nativeSubAgentCount > 0 ? (
+        {hasParentNativeSubAgents ? (
           <NativeSubAgentsDisclosure thread={parent} />
         ) : null}
         {trayEntries.flatMap((entry) => {
@@ -823,6 +823,34 @@ function formatUnreadThreadCount(count: number): string {
 }
 
 /**
+ * A section header's accessible name. It opens with the text the header
+ * shows, in the order the DOM shows it: the title, then (collapsed) each
+ * readout's digits, then the count. WCAG 2.5.3 (Label in Name) needs that
+ * run intact, so a speech-input user who says what they see ("click Pinned
+ * 3") reaches the header. The words after it say what each digit counts, in
+ * the same order.
+ */
+export function describeThreadSectionHeader(
+  title: string,
+  counts: PinnedGroupCounts,
+  collapsed: boolean,
+): string {
+  const shown = collapsed
+    ? [
+      counts.activeLocal,
+      ...(counts.activeRemote === undefined ? [] : [counts.activeRemote]),
+      counts.review,
+      counts.total,
+    ]
+    : [counts.total];
+  return [
+    [title, ...shown].join(" "),
+    ...(collapsed ? [describeAttentionCounts(counts, formatUnreadThreadCount)] : []),
+    formatPinnedThreadCount(counts.total),
+  ].join(", ");
+}
+
+/**
  * A section of Updated and Created: the Pinned group, or the time-sorted
  * list under it, headed by its lens tab's name. Both use a project header's
  * primitives (the disclosure caret, the label, the right-aligned meta), so
@@ -846,11 +874,7 @@ function ThreadSection(props: {
   children: ReactNode;
 }) {
   const { counts } = props;
-  const label = [
-    props.title,
-    formatPinnedThreadCount(counts.total),
-    ...(props.collapsed ? [describeAttentionCounts(counts, formatUnreadThreadCount)] : []),
-  ].join(", ");
+  const label = describeThreadSectionHeader(props.title, counts, props.collapsed);
   return (
     <section
       className={`pinned-group${props.className ? ` ${props.className}` : ""}`}
@@ -877,6 +901,11 @@ function ThreadSection(props: {
               <span className="thread-row__title directory-row__title">{props.title}</span>
             </span>
           </span>
+          {/* The spaces between the visible pieces render nothing (grid and
+              flex drop whitespace-only text), but a tool that reads the
+              header's text joins its nodes as they stand: axe read "Pinned1"
+              without them and matched no word of the name. */}
+          {" "}
           <span className="directory-row__summary-meta">
             {props.collapsed ? (
               <>
@@ -884,7 +913,9 @@ function ThreadSection(props: {
                   activeLocal={counts.activeLocal}
                   activeRemote={counts.activeRemote}
                 />
+                {" "}
                 <AttentionReviewReadout count={counts.review} />
+                {" "}
               </>
             ) : null}
             <span aria-hidden="true" className="pinned-group__count">

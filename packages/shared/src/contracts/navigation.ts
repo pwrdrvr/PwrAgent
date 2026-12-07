@@ -730,6 +730,15 @@ export type PrSummary = {
    */
   allowedMergeMethods?: PrMergeMethod[];
   /**
+   * Whether the authenticated forge account has permission to merge this
+   * pull/merge request, read with the status poll (GitHub
+   * `baseRepository.viewerPermission` in WRITE/MAINTAIN/ADMIN; GitLab
+   * `user.can_merge` / `userPermissions.canMerge`). Absent from older builds,
+   * peers, cached rows before it existed, or when the forge omits it: treat
+   * absence as "not known", never as "cannot merge".
+   */
+  viewerCanMerge?: boolean;
+  /**
    * The PR's layer in one of GitHub's own stacks, read with the status poll.
    * GitHub keeps a layer in its stack after the layers below it merge and it
    * retargets to trunk, and merges it only through its asynchronous merge.
@@ -2940,10 +2949,11 @@ export type NavigationQuery =
        */
       attention?: NavigationAttentionScope;
       /**
-       * Narrow the lens by emoji. The sidebar sends it on Attention, from the
-       * Attention card's emoji chips; the owner filters before paging. An
-       * older owner ignores the field; the viewer then filters the page
-       * itself, as it does for `attention`.
+       * Narrow the lens by emoji. The sidebar sends it on Attention, Updated
+       * and Created (both the Pinned group and the list), from those lens
+       * cards' emoji chips; the owner filters before paging. An older owner
+       * ignores the field; the viewer then filters the page itself, as it
+       * does for `attention`.
        */
       reactions?: NavigationReactionFilter;
     }
@@ -3142,6 +3152,13 @@ export type NavigationQueryPage = {
    * page is always read, so the card has them from any lens. Most-used first.
    */
   attentionReactionFacets?: NavigationReactionFacet[];
+  /**
+   * Main-sidebar `directory-index` pages: the emoji Updated's threads carry,
+   * which are Created's too (every ordinary thread outside Settled), for those
+   * two lens cards' chips. Counted before any emoji filter, like
+   * `attentionReactionFacets`. Most-used first.
+   */
+  lensReactionFacets?: NavigationReactionFacet[];
   entries: NavigationQueryEntry[];
   /** Local window transport, expanded before applying owner paging semantics.
    * Negative slots consume the next changed entry. Others copy a baseline slot. */
@@ -3422,8 +3439,29 @@ export type SetThreadReactionResponse = {
   reactions: string[];
 };
 
-/** Who set a thread lock. `messaging` is a contact on a bound chat's status card. */
-export type ThreadLockSource = "operator" | "agent_tool" | "peer" | "messaging";
+/**
+ * Who set a thread lock. `messaging` is a contact on a bound chat's status card.
+ * `handoff` is a Move to another machine: the lock carries a `continuation`.
+ */
+export type ThreadLockSource = "operator" | "agent_tool" | "peer" | "messaging" | "handoff";
+
+/**
+ * Where a moved thread's work continues. Kept on the source's lock so opening
+ * the thread later, settled or not, links to the thread that took it over.
+ */
+export type ThreadLockContinuation = {
+  /** The machine the thread moved to. */
+  instanceId: FederationInstanceId;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  handoffId: string;
+  /** The machine's label when the thread moved, for when it is offline. */
+  instanceLabel?: string;
+  /** The title when the thread moved. A live link shows the current one. */
+  title?: string;
+  /** Epoch milliseconds. */
+  movedAt: number;
+};
 
 /**
  * A lock parks a thread: every path that starts or steers a turn refuses it
@@ -3441,6 +3479,8 @@ export type ThreadLock = {
   source: ThreadLockSource;
   /** For `source: "peer"`: the instance that locked it. */
   sourceInstanceId?: FederationInstanceId;
+  /** For `source: "handoff"`: the thread that took the work over. */
+  continuation?: ThreadLockContinuation;
 };
 
 export type SetThreadLockRequest = {

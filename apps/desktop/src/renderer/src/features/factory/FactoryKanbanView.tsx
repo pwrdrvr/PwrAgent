@@ -4,10 +4,12 @@ import { SignalCount } from "../../components/SignalCount";
 import { ChevronDownIcon } from "../../icons/ChevronDownIcon";
 import { ChevronRightIcon } from "../../icons/ChevronRightIcon";
 import { ClockIcon } from "../../icons/ClockIcon";
+import { BranchIcon } from "../../icons";
 import { ThreadIcon } from "../../icons/ThreadIcon";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { factoryPrSummary } from "./factory-pr-summary";
 import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
+import { FactoryRepoPill } from "./FactoryQueueView";
 import { FactoryTrackView } from "./FactoryTrackView";
 import {
   FACTORY_PRIMARY_KANBAN_COLUMNS,
@@ -24,6 +26,7 @@ export function FactoryKanbanView(props: {
   rows: readonly FactoryRow[];
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
+  projectLabelsByRowKey?: ReadonlyMap<string, string>;
   /**
    * The detail drawer is open beside the board. The four columns would wrap
    * out of sight in the narrowed pane, so the board becomes a rail showing
@@ -143,6 +146,7 @@ export function FactoryKanbanView(props: {
             rows={columns[column]}
             selectedKey={selectedKey}
             preparedPrUrls={props.preparedPrUrls}
+            projectLabelsByRowKey={props.projectLabelsByRowKey}
             onSelect={props.onSelect}
             id={railColumn ? "factory-kanban-rail-column" : undefined}
           />
@@ -186,6 +190,7 @@ export function FactoryKanbanView(props: {
                         column="Snoozed / Intake"
                         selected={selectedKey === row.key}
                         prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
+                        projectLabel={props.projectLabelsByRowKey?.get(row.key)}
                         onSelect={props.onSelect}
                       />
                     </li>
@@ -204,6 +209,7 @@ export function FactoryKanbanView(props: {
 
 const RAIL_LABEL: Record<FactoryKanbanColumn, string> = {
   "Needs you": "Needs you",
+  "Local · pre-PR": "Local",
   "Draft / Building": "Draft",
   "Checks & Review": "Checks & Review",
   "Ready to land": "Ready to land",
@@ -215,6 +221,7 @@ function FactoryKanbanColumnView(props: {
   rows: readonly FactoryRow[];
   selectedKey?: string;
   preparedPrUrls?: ReadonlySet<string>;
+  projectLabelsByRowKey?: ReadonlyMap<string, string>;
   onSelect: (row: FactoryRow) => void;
   id?: string;
 }) {
@@ -241,6 +248,7 @@ function FactoryKanbanColumnView(props: {
                 column={column}
                 selected={props.selectedKey === row.key}
                 prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
+                projectLabel={props.projectLabelsByRowKey?.get(row.key)}
                 onSelect={props.onSelect}
               />
             </li>
@@ -255,6 +263,7 @@ function FactoryKanbanColumnView(props: {
 
 const EMPTY_COLUMN_COPY: Record<FactoryKanbanColumn, string> = {
   "Needs you": "All clear",
+  "Local · pre-PR": "No local branches in progress",
   "Draft / Building": "No drafts or active builds",
   "Checks & Review": "Nothing waiting on checks or review",
   "Ready to land": "Nothing ready to land",
@@ -281,9 +290,96 @@ function FactoryKanbanCard(props: {
   column: FactoryKanbanColumn;
   selected: boolean;
   prepared?: boolean;
+  projectLabel?: string;
   onSelect: (row: FactoryRow) => void;
 }) {
-  const { row, column, selected, prepared } = props;
+  const { row, column, selected, prepared, projectLabel } = props;
+  // The select button is described by the card's facts, not by the PR chip
+  // (its name is "Open … in browser", which would misdescribe the button).
+  const factsId = useId();
+  // One summary per PR revision: a fresh object each render would defeat the
+  // chip's memo and re-render every chip on the board per selection.
+  const prSummary = useMemo(() => (row.pr ? factoryPrSummary(row.pr, row.evidence) : undefined), [row.pr, row.evidence]);
+  const localItem = row.localItem;
+  if (localItem) {
+    const ahead = localItem.git.baseAheadCommitCount ?? localItem.git.unpushedCommits;
+    const behind = localItem.git.baseBehindCommitCount ?? (localItem.git.isBehindBase ? 1 : 0);
+    const visibleBadges = localItem.badges.slice(0, 3);
+    const extraBadges = Math.max(0, localItem.badges.length - visibleBadges.length);
+    return (
+      <div
+        className="factory-card factory-card--local"
+        data-column={column}
+        data-local="true"
+        data-selected={selected || undefined}
+        onClick={(event) => {
+          if (!isFactoryCardControlClick(event)) props.onSelect(row);
+        }}
+      >
+        <button
+          type="button"
+          className="factory-card__open"
+          data-row-key={row.key}
+          aria-expanded={selected}
+          aria-controls={selected ? "factory-drawer" : undefined}
+          onClick={() => props.onSelect(row)}
+        >
+          <strong className="factory-card-title">{localItem.title}</strong>
+        </button>
+        <span className="factory-card-details">
+          <span className="factory-card-badges">
+            {projectLabel ? <><FactoryRepoPill label={projectLabel} />{" "}</> : null}
+            <span className="factory-branch-chip factory-branch-chip--sm factory-mono">
+              <BranchIcon size={11} />
+              <span>{localItem.detached ? "HEAD" : (localItem.branch ?? "HEAD")}</span>
+            </span>{" "}
+            <span
+              className="factory-reason-pill"
+              data-local="true"
+              data-pill-kind={localItem.disposition.pillKind}
+            >
+              {localItem.disposition.pill}
+            </span>
+          </span>
+          <span className="factory-local-meter-row">
+            <span className="factory-step-meter" aria-label={`${localItem.plan.length} workflow steps`}>
+              {localItem.plan.map((entry) => (
+                <span
+                  key={entry.step.id}
+                  className="factory-step-meter__seg"
+                  data-status={entry.status}
+                  title={`${entry.step.label}: ${entry.status}`}
+                />
+              ))}
+            </span>
+            <span className="factory-local-stats factory-mono">
+              {localItem.git.dirtyAdditions > 0 || localItem.git.dirtyDeletions > 0 ? (
+                <>
+                  <span className="factory-stat-add">+{localItem.git.dirtyAdditions}</span>{" "}
+                  <span className="factory-stat-del">−{localItem.git.dirtyDeletions}</span>{" "}
+                </>
+              ) : null}
+              {ahead > 0 ? <span className="factory-stat-ahead">↑{ahead}</span> : null}
+              {behind > 0 ? <>{" "}<span className="factory-stat-behind">↓{behind}</span></> : null}
+            </span>
+            {localItem.peer ? (
+              <span className="factory-peer-pill">{localItem.peer.instanceLabel}</span>
+            ) : null}
+          </span>
+          {visibleBadges.length > 0 ? (
+            <span className="factory-card-step-badges">
+              {visibleBadges.map((badge) => (
+                <span key={badge.stepId} className="factory-step-badge" data-stale={badge.stale ? "true" : "false"}>
+                  {badge.stale ? "↻" : "✓"} {badge.label}
+                </span>
+              ))}
+              {extraBadges > 0 ? <span className="factory-step-badge" data-neutral="true">+{extraBadges}</span> : null}
+            </span>
+          ) : null}
+        </span>
+      </div>
+    );
+  }
   const status = factoryCardStatus(row);
   const activity = row.pr?.activity;
   const localState = row.pr?.localState;
@@ -296,12 +392,6 @@ function FactoryKanbanCard(props: {
   const isSnoozed = Boolean(localState?.snoozed && !localState.agentRunning && row.run?.status !== "active");
   const size = activity?.size;
   const hasFooterMeta = Boolean(activity?.author || activity?.updatedAt !== undefined || size || threads > 0 || isSnoozed);
-  // The select button is described by the card's facts, not by the PR chip
-  // (its name is "Open … in browser", which would misdescribe the button).
-  const factsId = useId();
-  // One summary per PR revision: a fresh object each render would defeat the
-  // chip's memo and re-render every chip on the board per selection.
-  const prSummary = useMemo(() => (row.pr ? factoryPrSummary(row.pr, row.evidence) : undefined), [row.pr, row.evidence]);
   const showRole = Boolean(row.role && !status.label.startsWith(row.role));
   const showPrepared = Boolean(prepared && !agentActive && row.pr?.lifecycle === "open");
   const describedBy = [
@@ -341,6 +431,7 @@ function FactoryKanbanCard(props: {
 
       <span className="factory-card-details">
         <span className="factory-card-badges">
+          {projectLabel ? <><FactoryRepoPill label={projectLabel} />{" "}</> : null}
           {row.pr ? (
             <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
           ) : (

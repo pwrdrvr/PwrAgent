@@ -1,5 +1,18 @@
 import { useCallback, useMemo, useReducer } from "react";
+import type { ArchiveSettledAgeOptionId } from "../navigation/archive-settled";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
 import type { ThreadMaintenancePhase } from "./thread-maintenance-run-state";
+
+/** Archive Settled from the sidebar: one project and an age. */
+export type ThreadMaintenanceSettledRequest = {
+  directory: ArchiveSettledDirectory;
+  optionId: ArchiveSettledAgeOptionId;
+};
+
+export type ThreadMaintenanceLaunchRequest = {
+  projectKey?: string;
+  settled?: ThreadMaintenanceSettledRequest;
+};
 
 /**
  * One thread maintenance session per window: the dialog's mode, plan, rules,
@@ -22,6 +35,9 @@ export type ThreadMaintenanceSession = {
    * Thread Maintenance… reopens it, and the notice comes back when the
    * session reaches another phase, such as a scan finishing. */
   noticeHidden: boolean;
+  /** Opened on the Settled threads tab. `compact` is the sidebar's light
+   * form for one project; Expand turns it into the full dialog. */
+  settled?: { request?: ThreadMaintenanceSettledRequest; compact: boolean };
 };
 
 /** What the dialog tells its host, for the minimized notice. */
@@ -29,6 +45,8 @@ export type ThreadMaintenanceSessionStatus = {
   phase: ThreadMaintenancePhase;
   /** A short progress or result line, such as "12 / 40" or "3 found". */
   detail?: string;
+  /** The session is on the Settled threads tab, whose run App holds. */
+  settled?: boolean;
 };
 
 export type ThreadMaintenanceSessionState = {
@@ -38,7 +56,8 @@ export type ThreadMaintenanceSessionState = {
 };
 
 export type ThreadMaintenanceSessionAction =
-  | { type: "launch"; projectKey?: string }
+  | ({ type: "launch" } & ThreadMaintenanceLaunchRequest)
+  | { type: "expand" }
   | { type: "minimize" }
   | { type: "restore" }
   | { type: "hideNotice" }
@@ -58,7 +77,10 @@ export function threadMaintenanceSessionReducer(
   const session = state.session;
   switch (action.type) {
     case "launch":
-      if (session) {
+      // A session at work is reopened, whatever asked. Archive Settled from
+      // the sidebar otherwise starts its own: the project and age it names
+      // are the point of asking.
+      if (session && (!action.settled || state.status?.phase === "scanning" || state.status?.phase === "running")) {
         const next = shown(session);
         return next === session ? state : { ...state, session: next };
       }
@@ -67,8 +89,11 @@ export function threadMaintenanceSessionReducer(
         session: {
           id: state.nextId, minimized: false, noticeHidden: false,
           ...(action.projectKey ? { projectKey: action.projectKey } : {}),
+          ...(action.settled ? { settled: { request: action.settled, compact: true } } : {}),
         },
       };
+    case "expand":
+      return session?.settled?.compact ? { ...state, session: { ...session, settled: { ...session.settled, compact: false } } } : state;
     case "restore": {
       if (!session) return state;
       const next = shown(session);
@@ -130,16 +155,21 @@ export function sessionCanDiscard(status: ThreadMaintenanceSessionStatus | undef
 export function useThreadMaintenanceSession() {
   const [state, dispatch] = useReducer(threadMaintenanceSessionReducer, INITIAL_THREAD_MAINTENANCE_SESSION);
   const report = useCallback((status: ThreadMaintenanceSessionStatus) => dispatch({ type: "status", status }), []);
-  const launch = useCallback((request: { projectKey?: string } = {}) => {
-    dispatch({ type: "launch", ...(request.projectKey ? { projectKey: request.projectKey } : {}) });
+  const launch = useCallback((request: ThreadMaintenanceLaunchRequest = {}) => {
+    dispatch({
+      type: "launch",
+      ...(request.projectKey ? { projectKey: request.projectKey } : {}),
+      ...(request.settled ? { settled: request.settled } : {}),
+    });
   }, []);
+  const expand = useCallback(() => dispatch({ type: "expand" }), []);
   const minimize = useCallback(() => dispatch({ type: "minimize" }), []);
   const restore = useCallback(() => dispatch({ type: "restore" }), []);
   const hideNotice = useCallback(() => dispatch({ type: "hideNotice" }), []);
   const discard = useCallback(() => dispatch({ type: "discard" }), []);
   return useMemo(() => ({
-    session: state.session, status: state.status, report, launch, minimize, restore, hideNotice, discard,
-  }), [discard, hideNotice, launch, minimize, report, restore, state.session, state.status]);
+    session: state.session, status: state.status, report, launch, expand, minimize, restore, hideNotice, discard,
+  }), [discard, expand, hideNotice, launch, minimize, report, restore, state.session, state.status]);
 }
 
 export type ThreadMaintenanceSessionController = ReturnType<typeof useThreadMaintenanceSession>;

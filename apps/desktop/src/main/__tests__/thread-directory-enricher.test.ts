@@ -9,8 +9,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const expectedDir = (p: string): string => path.resolve(p).replace(/\\/g, "/");
 
 describe("createThreadDirectoryEnricher", () => {
+  const log = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() };
   beforeEach(() => {
     vi.resetModules();
+    vi.clearAllMocks();
+    vi.doMock("../log", () => ({ getMainLogger: () => log }));
     // Exercise directory probing at the shared executor boundary. Executable
     // discovery is covered separately and must not consume these Git responses.
     vi.doMock("../app-server/git-executable", async () => {
@@ -27,7 +30,8 @@ describe("createThreadDirectoryEnricher", () => {
     });
     // This suite isolates Git discovery and fallback behavior. The companion
     // enrichment-cache suite validates real filesystem invalidation.
-    vi.doMock("../git-info/private/directory-observation", () => ({
+    vi.doMock("../git-info/private/directory-observation", async (importOriginal) => ({
+      ...await importOriginal<typeof import("../git-info/private/directory-observation")>(),
       createGitDirectoryObserver: () => async () => ({
         relationship: "fixture",
         head: "fixture-head",
@@ -129,7 +133,10 @@ describe("createThreadDirectoryEnricher", () => {
     expect(execFileMock).toHaveBeenCalledTimes(3);
   });
 
-  it("recovers the home repo from a worktree .git file when git worktree list fails", async () => {
+  it.each([
+    ["--show-toplevel", "gitfile does not point to a valid repository"],
+    ["--porcelain", "worktree list failed"],
+  ])("recovers the home repo quietly from a worktree .git file when %s fails", async (failedArg, message) => {
     const projectPath = "/Users/fixture-user/.codex/profiles/work/worktrees/mp75tdnu/PwrAgnt/apps/desktop";
     const worktreePath = "/Users/fixture-user/.codex/profiles/work/worktrees/mp75tdnu/PwrAgnt";
     const dotGitPath = `${worktreePath}/.git`;
@@ -157,8 +164,8 @@ describe("createThreadDirectoryEnricher", () => {
           _options: unknown,
           callback: (error: Error | null, result?: { stdout: string; stderr: string }) => void,
         ) => {
-          if (args.includes("--porcelain")) {
-            callback(new Error("worktree list failed"));
+          if (args.includes(failedArg)) {
+            callback(new Error(message));
             return;
           }
           callback(null, {
@@ -174,7 +181,7 @@ describe("createThreadDirectoryEnricher", () => {
     );
     const enricher = createThreadDirectoryEnricher();
 
-    await expect(enricher(projectPath)).resolves.toEqual({
+    await expect(enricher(projectPath, "thread-list")).resolves.toEqual({
       linkedDirectories: [
         {
           id: expectedDir("/Users/fixture-user/pwrdrvr/PwrAgnt"),
@@ -185,6 +192,13 @@ describe("createThreadDirectoryEnricher", () => {
         },
       ],
     });
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.info).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
+    expect(log.debug).toHaveBeenCalledWith(
+      "recovered worktree directory relationship from .git metadata",
+      expect.objectContaining({ caller: "thread-list", error: message }),
+    );
   });
 
   it.each([
@@ -245,6 +259,7 @@ describe("createThreadDirectoryEnricher", () => {
       expect.objectContaining({ timeout: 2_000 }),
       expect.any(Function),
     );
+    expect(log.warn).toHaveBeenCalledWith("managed worktree repository relationship unavailable", expect.anything());
   });
 
   it("keeps a normal directory usable when git is unavailable", async () => {

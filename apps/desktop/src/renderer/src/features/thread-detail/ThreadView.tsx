@@ -1,3 +1,4 @@
+import { threadDirectoryPaths } from "@pwragent/shared/path-display";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
@@ -18,6 +19,12 @@ import {
   readProviderResponseBlockNotification,
 } from "@pwragent/shared/provider-response-block";
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
+import {
+  createThreadArtifactsCollector,
+  createThreadOutputFilesCollector,
+  type ThreadArtifactsCollector,
+} from "./thread-artifacts-collector";
+import { supportsThreadOutputFiles } from "./thread-output-files";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
@@ -94,6 +101,7 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { isBranchDrifted } from "@pwragent/shared/contracts/branch-drift";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
+import { codexItemTimes } from "@pwragent/shared/codex-protocol-items";
 import { parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
@@ -176,6 +184,8 @@ import {
   DEFAULT_EDITED_FILES_DOCK,
   DEFAULT_LAUNCHPAD_CONNECTIONS_DOCK,
   type ActionRunsDock,
+  type ChangesReveal,
+  type ChangesRevealSection,
   type ContextTabId,
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
@@ -764,6 +774,7 @@ export type ThreadViewProps = {
   emptyTitle?: string;
   activeFederationOwnerLabel?: string;
   activeFederationTarget?: FederationRemoteTarget;
+  activeTurnConfirmed?: boolean;
   activeTurnId?: string;
   activeTurnStartedAt?: number;
   /**
@@ -1966,27 +1977,10 @@ export function ThreadView(props: ThreadViewProps) {
     selectedThreadKey,
     transcriptTurnPageRequestPending,
   ]);
-  const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
-    if (!selectedThread || !selectedThreadKey) {
-      return undefined;
-    }
-
-    const projectPath =
-      selectedThread.projectKey ??
-      selectedThread.linkedDirectories[0]?.worktreePath ??
-      selectedThread.linkedDirectories[0]?.path;
-
-    return {
-      key: selectedThreadKey,
-      title: `Files - ${selectedThread.title}`,
-      thread: { backend: selectedThread.source, threadId: selectedThread.id },
-      threadTitle: selectedThread.title,
-      ...(selectedThread.federation?.ref.target
-        ? { federationTarget: selectedThread.federation.ref.target }
-        : {}),
-      ...(projectPath ? { projectPath } : {}),
-    };
-  }, [selectedThread, selectedThreadKey]);
+  const {
+    directoryPaths: selectedThreadDirectoryPaths,
+    fileViewerContext,
+  } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
   const selectedThreadTerminalOpen = selectedThreadKey
     ? terminals.isPanelOpen(selectedThreadKey)
     : false;
@@ -2491,6 +2485,33 @@ export function ThreadView(props: ThreadViewProps) {
     ],
   );
 
+  const threadArtifactsCollectorRef = useRef<ThreadArtifactsCollector>(
+    undefined,
+  );
+  threadArtifactsCollectorRef.current ??= createThreadArtifactsCollector();
+  const threadArtifactsCollector = threadArtifactsCollectorRef.current;
+  const threadArtifacts = useMemo(
+    () =>
+      threadArtifactsCollector.collect({
+        entries: props.transcriptEntries,
+        livePendingEntry: pendingRailActivityEntry,
+      }),
+    [pendingRailActivityEntry, props.transcriptEntries, threadArtifactsCollector],
+  );
+  const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
+  const outputFiles = useMemo(() => supportsThreadOutputFiles(selectedThread?.source) ? outputFilesCollector.collect({
+    entries: props.transcriptEntries,
+    livePendingEntry: pendingRailActivityEntry,
+  }) : undefined, [selectedThread?.source, outputFilesCollector, props.transcriptEntries, pendingRailActivityEntry]);
+  const [changesReveal, setChangesReveal] = useState<ChangesReveal>();
+  const showArtifactsInDetails = useCallback((section: ChangesRevealSection) => {
+    onActiveContextTabChange("edits");
+    if (!contextRailPinned) {
+      onContextRailPinnedChange(true);
+    }
+    setChangesReveal((current) => ({ key: (current?.key ?? 0) + 1, section }));
+  }, [contextRailPinned, onActiveContextTabChange, onContextRailPinnedChange]);
+
   // Git commit lifecycle per group, resolved against the live worktree.
   // Re-resolves when the thread's working state shifts (a commit/push), so the
   // per-group badges stay accurate without re-reading the transcript.
@@ -2908,7 +2929,10 @@ export function ThreadView(props: ThreadViewProps) {
       if (event.notification.method === "warning") {
         const notice: ProtocolActivityNotice = {
           method: "warning",
-          params: { message: event.notification.params.message },
+          params: {
+            message: event.notification.params.message,
+            entry: event.notification.params.entry,
+          },
         };
         updatePendingProtocolActivityEntries((current) =>
           applyProtocolActivityNotice(current, notice, { threadId: selectedThread.id })
@@ -3010,6 +3034,7 @@ export function ThreadView(props: ThreadViewProps) {
         const params = event.notification.params as Record<string, unknown>;
         const markdown = readCompletedPlanMarkdown(params);
         if (markdown) {
+          const times = codexItemTimes(event.notification.params.item, params);
           const itemId = getPlanNotificationItemId(params);
           const turnId =
             liveNotificationTurnId(getPlanNotificationTurnId(params)) ??
@@ -3022,7 +3047,8 @@ export function ThreadView(props: ThreadViewProps) {
           setPendingPlanEntry((current) => ({
             type: "plan",
             id: `live-plan-${turnId}`,
-            createdAt: current?.createdAt ?? Date.now(),
+            ...times,
+            createdAt: times.startedAtMs ?? times.completedAtMs ?? current?.createdAt ?? Date.now(),
             ...(current?.turn ?? turn ? { turn: current?.turn ?? turn } : {}),
             ...(current?.explanation ? { explanation: current.explanation } : {}),
             markdown,
@@ -3192,6 +3218,7 @@ export function ThreadView(props: ThreadViewProps) {
           pickingDirectory: props.pickingDirectory,
         }
       : {
+          activeTurnConfirmed: props.activeTurnConfirmed,
           activeTurnId: props.activeTurnId,
           addOptimisticReviewEntry: props.addOptimisticReviewEntry,
           bindOptimisticReviewEntryToTurn: props.bindOptimisticReviewEntryToTurn,
@@ -3624,6 +3651,7 @@ export function ThreadView(props: ThreadViewProps) {
             >
             <TranscriptList
               entries={visibleTranscriptEntries}
+              onOpenArtifactsInDetails={showArtifactsInDetails}
               prContextThread={selectedThread}
               rewind={
                 rewindableMessageIds && threadRewindSupport
@@ -3666,7 +3694,7 @@ export function ThreadView(props: ThreadViewProps) {
               activeTurnId={props.activeTurnId}
               activeTurnStartedAt={props.activeTurnStartedAt}
               applications={props.applications}
-              directoryPaths={threadDirectoryPaths(selectedThread!)}
+              directoryPaths={selectedThreadDirectoryPaths}
               desktopApi={props.desktopApi}
               error={props.transcriptError}
               fileViewerContext={fileViewerContext}
@@ -3675,6 +3703,7 @@ export function ThreadView(props: ThreadViewProps) {
               linkedMessageId={props.linkedMessageId}
               linkedMessageRequestKey={props.linkedMessageRequestKey}
               pagination={visibleTranscriptPagination}
+              peerCapabilities={selectedThread?.federation?.capabilities}
               parentThreadId={selectedThread!.id}
               parentThreadBackend={selectedThread!.source}
               threadLinkSource={transcriptThreadLinkSource}
@@ -3743,6 +3772,8 @@ export function ThreadView(props: ThreadViewProps) {
             applications={props.applications}
             changedFilesEntry={liveWorkRailChangedFilesEntry}
             desktopApi={props.desktopApi}
+            directoryPaths={selectedThreadDirectoryPaths}
+            fileViewerContext={fileViewerContext}
             editedFileGroups={
               editedFilesDock === "above" ? editedFileGroups : undefined
             }
@@ -3812,6 +3843,9 @@ export function ThreadView(props: ThreadViewProps) {
     threadView
       ? {
           activeTurnId: props.activeTurnId,
+          artifacts: threadArtifacts,
+          outputFiles,
+          changesReveal,
           editedFileGroups,
           editedFileCommitStates,
           editedFilesWorktreeRoot,
@@ -4219,15 +4253,41 @@ export function ThreadView(props: ThreadViewProps) {
   return renderThreadLayout();
 }
 
-function threadDirectoryPaths(thread: NavigationThreadSummary): string[] {
-  const linkedDirectoryPaths = thread.linkedDirectories.flatMap((directory) => {
-    const paths = [directory.path];
-    if (directory.worktreePath && directory.worktreePath !== directory.path) {
-      paths.push(directory.worktreePath);
+function useThreadFileViewerContext(
+  selectedThread: NavigationThreadSummary | undefined,
+  selectedThreadKey: string | undefined,
+): {
+  directoryPaths: string[];
+  fileViewerContext: MarkdownFileViewerContext | undefined;
+} {
+  const directoryPaths = useMemo(
+    () => (selectedThread ? threadDirectoryPaths(selectedThread) : []),
+    [selectedThread],
+  );
+  const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
+    if (!selectedThread || !selectedThreadKey) {
+      return undefined;
     }
-    return paths;
-  });
-  return thread.projectKey ? [thread.projectKey, ...linkedDirectoryPaths] : linkedDirectoryPaths;
+
+    const projectPath =
+      selectedThread.projectKey ??
+      selectedThread.linkedDirectories[0]?.worktreePath ??
+      selectedThread.linkedDirectories[0]?.path;
+
+    return {
+      key: selectedThreadKey,
+      title: `Files - ${selectedThread.title}`,
+      thread: { backend: selectedThread.source, threadId: selectedThread.id },
+      threadTitle: selectedThread.title,
+      ...(selectedThread.federation?.ref.target
+        ? { federationTarget: selectedThread.federation.ref.target }
+        : {}),
+      ...(projectPath ? { projectPath } : {}),
+      ...(directoryPaths.length > 0 ? { directoryPaths } : {}),
+    };
+  }, [directoryPaths, selectedThread, selectedThreadKey]);
+
+  return { directoryPaths, fileViewerContext };
 }
 
 // Pure header projection shared by the thread, launchpad and setup views.

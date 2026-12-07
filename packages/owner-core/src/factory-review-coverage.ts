@@ -1,10 +1,8 @@
-import {
-  createFactoryGlobMatcher,
-  FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
-} from "@pwragent/shared/factory-autopilot";
 import { sensitiveKind, type SensitiveKind } from "@pwragent/shared/factory-landing-risk";
 import {
   clampFactoryReviewCoverageReason,
+  classifyReviewCoveragePath,
+  createReviewCoveragePolicyMatcher,
   FACTORY_REVIEW_COVERAGE_DOMINANT_CHANGES,
   FACTORY_REVIEW_COVERAGE_RISK_LEVELS,
   type FactoryReviewCoverageDominantChange,
@@ -12,7 +10,10 @@ import {
   type FactoryReviewCoverageReasonCode,
   type FactoryReviewCoverageRiskLevel,
   type FactoryReviewCoverageSummary,
+  type ReviewCoveragePathClass,
 } from "@pwragent/shared/factory-review-coverage";
+
+export { classifyReviewCoveragePath, createReviewCoveragePolicyMatcher, type ReviewCoveragePathClass };
 
 /**
  * Pure rules for whether a settled review still covers a pull request head.
@@ -34,62 +35,8 @@ export const REVIEW_COVERAGE_SENSITIVE_KINDS: ReadonlySet<SensitiveKind> = new S
   "migration",
 ]);
 
-export type ReviewCoveragePathClass = "logic" | "test" | "doc";
-
-/**
- * Policy, instruction, and workflow files that look like docs or config but
- * govern agent behavior, security, or CI. Never downgraded to docs.
- */
-const BEHAVIORAL_OR_POLICY_PATH =
-  /(^|\/)(AGENTS|CLAUDE|GEMINI|QWEN)\.md$|(^|\/)\.(agents|claude)\/skills\/|(^|\/)\.pwragent\/factory\.toml$|(^|\/)\.github\/(workflows|actions)\//i;
-
-/**
- * Sources that enforce Factory policy itself: the always-human glob matcher,
- * policy parsing, sensitive-path rules, and these coverage rules. A fix to
- * one of them changes what every later gate lets through, so it is never
- * covered by an earlier review (see #5015).
- */
-const POLICY_ENFORCEMENT_SOURCE =
-  /(^|\/)factory-(policy|autopilot|landing-risk|review-coverage[a-z-]*|review-staleness)\.[cm]?[jt]sx?$/i;
-
-const TEST_ONLY_PATH =
-  /(^|\/)(__tests__|__mocks__|__fixtures__|tests?|e2e|fixtures|test-setup)\/|\.(test|spec|stories)\.[a-z0-9]+$|(^|\/)vitest[^/]*\.[cm]?[jt]s$|(^|\/)playwright[^/]*\.config\.[a-z0-9]+$/i;
-
-/**
- * Text that ships as product behavior: prompts and guidance under a source
- * tree, agent skills, and Python dependency lists. Never docs-only.
- */
-const SHIPPED_TEXT_PATH =
-  /(^|\/)src\/.*\.(md|mdx|txt|rst|adoc)$|(^|\/)SKILL\.md$|(^|\/)requirements[^/]*\.txt$/i;
-
-const DOC_ONLY_PATH =
-  /\.(md|mdx|txt|rst|adoc)$|(^|\/)(README|CHANGELOG|LICENSE|CONTRIBUTING|SECURITY|NOTICE)(\.(md|mdx|txt|rst|adoc))?$/i;
-
 function normalizePath(filePath: string): string {
   return filePath.replace(/\\/g, "/").replace(/^\.\//, "").trim();
-}
-
-export function classifyReviewCoveragePath(filePath: string): ReviewCoveragePathClass {
-  const normalized = normalizePath(filePath);
-  if (!normalized || BEHAVIORAL_OR_POLICY_PATH.test(normalized)) return "logic";
-  if (POLICY_ENFORCEMENT_SOURCE.test(normalized) && !TEST_ONLY_PATH.test(normalized)) return "logic";
-  if (TEST_ONLY_PATH.test(normalized)) return "test";
-  if (SHIPPED_TEXT_PATH.test(normalized)) return "logic";
-  if (DOC_ONLY_PATH.test(normalized)) return "doc";
-  return "logic";
-}
-
-/** Matches always-human instruction/workflow paths and policy-enforcement sources. */
-export function createReviewCoveragePolicyMatcher(
-  alwaysHumanPatterns: readonly string[] = [],
-): (filePath: string) => boolean {
-  const alwaysHuman = createFactoryGlobMatcher([...FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS, ...alwaysHumanPatterns]);
-  return (filePath) => {
-    const normalized = normalizePath(filePath);
-    if (BEHAVIORAL_OR_POLICY_PATH.test(normalized)) return true;
-    if (POLICY_ENFORCEMENT_SOURCE.test(normalized) && !TEST_ONLY_PATH.test(normalized)) return true;
-    return alwaysHuman(normalized);
-  };
 }
 
 export function reviewCoverageSensitiveKind(filePath: string): SensitiveKind | undefined {

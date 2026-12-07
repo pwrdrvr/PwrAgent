@@ -17,6 +17,8 @@ import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { PluginsSettings as PluginsSettingsComponent } from "../PluginsSettings";
+import { McpServerIconBadge } from "../McpServerIconBadge";
+import { hasFlaggedRemoteHeaders, inspectRemoteHeaderRow } from "../RemoteConnectionFields";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 
@@ -2387,5 +2389,221 @@ describe("PluginsSettings GitHub connection", () => {
       github: expect.objectContaining({ account: "token", token: "ghp_pasted" }),
     });
     expect(desktopApi.createMcpConnection).not.toHaveBeenCalled();
+  });
+});
+
+describe("inspectRemoteHeaderRow", () => {
+  it("recognizes valid ${ENV_VAR} header references without flagging them as doc placeholders", () => {
+    const rows = [
+      { key: "h1", name: "X-Tenant", value: "${ACME_TENANT:-default}", secret: false, stored: false },
+      { key: "h2", name: "Authorization", value: "Bearer ${ACME_API_KEY}", secret: false, stored: false },
+      { key: "h3", name: "X-Org", value: "${env:ACME_ORG}", secret: false, stored: false },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_TENANT",
+      defaultValue: "default",
+    });
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_API_KEY",
+    });
+    expect(inspectRemoteHeaderRow(rows[2]!, rows)).toEqual({
+      kind: "env_ref",
+      varName: "ACME_ORG",
+    });
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(false);
+  });
+
+  it("still flags doc placeholder tokens and placeholder env var names", () => {
+    const rows = [
+      { key: "p1", name: "Authorization", value: "Bearer ${YOUR_API_KEY}", secret: true, stored: false },
+      { key: "p2", name: "X-Tenant", value: "${ACME_TENANT:-<YOUR_TENANT>}", secret: false, stored: false },
+      { key: "p3", name: "X-Api-Key", value: "<YOUR_TOKEN>", secret: true, stored: false },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: true,
+    });
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: false,
+    });
+    expect(inspectRemoteHeaderRow(rows[2]!, rows)).toEqual({
+      kind: "placeholder",
+      hasBearerPrefix: false,
+    });
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(true);
+  });
+
+  it("never reports env_ref expansion for secret HTTP headers containing ${...}", () => {
+    const rows = [
+      { key: "s1", name: "Authorization", value: "Bearer tok_${foo}_bar", secret: true, stored: false },
+      { key: "s2", name: "X-Api-Key", value: "${ACME_KEY}", secret: true, stored: false, secretPinned: true },
+    ];
+    expect(inspectRemoteHeaderRow(rows[0]!, rows)).toBeUndefined();
+    expect(inspectRemoteHeaderRow(rows[1]!, rows)).toBeUndefined();
+    expect(hasFlaggedRemoteHeaders(rows)).toBe(false);
+  });
+});
+
+describe("Remote MCP gateway UI review regressions", () => {
+  it("re-probes on Check again when issuer pinning is required and does not steal focus from Name after Add Authorization header", async () => {
+    const probeMcpConnection = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        serverUrl: "https://mcp.acme.example/mcp",
+        authMode: "none",
+        requiresHeaders: true,
+        httpStatus: 401,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        serverUrl: "https://mcp.acme.example/mcp",
+        authMode: "oauth",
+        issuer: "https://accounts.google.com",
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        serverUrl: "https://mcp.acme.example/mcp",
+        authMode: "oauth",
+        issuer: "https://accounts.google.com",
+      });
+    const createMcpConnection = vi.fn();
+    const desktopApi = {
+      listMcpConnections: vi.fn().mockResolvedValue({ connections: [] }),
+      probeMcpConnection,
+      createMcpConnection,
+      onMcpConnectionsChanged: () => () => undefined,
+    } as unknown as DesktopApi;
+
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add server" }));
+
+    const nameInput = await screen.findByLabelText("Name");
+    const urlInput = screen.getByLabelText("MCP server URL");
+    fireEvent.change(nameInput, { target: { value: "Acme" } });
+    fireEvent.change(urlInput, { target: { value: "https://mcp.acme.example/mcp" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+
+    // Clicking "Add Authorization header" focuses the header input once; focusing
+    // and typing in Name afterwards must NOT steal focus back.
+    const addAuthHeader = await screen.findByRole("button", { name: "Add Authorization header" });
+    fireEvent.click(addAuthHeader);
+    const authValueInput = screen.getByLabelText("Authorization value");
+    expect(authValueInput).toHaveFocus();
+
+    nameInput.focus();
+    fireEvent.change(nameInput, { target: { value: "Acme Renamed" } });
+    expect(nameInput).toHaveFocus();
+
+    // Remove the header and probe again to hit the third-party OAuth issuer case.
+    fireEvent.click(screen.getByRole("button", { name: "Remove Authorization" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(2));
+
+    // Enter an OAuth client ID + secret without pinning the third-party issuer:
+    // the button says "Check again" and clicking it must re-probe, NOT create.
+    fireEvent.click(screen.getByRole("button", { name: /Custom OAuth client/i }));
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "cid-1" } });
+    fireEvent.change(screen.getByLabelText(/Client secret/i), { target: { value: "csecret-1" } });
+    const checkAgain = screen.getByRole("button", { name: "Check again" });
+    fireEvent.click(checkAgain);
+    await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(3));
+    expect(createMcpConnection).not.toHaveBeenCalled();
+  });
+
+  it("hides Custom OAuth client fields in Edit modal for authMode none connections", async () => {
+    const headerConn: McpConnectionStatus = {
+      id: "acme-header",
+      displayName: "Acme Header",
+      kind: "remote",
+      serverUrl: "https://mcp.acme.example/mcp",
+      authMode: "none",
+      enabled: true,
+      configured: true,
+      state: "ready",
+      headers: [{ name: "X-API-Key", secret: true }],
+      autoReauthorize: false,
+      selectForNewThreads: false,
+      toolApproval: "prompt",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const oauthConn: McpConnectionStatus = {
+      id: "acme-oauth",
+      displayName: "Acme OAuth",
+      kind: "remote",
+      serverUrl: "https://oauth.acme.example/mcp",
+      authMode: "oauth",
+      enabled: true,
+      configured: true,
+      state: "ready",
+      autoReauthorize: false,
+      selectForNewThreads: false,
+      toolApproval: "prompt",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const desktopApi = {
+      listMcpConnections: vi.fn().mockResolvedValue({ connections: [headerConn, oauthConn] }),
+      onMcpConnectionsChanged: () => () => undefined,
+    } as unknown as DesktopApi;
+
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+    const headerRow = (await screen.findByText("Acme Header")).closest<HTMLElement>(".settings-mcp-row")!;
+    fireEvent.click(within(headerRow).getByRole("button", { name: "Edit" }));
+    const headerDialog = await screen.findByRole("dialog", { name: "Edit connection" });
+    expect(within(headerDialog).queryByRole("button", { name: /Custom OAuth client/i })).not.toBeInTheDocument();
+    fireEvent.click(within(headerDialog).getByRole("button", { name: "Cancel" }));
+
+    const oauthRow = (await screen.findByText("Acme OAuth")).closest<HTMLElement>(".settings-mcp-row")!;
+    fireEvent.click(within(oauthRow).getByRole("button", { name: "Edit" }));
+    const oauthDialog = await screen.findByRole("dialog", { name: "Edit connection" });
+    expect(within(oauthDialog).getByRole("button", { name: /Custom OAuth client/i })).toBeInTheDocument();
+  });
+
+  it("shares one MutationObserver across many McpServerIconBadge instances and creates none for monograms", () => {
+    const originalObserver = globalThis.MutationObserver;
+    let observerCount = 0;
+    class CountingMutationObserver {
+      observe = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+      constructor(_cb: MutationCallback) {
+        observerCount += 1;
+      }
+    }
+    vi.stubGlobal("MutationObserver", CountingMutationObserver);
+    try {
+      // 15 monogram badges without iconDataUrl create 0 theme observers.
+      const monogramView = render(
+        <>
+          {Array.from({ length: 15 }, (_, idx) => (
+            <McpServerIconBadge key={idx} displayName={`Server ${idx}`} />
+          ))}
+        </>,
+      );
+      expect(observerCount).toBe(0);
+      monogramView.unmount();
+
+      // 20 image icon badges share a single document theme MutationObserver.
+      const iconView = render(
+        <>
+          {Array.from({ length: 20 }, (_, idx) => (
+            <McpServerIconBadge
+              key={idx}
+              displayName={`Icon Server ${idx}`}
+              iconDataUrl={`data:image/png;base64,iVBORw0KGgo=${idx}`}
+            />
+          ))}
+        </>,
+      );
+      expect(observerCount).toBe(1);
+      iconView.unmount();
+    } finally {
+      vi.stubGlobal("MutationObserver", originalObserver);
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { matchesMcpElicitationCompletion } from "@pwragent/shared/mcp-elicitation-purpose";
 import type { MessagingPendingRequestContext } from "./messaging-pending-request-context";
 import { isMessagingInteractivePendingRequest } from "./messaging-pending-request";
 import { messageOriginForInboundEvent } from "./messaging-command-helpers";
@@ -99,15 +100,17 @@ export class MessagingPendingRequestWorkflow {
       intent.bindingId = binding.id;
       const elicitationId =
         request.method === "mcpServer/elicitation/request"
+        && request.params.mode === "url"
         && typeof request.params.elicitationId === "string"
         && request.params.elicitationId.trim()
-          ? request.params.elicitationId.trim()
+          ? request.params.elicitationId
           : undefined;
       intent.requestContext = {
         backend,
         method: request.method,
         requestId: request.params.requestId,
         ...(elicitationId ? { elicitationId } : {}),
+        ...(elicitationId && typeof request.params.serverName === "string" ? { serverName: request.params.serverName } : {}),
         threadId: request.params.threadId,
         turnId: request.params.turnId ?? undefined,
       };
@@ -975,7 +978,8 @@ export class MessagingPendingRequestWorkflow {
 
     const responseLabel = isElicitationComplete ? "Completed" : "Resolved";
     for (const pendingIntent of pendingIntents.filter((intent) =>
-      this.context.host().isChannelInScope(intent.channel),
+      this.context.host().isChannelInScope(intent.channel)
+      && (!isElicitationComplete || matchesMcpElicitationCompletion(intent.intent.requestContext ?? {}, notification.params)),
     )) {
       const binding = pendingIntent.bindingId
         ? await this.context.store.getBinding(pendingIntent.bindingId)

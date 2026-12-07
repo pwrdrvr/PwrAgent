@@ -1,11 +1,12 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearTranscriptPdfCoverCache,
   TranscriptFileAttachment,
 } from "../TranscriptFileAttachment";
 import { TranscriptMessage } from "../TranscriptMessage";
+import { scopeDesktopApiToFederationTarget } from "../../../lib/federation-desktop-api";
 import { messageContentFromUserItem } from "../../../lib/useThreadSessionState";
 
 const retainedPdf = "/profiles/test/state/thread-assets/claude/t1/abc/Resume.pdf";
@@ -23,6 +24,43 @@ afterEach(() => {
 });
 
 describe("TranscriptFileAttachment", () => {
+  it("labels file-ID-only audio without a playback request on a remote transcript", () => {
+    const readTranscriptAudio = vi.fn();
+    const content = messageContentFromUserItem({ type: "userMessage", content: [{ type: "audio", fileId: "file-clip" }] });
+    render(<TranscriptMessage parentThreadId="audio-thread" message={{ id: "audio-1", type: "message", role: "user", ...content }}
+      desktopApi={scopeDesktopApiToFederationTarget({ readTranscriptAudio }, { scope: "remote", instanceId: "owner" })}
+      skills={[]} />);
+    expect(screen.getByText("Playback unavailable · File ID file-clip")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Play audio" })).toBeNull();
+    expect(readTranscriptAudio).not.toHaveBeenCalled();
+  });
+
+  it("reads an owner-local clip on play and shows an unavailable state for an older owner", async () => {
+    const target = { scope: "remote" as const, instanceId: "owner" };
+    const readTranscriptAudio = vi.fn().mockRejectedValue(new Error("method_not_found"));
+    render(<TranscriptFileAttachment desktopApi={scopeDesktopApiToFederationTarget({ readTranscriptAudio }, target)}
+      filePart={{ type: "file", name: "clip.wav", path: "/owner/clip.wav", audio: {} }} />);
+    expect(readTranscriptAudio).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+    expect(readTranscriptAudio).toHaveBeenCalledExactlyOnceWith({ path: "/owner/clip.wav", federationTarget: target });
+    expect(await screen.findByText("Playback unavailable")).toBeInTheDocument();
+  });
+
+  it("plays inline audio on demand and handles a decoder failure", async () => {
+    const url = "data:audio/wav;base64,UklGRg==";
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockRejectedValue(new Error("Invalid clip"));
+    try {
+      const { container } = render(<TranscriptFileAttachment filePart={{ type: "file", name: "Audio attachment", audio: { url } }} />);
+      expect(container.querySelector("audio")).not.toHaveAttribute("src");
+      fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+      await waitFor(() => expect(play).toHaveBeenCalledOnce());
+      expect(container.querySelector("audio")).toHaveAttribute("src", url);
+      expect(await screen.findByText("Playback unavailable")).toBeInTheDocument();
+    } finally {
+      play.mockRestore();
+    }
+  });
+
   it("shows a retained PDF's cover and page count, and opens the retained copy", async () => {
     const renderTranscriptPdfCover = vi.fn(async () => cover);
     const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
@@ -93,9 +131,7 @@ describe("TranscriptFileAttachment", () => {
     expect(openMarkdownFileViewer).not.toHaveBeenCalled();
   });
 
-  it("keeps a peer thread's PDF static even after its owner renders the cover", async () => {
-    // The federation-scoped API routes the cover to the owner but has neither
-    // a local byte read nor a default-app open for the owner's path.
+  it("keeps a PDF static when neither the Files window reader nor default-app open is available", async () => {
     const renderTranscriptPdfCover = vi.fn(async () => cover);
     const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
     render(
@@ -107,6 +143,86 @@ describe("TranscriptFileAttachment", () => {
     expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(openMarkdownFileViewer).not.toHaveBeenCalled();
+  });
+
+  it("opens a peer thread's PDF in the Files window routed to its owner", async () => {
+    const remoteTarget = { scope: "remote" as const, instanceId: "owner-mac" };
+    const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const readTranscriptPdf = vi.fn(async () => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }));
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    const scopedApi = scopeDesktopApiToFederationTarget(
+      {
+        openMarkdownFileViewer,
+        openTranscriptPdf,
+        readTranscriptPdf,
+        renderTranscriptPdfCover,
+      },
+      remoteTarget,
+    );
+    const fileViewerContext = { key: "claude:t1", title: "Files - Peer thread" };
+    render(
+      <TranscriptFileAttachment
+        desktopApi={scopedApi}
+        filePart={pdfPart}
+        fileViewerContext={fileViewerContext}
+      />,
+    );
+
+    const card = await screen.findByRole("button", { name: "Open Resume.pdf" });
+    expect(renderTranscriptPdfCover).toHaveBeenCalledWith({
+      path: retainedPdf,
+      federationTarget: remoteTarget,
+    });
+    fireEvent.click(card);
+    expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+      context: {
+        ...fileViewerContext,
+        key: "remote:owner-mac:claude:t1",
+        federationTarget: remoteTarget,
+      },
+      file: { path: retainedPdf, label: "Resume.pdf", viewerKind: "pdf" },
+    });
+    expect(openTranscriptPdf).not.toHaveBeenCalled();
+  });
+
+  it("isolates cached PDF covers per owning instance when two owners share a retained path", async () => {
+    // Pinned MBT counterexample: a path-only cover cache served peer-a's cover
+    // for peer-b (and made peer-b clickable) when both retained the same path.
+    const coverA = { dataUrl: "data:image/png;base64,AAA", width: 300, height: 400, pageCount: 3 };
+    const coverB = { dataUrl: "data:image/png;base64,BBB", width: 300, height: 400, pageCount: 9 };
+    const renderTranscriptPdfCover = vi.fn(
+      async (req: { path: string; federationTarget?: { scope: string; instanceId?: string } }) => {
+        if (req.federationTarget?.scope === "remote" && req.federationTarget.instanceId === "peer-a") {
+          return coverA;
+        }
+        if (req.federationTarget?.scope === "remote" && req.federationTarget.instanceId === "peer-b") {
+          return coverB;
+        }
+        throw new Error("not retained locally");
+      },
+    );
+    const apiA = scopeDesktopApiToFederationTarget(
+      { renderTranscriptPdfCover },
+      { scope: "remote", instanceId: "peer-a" },
+    );
+    const apiB = scopeDesktopApiToFederationTarget(
+      { renderTranscriptPdfCover },
+      { scope: "remote", instanceId: "peer-b" },
+    );
+
+    const first = render(<TranscriptFileAttachment desktopApi={apiA} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
+    first.unmount();
+
+    const second = render(<TranscriptFileAttachment desktopApi={apiB} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 9 pages · 270 KB")).toBeInTheDocument();
+    second.unmount();
+
+    // Local instance with the same path must not inherit either peer's cover.
+    render(<TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />);
+    expect(await screen.findByText("application/pdf | 270 KB")).toBeInTheDocument();
+    expect(renderTranscriptPdfCover).toHaveBeenCalledTimes(3);
   });
 
   it("does not offer to open a PDF before its cover proves the copy is local", () => {

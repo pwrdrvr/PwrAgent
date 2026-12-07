@@ -143,7 +143,7 @@ const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
   >;
 }>);
 const federationPeerStatusChangedMock = vi.fn(() => () => {});
-const federationShortNamesChangedMock = vi.fn(() => () => {});
+const federationPeerLabelsChangedMock = vi.fn(() => () => {});
 const rendererEventSubscriptions = new Map<number, Array<{
   sourceInstanceId: string;
   eventClasses: string[];
@@ -689,7 +689,7 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
     restart: federationRuntimeRestartMock,
     connectedPeerTargets: connectedPeerTargetsMock,
     onPeerStatusChanged: federationPeerStatusChangedMock,
-    onShortNamesChanged: federationShortNamesChangedMock,
+    onPeerLabelsChanged: federationPeerLabelsChangedMock,
     setRemoteWindowEventSubscription: setRemoteWindowEventSubscriptionMock,
     clearRendererEventSubscriptions: clearRendererEventSubscriptionsMock,
     rendererWantsRemoteEvent: rendererWantsRemoteEventMock,
@@ -1001,7 +1001,10 @@ describe("bootstrapApp", async () => {
       ...recordCall("threads.prewarm", listThreadsMock),
       ...recordCall("providers.refresh", refreshProvidersAtStartupMock),
     ];
-    const uiOnlySubscribers = new Set(legacyOwnerBoot.uiOnlySubscribers.map((name) => name.replace(/getDesktopFederationRuntime\(\)/g, "federation")));
+    const uiOnlySubscribers = new Set([
+      ...legacyOwnerBoot.uiOnlySubscribers.map((name) => name.replace(/getDesktopFederationRuntime\(\)/g, "federation")),
+      "federation.onPeerLabelsChanged",
+    ]);
     const events = records.sort((a, b) => a.order - b.order).map((record) => record.name).filter((name) => !uiOnlySubscribers.has(name));
     const legacy = legacyOwnerBoot.events.map((name) => name.replace(/getDesktopBackendRegistry\(\)/g, "registry")
       .replace(/getDesktopFederationRuntime\(\)/g, "federation"));
@@ -1252,7 +1255,7 @@ describe("bootstrapApp", async () => {
     connectedPeerTargetsMock.mockReset();
     connectedPeerTargetsMock.mockReturnValue([]);
     federationPeerStatusChangedMock.mockClear();
-    federationShortNamesChangedMock.mockClear();
+    federationPeerLabelsChangedMock.mockClear();
     rendererEventSubscriptions.clear();
     setRemoteWindowEventSubscriptionMock.mockClear();
     clearRendererEventSubscriptionsMock.mockClear();
@@ -1549,16 +1552,19 @@ describe("bootstrapApp", async () => {
   it("continues startup after the storage job, including when its window closes", async () => {
     let finish!: () => void;
     runStartupStorageMaintenanceMock.mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
-    await import("../shell/index");
+    await import("../index");
     await flushMicrotasks();
     expect(runStartupStorageMaintenanceMock).toHaveBeenCalledWith(expect.objectContaining({
       existingDatabase: true, onboardingCompleted: true,
     }));
+    expect(registerSettingsIpcHandlersMock).not.toHaveBeenCalled();
     expect(createMainWindowMock).not.toHaveBeenCalled();
     appEventHandlers.get("window-all-closed")?.();
     expect(requestQuitMock).not.toHaveBeenCalled();
     finish();
     await flushMicrotasks();
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledOnce();
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledBefore(createMainWindowMock);
     expect(createMainWindowMock).toHaveBeenCalledOnce();
   });
 
@@ -2110,10 +2116,10 @@ describe("bootstrapApp", async () => {
     await flushMicrotasks();
     const { registerWindowChannels, WINDOW_KIND_MAIN } = await import("../shell/window-channels");
     const { WINDOW_OPEN_SETTINGS_CHANNEL } = await import("../../shared/ipc");
-    const windows = [0, 1].map(() => {
+    const windows = [0, 1].map((id) => {
       const window = Object.assign(new EventEmitter(), {
         visible: true,
-        webContents: { isDestroyed: () => false },
+        webContents: Object.assign(new EventEmitter(), { id, isDestroyed: () => false }),
         getChildWindows: () => [],
         isDestroyed: () => false,
         isVisible: () => window.visible,
@@ -3936,8 +3942,20 @@ describe("bootstrapApp", async () => {
       | undefined;
     expect(activate).toBeTypeOf("function");
 
+    const settingsLifetime = (index: number) =>
+      (registerSettingsIpcHandlersMock.mock.calls[index][1] as { isOwnerRunning: () => boolean }).isOwnerRunning;
+    const bootstrapRunning = settingsLifetime(0);
+    expect(bootstrapRunning()).toBe(true);
+    const settingsWrites = Promise.withResolvers<void>();
+    disposeSettingsIpcHandlersMock.mockReturnValueOnce(settingsWrites.promise);
     const first = activate!({ profile: "default" });
+    await Promise.resolve();
+    expect(bootstrapRunning()).toBe(true);
+    expect(disposeSettingsIpcHandlersMock).toHaveBeenCalledTimes(1);
+    settingsWrites.resolve();
     await vi.waitFor(() => expect(currentMode).toBeNull());
+    expect(bootstrapRunning()).toBe(false);
+    expect(registerSettingsIpcHandlersMock).toHaveBeenCalledTimes(1);
     // Second concurrent call arrives while bootstrap teardown is still in flight
     // and isBootstrapProfile() returns false.
     const second = activate!({ profile: "default" });
@@ -3946,6 +3964,8 @@ describe("bootstrapApp", async () => {
     const [firstResult, secondResult] = await Promise.all([first, second]);
     expect(firstResult).toEqual({ profile: "default", status: "activated" });
     expect(secondResult).toEqual({ profile: "default", status: "activated" });
+    expect(bootstrapRunning()).toBe(false);
+    expect(settingsLifetime(1)()).toBe(true);
     expect(rebindAutoUpdaterConfigStoreSubscriptionMock).toHaveBeenCalledTimes(1);
   });
 

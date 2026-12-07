@@ -1416,18 +1416,20 @@ export class ThreadWorkspaceService {
     });
   }
 
-  async withThreadHandoff<T>(threadId: string, work: () => Promise<T>): Promise<T> {
-    return await this.threadArchiveCoordinator.withThreadLifecycleMutation({ backend: "codex", threadId }, async () => await this.withThreadHandoffWithoutArchiveLock(threadId, work));
+  async withThreadHandoff<T>(threadId: string, work: () => Promise<T>, backend: AppServerBackendKind = "codex"): Promise<T> {
+    return await this.threadArchiveCoordinator.withThreadLifecycleMutation({ backend, threadId }, async () => await this.withThreadHandoffWithoutArchiveLock(backend, threadId, work));
   }
 
-  private async withThreadHandoffWithoutArchiveLock<T>(threadId: string, work: () => Promise<T>): Promise<T> {
-    const key = buildThreadIdentityKey("codex", threadId);
-    this.host().assertThreadNotHandingOff("codex", threadId);
-    if (this.host().threadStarts.hasPending({ backend: "codex", threadId })
-      || !this.host().threadTurnQueue.canStartImmediately({ backend: "codex", threadId })
-      || this.host().threadTurnQueue.getQueuedEntries({ backend: "codex", threadId }).length) {
+  private async withThreadHandoffWithoutArchiveLock<T>(backend: AppServerBackendKind, threadId: string, work: () => Promise<T>): Promise<T> {
+    const key = buildThreadIdentityKey(backend, threadId);
+    const thread = { backend, threadId };
+    this.host().assertThreadNotHandingOff(backend, threadId);
+    if (this.host().threadStarts.hasPending(thread)
+      || this.host().threadHasActiveTurn(threadId, backend)
+      || !this.host().threadTurnQueue.canStartImmediately(thread)
+      || this.host().threadTurnQueue.getQueuedEntries(thread).length) {
       // A paused prompt never finishes on its own.
-      const paused = this.host().threadTurnQueue.getQueuedEntries({ backend: "codex", threadId })
+      const paused = this.host().threadTurnQueue.getQueuedEntries(thread)
         .some((entry) => entry.paused);
       throw new Error(paused
         ? "Resume or delete paused queued prompts, and wait for source turns and queued prompts to finish before handoff."
@@ -1439,6 +1441,12 @@ export class ThreadWorkspaceService {
     } finally {
       this.threadHandoffReservations.delete(key);
     }
+  }
+
+  /** The source thread's working directory, as its environment resolves it, for any backend. */
+  async resolveHandoffSourceCwd(backend: AppServerBackendKind, threadId: string): Promise<string | undefined> {
+    const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId });
+    return await this.host().resolveThreadEnvironmentCwd(backend, threadId, overlay);
   }
 
   async allocateHandoffWorktreePath(repositoryPath: string): Promise<string> {

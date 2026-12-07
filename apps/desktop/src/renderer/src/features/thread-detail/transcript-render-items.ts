@@ -1,18 +1,30 @@
+import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
+import { collectTurnOutputFiles, supportsThreadOutputFiles } from "./thread-output-files";
 import type {
   AppServerBackendKind,
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadMessageEntry,
+  AppServerThreadOutputFile,
   AppServerThreadPlanEntry,
   AppServerThreadReasoningEntry,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  collectTurnArtifactsByTurn,
+  type TurnArtifactItem,
+} from "@pwragent/shared/thread-artifacts";
 import { formatElapsedMs } from "../../lib/format-duration";
 import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
 import { isAutoReviewActivityEntry, isHookActivityEntry } from "./protocol-activity-entries";
 import { isLaunchedTodoEntry } from "./launched-todo-entries";
 import { isRewindMarkerEntry } from "./rewind-marker-entries";
-import { formatFileEditActivitySummary, hasTranscriptFileDiff } from "./live-transcript-activity";
+import {
+  formatFileEditActivitySummary,
+  hasTranscriptFileDiff,
+  mergeCoalescedActivityDetails,
+  summarizeLiveActivity,
+} from "./live-transcript-activity";
 
 export type TranscriptRenderItem =
   | {
@@ -34,6 +46,14 @@ export type TranscriptRenderItem =
       defaultExpanded?: boolean;
       entries: AppServerThreadEntry[];
       label: string;
+    }
+  | {
+      type: "turnArtifacts";
+      id: string;
+      turnId: string;
+      turn?: AppServerThreadTurnMetadata;
+      artifacts: TurnArtifactItem[];
+      outputFiles?: AppServerThreadOutputFile[];
     };
 
 export const ACTIVE_WORK_GROUP_THRESHOLD_MS = 60_000;
@@ -49,8 +69,9 @@ export function buildTranscriptRenderItems(params: {
 }, prefix?: {
   hasTurnGroups: boolean;
   onCommentaryFallback: () => void;
+  priorArtifactEntries?: readonly AppServerThreadEntry[];
 }): TranscriptRenderItem[] {
-  const entries = params.backend === "acp:antigravity"
+  const projectedEntries = params.backend === "acp:antigravity"
     ? groupAntigravityEdits(params.entries, params.alwaysVisibleEntryIds)
     : params.backend === "codex"
       ? projectCodexBrowserUseEntries(
@@ -59,28 +80,40 @@ export function buildTranscriptRenderItems(params: {
           params.alwaysVisibleEntryIds,
         )
       : params.entries;
+  const entries = coalesceLiveToolTails(projectedEntries, params.alwaysVisibleEntryIds);
   const activeTurnId =
     params.activeTurnId ??
     entries.find((entry) => entry.id === params.activeMessageId)?.turn?.id;
 
+  const attachCards = (items: TranscriptRenderItem[], runningTurn?: string) => attachTurnArtifactCards(
+    items, entries, runningTurn, prefix?.priorArtifactEntries, params.backend,
+  );
+
   if (params.activeMessageId && !activeTurnId) {
-    return entries.map((entry) => ({ type: "entry", entry }));
+    return attachCards(entries.map((entry) => ({ type: "entry", entry })));
   }
 
-  const reviewTurnIds = collectReviewTurnIds(entries);
+  const { reviewTurnIds, reviewRootByTurnId, reviewTurnsByRootId } =
+    collectReviewTurnInfo(entries);
 
   if (activeTurnId) {
     // A running review folds its work between the cards as it goes, so the
     // transcript reads start card, one collapsed group, result card — rather
     // than streaming every commentary line the review writes along the way.
-    const activeReview = reviewTurnIds.has(activeTurnId)
+    const activeReviewRootId = reviewRootByTurnId.get(activeTurnId);
+    const activeReviewTurnIds = activeReviewRootId
+      ? reviewTurnsByRootId.get(activeReviewRootId) ?? new Set([activeTurnId])
+      : undefined;
+    const activeReview = activeReviewTurnIds
       ? {
           startedAt: resolveActiveTurnStartedAt(
             entries,
             activeTurnId,
             params.activeTurnStartedAt,
+            activeReviewTurnIds,
           ),
           turnId: activeTurnId,
+          turnIds: activeReviewTurnIds,
         }
       : undefined;
     const classified = classifyTurnEntries(
@@ -93,6 +126,7 @@ export function buildTranscriptRenderItems(params: {
       activeReview ? undefined : activeTurnId,
       params.alwaysVisibleEntryIds,
       reviewTurnIds,
+      reviewRootByTurnId,
       activeReview,
       params.backend,
       classified,
@@ -109,10 +143,16 @@ export function buildTranscriptRenderItems(params: {
         );
     groups.push(...activeGroups);
     if (groups.length > 0) {
-      return renderWithGroups(entries, groups);
+      return attachCards(
+        renderWithGroups(entries, groups),
+        activeTurnId,
+      );
     }
 
-    return entries.map((entry) => ({ type: "entry", entry }));
+    return attachCards(
+      entries.map((entry) => ({ type: "entry", entry })),
+      activeTurnId,
+    );
   }
 
   const completedGroups = buildCompletedGroups(
@@ -120,24 +160,27 @@ export function buildTranscriptRenderItems(params: {
     undefined,
     params.alwaysVisibleEntryIds,
     reviewTurnIds,
+    reviewRootByTurnId,
     undefined,
     params.backend,
   );
   if (completedGroups.length > 0) {
-    return renderWithGroups(entries, completedGroups);
+    return attachCards(renderWithGroups(entries, completedGroups));
   }
 
-  if (prefix?.hasTurnGroups) return entries.map(entry => ({ type: "entry", entry }));
+  if (prefix?.hasTurnGroups) {
+    return attachCards(entries.map(entry => ({ type: "entry", entry })));
+  }
   const fallbackGroups = buildCommentaryOnlyGroups(
     entries,
     params.alwaysVisibleEntryIds,
   );
   if (fallbackGroups.length === 0) {
-    return entries.map((entry) => ({ type: "entry", entry }));
+    return attachCards(entries.map((entry) => ({ type: "entry", entry })));
   }
 
   prefix?.onCommentaryFallback();
-  return renderWithGroups(entries, fallbackGroups);
+  return attachCards(renderWithGroups(entries, fallbackGroups));
 }
 
 const antigravityEditGroupCache = new WeakMap<
@@ -211,6 +254,94 @@ function groupAntigravityEdits(
   return changed ? result : entries;
 }
 
+const coalescedLiveToolCache = new WeakMap<
+  AppServerThreadActivityEntry,
+  {
+    live: AppServerThreadActivityEntry;
+    merged: AppServerThreadActivityEntry;
+  }
+>();
+
+function isMergeableToolActivity(
+  entry: AppServerThreadEntry | undefined,
+  alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
+): entry is AppServerThreadActivityEntry {
+  return Boolean(
+    entry
+    && entry.type === "activity"
+    && entry.turn?.id
+    && entry.details.length > 0
+    && !entry.detailsRef
+    && !entry.tone
+    && !entry.browserUse
+    && !entry.id.startsWith("live-diff-")
+    && !entry.id.startsWith("live-file-change-")
+    && !entry.id.startsWith("context-compaction-")
+    && !entry.id.startsWith("acp-compaction:")
+    && !entry.id.startsWith("acp-compact:")
+    && !entry.id.startsWith("acp-notice:")
+    && !entry.id.startsWith("notice:")
+    && !isStandaloneOverlayActivity(entry)
+    && !isTerminalTurnFailureActivity(entry)
+    && !isRewindMarkerEntry(entry)
+    && !isTokenUsageActivity(entry)
+    && !isImageGenerationActivity(entry)
+    && !isRichBrowserUseActivity(entry)
+    && !staysInView(entry, alwaysVisibleEntryIds),
+  );
+}
+
+/**
+ * A mid-turn `thread/read` moves completed commands into a replay activity
+ * while subsequent commands continue streaming into a trailing `live-tools-*`
+ * bucket. Fold that adjacent live tail into the preceding replay activity of
+ * the same turn so one uninterrupted tool run stays one collapsible group with
+ * a stable disclosure id.
+ */
+function coalesceLiveToolTails(
+  entries: AppServerThreadEntry[],
+  alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
+): AppServerThreadEntry[] {
+  let changed = false;
+  const result: AppServerThreadEntry[] = [];
+  for (const entry of entries) {
+    const previous = result.at(-1);
+    if (
+      entry.type === "activity"
+      && entry.id.startsWith("live-tools-")
+      && isMergeableToolActivity(entry, alwaysVisibleEntryIds)
+      && isMergeableToolActivity(previous, alwaysVisibleEntryIds)
+      && !previous.id.startsWith("live-tools-")
+      && previous.turn?.id === entry.turn?.id
+    ) {
+      changed = true;
+      const cached = coalescedLiveToolCache.get(previous);
+      if (cached && cached.live === entry) {
+        result[result.length - 1] = cached.merged;
+        continue;
+      }
+      const details = mergeCoalescedActivityDetails(previous.details, entry.details);
+      const createdAt = previous.createdAt ?? entry.createdAt;
+      const merged: AppServerThreadActivityEntry =
+        details === previous.details
+          ? (createdAt !== previous.createdAt ? { ...previous, createdAt } : previous)
+          : {
+              ...previous,
+              ...(createdAt !== undefined ? { createdAt } : {}),
+              turn: entry.turn ?? previous.turn,
+              details,
+              summary: summarizeLiveActivity(details),
+              ...summarizeActivityLifecycle(details),
+            };
+      coalescedLiveToolCache.set(previous, { live: entry, merged });
+      result[result.length - 1] = merged;
+      continue;
+    }
+    result.push(entry);
+  }
+  return changed ? result : entries;
+}
+
 type RenderGroup = {
   active?: boolean;
   activeLabelSuffix?: string;
@@ -260,27 +391,57 @@ function reuseStableRenderGroup(candidate: RenderGroup): RenderGroup {
   return candidate;
 }
 
-function collectReviewTurnIds(entries: AppServerThreadEntry[]): Set<string> {
-  const turnIds = new Set<string>();
+function collectReviewTurnInfo(entries: AppServerThreadEntry[]): {
+  reviewTurnIds: Set<string>;
+  reviewRootByTurnId: Map<string, string>;
+  reviewTurnsByRootId: Map<string, Set<string>>;
+} {
+  const reviewTurnIds = new Set<string>();
+  const reviewRootByTurnId = new Map<string, string>();
+  const reviewTurnsByRootId = new Map<string, Set<string>>();
+
   for (const entry of entries) {
     if (entry.type === "review" && entry.turn?.id) {
-      turnIds.add(entry.turn.id);
+      const rootId = entry.turn.id;
+      reviewTurnIds.add(rootId);
+      reviewRootByTurnId.set(rootId, rootId);
+      if (!reviewTurnsByRootId.has(rootId)) {
+        reviewTurnsByRootId.set(rootId, new Set([rootId]));
+      }
     }
   }
-  return turnIds;
+
+  if (reviewTurnIds.size > 0) {
+    for (const entry of entries) {
+      const turnId = entry.turn?.id;
+      const rootTurnId = typeof entry.turn?.rootTurnId === "string"
+        ? entry.turn.rootTurnId
+        : undefined;
+      if (!turnId || !rootTurnId || rootTurnId === turnId || !reviewTurnsByRootId.has(rootTurnId)) {
+        continue;
+      }
+      reviewTurnIds.add(turnId);
+      reviewRootByTurnId.set(turnId, rootTurnId);
+      reviewTurnsByRootId.get(rootTurnId)!.add(turnId);
+    }
+  }
+
+  return { reviewTurnIds, reviewRootByTurnId, reviewTurnsByRootId };
 }
 
 export function resolveActiveTurnStartedAt(
   entries: readonly AppServerThreadEntry[],
   activeTurnId: string,
   fallbackStartedAt?: number,
+  relatedTurnIds?: ReadonlySet<string>,
 ): number | undefined {
   let earliest = typeof fallbackStartedAt === "number" ? fallbackStartedAt : undefined;
   for (const entry of entries) {
-    if (entry.turn?.id !== activeTurnId) {
+    const turn = entry.turn;
+    if (!turn || (turn.id !== activeTurnId && !relatedTurnIds?.has(turn.id))) {
       continue;
     }
-    const startedAt = entry.turn.startedAt;
+    const startedAt = turn.startedAt;
     if (typeof startedAt === "number" && (earliest === undefined || startedAt < earliest)) {
       earliest = startedAt;
     }
@@ -314,10 +475,10 @@ function buildActiveWorkGroups(
   };
 
   for (const entry of entries) {
-    // Live auto-review notices, hooks, denied guardian reviews, and launched
+    // Live auto-review notices, hook notifications, denied reviews, and launched
     // to-do cards stay in view at top level without joining or splitting the
     // active turn's work group.
-    if (isStandaloneOverlayActivity(entry)) {
+    if (isTransparentToWorkGrouping(entry)) {
       continue;
     }
     const canJoin =
@@ -394,7 +555,8 @@ function buildCompletedGroups(
   excludeTurnId?: string,
   alwaysVisibleEntryIds?: ReadonlySet<string>,
   reviewTurnIds?: ReadonlySet<string>,
-  activeReview?: { startedAt?: number; turnId: string },
+  reviewRootByTurnId?: ReadonlyMap<string, string>,
+  activeReview?: { startedAt?: number; turnId: string; turnIds: ReadonlySet<string> },
   backend?: AppServerBackendKind,
   classified?: ClassifiedTurnEntries,
 ): RenderGroup[] {
@@ -407,7 +569,8 @@ function buildCompletedGroups(
   const lastReviewIndexByTurn = new Map<string, number>();
   entries.forEach((entry, index) => {
     if (entry.type === "review" && entry.turn?.id) {
-      lastReviewIndexByTurn.set(entry.turn.id, index);
+      const canonicalId = reviewRootByTurnId?.get(entry.turn.id) ?? entry.turn.id;
+      lastReviewIndexByTurn.set(canonicalId, index);
     }
   });
   const { interimReplies, trailingFileDiffs } =
@@ -424,7 +587,7 @@ function buildCompletedGroups(
 
     const turn = readCompletedTurn(currentEntries);
     const liveReview =
-      !turn && activeReview?.turnId === currentTurnId ? activeReview : undefined;
+      !turn && activeReview?.turnIds.has(currentTurnId) ? activeReview : undefined;
     if (!turn && !liveReview) {
       currentEntries = [];
       currentTurnId = undefined;
@@ -483,15 +646,16 @@ function buildCompletedGroups(
     // Auto-review notices and launched to-do cards stay in view at top level:
     // they neither join a turn's work group nor split it, so each renders
     // after the group it arrived among.
-    if (isStandaloneOverlayActivity(entry)) {
+    if (isTransparentToWorkGrouping(entry)) {
       continue;
     }
     const turnId = entry.turn?.id;
+    const reviewCanonicalTurnId = turnId ? reviewRootByTurnId?.get(turnId) ?? turnId : "";
     const isReplyBetweenReviewCards =
       Boolean(turnId)
       && isAssistantMessage(entry)
-      && (turnId === activeReview?.turnId
-        || index < (lastReviewIndexByTurn.get(turnId ?? "") ?? -1));
+      && (Boolean(turnId && activeReview?.turnIds.has(turnId))
+        || index < (lastReviewIndexByTurn.get(reviewCanonicalTurnId) ?? -1));
     const canJoinGroup =
       !staysInView(entry, alwaysVisibleEntryIds)
       && Boolean(turnId)
@@ -803,7 +967,7 @@ function buildCommentaryOnlyGroups(
   }
 
   for (const entry of entries) {
-    if (isStandaloneOverlayActivity(entry)) {
+    if (isTransparentToWorkGrouping(entry)) {
       continue;
     }
     if (
@@ -878,6 +1042,131 @@ function renderWithGroups(
 }
 
 /**
+ * Inserts a turn-end artifact card for each finished turn that published,
+ * updated, or opened an artifact. Sits immediately after the turn's answer and
+ * any trailing file diffs (or the last work row when a turn has no answer),
+ * and before usage or terminal failure rows. Running turns show nothing until
+ * the turn ends.
+ */
+function attachTurnArtifactCards(
+  items: TranscriptRenderItem[],
+  entries: AppServerThreadEntry[],
+  activeTurnId: string | undefined,
+  priorArtifactEntries?: readonly AppServerThreadEntry[],
+  backend?: AppServerBackendKind,
+): TranscriptRenderItem[] {
+  const byTurn = collectTurnArtifactsByTurn(entries, {
+    priorEntries: priorArtifactEntries,
+  });
+  const filesByTurn = !backend || supportsThreadOutputFiles(backend) ? collectTurnOutputFiles(entries, activeTurnId) : undefined;
+  for (const turnId of filesByTurn?.keys() ?? []) {
+    if (!byTurn.has(turnId)) byTurn.set(turnId, []);
+  }
+  if (!byTurn.size) {
+    return items;
+  }
+
+  const completedTurnIds = new Set<string>();
+  const turnMetadataById = new Map<string, AppServerThreadTurnMetadata>();
+  for (const entry of entries) {
+    const turn = entry.turn;
+    if (!turn?.id) {
+      continue;
+    }
+    if (isCompletedTurnMetadata(turn)) {
+      completedTurnIds.add(turn.id);
+      turnMetadataById.set(turn.id, turn);
+    } else if (!turnMetadataById.has(turn.id)) {
+      turnMetadataById.set(turn.id, turn);
+    }
+  }
+
+  const eligibleTurns = new Map<string, TurnArtifactItem[]>();
+  for (const [turnId, artifacts] of byTurn) {
+    if (turnId === activeTurnId) {
+      continue;
+    }
+    const turn = turnMetadataById.get(turnId);
+    if (isLiveInProgressTurn(turn, completedTurnIds)) {
+      continue;
+    }
+    eligibleTurns.set(turnId, artifacts);
+  }
+  if (eligibleTurns.size === 0) {
+    return items;
+  }
+
+  const anchorIndexByTurn = new Map<string, number>();
+  const fallbackIndexByTurn = new Map<string, number>();
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (item.type === "turnArtifacts") {
+      continue;
+    }
+    if (item.type === "workPhaseGroup") {
+      for (const groupEntry of item.entries) {
+        const groupTurnId = groupEntry.turn?.id;
+        if (!groupTurnId || !eligibleTurns.has(groupTurnId)) {
+          continue;
+        }
+        fallbackIndexByTurn.set(groupTurnId, index);
+        anchorIndexByTurn.set(groupTurnId, index);
+      }
+      continue;
+    }
+    const turnId = item.entry.turn?.id;
+    if (!turnId || !eligibleTurns.has(turnId)) {
+      continue;
+    }
+    fallbackIndexByTurn.set(turnId, index);
+    if (
+      item.entry.type === "activity"
+      && (
+        isTokenUsageActivity(item.entry)
+        || isTerminalTurnFailureActivity(item.entry)
+        || isStandaloneOverlayActivity(item.entry)
+      )
+    ) {
+      continue;
+    }
+    anchorIndexByTurn.set(turnId, index);
+  }
+
+  const insertAfterIndex = new Map<number, Extract<TranscriptRenderItem, { type: "turnArtifacts" }>[]>();
+  for (const [turnId, artifacts] of eligibleTurns) {
+    const anchor = anchorIndexByTurn.get(turnId) ?? fallbackIndexByTurn.get(turnId);
+    if (anchor === undefined) {
+      continue;
+    }
+    const list = insertAfterIndex.get(anchor) ?? [];
+    const files = filesByTurn?.get(turnId);
+    list.push({
+      type: "turnArtifacts",
+      id: `turn-artifacts:${turnId}`,
+      turnId,
+      turn: turnMetadataById.get(turnId),
+      artifacts,
+      ...(files ? { outputFiles: files } : {}),
+    });
+    insertAfterIndex.set(anchor, list);
+  }
+
+  if (insertAfterIndex.size === 0) {
+    return items;
+  }
+
+  const result: TranscriptRenderItem[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    result.push(items[index]!);
+    const cards = insertAfterIndex.get(index);
+    if (cards) {
+      result.push(...cards);
+    }
+  }
+  return result;
+}
+
+/**
  * A question waits on the operator, so it never folds into work, whatever its
  * phase. Folded, it lost its answer controls and the To-dos row that links to
  * it had nothing to scroll to.
@@ -938,6 +1227,12 @@ function isStandaloneOverlayActivity(entry: AppServerThreadEntry): boolean {
     || isDeniedGuardianReviewActivity(entry)
     || isLaunchedTodoEntry(entry)
   );
+}
+
+// A Codex hook prompt requests a revision. Work after it must stay below the
+// prompt even when the surrounding activities are folded into work groups.
+function isTransparentToWorkGrouping(entry: AppServerThreadEntry): boolean {
+  return !(entry.type === "activity" && entry.hookPrompt) && isStandaloneOverlayActivity(entry);
 }
 
 function isWorkPhaseEntry(

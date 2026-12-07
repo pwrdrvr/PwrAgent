@@ -1,4 +1,8 @@
-import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
+import {
+  NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
+  navigationQueryEventRequiresRefresh,
+} from "@pwragent/shared/navigation-query-events";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
 export type NavigationDiagnosticCause = NonNullable<NavigationQueryRequest["diagnostic"]>["cause"];
@@ -28,7 +32,9 @@ export function safeNavigationDiagnosticTrigger(method: unknown): string | undef
   if (REFRESH_CALLERS.some((caller) => caller === method)) return method;
   if (method === "action/create-thread" || method === "action/materialize-launchpad"
     || method === "action/show-thread" || method === "action/select-subthread-parent"
-    || method === "action/pull-request-refresh") return method;
+    || method === "action/pull-request-refresh"
+    || method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+    || method === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD) return method;
   if (method.endsWith("/requestApproval")) return "approval-request";
   return method === "approval-request" || navigationQueryEventRequiresRefresh(method) ? method : undefined;
 }

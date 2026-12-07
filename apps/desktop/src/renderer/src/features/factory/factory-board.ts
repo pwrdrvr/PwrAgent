@@ -17,6 +17,7 @@ import type {
   FactoryProjectPullRequest, FactoryPullRequestActivity, FactoryReceiptProjection, FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 
 export function trackingLabel(item: FactoryWorkItem): string {
   switch (item.provider) {
@@ -32,6 +33,7 @@ export type FactoryRevision = NonNullable<FactoryEvidenceSnapshot["revision"]>;
 
 export const FACTORY_PRIMARY_KANBAN_COLUMNS = [
   "Needs you",
+  "Local · pre-PR",
   "Draft / Building",
   "Checks & Review",
   "Ready to land",
@@ -150,6 +152,15 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
   if (isQueuedInMergeQueue(pr.localState)) return { lane: "Waiting", reason: "Queued in GitHub merge queue" };
   const uncovered = coverageNeedsYou(pr.localState);
   if (uncovered) return uncovered;
+  const headShort = evidence.revision?.headOid?.slice(0, 7);
+  const reviewCovered = pr.localState?.reviewCoverage?.verdict === "covered"
+    || pr.localState?.managedReview === "settled";
+  if (evidence.ci === "passed" && reviewCovered) {
+    return {
+      lane: "Waiting",
+      reason: headShort ? `Checks passed · Review covers ${headShort}` : "Checks passed · Managed review settled",
+    };
+  }
   return { lane: "Waiting", reason: "Landing evidence incomplete" };
 }
 
@@ -298,15 +309,35 @@ export type FactoryRow = FactoryStatus & {
   branch?: FactoryBranchProjection;
   compared?: FactoryRevision;
   pr?: FactoryProjectPullRequest;
+  /** Local thread (uncommitted work or unpushed commits, no open PR). */
+  localItem?: FactoryLocalItem;
   /** Evidence read for this row's PR, when it was opened. */
   evidence?: FactoryEvidenceSnapshot;
   /** Attached Autopilot run, if any. */
   run?: FactoryRun;
   /** Linked local PwrAgent thread, hydrated from overlay PR attachments. */
   linkedThread?: FactoryLinkedThreadInfo;
+  /** Policy or rollback hold propagated from `classifyFactoryQueueBucket` so Kanban/Timeline stay 1:1 with Queue. */
+  queueHold?: { reasonKind?: "cant_undo" | "blocked" | "needs_review"; reasonLine: string };
   title: string;
   context: string;
 };
+
+export function localItemToFactoryRow(item: FactoryLocalItem): FactoryRow {
+  const lane: FactoryLane = item.disposition.lane === "needs_you"
+    ? "Needs you"
+    : item.agentRunning
+      ? "Agents working"
+      : "Waiting";
+  return {
+    key: item.key,
+    lane,
+    reason: item.disposition.reasonLine,
+    localItem: item,
+    title: item.title,
+    context: item.branch ?? "HEAD",
+  };
+}
 
 export function factoryRows(
   project: FactoryProjectProjection | undefined,
@@ -675,6 +706,12 @@ function prReviewReadyToLand(row: FactoryRow): boolean {
  * - Snoozed PRs (without an active turn or active Autopilot run) and untriaged Intake stay out of the main path.
  */
 export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
+  if (row.localItem) {
+    if (row.localItem.snoozedUntil && row.localItem.snoozedUntil > Date.now() && !row.localItem.agentRunning) {
+      return "Snoozed / Intake";
+    }
+    return row.localItem.disposition.lane === "needs_you" ? "Needs you" : "Local · pre-PR";
+  }
   const { pr, branch, run } = row;
   if (run?.blockerKind === "reverted" || Boolean(run?.postMerge?.revertCommitOid)) {
     return "Needs you";
@@ -685,7 +722,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
   if (row.lane === "Intake") {
     return "Snoozed / Intake";
   }
-  if (row.lane === "Needs you") {
+  if (row.lane === "Needs you" || row.queueHold?.reasonKind === "cant_undo") {
     return "Needs you";
   }
   if (pr && (!pr.firstParty || pr.lifecycle === "closed")) {
@@ -710,7 +747,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
     if (run.activeRole === "Builder" || run.activeRole === "Steward" || run.activeRole === "Spec") {
       return "Draft / Building";
     }
-    if (run.activeRole === "Land" && prChecksPassed(row) && prReviewReadyToLand(row)) {
+    if (run.activeRole === "Land" && !row.queueHold && prChecksPassed(row) && prReviewReadyToLand(row)) {
       return "Ready to land";
     }
     return "Checks & Review";
@@ -721,7 +758,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
       : "Checks & Review";
   }
   const pausedOrTakenOver = run?.status === "paused" || run?.status === "taken_over";
-  if (!pausedOrTakenOver && prChecksPassed(row) && prReviewReadyToLand(row)) {
+  if (!pausedOrTakenOver && !row.queueHold && prChecksPassed(row) && prReviewReadyToLand(row)) {
     return "Ready to land";
   }
   return "Checks & Review";
@@ -730,6 +767,7 @@ export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
 export function partitionKanbanRows(rows: readonly FactoryRow[]): Record<FactoryKanbanColumn, FactoryRow[]> {
   const columns: Record<FactoryKanbanColumn, FactoryRow[]> = {
     "Needs you": [],
+    "Local · pre-PR": [],
     "Draft / Building": [],
     "Checks & Review": [],
     "Ready to land": [],
@@ -789,6 +827,9 @@ export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
   }
   if (row.lane === "Intake") {
     return { label: "Intake", tone: "neutral" };
+  }
+  if (row.queueHold?.reasonKind === "cant_undo") {
+    return { label: "Can't undo", tone: "danger" };
   }
   if (row.lane === "Needs you") {
     if (

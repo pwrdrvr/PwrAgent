@@ -89,6 +89,7 @@ export function FactoryBacklogLane(props: FactoryBacklogLaneProps) {
       </div>
       <ul className="factory-decision-cards">
         {cards.map((card) => {
+          const threadUrl = threadTodoUrl(card);
           const ownerKey = todoOwnerKey(card);
           const remoteInstanceId = card.federationTarget?.scope === "remote"
             ? card.federationTarget.instanceId
@@ -202,13 +203,15 @@ export function FactoryBacklogLane(props: FactoryBacklogLaneProps) {
                     Promote to project brief
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  className="button button--secondary"
-                  onClick={() => onOpenThread(threadTodoUrl(card))}
-                >
-                  Open thread
-                </button>
+                {threadUrl ? (
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    onClick={() => onOpenThread(threadUrl)}
+                  >
+                    Open thread
+                  </button>
+                ) : null}
                 {canDismiss ? (
                   <button
                     type="button"

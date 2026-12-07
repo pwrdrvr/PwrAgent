@@ -6,6 +6,7 @@ import type {
 import { OPENAI_CODEX_RELEASES_URL } from "../../lib/codex-release-channel";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isFederationViewerWindow } from "../../lib/federation-window";
 import type { AppNoticeToastNotice } from "./AppNoticeToast";
 import { codexInstallOffer } from "../onboarding/get-started-agents";
 import { codexNoticeAction } from "./codex-notice-action";
@@ -49,7 +50,13 @@ export function CodexVersionNotice(props: {
   /** Re-read settings and models once OpenAI's Codex is installed. */
   onOpenAiCodexInstalled?: () => Promise<void>;
 }) {
-  const latestAdvisory = props.snapshot?.models?.codex?.versionAdvisory;
+  // Codex version advisories and installers act on this local machine only —
+  // never the peer a federation viewer window fronts.
+  const isViewerWindow = isFederationViewerWindow();
+  const localDesktopApi = isViewerWindow ? undefined : props.desktopApi;
+  const latestAdvisory = isViewerWindow
+    ? undefined
+    : props.snapshot?.models?.codex?.versionAdvisory;
   // Every settings write hands back a new snapshot, so the advisory is a new
   // object each time even when nothing in it changed. Keep the first one for as
   // long as its content holds, or the notice below would rebuild and re-show on
@@ -64,7 +71,7 @@ export function CodexVersionNotice(props: {
   }
   const advisory = stableAdvisory.current.value;
   const openAi = useOpenAiCodexInstall({
-    desktopApi: props.desktopApi,
+    desktopApi: localDesktopApi,
     discoveryIntent: "settings-user-action",
     onInstalled: props.onOpenAiCodexInstalled,
   });
@@ -74,9 +81,9 @@ export function CodexVersionNotice(props: {
   const [operationAdvisory, setOperationAdvisory] = useState<DesktopCodexVersionAdvisory>();
   const [pendingNext, setPendingNext] = useState<boolean>();
   // Turning the build on installs it; the strip shows from the click.
-  const progress = useManagedRuntimeProgress(props.desktopApi, "codex", { installing: pendingNext === true });
+  const progress = useManagedRuntimeProgress(localDesktopApi, "codex", { installing: pendingNext === true });
   const [operationError, setOperationError] = useState<string>();
-  const userUpdate = useCodexUserUpdate(props.desktopApi, advisoryKey);
+  const userUpdate = useCodexUserUpdate(localDesktopApi, advisoryKey);
   const [failedOperation, setFailedOperation] = useState<{ next: boolean; check: boolean }>();
   const inFlight = useRef(false);
   const managedRequired = props.snapshot?.models?.codex?.managedBuildsRequiredBy !== undefined;
@@ -162,7 +169,9 @@ export function CodexVersionNotice(props: {
   const openAiInstalledVersion = openAiProgress?.tag;
 
   const notice = useMemo(
-    () => buildCodexVersionNotice({
+    () => isViewerWindow
+      ? undefined
+      : buildCodexVersionNotice({
       advisory: displayedAdvisory,
       dismissedVersion,
       onCopyCommand: (command) => {
@@ -218,7 +227,7 @@ export function CodexVersionNotice(props: {
         </div>
       ) : undefined,
     }),
-    [advisory, displayedAdvisory, desktopApi, dismissedVersion, onOpenCodexSettings,
+    [advisory, displayedAdvisory, desktopApi, dismissedVersion, isViewerWindow, onOpenCodexSettings,
       onManagedBuildsChange, onCheckManagedBuildUpdates, pendingNext, managedOn,
       busy, customBusy, managedRequired, progress, runtime?.state, operationError, changeBuild,
       retryOperation, openAiOffered, openAiProgress, openAiRequested, openAi.installing, openAi.error,

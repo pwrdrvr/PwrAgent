@@ -10,6 +10,14 @@ import {
 } from "../federation/federation-runtime";
 
 describe("federation error notice selection", () => {
+  it("projects a Grok catalog update as a thread-scoped invalidation for remote viewers", () => {
+    const event: AgentEvent = { backend: "acp:grok", notification: { method: "thread/availableCommands/updated",
+      params: { threadId: "thread", commands: [{ name: "release" }], skills: [{ name: "release", path: "/repo/skill" }] },
+    } };
+    expect(projectLocalEventForFederation(event, "owner").notification).toEqual({
+      method: "skills/changed", params: { threadId: "thread" },
+    });
+  });
   it("delivers sidebar enrichment as a navigation invalidation to a sparse subscriber", () => {
     const event = navigationInvalidationForLocalEvent({ backend: "codex", notification: { method: "navigation/sidebarEnrichment/updated", params: {} } });
     expect(event?.notification).toMatchObject({ method: "navigation/invalidated", params: { sourceMethod: "navigation/sidebarEnrichment/updated" } });

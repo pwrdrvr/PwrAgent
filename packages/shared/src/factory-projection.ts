@@ -1,12 +1,22 @@
 import type { FederationConnectionState } from "./contracts/federation";
+import type { PrMergeQueueStatus } from "./contracts/navigation";
+import type { FactoryAutopilotSyncPrInput, FactoryPrMergeableState } from "./factory-autopilot";
 import type { FactoryReviewCoverageSummary } from "./factory-review-coverage";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 /** Read-only inventory and evidence for one operator-selected local project. */
 export const FACTORY_PROJECT_PAGE_LIMIT = 25;
 
+export function normalizeGithubMergeableState(mergeable: unknown, status: unknown): FactoryPrMergeableState {
+  if (mergeable === "CONFLICTING" || status === "DIRTY") return "conflicting";
+  if (status === "BLOCKED" || status === "BEHIND" || status === "UNSTABLE" || status === "DRAFT") return "blocked";
+  if (status === "CLEAN") return "clean";
+  return mergeable === "MERGEABLE" && (status === "HAS_HOOKS" || status === undefined || status === null) ? "mergeable" : "unknown";
+}
+
 export interface FactoryProjectOption {
-  /** Local pin offered for explicit registration by the desktop picker. */
+  /** Present in current owner snapshots. Older owners used requiresRegistration alone. */
+  tracked?: boolean;
   requiresRegistration?: true;
   key: string;
   label: string;
@@ -23,6 +33,102 @@ export interface FactoryProjectOption {
   repositoryKey?: string;
   /** Normalized configured fetch remotes, including fork and upstream. */
   repositoryKeys?: readonly string[];
+  /**
+   * The directory is a linked Git worktree (its `.git` is a file), not the
+   * repository's own clone. The picker tracks a clone over its worktrees.
+   */
+  linkedWorktree?: true;
+  /** Most recent thread or project activity timestamp (epoch ms) known to the owner. */
+  lastActivityAt?: number;
+  /** Distinct non-archived thread count known to the owner for activity ranking. */
+  recentThreadCount?: number;
+  /** Actively running thread count known to the owner. */
+  activeThreadCount?: number;
+  /** Distinct pull requests currently linked to local threads in this project. */
+  linkedPrCount?: number;
+  /** True when the project is pinned in the sidebar. */
+  pinned?: true;
+}
+
+const DAY_MS = 86_400_000;
+export const FACTORY_PROJECT_RECENCY_BUCKETS_MS = {
+  day: DAY_MS,
+  week: 7 * DAY_MS,
+  month: 30 * DAY_MS,
+} as const;
+
+type FactoryProjectPriorityCandidate = Pick<
+  FactoryProjectOption,
+  "key" | "label" | "lastActivityAt" | "recentThreadCount" | "activeThreadCount" | "linkedPrCount" | "pinned"
+>;
+
+function finiteNonNegative(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Coarse recency bucket so active projects always claim Git and GitHub read
+ * budgets ahead of dormant repositories, while keeping projects within the
+ * same activity window ranked by depth of engagement.
+ */
+export function factoryProjectRecencyBucket(
+  project: FactoryProjectPriorityCandidate,
+  now = Date.now(),
+): number {
+  const activeThreads = finiteNonNegative(project.activeThreadCount);
+  const lastActivityAt = finiteNonNegative(project.lastActivityAt);
+  const recentThreads = finiteNonNegative(project.recentThreadCount);
+  const linkedPrs = finiteNonNegative(project.linkedPrCount);
+  if (activeThreads > 0 || (lastActivityAt > 0 && lastActivityAt >= now - FACTORY_PROJECT_RECENCY_BUCKETS_MS.day)) {
+    return 4;
+  }
+  if (lastActivityAt > 0 && lastActivityAt >= now - FACTORY_PROJECT_RECENCY_BUCKETS_MS.week) {
+    return 3;
+  }
+  if (project.pinned === true || (lastActivityAt > 0 && lastActivityAt >= now - FACTORY_PROJECT_RECENCY_BUCKETS_MS.month)) {
+    return 2;
+  }
+  if (lastActivityAt > 0 || recentThreads > 0 || linkedPrs > 0) {
+    return 1;
+  }
+  return 0;
+}
+
+export function factoryProjectActivityScore(project: FactoryProjectPriorityCandidate): number {
+  return finiteNonNegative(project.recentThreadCount)
+    + finiteNonNegative(project.linkedPrCount) * 2
+    + (project.pinned ? 2 : 0);
+}
+
+/** Strict, order-independent comparator for ranking Factory projects by real activity. */
+export function compareFactoryProjectPriority(
+  a: FactoryProjectPriorityCandidate,
+  b: FactoryProjectPriorityCandidate,
+  now = Date.now(),
+): number {
+  const bucketDiff = factoryProjectRecencyBucket(b, now) - factoryProjectRecencyBucket(a, now);
+  if (bucketDiff !== 0) return bucketDiff;
+
+  const activeDiff = finiteNonNegative(b.activeThreadCount) - finiteNonNegative(a.activeThreadCount);
+  if (activeDiff !== 0) return activeDiff;
+
+  const scoreDiff = factoryProjectActivityScore(b) - factoryProjectActivityScore(a);
+  if (scoreDiff !== 0) return scoreDiff;
+
+  const lastDiff = finiteNonNegative(b.lastActivityAt) - finiteNonNegative(a.lastActivityAt);
+  if (lastDiff !== 0) return lastDiff;
+
+  const labelDiff = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+  if (labelDiff !== 0) return labelDiff;
+
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+export function rankFactoryProjects<T extends FactoryProjectPriorityCandidate>(
+  projects: readonly T[],
+  now = Date.now(),
+): T[] {
+  return [...projects].sort((a, b) => compareFactoryProjectPriority(a, b, now));
 }
 
 export interface FactoryProjectReadRequest {
@@ -33,6 +139,12 @@ export interface FactoryProjectReadRequest {
   limit?: number;
   /** Explicitly refresh the inventory and any selected PR from GitHub. */
   refresh?: boolean;
+  /**
+   * When false, return immediately with cached/settled review-coverage verdicts
+   * instead of waiting up to the page Decision Model budget for other PRs that
+   * are still in flight. Defaults to true.
+   */
+  waitForReviewCoverage?: boolean;
   candidate?: FactoryBranchSelection;
   selection?: {
     /** Immutable ID returned by an earlier project read. */
@@ -62,6 +174,7 @@ export interface FactoryBranchSelection {
 export interface FactoryLinkedThreadSummary {
   /** Navigation-only pwragent://thread/<id>?backend=<kind>[&instanceId=<id>] link. */
   threadRef: string;
+  updatedAt?: number;
   /** True when the thread currently has an active turn running. */
   running: boolean;
   /** True when the thread is actively snoozed (now < snoozedUntil and not settled). */
@@ -157,6 +270,12 @@ export interface FactoryLocalPullRequestState {
   mergeable?: "mergeable" | "conflicting" | "unknown";
   /** Cached merge queue status from the owner's PR status registry. */
   mergeQueueState?: "queued" | "group_checks_running" | "merging" | "unmergeable" | "removed";
+  /** Full cached merge queue details from the owner's PR status registry (position, timestamps, removal reason). */
+  mergeQueue?: PrMergeQueueStatus;
+  /** True when the cached PR status observed sibling checks still running alongside a failure. */
+  checksStillRunning?: boolean;
+  /** Cached PR labels when read by a repository's hands-off label rule. */
+  labels?: readonly string[];
 }
 
 export interface FactoryProjectPullRequest {
@@ -168,6 +287,18 @@ export interface FactoryProjectPullRequest {
   firstParty: boolean;
   /** First-party head and target, or null when GitHub could not confirm the pair. */
   revision?: { headOid: string; baseOid: string } | null;
+  /** Head branch name from GitHub inventory or canonical PR status cache. */
+  headRefName?: string;
+  /** Base branch name from GitHub inventory or canonical PR status cache. */
+  baseRefName?: string;
+  /** Epoch ms when the pull request was opened. */
+  createdAt?: number;
+  /** Epoch ms when the pull request was merged, when known. */
+  mergedAt?: number;
+  /** Epoch ms when the pull request was closed, when known. */
+  closedAt?: number;
+  /** Commit count reported by GitHub or canonical PR status cache. */
+  commitCount?: number;
   /** Present on inventory rows only, never on a selected PR's evidence. */
   activity?: FactoryPullRequestActivity;
   /** Present on inventory rows only, bridged from local PwrAgent thread, review & cached PR status state. */
@@ -180,11 +311,39 @@ export interface FactoryProjectPullRequest {
  */
 export interface FactoryPullRequestActivity {
   author?: string;
+  isBot?: boolean;
+  mergeable?: FactoryPrMergeableState;
+  files?: FactoryChangeSummary["files"];
   updatedAt?: number;
   size?: { additions: number; deletions: number; files: number };
   /** The check rollup of the head commit. Absent when GitHub reported it for another commit. */
   checks?: "passed" | "failed" | "pending" | "absent";
   review?: "approved" | "changes_requested" | "review_required";
+  /** Changed file paths observed in inventory so policy/rollback gates never fail open on unselected PRs. */
+  changedFiles?: string[];
+  /** True when GitHub reported more files than inventory returned. */
+  changedFilesTruncated?: boolean;
+  /** Rollback risk classified from inventory files and PR body without shipping raw bodies on list rows. */
+  rollbackKind?: "clean_revert" | "careful_deps" | "careful_migration" | "irreversible_ops";
+}
+
+/** One inventory projection feeds both the local board and unattended owner polls. */
+export function factoryInventorySyncInputs(pullRequests: readonly FactoryProjectPullRequest[]): FactoryAutopilotSyncPrInput[] {
+  return pullRequests.filter((pr) => pr.firstParty).map((pr) => ({
+    prNumber: pr.number,
+    title: pr.title,
+    url: pr.url,
+    headOid: pr.revision?.headOid,
+    baseOid: pr.revision?.baseOid,
+    firstParty: pr.firstParty,
+    draft: pr.draft,
+    lifecycle: pr.lifecycle,
+    checksState: pr.activity?.checks,
+    reviewDecision: pr.activity?.review,
+    mergeableState: pr.activity?.mergeable,
+    filesIncomplete: !pr.activity?.changedFiles || pr.activity.changedFilesTruncated === true,
+    changedFiles: pr.activity?.changedFiles ?? [],
+  }));
 }
 
 /** The changed files and visual proof of a selected PR, the inputs to its landing risk. */
@@ -197,6 +356,8 @@ export interface FactoryChangeSummary {
   changedFiles: number;
   /** The PR body shows an image or a recording. */
   visualProof: boolean;
+  /** Trimmed PR description body from GitHub (bounded) for the 30-second Proof Strip summary. */
+  body?: string;
 }
 
 export type FactoryReceiptStatus =

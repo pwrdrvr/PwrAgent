@@ -861,6 +861,7 @@ export type DesktopSettingsSecretName =
   | "federationCloudflareAccessClientSecret"
   | "mcpConnectionCredentials"
   | "mcpStdioConnectionSecrets"
+  | "mcpRemoteConnectionSecrets"
   | "pwrsnapMcpCredential"
   | "pwrgitMcpCredential"
   | "decisionLocalApiKey"
@@ -918,6 +919,7 @@ export function isMessagingRuntimeSecret(
     case "federationCloudflareAccessClientSecret":
     case "mcpConnectionCredentials":
     case "mcpStdioConnectionSecrets":
+    case "mcpRemoteConnectionSecrets":
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "decisionLocalApiKey":
@@ -1593,7 +1595,7 @@ export type DesktopAppleSpeechStatus = {
  * readiness accept only a review of the exact head commit. Off, a settled
  * review still covers a head whose change since the review keeps coverage
  * (rebase, tests, docs, or follow-up fixes inside the reviewed files). A
- * repository's `.pwragent/factory.toml` `[review] coverage = "exact_head"`
+ * repository's `.pwragent/FACTORY.md` `review.coverage: exact_head`
  * is strict whatever this says.
  */
 export type DesktopFactorySettingsSnapshot = {
@@ -1715,6 +1717,7 @@ export type DesktopSettingsSnapshot = {
     researchEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in Federation and local resource checkout tools for agents. Defaults to off. */
     resourceCheckoutsEnabled?: DesktopSettingsValue<boolean>;
+    fileOutlineEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in focused questions over retained output; independent of ordinary gating. */
     tokenMiserFocusedSummariesEnabled?: DesktopSettingsValue<boolean>;
     /** Opt-in helper review for ambiguous poll-shaped parent activity. */
@@ -2168,6 +2171,7 @@ export type DesktopSettingsConfigPatch = {
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
+    fileOutlineEnabled?: boolean;
     tokenMiserFocusedSummariesEnabled?: boolean;
     tokenMiserPollingReviewsEnabled?: boolean;
     tokenMiserDiagnosticsEnabled?: boolean;
@@ -2198,6 +2202,9 @@ export type DesktopSettingsConfigPatch = {
   /** `[factory]`; see `DesktopFactorySettingsSnapshot`. */
   factory?: {
     requireExactHeadReview?: boolean;
+    projectPolicy?: { projectKey: string; patch: import("../factory-autopilot").FactoryLocalProjectPolicy };
+    projectTracking?: { projectKey: string; tracked: boolean };
+    workflowLibrary?: import("../factory-workflow").FactoryWorkflowLibrarySnapshot;
   };
   ui?: {
     sidebarHidden?: boolean;
@@ -3273,6 +3280,7 @@ export type MarkdownFileViewerContext = {
   title: string;
   threadTitle?: string;
   projectPath?: string;
+  directoryPaths?: string[];
 };
 
 export type OpenMarkdownFileViewerRequest = {

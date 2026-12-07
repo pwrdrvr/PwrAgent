@@ -95,11 +95,13 @@ async function checkMergeDelivery(first: MergeDelivery) {
     const layer = screen.getByRole("dialog", { name: "Stack for #41" }).querySelector('[data-position="1"]');
     expect({
       step,
+      chip: layer?.querySelector(".pr-chip")?.textContent,
       status: layer?.querySelector(".stack-display__status")?.textContent,
       warning: layer?.querySelector(".stack-display__warning")?.textContent,
     }).toEqual({
       step,
-      status: isMerged ? "#40 · merged" : "#40 · needs push",
+      chip: "#40",
+      status: isMerged ? "1/2 · merged" : "1/2 · needs push",
       warning: isMerged ? undefined : "needs push",
     });
   }
@@ -143,7 +145,8 @@ it("shows a cached stack detail's merge in a grouped rollup without reading agai
   const read = installOwner(stack);
   const stackPopover = openStack(upperRow, prs[1]!, false);
   await act(async () => {});
-  expect(within(stackPopover.popover).getByText("#40 · merged", { exact: true })).toBeDefined();
+  const lowerLayer = within(stackPopover.popover).getByText("1/2 · merged", { exact: true }).closest("li");
+  expect(lowerLayer?.querySelector(".pr-chip")?.textContent).toBe("#40");
   stackPopover.view.unmount();
 
   const rollupThread = {

@@ -5,7 +5,8 @@ import { prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics
 // All PR consumers share these slots, including filesystem probes, Git ref
 // reads, and SSH config expansion. Timeouts start only after admission.
 const MAX_ACTIVE_PROCESSES = 8;
-const FILE_PROBE_TIMEOUT_MS = 250;
+const FILE_PROBE_TIMEOUT_MS = process.platform === "win32" ? 1_000 : 500;
+const FILE_PROBE_MAX_DURATION_MS = process.platform === "win32" ? 5_000 : 3_000;
 // Each ref probe awaits only one filesystem request at a time. Leave at
 // least one libuv worker for the owner's other I/O, including Git startup.
 const poolSize = process.env.UV_THREADPOOL_SIZE ?? "4";
@@ -115,38 +116,79 @@ export function runPrMetadataProcess<T>(run: () => Promise<T>, demand?: PrMetada
   return enqueueProcess(run, demand);
 }
 
+export type PrMetadataFileProbeOptions = {
+  inactivityTimeoutMs?: number;
+  maxDurationMs?: number;
+};
+
 export async function runPrMetadataFileProbe<T>(
-  read: (signal: AbortSignal) => Promise<T>, demand?: PrMetadataDemand,
+  read: (signal: AbortSignal, heartbeat: () => void) => Promise<T>,
+  demand?: PrMetadataDemand,
+  options?: PrMetadataFileProbeOptions,
 ): Promise<T | undefined> {
   demand?.signal?.throwIfAborted();
   if (MAX_ACTIVE_FILE_PROBES === 0) return undefined;
+  const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? FILE_PROBE_TIMEOUT_MS;
+  const maxDurationMs = Math.max(inactivityTimeoutMs, options?.maxDurationMs ?? FILE_PROBE_MAX_DURATION_MS);
   return await enqueueProcess(async (fileSlot) => {
     if (!fileSlot) return undefined;
     const controller = new AbortController();
-    const signal = demand?.signal ? AbortSignal.any([demand.signal, controller.signal]) : controller.signal;
+    const demandSignal = demand?.signal;
+    const signal = demandSignal ? AbortSignal.any([demandSignal, controller.signal]) : controller.signal;
     let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const operation = Promise.resolve().then(() => read(signal)).catch(() => undefined).finally(() => {
-      // The deadline can free the mapper slot while a libuv worker is still
-      // blocked. Keep the filesystem reservation until the operation settles.
+    let operationSettled = false;
+    let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+    let maxDurationTimer: ReturnType<typeof setTimeout> | undefined;
+    let resolveTimeout: (() => void) | undefined;
+    const clearTimers = () => {
+      clearTimeout(inactivityTimer);
+      clearTimeout(maxDurationTimer);
+    };
+    const triggerTimeout = () => {
+      if (operationSettled || timedOut) return;
+      timedOut = true;
+      clearTimers();
+      timedOutFileProbes++;
+      controller.abort();
+      wakeProcessJobs();
+      resolveTimeout?.();
+    };
+    const heartbeat = () => {
+      if (operationSettled || timedOut || signal.aborted) return;
+      clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
+    };
+    const operation = Promise.resolve().then(() => read(signal, heartbeat)).catch(() => undefined).finally(() => {
+      // The deadline or cancellation can free the mapper slot while a libuv
+      // worker is still blocked. Keep the filesystem reservation and stall
+      // timers armed until the operation settles so abandoned hung workers
+      // still trip `timedOutFileProbes` instead of deadlocking the pool.
+      operationSettled = true;
+      clearTimers();
       activeFileProbes--;
       if (timedOut) timedOutFileProbes--;
       wakeProcessJobs();
     });
+    let onDemandAbort: (() => void) | undefined;
+    const timeoutOrAbort = new Promise<undefined>((resolve) => {
+      resolveTimeout = () => resolve(undefined);
+      inactivityTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
+      if (maxDurationMs > inactivityTimeoutMs) {
+        maxDurationTimer = setTimeout(triggerTimeout, maxDurationMs);
+      }
+      if (demandSignal) {
+        onDemandAbort = () => resolve(undefined);
+        if (demandSignal.aborted) onDemandAbort();
+        else demandSignal.addEventListener("abort", onDemandAbort, { once: true });
+      }
+    });
     try {
-      const result = await Promise.race([operation, new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          timedOutFileProbes++;
-          controller.abort();
-          wakeProcessJobs();
-          resolve(undefined);
-        }, FILE_PROBE_TIMEOUT_MS);
-      })]);
-      demand?.signal?.throwIfAborted();
+      const result = await Promise.race([operation, timeoutOrAbort]);
+      demandSignal?.throwIfAborted();
       return result;
     } finally {
-      clearTimeout(timer);
+      if (demandSignal && onDemandAbort) demandSignal.removeEventListener("abort", onDemandAbort);
+      resolveTimeout = undefined;
     }
   }, demand, true);
 }

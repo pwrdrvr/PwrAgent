@@ -190,12 +190,12 @@ describe("checkout reservation work", () => {
   });
 });
 
-type BusySignal = "pendingStart" | "queueBlocked" | "queued" | "pausedQueued";
-const BUSY_SIGNALS: BusySignal[] = ["pendingStart", "queueBlocked", "queued", "pausedQueued"];
+type BusySignal = "pendingStart" | "activeTurn" | "queueBlocked" | "queued" | "pausedQueued";
+const BUSY_SIGNALS: BusySignal[] = ["pendingStart", "activeTurn", "queueBlocked", "queued", "pausedQueued"];
 
 describe("instance handoff admission", () => {
-  // Rule: a handoff runs only while its Codex thread has no pending start, no
-  // queue hold and no queued prompt. A refusal names paused prompts when one
+  // Rule: a handoff runs only while its thread has no pending start, no running
+  // turn, no queue hold and no queued prompt. A refusal names paused prompts when one
   // is queued. The thread is reserved for exactly the duration of the work:
   // a second handoff of it is refused meanwhile, other threads are not, and
   // the reservation is released whether the work succeeds or fails.
@@ -218,6 +218,7 @@ describe("instance handoff admission", () => {
             }
           },
           threadStarts: { hasPending: ({ threadId }: { threadId: string }) => signals(threadId).has("pendingStart") },
+          threadHasActiveTurn: (threadId: string) => signals(threadId).has("activeTurn"),
           threadTurnQueue: {
             canStartImmediately: ({ threadId }: { threadId: string }) => !signals(threadId).has("queueBlocked"),
             getQueuedEntries: ({ threadId }: { threadId: string }) => [
@@ -559,7 +560,7 @@ describe("registry facades and reads", () => {
       const handoff = Promise.resolve("handed off");
       const withHandoff = vi.spyOn(service, "withThreadHandoff").mockReturnValue(handoff as never);
       expect(registry.withThreadHandoff("t", work)).toBe(handoff);
-      expect(withHandoff).toHaveBeenCalledWith("t", work);
+      expect(withHandoff).toHaveBeenCalledWith("t", work, "codex");
     } finally {
       await registry.close();
     }

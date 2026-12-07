@@ -98,6 +98,7 @@ export type NavigationQueryMaterialization = {
   metadataDependencies?: NavigationMetadataDependencies;
   facets?: NavigationStarMapFacetCounts;
   attentionReactionFacets?: NavigationReactionFacet[];
+  lensReactionFacets?: NavigationReactionFacet[];
   directories: NavigationDirectoryRow[];
   collectionKind?: "directories";
   entries: NavigationQueryEntry[];
@@ -2446,33 +2447,43 @@ function inLensBeforeReactions(
 }
 
 /**
- * The emoji Attention's members carry, for the Attention card's chips, on the
- * main sidebar's `directory-index` page: that page is read whatever lens is
- * shown, which is what lets the card offer them from any tab. Threads without
- * reactions skip the membership test, so the pass stays one cheap scan on a
- * large profile, and an observation is immutable, so its counts are cached
- * with it.
+ * The emoji the sidebar's lens cards offer, on the main sidebar's
+ * `directory-index` page: that page is read whatever lens is shown, which is
+ * what lets each card offer them from any tab. `attention` counts Attention's
+ * members; `lens` counts Updated's, which are Created's too (every ordinary
+ * thread outside Settled). Drafts is counted by the viewer, whose drafts they
+ * are. Threads without reactions skip the membership test, so the pass stays
+ * one cheap scan on a large profile, and an observation is immutable, so its
+ * counts are cached with it.
  */
-const attentionReactionFacetCache = new WeakMap<NavigationQueryIndex, NavigationReactionFacet[]>();
+type ReactionFacetCounts = { attention: NavigationReactionFacet[]; lens: NavigationReactionFacet[] };
 
-function attentionReactionFacets(
+const reactionFacetCache = new WeakMap<NavigationQueryIndex, ReactionFacetCounts>();
+
+function sidebarReactionFacets(
   request: NavigationQueryRequest,
   index: NavigationQueryIndex,
   inSettled: (thread: NavigationThreadSummary) => boolean,
-): NavigationReactionFacet[] | undefined {
+): ReactionFacetCounts | undefined {
   const query = request.query;
   if (query.kind !== "directory-index" || query.keys || query.paths || query.match || query.filter?.trim()
     || request.consumer !== "main-sidebar") return undefined;
-  const hit = attentionReactionFacetCache.get(index);
+  const hit = reactionFacetCache.get(index);
   if (hit) return hit;
   const attention: Extract<NavigationQuery, { kind: "lens" }> = { kind: "lens", lens: "attention" };
-  const lists: string[][] = [];
+  const updated: Extract<NavigationQuery, { kind: "lens" }> = { kind: "lens", lens: "inbox" };
+  const attentionLists: string[][] = [];
+  const lensLists: string[][] = [];
   for (const thread of index.threads) {
     if (!thread.reactions?.length || !isOrdinaryThread(thread)) continue;
-    if (inLensBeforeReactions(thread, attention, index, inSettled, undefined)) lists.push(thread.reactions);
+    if (inLensBeforeReactions(thread, updated, index, inSettled, undefined)) lensLists.push(thread.reactions);
+    if (inLensBeforeReactions(thread, attention, index, inSettled, undefined)) attentionLists.push(thread.reactions);
   }
-  const facets = countNavigationReactionFacets(lists);
-  attentionReactionFacetCache.set(index, facets);
+  const facets = {
+    attention: countNavigationReactionFacets(attentionLists),
+    lens: countNavigationReactionFacets(lensLists),
+  };
+  reactionFacetCache.set(index, facets);
   return facets;
 }
 
@@ -3289,7 +3300,7 @@ export function projectNavigationQuery(params: {
       || (query.kind === "lens" && query.roots !== undefined)
       ? selectedThreads
       : params.index.threads;
-  const reactionFacets = attentionReactionFacets(params.request, params.index, sidebarSettledResolver(prepared));
+  const reactionFacets = sidebarReactionFacets(params.request, params.index, sidebarSettledResolver(prepared));
   const exactDescriptor = query.kind === "exact" && selectedThreads.length && !threadLink
     ? params.index.directories.find((directory) => directory.threadKeys.some((key) => selectedThreads[0] === threadsByLegacyKey.get(key))) : undefined;
   const descriptor = query.kind === "exact" ? exactDescriptor : scopedDirectory;
@@ -3332,7 +3343,7 @@ export function projectNavigationQuery(params: {
     // filter that page itself.
     ...(lensRootOf ? { collectionSize: selectedThreads.filter((thread) => lensRootOf(thread) === thread).length } : {}),
     ...(query.kind === "messaging-threads" ? { collectionSize: entries.length } : {}),
-    ...(reactionFacets ? { attentionReactionFacets: reactionFacets } : {}),
+    ...(reactionFacets ? { attentionReactionFacets: reactionFacets.attention, lensReactionFacets: reactionFacets.lens } : {}),
     ...(query.kind === "star-map" ? {
       facets: countNavigationStarMapFacets(
         [...new Map(params.index.threads.filter(isStarMapOwnerThread).map((thread) => [threadKey(thread), thread])).values()]

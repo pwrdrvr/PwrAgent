@@ -3,6 +3,7 @@ import {
   isNavigationThreadRunning,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -18,7 +19,7 @@ const DAY_MS = 86_400_000;
 /** The most settled roots one Archive Settled pass reads and plans. */
 export const ARCHIVE_SETTLED_MAX_ROOTS = 1_000;
 
-export type ArchiveSettledAgeOptionId = "7d" | "14d" | "30d" | "all";
+export type ArchiveSettledAgeOptionId = "1d" | "3d" | "7d" | "30d" | "all";
 
 export type ArchiveSettledAgeOption = {
   id: ArchiveSettledAgeOptionId;
@@ -32,10 +33,22 @@ export type ArchiveSettledAgeOption = {
   days?: number;
 };
 
+function ageOption(id: ArchiveSettledAgeOptionId, days: number): ArchiveSettledAgeOption {
+  const span = `${days} ${days === 1 ? "day" : "days"}`;
+  return {
+    id,
+    label: `older than ${span}`,
+    menuLabel: `Older than ${span}…`,
+    days,
+    minAgeMs: days * DAY_MS,
+  };
+}
+
 export const ARCHIVE_SETTLED_AGE_OPTIONS: readonly ArchiveSettledAgeOption[] = [
-  { id: "7d", label: "older than 7 days", menuLabel: "Older than 7 days…", days: 7, minAgeMs: 7 * DAY_MS },
-  { id: "14d", label: "older than 14 days", menuLabel: "Older than 14 days…", days: 14, minAgeMs: 14 * DAY_MS },
-  { id: "30d", label: "older than 30 days", menuLabel: "Older than 30 days…", days: 30, minAgeMs: 30 * DAY_MS },
+  ageOption("1d", 1),
+  ageOption("3d", 3),
+  ageOption("7d", 7),
+  ageOption("30d", 30),
   { id: "all", label: "all settled", menuLabel: "All settled…" },
 ];
 
@@ -267,19 +280,31 @@ function threadBelongsToDirectory(
   return directoryKey === "unlinked" && thread.linkedDirectories.length === 0 && !thread.checkoutProject;
 }
 
-function collectLoadedDescendantsPostOrder(
-  root: NavigationThreadSummary,
-  loadedThreads: readonly NavigationThreadSummary[],
-  byKey: ReadonlyMap<string, NavigationThreadSummary>,
-): NavigationThreadSummary[] {
+/** Loaded threads by identity and by parent, built once per search. One
+ * search reads many projects and many roots; rebuilding these for each made
+ * it projects × loaded threads, and roots × loaded threads per project. */
+export type LoadedThreadIndex = {
+  byKey: ReadonlyMap<string, NavigationThreadSummary>;
+  childrenByParent: ReadonlyMap<string, readonly NavigationThreadSummary[]>;
+};
+
+export function indexLoadedThreads(loadedThreads: readonly NavigationThreadSummary[]): LoadedThreadIndex {
+  const byKey = new Map(loadedThreads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
   const childrenByParent = new Map<string, NavigationThreadSummary[]>();
   for (const thread of loadedThreads) {
     const parentKey = resolveThreadParentKey(thread, byKey);
     if (!parentKey) continue;
-    const list = childrenByParent.get(parentKey) ?? [];
-    list.push(thread);
-    childrenByParent.set(parentKey, list);
+    const list = childrenByParent.get(parentKey);
+    if (list) list.push(thread);
+    else childrenByParent.set(parentKey, [thread]);
   }
+  return { byKey, childrenByParent };
+}
+
+function collectLoadedDescendantsPostOrder(
+  root: NavigationThreadSummary,
+  { childrenByParent }: LoadedThreadIndex,
+): NavigationThreadSummary[] {
   const result: NavigationThreadSummary[] = [];
   const visited = new Set<string>([threadSummaryIdentityKey(root)]);
   const visit = (parentKey: string, depth: number): void => {
@@ -313,10 +338,14 @@ export async function discoverArchiveSettledPlan(params: {
   now: number;
   windowTarget?: FederationTarget;
   loadedThreads: readonly NavigationThreadSummary[];
+  /** `indexLoadedThreads(loadedThreads)`, shared by a search over many
+   * projects. Built here when absent. */
+  loadedIndex?: LoadedThreadIndex;
   canArchive: (thread: NavigationThreadSummary) => boolean;
 }): Promise<ArchiveSettledSelection> {
   const { api, directoryKey, option, now, windowTarget, loadedThreads, canArchive } = params;
-  const loadedByKey = new Map(loadedThreads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+  const loadedIndex = params.loadedIndex ?? indexLoadedThreads(loadedThreads);
+  const loadedByKey = loadedIndex.byKey;
 
   let roots: NavigationThreadSummary[];
   const rootsWithOwnerChildren = new Set<string>();
@@ -365,7 +394,7 @@ export async function discoverArchiveSettledPlan(params: {
         for (const entry of page.entries) {
           if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
             throw new Error(
-              `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Use Thread maintenance to archive older threads in batches.`,
+              `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Choose an older age to archive them in batches.`,
             );
           }
           discovered.push(entry.row);
@@ -379,7 +408,7 @@ export async function discoverArchiveSettledPlan(params: {
         }
         if (cursor && discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
           throw new Error(
-            `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Use Thread maintenance to archive older threads in batches.`,
+            `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Choose an older age to archive them in batches.`,
           );
         }
         if (cursor && (seenCursors.has(cursor) || page.entries.length === 0)) {
@@ -435,7 +464,7 @@ export async function discoverArchiveSettledPlan(params: {
           .map((member) => archiveMemberToSummary(member, loadedByKey)),
       );
     } else {
-      const loadedDescendants = collectLoadedDescendantsPostOrder(root, loadedThreads, loadedByKey);
+      const loadedDescendants = collectLoadedDescendantsPostOrder(root, loadedIndex);
       if (loadedDescendants.length > 0) {
         descendantsByRootKey.set(rootKey, loadedDescendants);
       }
@@ -449,4 +478,24 @@ export async function discoverArchiveSettledPlan(params: {
     canArchive,
     descendantsOf: (root) => descendantsByRootKey.get(threadSummaryIdentityKey(root)) ?? [],
   });
+}
+
+/**
+ * Whether a local window may archive a thread, by the sidebar's own rule:
+ * the thread's backend is available and can archive, and a peer's thread
+ * needs a connected peer that grants turn control. Thread Maintenance runs
+ * only in a local window, so there is no window target to compare.
+ */
+export function settledThreadArchivable(
+  backends: readonly BackendSummary[],
+  remoteBackends?: ReadonlyMap<string, readonly BackendSummary[]>,
+): (thread: NavigationThreadSummary) => boolean {
+  return (thread) => {
+    const target = thread.federation?.ref.target;
+    const owned = target?.scope === "remote" ? remoteBackends?.get(target.instanceId) ?? [] : backends;
+    const archivable = owned.some((backend) =>
+      backend.kind === thread.source && backend.available && backend.capabilities.archiveThread === true);
+    return archivable && (!thread.federation
+      || (thread.federation.peerStatus === "connected" && thread.federation.capabilities?.includes("turn_control") === true));
+  };
 }

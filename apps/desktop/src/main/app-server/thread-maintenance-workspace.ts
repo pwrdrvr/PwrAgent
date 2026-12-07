@@ -82,7 +82,9 @@ export async function inspectMaintenanceWorkspaceWithGit(
     // Archive leaves a folder with no repository at or above it in place.
     // A broken worktree link reports a different message and fails closed.
     if (isOutsideAnyGitRepository(error)) return { workspace: { kind: "notGit" } };
-    // Unborn HEAD fails `--verify HEAD` while still inside a valid checkout.
+    // An unresolved HEAD exits 1 with --verify --quiet. Other failures
+    // already carry the diagnostic and cannot establish an unborn HEAD.
+    if ((error as { code?: unknown })?.code !== 1) throw error;
     // Distinguish primary checkouts (inPlace) from linked unborn checkouts.
     let metadata: string;
     try {

@@ -19,10 +19,18 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { isCelestialIconId, type CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
+import { threadDirectoryPaths } from "@pwragent/shared/path-display";
 import {
   type AppServerThreadImagePart,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  createThreadArtifactsCollector,
+  createThreadOutputFilesCollector,
+  type ThreadArtifactsCollector,
+} from "../thread-detail/thread-artifacts-collector";
+import { supportsThreadOutputFiles } from "../thread-detail/thread-output-files";
+import type { ChangesReveal, ChangesRevealSection } from "../thread-detail/context-panels/context-tab";
 import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
 import {
@@ -757,15 +765,57 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       thread.forkSourceThreadId,
     ],
   );
+  const artifactsCollectorRef = useRef<ThreadArtifactsCollector>(undefined);
+  artifactsCollectorRef.current ??= createThreadArtifactsCollector();
+  const artifactsCollector = artifactsCollectorRef.current;
+  const artifacts = useMemo(
+    () =>
+      contextDemand
+        ? artifactsCollector.collect({ entries: session.entries })
+        : undefined,
+    [artifactsCollector, contextDemand, session.entries],
+  );
+  const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
+  const outputFiles = useMemo(() => contextDemand && supportsThreadOutputFiles(thread.source)
+    ? outputFilesCollector.collect({ entries: session.entries }) : undefined,
+  [contextDemand, thread.source, session.entries, outputFilesCollector]);
+  const contextOpen = Boolean(props.contextOpen);
+  const onToggleContext = props.onToggleContext;
+  const [changesReveal, setChangesReveal] = useState<ChangesReveal>();
+  const prevContextOpenRef = useRef(contextOpen);
+  useEffect(() => {
+    if (prevContextOpenRef.current && !contextOpen) {
+      setChangesReveal(undefined);
+    }
+    prevContextOpenRef.current = contextOpen;
+  }, [contextOpen]);
+  const showArtifactsInDetails = useCallback((section: ChangesRevealSection) => {
+    if (!contextOpen) {
+      onToggleContext(cardKey);
+    }
+    setChangesReveal((current) => ({ key: (current?.key ?? 0) + 1, section }));
+  }, [cardKey, contextOpen, onToggleContext]);
   const pricing = session.response?.pricing;
   useEffect(() => {
     if (!contextDemand) return;
     publishStarMapCardContext(cardKey, {
       activeTurnId: session.activeTurnId,
+      artifacts,
+      outputFiles,
+      changesReveal,
       editedFileGroups,
       pricing,
     });
-  }, [cardKey, contextDemand, editedFileGroups, pricing, session.activeTurnId]);
+  }, [
+    artifacts,
+    outputFiles,
+    changesReveal,
+    cardKey,
+    contextDemand,
+    editedFileGroups,
+    pricing,
+    session.activeTurnId,
+  ]);
   useEffect(() => () => clearStarMapCardContext(cardKey), [cardKey]);
 
   /**
@@ -2235,6 +2285,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             activeTurnId={session.activeTurnId}
             activeTurnStartedAt={session.activeTurnStartedAt}
             desktopApi={desktopApi}
+            directoryPaths={threadDirectoryPaths(thread)}
             entries={transcriptWindow.visibleEntries}
             error={session.error}
             launchedThreads={selectedConfiguration?.launchedThreadLog ?? thread.launchedThreadLog}
@@ -2242,8 +2293,10 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             loading={session.loading}
             loadingMore={session.loadingMore}
             onLoadOlder={transcriptWindow.loadOlder}
+            onOpenArtifactsInDetails={showArtifactsInDetails}
             onOpenImage={setExpandedImage}
             pagination={transcriptWindow.visiblePagination}
+            peerCapabilities={thread.federation?.capabilities}
             parentThreadId={thread.id}
             parentThreadBackend={thread.source}
             pendingAssistantMessage={session.pendingAssistantMessage}
@@ -2423,6 +2476,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           fetchLinearPastedImages={desktopApi?.fetchLinearPastedImages}
           getPathForFile={desktopApi?.getPathForFile}
           imagesSupported={imagesSupported}
+          codexAudioSupported={thread.source === "codex" ? selectedModelOption?.supportsAudio === true : undefined}
           imagesUnsupportedLabel={imagesUnsupportedLabel}
           key={reviewComposerKey}
           mentionSources={mentionSources}

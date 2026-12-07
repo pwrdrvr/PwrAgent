@@ -134,6 +134,16 @@ export class OpenAIDecisionsError extends Error {
   }
 }
 
+export type OpenAIDecisionsAttemptsUsage = {
+  caller: OpenAIDecisionCaller;
+  decisionId: string;
+  version: number;
+  apiKey: string;
+  attempts: readonly OpenAIDecisionsAttempt[];
+};
+
+export type OpenAIDecisionsUsageRecorder = (params: OpenAIDecisionsAttemptsUsage) => void;
+
 export type OpenAIDecisionsLogger = {
   info: (message: string, fields: Record<string, unknown>) => void;
   warn: (message: string, fields: Record<string, unknown>) => void;
@@ -337,6 +347,15 @@ export class OpenAIDecisionsService {
   /** Writes pending usage now. */
   async flushUsage(): Promise<void> {
     await this.usage.flush();
+  }
+
+  /**
+   * Records usage from an internal OpenAI Decisions HTTP call (such as
+   * Factory review coverage, review triage, or Token Miser command gates)
+   * through the same batcher and pricing path used by registered decisions.
+   */
+  recordAttemptsUsage(params: OpenAIDecisionsAttemptsUsage): void {
+    enqueueOpenAIDecisionsAttemptsUsage(this.usage, params, this.now());
   }
 
   /** At owner shutdown: writes pending usage, then writes later usage at once. */
@@ -1951,22 +1970,13 @@ export class OpenAIDecisionsService {
       ...(this.options.timeoutMs ? { timeoutMs: this.options.timeoutMs } : {}),
       ...(signal ? { signal } : {}),
     });
-    const accountKey = codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, apiKey);
-    for (const attempt of result.attempts) {
-      if (attempt.usage === undefined) continue;
-      this.usage.add(
-        { decisionId: record.decisionId, version: record.version },
-        buildOpenAIDecisionsUsageLine({
-          caller,
-          decisionId: record.decisionId,
-          version: record.version,
-          attempt,
-          accountKey,
-          now: this.now(),
-          fallbackId: randomUUID(),
-        }),
-      );
-    }
+    this.recordAttemptsUsage({
+      caller,
+      decisionId: record.decisionId,
+      version: record.version,
+      apiKey,
+      attempts: result.attempts,
+    });
     const last = result.attempts.at(-1);
     this.options.log?.[result.ok ? "info" : "warn"]("decision request finished", {
       ...logFields(record),
@@ -2313,6 +2323,35 @@ function batchItemData(result: DecisionItemResult) {
  * model stay untouched. Cache-write tokens stay a subset of uncached input,
  * as everywhere else in the ledger; the regular-uncached cost excludes them.
  */
+/**
+ * Enqueues billed attempts from an internal OpenAI Decisions HTTP call onto a
+ * usage batcher using the same pricing and grouping rules as registered
+ * decisions.
+ */
+export function enqueueOpenAIDecisionsAttemptsUsage(
+  batcher: OpenAIDecisionsUsageBatcher,
+  params: OpenAIDecisionsAttemptsUsage,
+  now = Date.now(),
+): void {
+  const billedAttempts = params.attempts.filter((attempt) => attempt.usage !== undefined);
+  if (billedAttempts.length === 0) return;
+  const accountKey = codexModelProviderAccountKey(OPENAI_DECISIONS_ORIGIN, params.apiKey);
+  for (const attempt of billedAttempts) {
+    batcher.add(
+      { decisionId: params.decisionId, version: params.version },
+      buildOpenAIDecisionsUsageLine({
+        caller: params.caller,
+        decisionId: params.decisionId,
+        version: params.version,
+        attempt,
+        accountKey,
+        now,
+        fallbackId: randomUUID(),
+      }),
+    );
+  }
+}
+
 export function buildOpenAIDecisionsUsageLine(params: {
   caller: OpenAIDecisionCaller;
   decisionId: string;

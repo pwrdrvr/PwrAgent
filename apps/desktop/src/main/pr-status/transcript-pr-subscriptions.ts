@@ -87,6 +87,12 @@ export class TranscriptPrSubscriptions {
     return this.active.has(prKey);
   }
 
+  /** Read-only view of the latest mention-cached status, without subscribing or polling. */
+  getCachedStatus(prKey: string): { pr: PrSummary; fetchedAt: number } | undefined {
+    const cached = this.cache.get(prKey);
+    return cached && cached.fetchedAt > 0 ? { pr: cached.pr, fetchedAt: cached.fetchedAt } : undefined;
+  }
+
   /** The scheduler's normal linear pass over distinct active PRs, never DOM nodes. */
   targets(): PrPollTarget[] {
     return [...this.active].map(([prKey, cached]) => this.target(prKey, cached));

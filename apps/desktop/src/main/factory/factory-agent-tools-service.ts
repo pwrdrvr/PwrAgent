@@ -1,3 +1,5 @@
+import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
+import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
 import type {
   AssessFactoryPrToolArgs,
   FactoryMergeMethod,
@@ -18,6 +20,22 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
+import {
+  classifyFactoryQueueBucket,
+  compareFactoryNeedsPriority,
+  factoryMergeability,
+  hasRecentFactoryCompletion,
+  factoryAgentRunActivity,
+  factoryRunHasThread,
+  factoryRunFilesAtHead,
+  factoryUpdateOverlapInput,
+  findFactoryBotUpdatesWaitingOnHumanPrs,
+  isFactoryBotAuthor,
+  classifyFactoryRollback,
+  summarizeFactoryBlastRadius,
+  type FactoryQueueDecision,
+  type FactoryQueueInput,
+} from "@pwragent/shared/factory-proof";
 import type {
   FactoryLinkedThreadSummary,
   FactoryProjectOption,
@@ -25,8 +43,13 @@ import type {
   FactoryProjectPullRequest,
   FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
+import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import { evaluateImmediateFactoryMergeGate } from "@pwragent/owner-core/factory-conditional-merge";
 import { evaluateSeats, matchAlwaysHumanPaths } from "@pwragent/owner-core/factory-policy";
+import {
+  evaluateReviewCoverageDeterministic,
+  toReviewCoverageSummary,
+} from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import {
@@ -40,6 +63,12 @@ import {
   type GithubPrLiveSnapshot,
 } from "./factory-autopilot-live-pr";
 import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
+import {
+  selectReviewCoverageAnchor,
+  type EvaluateFactoryReviewCoverage,
+  type ReviewCoverageAnchorDetail,
+  type ReviewCoverageThreadRef,
+} from "./factory-review-coverage-runtime";
 import {
   analyzeFactoryReviewStaleness,
   type FactoryReviewStalenessReport,
@@ -87,6 +116,8 @@ export interface FactoryAgentToolsDeps {
     prNumber: number;
     linkedThreads: readonly FactoryLinkedThreadSummary[];
   }) => ThreadReview[];
+  hasLiveReviewForPr?: (params: { repository: string; prNumber: number }) => boolean;
+  evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
   reviewDiffPorts?: ReviewDiffReaderPorts;
   resolveDecisionAuthority: () => Promise<FactoryDecisionAuthority | undefined>;
   invokeFactoryAssessment: (
@@ -173,10 +204,11 @@ function laneForPr(pr: FactoryProjectPullRequest): "Needs you" | "Agents working
 }
 
 function resolveProjectFromQuery(
-  projects: readonly FactoryProjectOption[],
+  options: readonly FactoryProjectOption[],
   query: { projectKey?: string; repository?: string },
   focus: OperatorFocusSnapshot | undefined,
 ): FactoryProjectOption | undefined {
+  const projects = options.filter((project) => project.tracked ?? !project.requiresRegistration);
   if (query.projectKey) {
     return projects.find((p) => p.key === query.projectKey);
   }
@@ -201,27 +233,137 @@ function resolveProjectFromQuery(
   return projects.find((p) => Boolean(p.origin)) ?? projects[0];
 }
 
-function pickLatestSettledReviewedHead(params: {
+export interface ResolveFactoryPrReviewCoverageInput {
+  repository: string;
+  prNumber: number;
+  projectKey?: string;
+  projectDir?: string;
+  currentHeadSha?: string;
+  baseSha?: string;
   reviews: readonly ThreadReview[];
   run?: FactoryRun;
-  githubReviewCommits?: readonly { state?: string; commitOid?: string }[];
-  currentHeadSha?: string;
-}): {
+  githubApprovals?: ReadonlyArray<{ state?: string; commitOid?: string }>;
+  linkedThreads?: readonly { threadRef: string; instanceId?: string }[];
+  agentRunning?: boolean;
+  /** True while a live managed review is currently running on this PR. */
+  liveReviewRunning?: boolean;
+  /**
+   * Optional board-projected local state (`prRow.localState`) when matching the
+   * current head. Open findings are always honored as a hard gate; settled
+   * state is only used as a fallback when no local or autopilot review records
+   * were present to evaluate directly.
+   */
+  boardLocalState?: {
+    headOid?: string;
+    managedReview?: "running" | "settled" | "open_findings";
+    openReviewFindings?: number;
+    reviewCoverage?: FactoryReviewCoverageSummary;
+  };
+  waitForModel?: boolean;
+  waitUntil?: number;
+  evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
+}
+
+export interface ResolvedFactoryPrReviewCoverage {
   reviewedHeadSha?: string;
   coversCurrentHead: boolean;
   openBlockers: number;
-  settledReviews: Array<{ id: string; status: string; headCommit?: string; fixedThroughCommit?: string; openFindings: number }>;
-} {
-  const current = params.currentHeadSha?.toLowerCase();
-  let reviewedHeadSha: string | undefined;
-  let coversCurrentHead = false;
-  let openBlockers = 0;
+  coverage?: FactoryReviewCoverageSummary;
+  coverageAnchorReviewId?: string;
+  settledReviews: Array<{
+    id: string;
+    status: string;
+    headCommit?: string;
+    fixedThroughCommit?: string;
+    openFindings: number;
+  }>;
+}
 
-  const settledReviews: Array<{ id: string; status: string; headCommit?: string; fixedThroughCommit?: string; openFindings: number }> = [];
-  for (const review of params.reviews) {
+function anchorWithOpenItemGuard(
+  review: ThreadReview,
+): ReviewCoverageAnchorDetail | undefined {
+  const base = selectReviewCoverageAnchor([review]);
+  if (!base) return undefined;
+  const openItems = review.items.filter((item) => item.status === "open").length;
+  if (openItems > 0 && base.openFindings === 0) {
+    return { ...base, settled: false, openFindings: openItems };
+  }
+  return base;
+}
+
+function evaluateExactHeadFallback(
+  currentHead: string,
+  anchor?: ReviewCoverageAnchorDetail,
+): FactoryReviewCoverageSummary {
+  const result = evaluateReviewCoverageDeterministic({
+    mode: "exact_head",
+    currentHead,
+    ...(anchor ? { anchor } : {}),
+  });
+  const verdict = result.outcome === "covered" ? "covered" : "needs_review";
+  const reasonCode = result.outcome === "ask_model" ? "strict_head_moved" : result.reasonCode;
+  const reason = result.outcome === "ask_model"
+    ? "Head moved since review; exact-head review is required"
+    : result.reason;
+  const judgedBy = result.outcome === "ask_model" ? "exact" : result.judgedBy;
+  return toReviewCoverageSummary({
+    mode: "exact_head",
+    verdict,
+    reasonCode,
+    reason,
+    judgedBy,
+    currentHead,
+    ...(anchor ? { reviewedHead: anchor.fixedThrough ?? anchor.reviewedHead } : {}),
+  });
+}
+
+function collectLocalReviewThreads(
+  linkedThreads: readonly { threadRef: string; instanceId?: string }[] | undefined,
+): ReviewCoverageThreadRef[] {
+  const threads: ReviewCoverageThreadRef[] = [];
+  const seen = new Set<string>();
+  for (const linked of linkedThreads ?? []) {
+    if (linked.instanceId) continue;
+    const parsed = parseThreadUrl(linked.threadRef);
+    if (!parsed?.backend || !parsed.threadId) continue;
+    const key = `${parsed.backend}:${parsed.threadId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    threads.push({ backend: parsed.backend, threadId: parsed.threadId });
+  }
+  return threads;
+}
+
+/**
+ * Evaluates whether a settled independent review covers a PR head using the
+ * same anchor selection and coverage runtime as the Factory board and thread
+ * PR chips. Without an injected coverage evaluator, fails closed to exact-head
+ * verification.
+ */
+export async function resolveFactoryPrReviewCoverage(
+  input: ResolveFactoryPrReviewCoverageInput,
+): Promise<ResolvedFactoryPrReviewCoverage> {
+  const current = input.currentHeadSha?.trim().toLowerCase() || undefined;
+  const baseSha = input.baseSha?.trim().toLowerCase() || undefined;
+
+  const settledReviews: ResolvedFactoryPrReviewCoverage["settledReviews"] = [];
+  const runnableReviews: ThreadReview[] = [];
+  const runnableById = new Map<string, ThreadReview>();
+  let openBlockers = 0;
+  let exactOpenReview: ThreadReview | undefined;
+  let exactHandledReview: ThreadReview | undefined;
+  let newestSettledReview: { sha: string; createdAt: number } | undefined;
+
+  for (const review of input.reviews) {
     // A managed review that could not run never covers a commit, even if dismissed/handled.
     if (review.couldNotRun) continue;
-    const openItems = review.items.filter((item) => item.status === "open").length;
+    runnableReviews.push(review);
+    runnableById.set(review.id, review);
+    // Dismissing a review intentionally leaves individual findings `open` so
+    // reopening restores them; a dismissed review never contributes open blockers.
+    const openItems = review.status === "dismissed"
+      ? 0
+      : review.items.filter((item) => item.status === "open").length;
     const open = Math.max(openFindingCount(review), openItems);
     const headCommit = review.context?.headCommit?.toLowerCase();
     const fixedThrough = review.fixedThroughCommit?.toLowerCase();
@@ -235,41 +377,192 @@ function pickLatestSettledReviewedHead(params: {
     });
     if (current && (headCommit === current || fixedThrough === current)) {
       openBlockers += open;
-      if (open === 0 && review.status === "handled") {
-        coversCurrentHead = true;
-        reviewedHeadSha = current;
+      if (open > 0 && (!exactOpenReview || review.createdAt > exactOpenReview.createdAt)) {
+        exactOpenReview = review;
+      }
+      if (
+        open === 0
+        && review.status === "handled"
+        && (!exactHandledReview || review.createdAt > exactHandledReview.createdAt)
+      ) {
+        exactHandledReview = review;
       }
     }
-    if (!reviewedHeadSha && effectiveSha && open === 0 && review.status === "handled") {
-      reviewedHeadSha = effectiveSha;
+    if (
+      effectiveSha
+      && open === 0
+      && review.status === "handled"
+      && (!newestSettledReview || review.createdAt > newestSettledReview.createdAt)
+    ) {
+      newestSettledReview = { sha: effectiveSha, createdAt: review.createdAt };
     }
   }
 
-  if (params.run?.review.lastReviewedHeadOid) {
-    const runHead = params.run.review.lastReviewedHeadOid.toLowerCase();
-    if (!reviewedHeadSha && params.run.review.settled && params.run.review.openBlockers === 0) {
-      reviewedHeadSha = runHead;
-    }
-    if (current && runHead === current) {
-      openBlockers = Math.max(openBlockers, params.run.review.openBlockers);
-      if (params.run.review.settled && params.run.review.openBlockers === 0) {
-        coversCurrentHead = true;
-        reviewedHeadSha = current;
+  const runReviewedHead = input.run?.review.lastReviewedHeadOid?.toLowerCase();
+  const runOpenBlockers = input.run?.review.openBlockers ?? 0;
+  const runAnchor: ReviewCoverageAnchorDetail | undefined = runReviewedHead
+    ? {
+        reviewId: input.run!.review.lastReviewId ?? `autopilot-review:${input.run!.id}:${runReviewedHead}`,
+        reviewedHead: runReviewedHead,
+        settled: input.run!.review.settled && runOpenBlockers === 0,
+        openFindings: runOpenBlockers,
+        createdAt: input.run!.updatedAt ?? 0,
+        findings: [],
       }
-    }
+    : undefined;
+  if (runOpenBlockers > 0) {
+    openBlockers = Math.max(openBlockers, runOpenBlockers);
   }
 
-  for (const gh of params.githubReviewCommits ?? []) {
+  const boardMatchesHead = Boolean(
+    current
+    && input.boardLocalState?.headOid?.toLowerCase() === current,
+  );
+  if (boardMatchesHead && input.boardLocalState?.managedReview === "open_findings") {
+    openBlockers = Math.max(openBlockers, input.boardLocalState.openReviewFindings ?? 1);
+  }
+
+  const rawLocalAnchor = selectReviewCoverageAnchor(runnableReviews);
+  const newestLocalAnchor = rawLocalAnchor
+    ? (() => {
+        const source = runnableById.get(rawLocalAnchor.reviewId);
+        const openItems = source ? source.items.filter((item) => item.status === "open").length : 0;
+        return openItems > 0 && rawLocalAnchor.openFindings === 0
+          ? { ...rawLocalAnchor, settled: false, openFindings: openItems }
+          : rawLocalAnchor;
+      })()
+    : undefined;
+
+  const exactOpenAnchor = exactOpenReview ? anchorWithOpenItemGuard(exactOpenReview) : undefined;
+  const exactHandledAnchor = exactHandledReview ? anchorWithOpenItemGuard(exactHandledReview) : undefined;
+  let anchor: ReviewCoverageAnchorDetail | undefined;
+  if (exactOpenAnchor) {
+    anchor = exactOpenAnchor;
+  } else if (runAnchor && runAnchor.openFindings > 0) {
+    anchor = runAnchor;
+  } else if (exactHandledAnchor) {
+    anchor = exactHandledAnchor;
+  } else if (newestLocalAnchor && newestLocalAnchor.openFindings > 0) {
+    anchor = newestLocalAnchor;
+    openBlockers = Math.max(openBlockers, newestLocalAnchor.openFindings);
+  } else if (runAnchor && current && runAnchor.reviewedHead === current && runAnchor.settled && runAnchor.openFindings === 0) {
+    anchor = runAnchor;
+  } else {
+    anchor = newestLocalAnchor ?? runAnchor;
+  }
+
+  const evaluatedAnchor = openBlockers > 0 && anchor && anchor.openFindings === 0
+    ? { ...anchor, settled: false, openFindings: openBlockers }
+    : anchor;
+
+  const [owner = "", repo = ""] = input.repository.split("/");
+  const prKey = buildPullRequestStatusKey({
+    provider: "github.com",
+    org: owner,
+    repo,
+    number: input.prNumber,
+  });
+  const threads = collectLocalReviewThreads(input.linkedThreads);
+  const liveReviewRunning = Boolean(
+    input.liveReviewRunning || input.boardLocalState?.managedReview === "running",
+  );
+
+  let coverage: FactoryReviewCoverageSummary | undefined;
+  if (current && !liveReviewRunning) {
+    coverage = input.evaluateReviewCoverage
+      ? await input.evaluateReviewCoverage({
+          prKey,
+          ...(input.projectKey ? { projectKey: input.projectKey } : {}),
+          ...(input.projectDir ? { projectDir: input.projectDir } : {}),
+          currentHead: current,
+          ...(baseSha ? { baseSha } : {}),
+          ...(evaluatedAnchor ? { anchor: evaluatedAnchor } : {}),
+          agentRunning: Boolean(input.agentRunning),
+          threads,
+          ...(input.waitForModel !== undefined ? { waitForModel: input.waitForModel } : {}),
+          ...(input.waitUntil !== undefined ? { waitUntil: input.waitUntil } : {}),
+        }).catch(() => evaluateExactHeadFallback(current, evaluatedAnchor))
+      : evaluateExactHeadFallback(current, evaluatedAnchor);
+    if (openBlockers > 0 && coverage.reasonCode !== "open_findings") {
+      coverage = toReviewCoverageSummary({
+        mode: coverage.mode,
+        verdict: "needs_review",
+        reasonCode: "open_findings",
+        reason: `${openBlockers} ${openBlockers === 1 ? "open review finding" : "open review findings"}`,
+        judgedBy: "exact",
+        currentHead: current,
+        ...(coverage.reviewedHead ? { reviewedHead: coverage.reviewedHead } : {}),
+      });
+    }
+  } else if (current && liveReviewRunning && openBlockers > 0) {
+    coverage = toReviewCoverageSummary({
+      mode: "exact_head",
+      verdict: "needs_review",
+      reasonCode: "open_findings",
+      reason: `${openBlockers} ${openBlockers === 1 ? "open review finding" : "open review findings"}`,
+      judgedBy: "exact",
+      currentHead: current,
+      ...(evaluatedAnchor ? { reviewedHead: evaluatedAnchor.fixedThrough ?? evaluatedAnchor.reviewedHead } : {}),
+    });
+  }
+
+  let coversCurrentHead = !liveReviewRunning && openBlockers === 0 && coverage?.verdict === "covered";
+
+  let githubReviewedHead: string | undefined;
+  let githubApprovesExactHead = false;
+  for (const gh of input.githubApprovals ?? []) {
     if (gh.state?.toUpperCase() !== "APPROVED" || !gh.commitOid) continue;
     const sha = gh.commitOid.toLowerCase();
-    if (!reviewedHeadSha) reviewedHeadSha = sha;
+    if (!githubReviewedHead) githubReviewedHead = sha;
     if (current && sha === current) {
-      coversCurrentHead = true;
-      reviewedHeadSha = current;
+      githubApprovesExactHead = true;
+      githubReviewedHead = current;
     }
   }
+  if (!liveReviewRunning && openBlockers === 0 && githubApprovesExactHead) {
+    coversCurrentHead = true;
+  }
 
-  return { reviewedHeadSha, coversCurrentHead, openBlockers, settledReviews };
+  let boardFallbackReviewedHead: string | undefined;
+  const boardCoverageMatchesHead = !input.boardLocalState?.reviewCoverage?.currentHead
+    || input.boardLocalState.reviewCoverage.currentHead.toLowerCase() === current;
+  if (
+    !liveReviewRunning
+    && !coversCurrentHead
+    && openBlockers === 0
+    && input.reviews.length === 0
+    && !runReviewedHead
+    && boardMatchesHead
+    && input.boardLocalState?.managedReview === "settled"
+    && (input.boardLocalState.openReviewFindings ?? 0) === 0
+    && input.boardLocalState.reviewCoverage?.verdict !== "needs_review"
+    && boardCoverageMatchesHead
+  ) {
+    coversCurrentHead = true;
+    if (input.boardLocalState.reviewCoverage) {
+      coverage = input.boardLocalState.reviewCoverage;
+    }
+    boardFallbackReviewedHead = input.boardLocalState.reviewCoverage?.reviewedHead?.toLowerCase() ?? current;
+  }
+
+  const fallbackReviewedHeadSha = newestSettledReview?.sha
+    ?? (runReviewedHead && input.run!.review.settled && input.run!.review.openBlockers === 0 ? runReviewedHead : undefined)
+    ?? githubReviewedHead
+    ?? boardFallbackReviewedHead;
+  const reviewedHeadSha = anchor?.settled && anchor.openFindings === 0
+    ? (current && (anchor.reviewedHead === current || anchor.fixedThrough === current)
+        ? current
+        : (anchor.fixedThrough ?? anchor.reviewedHead))
+    : fallbackReviewedHeadSha;
+
+  return {
+    reviewedHeadSha,
+    coversCurrentHead,
+    openBlockers,
+    ...(coverage ? { coverage } : {}),
+    ...(anchor ? { coverageAnchorReviewId: anchor.reviewId } : {}),
+    settledReviews,
+  };
 }
 
 function extractAssessmentAnswers(raw: Record<string, unknown>): {
@@ -328,6 +621,7 @@ export function createFactoryAgentToolsHandler(
     project: FactoryProjectOption,
     prNumber: number,
     refresh?: boolean,
+    options?: { includeStaleness?: boolean },
   ): Promise<{
     repository: string;
     projection: FactoryProjectProjection;
@@ -335,7 +629,9 @@ export function createFactoryAgentToolsHandler(
     liveSnapshot?: GithubPrLiveSnapshot;
     headSha?: string;
     baseSha?: string;
-    staleness: FactoryReviewStalenessReport;
+    staleness?: FactoryReviewStalenessReport;
+    reviewCoverage?: FactoryReviewCoverageSummary;
+    coverageAnchorReviewId?: string;
     coversCurrentHead: boolean;
     openBlockers: number;
     linkedThreads: FactoryLinkedThreadSummary[];
@@ -363,31 +659,52 @@ export function createFactoryAgentToolsHandler(
       state: "APPROVED",
       commitOid: approval.commitOid,
     })) ?? [];
+    const liveReviewRunning = pr?.localState?.managedReview === "running"
+      || Boolean(deps.hasLiveReviewForPr?.({ repository, prNumber }));
 
-    const reviewSummary = pickLatestSettledReviewedHead({
+    const reviewSummary = await resolveFactoryPrReviewCoverage({
+      repository,
+      prNumber,
+      projectKey: project.key,
+      projectDir: project.path,
+      currentHeadSha: headSha,
+      baseSha,
       reviews: localReviews,
       run,
-      githubReviewCommits,
-      currentHeadSha: headSha,
+      githubApprovals: githubReviewCommits,
+      linkedThreads,
+      agentRunning: (pr?.localState?.agentRunning ?? false) || liveReviewRunning,
+      liveReviewRunning,
+      boardLocalState: pr?.localState
+        ? {
+            headOid: pr.revision?.headOid?.toLowerCase(),
+            managedReview: pr.localState.managedReview,
+            openReviewFindings: pr.localState.openReviewFindings,
+            reviewCoverage: pr.localState.reviewCoverage,
+          }
+        : undefined,
+      evaluateReviewCoverage: deps.evaluateReviewCoverage,
     });
 
-    const staleness = await analyzeFactoryReviewStaleness(
-      {
-        projectDir: project.path,
-        reviewedHeadSha: reviewSummary.reviewedHeadSha,
-        currentHeadSha: headSha,
-        baseSha,
-      },
-      {
-        ...deps.reviewDiffPorts,
-        ...(deps.readGithubCompare
-          ? {
-              readGithubCompare: ({ reviewedHeadSha, currentHeadSha }) =>
-                deps.readGithubCompare!({ repository, reviewedHeadSha, currentHeadSha }),
-            }
-          : {}),
-      },
-    );
+    const staleness = options?.includeStaleness === false
+      ? undefined
+      : await analyzeFactoryReviewStaleness(
+          {
+            projectDir: project.path,
+            reviewedHeadSha: reviewSummary.reviewedHeadSha,
+            currentHeadSha: headSha,
+            baseSha,
+          },
+          {
+            ...deps.reviewDiffPorts,
+            ...(deps.readGithubCompare
+              ? {
+                  readGithubCompare: ({ reviewedHeadSha, currentHeadSha }) =>
+                    deps.readGithubCompare!({ repository, reviewedHeadSha, currentHeadSha }),
+                }
+              : {}),
+          },
+        );
 
     const changedFilePaths: string[] = liveSnapshot?.changedFiles?.length
       ? liveSnapshot.changedFiles
@@ -405,6 +722,8 @@ export function createFactoryAgentToolsHandler(
       headSha,
       baseSha,
       staleness,
+      ...(reviewSummary.coverage ? { reviewCoverage: reviewSummary.coverage } : {}),
+      ...(reviewSummary.coverageAnchorReviewId ? { coverageAnchorReviewId: reviewSummary.coverageAnchorReviewId } : {}),
       coversCurrentHead: reviewSummary.coversCurrentHead,
       openBlockers: reviewSummary.openBlockers,
       linkedThreads,
@@ -416,7 +735,7 @@ export function createFactoryAgentToolsHandler(
     };
   }
 
-  async function handleReadState(args: ReadFactoryStateToolArgs): Promise<PwrAgentFactoryResponse> {
+  async function handleReadState(args: ReadFactoryStateToolArgs, now = Date.now()): Promise<PwrAgentFactoryResponse> {
     const projects = await deps.listProjects();
     const focusEntry = deps.readFocus();
     const focus = focusEntry?.focus;
@@ -427,6 +746,7 @@ export function createFactoryAgentToolsHandler(
       label: project.label,
       repository: projectRepoSlug(project),
       path: project.path,
+      tracked: project.tracked ?? !project.requiresRegistration,
     }));
 
     if (!active || !active.origin) {
@@ -457,6 +777,9 @@ export function createFactoryAgentToolsHandler(
     for (const run of runs) {
       if (run.prNumber !== undefined && !runByPr.has(run.prNumber)) runByPr.set(run.prNumber, run);
     }
+    const waitingOnPrs = findFactoryBotUpdatesWaitingOnHumanPrs(
+      projection.pullRequests.map((pr) => factoryUpdateOverlapInput(pr, runByPr.get(pr.number))),
+    );
 
     const lanes: Record<string, Array<Record<string, unknown>>> = {
       "Needs you": [],
@@ -464,10 +787,21 @@ export function createFactoryAgentToolsHandler(
       "Waiting": [],
       "Intake": [],
     };
+    const queueReadyToLand: Array<Record<string, unknown>> = [];
+    const queueNeedsYou: Array<{
+      number: number; title: string; url: string; draft: boolean; headSha?: string; tag: string; reason: string;
+      priority: number; updatedAt: number; isBot: boolean; hasOwningThread: boolean;
+    }> = [];
+    let queueBackgroundCount = 0;
+    let queueCantUndoCount = 0;
+    let queueBlockedCount = 0;
+    let queueNeedsReviewCount = 0;
+    let queueDraftReadyCount = 0;
+
     for (const pr of projection.pullRequests.slice(0, limit)) {
       const lane = laneForPr(pr);
       const run = runByPr.get(pr.number);
-      lanes[lane]!.push({
+      const prSummary = {
         number: pr.number,
         title: pr.title,
         url: pr.url,
@@ -477,12 +811,136 @@ export function createFactoryAgentToolsHandler(
         checks: pr.activity?.checks,
         review: pr.activity?.review,
         managedReview: pr.localState?.managedReview,
+        ...(pr.localState?.reviewCoverage ? { reviewCoverage: pr.localState.reviewCoverage } : {}),
         openReviewFindings: pr.localState?.openReviewFindings,
         agentRunning: pr.localState?.agentRunning ?? false,
         linkedThreads: pr.localState?.threads ?? [],
         conditionalMergeStatus: run?.conditionalMergeGate?.status,
+      };
+      lanes[lane]!.push(prSummary);
+
+      const headOid = pr.revision?.headOid ?? run?.headOid;
+      const checks: FactoryQueueInput["checks"] = pr.activity?.checks ?? "absent";
+      const mergeableState = factoryMergeability(pr);
+      const threads = pr.localState?.threads ?? [];
+      const ownerOffline = threads.length > 0 && threads.every((t) => t.instanceId && t.peerStatus && t.peerStatus !== "connected");
+      const observedFiles = pr.activity?.changedFiles ?? factoryRunFilesAtHead(run, pr.revision?.headOid);
+      const filesTruncated = Boolean(pr.activity?.changedFilesTruncated);
+      const filesObserved = observedFiles !== undefined && !filesTruncated;
+      const changedFiles = observedFiles ?? [];
+      const alwaysHumanPatterns = policy.seats.alwaysHuman ?? [];
+      const blast = summarizeFactoryBlastRadius({
+        changedFiles,
+        additions: pr.activity?.size?.additions,
+        deletions: pr.activity?.size?.deletions,
+        alwaysHumanMatches: matchAlwaysHumanPaths(changedFiles, policy),
+        alwaysHumanPatterns,
       });
+      const rollback = classifyFactoryRollback({ changedFiles, inventoryKind: pr.activity?.rollbackKind });
+      const openFindings = Math.max(
+        pr.localState?.managedReview === "open_findings" ? 1 : 0,
+        pr.localState?.openReviewFindings ?? 0, run?.review.openBlockers ?? 0,
+      );
+      const runningTurn = Boolean(
+        threads.some((t) => t.running)
+        || (pr.localState?.agentRunning && pr.localState.managedReview !== "running")
+        || run?.linkedThread?.running || run?.status === "active",
+      );
+      const managedReviewRunning = pr.localState?.managedReview === "running";
+      const awaitingSpec = Boolean(run?.spec.required && !run.spec.approved && run.stage === "spec");
+      const awaitingCommit = Boolean(run?.seats && !run.seats.satisfied && run.headOid === run.seats.commitOid);
+      const awaitingApproval = awaitingSpec || awaitingCommit;
+      const queueEvicted = pr.localState?.mergeQueueState === "unmergeable" || pr.localState?.mergeQueueState === "removed";
+      const inMergeQueue = pr.localState?.mergeQueueState === "queued"
+        || pr.localState?.mergeQueueState === "group_checks_running"
+        || pr.localState?.mergeQueueState === "merging"
+        || Boolean(run?.queuedInMergeQueue);
+      const postMergeFailure = Boolean(run?.postMerge?.revertCommitOid);
+      let decision: FactoryQueueDecision;
+      if (inMergeQueue) {
+        decision = { bucket: "background", priority: 4, reasonLabel: "in merge queue" };
+      } else if (!pr.firstParty) {
+        decision = { bucket: "background", priority: 4, reasonLabel: "external PR" };
+      } else {
+        decision = classifyFactoryQueueBucket({
+          lifecycle: pr.lifecycle,
+          draft: pr.draft,
+          headOid,
+          checksHeadOid: headOid && checks !== "absent" ? headOid : undefined,
+          checks,
+          mergeableState,
+          reviewCoverage: pr.localState?.reviewCoverage,
+          openFindings,
+          runningTurn,
+          managedReviewRunning,
+          ownerOffline,
+          alwaysHumanMatches: blast.alwaysHumanMatches,
+          rollbackKind: rollback.kind,
+          filesObserved,
+          changedFiles,
+          changedLines: pr.activity?.size && pr.activity.size.additions + pr.activity.size.deletions,
+          reviewDecision: pr.activity?.review,
+          riskRouting: policy.riskRouting,
+          requireExactHeadReview: policy.review.coverage === "exact_head",
+          hasRecentAgentCompletion: hasRecentFactoryCompletion(threads, factoryAgentRunActivity(run), now),
+          awaitingApproval,
+          postMergeFailure,
+          queueEvicted,
+          waitingOnPr: waitingOnPrs.get(pr.number),
+        });
+        if (filesTruncated && decision.bucket === "needs_you" && decision.reasonLabel === "files not inspected") {
+          decision = { bucket: "needs_you", priority: 0, reasonKind: "cant_undo", reasonLabel: "large diff (>100 files)" };
+        }
+      }
+
+      if (decision.bucket === "ready_to_land") {
+        queueReadyToLand.push({
+          number: pr.number,
+          title: pr.title,
+          url: pr.url,
+          headSha: headOid,
+          tag: "ready",
+          readyReason: decision.readyReason,
+          reason: decision.reasonLabel,
+        });
+      } else if (decision.bucket === "needs_you") {
+        const tag = pr.draft && decision.reasonKind === "needs_review"
+          ? "draft_ready"
+          : (decision.reasonKind ?? "needs_review");
+        if (tag === "cant_undo") queueCantUndoCount += 1;
+        else if (tag === "blocked") queueBlockedCount += 1;
+        else if (tag === "draft_ready") queueDraftReadyCount += 1;
+        else queueNeedsReviewCount += 1;
+        queueNeedsYou.push({
+          priority: decision.priority,
+          updatedAt: Math.max(pr.activity?.updatedAt ?? 0, factoryAgentRunActivity(run) ?? 0, ...threads.map((thread) => thread.updatedAt ?? 0)),
+          isBot: isFactoryBotAuthor(pr.activity?.author, pr.activity?.isBot), hasOwningThread: Boolean(threads.length || factoryRunHasThread(run)),
+          number: pr.number,
+          title: pr.title,
+          url: pr.url,
+          draft: pr.draft,
+          headSha: headOid,
+          tag,
+          reason: decision.reasonLabel,
+        });
+      } else {
+        queueBackgroundCount += 1;
+      }
     }
+
+    const queue = {
+      readyToLand: queueReadyToLand,
+      needsYou: queueNeedsYou.sort(compareFactoryNeedsPriority),
+      backgroundCount: queueBackgroundCount,
+      summary: {
+        readyCount: queueReadyToLand.length,
+        cantUndoCount: queueCantUndoCount,
+        blockedCount: queueBlockedCount,
+        needsReviewCount: queueNeedsReviewCount,
+        draftReadyCount: queueDraftReadyCount,
+        backgroundCount: queueBackgroundCount,
+      },
+    };
 
     const openTodos = todos.filter((t) => t.status === "open");
     const decisionTodos = args.includeTodos === false
@@ -523,6 +981,7 @@ export function createFactoryAgentToolsHandler(
         },
         pullRequestCount: projection.pullRequests.length,
         truncated: projection.truncated,
+        queue,
         lanes,
         ...(decisionTodos !== undefined ? { todos: decisionTodos } : {}),
         ...(backlogTodos !== undefined ? { backlog: backlogTodos } : {}),
@@ -596,6 +1055,7 @@ export function createFactoryAgentToolsHandler(
           settledReviews: built.settledReviews,
         },
         reviewStaleness: staleness,
+        ...(built.reviewCoverage ? { reviewCoverage: built.reviewCoverage } : {}),
         linkedThreads: built.linkedThreads,
         autopilotRun: built.run
           ? {
@@ -611,6 +1071,9 @@ export function createFactoryAgentToolsHandler(
   }
 
   async function handleFocusItem(args: FocusFactoryItemToolArgs): Promise<PwrAgentFactoryResponse> {
+    if (args.todoId !== undefined) {
+      return { ok: false, error: { code: "ui_not_available", message: FACTORY_TODO_FOCUS_UNAVAILABLE } };
+    }
     const response = await deps.sendUiCommand({ kind: "focus_item", args });
     if (!response) {
       return {
@@ -621,7 +1084,18 @@ export function createFactoryAgentToolsHandler(
         },
       };
     }
-    return response;
+    if (!response.ok) return response;
+    // The renderer acknowledged its drawer. A window switch or a second command
+    // can change what read_operator_focus serves before this receipt reaches Voice.
+    const focus = deps.readFocus()?.focus;
+    const current = focus?.factory;
+    const reported = response.data.focus.factory;
+    if (focus?.view !== "factory" || !current || !reported || current.mode !== reported.mode
+      || current.projectKey !== reported.projectKey || current.repository !== reported.repository
+      || current.focusedPr?.number !== reported.focusedPr?.number || current.focusedTodoId !== reported.focusedTodoId) {
+      return { ok: false, error: { code: "focus_mismatch", message: "The requested Factory selection is not the current operator focus. Read operator focus again." } };
+    }
+    return { ok: true, data: { ...response.data, focus } };
   }
 
   async function handleAssessPr(
@@ -683,13 +1157,24 @@ export function createFactoryAgentToolsHandler(
         observation: `CI rollup=${built.pr?.activity?.checks ?? selected?.evidence.ci ?? "unknown"} (passed=${passed}, failed=${failed}, pending=${pending}).`,
       });
     }
-    for (const review of built.settledReviews.slice(0, 8)) {
-      if (review.headCommit !== built.headSha && review.fixedThroughCommit !== built.headSha) continue;
+    let reviewEvidenceCount = 0;
+    for (const review of built.settledReviews) {
+      if (reviewEvidenceCount >= 8) break;
+      const exactMatch = review.headCommit === built.headSha || review.fixedThroughCommit === built.headSha;
+      const substantialMatch =
+        built.reviewCoverage?.verdict === "covered"
+        && built.coverageAnchorReviewId === review.id
+        && review.status === "handled"
+        && review.openFindings === 0;
+      if (!exactMatch && !substantialMatch) continue;
+      reviewEvidenceCount += 1;
       evidenceItems.push({
         kind: "review",
         headSha: built.headSha,
         reference: `review:${review.id}`,
-        observation: `Independent review status=${review.status}, openFindings=${review.openFindings}.`,
+        observation: substantialMatch && !exactMatch
+          ? `Independent review status=${review.status}, openFindings=${review.openFindings}, coverage=${built.reviewCoverage!.verdict} (${built.reviewCoverage!.reasonCode}: ${built.reviewCoverage!.reason}).`
+          : `Independent review status=${review.status}, openFindings=${review.openFindings}.`,
       });
     }
     for (const artifact of (built.run?.verification?.artifacts ?? []).slice(0, 8)) {
@@ -702,12 +1187,15 @@ export function createFactoryAgentToolsHandler(
       });
     }
 
+    const coverageSummaryNote = built.reviewCoverage
+      ? ` Review coverage: ${built.reviewCoverage.verdict} (${built.reviewCoverage.mode}, ${built.reviewCoverage.reasonCode}: ${built.reviewCoverage.reason}).`
+      : "";
     const packet = {
       pullRequest: prUrl,
       headSha: built.headSha,
       baseSha: built.baseSha,
       outcome: (args.outcome ?? built.pr?.title ?? built.run?.title ?? `Pull request #${prNumber}`).slice(0, 4096),
-      change: `Changed files (${changedFilePaths.length}): ${changedFilePaths.slice(0, 40).join(", ") || "none listed"}. Review staleness: ${built.staleness.summary}`.slice(0, 4096),
+      change: `Changed files (${changedFilePaths.length}): ${changedFilePaths.slice(0, 40).join(", ") || "none listed"}. Review staleness: ${built.staleness?.summary ?? "not computed"}${coverageSummaryNote}`.slice(0, 4096),
       evidence: evidenceItems.slice(0, MAX_EVIDENCE_ITEMS),
     };
     const problem = factoryEvidenceProblem(packet);
@@ -774,6 +1262,7 @@ export function createFactoryAgentToolsHandler(
         seats,
         alwaysHumanMatches: built.alwaysHumanMatches,
         reviewStaleness: built.staleness,
+        ...(built.reviewCoverage ? { reviewCoverage: built.reviewCoverage } : {}),
       },
     };
   }
@@ -866,8 +1355,9 @@ export function createFactoryAgentToolsHandler(
       return { ok: false, error: { code: focusCheck.code, message: focusCheck.reason } };
     }
 
-    // Read fresh owner & forge evidence before merging.
-    const built = await buildPrEvidencePayload(project, args.prNumber, true);
+    // Read fresh owner & forge evidence before merging; merge gating relies on
+    // reviewCoverage rather than staleness diff reports, so skip redundant Git/Compare work.
+    const built = await buildPrEvidencePayload(project, args.prNumber, true, { includeStaleness: false });
     const prUrl = built.pr?.url ?? `https://github.com/${built.repository}/pull/${args.prNumber}`;
     const owningThread = built.linkedThreads[0] ? parseThreadUrl(built.linkedThreads[0].threadRef) : undefined;
     const guards = await deps.readGuards({
@@ -1081,7 +1571,7 @@ export function createFactoryAgentToolsHandler(
     try {
       switch (request.operation) {
         case "read_factory_state":
-          return await handleReadState(request.args);
+          return await handleReadState(request.args, request.context.now);
         case "read_factory_pr_evidence":
           return await handleReadPrEvidence(request.args);
         case "focus_factory_item":

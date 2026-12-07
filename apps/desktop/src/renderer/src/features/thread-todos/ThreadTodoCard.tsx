@@ -40,7 +40,6 @@ import {
   mergeQueueNoun,
 } from "@pwragent/shared/pr-merge-queue";
 import {
-  THREAD_TODO_MERGE_METHODS,
   resolveThreadTodoMergeMethod,
   THREAD_TODO_MERGE_METHOD_LABELS,
   resolveThreadTodoModelSettings,
@@ -816,12 +815,20 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     ? mergePullRequest.mergeQueue
     : undefined;
   const mergeHeld = blockingMergeHolds.length > 0;
+  const mergeConfirmationUnavailable = mergeHeld || mergePullRequest?.viewerCanMerge === false;
+  useEffect(() => {
+    if (mergeConfirmationUnavailable) setConfirmingMerge(undefined);
+  }, [mergeConfirmationUnavailable]);
+  const activeMergeConfirmation = mergeConfirmationUnavailable ? undefined : confirmingMerge;
   const titleId = `thread-todo-title-${todo.id}`;
   const prompt = action?.type === "start_thread" || action?.type === "send_message" ? action.prompt : undefined;
   const hasFacts = action?.type === "merge_pull_request" || action?.type === "add_forge_hands_off_rule";
   const runningLabel = ciTitle ? "Approving…"
     : sendingMessage ? "Sending…"
-    : action?.type === "merge_pull_request" ? mergeQueue ? "Adding to queue…" : "Merging…"
+    : action?.type === "merge_pull_request"
+      ? mergeQueue
+        ? mergeQueue.kind === "merge_train" ? "Adding to merge train…" : "Adding to queue…"
+        : "Merging…"
     : action?.type === "add_forge_hands_off_rule" ? "Adding rule…"
     : "Starting…";
   const progress = threadTodoItemProgress(todo);
@@ -1096,11 +1103,21 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           </>
         );
       case "merge_pull_request": {
+        if (mergePullRequest?.viewerCanMerge === false) {
+          return (
+            <>
+              {done}
+              <span role="status" className="thread-todo-card__hint">
+                No merge permission on this repository
+              </span>
+            </>
+          );
+        }
         // An owner that cannot answer still refuses a held merge itself.
         if (mergeHeld || (!mergeHolds.ready && !mergeHolds.error)) return <span role="status" className="thread-todo-card__hint">{mergeHeld
           ? `Merge waits for ${blockingMergeHolds.flatMap((dependency) => dependency.conditions.map(conditionName)).join("; ")}`
           : "Checking what merging waits for…"}</span>;
-        if (confirmingMerge) {
+        if (activeMergeConfirmation) {
           return (
             <>
               <button
@@ -1116,7 +1133,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                 className="button button--primary thread-todo-card__button"
                 aria-describedby={confirmTextId}
                 onClick={() => {
-                  const confirmation = confirmingMerge;
+                  const confirmation = activeMergeConfirmation;
                   setConfirmingMerge(undefined);
                   // The confirmation text already says how many steps are
                   // open, so this one click is the override too.
@@ -1128,14 +1145,16 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                 }}
               >
                 {mergeQueue ? <MergeQueueIcon size={12} /> : <MergeIcon size={12} />}
-                {mergeQueue ? "Add to queue" : THREAD_TODO_MERGE_METHOD_LABELS[confirmingMerge.method].verb}
+                {mergeQueue
+                  ? mergeQueue.kind === "merge_train" ? "Add to merge train" : "Add to queue"
+                  : THREAD_TODO_MERGE_METHOD_LABELS[activeMergeConfirmation.method].verb}
               </button>
             </>
           );
         }
         // The live PR knows which methods its repository allows; a pick it
         // refuses gives way to the first one it takes, as main's does.
-        const offered = mergePullRequest ? pullRequestMergeMethods(mergePullRequest) : THREAD_TODO_MERGE_METHODS;
+        const offered = pullRequestMergeMethods(mergePullRequest ?? { url: action.pullRequest });
         const resolved = resolveThreadTodoMergeMethod(todo, props.mergeMethods);
         const method = offered.includes(resolved) ? resolved : offered[0] ?? resolved;
         if (mergeQueue) {
@@ -1482,12 +1501,12 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         <p id={confirmTextId} className="thread-todo-card__confirm">
           {confirmCiApprovalText(confirmingApproval, todo.federationTarget !== undefined)}
         </p>
-      ) : confirmingMerge && action?.type === "merge_pull_request" ? (
+      ) : activeMergeConfirmation && action?.type === "merge_pull_request" ? (
         <p id={confirmTextId} className="thread-todo-card__confirm">
           {openSteps > 0 ? `${openStepsText} ` : ""}
           {mergeQueue
             ? confirmQueueText(action.pullRequest, mergeQueue.kind, mergePullRequest?.baseRefName, todo.targetProject?.label)
-            : confirmMergeText(action.pullRequest, confirmingMerge.method, todo.targetProject?.label)}
+            : confirmMergeText(action.pullRequest, activeMergeConfirmation.method, todo.targetProject?.label)}
         </p>
       ) : null}
       {stepsConfirmation ? (

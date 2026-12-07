@@ -78,7 +78,9 @@ says when to read this document. Relative links were updated for this location.
     is a swap too. While the pointer is on any of its triggers the card
     stays put; it moves only once the pointer rests on one. The host waits on
     its own timer, because the tooltip's delay re-anchors a visible card at
-    once. A card that falls back over the rows does not bridge. Its buttons
+    once. A trigger with its own tooltip, as each lens tab has
+    (`useLensTabCard`), can wait with the tooltip's delay: no other trigger's
+    card is in it. A card that falls back over the rows does not bridge. Its buttons
     stay out of the Tab order and the chip's description; the chip keeps
     Delete and its menu for the keyboard. The card stops React propagation
     of presses, since its portal sits in the row's React tree.

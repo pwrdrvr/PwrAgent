@@ -1,7 +1,9 @@
+import { readEvacuationUi, resetEvacuationUi } from "../../federation/evacuation-ui-store";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import type {
   NavigationAttentionScope,
+  NavigationQueryPage,
   NavigationQueryRequest,
   NavigationReactionFacet,
   NavigationReactionFilter,
@@ -47,6 +49,9 @@ import type {
 import { HOVER_TRANSITION_GRACE_MS } from "../../../lib/useHoverTransitionGrace";
 import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import { HOVER_CARD_SWAP_REST_MS } from "../../../lib/hover-card-bridge";
+import { LENS_CARD_HOVER_DELAY_MS } from "../LensCard";
+import { RendererUpdateEvent, snapshotRendererUpdates } from "../../../lib/renderer-update-diagnostics";
+import { DRAFT_REACTIONS_RESOURCE_PREFIX, PINNED_GROUP_RESOURCE_ID } from "../../../lib/navigation-window-demand";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 import { TOP_DOCK_CLASS, TOP_DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
@@ -1064,7 +1069,7 @@ describe("Sidebar", () => {
     expect(onCreateThread).toHaveBeenCalledTimes(1);
   });
 
-  it("describes each thread lens with a custom tooltip and preserves selection", async () => {
+  it("opens each thread lens's card under the switch and preserves selection", async () => {
     stubMacPlatform();
     const onBrowseModeChange = vi.fn();
 
@@ -1088,22 +1093,36 @@ describe("Sidebar", () => {
     const updatedTab = screen.getByRole("tab", { name: "Updated" });
     expect(updatedTab).toHaveAttribute("aria-keyshortcuts", "Meta+Alt+3");
     fireEvent.mouseEnter(updatedTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Updated — all threads, most recently updated first  (⌥⌘3)"
-    );
-    fireEvent.mouseLeave(updatedTab);
+    // The same card as Attention's: the name, what the lens lists, and the
+    // way to it. No line of text over the pickers.
+    const updatedCard = await screen.findByRole("tooltip");
+    expect(updatedCard).toHaveClass("attention-card", "lens-card");
+    expect(updatedCard.querySelector(".attention-card__eyebrow")).toHaveTextContent("Updated");
+    expect(updatedCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, most recently updated first");
+    expect(updatedTab).toHaveAttribute("aria-describedby", updatedCard.id);
+    fireEvent.click(within(updatedCard).getByRole("button", { name: "Show Updated (⌥⌘3)" }));
+    expect(onBrowseModeChange).toHaveBeenLastCalledWith("inbox");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
 
     const createdTab = screen.getByRole("tab", { name: "Created" });
     fireEvent.focus(createdTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Created — all threads, newest created first  (⌥⌘4)"
-    );
+    const createdCard = await screen.findByRole("tooltip");
+    expect(createdCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, newest created first");
+    expect(createdCard.querySelector(".attention-card__footer")).toHaveTextContent("Show Created (⌥⌘4)");
 
-    // Selecting a lens still works and the tooltip dismisses on click.
+    // Selecting a lens still works and the card dismisses on click.
     fireEvent.click(createdTab);
     expect(onBrowseModeChange).toHaveBeenCalledWith("recents");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    // Directories has the card with its description and no Emoji section.
+    fireEvent.focus(screen.getByRole("tab", { name: "Directories" }));
+    const directoriesCard = await screen.findByRole("tooltip");
+    expect(directoriesCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("Threads grouped by linked Git directory");
+    expect(within(directoriesCard).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
   });
 
   it("disables the thread lenses, but keeps them explainable, when there are no threads", async () => {
@@ -1141,15 +1160,17 @@ describe("Sidebar", () => {
     expect(directoriesTab).not.toHaveAttribute("aria-disabled");
     expect(directoriesTab).toHaveAttribute("aria-selected", "true");
 
+    // Each card keeps its description and says why the lens is off, where
+    // its way to the lens would be.
     const updatedTab = within(tablist).getByRole("tab", { name: "Updated" });
     fireEvent.focus(updatedTab);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Updated — all threads, most recently updated first  (Ctrl+Alt+3)\nNo threads yet"
-    );
+    const updatedCard = await screen.findByRole("tooltip");
+    expect(updatedCard.querySelector(".attention-card__caption"))
+      .toHaveTextContent("All threads, most recently updated first");
+    expect(updatedCard.querySelector(".attention-card__footer")).toHaveTextContent("No threads yet");
+    expect(within(updatedCard).queryByRole("button")).toBeNull();
     fireEvent.blur(updatedTab);
 
-    // Attention hovers a card, not a line of text, so it carries the reason
-    // as the card's footer.
     const attentionTab = within(tablist).getByRole("tab", { name: /^Attention/ });
     fireEvent.focus(attentionTab);
     expect((await screen.findByRole("tooltip")).querySelector(".attention-card__footer"))
@@ -4198,7 +4219,7 @@ describe("Sidebar", () => {
     );
 
     const summary = screen.getByRole("button", {
-      name: /^grok-build, not configured on this instance/,
+      name: /^grok-build, 1, not configured on this instance/,
     });
     expect(summary).toHaveClass("directory-row__summary--unconfigured");
     expect(screen.queryByRole("button", {
@@ -4453,6 +4474,66 @@ describe("Sidebar", () => {
     );
   });
 
+  // WCAG 2.5.3 (Label in Name), checked as axe's `label-content-name-mismatch`
+  // checks it: the header's text nodes joined with nothing between them, split
+  // into words, must appear in its name in order (punctuation is not a word).
+  // The header once read "PwrAgentPaused211" to axe against the name
+  // "PwrAgent, forge activity paused, 2 active threads on this machine, ...".
+  it.each([
+    { paused: false, busy: false },
+    { paused: true, busy: false },
+    { paused: false, busy: true },
+    { paused: true, busy: true },
+  ])("names a directory header with its visible text first (%o)", ({ paused, busy }) => {
+    const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").split(" ").filter(Boolean);
+    const thread = (id: string, extra: Partial<NavigationThreadSummary>): NavigationThreadSummary => ({
+      ...sharedThread, id, title: id, inbox: { inInbox: false }, threadStatus: "idle", ...extra,
+    });
+    const threads = busy
+      ? [
+        thread("local-a", { threadStatus: "active" }),
+        thread("local-b", { threadStatus: "active" }),
+        thread("peer", { threadStatus: "active", federation: { instanceLabel: "Studio", ref: {
+          backend: "codex", threadId: "peer", target: { scope: "remote", instanceId: "peer-1" },
+        } } }),
+        thread("unread", { inbox: { inInbox: true, reason: "updated-since-seen", lastSeenUpdatedAt: sharedThread.updatedAt - 1 } }),
+      ]
+      : [thread("quiet", {})];
+    const directory: NavigationDirectorySummary = {
+      ...directories[0]!,
+      threadKeys: threads.map(threadSummaryIdentityKey),
+      ...(paused ? { forgeAutomation: { ...DEFAULT_PROJECT_FORGE_AUTOMATION, paused: true, pausedAt: 1_000 } } : {}),
+    };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="directories"
+        directories={[directory]}
+        inboxThreads={threads}
+        loading={false}
+        creatingThread={undefined}
+        selectedItemKey={undefined}
+        threads={threads}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+      />,
+    );
+    const header = document.querySelector<HTMLElement>(".directory-row__summary")!;
+    // The cases draw what they claim to, or the oracle checks nothing.
+    expect(header.querySelector(".directory-row__paused") !== null).toBe(paused);
+    expect(header.querySelectorAll(".signal-count")).toHaveLength(busy ? 3 : 0);
+
+    const walker = document.createTreeWalker(header, NodeFilter.SHOW_TEXT);
+    let shown = "";
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) shown += node.nodeValue ?? "";
+    const label = header.getAttribute("aria-label") ?? "";
+    expect(words(label).slice(0, words(shown).length), label).toEqual(words(shown));
+    // A count-free project keeps its bare name, which specs anchor on.
+    if (!paused && !busy) expect(label).toBe(directories[0]!.label);
+  });
+
   it.each([false, true])("matches directory local/remote scanners to Attention (local activity: %s)", async (localActive) => {
     const remote: NavigationThreadSummary = { ...sharedThread, id: "remote", title: "Remote work", threadStatus: "active",
       inbox: { inInbox: false }, federation: { instanceLabel: "Studio", ref: {
@@ -4598,7 +4679,7 @@ describe("Sidebar", () => {
         })).toBeInTheDocument();
         if (browseMode === "directories") {
           fireEvent.click(screen.getByRole("button", {
-            name: "PwrAgent, 1 thread to review",
+            name: "PwrAgent, 1, 1 thread to review",
           }));
         }
         const row = threadCard(screen.getByRole("button", { name: thread.title }));
@@ -5269,6 +5350,9 @@ describe("Sidebar", () => {
         );
         const tab = screen.getByRole("tab", { name: /^Attention,/ });
         fireEvent.mouseEnter(tab);
+        // The first card waits out the lens cards' open delay.
+        expect(screen.queryByRole("tooltip")).toBeNull();
+        act(() => vi.advanceTimersByTime(LENS_CARD_HOVER_DELAY_MS));
         const card = screen.getByRole("tooltip");
         // The gap under the tab is part of the card, so the pointer never
         // crosses the project index or thread rows (both card triggers) on
@@ -5324,7 +5408,7 @@ describe("Sidebar", () => {
       expect(within(browseSection).getByText(unreadThread.title)).toBeInTheDocument();
       expect(within(browseSection).queryByText(activeThread.title)).toBeNull();
 
-      fireEvent.mouseEnter(tab);
+      fireEvent.focus(tab);
       const card = screen.getByRole("tooltip");
       expect(within(card).getByRole("button", { name: /To review/ })).toHaveAttribute("aria-current", "true");
       expect(within(card).getByRole("button", { name: /In progress/ })).not.toHaveAttribute("aria-current");
@@ -5396,7 +5480,7 @@ describe("Sidebar", () => {
       const tab = screen.getByRole("tab", {
         name: "Attention, 1 active thread, 1 thread to review",
       });
-      fireEvent.mouseEnter(tab);
+      fireEvent.focus(tab);
       const emptyCard = screen.getByRole("tooltip");
       expect(within(emptyCard).queryByText("Approval needed")).toBeNull();
       expect(within(emptyCard).queryByText("Input needed")).toBeNull();
@@ -5689,29 +5773,56 @@ describe("Sidebar", () => {
       inbox: { inInbox: false }, reactions: ["🔥"] };
     const plain = { ...updatedSinceSeenThread, id: "thread-plain", title: "Plain thread" };
     const tagged = [eyes, fire, plain];
+    type FilterLens = "attention" | "drafts" | "inbox" | "recents";
     // An owner that predates the filter ignores `reactions` and answers with
-    // the whole queue and no counts, which is what the fixture does.
-    const lensRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
-      query: { kind: "lens", lens: "attention" } };
-    const indexRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
-      query: { kind: "directory-index" } };
-    const renderFiltered = (props: {
-      browseMode?: "attention" | "inbox";
+    // the whole lens and no counts, which is what the fixture does.
+    type FilteredProps = {
+      browseMode?: FilterLens | "directories";
       threads?: NavigationThreadSummary[];
       filter?: NavigationReactionFilter;
-      onChange?: (filter: NavigationReactionFilter | undefined) => void;
+      onChange?: (lens: FilterLens, filter: NavigationReactionFilter | undefined) => void;
       onAttentionScopeChange?: (scope: NavigationAttentionScope | undefined) => void;
       attentionReactionFacets?: NavigationReactionFacet[];
+      lensReactionFacets?: NavigationReactionFacet[];
       truncatedIds?: string[];
-    }) => {
+      /** Threads holding an unsent draft: read as Drafts' rows, on its lens or off it. */
+      draftIds?: string[];
+    };
+    // Every call reads fresh pages, as each owner read does.
+    const filteredSidebar = (props: FilteredProps) => {
+      const browseMode = props.browseMode ?? "attention";
       const threads = props.threads ?? tagged;
       const population = { directories, threads };
-      const page = (query: NavigationQueryRequest) => navigationQueryFixture(query, population);
-      return render(
+      const resources = new Map<string, NavigationWindowResource>();
+      const add = (id: string, query: NavigationQueryRequest["query"], extra: Partial<NavigationQueryPage> = {}) => {
+        const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query };
+        const page = navigationQueryFixture(request, population);
+        resources.set(id, { id, loading: false, state: { ...createNavigationPageState(request), stale: false, page: {
+          ...page, ...extra,
+          entries: page.entries.map((entry) => props.truncatedIds?.includes(entry.row.ref.threadId)
+            ? { ...entry, row: { ...entry.row, reactionsTruncated: true } } : entry),
+        } } });
+      };
+      add("directory-index", { kind: "directory-index" }, {
+        ...(props.attentionReactionFacets ? { attentionReactionFacets: props.attentionReactionFacets } : {}),
+        ...(props.lensReactionFacets ? { lensReactionFacets: props.lensReactionFacets } : {}),
+      });
+      if (browseMode === "attention") add("lens", { kind: "lens", lens: "attention" });
+      if (browseMode === "inbox" || browseMode === "recents") {
+        add(PINNED_GROUP_RESOURCE_ID, { kind: "lens", lens: browseMode, roots: "pinned" });
+        add("lens", { kind: "lens", lens: browseMode, roots: "unpinned" });
+      }
+      const draftIds = props.draftIds ?? [];
+      if (draftIds.length) {
+        add(browseMode === "drafts" ? "drafts:0" : `${DRAFT_REACTIONS_RESOURCE_PREFIX}0`, { kind: "exact",
+          identities: draftIds.map((threadId) => ({ backend: "codex" as const, threadId })), includeAncestry: true, settled: "exclude" });
+      }
+      return (
         <Sidebar
           backends={backends}
-          browseMode={props.browseMode ?? "attention"}
+          browseMode={browseMode}
           directories={directories}
+          draftThreadKeys={Object.fromEntries(draftIds.map((id) => [`codex:${id}`, true]))}
           inboxThreads={threads}
           loading={false}
           creatingThread={undefined}
@@ -5724,36 +5835,33 @@ describe("Sidebar", () => {
           onCreateThread={async () => undefined}
           onOpenLaunchpad={async () => undefined}
           onSelectThread={() => undefined}
-          pagedNavigation={{ presentationReady: true, resources: new Map([
-            ["directory-index", { id: "directory-index", loading: false,
-              state: { ...createNavigationPageState(indexRequest), page: { ...page(indexRequest),
-                ...(props.attentionReactionFacets ? { attentionReactionFacets: props.attentionReactionFacets } : {}) },
-              stale: false } }],
-            ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest),
-              page: (() => {
-                const lensPage = page(lensRequest);
-                return { ...lensPage, entries: lensPage.entries.map((entry) => props.truncatedIds?.includes(entry.row.ref.threadId)
-                  ? { ...entry, row: { ...entry.row, reactionsTruncated: true } } : entry) };
-              })(),
-              stale: false } }],
-          ]), directories: [], selectedDirectoryKeys: undefined, connected: true,
+          pagedNavigation={{ presentationReady: true, resources, directories: [], selectedDirectoryKeys: undefined, connected: true,
             invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
             rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }}
-        />,
+        />
       );
     };
-    const openCard = () => {
-      fireEvent.mouseEnter(screen.getByRole("tab", { name: /^Attention,/ }));
+    const renderFiltered = (props: FilteredProps) => render(filteredSidebar(props));
+    // Focus opens a lens card at once; the pointer waits out its delay
+    // (`lens-card-hover.test.tsx`).
+    const openCard = (tab: RegExp = /^Attention,/) => {
+      fireEvent.focus(screen.getByRole("tab", { name: tab }));
       return screen.getByRole("tooltip");
     };
+    const emojiSection = (card: HTMLElement) => within(card).getByRole("group", { name: "Filter by emoji" });
     const chipIn = (container: HTMLElement, emoji: string) => within(container)
       .getByRole("button", { name: new RegExp(`^${emoji}:`) });
+    const chipFaces = (card: HTMLElement) => within(emojiSection(card)).getAllByRole("button")
+      .map((button) => button.textContent);
+    const browseSection = () => screen.getByRole("region", { name: "Thread browser" });
+    const shownTitles = (threads: readonly { title: string }[]) => threads
+      .filter((thread) => within(browseSection()).queryByText(thread.title) !== null).map((thread) => thread.title);
 
     it("offers the emoji on the Attention card and nowhere else while nothing is selected", () => {
       renderFiltered({});
       // No strip in the list: the filter lives on the card.
       expect(screen.queryByTestId("emoji-filter")).toBeNull();
-      const card = within(openCard()).getByRole("group", { name: "Filter by emoji" });
+      const card = emojiSection(openCard());
       expect(chipIn(card, "👀")).toHaveAccessibleName("👀: 1 thread, not filtered. Click to show only these.");
       expect(chipIn(card, "🔥")).toHaveAttribute("tabindex", "-1");
     });
@@ -5763,23 +5871,20 @@ describe("Sidebar", () => {
       renderFiltered({ filter: { include: ["👀"] }, onChange });
       const card = openCard();
       fireEvent.click(chipIn(card, "🔥"));
-      expect(onChange).toHaveBeenLastCalledWith({ include: ["👀", "🔥"] });
+      expect(onChange).toHaveBeenLastCalledWith("attention", { include: ["👀", "🔥"] });
       // A chip press keeps focus on the tab, and the card stays up.
       expect(fireEvent.mouseDown(chipIn(card, "👀"))).toBe(false);
       fireEvent.click(chipIn(card, "👀"));
-      expect(onChange).toHaveBeenLastCalledWith({ exclude: ["👀"] });
+      expect(onChange).toHaveBeenLastCalledWith("attention", { exclude: ["👀"] });
       expect(screen.getByRole("tooltip")).toBe(card);
       fireEvent.click(within(card).getByRole("button", { name: "Clear" }));
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
     });
 
     it("lists only the selection, re-applied to an older owner's page, with the line over the list", () => {
       const onChange = vi.fn();
       renderFiltered({ filter: { include: ["👀"] }, onChange });
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
-      expect(within(browseSection).queryByText(fire.title)).toBeNull();
-      expect(within(browseSection).queryByText(plain.title)).toBeNull();
+      expect(shownTitles(tagged)).toEqual([eyes.title]);
       expect(screen.getByRole("tab", { name: /^Attention,/ })).toHaveAccessibleName(/filtered by emoji$/);
       // The line over the list is the keyboard's way to the filter.
       const line = screen.getByRole("group", { name: "Emoji filter" });
@@ -5787,7 +5892,7 @@ describe("Sidebar", () => {
       expect(chipIn(line, "👀")).not.toHaveAttribute("tabindex");
       expect(within(line).queryByRole("button", { name: /^🔥:/ })).toBeNull();
       fireEvent.click(within(line).getByRole("button", { name: "Clear" }));
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
     });
 
     it("shows the owner's counts on the card from any lens, and Show All Attention drops the selection", () => {
@@ -5796,14 +5901,13 @@ describe("Sidebar", () => {
       renderFiltered({ browseMode: "inbox", attentionReactionFacets: [{ emoji: "🔥", count: 9 }, { emoji: "👀", count: 4 }],
         onChange, onAttentionScopeChange });
       const card = openCard();
-      const chips = within(within(card).getByRole("group", { name: "Filter by emoji" })).getAllByRole("button");
-      expect(chips.map((button) => button.textContent)).toEqual(["🔥9", "👀4"]);
+      expect(chipFaces(card)).toEqual(["🔥9", "👀4"]);
       fireEvent.click(chipIn(card, "🔥"));
-      expect(onChange).toHaveBeenLastCalledWith({ include: ["🔥"] });
+      expect(onChange).toHaveBeenLastCalledWith("attention", { include: ["🔥"] });
       cleanup();
       renderFiltered({ filter: { include: ["🔥"] }, onChange, onAttentionScopeChange });
       fireEvent.click(within(openCard()).getByRole("button", { name: /Show All Attention/ }));
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
       expect(onAttentionScopeChange).toHaveBeenLastCalledWith(undefined);
     });
 
@@ -5811,60 +5915,67 @@ describe("Sidebar", () => {
       const onChange = vi.fn();
       renderFiltered({ filter: { include: ["🧊"] }, onChange });
       expect(chipIn(screen.getByRole("group", { name: "Emoji filter" }), "🧊")).toHaveTextContent("🧊0");
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).getByText("No threads here match these emoji.")).toBeInTheDocument();
-      const clears = within(browseSection).getAllByRole("button", { name: "Clear" });
+      expect(within(browseSection()).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      const clears = within(browseSection()).getAllByRole("button", { name: "Clear" });
       fireEvent.click(clears.at(-1)!);
-      expect(onChange).toHaveBeenLastCalledWith(undefined);
+      expect(onChange).toHaveBeenLastCalledWith("attention", undefined);
     });
 
     it("keeps a row the owner matched when its reaction list was cut short", () => {
       // The owner saw all of this thread's emoji; the row carries only the
       // first ones, so the viewer cannot overrule the owner on it.
       renderFiltered({ filter: { include: ["🧊"] }, truncatedIds: [eyes.id] });
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).getByText(eyes.title)).toBeInTheDocument();
-      expect(within(browseSection).queryByText(fire.title)).toBeNull();
+      expect(shownTitles(tagged)).toEqual([eyes.title]);
     });
 
-    // The promise, whatever the older owner's page holds: every Attention
-    // thread the chips admit is drawn, and nothing else is drawn except the
-    // subtree of an admitted thread, which its tray carries as context (as the
-    // tray's own unfiltered children read does on a current owner). A
-    // sub-thread whose parent the viewer filters away must still be drawn:
-    // filed under that parent's tray it would never render. Rendered, so few
-    // runs; widen locally.
+    // The promise, whatever the older owner's page holds: every lens member
+    // the chips admit is drawn, and nothing else is drawn except the subtree
+    // of an admitted thread, which its tray carries as context (as the tray's
+    // own unfiltered children read does on a current owner). A sub-thread
+    // whose parent the viewer filters away must still be drawn: filed under
+    // that parent's tray it would never render. Updated draws its Pinned group
+    // and its list; Drafts' members are its drafts, so a thread without one
+    // is never admitted. Rendered, so few runs; widen locally.
     it("draws every admitted thread, and others only inside an admitted thread's tray", () => {
       const EMOJI = ["👀", "🔥"] as const;
       const node = fc.record({
         reactions: fc.uniqueArray(fc.constantFrom(...EMOJI), { maxLength: 2 }),
         parent: fc.option(fc.nat({ max: 3 }), { nil: undefined }),
+        pinned: fc.boolean(),
+        draft: fc.boolean(),
       });
       const selection = fc.constantFrom<NavigationReactionFilter>({ include: ["👀"] }, { exclude: ["👀"] }, { include: ["👀", "🔥"] });
-      fc.assert(fc.property(fc.array(node, { minLength: 1, maxLength: 5 }), selection, (nodes, filter) => {
+      const lens = fc.constantFrom<FilterLens>("attention", "inbox", "drafts");
+      fc.assert(fc.property(fc.array(node, { minLength: 1, maxLength: 5 }), selection, lens, (nodes, filter, browseMode) => {
         cleanup();
         const threads = nodes.map((spec, index) => ({
           ...updatedSinceSeenThread, id: `thread-m${index}`, title: `Model thread ${index}`,
           ...(spec.reactions.length ? { reactions: spec.reactions } : {}),
+          ...(browseMode === "inbox" && spec.pinned ? { pinnedRank: `r${index}` } : {}),
           ...(spec.parent !== undefined && spec.parent < index
             ? { parentThreadId: `thread-m${spec.parent}`, parentThreadBackend: "codex" as const } : {}),
         }));
-        renderFiltered({ threads, filter });
-        const browseSection = screen.getByRole("region", { name: "Thread browser" });
-        const admits = (carried: readonly string[]) => !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
-          && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
-        const shown = new Set(threads.filter((thread) => within(browseSection).queryByText(thread.title) !== null)
+        const drafted = new Set(threads.filter((_, index) => nodes[index]!.draft).map((thread) => thread.id));
+        renderFiltered({ browseMode, threads, filter, draftIds: browseMode === "drafts" ? [...drafted] : undefined });
+        const admits = (thread: (typeof threads)[number]) => {
+          const carried: readonly string[] = thread.reactions ?? [];
+          return (browseMode !== "drafts" || drafted.has(thread.id))
+            && !(filter.exclude ?? []).some((emoji) => carried.includes(emoji))
+            && (!filter.include?.length || filter.include.some((emoji) => carried.includes(emoji)));
+        };
+        const shown = new Set(threads.filter((thread) => within(browseSection()).queryByText(thread.title) !== null)
           .map((thread) => thread.id));
         const byId = new Map(threads.map((thread) => [thread.id, thread]));
         const admittedAncestor = (thread: (typeof threads)[number]): boolean => {
           const parent = "parentThreadId" in thread ? byId.get(thread.parentThreadId as string) : undefined;
-          return Boolean(parent && (admits(parent.reactions ?? []) || admittedAncestor(parent)));
+          return Boolean(parent && (admits(parent) || admittedAncestor(parent)));
         };
         expect({
-          hidden: threads.filter((thread) => admits(thread.reactions ?? []) && !shown.has(thread.id)).map((thread) => thread.id),
-          stray: threads.filter((thread) => shown.has(thread.id) && !admits(thread.reactions ?? []) && !admittedAncestor(thread))
+          browseMode,
+          hidden: threads.filter((thread) => admits(thread) && !shown.has(thread.id)).map((thread) => thread.id),
+          stray: threads.filter((thread) => shown.has(thread.id) && !admits(thread) && !admittedAncestor(thread))
             .map((thread) => thread.id),
-        }).toEqual({ hidden: [], stray: [] });
+        }).toEqual({ browseMode, hidden: [], stray: [] });
       }), { numRuns: 5 });
     });
 
@@ -5876,15 +5987,138 @@ describe("Sidebar", () => {
       const child = { ...updatedSinceSeenThread, id: "thread-c", title: "Untagged child",
         parentThreadId: parent.id, parentThreadBackend: "codex" as const };
       renderFiltered({ threads: [parent, child, plain], filter: { exclude: ["👀"] } });
-      const browseSection = screen.getByRole("region", { name: "Thread browser" });
-      expect(within(browseSection).queryByText(parent.title)).toBeNull();
-      expect(within(browseSection).getByText(child.title)).toBeInTheDocument();
-      expect(within(browseSection).getByText(plain.title)).toBeInTheDocument();
+      expect(shownTitles([parent, child, plain])).toEqual([child.title, plain.title]);
     });
 
     it("adds no emoji section to the card while no Attention thread has an emoji", () => {
       renderFiltered({ threads: [plain] });
       expect(within(openCard()).queryByRole("group", { name: "Filter by emoji" })).toBeNull();
+    });
+
+    // Each owner read hands the sidebar new page objects, though most change
+    // nothing a card shows. An open card is rebuilt and pushed into its
+    // portal only when its own content moves.
+    it.each(["Attention", "Drafts", "Updated", "Created", "Directories"])(
+      "pushes nothing into the open %s card while equal pages arrive", (name) => {
+        const threads = [...tagged, { ...plain, id: "thread-drafted", title: "Drafted", reactions: ["🧊"] }];
+        const props: FilteredProps = { browseMode: "inbox", threads, draftIds: ["thread-drafted"],
+          attentionReactionFacets: [{ emoji: "🔥", count: 1 }], lensReactionFacets: [{ emoji: "👀", count: 1 }] };
+        const { rerender } = render(filteredSidebar(props));
+        openCard(new RegExp(`^${name}`));
+        const before = snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]!;
+        for (let read = 0; read < 10; read++) {
+          rerender(filteredSidebar({ ...props, attentionReactionFacets: [{ emoji: "🔥", count: 1 }],
+            lensReactionFacets: [{ emoji: "👀", count: 1 }] }));
+        }
+        expect(snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]! - before).toBe(0);
+        // A count that moves is pushed once.
+        if (name === "Updated" || name === "Created") {
+          rerender(filteredSidebar({ ...props, lensReactionFacets: [{ emoji: "👀", count: 2 }] }));
+          expect(snapshotRendererUpdates().counts[RendererUpdateEvent.tooltipUpdate]! - before).toBe(1);
+        }
+      },
+    );
+
+    describe("Updated and Created", () => {
+      it("offer the owner's shared counts on both cards, from any lens", () => {
+        renderFiltered({ attentionReactionFacets: [{ emoji: "🔥", count: 1 }],
+          lensReactionFacets: [{ emoji: "👀", count: 7 }, { emoji: "🔥", count: 3 }] });
+        expect(chipFaces(openCard(/^Updated/))).toEqual(["👀7", "🔥3"]);
+        expect(chipFaces(openCard(/^Created/))).toEqual(["👀7", "🔥3"]);
+        // Attention's card keeps its own counts.
+        expect(chipFaces(openCard())).toEqual(["🔥1"]);
+      });
+
+      it("count the loaded list when the owner sends no counts", () => {
+        renderFiltered({ browseMode: "inbox" });
+        expect(chipFaces(openCard(/^Updated/))).toEqual(["👀1", "🔥1"]);
+        expect(chipFaces(openCard(/^Created/))).toEqual(["👀1", "🔥1"]);
+      });
+
+      it("open their own lens from a chip on another lens, leaving the card up", () => {
+        const onChange = vi.fn();
+        renderFiltered({ browseMode: "inbox", filter: { include: ["👀"] }, onChange,
+          lensReactionFacets: [{ emoji: "👀", count: 1 }, { emoji: "🔥", count: 1 }] });
+        // The selection is Updated's: Created's card shows it on no chip.
+        const created = openCard(/^Created/);
+        expect(chipIn(created, "👀")).toHaveAttribute("data-emoji-filter-state", "neutral");
+        expect(within(created).queryByRole("button", { name: "Clear" })).toBeNull();
+        fireEvent.click(chipIn(created, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("recents", { include: ["🔥"] });
+        expect(screen.getByRole("tooltip")).toBe(created);
+        // On its own card, the chips cycle the selection in place.
+        const updated = openCard(/^Updated/);
+        expect(chipIn(updated, "👀")).toHaveAttribute("data-emoji-filter-state", "include");
+        fireEvent.click(chipIn(updated, "👀"));
+        expect(onChange).toHaveBeenLastCalledWith("inbox", { exclude: ["👀"] });
+        fireEvent.click(chipIn(updated, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("inbox", { include: ["👀", "🔥"] });
+      });
+
+      it("filter the Pinned group and the list, with the line over the list", () => {
+        const onChange = vi.fn();
+        const pinnedEyes = { ...eyes, id: "thread-pin-eyes", title: "Pinned eyes", pinnedRank: "a" };
+        const pinnedPlain = { ...plain, id: "thread-pin-plain", title: "Pinned plain", pinnedRank: "b" };
+        const threads = [pinnedEyes, pinnedPlain, ...tagged];
+        renderFiltered({ browseMode: "recents", threads, filter: { include: ["👀"] }, onChange });
+        expect(shownTitles(threads)).toEqual([pinnedEyes.title, eyes.title]);
+        expect(screen.getByRole("tab", { name: /^Created/ })).toHaveAccessibleName("Created, filtered by emoji");
+        const line = screen.getByRole("group", { name: "Emoji filter" });
+        expect(chipIn(line, "👀")).toHaveTextContent("👀2");
+        fireEvent.click(chipIn(line, "👀"));
+        expect(onChange).toHaveBeenLastCalledWith("recents", { exclude: ["👀"] });
+        fireEvent.click(within(line).getByRole("button", { name: "Clear" }));
+        expect(onChange).toHaveBeenLastCalledWith("recents", undefined);
+        cleanup();
+        renderFiltered({ browseMode: "recents", threads, filter: { exclude: ["👀"] } });
+        expect(shownTitles(threads)).toEqual([pinnedPlain.title, fire.title, plain.title]);
+      });
+    });
+
+    describe("Drafts", () => {
+      // A drafted sub-thread under a parent with no draft of its own: the
+      // Drafts lens draws the parent for context.
+      const parent = { ...sharedThread, id: "thread-draft-parent", title: "Context parent", inbox: { inInbox: false },
+        reactions: ["👀"] };
+      const drafted = { ...sharedThread, id: "thread-draft-child", title: "Drafted child", inbox: { inInbox: false },
+        reactions: ["🔥"], parentThreadId: parent.id, parentThreadBackend: "codex" as const };
+      const draftedPlain = { ...plain, id: "thread-draft-plain", title: "Drafted plain", inbox: { inInbox: false } };
+      const threads = [parent, drafted, draftedPlain, eyes];
+      const draftIds = [drafted.id, draftedPlain.id];
+
+      it("count the drafted threads and their emoji on the card, from any lens", () => {
+        renderFiltered({ browseMode: "inbox", threads, draftIds });
+        const card = openCard(/^Drafts/);
+        expect(card.querySelector(".attention-card__caption"))
+          .toHaveTextContent("Threads with a reply you started and never sent");
+        expect(within(card).getByText("Threads with unsent drafts").closest(".attention-card__row"))
+          .toHaveTextContent("Threads with unsent drafts2");
+        // Only drafts count: not the parent drawn for context, nor any other thread.
+        expect(chipFaces(card)).toEqual(["🔥1"]);
+      });
+
+      it("open Drafts from a chip on its card", () => {
+        const onChange = vi.fn();
+        renderFiltered({ browseMode: "inbox", threads, draftIds, onChange });
+        const card = openCard(/^Drafts/);
+        fireEvent.click(chipIn(card, "🔥"));
+        expect(onChange).toHaveBeenLastCalledWith("drafts", { include: ["🔥"] });
+        expect(screen.getByRole("tooltip")).toBe(card);
+      });
+
+      it("list only the drafts the selection admits, each as its own row", () => {
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { include: ["🔥"] } });
+        expect(shownTitles(threads)).toEqual([drafted.title]);
+        expect(screen.getByRole("group", { name: "Emoji filter" })).toBeInTheDocument();
+        cleanup();
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { exclude: ["🔥"] } });
+        expect(shownTitles(threads)).toEqual([draftedPlain.title]);
+        cleanup();
+        // The parent's emoji is no draft's, so it matches nothing here.
+        renderFiltered({ browseMode: "drafts", threads, draftIds, filter: { include: ["👀"] } });
+        expect(shownTitles(threads)).toEqual([]);
+        expect(within(browseSection()).getByText("No threads here match these emoji.")).toBeInTheDocument();
+      });
     });
   });
 
@@ -5993,13 +6227,13 @@ describe("Sidebar", () => {
       expect(onBrowseModeChange).toHaveBeenCalledWith("drafts");
     });
 
-    it("explains the lens in its tooltip, including the count", async () => {
+    it("explains the lens in its card, including the count", async () => {
       renderDrafts();
 
       fireEvent.mouseEnter(screen.getByRole("tab", { name: /^Drafts,/ }));
       expect((await screen.findByRole("tooltip")).textContent).toBe(
-        "Drafts — threads with a reply you started and never sent  (Ctrl+Alt+2)"
-          + "\n1 thread with an unsent draft",
+        "DraftsThreads with a reply you started and never sent"
+          + "Threads with unsent drafts1Show Drafts  (Ctrl+Alt+2)",
       );
     });
 
@@ -6948,10 +7182,10 @@ describe("Sidebar", () => {
       return summary;
     };
     const firstSummary = getDirectorySummary(
-      "Directory first, 2 threads to review",
+      "Directory first, 2, 2 threads to review",
     );
     const middleSummary = getDirectorySummary(
-      "Directory middle, 2 threads to review",
+      "Directory middle, 2, 2 threads to review",
     );
     const lastSummary = getDirectorySummary("Directory last");
 
@@ -7343,7 +7577,7 @@ describe("Sidebar", () => {
       expect.stringContaining("Cross-project cleanup"),
       expect.stringContaining("Updated thread"),
     ]);
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     expect(
       within(
         rows[1]!.closest(".thread-row-shell") as HTMLElement,
@@ -9157,7 +9391,7 @@ describe("Sidebar", () => {
     expect(
       screen.queryByRole("separator", { name: /Unpinned threads/ }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Pinned,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Pinned \d/ })).not.toBeInTheDocument();
     for (const title of [/Cross-project cleanup/i, /Updated thread/i]) {
       const shell = screen
         .getByRole("button", { name: title })
@@ -9389,6 +9623,96 @@ describe("Sidebar", () => {
 
     expect(onSendThreadToMachine).toHaveBeenCalledWith(sharedThread);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("sends a selection to Move Work to Another Machine with exactly those threads", async () => {
+    resetEvacuationUi();
+    const threads = ["Open", "Menu target", "Added"].map((title, index) => ({
+      ...sharedThread, id: `thread-${index}`, title,
+    }));
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false} selectedItemKey={threadSummaryIdentityKey(threads[0]!)}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined} onSendThreadToMachine={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.contextMenu(row("Menu target"));
+    pressEscape();
+    fireEvent.click(row("Added"), { metaKey: true });
+    fireEvent.contextMenu(row("Added"));
+    expect(screen.queryByRole("menuitem", { name: "Send to Another Machine…" })).toBeNull();
+    await clickElement(screen.getByRole("menuitem", { name: "Send 2 Threads to Another Machine…" }));
+    expect(readEvacuationUi()).toMatchObject({
+      view: "dialog",
+      request: { threadKeys: [threadSummaryIdentityKey(threads[1]!), threadSummaryIdentityKey(threads[2]!)] },
+    });
+    resetEvacuationUi();
+  });
+
+  it("leaves the selection item out when any selected thread cannot go", () => {
+    const owned = { ...sharedThread, id: "thread-a", title: "Owned" };
+    const moved: NavigationThreadSummary = {
+      ...sharedThread, id: "thread-b", title: "Already moved",
+      lock: { lockedAt: 1, source: "handoff", continuation: {
+        instanceId: "peer-studio", backend: "codex", threadId: "t9", handoffId: "h1", movedAt: 1,
+      } },
+    };
+    const threads = [owned, moved];
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false} selectedItemKey={undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined} onSendThreadToMachine={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: "Owned" }), { metaKey: true });
+    fireEvent.click(screen.getByRole("button", { name: /^Already moved/ }), { metaKey: true });
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Owned" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /to Another Machine/ })).toBeNull();
+  });
+
+  it("offers Send to Another Machine on any backend, but not for a thread that already moved", () => {
+    const claudeThread: NavigationThreadSummary = { ...sharedThread, source: "claude", title: "Claude thread" };
+    const movedThread: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-moved",
+      title: "Moved thread",
+      lock: {
+        lockedAt: 1,
+        source: "handoff",
+        continuation: {
+          instanceId: "peer-studio",
+          backend: "claude",
+          threadId: "thread-9",
+          handoffId: "handoff-1",
+          instanceLabel: "Studio",
+          movedAt: 1,
+        },
+      },
+    };
+    const sidebar = (thread: NavigationThreadSummary) => (
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={[thread]}
+        loading={false}
+        creatingThread={undefined}
+        selectedItemKey={`${thread.source}:${thread.id}`}
+        threads={[thread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onSendThreadToMachine={() => undefined}
+      />
+    );
+    const { rerender } = render(sidebar(claudeThread));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Claude thread" }));
+    expect(screen.getByRole("menuitem", { name: "Send to Another Machine…" })).toBeInTheDocument();
+    pressEscape();
+
+    rerender(sidebar(movedThread));
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Moved thread/ }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Send to Another Machine…" })).toBeNull();
   });
 
   it("omits Send to Another Machine without a receiver or for a peer's thread", () => {
@@ -9882,7 +10206,7 @@ describe("Sidebar", () => {
         />,
       );
       if (browseMode === "directories") {
-        fireEvent.click(screen.getByRole("button", { name: "PwrAgent, 1 thread to review" }));
+        fireEvent.click(screen.getByRole("button", { name: "PwrAgent, 1, 1 thread to review" }));
       }
       const row = screen.getByRole("button", { name: sharedThread.title });
       const card = row.closest(".thread-row")!;
@@ -12574,7 +12898,7 @@ describe("Sidebar directory pinning", () => {
       renderSidebar([{ ...projectBDirectory, forgeAutomation: PAUSED }], {
         onSetDirectoryPin: async () => undefined,
       });
-      expect(getDirectorySummary(/ProjectB/i)).toHaveAccessibleName("ProjectB, forge activity paused");
+      expect(getDirectorySummary(/ProjectB/i)).toHaveAccessibleName("ProjectB, Paused, forge activity paused");
     });
 
     describe("on a placeholder for a peer's project", () => {
@@ -12597,7 +12921,7 @@ describe("Sidebar directory pinning", () => {
         renderSidebar([placeholder], { onSetDirectoryPin: async () => undefined });
         const header = getDirectorySummary(/ProjectC/i);
         expect(header).toHaveAccessibleName(
-          "ProjectC, not configured on this instance, forge activity paused",
+          "ProjectC, Paused, not configured on this instance, forge activity paused",
         );
         // No menu to point at while the peer cannot take a change.
         expect(header.querySelector(".directory-row__paused"))
@@ -12687,7 +13011,7 @@ describe("Sidebar directory pinning", () => {
         onListProjectHeldWakeups,
       });
       const header = getDirectorySummary(/ProjectB/i);
-      expect(header).toHaveAccessibleName("ProjectB, forge activity paused");
+      expect(header).toHaveAccessibleName("ProjectB, Paused, forge activity paused");
       const pill = header.querySelector(".directory-row__paused");
       expect(pill).toHaveTextContent("Paused");
       expect(pill).toHaveAttribute("data-tooltip", "Forge activity paused. Right-click for Forge Automation.");

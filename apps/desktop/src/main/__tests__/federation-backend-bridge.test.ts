@@ -98,17 +98,17 @@ describe("federation backend bridge", () => {
     expect(mergeThreadPullRequestV1).toHaveBeenCalledExactlyOnceWith(request, { deadlineAt: now + 180_000 });
   });
 
-  it("requires file-pull capability for Antigravity skill discovery on the owner", async () => {
+  it.each(["acp:antigravity", "acp:grok"] as const)("requires file-pull capability for %s skill discovery on the owner", async (backend) => {
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
       additionalRequiredCapabilities: additionalFederationBackendCapabilities });
     const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
       sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
     const connect = (capabilities: FederationCapability[]) => router.registerConnection({ peerId: "viewer", capabilities,
       sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
-    const listSkills = vi.fn(async () => ({ backend: "acp:antigravity", fetchedAt: 1, data: [] }));
+    const listSkills = vi.fn(async () => ({ backend, fetchedAt: 1, data: [] }));
     registerFederationBackendHandlers({ router, backend: { listSkills } as unknown as FederationBackendOperations });
     const client = new FederationRemoteBackendClient(rpc);
-    const request = { backend: "acp:antigravity", catalog: "skills" } as const;
+    const request = { backend, catalog: "skills" } as const;
 
     connect(["thread_detail"]);
     await expect(client.listSkills(request)).rejects.toMatchObject({ code: "capability_denied" });
@@ -117,6 +117,36 @@ describe("federation backend bridge", () => {
     connect(["thread_detail", "file_pull"]);
     await expect(client.listSkills(request)).resolves.toMatchObject({ data: [] });
     expect(listSkills).toHaveBeenCalledExactlyOnceWith(request);
+  });
+
+  it("requires a separate turn-control grant for an app call on the owning peer", async () => {
+    const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      additionalRequiredCapabilities: additionalFederationBackendCapabilities });
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: envelope => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    const connect = (capabilities: FederationCapability[]) => router.registerConnection({ peerId: "viewer", capabilities,
+      sendEnvelope: envelope => { rpc.receiveEnvelope(envelope); } });
+    const readMcpApp = vi.fn(async () => ({ html: "<p>Forecast</p>" }));
+    const callMcpAppTool = vi.fn(async () => ({ content: [] }));
+    registerFederationBackendHandlers({ router, backend: { readMcpApp, callMcpAppTool } as unknown as FederationBackendOperations });
+    const requests = vi.spyOn(rpc, "request");
+    const client = new FederationRemoteBackendClient(rpc);
+    const ref = { backend: "codex", threadId: "thread", turnId: "turn", itemId: "plot" } as const;
+    const call = { ...ref, binding: "weather-binding", tool: "forecast", arguments: {} };
+    connect([]);
+    await expect(client.readMcpApp(ref)).rejects.toMatchObject({ code: "capability_denied" });
+    connect(["thread_detail"]);
+    await expect(client.readMcpApp(ref)).resolves.toEqual({ html: "<p>Forecast</p>" });
+    await expect(client.callMcpAppTool(call)).rejects.toMatchObject({ code: "capability_denied" });
+    connect(["turn_control"]);
+    await expect(client.callMcpAppTool(call)).rejects.toMatchObject({ code: "capability_denied" });
+    expect(callMcpAppTool).not.toHaveBeenCalled();
+    connect(["thread_detail", "turn_control"]);
+    await expect(client.callMcpAppTool(call)).resolves.toEqual({ content: [] });
+    expect(readMcpApp).toHaveBeenCalledExactlyOnceWith(ref);
+    expect(callMcpAppTool).toHaveBeenCalledExactlyOnceWith(call);
+    // The owner budgets discovery and execution, including a cold resume.
+    expect(requests.mock.calls.every(([params]) => params.timeoutMs === null)).toBe(true);
   });
 
   it("keeps a hover lookup off the legacy selected-detail route", async () => {
@@ -4398,6 +4428,84 @@ describe("federation backend bridge", () => {
     expect(replies[0]).toMatchObject({ kind: "response", requestId: "request-cover", result: cover });
   });
 
+  it("reads a peer's retained PDF on the owner in bounded chunks behind thread-detail", async () => {
+    const pdfBytes = Buffer.from("%PDF-1.7\nfederated-pdf-content");
+    const backend = {
+      readTranscriptPdf: vi.fn(async (req: { path: string; offset?: number; maxBytes?: number }) => {
+        const offset = req.offset ?? 0;
+        const maxBytes = Math.min(req.maxBytes ?? 16, 16);
+        const slice = pdfBytes.subarray(offset, Math.min(pdfBytes.byteLength, offset + maxBytes));
+        return {
+          dataBase64: slice.toString("base64"),
+          totalBytes: pdfBytes.byteLength,
+          offset,
+          bytesRead: slice.byteLength,
+        };
+      }),
+    } as unknown as FederationBackendOperations;
+    const replies: FederationProtocolEnvelope[] = [];
+    const router = new FederationRouter({
+      localInstanceId: "owner_one",
+      methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      now: () => 2_000,
+    });
+    let rpc!: FederationRpcEndpoint;
+    router.registerConnection({
+      peerId: "viewer_one",
+      capabilities: ["thread_detail"],
+      sendEnvelope: (envelope) => {
+        replies.push(envelope);
+        rpc.receiveEnvelope(envelope);
+      },
+    });
+    router.registerConnection({
+      peerId: "viewer_two",
+      capabilities: ["thread_navigation"],
+      sendEnvelope: (envelope) => replies.push(envelope),
+    });
+    registerFederationBackendHandlers({ router, backend });
+    rpc = new FederationRpcEndpoint({
+      localInstanceId: "viewer_one",
+      remoteInstanceId: "owner_one",
+      sendEnvelope: (envelope) => {
+        void router.routeEnvelope({ sourcePeerId: "viewer_one", envelope });
+      },
+    });
+    const path = "/owner/state/thread-assets/claude/t1/abc/Resume.pdf";
+    const client = new FederationRemoteBackendClient(rpc);
+    const assembled = await client.readTranscriptPdfBytes({ path });
+
+    expect(Buffer.from(assembled.data).equals(pdfBytes)).toBe(true);
+    expect(backend.readTranscriptPdf).toHaveBeenCalledTimes(2);
+    expect(backend.readTranscriptPdf).toHaveBeenNthCalledWith(1, {
+      path,
+      offset: 0,
+      maxBytes: 2 * 1024 * 1024,
+    });
+    expect(backend.readTranscriptPdf).toHaveBeenNthCalledWith(2, {
+      path,
+      offset: 16,
+      maxBytes: 2 * 1024 * 1024,
+    });
+
+    await expect(router.routeEnvelope({
+      sourcePeerId: "viewer_two",
+      envelope: {
+        id: "request-pdf-denied",
+        kind: "request",
+        method: FEDERATION_BACKEND_METHODS.readTranscriptPdf,
+        params: { path },
+        protocolVersion: 1,
+        sourceInstanceId: "viewer_two",
+        targetInstanceId: "owner_one",
+        createdAt: 1_000,
+      },
+    })).resolves.toMatchObject({
+      status: "rejected",
+      code: "capability_denied",
+    });
+  });
+
   it("maps remote turn submission to a turn-control guarded handler", async () => {
     const backend: FederationBackendOperations = {
       listThreads: vi.fn(),
@@ -4744,6 +4852,8 @@ describe("federation backend bridge", () => {
       readThreadMcpConnections: vi.fn(),
       setThreadMcpConnections: vi.fn(),
       describeThreadMcpConnections: vi.fn(),
+      readMcpApp: vi.fn(),
+      callMcpAppTool: vi.fn(),
       listThreadMcpServers: vi.fn(async () => ({
         backend: "codex" as const,
         threadId: "thread-1",
@@ -5260,6 +5370,8 @@ describe("federation backend bridge", () => {
       readThreadMcpConnections: vi.fn(),
       setThreadMcpConnections: vi.fn(),
       describeThreadMcpConnections: vi.fn(),
+      readMcpApp: vi.fn(),
+      callMcpAppTool: vi.fn(),
       listThreadMcpServers: vi.fn(),
         reloadCodexMcpConfig: vi.fn(),
         resolveActiveTurn: vi.fn(),
