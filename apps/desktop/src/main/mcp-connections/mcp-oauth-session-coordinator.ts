@@ -439,7 +439,7 @@ export class McpOAuthSessionCoordinator {
         "The MCP authorization did not include a refresh token.",
       );
     }
-    if (this.oauthClient) {
+    if (this.oauthClient && current.discoveryState) {
       this.assertDiscoveryTrustedForConfiguredClient(current.discoveryState);
     }
     this.setState("refreshing");
@@ -453,6 +453,9 @@ export class McpOAuthSessionCoordinator {
       authorizationState: randomBytes(24).toString("base64url"),
       onRedirect: async () => {
         throw new McpReauthorizationRequiredError();
+      },
+      onDiscoveryState: (discovery) => {
+        this.assertDiscoveryTrustedForConfiguredClient(discovery);
       },
       onCommit: async (credential) => {
         discovery.remaining();
@@ -656,11 +659,22 @@ export class McpOAuthSessionCoordinator {
         "This server redirects OAuth sign-in to a different origin than its URL. Pin its OAuth issuer in Custom OAuth client settings before sending a client secret.",
       );
     }
-    const tokenEndpoint = metadata?.token_endpoint;
+    let tokenEndpoint = metadata?.token_endpoint;
+    if (!tokenEndpoint && discovery?.authorizationServerUrl) {
+      try {
+        tokenEndpoint = new URL("/token", discovery.authorizationServerUrl).href;
+      } catch {
+        tokenEndpoint = undefined;
+      }
+    }
+    if (client.tokenEndpoint && !tokenEndpoint) {
+      throw new Error(
+        "This server's OAuth discovery did not include a token endpoint matching your pinned OAuth token endpoint.",
+      );
+    }
     if (
-      issuer
-      && tokenEndpoint
-      && !isTokenEndpointTrusted(client, issuer, tokenEndpoint, hasSecret)
+      tokenEndpoint
+      && !isTokenEndpointTrusted(client, issuer ?? this.serverUrl.href, tokenEndpoint, hasSecret)
     ) {
       throw new Error(
         "This server's OAuth token endpoint is on a different origin than its issuer. Pin its OAuth token endpoint in Custom OAuth client settings before sending a client secret.",

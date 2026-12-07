@@ -1277,7 +1277,7 @@ export function PluginsSettings(props: {
 
   const createConnection = async () => {
     if (connectionPending || !props.desktopApi?.createMcpConnection) return;
-    if (!probe?.ok || probe.requiresHeaders) {
+    if (!probe?.ok || probe.requiresHeaders || Boolean(remoteProbeNeedsIssuerPin(probe, remoteDraft))) {
       await checkConnection();
       return;
     }
@@ -2163,7 +2163,7 @@ export function PluginsSettings(props: {
       for (const { index, draft } of items) {
         try {
           if (draft.kind === "remote") {
-            const headers = draft.transport === "http" && draft.headers.length > 0
+            const headers = !isMcpIpcUrl(draft.serverUrl) && draft.headers.length > 0
               ? draft.headers.map((entry) => ({
                   name: entry.name,
                   secret: entry.secret,
@@ -3004,6 +3004,7 @@ export function PluginsSettings(props: {
                               oauthExpanded={remoteOAuthExpanded}
                               oauthRequired={Boolean(probe?.ok && probe.requiresCustomOAuthClient)}
                               oauthRevealed={remoteOAuthRevealed}
+                              onFocusHeaderHandled={() => setRemoteFocusHeaderKey(undefined)}
                               onChange={(next) => {
                                 setRemoteDraft(next);
                                 setRemoteFocusHeaderKey(undefined);
@@ -3504,6 +3505,7 @@ export function PluginsSettings(props: {
                 disabled={Boolean(connectionPending)}
                 draft={connectionEdit.remote.draft}
                 oauthExpanded={connectionEditOAuthExpanded}
+                showOAuthClient={connectionEdit.remote.authMode === "oauth"}
                 onChange={(next) => setConnectionEdit({
                   ...connectionEdit,
                   remote: { ...connectionEdit.remote!, draft: next },

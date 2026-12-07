@@ -137,9 +137,11 @@ export async function resolveRemoteHttpHeaders(
 }
 
 /**
- * Wrap a `FetchLike` so configured static/secret headers are attached ONLY to
- * requests targeting the MCP server's own origin. Requests to any other origin
- * (such as OAuth metadata or redirects) never receive them.
+ * Wrap a per-hop `FetchLike` (passed inside `createMcpSafeFetch`) so configured
+ * static/secret headers are attached ONLY to hops targeting the MCP server's
+ * own origin. Wrapping the inner hop fetch ensures custom headers are never
+ * stored in `createMcpSafeFetch`'s redirect state or leaked on cross-origin
+ * GET/HEAD redirects.
  */
 export function createRemoteHeadersFetch(
   fetchFn: FetchLike,

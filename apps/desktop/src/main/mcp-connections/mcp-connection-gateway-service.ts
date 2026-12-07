@@ -2188,22 +2188,28 @@ export class McpConnectionGatewayService {
     const previousRemoteSecrets: McpRemoteConnectionSecrets = hasStoredRemoteSecrets(existing)
       ? await this.remoteSecrets.read(existing.id).catch((): McpRemoteConnectionSecrets => ({ headers: {} }))
       : { headers: {} };
+    // Never carry stored remote secrets (API-key headers or OAuth client secret)
+    // across an origin change.
+    const originChanged = !targetIpc && !hasSameRemoteOrigin(existing.serverUrl, targetUrl);
+    const reusableRemoteSecrets: McpRemoteConnectionSecrets = originChanged
+      ? { headers: {} }
+      : previousRemoteSecrets;
 
     const preparedHeaders = request.headers !== undefined
-      ? prepareRemoteHttpHeaders(request.headers, previousRemoteSecrets.headers)
+      ? prepareRemoteHttpHeaders(request.headers, reusableRemoteSecrets.headers)
       : undefined;
     const preparedOAuth = request.oauthClient === null
       ? null
       : request.oauthClient !== undefined
-        ? prepareRemoteOAuthClient(request.oauthClient, previousRemoteSecrets.oauthClientSecret)
+        ? prepareRemoteOAuthClient(request.oauthClient, reusableRemoteSecrets.oauthClientSecret)
         : undefined;
 
     const nextAuthMode: "oauth" | "none" = targetIpc
       ? "none"
       : request.authMode !== undefined
         ? request.authMode
-        : existing.authMode === "oauth" || existing.authMode === "none"
-          ? existing.authMode
+        : existing.authMode === "none" && !isMcpIpcUrl(existing.serverUrl)
+          ? "none"
           : "oauth";
     const effectiveOAuthClient = preparedOAuth === null
       ? undefined
@@ -2216,20 +2222,27 @@ export class McpConnectionGatewayService {
       }
     }
     const clearOAuthClientForNone = nextAuthMode !== "oauth" && existing.oauthClient !== undefined;
+    const droppedSecretHeadersOnOriginChange = originChanged
+      && preparedHeaders === undefined
+      && Boolean(existing.headers?.some((entry) => entry.secret));
+    const clearedOAuthClientSecretOnOriginChange = originChanged
+      && preparedOAuth === undefined
+      && nextAuthMode === "oauth"
+      && existing.oauthClient?.hasClientSecret === true;
 
     const nextRemoteSecrets = {
       headers: targetIpc
         ? {}
         : preparedHeaders !== undefined
           ? preparedHeaders.secretValues
-          : (previousRemoteSecrets.headers ?? {}),
+          : (reusableRemoteSecrets.headers ?? {}),
       ...(!targetIpc && nextAuthMode === "oauth"
         ? preparedOAuth === null
           ? {}
           : preparedOAuth !== undefined
             ? (preparedOAuth.clientSecret ? { oauthClientSecret: preparedOAuth.clientSecret } : {})
-            : (previousRemoteSecrets.oauthClientSecret
-              ? { oauthClientSecret: previousRemoteSecrets.oauthClientSecret }
+            : (reusableRemoteSecrets.oauthClientSecret
+              ? { oauthClientSecret: reusableRemoteSecrets.oauthClientSecret }
               : {})
         : {}),
     };
@@ -2253,12 +2266,24 @@ export class McpConnectionGatewayService {
         ? { headers: preparedHeaders.headers }
         : targetIpc && existing.headers?.length
           ? { headers: [] }
-          : {}),
+          : droppedSecretHeadersOnOriginChange
+            ? { headers: (existing.headers ?? []).filter((entry) => !entry.secret) }
+            : {}),
       ...(preparedOAuth === null || clearOAuthClientForNone || targetIpc
         ? { oauthClient: null }
         : preparedOAuth !== undefined
           ? { oauthClient: preparedOAuth.config }
-          : {}),
+          : clearedOAuthClientSecretOnOriginChange && existing.oauthClient
+            ? {
+                oauthClient: {
+                  clientId: existing.oauthClient.clientId,
+                  ...(existing.oauthClient.issuer ? { issuer: existing.oauthClient.issuer } : {}),
+                  ...(existing.oauthClient.tokenEndpoint
+                    ? { tokenEndpoint: existing.oauthClient.tokenEndpoint }
+                    : {}),
+                },
+              }
+            : {}),
     });
 
     if (remoteSecretsChanged) {
@@ -2286,7 +2311,7 @@ export class McpConnectionGatewayService {
     if (serverUrlChanged || authModeChanged || oauthClientChanged) {
       await this.closeConnectionSessions(request.connectionId);
       if (existing.authMode === "oauth") {
-        await (await this.ensureCoordinatorFor(existing)).disconnect();
+        await (await this.ensureCoordinatorFor(existing, { allowMissingClientSecret: true })).disconnect();
       } else if (isMcpIpcUrl(existing.serverUrl)) {
         await this.credentialVault.delete(existing.id);
       }
@@ -2434,8 +2459,15 @@ export class McpConnectionGatewayService {
     }
     let probeHeaders: Record<string, string> | undefined;
     if (request.headers && request.headers.length > 0) {
-      const existingSecrets = request.connectionId
-        ? (await this.remoteSecrets.read(request.connectionId).catch(() => ({ headers: {} }))).headers ?? {}
+      const existing = request.connectionId
+        ? this.registry.get(request.connectionId)
+        : undefined;
+      const canReuseExistingSecrets = existing?.kind === "remote"
+        && !isMcpIpcUrl(existing.serverUrl)
+        && hasStoredRemoteSecrets(existing)
+        && hasSameRemoteOrigin(existing.serverUrl, request.serverUrl);
+      const existingSecrets = canReuseExistingSecrets
+        ? (await this.remoteSecrets.read(existing.id).catch(() => ({ headers: {} }))).headers ?? {}
         : {};
       const prepared = prepareRemoteHttpHeaders(request.headers, existingSecrets);
       probeHeaders = await resolveRemoteHttpHeaders(prepared.headers, prepared.secretValues);
@@ -2618,7 +2650,12 @@ export class McpConnectionGatewayService {
     // copies is all a disconnect can mean. PwrSnap revokes the session its
     // relay held when the relay stops.
     if (runsLocalProcess(connection)) return this.announced(await this.connectionStatus(connection));
-    if (connection.authMode === "oauth") await (await this.ensureCoordinatorFor(connection)).disconnect();
+    if (connection.authMode === "oauth") {
+      await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
+      if (connection.oauthClient?.hasClientSecret && !this.loadedOAuthClientSecrets.has(connection.id)) {
+        this.coordinators.delete(connection.id);
+      }
+    }
     this.invalidateConnectionTools(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
@@ -2969,7 +3006,9 @@ export class McpConnectionGatewayService {
       return removed;
     }
     if (isMcpIpcUrl(connection.serverUrl)) await this.credentialVault.delete(connection.id);
-    if (connection.authMode === "oauth") await (await this.ensureCoordinatorFor(connection)).disconnect();
+    if (connection.authMode === "oauth") {
+      await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
+    }
     if (connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl)) {
       if (hasStoredRemoteSecrets(connection)) {
         await this.remoteSecrets.delete(connectionId);
@@ -3766,6 +3805,7 @@ export class McpConnectionGatewayService {
 
   private async ensureCoordinatorFor(
     connection: McpConnectionRecord,
+    options?: { allowMissingClientSecret?: boolean },
   ): Promise<McpOAuthSessionCoordinator> {
     if (connection.authMode !== "oauth") throw new Error("This connection does not use OAuth.");
     if (
@@ -3773,8 +3813,18 @@ export class McpConnectionGatewayService {
       && connection.oauthClient?.hasClientSecret
       && !this.loadedOAuthClientSecrets.has(connection.id)
     ) {
-      const stored = await this.remoteSecrets.read(connection.id).catch(() => undefined);
-      if (stored?.oauthClientSecret) {
+      if (options?.allowMissingClientSecret) {
+        const stored = await this.remoteSecrets.read(connection.id).catch(() => undefined);
+        if (stored?.oauthClientSecret) {
+          this.loadedOAuthClientSecrets.set(connection.id, stored.oauthClientSecret);
+        }
+      } else {
+        const stored = await this.remoteSecrets.read(connection.id);
+        if (!stored.oauthClientSecret) {
+          throw new Error(
+            "Stored OAuth client secret is unavailable. Edit the connection and enter it again.",
+          );
+        }
         this.loadedOAuthClientSecrets.set(connection.id, stored.oauthClientSecret);
       }
     }
@@ -3789,12 +3839,11 @@ export class McpConnectionGatewayService {
     if (!coordinator) {
       const serverUrl = new URL(connection.serverUrl);
       const oauthClientSecret = this.loadedOAuthClientSecrets.get(connection.id);
-      const baseFetch = createMcpSafeFetch({
-        fetchFn: this.fetchFn,
-        connectionId: connection.id,
-      });
-      const fetchFn = connection.headers?.length
-        ? createRemoteHeadersFetch(baseFetch, serverUrl.origin, async () => {
+      const innerFetch = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+      // Wrap the per-hop fetch inside createMcpSafeFetch so custom headers are
+      // never copied across cross-origin GET/HEAD redirects.
+      const hopFetch = connection.headers?.length
+        ? createRemoteHeadersFetch(innerFetch, serverUrl.origin, async () => {
             const stored = hasStoredRemoteSecrets(connection)
               ? await this.remoteSecrets.read(connection.id)
               : { headers: {} };
@@ -3802,7 +3851,11 @@ export class McpConnectionGatewayService {
               skipAuthorization: true,
             });
           })
-        : baseFetch;
+        : innerFetch;
+      const fetchFn = createMcpSafeFetch({
+        fetchFn: hopFetch,
+        connectionId: connection.id,
+      });
       coordinator = new McpOAuthSessionCoordinator({
         connectionId: connection.id,
         serverUrl,
@@ -4438,16 +4491,21 @@ export class McpConnectionGatewayService {
       });
     } else if (connection.kind === "remote" && connection.authMode === "none") {
       const serverUrl = new URL(connection.serverUrl);
-      const baseFetch = createMcpSafeFetch({
-        fetchFn: this.fetchFn,
-        connectionId: connection.id,
-      });
-      const fetchFn = connection.headers?.length
-        ? createRemoteHeadersFetch(baseFetch, serverUrl.origin, async () => {
-            const stored = await this.remoteSecrets.read(connection.id);
+      const innerFetch = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+      // Wrap the per-hop fetch inside createMcpSafeFetch so custom secret
+      // headers are evaluated per hop and never sent after a cross-origin redirect.
+      const hopFetch = connection.headers?.length
+        ? createRemoteHeadersFetch(innerFetch, serverUrl.origin, async () => {
+            const stored = hasStoredRemoteSecrets(connection)
+              ? await this.remoteSecrets.read(connection.id)
+              : { headers: {} };
             return await resolveRemoteHttpHeaders(connection.headers, stored.headers ?? {});
           })
-        : baseFetch;
+        : innerFetch;
+      const fetchFn = createMcpSafeFetch({
+        fetchFn: hopFetch,
+        connectionId: connection.id,
+      });
       const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
       transport = new StreamableHTTPClientTransport(serverUrl, { fetch: fetchFn });
     } else {
@@ -6581,6 +6639,27 @@ function hasStdioSecretStore(
   return typeof candidate.resolveMcpStdioConnectionSecrets === "function"
     && typeof candidate.saveMcpStdioConnectionSecrets === "function"
     && typeof candidate.clearMcpStdioConnectionSecrets === "function";
+}
+
+function parseRemoteHttpOrigin(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || isMcpIpcUrl(trimmed)) return undefined;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasSameRemoteOrigin(left: string, right: string): boolean {
+  const leftOrigin = parseRemoteHttpOrigin(left);
+  const rightOrigin = parseRemoteHttpOrigin(right);
+  return leftOrigin !== undefined && leftOrigin === rightOrigin;
 }
 
 function hasStoredRemoteSecrets(connection: McpConnectionRecord): boolean {

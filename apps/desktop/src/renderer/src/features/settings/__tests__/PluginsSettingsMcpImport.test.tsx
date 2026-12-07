@@ -747,4 +747,54 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       expect((api.listMcpConnections as ReturnType<typeof vi.fn>).mock.calls.length).toBe(listCallsBefore + 1),
     );
   });
+
+  it("preserves HTTP headers for SSE remote servers in batch quick-paste import", async () => {
+    const api = createApi();
+    render(
+      <PluginsSettings
+        desktopApi={api}
+        onMcpGatewayEnabledChange={vi.fn(async () => undefined)}
+        snapshot={createSnapshot()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add server" }));
+
+    const quickPaste = await screen.findByLabelText(/Quick paste/i);
+    fireEvent.change(quickPaste, {
+      target: {
+        value: JSON.stringify({
+          mcpServers: {
+            "sse-acme": {
+              type: "sse",
+              url: "https://sse.acme.example/sse",
+              headers: {
+                "X-API-Key": "sse-live-secret-999",
+                "X-Tenant": "acme",
+              },
+            },
+            "http-acme": {
+              url: "https://http.acme.example/mcp",
+            },
+          },
+        }),
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Parse" }));
+
+    const multiRegion = await screen.findByRole("region", { name: "Parsed MCP servers" });
+    fireEvent.click(within(multiRegion).getByRole("button", { name: "Add selected (2)" }));
+
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledTimes(2));
+    expect(api.createMcpConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        displayName: "sse-acme",
+        serverUrl: "https://sse.acme.example/sse",
+        headers: [
+          { name: "X-API-Key", secret: true, value: "sse-live-secret-999" },
+          { name: "X-Tenant", secret: false, value: "acme" },
+        ],
+      }),
+    );
+  });
 });

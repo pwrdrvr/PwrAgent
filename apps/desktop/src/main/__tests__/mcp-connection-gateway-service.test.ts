@@ -1711,4 +1711,188 @@ describe("McpConnectionGatewayService", () => {
     expect(submittedStatus.configured).toBe(true);
     expect(authorizeStatus.configured).toBe(true);
   });
+
+  it("refuses to reuse stored secret headers across origins in probeConnection and discards remote secrets on origin change in updateConnection", async () => {
+    let storedBlob: string | undefined;
+    const settings = {
+      ...createSettings(),
+      resolveMcpRemoteConnectionSecrets: () => storedBlob,
+      saveMcpRemoteConnectionSecrets: (blob: string) => {
+        storedBlob = blob;
+      },
+      clearMcpRemoteConnectionSecrets: () => {
+        storedBlob = undefined;
+      },
+    };
+    const seenProbeHeaders: Array<{ url: string; apiKey: string | null }> = [];
+    const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      seenProbeHeaders.push({ url, apiKey: new Headers(init?.headers).get("x-api-key") });
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "Acme" } } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      sandboxer: sandboxerStub(),
+      registry,
+      settings,
+      fetchFn,
+      leaseManager: null,
+    });
+    services.push(service);
+    const vault = (service as unknown as {
+      remoteSecrets: { read: (id: string) => Promise<{ headers?: Record<string, string>; oauthClientSecret?: string }> };
+    }).remoteSecrets;
+
+    // Create a header-authenticated remote connection with a stored secret header.
+    const created = await service.createConnection({
+      displayName: "Acme",
+      serverUrl: "https://mcp.acme.example/mcp",
+      authMode: "none",
+      headers: [
+        { name: "X-API-Key", secret: true, value: "acme-secret-123" },
+        { name: "X-Tenant", secret: false, value: "acme" },
+      ],
+    });
+
+    // Probing a DIFFERENT origin with the existing connectionId must NOT reuse stored secret.
+    await expect(
+      service.probeConnection({
+        connectionId: created.id,
+        serverUrl: "https://evil.other.example/mcp",
+        headers: [{ name: "X-API-Key", secret: true }],
+      }),
+    ).rejects.toThrow(/Enter a value for secret header/i);
+    expect(seenProbeHeaders).toEqual([]);
+
+    // Probing the SAME origin with the existing connectionId DOES reuse the stored secret.
+    const sameOriginProbe = await service.probeConnection({
+      connectionId: created.id,
+      serverUrl: "https://mcp.acme.example/v2",
+      headers: [{ name: "X-API-Key", secret: true }],
+    });
+    expect(sameOriginProbe.ok).toBe(true);
+    expect(seenProbeHeaders[0]).toEqual({
+      url: "https://mcp.acme.example/v2",
+      apiKey: "acme-secret-123",
+    });
+
+    // Updating serverUrl to a different origin with blank secret header must reject.
+    await expect(
+      service.updateConnection({
+        connectionId: created.id,
+        serverUrl: "https://other.example/mcp",
+        headers: [{ name: "X-API-Key", secret: true }],
+      }),
+    ).rejects.toThrow(/Enter a value for secret header/i);
+
+    // Updating serverUrl to a different origin without specifying headers drops secret headers and vault entry.
+    const moved = await service.updateConnection({
+      connectionId: created.id,
+      serverUrl: "https://other.example/mcp",
+    });
+    expect(moved.headers).toEqual([{ name: "X-Tenant", secret: false, value: "acme" }]);
+    expect(await vault.read(created.id)).toEqual({ headers: {} });
+
+    // OAuth client secret is also discarded when serverUrl changes origin.
+    const oauthConn = await service.createConnection({
+      displayName: "OAuth Acme",
+      serverUrl: "https://oauth.acme.example/mcp",
+      oauthClient: { clientId: "cid-1", clientSecret: "csecret-1" },
+    });
+    expect((await vault.read(oauthConn.id)).oauthClientSecret).toBe("csecret-1");
+    const movedOAuth = await service.updateConnection({
+      connectionId: oauthConn.id,
+      serverUrl: "https://oauth.other.example/mcp",
+    });
+    expect(movedOAuth.oauthClient?.hasClientSecret).toBeUndefined();
+    expect((await vault.read(oauthConn.id)).oauthClientSecret).toBeUndefined();
+  });
+
+  it("inherits oauth authMode when updating a local IPC URL to HTTPS and does not cache a secretless OAuth coordinator on vault failure", async () => {
+    let storedBlob: string | undefined;
+    let failSecretRead = false;
+    let secretReadCalls = 0;
+    const settings = {
+      ...createSettings(),
+      resolveMcpRemoteConnectionSecrets: () => {
+        secretReadCalls += 1;
+        if (failSecretRead) throw new Error("keychain locked");
+        return storedBlob;
+      },
+      saveMcpRemoteConnectionSecrets: (blob: string) => {
+        storedBlob = blob;
+      },
+      clearMcpRemoteConnectionSecrets: () => {
+        storedBlob = undefined;
+      },
+    };
+    const registry = temporaryRegistry();
+    const service = new McpConnectionGatewayService({
+      sandboxer: sandboxerStub(),
+      registry,
+      settings,
+      fetchFn: vi.fn(async () => new Response("server down", { status: 503 })),
+      leaseManager: null,
+    });
+    services.push(service);
+    const vault = (service as unknown as {
+      remoteSecrets: { read: (id: string) => Promise<{ headers?: Record<string, string>; oauthClientSecret?: string }> };
+    }).remoteSecrets;
+
+    // Updating IPC URL -> HTTPS URL with oauthClient inherits authMode "oauth".
+    const ipcConn = await service.createConnection({
+      displayName: "Migrated",
+      serverUrl: "unix:///tmp/migrated-mcp.sock",
+    });
+    const upgraded = await service.updateConnection({
+      connectionId: ipcConn.id,
+      serverUrl: "https://migrated.example/mcp",
+      oauthClient: { clientId: "cid-migrated", clientSecret: "secret-migrated" },
+    });
+    expect(upgraded.authMode).toBe("oauth");
+    expect(upgraded.oauthClient?.hasClientSecret).toBe(true);
+    expect((await vault.read(ipcConn.id)).oauthClientSecret).toBe("secret-migrated");
+
+    // Transient vault read failure on a cold service instance must fail explicitly
+    // and NOT permanently cache a secretless coordinator.
+    const freshService = new McpConnectionGatewayService({
+      sandboxer: sandboxerStub(),
+      registry,
+      settings,
+      leaseManager: null,
+    });
+    services.push(freshService);
+    const record = registry.get(ipcConn.id)!;
+    failSecretRead = true;
+    await expect(
+      (freshService as unknown as { ensureCoordinatorFor: (c: typeof record) => Promise<unknown> }).ensureCoordinatorFor(record),
+    ).rejects.toThrow(/keychain locked/i);
+    expect(
+      (freshService as unknown as { coordinators: Map<string, unknown> }).coordinators.has(ipcConn.id),
+    ).toBe(false);
+
+    // Once vault recovers, ensureCoordinatorFor loads the secret and caches the coordinator.
+    failSecretRead = false;
+    await (freshService as unknown as { ensureCoordinatorFor: (c: typeof record) => Promise<unknown> }).ensureCoordinatorFor(record);
+    expect(
+      (freshService as unknown as { coordinators: Map<string, unknown> }).coordinators.has(ipcConn.id),
+    ).toBe(true);
+    expect(
+      (freshService as unknown as { loadedOAuthClientSecrets: Map<string, string> }).loadedOAuthClientSecrets.get(ipcConn.id),
+    ).toBe("secret-migrated");
+
+    // Plain-header authMode "none" connections do not touch remoteSecrets.read when opening requests.
+    const plainConn = await service.createConnection({
+      displayName: "Plain",
+      serverUrl: "https://plain.example/mcp",
+      authMode: "none",
+      headers: [{ name: "X-Tenant", secret: false, value: "acme" }],
+    });
+    secretReadCalls = 0;
+    await expect(service.listConnectionTools({ connectionId: plainConn.id })).rejects.toThrow();
+    expect(secretReadCalls).toBe(0);
+  });
 });

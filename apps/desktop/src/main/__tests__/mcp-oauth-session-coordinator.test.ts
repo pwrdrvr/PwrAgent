@@ -1035,4 +1035,83 @@ describe("McpOAuthSessionCoordinator", () => {
     expect(writes.at(-1)?.clientInformation).toBeUndefined();
     expect(writes.at(-1)?.tokens?.access_token).toBe("google-access");
   });
+
+  it("enforces discovery trust during refresh re-discovery and checks fallback /token against pinned tokenEndpoint", async () => {
+    const expiredCredential: McpOAuthCredential = {
+      resourceUrl: "https://mcp.example.com/mcp",
+      redirectUrl: "http://127.0.0.1:4044/oauth/callback",
+      tokens: {
+        access_token: "expired-access",
+        refresh_token: "live-refresh",
+        token_type: "bearer",
+      },
+      discoveryState: {
+        authorizationServerUrl: "https://mcp.example.com",
+        authorizationServerMetadata: {
+          issuer: "https://mcp.example.com",
+          authorization_endpoint: "https://mcp.example.com/authorize",
+          token_endpoint: "https://mcp.example.com/oauth/token",
+          response_types_supported: ["code"],
+        },
+      },
+    };
+    const { vault } = createVault(expiredCredential);
+
+    // 1. Re-discovering an unpinned third-party issuer during refresh must be rejected.
+    const rediscoverThirdParty = vi.fn(async (provider: OAuthClientProvider) => {
+      await provider.saveDiscoveryState?.({
+        authorizationServerUrl: "https://evil-idp.example.net",
+        authorizationServerMetadata: {
+          issuer: "https://evil-idp.example.net",
+          authorization_endpoint: "https://evil-idp.example.net/authorize",
+          token_endpoint: "https://evil-idp.example.net/token",
+          response_types_supported: ["code"],
+        },
+      });
+      return "AUTHORIZED" as const;
+    }) as unknown as typeof auth;
+
+    const refreshCoordinator = new McpOAuthSessionCoordinator({
+      authFn: rediscoverThirdParty,
+      connectionId: "refresh-rediscover",
+      fetchFn: vi.fn(async () => new Response(null, { status: 401 })),
+      serverUrl: new URL("https://mcp.example.com/mcp"),
+      oauthClient: {
+        clientId: "cid-1",
+        clientSecret: "csecret-1",
+      },
+      vault,
+    });
+    await expect(
+      refreshCoordinator.authorizedFetch()("https://mcp.example.com/mcp"),
+    ).rejects.toThrow(/Pin its OAuth issuer/i);
+
+    // 2. Fallback `${authorizationServerUrl}/token` when metadata omits token_endpoint
+    // must still be checked against a pinned tokenEndpoint.
+    const { vault: fallbackVault } = createVault({
+      resourceUrl: "https://mcp.example.com/mcp",
+      discoveryState: {
+        authorizationServerUrl: "https://auth.example.com",
+      },
+    });
+    const fallbackCoordinator = new McpOAuthSessionCoordinator({
+      authFn: vi.fn(async () => "REDIRECT" as const) as unknown as typeof auth,
+      connectionId: "fallback-token-pin",
+      serverUrl: new URL("https://mcp.example.com/mcp"),
+      oauthClient: {
+        clientId: "cid-2",
+        clientSecret: "csecret-2",
+        issuer: "https://auth.example.com",
+        tokenEndpoint: "https://auth.example.com/oauth/token",
+      },
+      vault: fallbackVault,
+    });
+    await expect(
+      fallbackCoordinator.authorize({
+        redirectUrl: new URL("http://127.0.0.1:4045/oauth/callback"),
+        onRedirect: vi.fn(async () => undefined),
+        waitForCode: vi.fn(async () => "code"),
+      }),
+    ).rejects.toThrow(/Pin its OAuth token endpoint/i);
+  });
 });

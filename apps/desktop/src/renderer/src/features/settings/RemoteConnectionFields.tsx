@@ -1,4 +1,4 @@
-import { useId, useState, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import {
   isMcpHeaderEnvReference,
   isValidMcpHttpHeaderName,
@@ -250,6 +250,9 @@ export function inspectRemoteHeaderRow(
         || (defaultValue !== undefined && isPlaceholderSecretValue(defaultValue))
         || isPlaceholderSecretValue(remainder);
       if (!hasPlaceholderVar) {
+        // Secret headers are stored verbatim in the keychain and never
+        // template-expanded at request time, so never show an env_ref badge for them.
+        if (row.secret) return undefined;
         return {
           kind: "env_ref",
           varName,
@@ -297,15 +300,35 @@ export function RemoteConnectionFields(props: {
   allowRemoveClientSecret?: boolean;
   /** Optional ref for focusing Client ID when Check requires one. */
   clientIdInputRef?: RefObject<HTMLInputElement | null>;
-  /** Optional key of a header row whose value input should be focused. */
+  /** Optional key of a header row whose value input should be focused once. */
   focusHeaderKey?: string;
+  /** Called after focusing `focusHeaderKey` so parent state can clear it. */
+  onFocusHeaderHandled?: () => void;
+  /** Hide the Custom OAuth client section when editing an authMode "none" server. */
+  showOAuthClient?: boolean;
   onToggleOAuthExpanded: () => void;
   onChange: (draft: RemoteConnectionDraft) => void;
 }) {
   const id = useId();
   const [copiedRedirect, setCopiedRedirect] = useState(false);
+  const headerValueRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const onFocusHeaderHandledRef = useRef(props.onFocusHeaderHandled);
+  onFocusHeaderHandledRef.current = props.onFocusHeaderHandled;
   const { draft, disabled } = props;
   const oauthPanelId = `${id}-oauth-panel`;
+
+  useEffect(() => {
+    if (!props.focusHeaderKey) return;
+    const node = headerValueRefs.current.get(props.focusHeaderKey);
+    if (!node) return;
+    if (document.activeElement !== node) {
+      node.focus();
+      if (node.value.endsWith(" ")) {
+        node.setSelectionRange(node.value.length, node.value.length);
+      }
+    }
+    onFocusHeaderHandledRef.current?.();
+  }, [props.focusHeaderKey]);
 
   const changeHeaders = (nextHeaders: RemoteHeaderDraft[]) =>
     props.onChange({ ...draft, headers: nextHeaders });
@@ -404,11 +427,10 @@ export function RemoteConnectionFields(props: {
                   />
                   <input
                     ref={(node) => {
-                      if (node && props.focusHeaderKey === entry.key && document.activeElement !== node) {
-                        node.focus();
-                        if (node.value.endsWith(" ")) {
-                          node.setSelectionRange(node.value.length, node.value.length);
-                        }
+                      if (node) {
+                        headerValueRefs.current.set(entry.key, node);
+                      } else {
+                        headerValueRefs.current.delete(entry.key);
                       }
                     }}
                     aria-describedby={hasSubline ? statusId : undefined}
@@ -523,9 +545,10 @@ export function RemoteConnectionFields(props: {
         </p>
       </div>
 
-      <div
-        className={`settings-mcp-oauth${props.oauthExpanded ? "" : " is-collapsed"}${props.oauthRevealed ? " is-revealed" : ""}`}
-      >
+      {props.showOAuthClient !== false ? (
+        <div
+          className={`settings-mcp-oauth${props.oauthExpanded ? "" : " is-collapsed"}${props.oauthRevealed ? " is-revealed" : ""}`}
+        >
         <button
           aria-controls={oauthPanelId}
           aria-expanded={props.oauthExpanded}
@@ -666,7 +689,8 @@ export function RemoteConnectionFields(props: {
             </p>
           </div>
         ) : null}
-      </div>
+        </div>
+      ) : null}
     </>
   );
 }
