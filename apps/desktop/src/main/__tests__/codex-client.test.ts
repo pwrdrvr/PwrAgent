@@ -28,6 +28,8 @@ import { nativeCodexMcpApprovalFixture } from "./fixtures/native-codex-mcp-appro
 import { buildAutomationMcpConsent } from "../mcp-connections/mcp-approval-consent";
 import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
 import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
+import { materializeFederationThreadRead, projectFederationThreadRead } from "../federation/federation-thread-read";
+import { assistantDeltaForBackendEvent, assistantTextForBackendEvent } from "../messaging/core/messaging-backend-event-helpers";
 import { createCodexAppServerGenerationPool } from "../codex-app-server/app-server-generation-pool";
 import {
   buildLiveToolDetails,
@@ -1911,6 +1913,112 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([
+    ["hide", { version: 1, mode: "hide", replacement: { kind: "wellbeingPromptHelpline" } }, /helpline/i],
+    ["protection", { version: 1, mode: "block", reason: { kind: "protection", protectionType: "omnimod" } }, /safety/i],
+    ["cyber", { version: 1, mode: "block", reason: { kind: "cyber", trustedAccess: false } }, /cybersecurity/i],
+    ["restricted fallback", null, /withheld/i],
+    ["unsupported version", { version: 2, mode: "show", trustedContacts: "skip" }, /withheld/i],
+    ["unknown mode", { version: 1, mode: "future" }, /withheld/i],
+    ["unknown annotation", { version: 1, mode: "show", trustedContacts: "skip", annotation: { kind: "future" } }, /withheld/i],
+  ] as const)("keeps a %s answer body out of both replay views and the latest snippet", async (_label, display, expected) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const body = "BLUE PAPER MARKER";
+    const item = {
+      type: "agentMessage", id: "answer", text: body, phase: "final_answer",
+      parts: [{ type: "text", text: body }], delivery: "async", questions: [{ title: body, options: null }],
+      moderation: { moderated: true, display },
+    };
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [item] }] } });
+    expect(JSON.stringify(replay)).not.toContain(body);
+    expect(replay.lastAssistantMessage).toMatch(expected);
+    expect(replay.messages[0].text).toBe(replay.lastAssistantMessage);
+    expect(replay.entries[0]).toMatchObject({ id: "answer", text: replay.lastAssistantMessage });
+    const projected = projectFederationThreadRead({ backend: "codex", threadId: "t", fetchedAt: 1, replay });
+    expect(JSON.stringify(projected)).not.toContain(body);
+    expect(materializeFederationThreadRead(projected).replay).toEqual(replay);
+  });
+
+  it("keeps distinct withheld answers across an ordinary reply and discards their legacy mirrors", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const item = { type: "agentMessage", id: "first", text: "BLUE PAPER MARKER", moderation: { moderated: true } };
+    const last = { ...item, id: "last" };
+    const replay = extractThreadReplayFromReadResult({ thread: {
+      turns: [{ id: "turn", items: [item, { type: "agentMessage", id: "middle", text: "Ordinary" }, last] }],
+      messages: [{ role: "assistant", messageId: last.id, text: last.text }],
+    } });
+    expect(replay.messages.map((message) => message.id)).toEqual(["first", "middle", "last"]);
+    expect(replay.lastAssistantMessage).toBe(replay.messages[0].text);
+    expect(JSON.stringify(replay)).not.toContain(item.text);
+  });
+
+  it.each([
+    [undefined, /^Blue paper$/],
+    [{ moderated: false, display: null }, /^Blue paper$/],
+    [{ moderated: true, display: { mode: "show", version: 1, trustedContacts: "skip" } }, /^Blue paper$/],
+    ...(["prompt", "answer"] as const).map((subject) => [
+      { moderated: true, display: { mode: "show", version: 1, trustedContacts: "check", extension: "ok",
+        annotation: { kind: "wellbeingHelpline", subject } } },
+      new RegExp(`^Blue paper.*${subject === "prompt" ? "your message" : "this answer"}.*helpline`, "is"),
+    ] as const),
+  ] as const)("preserves the allowed body and applies its show annotation once (%j)", async (moderation, expected) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [{
+      id: "answer", type: "agentMessage", text: "Blue paper", moderation,
+    }] }] } });
+    expect(replay.lastAssistantMessage).toMatch(expected);
+    expect(replay.entries[0]).toMatchObject({ text: replay.lastAssistantMessage });
+    expect(replay.messages[0].text).toBe(replay.lastAssistantMessage);
+  });
+
+  it.each([
+    ["hide", { moderated: true, display: { version: 1, mode: "hide", replacement: { kind: "wellbeingPromptHelpline" } } }],
+    ["annotated", { moderated: true, display: { version: 1, mode: "show", trustedContacts: "check",
+      annotation: { kind: "wellbeingHelpline", subject: "prompt" } } }],
+    ["ordinary", null],
+  ] as const)("releases the completed %s display text on 0.174, even after a provisional delta", async (kind, moderation) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "blue-thread", turnId: "paper-turn" };
+      const body = "BLUE PAPER MARKER";
+      const item = { type: "agentMessage", id: "blue", text: body, phase: "final_answer", moderation: null };
+      // Codex can synthesize a populated start, or send a delta before the decision.
+      transport.emitInbound({ method: "item/started", params: { ...ids, item } });
+      transport.emitInbound({ method: "item/agentMessage/delta", params: { ...ids, itemId: item.id, delta: body } });
+      if (moderation) transport.emitInbound({ method: "turn/moderationMetadata", params: { ...ids, metadata: {
+        final_answer_moderation: { item_id: item.id, ...moderation }, generation: { private: "GREY PAPER MARKER" },
+      } } });
+      transport.emitInbound({ method: "rawResponseItem/completed", params: { ...ids,
+        item: { type: "message", role: "assistant", content: [{ type: "output_text", text: body }] } } });
+      transport.emitInbound({ method: "rawResponse/completed", params: { ...ids,
+        responseId: "paper-response", usage: null, usageMetadata: null } });
+      const completed = { ...item, moderation };
+      transport.emitInbound({ method: "item/completed", params: { ...ids, item: completed } });
+      transport.emitInbound({ method: "turn/completed", params: { ...ids,
+        turn: { id: ids.turnId, status: "completed", items: [completed] } } });
+      await vi.waitFor(() => expect(notifications.at(-1)?.method).toBe("turn/completed"));
+      expect(JSON.stringify(notifications)).not.toContain("GREY PAPER MARKER");
+      const completion = notifications.findIndex((event) => event.method === "item/completed");
+      expect(completion).toBeGreaterThan(0);
+      expect(JSON.stringify(notifications.slice(0, completion))).not.toContain(body);
+      expect(JSON.stringify(notifications).includes(body)).toBe(kind !== "hide");
+      const expected = kind === "ordinary" ? body : expect.stringMatching(/helpline/i);
+      const events = notifications.map((notification) => ({ backend: "codex" as const, notification }));
+      expect(events.map(assistantDeltaForBackendEvent).filter(Boolean)).toEqual([]);
+      expect(events.map(assistantTextForBackendEvent).filter(Boolean)).toEqual([expected]);
+      expect(notifications.find((event) => event.method === "item/completed")).toMatchObject({
+        params: { item: { id: item.id, text: expected } },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("filters injected Agent memory from live and replayed user items while preserving quoted markers", async () => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient();
@@ -1940,8 +2048,9 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it("carries partial-answer phases from item start to phase-less deltas until turn completion", async () => {
+  it("carries pre-0.174 partial-answer phases from item start to phase-less deltas until turn completion", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.serverVersion = "0.173.0";
     const client = new CodexAppServerClient();
     const notifications: AppServerNotification[] = [];
     client.onNotification((notification) => { notifications.push(notification); });
@@ -1978,6 +2087,7 @@ describe("CodexAppServerClient", () => {
         .map((event) => (event.params as { phase?: string }).phase))
         .toEqual(["partial", "final", undefined]);
     } finally {
+      MockTransport.serverVersion = "1.0.0";
       await client.close();
     }
   });

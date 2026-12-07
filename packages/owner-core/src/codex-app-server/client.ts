@@ -38,6 +38,7 @@ import {
   codexMentionFilePart,
   isCodexFileReferencePreamble,
 } from "@pwragent/shared/attached-file-references";
+import { presentCodexAgentMessage, withAnswerText } from "./answer-display";
 import { normalizeAutoReviewNotification } from "./auto-review";
 import { isBlockedCapturedShellEnvironmentKey } from "../agent-setup-variables";
 import { rememberBoundedMap } from "../bounded-map";
@@ -130,6 +131,7 @@ import type {
   AppServerThreadFilePart,
   AppServerThreadImagePart,
   AppServerThreadMessagePart,
+  AppServerThreadMessage,
   AppServerThreadMessageEntry,
   AppServerTranscriptPhase,
   AppServerThreadPlanEntry,
@@ -789,6 +791,7 @@ const CODEX_SERVER_NOTIFICATION_DISPOSITIONS = {
   "model/verification": "known",
   "windows/worldWritableWarning": "known",
   deprecationNotice: "handled-early",
+  "turn/moderationMetadata": "handled-early",
   "thread/realtime/started": "handled-early",
   "thread/realtime/itemAdded": "handled-early",
   "thread/realtime/item/started": "handled-early",
@@ -813,8 +816,8 @@ const CODEX_SERVER_NOTIFICATION_DISPOSITIONS = {
   "thread/attachment/updated": "unmodeled",
   "thread/environment/connected": "unmodeled",
   "thread/environment/disconnected": "unmodeled",
-  "rawResponseItem/completed": "unmodeled",
-  "rawResponse/completed": "unmodeled",
+  "rawResponseItem/completed": "handled-early",
+  "rawResponse/completed": "handled-early",
   "command/exec/outputDelta": "unmodeled",
   "process/outputDelta": "unmodeled",
   "process/exited": "unmodeled",
@@ -824,7 +827,6 @@ const CODEX_SERVER_NOTIFICATION_DISPOSITIONS = {
   "externalAgentConfig/import/completed": "unmodeled",
   "modelProvider/authRecoveryStarted": "unmodeled",
   "modelProvider/authRecoveryCompleted": "unmodeled",
-  "turn/moderationMetadata": "unmodeled",
   "fuzzyFileSearch/sessionUpdated": "unmodeled",
   "fuzzyFileSearch/sessionCompleted": "unmodeled",
   "windowsSandbox/setupCompleted": "unmodeled",
@@ -1932,6 +1934,7 @@ function normalizeServerNotification(
   method: string,
   params: unknown,
   liveMessagePhases: Map<string, LiveAgentMessagePhase>,
+  holdAgentText: boolean,
   guardianDenialLimitMessage?: string,
 ): AppServerNotification {
   const autoReview = normalizeAutoReviewNotification(method, params);
@@ -1983,10 +1986,12 @@ function normalizeServerNotification(
   // extraction all already key on `turn/failed`. Doing the alias here keeps the
   // Codex-specific shape out of every downstream consumer.
   const turnRecord = asRecord(record.turn);
-  const turnWithSafeItems = turnRecord && Array.isArray(turnRecord.items)
-    ? { ...turnRecord, items: turnRecord.items.map((value) => {
-      const item = asRecord(value);
-      return item ? withoutAgentMemoryInput(item) : value;
+  const turnWithSafeItems = turnRecord && projectNotificationTurn(turnRecord);
+  const thread = asRecord(record.thread);
+  const threadWithSafeTurns = thread && Array.isArray(thread.turns)
+    ? { ...thread, turns: thread.turns.map((turn) => {
+      const wrapped = asRecord(turn);
+      return wrapped ? projectNotificationTurn(wrapped) : turn;
     }) }
     : undefined;
   const failedTurn = normalizeFailedTurnCompletedNotification(
@@ -2002,7 +2007,8 @@ function normalizeServerNotification(
   const itemRecord = asRecord(record.item);
   const normalizedItem =
     itemRecord && (method === "item/started" || method === "item/completed")
-      ? normalizeLiveNotificationItem(itemRecord)
+      ? normalizeLiveNotificationItem(method === "item/started" && holdAgentText && itemRecord.type === "agentMessage"
+        ? withAnswerText(itemRecord, "") : itemRecord)
       : undefined;
   // Codex deltas omit phase. Carry the item's phase so every live consumer
   // applies the same interim-answer policy as thread/read replay.
@@ -2034,6 +2040,7 @@ function normalizeServerNotification(
     params: {
       ...record,
       ...(turnWithSafeItems ? { turn: turnWithSafeItems } : {}),
+      ...(threadWithSafeTurns ? { thread: threadWithSafeTurns } : {}),
       ...(configWarningMetadata ?? {}),
       ...(blockedError ? { error: blockedError } : {}),
       ...(normalizedItem ? {
@@ -2161,10 +2168,27 @@ function extractConfigWarningMetadata(
   };
 }
 
+function projectNotificationTurn(turn: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(turn.items)) return turn;
+  let hasDisplayDecision = false;
+  const items = turn.items.map((value) => {
+    const item = asRecord(value);
+    if (!item) return value;
+    const presented = presentCodexAgentMessage(item);
+    if (presented !== item) hasDisplayDecision = true;
+    return withoutAgentMemoryInput(presented);
+  });
+  const result: Record<string, unknown> = { ...turn, items };
+  // Codex supplies its answer in items. A compatibility output must never supersede that decision.
+  if (hasDisplayDecision) delete result.output;
+  return result;
+}
+
 function normalizeLiveNotificationItem(
-  item: Record<string, unknown>
+  raw: Record<string, unknown>,
 ): Record<string, unknown> {
-  const normalized = { ...withoutAgentMemoryInput(item) };
+  const item = withoutAgentMemoryInput(presentCodexAgentMessage(raw));
+  const normalized = { ...item };
   if (item.type === "agentMessage") {
     const phase = normalizeAgentMessagePhase(pickString(item, ["phase"]));
     if (phase) normalized.phase = phase;
@@ -2847,7 +2871,10 @@ function normalizeSuppressionText(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-function collectReviewSuppressionTexts(value: unknown): Set<string> {
+function collectReviewSuppressionTexts(
+  value: unknown,
+  displayedAnswers?: Map<string, Record<string, unknown>>,
+): Set<string> {
   const output = new Set<string>();
 
   const visit = (node: unknown): void => {
@@ -2856,10 +2883,10 @@ function collectReviewSuppressionTexts(value: unknown): Set<string> {
       return;
     }
 
-    const record = asRecord(node);
-    if (!record) {
-      return;
-    }
+    const raw = asRecord(node);
+    if (!raw) return;
+    const record = presentCodexAgentMessage(raw);
+    if (record !== raw && typeof record.id === "string") displayedAnswers?.set(record.id, record);
 
     const role = normalizeConversationRole(
       pickString(record, ["role", "author", "speaker", "source", "type"])
@@ -3247,7 +3274,7 @@ export function buildMessageContent(item: Record<string, unknown>): {
   parts?: AppServerThreadMessagePart[];
   text: string;
 } {
-  const { item: record, mimeTypes } = withoutCodexFileReferencePreamble(withoutAgentMemoryInput(item));
+  const { item: record, mimeTypes } = withoutCodexFileReferencePreamble(withoutAgentMemoryInput(presentCodexAgentMessage(item)));
   const structuredParts = [
     ...extractStructuredMessageParts(record.content),
     ...extractStructuredMessageParts(record.parts),
@@ -3375,12 +3402,16 @@ function messagesAreNearDuplicateImagePrompts(
 
 function appendConversationMessage(
   output: AppServerThreadReplay["messages"],
-  message: AppServerThreadReplay["messages"][number]
+  indicesByText: Map<string, number[]>,
+  message: AppServerThreadReplay["messages"][number],
 ): void {
-  const existingIndex = output.findIndex((candidate) =>
-    messagesAreNearDuplicateImagePrompts(candidate, message)
+  const indices = indicesByText.get(message.text);
+  const existingIndex = indices?.find((index) =>
+    messagesAreNearDuplicateImagePrompts(output[index], message)
   );
-  if (existingIndex === -1) {
+  if (existingIndex === undefined) {
+    if (indices) indices.push(output.length);
+    else indicesByText.set(message.text, [output.length]);
     output.push(message);
     return;
   }
@@ -3393,7 +3424,10 @@ function appendConversationMessage(
 
 function extractConversationMessages(value: unknown): AppServerThreadReplay["messages"] {
   const output: AppServerThreadReplay["messages"] = [];
-  const suppressedAssistantTexts = collectReviewSuppressionTexts(value);
+  const displayedAnswers = new Map<string, Record<string, unknown>>();
+  const suppressedAssistantTexts = collectReviewSuppressionTexts(value, displayedAnswers);
+  const emittedAnswers = new Set<string>();
+  const indicesByText = new Map<string, number[]>();
   const nativeReviewTurnIds = collectNativeReviewTurnIds(value);
   const timestampKeys = [
     "createdAt",
@@ -3410,10 +3444,15 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
       return;
     }
 
-    const record = asRecord(node);
-    if (!record) {
-      return;
-    }
+    const raw = asRecord(node);
+    if (!raw) return;
+    // Legacy message mirrors can omit the typed item decision. Resolve them by
+    // id before visiting their parts; equal replacement text is not identity.
+    const role = normalizeConversationRole(pickString(raw, ["role", "author", "speaker", "source", "type"]));
+    const messageId = role ? pickString(raw, ["id", "messageId", "message_id", "itemId", "item_id"]) : undefined;
+    const answer = role === "assistant" && messageId ? displayedAnswers.get(messageId) : undefined;
+    if (answer && messageId && (raw.moderation == null || emittedAnswers.has(messageId))) return;
+    const record = answer ?? presentCodexAgentMessage(raw);
     const recordCreatedAt = normalizeEpochTimestamp(
       pickNumber(record, timestampKeys)
     );
@@ -3428,25 +3467,26 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
         return candidate && normalizeReviewEventItem(candidate) !== undefined;
       })
       || (recordRootTurnId !== undefined && nativeReviewTurnIds.has(recordRootTurnId));
-    const role = normalizeConversationRole(
-      pickString(record, ["role", "author", "speaker", "source", "type"])
-    );
-    const content = buildMessageContent(record);
+    const content = role ? buildMessageContent(record) : undefined;
     if (
-      role &&
+      role && content &&
       (content.text || content.parts?.length) &&
       !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn)
     ) {
-      appendConversationMessage(output, {
-        id:
-          pickString(record, ["id", "messageId", "message_id", "itemId", "item_id"]) ??
-          `message-${output.length + 1}`,
+      const message: AppServerThreadMessage = {
+        id: messageId ?? `message-${output.length + 1}`,
         role,
         text: content.text,
         ...(role === "assistant" ? asyncQuestionMetadata(record) : {}),
         ...(content.parts ? { parts: content.parts } : {}),
-        createdAt
-      });
+        createdAt,
+      };
+      if (answer) {
+        emittedAnswers.add(message.id);
+        output.push(message);
+      } else {
+        appendConversationMessage(output, indicesByText, message);
+      }
     }
 
     for (const key of [
@@ -6149,6 +6189,7 @@ function extractThreadEntries(
       ? turn.items
           .map((entry) => asRecord(entry))
           .filter((entry): entry is Record<string, unknown> => entry !== null)
+          .map(presentCodexAgentMessage)
       : [];
     const assistantImageParts = dedupeImageParts(
       rawItems.flatMap((item) => [
@@ -8968,6 +9009,7 @@ export class CodexAppServerClient {
   private initialized = false;
   private tokenMiserActivationNegotiated = false;
   private initializationPromise: Promise<void> | null = null;
+  private holdProvisionalAgentText = true;
   private initializeResult: InitializeResult | null = null;
   private threadGoalSupport: "unknown" | "available" | "unavailable" = "unknown";
   private availableHelperModels: BackendModelOption[] = [];
@@ -9182,6 +9224,16 @@ export class CodexAppServerClient {
       const params = this.modelProviderTranslator
         ? this.modelProviderTranslator.translateNotification(method, rawParams)
         : rawParams;
+      // Some provider builds backport the item contract before their version reaches 0.174.
+      if (!this.holdProvisionalAgentText && method === "item/started") {
+        const item = asRecord(asRecord(params)?.item);
+        if (item?.type === "agentMessage" && Object.hasOwn(item, "moderation")) this.holdProvisionalAgentText = true;
+      }
+      // The opaque turn envelope can contain private classifier data. Codex puts the
+      // authoritative, item-scoped public decision on the completed answer.
+      // Opt-in raw Response events also contain the original model body.
+      if (method === "turn/moderationMetadata" || method === "rawResponseItem/completed"
+        || method === "rawResponse/completed") return;
       if (method === "deprecationNotice") {
         // Protocol migration guidance belongs in diagnostics, not thread UI.
         const notice = asRecord(params) ?? {};
@@ -9273,6 +9325,7 @@ export class CodexAppServerClient {
         method,
         params,
         this.liveMessagePhases,
+        this.holdProvisionalAgentText,
         this.takeGuardianDenialLimitMessage(method, params),
       );
       const helperThreadId = extractThreadIdFromNotification(normalized, params);
@@ -9400,6 +9453,9 @@ export class CodexAppServerClient {
         this.noteLiveTurnActivity();
       }
 
+      // A 0.174 delta can precede its moderation decision. It still counts as
+      // watchdog progress, but only item/completed releases the answer to listeners.
+      if (this.holdProvisionalAgentText && method === "item/agentMessage/delta") return;
       if (method === "thread/started") {
         await this.recordThreadNameWithCodex(params);
       }
@@ -10178,6 +10234,7 @@ export class CodexAppServerClient {
     this.liveMessagePhases.clear();
     this.initializationPromise = null;
     this.initializeResult = null;
+    this.holdProvisionalAgentText = true;
     this.threadGoalSupport = "unknown";
     this.availableHelperModels = [];
     this.helperModelsRead = false;
@@ -14703,6 +14760,8 @@ export class CodexAppServerClient {
         const result = await this.rawConnection.request("initialize", initializeParams);
         assertNotClosed();
         this.initializeResult = parseInitializeResponse(result);
+        this.holdProvisionalAgentText = this.getProtocolCompatibility().supportsAnswerModeration
+          || !codexVersionFromUserAgent(this.initializeResult?.userAgent);
         this.tokenMiserActivationNegotiated = Boolean(activationNonce);
       } catch (error) {
         if (!isAlreadyInitializedError(error)) {
