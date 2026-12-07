@@ -1,3 +1,4 @@
+import type { FactoryTrackerWorkItem } from "@pwragent/owner-core/factory-tracker";
 import {
   computeDagFixpoint,
   detectCycleReachableFromSeeds,
@@ -246,6 +247,90 @@ export function buildLocalDagGraph(
   };
 }
 
+/**
+ * Builds normalized DAG nodes and edges from unified `FactoryTrackerWorkItem[]`
+ * for any tracker source (local, GitHub Issues / red-main, or Linear).
+ */
+export function buildTrackerDagGraph(
+  items: readonly FactoryTrackerWorkItem[],
+  persistedStateById?: ReadonlyMap<string, FactoryDeliveryLoopState>,
+): { nodes: DagHydrationNode[]; edges: DagHydrationEdge[] } {
+  const nodesById = new Map<string, DagHydrationNode>();
+  const edges: DagHydrationEdge[] = [];
+
+  for (const item of items) {
+    const effectiveState = persistedStateById?.get(item.id) ?? item.state;
+    nodesById.set(item.id, {
+      id: item.id,
+      key: item.key,
+      title: item.title,
+      source: item.source,
+      status: mapDeliveryLoopStateToDagStatus(effectiveState),
+      priority: typeof item.priority === "number" && Number.isInteger(item.priority)
+        ? Math.max(0, Math.min(4, item.priority))
+        : 2,
+      ...(item.url ? { externalUrl: item.url } : {}),
+    });
+  }
+
+  const ensureStubNode = (
+    ref: { id: string; key: string; state: FactoryDeliveryLoopState; title?: string; url?: string },
+    source: FactoryDeliveryLoopIssueSource,
+  ) => {
+    if (nodesById.has(ref.id)) return;
+    nodesById.set(ref.id, {
+      id: ref.id,
+      key: ref.key,
+      title: ref.title ?? ref.key,
+      source,
+      status: mapDeliveryLoopStateToDagStatus(ref.state),
+      priority: 2,
+      ...(ref.url ? { externalUrl: ref.url } : {}),
+      stubOnly: true,
+    });
+  };
+
+  for (const item of items) {
+    for (const blocker of item.blockedBy) {
+      ensureStubNode(blocker, item.source);
+      edges.push({
+        fromId: blocker.id,
+        toId: item.id,
+        kind: "blocks",
+      });
+    }
+    for (const blockedTarget of item.blocks ?? []) {
+      ensureStubNode(blockedTarget, item.source);
+      edges.push({
+        fromId: item.id,
+        toId: blockedTarget.id,
+        kind: "blocks",
+      });
+    }
+    if (item.parent) {
+      ensureStubNode(item.parent, item.source);
+      edges.push({
+        fromId: item.parent.id,
+        toId: item.id,
+        kind: "parent-child",
+      });
+    }
+    for (const subIssue of item.subIssues ?? []) {
+      ensureStubNode(subIssue, item.source);
+      edges.push({
+        fromId: item.id,
+        toId: subIssue.id,
+        kind: "parent-child",
+      });
+    }
+  }
+
+  return {
+    nodes: [...nodesById.values()],
+    edges,
+  };
+}
+
 export function convertGithubIssuesToWorkItems(
   githubIssues: readonly HydratedGithubIssue[],
 ): HydratedGithubWorkItem[] {
@@ -254,6 +339,8 @@ export function convertGithubIssuesToWorkItems(
     key: gh.key,
     title: gh.title,
     ...(gh.body ? { description: gh.body } : {}),
+    kind: "issue",
+    externalUrl: gh.url,
     state: mapGithubIssueStateToDeliveryLoopState(gh.state, gh.stateReason),
     forceStateOverride: gh.state === "closed",
     labels: gh.labels,
@@ -273,10 +360,13 @@ export interface HydrateDeliveryLoopDagInput {
   /** When false (e.g. dry-run tick), computes readiness purely in memory with zero SQLite commits. */
   persist: boolean;
   linearIssues?: readonly HydratedLinearIssue[];
+  linearTrackerItems?: readonly FactoryTrackerWorkItem[];
   linearFullSync?: boolean;
   githubIssues?: readonly HydratedGithubIssue[];
+  githubTrackerItems?: readonly FactoryTrackerWorkItem[];
   githubFullSync?: boolean;
   localWorkItems?: readonly HydratedLocalWorkItem[];
+  localTrackerItems?: readonly FactoryTrackerWorkItem[];
   mergedIssues: readonly FactoryDeliveryLoopIssueInput[];
   now: number;
 }
@@ -403,18 +493,24 @@ export function hydrateDeliveryLoopGraphToDag(
     mergedStateById.set(issue.id, issue.state);
   }
 
-  const linearGraph = input.linearIssues && input.linearIssues.length > 0
-    ? buildLinearDagGraph(input.linearIssues, mergedStateById)
-    : undefined;
-  const githubGraph = input.githubIssues && input.githubIssues.length > 0
-    ? buildGithubDagGraph(input.githubIssues, mergedStateById)
-    : undefined;
+  const linearGraph = input.linearTrackerItems && input.linearTrackerItems.length > 0
+    ? buildTrackerDagGraph(input.linearTrackerItems, mergedStateById)
+    : input.linearIssues && input.linearIssues.length > 0
+      ? buildLinearDagGraph(input.linearIssues, mergedStateById)
+      : undefined;
+  const githubGraph = input.githubTrackerItems && input.githubTrackerItems.length > 0
+    ? buildTrackerDagGraph(input.githubTrackerItems, mergedStateById)
+    : input.githubIssues && input.githubIssues.length > 0
+      ? buildGithubDagGraph(input.githubIssues, mergedStateById)
+      : undefined;
   const localItemsForDag = input.localWorkItems && input.localWorkItems.length > 0
     ? input.localWorkItems
     : input.mergedIssues.filter((issue) => issue.source === "local_todo" || issue.source === "local_brief");
-  const localGraph = localItemsForDag.length > 0
-    ? buildLocalDagGraph(localItemsForDag)
-    : undefined;
+  const localGraph = input.localTrackerItems && input.localTrackerItems.length > 0
+    ? buildTrackerDagGraph(input.localTrackerItems, mergedStateById)
+    : localItemsForDag.length > 0
+      ? buildLocalDagGraph(localItemsForDag)
+      : undefined;
 
   const syncResults: FactoryWorkItemDagSyncResult[] = [];
   const cycleWarnings: string[] = [];
@@ -726,9 +822,34 @@ export function hydrateDeliveryLoopGraphToDag(
           edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, { ...edge, source: edgeSource });
         }
       } else {
+        // Maintain an incremental adjacency index instead of rebuilding over
+        // edgeByKey on every edge (avoids O(E^2) fallback on large batches).
+        const outByFrom = new Map<string, DagEdgeCore[]>();
+        const inByTo = new Map<string, DagEdgeCore[]>();
+        const addToIndex = (edge: DagEdgeCore) => {
+          let out = outByFrom.get(edge.fromId);
+          if (!out) {
+            out = [];
+            outByFrom.set(edge.fromId, out);
+          }
+          out.push(edge);
+          let inc = inByTo.get(edge.toId);
+          if (!inc) {
+            inc = [];
+            inByTo.set(edge.toId, inc);
+          }
+          inc.push(edge);
+        };
+        for (const existingEdge of edgeByKey.values()) {
+          addToIndex(existingEdge);
+        }
+        const incrementalAccessor: DagGraphAccessor = {
+          getNode: (id) => nodeById.get(id),
+          getOutgoingEdges: (fromId) => outByFrom.get(fromId) ?? [],
+          getIncomingEdges: (toId) => inByTo.get(toId) ?? [],
+        };
         for (const edge of newEdgesToCheck) {
-          const accessor = buildInMemoryAccessor(edgeByKey.values());
-          const cycle = wouldEdgeCreateCycle(edge, accessor);
+          const cycle = wouldEdgeCreateCycle(edge, incrementalAccessor);
           if (cycle.hasCycle) {
             rejectedCount += 1;
             if (cycle.cyclePath) {
@@ -738,7 +859,9 @@ export function hydrateDeliveryLoopGraphToDag(
             recordCyclePeer(edge.toId, edge.fromId);
             continue;
           }
-          edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, { ...edge, source: edgeSource });
+          const acceptedEdge: InMemoryEdge = { ...edge, source: edgeSource };
+          edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, acceptedEdge);
+          addToIndex(acceptedEdge);
         }
       }
     }

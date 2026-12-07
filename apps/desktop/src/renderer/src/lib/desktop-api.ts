@@ -178,6 +178,7 @@ import type {
   HandoffInstanceThreadResult,
   RetryThreadHandoffNowRequest,
   StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
   ThreadEvacuationIdRequest,
   ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
@@ -321,6 +322,7 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
   OpenTranscriptPdfRequest,
@@ -1262,6 +1264,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   cancelThreadHandoff?: (request: CancelThreadHandoffRequest) => Promise<void>;
   /** Asks a handoff held by a dropped connection to reconnect now. */
   retryThreadHandoffNow?: (request: RetryThreadHandoffNowRequest) => Promise<void>;
+  /** Stops the source turn a send waits on, and sends a transcript digest instead. */
+  stopThreadHandoffWait?: (request: StopThreadHandoffWaitRequest) => Promise<void>;
   /** Progress of handoffs this window started. Returns an unsubscribe. */
   onThreadHandoffProgress?: (
     callback: (progress: ThreadHandoffProgress) => void,
@@ -2393,6 +2397,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   renderComposerPdfPreview?: (
     request: RenderComposerPdfPreviewRequest,
   ) => Promise<RenderComposerPdfPreviewResponse>;
+  readTranscriptAudio?: (request: ReadTranscriptAudioRequest) => Promise<string>;
   /** Render page one of a PDF the owner retained when it was sent. */
   renderTranscriptPdfCover?: (
     request: RenderTranscriptPdfCoverRequest,

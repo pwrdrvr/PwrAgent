@@ -172,6 +172,7 @@ type TranscriptListProps = {
     | "onAgentEvent"
     | "readThread"
     | "openTranscriptPdf"
+    | "readTranscriptAudio"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
   > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "readAppMetadata" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;

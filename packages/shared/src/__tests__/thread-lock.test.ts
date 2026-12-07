@@ -10,6 +10,7 @@ import {
   THREAD_LOCK_RECENT_NOTE_MAX_LENGTH,
   THREAD_LOCK_RECENT_NOTES_LIMIT,
   threadLockRefusalMessage,
+  threadMovingRefusalMessage,
 } from "../thread-lock";
 
 describe("thread lock notes", () => {
@@ -77,5 +78,14 @@ describe("thread lock refusal", () => {
     expect(isThreadLockRefusal(threadLockRefusalMessage({ note: "Repair in progress" }))).toBe(true);
     expect(isThreadLockRefusal(`Remote error: ${threadLockRefusalMessage({})}`)).toBe(true);
     expect(isThreadLockRefusal("A turn is already active on this thread.")).toBe(false);
+  });
+});
+
+describe("threadMovingRefusalMessage", () => {
+  it("names the machine and is held like a lock refusal", () => {
+    expect(threadMovingRefusalMessage("Studio")).toBe("This thread is moving to Studio.");
+    expect(threadMovingRefusalMessage("  ")).toBe("This thread is moving to another machine.");
+    expect(isThreadLockRefusal(threadMovingRefusalMessage("Studio"))).toBe(true);
+    expect(isThreadLockRefusal("Studio is moving to a new office.")).toBe(false);
   });
 });

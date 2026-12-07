@@ -12,22 +12,25 @@ import {
   createFactoryDeliveryLoopRuntime,
   type FactoryDeliveryLoopRuntime,
 } from "./factory/factory-delivery-loop-runtime";
-import { createFactoryDeliveryLoopLinearClient } from "./factory/factory-delivery-loop-linear";
+import {
+  createFactoryDeliveryLoopLinearClient,
+  createLinearFactoryTracker,
+} from "./factory/factory-delivery-loop-linear";
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
-import { createFactoryWorkItemDagGithubClient } from "./factory/factory-work-item-dag-github";
+import { createGithubFactoryTracker } from "./factory/factory-tracker-github";
+import { createLocalFactoryTracker } from "./factory/factory-tracker-local";
 import { createFactoryWorkItemDagStorage } from "./storage/factory-admission-storage";
 import {
   createCachedOperatorReplyChecker,
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
-  hydrateLocalTodosAsDeliveryLoopItems,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
 import {
   createDeliveryLoopIntakeTriager,
   createSystemOneJevTriageClient,
-} from "./factory/factory-autopilot-intake";
+} from "./factory/factory-intake-triage";
 import {
   isDecisionProviderEnabled,
   readSystemOneTarget,
@@ -2058,11 +2061,46 @@ wireOwnerRendererEvents();
       isGithubEnabled: () => settings.isForgeEnabled("github"),
       resolveRepository: resolveGithubRepository,
     });
-    const githubIssuesClient = createFactoryWorkItemDagGithubClient({
+    const localTracker = createLocalFactoryTracker({
+      listTodos: () => getThreadTodoService().list({ status: "all" }),
+      resolveRepositoryKeys: async (projectKey) => {
+        const repo = await resolveGithubRepository(projectKey);
+        if (!repo) return undefined;
+        return new Set([
+          `${repo.host}/${repo.owner}/${repo.repo}`.toLowerCase(),
+          `${repo.owner}/${repo.repo}`.toLowerCase(),
+        ]);
+      },
+      onTransition: async ({ source, sourceTodoId, nextState }) => {
+        if (source !== "local_todo" || !sourceTodoId || nextState !== "done") return;
+        try {
+          getThreadTodoService().resolve({
+            id: sourceTodoId,
+            status: "done",
+            allowOpenItems: true,
+          });
+        } catch {
+          // Ignore already-resolved or missing to-do cards.
+        }
+      },
+    });
+    const githubTracker = createGithubFactoryTracker({
       requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
       isGithubEnabled: () => settings.isForgeEnabled("github"),
       resolveRepository: resolveGithubRepository,
+      resolveDefaultBranch: factoryAutopilot
+        ? async (projectKey) => {
+          const parsed = await factoryAutopilot.readPolicy(projectKey);
+          const ref = parsed.policy.source.ref?.trim();
+          if (!ref) return undefined;
+          return ref
+            .replace(/^refs\/remotes\/origin\//, "")
+            .replace(/^refs\/heads\//, "")
+            .replace(/^origin\//, "");
+        }
+        : undefined,
     });
+    const linearTracker = createLinearFactoryTracker(linearClient);
     const resolveDeliveryLoopHostLabel = (): string | undefined => {
       const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
       return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
@@ -2082,9 +2120,12 @@ wireOwnerRendererEvents();
       }),
     });
     const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
-      linearClient,
+      trackers: {
+        local: localTracker,
+        github: githubTracker,
+        linear: linearTracker,
+      },
       githubClient,
-      githubIssuesClient,
       dagStore: factoryWorkItemDag,
       triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
         await deliveryLoopTriager.triageIssue({
@@ -2092,14 +2133,6 @@ wireOwnerRendererEvents();
           existingIssues,
           specNeededThreshold,
         }),
-      listLocalWorkItems: async ({ projectKey, persistedIssues }) => {
-        const todos = getThreadTodoService().list({ status: "all" });
-        return hydrateLocalTodosAsDeliveryLoopItems({
-          projectKey,
-          todos,
-          persistedIssues,
-        });
-      },
       dispatchThread: async ({
         projectKey,
         projectDir,
@@ -2192,18 +2225,6 @@ wireOwnerRendererEvents();
         // Archive cleans up only non-primary managed worktrees after snapshotting.
         await registry.archiveThread({ backend, threadId });
       },
-      onLocalIssueTransition: async ({ source, sourceTodoId, nextState }) => {
-        if (source !== "local_todo" || !sourceTodoId || nextState !== "done") return;
-        try {
-          getThreadTodoService().resolve({
-            id: sourceTodoId,
-            status: "done",
-            allowOpenItems: true,
-          });
-        } catch {
-          // Ignore already-resolved or missing to-do cards.
-        }
-      },
       readTaskStatus: async (taskId, options) => {
         const ref = parseThreadUrl(taskId);
         const backend = ref?.backend ?? "codex";
@@ -2234,9 +2255,10 @@ wireOwnerRendererEvents();
     const runtime = createFactoryDeliveryLoopRuntime({
       dagStore: factoryWorkItemDag,
       leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
-      readLinearTeamKey: factoryAutopilot
-        ? async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy.intake.linearTeam
+      readRepoPolicy: factoryAutopilot
+        ? async (projectKey) => await factoryAutopilot.readPolicy(projectKey)
         : undefined,
+      checkTrackerAvailability: deliveryLoopWiring.checkTrackerAvailability,
       syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
       ports: deliveryLoopWiring.ports,
       onSchedulerError: (projectKey, error) => {

@@ -8234,6 +8234,75 @@
   font-size: 12px;
 }
 
+.factory-loop-card__mode {
+  height: 26px;
+}
+
+.factory-loop-card__mode .factory-view-switch__button {
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.factory-loop-card__mode-note {
+  padding: 2px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.factory-loop-card__sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.factory-loop-card__sources-lbl {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.factory-loop-card__source-list,
+.factory-loop-card__source {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.factory-loop-card__source .factory-filter:disabled {
+  cursor: default;
+}
+
+.factory-loop-card__source .factory-filter:disabled:not([aria-pressed="true"]) {
+  opacity: 0.55;
+}
+
+.factory-loop-card__source .factory-filter[aria-pressed="true"]:disabled:hover {
+  background: var(--accent-soft);
+}
+
+.factory-loop-card .factory-loop-card__source .select-trigger {
+  min-height: 26px;
+  padding: 3px 8px;
+}
+
+.factory-loop-card__source .factory-loop-card__team-input {
+  width: 96px;
+  min-height: 26px;
+  padding: 3px 8px;
+}
+
+.factory-loop-card__provenance {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
 .factory-loop-pipe {
   display: grid;
 }

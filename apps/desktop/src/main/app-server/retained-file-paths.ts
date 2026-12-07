@@ -60,7 +60,9 @@ async function retainedListing(root: string, fs: RetainedFileSystem): Promise<Ma
 }
 
 function needsPath(part: { type: string }): part is AppServerThreadFilePart {
-  return part.type === "file" && !(part as AppServerThreadFilePart).path;
+  if (part.type !== "file") return false;
+  const file = part as AppServerThreadFilePart;
+  return !file.path && !file.audio;
 }
 
 /**

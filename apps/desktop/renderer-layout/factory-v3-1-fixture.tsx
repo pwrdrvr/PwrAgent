@@ -487,6 +487,7 @@ const api: Partial<DesktopApi> = {
       config: {
         ...baseCfg,
         enrolled: true,
+        mode: "live",
         caps: { ...baseCfg.caps, perTick: { ...baseCfg.caps.perTick, implement: 2 } },
       },
       issues: [

@@ -1022,6 +1022,8 @@ export type AppServerThreadImagePart = {
 };
 
 export type AppServerThreadFilePart = {
+  /** Native Codex audio source. A file ID alone has no playback endpoint. */
+  audio?: { url?: string; fileId?: string };
   type: "file";
   name: string;
   mimeType?: string;
@@ -1268,6 +1270,8 @@ export type AppServerThreadArtifactRef = AppServerThreadArtifactDetail & {
 
 export type AppServerResourceOwner = {
   server: string;
+  /** Environment on the originating native Codex MCP call. */
+  environmentId?: string;
   /** Distinguishes server-local resources when the upstream owner cannot be verified. */
   sourceKey?: string;
   /** Older transcripts used the requested gateway connection as a deduplication key. */

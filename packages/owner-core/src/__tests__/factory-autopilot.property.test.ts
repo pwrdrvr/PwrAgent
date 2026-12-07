@@ -98,7 +98,7 @@ Always run focused unit tests before opening a PR.
     const { policy, warnings } = parseFactoryPolicy(markdown, SOURCE);
     expect(policy.source.path).toBe(".pwragent/FACTORY.md");
     expect(policy.autopilot).toEqual({ mode: "enforce", dailySpendUsd: 45, maxConcurrentRuns: 2 });
-    expect(policy.intake).toEqual({ linearTeam: "PWR", label: "autopilot", redMain: true });
+    expect(policy.intake).toEqual({ linearTeam: "PWR", label: "autopilot", redMain: true, redMainSource: "repo" });
     expect(policy.triage).toEqual({ specNeededThreshold: 0.7, sensitiveForcesHuman: true });
     expect(policy.verify).toEqual({
       commands: ["pnpm typecheck", "pnpm lint:oxlint"],
@@ -1313,5 +1313,38 @@ describe("FactoryAutopilotEngine model properties", () => {
         expect(secondUpsert.cohort.caseCount).toBe(1);
       },
     ), { numRuns: 35 });
+  });
+
+  it("counterexample: malformed or oversized FACTORY.md never escalates explicit local autopilotMode=off", () => {
+    for (const raw of [
+      "---\nautopilot:\n  mode: enforce\n\tbroken: true\n---\n",
+      `---\nautopilot:\n  mode: enforce\n---\n${"x".repeat(130 * 1024)}`,
+    ]) {
+      const { policy, warnings } = parseFactoryPolicy(raw, SOURCE, { autopilotMode: "off" });
+      expect(policy.autopilot.mode).toBe("off");
+      expect(warnings.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("counterexample: explicit profile-local preferredBackend, linearTeam, and empty repo trackers[] are respected", () => {
+    const raw = [
+      "---",
+      "autopilot:",
+      "  mode: observe",
+      "  preferred_backend: codex",
+      "intake:",
+      "  linear_team: REPO",
+      "  trackers: []",
+      "---",
+    ].join("\n");
+    const { policy, warnings } = parseFactoryPolicy(raw, SOURCE, {
+      preferredBackend: "claude",
+      linearTeam: "LOC",
+    });
+    expect(warnings).toEqual([]);
+    expect(policy.preferredBackend).toBe("claude");
+    expect(policy.intake.linearTeam).toBe("LOC");
+    expect(policy.intake.trackers).toEqual([]);
+    expect(policy.intake.trackersSource).toBe("repo");
   });
 });

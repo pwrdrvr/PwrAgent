@@ -38,6 +38,7 @@ export function scopeDesktopApiToFederationTarget(
       `remote:${federationTarget.instanceId}`,
     );
   }
+  const readTranscriptAudio = desktopApi.readTranscriptAudio;
   const readTranscriptPdf = desktopApi.readTranscriptPdf;
   const readUsageActivity = desktopApi.readUsageActivity;
   const openMarkdownFileViewer = desktopApi.openMarkdownFileViewer;
@@ -163,6 +164,9 @@ export function scopeDesktopApiToFederationTarget(
     // this machine's default app.
     renderTranscriptPdfCover: scopedRenderTranscriptPdfCover,
     openTranscriptPdf: undefined,
+    readTranscriptAudio: readTranscriptAudio
+      ? async (request) => await readTranscriptAudio({ ...request, federationTarget })
+      : undefined,
     readTranscriptPdf: readTranscriptPdf
       ? async (request) => await readTranscriptPdf({ ...request, federationTarget })
       : undefined,

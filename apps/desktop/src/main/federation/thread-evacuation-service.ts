@@ -30,6 +30,12 @@ export type ThreadEvacuationDependencies = {
     onState: (state: ThreadHandoffSummarizeState) => void;
   }) => Promise<ThreadHandoffSummary>;
   send: (request: HandoffInstanceThreadRequest, options: ThreadHandoffSendOptions) => Promise<HandoffInstanceThreadResult>;
+  /**
+   * Refuses new turns on a summarized thread until its transfer settles, so
+   * nothing the summary does not describe can happen before the move.
+   * Returns the release, which is safe to call more than once.
+   */
+  hold?: (params: { backend: AppServerBackendKind; threadId: string; machine: string }) => () => void;
   onUpdate: (snapshot: ThreadEvacuationSnapshot) => void;
   now?: () => number;
   newId?: () => string;
@@ -67,6 +73,8 @@ type Entry = {
   request: StartThreadEvacuationRequest["threads"][number];
   summary?: ThreadHandoffSummary;
   controller: AbortController;
+  /** Set from the moment the summary is written until the transfer settles. */
+  releaseHold?: () => void;
 };
 
 type Run = {
@@ -92,6 +100,7 @@ export class ThreadEvacuationService {
   private readonly progressThrottleMs: number;
   private lastPublishedAt = 0;
   private progressTimer?: ReturnType<typeof setTimeout>;
+  private revision = 0;
 
   constructor(private readonly deps: ThreadEvacuationDependencies) {
     this.now = deps.now ?? Date.now;
@@ -104,6 +113,16 @@ export class ThreadEvacuationService {
       clearTimeout(this.progressTimer);
       this.progressTimer = undefined;
     }
+    if (this.run) {
+      for (const entry of this.run.entries) {
+        if (!SETTLED.has(entry.state.status)) entry.controller.abort();
+        this.releaseHold(entry);
+      }
+    }
+  }
+
+  isRunning(): boolean {
+    return this.run?.snapshot.phase === "running";
   }
 
   snapshot(): ThreadEvacuationSnapshot | undefined {
@@ -135,7 +154,7 @@ export class ThreadEvacuationService {
     const run: Run = {
       request, entries, cancelled: false,
       snapshot: {
-        evacuationId: this.newId(), targetInstanceId: request.targetInstanceId,
+        evacuationId: this.newId(), revision: ++this.revision, targetInstanceId: request.targetInstanceId,
         ...(request.targetLabel ? { targetLabel: request.targetLabel } : {}),
         phase: "running", quitWhenDone: request.quitWhenDone === true, startedAt: this.now(),
         threads: entries.map((entry) => entry.state),
@@ -159,13 +178,17 @@ export class ThreadEvacuationService {
         entry.controller.abort();
       } else if (!SETTLED.has(entry.state.status) && entry.state.progress?.cancelable !== false) {
         entry.controller.abort();
+        // A summarized thread waiting for a transfer slot is released now,
+        // not when a slot frees up and its turn finds the run cancelled.
+        if (entry.state.status !== "transferring") this.releaseHold(entry);
       }
     }
     this.finishIfSettled(run);
+    run.snapshot.revision = ++this.revision;
     this.publish(run);
   }
 
-  /** Runs the failed threads again, keeping summaries they already wrote. */
+  /** Runs the failed threads again, refreshing summaries before re-acquiring move holds. */
   retryFailed(evacuationId: string): ThreadEvacuationSnapshot {
     const run = this.current(evacuationId);
     if (run.snapshot.phase === "running") throw new Error("Wait for the current threads to finish.");
@@ -177,9 +200,13 @@ export class ThreadEvacuationService {
       entry.controller = new AbortController();
       entry.state.handoffId = this.newId();
       entry.state.status = "queued";
+      // Once the move hold was released on failure, the thread could run more turns;
+      // refresh the summary so retry drains any active turn and captures new work.
+      delete entry.summary;
       delete entry.state.error;
       delete entry.state.progress;
     }
+    run.snapshot.revision = ++this.revision;
     void this.drive(run, failed);
     this.publish(run);
     return structuredClone(run.snapshot);
@@ -198,6 +225,8 @@ export class ThreadEvacuationService {
       try {
         await this.moveOne(run, entry, summaries, transfers);
       } catch (error) {
+        this.releaseHold(entry);
+        delete entry.summary;
         if (entry.state.status !== "cancelled") {
           const aborted = entry.controller.signal.aborted
             || (error instanceof Error && error.name === "AbortError");
@@ -207,7 +236,9 @@ export class ThreadEvacuationService {
         delete entry.state.progress;
       }
       this.finishIfSettled(run);
-      this.publish(run);
+      run.snapshot.revision = ++this.revision;
+      if (run.snapshot.phase === "running") this.publishProgress(run);
+      else this.publish(run);
     }));
   }
 
@@ -219,26 +250,22 @@ export class ThreadEvacuationService {
   ): Promise<void> {
     const signal = entry.controller.signal;
     const choice: ThreadHandoffContinuationChoice = { ...run.request.defaults, ...entry.request.continuation };
-    const progress = (update: Partial<ThreadHandoffProgress> & Pick<ThreadHandoffProgress, "phase">, immediate = false): void => {
+    const progress = (update: Partial<ThreadHandoffProgress> & Pick<ThreadHandoffProgress, "phase">): void => {
       if (SETTLED.has(entry.state.status) || run.snapshot.phase !== "running") return;
-      const previousPhase = entry.state.progress?.phase;
       entry.state.progress = {
         handoffId: entry.state.handoffId, sourceThreadId: entry.state.threadId,
         link: "connected", cancelable: true, transport: "resumable",
         ...entry.state.progress, ...update,
       };
-      if (immediate || previousPhase !== update.phase) {
-        this.publish(run);
-      } else {
-        this.publishProgress(run);
-      }
+      run.snapshot.revision = ++this.revision;
+      this.publishProgress(run);
     };
     if (!entry.summary) {
       signal.throwIfAborted();
       entry.summary = await summaries(async () => {
         signal.throwIfAborted();
         entry.state.status = "summarizing";
-        progress({ phase: "summarize" }, true);
+        progress({ phase: "summarize" });
         return await this.deps.summarize({
           targetInstanceId: run.request.targetInstanceId,
           backend: entry.state.backend, threadId: entry.state.threadId, handoffId: entry.state.handoffId,
@@ -247,10 +274,17 @@ export class ThreadEvacuationService {
       });
     }
     signal.throwIfAborted();
+    // No await between the summary and the hold: no turn can start between them.
+    if (!entry.releaseHold && this.deps.hold) {
+      entry.releaseHold = this.deps.hold({
+        backend: entry.state.backend, threadId: entry.state.threadId,
+        machine: run.request.targetLabel ?? "another machine",
+      });
+    }
     const result = await transfers(async () => {
       signal.throwIfAborted();
       entry.state.status = "transferring";
-      progress({ phase: "package" }, true);
+      progress({ phase: "package" });
       return await this.deps.send({
         handoffId: entry.state.handoffId,
         sourceThreadId: entry.state.threadId, sourceBackend: entry.state.backend,
@@ -267,6 +301,14 @@ export class ThreadEvacuationService {
     entry.state.status = "moved";
     entry.state.result = result;
     delete entry.state.progress;
+    // The move locked the source; the lock refuses turns from here on.
+    this.releaseHold(entry);
+  }
+
+  private releaseHold(entry: Entry): void {
+    const release = entry.releaseHold;
+    entry.releaseHold = undefined;
+    release?.();
   }
 
   private finishIfSettled(run: Run): void {

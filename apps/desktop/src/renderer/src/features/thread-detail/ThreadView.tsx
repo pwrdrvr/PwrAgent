@@ -24,6 +24,7 @@ import {
   createThreadOutputFilesCollector,
   type ThreadArtifactsCollector,
 } from "./thread-artifacts-collector";
+import { supportsThreadOutputFiles } from "./thread-output-files";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
 import { ThreadStartupSteps } from "./ThreadStartupSteps";
@@ -2498,7 +2499,7 @@ export function ThreadView(props: ThreadViewProps) {
     [pendingRailActivityEntry, props.transcriptEntries, threadArtifactsCollector],
   );
   const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
-  const outputFiles = useMemo(() => selectedThread?.source === "claude" ? outputFilesCollector.collect({
+  const outputFiles = useMemo(() => supportsThreadOutputFiles(selectedThread?.source) ? outputFilesCollector.collect({
     entries: props.transcriptEntries,
     livePendingEntry: pendingRailActivityEntry,
   }) : undefined, [selectedThread?.source, outputFilesCollector, props.transcriptEntries, pendingRailActivityEntry]);

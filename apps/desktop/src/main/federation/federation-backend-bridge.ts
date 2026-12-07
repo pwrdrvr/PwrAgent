@@ -396,6 +396,7 @@ import type {
   FederationRpcEndpoint,
   FederationRpcRequestOptions,
 } from "./federation-rpc";
+import { retainReplayAudio } from "../app-server/retain-replay-audio";
 import {
   fitNormalizedReplayWithinByteBudget,
   pageNormalizedReplay,
@@ -1082,6 +1083,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   readTranscriptImage(
     request: FederationReadTranscriptImageRequest,
   ): Promise<FederatedTranscriptImageResponse>;
+  readTranscriptAudio?(request: { path: string }): Promise<string>;
   renderTranscriptPdfCover?(
     request: RenderTranscriptPdfCoverRequest,
   ): Promise<RenderTranscriptPdfCoverResponse>;
@@ -1683,7 +1685,7 @@ export function registerFederationBackendHandlers(params: {
         cursorIdSpace: alreadyPaged
           ? threadReplayCursorIdSpace(response.backend)
           : "entry-id",
-        replay: pagedReplay,
+        replay: await retainReplayAudio(pagedReplay, { backend: response.backend, threadId: response.threadId }),
         maxBytes: FEDERATION_RESPONSE_BYTE_BUDGET - responseWrapperBytes,
         measureJsonBytes: (value) => Buffer.byteLength(JSON.stringify(value), "utf8"),
       });
@@ -1706,6 +1708,13 @@ export function registerFederationBackendHandlers(params: {
         envelope.params as FederationReadTranscriptImageRequest,
       ),
   );
+  params.router.registerHandler(FEDERATION_BACKEND_METHODS.readTranscriptAudio, async (envelope) => {
+    const request = envelope.params as { path?: unknown } | undefined;
+    if (!params.backend.readTranscriptAudio || typeof request?.path !== "string") {
+      throw new Error("Audio playback unavailable on this owner.");
+    }
+    return await params.backend.readTranscriptAudio({ path: request.path });
+  });
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.renderTranscriptPdfCover,
     async (envelope) => {
@@ -3153,6 +3162,10 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       method: FEDERATION_BACKEND_METHODS.readTranscriptImage,
       params: request,
     });
+  }
+
+  async readTranscriptAudio(request: { path: string }): Promise<string> {
+    return await this.rpc.request<string>({ method: FEDERATION_BACKEND_METHODS.readTranscriptAudio, params: { path: request.path } });
   }
 
   async renderTranscriptPdfCover(

@@ -85,6 +85,44 @@ const summarize = (backend: ReturnType<typeof harness>["backend"], params: Parti
 };
 
 describe("continuation handoff backend", () => {
+  it("waits past two minutes for an operator's Wait, until Stop Now sends a digest", async () => {
+    const { backend, registry } = harness({ running: true });
+    const stopNow = new EventTarget();
+    let waitedMs = 0;
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (_thread: unknown, timeoutMs: number) => {
+      waitedMs += timeoutMs;
+      // Ten minutes in, the operator presses Stop Now.
+      if (waitedMs >= 600_000) stopNow.dispatchEvent(new Event("stop-now"));
+      return registry.isThreadTurnOccupied() ? "deadline" as const : "ended" as const;
+    });
+    const { result, states } = summarize(backend, { runningPolicy: "wait", stopNow });
+    const value = await result;
+    expect(waitedMs).toBeGreaterThanOrEqual(600_000);
+    expect(registry.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(registry.startTurn).not.toHaveBeenCalled();
+    expect(value).toMatchObject({ source: "digest", warnings: ["Stopped the running turn and sent a transcript digest."] });
+    expect(states).toEqual(["wait", "digest"]);
+  });
+
+  it("keeps a bulk move's wait bounded: without Stop Now it stops the turn at the deadline", async () => {
+    const { backend, registry } = harness({ running: true, respond: "## Goal\nAfter" });
+    const { result } = summarize(backend, { runningPolicy: "wait" });
+    const value = await result;
+    expect(registry.interruptTurn).toHaveBeenCalled();
+    expect(value.warnings[0]).toBe("The running turn was stopped after 2 minutes so the thread could move.");
+  });
+
+  it("discards a summary turn that Stop Now interrupts", async () => {
+    const { backend, registry } = harness({ respond: undefined });
+    const stopNow = new EventTarget();
+    registry.startTurn.mockImplementation(async () => {
+      queueMicrotask(() => stopNow.dispatchEvent(new Event("stop-now")));
+      return { backend: "codex", threadId: "t", turnId: "turn-2" };
+    });
+    const { result } = summarize(backend, { stopNow });
+    await expect(result).resolves.toMatchObject({ source: "digest", warnings: ["Stopped the running turn and sent a transcript digest."] });
+  });
+
   it("asks an idle thread's agent for its summary in a labelled turn", async () => {
     const { backend, registry } = harness({ respond: "## Goal\nShip it" });
     const { result, states } = summarize(backend);
@@ -209,5 +247,87 @@ describe("continuation handoff backend", () => {
     const continuation = { instanceId: "pwr_studio", backend: "claude" as const, threadId: "n", handoffId: "h", instanceLabel: "Studio", title: "Fix", movedAt: 5 };
     await expect(backend.lockMovedThread({ backend: "codex", threadId: "t", continuation })).resolves.toBeUndefined();
     expect(registry.setThreadLock).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds Stop Now on Wait even when interruptTurn fails and the turn stays occupied", async () => {
+    const { backend, registry } = harness({ running: true });
+    const stopNow = new EventTarget();
+    let waitedMs = 0;
+    const defaultWait = registry.waitForThreadTurnsToEnd.getMockImplementation()!;
+    registry.interruptTurn.mockRejectedValueOnce(new Error("backend refused interrupt"));
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (thread: unknown, timeoutMs: number) => {
+      waitedMs += timeoutMs;
+      if (waitedMs === 5_000) stopNow.dispatchEvent(new Event("stop-now"));
+      return await defaultWait(thread, timeoutMs);
+    });
+    const { result, states } = summarize(backend, { runningPolicy: "wait", stopNow });
+    const value = await result;
+    expect(registry.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(registry.startTurn).not.toHaveBeenCalled();
+    expect(value).toMatchObject({ source: "digest", warnings: ["Stopped the running turn and sent a transcript digest."] });
+    expect(states).toEqual(["wait", "digest"]);
+    // 5s initial wait + at most 15s HANDOFF_STOP_GRACE_MS (never an unbounded loop).
+    expect(waitedMs).toBeLessThanOrEqual(25_000);
+  });
+
+  it("rejects with AbortError immediately when cancelled during stop() grace wait", async () => {
+    // Shrunk MBT counterexample (seed 1049814762): aborting while stop() waits for an
+    // uninterruptible summary turn must reject immediately instead of burning 15s and returning a digest.
+    const { backend, registry } = harness({ respond: undefined });
+    const controller = new AbortController();
+    let stopWaitMs = 0;
+    let interrupted = false;
+    const defaultWait = registry.waitForThreadTurnsToEnd.getMockImplementation()!;
+    registry.interruptTurn.mockImplementationOnce(async () => {
+      interrupted = true;
+      return {};
+    });
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (thread: unknown, timeoutMs: number) => {
+      if (interrupted) {
+        stopWaitMs += timeoutMs;
+        controller.abort();
+        return await new Promise(() => undefined);
+      }
+      return await defaultWait(thread, timeoutMs);
+    });
+    const { result } = summarize(backend, { signal: controller.signal });
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    expect(stopWaitMs).toBeLessThanOrEqual(5_000);
+  });
+
+  it("keeps ACP wrap_up bounded at 2 minutes even when Stop Now is wired", async () => {
+    // Shrunk MBT counterexample (seed 1223697532): downgrading wrap_up to wait for an
+    // unsteerable ACP backend must not inherit Wait's infinite deadline.
+    const { backend, registry } = harness({ running: true, respond: "## Goal\nAfter" });
+    const stopNow = new EventTarget();
+    let waitedMs = 0;
+    const defaultWait = registry.waitForThreadTurnsToEnd.getMockImplementation()!;
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (thread: unknown, timeoutMs: number) => {
+      waitedMs += timeoutMs;
+      if (waitedMs > 300_000) throw new Error("unbounded wait");
+      return await defaultWait(thread, timeoutMs);
+    });
+    const { result, states } = summarize(backend, { backend: "acp:antigravity", runningPolicy: "wrap_up", stopNow });
+    const value = await result;
+    expect(registry.steerTurn).not.toHaveBeenCalled();
+    expect(registry.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(value.warnings[0]).toBe("The running turn was stopped after 2 minutes so the thread could move.");
+    expect(states).toEqual(["wait", "agent"]);
+  });
+
+  it("never returns source agent when Stop Now arrives during post-steer reply read", async () => {
+    const { backend, registry } = harness({ running: true, steerRespond: "## Goal\nSteered" });
+    const stopNow = new EventTarget();
+    let reads = 0;
+    const defaultRead = registry.readThread.getMockImplementation()!;
+    registry.readThread.mockImplementation(async () => {
+      reads += 1;
+      if (reads === 2) stopNow.dispatchEvent(new Event("stop-now"));
+      return await defaultRead();
+    });
+    const { result } = summarize(backend, { runningPolicy: "wrap_up", stopNow });
+    const value = await result;
+    expect(value.source).toBe("digest");
+    expect(value.warnings).toContain("Stopped the running turn and sent a transcript digest.");
   });
 });

@@ -1,8 +1,8 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AppServerThreadEntry, AppServerThreadOutputFile } from "@pwragent/shared/contracts/normalized-app-server";
 import { recordTranscriptPrefix } from "../../../lib/transcript-append";
-import { ThreadOutputFiles } from "../ThreadOutputFiles";
+import { ThreadOutputFiles, TranscriptTurnOutputFiles } from "../ThreadOutputFiles";
 import { createThreadOutputFilesCollector } from "../thread-artifacts-collector";
 import { buildLiveToolDetails } from "../live-transcript-activity";
 import { buildTranscriptRenderItems } from "../transcript-render-items";
@@ -58,4 +58,39 @@ it("picks up a late file on an earlier call between unchanged history rows", () 
   recordTranscriptPrefix(entries, replaced, 1);
   expect(collector.collect({ entries: removed })).toEqual([]);
   expect(collector.collect({ entries: replaced })).toEqual([file]);
+});
+
+it("opens a native Codex PDF and copies a server-owned URI from turn end and Details", async () => {
+  const pdf = { type: "resource_link", uri: "https://example.org/report.pdf", name: "report.pdf", mimeType: "application/pdf" };
+  const job = { type: "resource_link", uri: "reports://jobs/42", name: "Job record" };
+  const entries: AppServerThreadEntry[] = ["dev", "dev", "prod"].map((environmentId, i) => ({
+    type: "activity", id: `activity-${i}`, summary: "Generate", turn: { id: "turn", status: "completed" },
+    details: buildLiveToolDetails({ type: "mcpToolCall", server: "reports", environmentId,
+      id: `call-${environmentId}`, tool: "generate", status: "completed",
+      result: { content: environmentId === "dev" ? [pdf, job, job] : [job] } }),
+  }));
+  const card = buildTranscriptRenderItems({ entries, backend: "codex" }).at(-1);
+  expect(card?.type).toBe("turnArtifacts");
+  if (card?.type !== "turnArtifacts") throw new Error("Missing turn-end files");
+  const detailFiles = createThreadOutputFilesCollector().collect({ entries });
+  expect(card.outputFiles).toEqual(detailFiles);
+  expect(detailFiles).toHaveLength(3);
+  const open = vi.spyOn(window, "open").mockImplementation(() => null);
+  const writeText = vi.fn(async () => undefined);
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+  try {
+    render(<><TranscriptTurnOutputFiles files={card.outputFiles ?? []} /><ThreadOutputFiles files={detailFiles} /></>);
+    for (const section of screen.getAllByLabelText("Output files")) {
+      const rows = within(section);
+      expect(rows.getByText(/reports · prod/)).toBeTruthy();
+      expect(rows.queryByRole("button", { name: "Open Job record" })).toBeNull();
+      fireEvent.click(rows.getByRole("button", { name: "Open report.pdf" }));
+      fireEvent.click(rows.getAllByRole("button", { name: "Copy URI for Job record" })[0]!);
+      await waitFor(() => expect(rows.getByRole("button", { name: /Copied/ })).toBeTruthy());
+    }
+    expect(open.mock.calls).toEqual(Array(2).fill([pdf.uri, "_blank", "noopener,noreferrer"]));
+    expect(writeText.mock.calls).toEqual([[job.uri], [job.uri]]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

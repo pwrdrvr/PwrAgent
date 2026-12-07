@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearTranscriptPdfCoverCache,
@@ -24,6 +24,43 @@ afterEach(() => {
 });
 
 describe("TranscriptFileAttachment", () => {
+  it("labels file-ID-only audio without a playback request on a remote transcript", () => {
+    const readTranscriptAudio = vi.fn();
+    const content = messageContentFromUserItem({ type: "userMessage", content: [{ type: "audio", fileId: "file-clip" }] });
+    render(<TranscriptMessage parentThreadId="audio-thread" message={{ id: "audio-1", type: "message", role: "user", ...content }}
+      desktopApi={scopeDesktopApiToFederationTarget({ readTranscriptAudio }, { scope: "remote", instanceId: "owner" })}
+      skills={[]} />);
+    expect(screen.getByText("Playback unavailable · File ID file-clip")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Play audio" })).toBeNull();
+    expect(readTranscriptAudio).not.toHaveBeenCalled();
+  });
+
+  it("reads an owner-local clip on play and shows an unavailable state for an older owner", async () => {
+    const target = { scope: "remote" as const, instanceId: "owner" };
+    const readTranscriptAudio = vi.fn().mockRejectedValue(new Error("method_not_found"));
+    render(<TranscriptFileAttachment desktopApi={scopeDesktopApiToFederationTarget({ readTranscriptAudio }, target)}
+      filePart={{ type: "file", name: "clip.wav", path: "/owner/clip.wav", audio: {} }} />);
+    expect(readTranscriptAudio).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+    expect(readTranscriptAudio).toHaveBeenCalledExactlyOnceWith({ path: "/owner/clip.wav", federationTarget: target });
+    expect(await screen.findByText("Playback unavailable")).toBeInTheDocument();
+  });
+
+  it("plays inline audio on demand and handles a decoder failure", async () => {
+    const url = "data:audio/wav;base64,UklGRg==";
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockRejectedValue(new Error("Invalid clip"));
+    try {
+      const { container } = render(<TranscriptFileAttachment filePart={{ type: "file", name: "Audio attachment", audio: { url } }} />);
+      expect(container.querySelector("audio")).not.toHaveAttribute("src");
+      fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+      await waitFor(() => expect(play).toHaveBeenCalledOnce());
+      expect(container.querySelector("audio")).toHaveAttribute("src", url);
+      expect(await screen.findByText("Playback unavailable")).toBeInTheDocument();
+    } finally {
+      play.mockRestore();
+    }
+  });
+
   it("shows a retained PDF's cover and page count, and opens the retained copy", async () => {
     const renderTranscriptPdfCover = vi.fn(async () => cover);
     const openTranscriptPdf = vi.fn(async () => ({ opened: true }));

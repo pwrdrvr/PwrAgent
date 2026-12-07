@@ -1,3 +1,5 @@
+import { isAudioAttachment } from "@pwragent/shared/codex-audio";
+import { TranscriptAudioAttachment } from "./TranscriptAudioAttachment";
 import { memo, useEffect, useState } from "react";
 import type { RenderTranscriptPdfCoverResponse } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadFilePart } from "@pwragent/shared/contracts/normalized-app-server";
@@ -9,6 +11,7 @@ export type TranscriptFileAttachmentApi = Pick<
   DesktopApi,
   | "openMarkdownFileViewer"
   | "openTranscriptPdf"
+  | "readTranscriptAudio"
   | "readTranscriptPdf"
   | "renderTranscriptPdfCover"
 >;
@@ -118,12 +121,23 @@ function initialCoverState(wantsCover: boolean, cacheKey: string | undefined): C
   return finished ? { status: "ready", cover: finished } : { status: "loading" };
 }
 
-export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(props: {
+type FileAttachmentProps = {
   desktopApi?: TranscriptFileAttachmentApi;
   filePart: AppServerThreadFilePart;
   /** The thread's Files window, which a retained PDF opens in. */
   fileViewerContext?: MarkdownFileViewerContext;
-}) {
+};
+
+export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(props: FileAttachmentProps) {
+  const part = props.filePart;
+  if (part.audio || isAudioAttachment(part.name, part.mimeType)) {
+    return <TranscriptAudioAttachment key={part.audio?.url ?? part.path ?? part.audio?.fileId}
+      part={part} read={props.desktopApi?.readTranscriptAudio} />;
+  }
+  return <FileAttachment {...props} />;
+});
+
+function FileAttachment(props: FileAttachmentProps) {
   const { desktopApi, fileViewerContext, filePart } = props;
   const isPdf = isPdfFilePart(filePart);
   const filePath = filePart.path;
@@ -248,4 +262,4 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
   ) : (
     <div className="transcript-file-card">{body}</div>
   );
-});
+}

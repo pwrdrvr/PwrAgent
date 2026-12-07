@@ -29,6 +29,7 @@ import {
   createThreadOutputFilesCollector,
   type ThreadArtifactsCollector,
 } from "../thread-detail/thread-artifacts-collector";
+import { supportsThreadOutputFiles } from "../thread-detail/thread-output-files";
 import type { ChangesReveal, ChangesRevealSection } from "../thread-detail/context-panels/context-tab";
 import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
@@ -775,7 +776,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     [artifactsCollector, contextDemand, session.entries],
   );
   const outputFilesCollector = useMemo(createThreadOutputFilesCollector, []);
-  const outputFiles = useMemo(() => contextDemand && thread.source === "claude"
+  const outputFiles = useMemo(() => contextDemand && supportsThreadOutputFiles(thread.source)
     ? outputFilesCollector.collect({ entries: session.entries }) : undefined,
   [contextDemand, thread.source, session.entries, outputFilesCollector]);
   const contextOpen = Boolean(props.contextOpen);
@@ -2475,6 +2476,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           fetchLinearPastedImages={desktopApi?.fetchLinearPastedImages}
           getPathForFile={desktopApi?.getPathForFile}
           imagesSupported={imagesSupported}
+          codexAudioSupported={thread.source === "codex" ? selectedModelOption?.supportsAudio === true : undefined}
           imagesUnsupportedLabel={imagesUnsupportedLabel}
           key={reviewComposerKey}
           mentionSources={mentionSources}

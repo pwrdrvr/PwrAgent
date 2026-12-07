@@ -1606,6 +1606,9 @@ export type RenderComposerPdfPreviewResponse =
       width: number;
     };
 
+/** Load a retained audio clip from its owner on a playback gesture. */
+export type ReadTranscriptAudioRequest = { path: string; federationTarget?: FederationTarget };
+
 /** Page one of a sent PDF that the owner retained in the thread's assets. */
 export type RenderTranscriptPdfCoverRequest = {
   path: string;

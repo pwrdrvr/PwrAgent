@@ -375,6 +375,7 @@ import type {
   InspectPdfReferencePathsResponse,
   RenderComposerPdfPreviewRequest,
   RenderComposerPdfPreviewResponse,
+  ReadTranscriptAudioRequest,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
   OpenTranscriptPdfRequest,
@@ -928,6 +929,7 @@ import type {
   CancelThreadHandoffRequest,
   RetryThreadHandoffNowRequest,
   StartThreadEvacuationRequest,
+  StopThreadHandoffWaitRequest,
   ThreadEvacuationIdRequest,
   ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
@@ -1280,6 +1282,7 @@ import {
   FEDERATION_COMPOSER_FILE_PUSH_PROGRESS_CHANNEL,
   FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
+  FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL,
   FEDERATION_EVACUATION_CANCEL_CHANNEL,
   FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL,
   FEDERATION_EVACUATION_SNAPSHOT_CHANNEL,
@@ -1420,6 +1423,7 @@ import {
   NAVIGATION_PICK_REFERENCE_FROM_DISK_CHANNEL,
   NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL,
   NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
+  NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL,
   NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL,
   NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL,
   NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL,
@@ -2248,6 +2252,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_CANCEL_HANDOFF_THREAD_CHANNEL, request),
   retryThreadHandoffNow: async (request: RetryThreadHandoffNowRequest): Promise<void> =>
     await ipcRenderer.invoke(FEDERATION_RETRY_HANDOFF_THREAD_NOW_CHANNEL, request),
+  stopThreadHandoffWait: async (request: StopThreadHandoffWaitRequest): Promise<void> =>
+    await ipcRenderer.invoke(FEDERATION_STOP_HANDOFF_THREAD_WAIT_CHANNEL, request),
   onThreadHandoffProgress: (
     callback: (progress: ThreadHandoffProgress) => void,
   ): (() => void) => {
@@ -4042,6 +4048,8 @@ const desktopApi = Object.freeze({
       NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
       request,
     ),
+  readTranscriptAudio: async (request: ReadTranscriptAudioRequest): Promise<string> =>
+    await ipcRenderer.invoke(NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL, request),
   renderTranscriptPdfCover: async (
     request: RenderTranscriptPdfCoverRequest,
   ): Promise<RenderTranscriptPdfCoverResponse> =>

@@ -1,3 +1,4 @@
+import { codexAudioFilePart } from "@pwragent/shared/codex-audio";
 import { summarizeActivityLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { recordTranscriptPrefix } from "./transcript-append";
 import { appendAssistantText } from "./assistant-text-stream";
@@ -23,7 +24,7 @@ import {
   type ThreadPendingInteractionState,
 } from "./thread-session-transitions";
 import { useCodexBackgroundTerminals, type BackgroundTerminalView } from "./useCodexBackgroundTerminals";
-import { activityDetailsMatch } from "./activity-detail-match";
+import { activityDetailsMatch, canHaveCommandActions, firstReplayDetailId } from "./activity-detail-match";
 import {
   safetyReviewStatusText,
   transitionSafetyBuffering,
@@ -112,10 +113,10 @@ import {
   isTerminalActivityStatus,
   mergeActivityDetails,
   mergeCoalescedActivityDetails,
-  mergeDetailOutputFiles,
+  reconcileActivityOutputFiles,
   parseFileChangeOutput,
   readRendererSequence,
-  stripActivityActionIndexSuffix,
+  commandActionParentId,
   hasTranscriptFileDiff,
   summarizeLiveActivity,
   withRendererSequence,
@@ -2294,22 +2295,30 @@ function getActivityDetailIndex(
   return index;
 }
 
-function replayCandidateHasUnsettledTerminalDetail(
+function replayCandidateLacksLiveDetail(
   candidate: AppServerThreadActivityEntry,
   optimistic: AppServerThreadActivityEntry,
 ): boolean {
-  const { inProgressIds } = getActivityDetailIndex(candidate);
-  if (inProgressIds.size === 0) {
-    return false;
-  }
+  if (candidate.details === optimistic.details) return false;
+  const { inProgressIds, detailById } = getActivityDetailIndex(candidate);
+  const sameRow = candidate.id === optimistic.id;
+  if (inProgressIds.size === 0 && !sameRow) return false;
   for (const detail of optimistic.details) {
-    if (!isTerminalActivityStatus(detail.status)) {
-      continue;
+    // An undated replay item can arrive before either lifecycle notification.
+    // Keep its override until the read carries the observed status and dates.
+    const saved = sameRow ? detailById.get(detail.id) : undefined;
+    if (saved && (
+      (saved.status === undefined && detail.status !== undefined)
+      || (saved.startedAtMs === undefined && detail.startedAtMs !== undefined)
+      || (saved.completedAtMs === undefined && detail.completedAtMs !== undefined)
+    )) {
+      return true;
     }
+    if (!isTerminalActivityStatus(detail.status)) continue;
     if (
       inProgressIds.has(detail.id)
-      || inProgressIds.has(`${detail.id}-1`)
-      || (detail.id.endsWith("-1") && inProgressIds.has(detail.id.slice(0, -2)))
+      || inProgressIds.has(firstReplayDetailId(detail))
+      || (canHaveCommandActions(detail) && detail.id.endsWith("-1") && inProgressIds.has(detail.id.slice(0, -2)))
     ) {
       return true;
     }
@@ -2321,7 +2330,7 @@ function replayDetailMatchesOptimisticDetail(
   index: ReplayActivityIndex,
   detail: AppServerThreadActivityDetail,
 ): boolean {
-  const expandedId = `${detail.id}-1`;
+  const expandedId = firstReplayDetailId(detail);
   const exactCandidates = index.byDetailId.get(detail.id);
   const expandedCandidates = index.byDetailId.get(expandedId);
   if (!exactCandidates?.length && !expandedCandidates?.length) {
@@ -2362,7 +2371,7 @@ function hasExactReplayActivity(
   let matched = false;
   const replayEntry = index.activityById.get(optimistic.id);
   if (replayEntry) {
-    matched = !replayCandidateHasUnsettledTerminalDetail(replayEntry, optimistic);
+    matched = !replayCandidateLacksLiveDetail(replayEntry, optimistic);
   } else if (
     optimistic.details.length > 0
     && optimistic.details.every((detail) => replayDetailMatchesOptimisticDetail(index, detail))
@@ -2396,11 +2405,11 @@ function hasMatchingReplayActivity(
     );
   } else if (index.activityById.has(optimistic.id)) {
     const replayEntry = index.activityById.get(optimistic.id)!;
-    matched = !replayCandidateHasUnsettledTerminalDetail(replayEntry, optimistic);
+    matched = !replayCandidateLacksLiveDetail(replayEntry, optimistic);
   } else if (optimistic.details.length > 0) {
     const firstDetail = optimistic.details[0]!;
     const exactById = index.byDetailId.get(firstDetail.id);
-    const expandedById = index.byDetailId.get(`${firstDetail.id}-1`);
+    const expandedById = index.byDetailId.get(firstReplayDetailId(firstDetail));
     const byFallback = firstDetail.command?.displayCommand
       ? index.byCommand.get(firstDetail.command.displayCommand)
       : firstDetail.fileDiff?.diff
@@ -2408,7 +2417,7 @@ function hasMatchingReplayActivity(
         : undefined;
     const matchesCandidate = (candidate: AppServerThreadActivityEntry): boolean =>
       activityEntriesMatch(candidate, optimistic)
-      && !replayCandidateHasUnsettledTerminalDetail(candidate, optimistic);
+      && !replayCandidateLacksLiveDetail(candidate, optimistic);
     if (
       exactById?.some(matchesCandidate)
       || expandedById?.some(matchesCandidate)
@@ -2470,23 +2479,25 @@ function pruneOptimisticEntries(
   };
   // A parked call can finish after its group was hydrated. Keep its original slot.
   const mergedFileDetails = new Set<AppServerThreadActivityDetail>();
-  const fileRevisions = new Map<string, AppServerThreadActivityEntry>();
+  const updatesByRow = new Map<AppServerThreadActivityEntry, AppServerThreadActivityDetail[]>();
   for (const entry of optimisticEntries) {
     if (entry.type !== "activity") continue;
     for (const detail of entry.details) {
       if (!detail.outputFiles?.length || detail.status !== "completed") continue;
       const match = (
         replayIndex.byDetailId.get(detail.id)
-        ?? replayIndex.byDetailId.get(`${detail.id}-1`)
+        ?? replayIndex.byDetailId.get(firstReplayDetailId(detail))
       )?.find((row) => row.turn?.id === entry.turn?.id);
       if (!match) continue;
-      const row = fileRevisions.get(match.id) ?? match;
-      const revised = mergeDetailOutputFiles(row, detail);
-      if (revised !== row) {
-        fileRevisions.set(row.id, revised);
-        mergedFileDetails.add(detail);
-      }
+      const updates = updatesByRow.get(match);
+      if (updates) updates.push(detail);
+      else updatesByRow.set(match, [detail]);
     }
+  }
+  const fileRevisions: AppServerThreadActivityEntry[] = [];
+  for (const [row, updates] of updatesByRow) {
+    const revised = reconcileActivityOutputFiles(row, updates, mergedFileDetails);
+    if (revised !== row) fileRevisions.push(revised);
   }
   const retained = optimisticEntries.map((entry) => {
     if (entry.type !== "activity" || !entry.id.startsWith("live-tools-")) {
@@ -2501,7 +2512,7 @@ function pruneOptimisticEntries(
       return entry;
     }
     const details = entry.details.filter((detail) =>
-      !hasAcknowledgedDetailId(acknowledged, detail.id) && !mergedFileDetails.has(detail)
+      !hasAcknowledgedDetailId(acknowledged, detail) && !mergedFileDetails.has(detail)
     );
     return details.length === entry.details.length ? entry : {
       ...entry,
@@ -2613,17 +2624,17 @@ function pruneOptimisticEntries(
     }
     return true;
   });
-  return fileRevisions.size ? [...retained, ...fileRevisions.values()] : retained;
+  return fileRevisions.length ? [...retained, ...fileRevisions] : retained;
 }
 
 const completedReplayToolDetailCache = new WeakMap<AppServerThreadEntry[], Map<string, Set<string>>>();
 
 function hasAcknowledgedDetailId(
   acknowledged: ReadonlySet<string> | undefined,
-  detailId: string,
+  detail: AppServerThreadActivityDetail,
 ): boolean {
   return Boolean(
-    acknowledged && (acknowledged.has(detailId) || acknowledged.has(`${detailId}-1`)),
+    acknowledged && (acknowledged.has(detail.id) || acknowledged.has(firstReplayDetailId(detail))),
   );
 }
 
@@ -2846,7 +2857,7 @@ function logicalTranscriptMatchKeys(
     const keys = new Set<string>();
     for (const detail of entry.details) {
       keys.add(JSON.stringify(["activity-detail-id", detail.id]));
-      if (liveTools) {
+      if (liveTools && canHaveCommandActions(detail)) {
         keys.add(JSON.stringify(["activity-detail-id", `${detail.id}-1`]));
       }
       if (tokenUsage) {
@@ -3547,7 +3558,7 @@ function retainUnreplayedLiveToolDetails(
   readDetailOwners: DetailOwners,
 ): AppServerThreadActivityEntry | undefined {
   const details = source.details.filter((detail) => {
-    const expandedId = `${detail.id}-1`;
+    const expandedId = firstReplayDetailId(detail);
     const isAcknowledgedByOwner = (owner: AppServerThreadEntry): boolean => {
       if (owner.type !== "activity" || owner.turn?.id !== source.turn?.id) {
         return false;
@@ -4719,7 +4730,7 @@ function settleTurnActivity(
       if (detail.status !== "in_progress") {
         continue;
       }
-      const parentId = stripActivityActionIndexSuffix(detail.id);
+      const parentId = commandActionParentId(detail);
       const settled =
         terminalLiveDetailsById.get(detail.id)
         ?? (parentId !== detail.id ? terminalLiveDetailsById.get(parentId) : undefined);
@@ -4737,7 +4748,7 @@ function settleTurnActivity(
     if (detail.status !== "in_progress") {
       return detail;
     }
-    const parentId = stripActivityActionIndexSuffix(detail.id);
+    const parentId = commandActionParentId(detail);
     const stillRunningLive =
       nextTurn.status === "completed"
       && Boolean(
@@ -5040,7 +5051,7 @@ function findInProgressReplayActivityForCommand(
       if (
         detail
         && detail.status === "in_progress"
-        && (!requireCommand || detail.command !== undefined)
+        && (!requireCommand || (detail.command !== undefined && canHaveCommandActions(detail)))
       ) {
         return candidate;
       }
@@ -5058,6 +5069,7 @@ function upsertLiveActivityEntry(
   params: {
     details: AppServerThreadActivityDetail[];
     now: number;
+    protocolItemId?: string;
     threadId: string;
     turn?: AppServerThreadTurnMetadata;
   }
@@ -5078,7 +5090,7 @@ function upsertLiveActivityEntry(
     if (
       params.details.some((detail) =>
         detailById.has(detail.id)
-        || (!isLiveTools && detailById.has(`${detail.id}-1`)),
+        || (!isLiveTools && detailById.has(firstReplayDetailId(detail))),
       )
     ) {
       matchingIndex = index;
@@ -5106,10 +5118,8 @@ function upsertLiveActivityEntry(
     };
   }
 
-  // Update a hydrated replay activity in place (in O(1) via the replay index)
-  // when a Guardian review override arrives OR when an in-progress tool from
-  // this turn was already captured by a mid-turn read and now completes (for
-  // example a background command finishing after intervening commentary).
+  // An identified item keeps its replay position even when the read omitted
+  // its status or the provider repeats a completion after a revision hook.
   const responseEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
   if (responseEntries.length > 0) {
     const isGuardianUpdate = params.details.some((detail) => detail.guardianReview !== undefined);
@@ -5130,7 +5140,8 @@ function upsertLiveActivityEntry(
         if (
           params.turn?.id
           && candidate.turn?.id === params.turn.id
-          && getActivityDetailIndex(candidate).inProgressIds.has(detailId)
+          && (detailId === params.protocolItemId
+            || getActivityDetailIndex(candidate).inProgressIds.has(detailId))
         ) {
           return candidate;
         }
@@ -5138,7 +5149,7 @@ function upsertLiveActivityEntry(
       return undefined;
     };
     for (const incomingDetail of params.details) {
-      const expandedId = `${incomingDetail.id}-1`;
+      const expandedId = firstReplayDetailId(incomingDetail);
       replayedMatch =
         matchCandidateBucket(replayIndex.byDetailId.get(incomingDetail.id), incomingDetail.id)
         ?? matchCandidateBucket(replayIndex.byDetailId.get(expandedId), expandedId);
@@ -5521,7 +5532,7 @@ function appendLiveCommandOutputDelta(
     const expanded = detailById.get(`${params.itemId}-1`);
     if (
       detailById.has(params.itemId)
-      || (expanded !== undefined && expanded.command !== undefined)
+      || (expanded?.command !== undefined && canHaveCommandActions(expanded))
     ) {
       matchingIndex = index;
       break;
@@ -5735,7 +5746,7 @@ function foldPendingStreamingToOptimistic(
           continue;
         }
         if (detail.command !== undefined) {
-          const parentId = stripActivityActionIndexSuffix(detail.id);
+          const parentId = commandActionParentId(detail);
           if (parentId !== detail.id) {
             const parentDelta = remainingOutputs.get(parentId);
             if (parentDelta !== undefined) {
@@ -5858,7 +5869,7 @@ function applyBufferedStreamingDeltas(
         const expanded = detailById.get(`${itemId}-1`);
         if (
           detailById.has(itemId)
-          || (expanded !== undefined && expanded.command !== undefined)
+          || (expanded?.command !== undefined && canHaveCommandActions(expanded))
         ) {
           found = true;
           break;
@@ -6941,6 +6952,8 @@ export function messageContentFromUserItem(item: Record<string, unknown>): {
           ? undefined
           : { type: "text", text: record.text };
       }
+      const audio = codexAudioFilePart(record);
+      if (audio) return audio;
       if (record.type === "mention") {
         return codexMentionFilePart(record, fileReferenceMimeTypes);
       }
@@ -9904,6 +9917,7 @@ export function useThreadSessionState(params: {
           });
           return upsertLiveActivityEntry(activeItemSession, {
             details,
+            protocolItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
             now: nextLastTouchedAt,
             threadId: notificationThreadId,
             turn,
@@ -10642,6 +10656,7 @@ export function useThreadSessionState(params: {
             }
             return upsertLiveActivityEntry(current, {
               details,
+              protocolItemId: event.backend === "codex" && typeof item?.id === "string" ? item.id : undefined,
               now: nextLastTouchedAt,
               threadId: notificationThreadId,
               turn,
@@ -12343,7 +12358,7 @@ export function useThreadSessionState(params: {
           activityIndexByDetailId.set(detail.id, index);
         }
         if (detail.command !== undefined) {
-          const parentId = stripActivityActionIndexSuffix(detail.id);
+          const parentId = commandActionParentId(detail);
           if (parentId !== detail.id && !activityIndexByDetailId.has(parentId)) {
             activityIndexByDetailId.set(parentId, index);
           }

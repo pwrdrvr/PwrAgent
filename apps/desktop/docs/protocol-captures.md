@@ -694,6 +694,38 @@ information. The JSONL output contains every protocol frame and can include
 account identity, local paths, prompts, and model output. Keep captures under
 `.local/`, which is gitignored; never commit a raw account capture.
 
+### Ordinary Codex audio turns (December 7, 2026)
+
+These probes used stdio `model/list`, `thread/start`, and `turn/start` with
+a quarter-second mono PCM WAV, supplied as both `audio.url` (data URL) and
+`localAudio.path`. All eight installed versions accepted both input shapes.
+The live catalogs on this machine advertised only text and image.
+
+| Installed app-server | Visible models from the account probe |
+| --- | --- |
+| 0.147.0-alpha.6.5 | GPT-5.6 Sol, Terra, Luna and Daybreak Blue Latest |
+| 0.162.1, 0.163.0-pwragent.1 | The preceding four plus GPT-6 Astra, Sol, Luna and GPT-6.1 Terra, Sol |
+| 0.169.0, 0.171.0-pwragent.5, 0.173.0, 0.174.0-alpha.17, 0.174.0 | The preceding nine plus GPT-6.2 Sol and Astra |
+
+On all eight binaries, a loopback Responses capture with text/image models
+received the app-server's audio-omitted text. With a fixture model explicitly
+advertising audio, the same capture received the WAV bytes as `input_audio`
+for both input forms. The 0.174.0 local-file probe forwarded WAV, MP3, M4A,
+WebM and Ogg. AAC, AIFF, FLAC and `.opus` paths produced an unsupported-format
+text marker. PwrAgent sends those as generic file references.
+
+On 0.174.0, an ephemeral catalog override also tested
+actual delivery to every listed account model with a spoken three-word clip.
+All eleven returned HTTP 400 `audio_input_unavailable` for both input forms.
+Catalogs and account availability can change independently of the binary.
+
+A subsequent 0.174.0 `thread/read` with turns included preserved the URL,
+local path, or opaque `fileId` from each original user input. The app-server
+exposed no byte resolver for that file ID. PwrAgent keeps it on an audio
+attachment and displays its playback availability. The neutral WAV used
+by the owner and viewer regression is in
+[`clip.wav`](../src/main/__tests__/fixtures/audio/clip.wav).
+
 ### Codex thread start and navigation
 
 The 2026-11-22 capture of Codex CLI 0.169.0 used an isolated empty Codex

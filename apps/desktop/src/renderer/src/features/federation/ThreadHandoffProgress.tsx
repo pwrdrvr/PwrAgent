@@ -5,6 +5,7 @@ import {
   threadHandoffEyebrow,
   threadHandoffMeter,
   threadHandoffSteps,
+  threadHandoffStopWaitDue,
   threadHandoffVerb,
 } from "./thread-handoff-copy";
 import { threadHandoffPercent, type ThreadHandoffTransfer } from "./thread-handoff-transfer";
@@ -66,10 +67,17 @@ export function ThreadHandoffTrack(props: { transfer: ThreadHandoffTransfer; lab
   );
 }
 
-/** The dialog's view of a running handoff: one row per step, then the meter. */
-export function ThreadHandoffSteps(props: { transfer: ThreadHandoffTransfer }) {
+/**
+ * The dialog's view of a running handoff: one row per step, then the meter.
+ * A send that has waited two minutes on a running turn offers Stop Now.
+ */
+export function ThreadHandoffSteps(props: { transfer: ThreadHandoffTransfer; onStopWait?: () => void }) {
   const { transfer } = props;
-  const clock = useClock(transfer.status === "running" && (transfer.phase === "send"));
+  const clock = useClock(transfer.status === "running"
+    && (transfer.phase === "send" || (transfer.phase === "summarize" && transfer.waitingSince !== undefined)));
+  const stopDue = props.onStopWait !== undefined && threadHandoffStopWaitDue(transfer, clock.wall);
+  const [stopRequestedFor, setStopRequestedFor] = useState<string>();
+  const stopRequested = stopRequestedFor === transfer.handoffId;
   return (
     <>
       <ol className="thread-handoff-steps" aria-label={`${threadHandoffVerb(transfer)} steps`}>
@@ -95,6 +103,24 @@ export function ThreadHandoffSteps(props: { transfer: ThreadHandoffTransfer }) {
         ))}
       </ol>
       <p className="thread-handoff-meter" aria-live="off">{threadHandoffMeter(transfer, clock)}</p>
+      {stopDue ? (
+        <div className="thread-handoff-stop-wait">
+          <p className="thread-handoff-stop-wait__note">
+            Still running. Stop now to send a transcript digest.
+          </p>
+          <button
+            className="button button--secondary"
+            disabled={stopRequested}
+            type="button"
+            onClick={() => {
+              setStopRequestedFor(transfer.handoffId);
+              props.onStopWait?.();
+            }}
+          >
+            {stopRequested ? "Stopping…" : "Stop Now"}
+          </button>
+        </div>
+      ) : null}
     </>
   );
 }

@@ -4,33 +4,39 @@ import type { AppServerThreadEntry, AppServerThreadOutputFile } from "@pwragent/
 import { recordTranscriptAppend } from "../../../lib/transcript-append";
 import { appendTranscriptHistoryPage, combineTranscriptEntries, createTranscriptHistoryIndex, prependTranscriptHistoryPage } from "../../../lib/segmented-transcript";
 import { createThreadOutputFilesCollector } from "../thread-artifacts-collector";
-import { collectTurnOutputFiles } from "../thread-output-files";
+import { buildTranscriptRenderItems } from "../transcript-render-items";
 
 it("replaying calls preserves one file per owner and URI in each turn and in Details", () => {
-  const call = fc.record({ server: fc.constantFrom("alpha", "beta"), number: fc.integer({ min: 0, max: 4 }),
+  const call = fc.record({ server: fc.constantFrom("alpha", "beta"), environmentId: fc.constantFrom("home", "remote"), number: fc.integer({ min: 0, max: 4 }),
     turn: fc.constantFrom("first", "second"), deliveries: fc.integer({ min: 1, max: 3 }) });
   fc.assert(fc.property(fc.array(call, { minLength: 1, maxLength: 20 }), (calls) => {
-    const entries: AppServerThreadEntry[] = [];
-    const expected = new Set<string>();
-    const expectedByTurn = new Map<string, Set<string>>();
-    for (const [id, { server, number, turn, deliveries }] of calls.entries()) {
+    const replay = calls.map(({ server, environmentId, number, turn, deliveries }, id) => {
       const name = `report-${number}.txt`;
-      const file = { kind: "resource" as const, server, uri: `reports:${number}`, name };
-      const entry: AppServerThreadEntry = { type: "activity", id: String(id), summary: "Report", turn: { id: turn },
+      const file = { kind: "resource" as const, server, environmentId, uri: `reports:${number}`, name };
+      const entry: AppServerThreadEntry = { type: "activity", id: String(id), summary: "Report", turn: { id: turn, status: "completed" },
         details: [{ id: String(id), kind: "command", label: "Report", status: "completed", outputFiles: [file] }] };
-      for (let replay = 0; replay < deliveries; replay++) entries.push(entry);
-      const key = `${server}/${name}`;
-      expected.add(key);
-      let turnFiles = expectedByTurn.get(turn);
-      if (!turnFiles) expectedByTurn.set(turn, turnFiles = new Set());
-      turnFiles.add(key);
-    }
-    const names = (files: Iterable<AppServerThreadOutputFile>) => Array.from(files, (file) =>
-      file.kind === "resource" ? `${file.server}/${file.name}` : file.name);
-    expect(names(createThreadOutputFilesCollector().collect({ entries }))).toEqual([...expected]);
-    const byTurn = collectTurnOutputFiles(entries);
-    for (const [turn, expectedFiles] of expectedByTurn) {
-      expect(names(byTurn.get(turn)!.values())).toEqual([...expectedFiles]);
+      return { entry, turn, deliveries, key: `${server}/${environmentId}/${name}` };
+    });
+    const collector = createThreadOutputFilesCollector();
+    const names = (files: AppServerThreadOutputFile[]) => files.map((file) =>
+      file.kind === "resource" ? `${file.server}/${file.environmentId}/${file.name}` : file.name);
+    // Fork and restore a replay that shares its final call with the original.
+    for (const snapshot of [replay, replay.slice(1), replay]) {
+      const expected = new Set<string>();
+      const byTurn = new Map<string, Set<string>>();
+      const entries: AppServerThreadEntry[] = [];
+      for (const { entry, turn, deliveries, key } of snapshot) {
+        for (let i = 0; i < deliveries; i++) entries.push(entry);
+        expected.add(key);
+        const files = byTurn.get(turn) ?? new Set<string>();
+        files.add(key);
+        byTurn.set(turn, files);
+      }
+      expect(names(collector.collect({ entries }))).toEqual([...expected]);
+      const items = buildTranscriptRenderItems({ entries, backend: "codex" });
+      const cards = items.filter((item) => item.type === "turnArtifacts");
+      expect(cards).toHaveLength(byTurn.size);
+      for (const card of cards) expect(names(card.outputFiles ?? [])).toEqual([...byTurn.get(card.turnId)!]);
     }
   }));
 });
@@ -104,4 +110,48 @@ it.each([64, 128, 256])("does not reread settled files when new calls return the
     } });
   }
   expect(reads).toBe(0);
+});
+
+it.each([32, 64, 128])("keeps settled file identities across streaming projections of %i returned files", (count) => {
+  let reads = 0;
+  const files = Array.from({ length: count }, (_, i) => ({
+    kind: "resource" as const, server: "reports", name: String(i), get uri() { reads++; return `reports:${i}`; },
+  }));
+  const row: AppServerThreadEntry = {
+    id: "export", type: "activity", summary: "Export", turn: { id: "prior", status: "completed" },
+    details: [{ id: "export", kind: "command", label: "Export", status: "completed", outputFiles: files.slice(0, count / 2) }],
+  };
+  const second: AppServerThreadEntry = { ...row, id: "more",
+    details: [{ ...row.details[0]!, id: "more", outputFiles: files.slice(count / 2) }],
+  };
+  const collector = createThreadOutputFilesCollector();
+  let firstFiles: AppServerThreadOutputFile[] | undefined;
+  for (let step = 0; step < 8; step++) {
+    const entries: AppServerThreadEntry[] = [
+      row, second, { id: "reply", type: "message", role: "assistant", text: String(step), turn: { id: "now" } },
+    ];
+    const items = buildTranscriptRenderItems({ entries, backend: "codex", activeTurnId: "now" });
+    const shown = items.find((item) => item.type === "turnArtifacts")?.outputFiles;
+    expect(shown).toHaveLength(count);
+    firstFiles ??= shown;
+    expect(shown).toBe(firstFiles);
+    expect(collector.collect({ entries })).toHaveLength(count);
+  }
+  expect(reads).toBeLessThanOrEqual(count);
+});
+
+it.each([32, 64, 128])("reads each resource identity once across %i late additions to a displayed call", (count) => {
+  let reads = 0;
+  const collector = createThreadOutputFilesCollector();
+  const files: AppServerThreadOutputFile[] = [];
+  for (let i = 0; i < count; i++) {
+    files.push({ kind: "resource", server: "reports", name: String(i), get uri() { reads++; return `reports:${i}`; } });
+    const entries: AppServerThreadEntry[] = [{ id: "export", type: "activity", summary: "Export", turn: { id: "turn", status: "completed" },
+      details: [{ id: "export", kind: "command", label: "Export", status: "completed", outputFiles: files.slice() }],
+    }];
+    const items = buildTranscriptRenderItems({ entries, backend: "codex" });
+    expect(items.find((item) => item.type === "turnArtifacts")?.outputFiles).toHaveLength(i + 1);
+    expect(collector.collect({ entries })).toHaveLength(i + 1);
+  }
+  expect(reads).toBeLessThanOrEqual(count);
 });

@@ -213,7 +213,18 @@ export interface ThreadHandoffProgress {
   transport: "resumable" | "single_shot";
   /** Summarize phase only. */
   summarize?: ThreadHandoffSummarizeState;
+  /**
+   * Summarize phase, while a running turn is waited on or wrapping up: when
+   * that wait began (epoch ms, the source's clock). A single send offers Stop
+   * Now once it has waited two minutes.
+   */
+  waitingSince?: number;
+  /** Package phase, once the Git bundle is written: what it carries. */
+  packageStats?: ThreadHandoffGitStats;
 }
+
+/** Stops the source turn a single send waits on, and sends a transcript digest instead. */
+export type StopThreadHandoffWaitRequest = { handoffId: string };
 
 export type CancelThreadHandoffRequest = { handoffId: string };
 export type RetryThreadHandoffNowRequest = { handoffId: string };
@@ -263,6 +274,8 @@ export type ThreadEvacuationPhase = "running" | "done" | "partial" | "cancelled"
 
 export type ThreadEvacuationSnapshot = {
   evacuationId: string;
+  /** Monotonic snapshot counter for one run, so late IPC replies never regress live updates. */
+  revision?: number;
   targetInstanceId: string;
   targetLabel?: string;
   phase: ThreadEvacuationPhase;

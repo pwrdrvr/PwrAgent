@@ -1,4 +1,12 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  mapLinearPriorityToNormalized,
+  type FactoryTracker,
+  type FactoryTrackerFetchByIdsInput,
+  type FactoryTrackerFetchCandidatesInput,
+  type FactoryTrackerFetchResult,
+  type FactoryTrackerWorkItem,
+} from "@pwragent/owner-core/factory-tracker";
 import type {
   FactoryDeliveryLoopBlockingIssueRef,
   FactoryDeliveryLoopState,
@@ -76,6 +84,18 @@ export interface FactoryDeliveryLoopLinearClient {
     teamKey: string;
     signal: AbortSignal;
   }): Promise<LinearWorkflowStatus[]>;
+  /**
+   * Fetches specific Linear issues by ID/key with blocking and parent relations
+   * in a single MCP session, bounded by `MAX_RELATION_HYDRATION_ISSUES`.
+   */
+  fetchIssuesByIds?(input: {
+    ids: readonly string[];
+    signal: AbortSignal;
+  }): Promise<{
+    issues: HydratedLinearIssue[];
+    warnings?: string[];
+    complete: boolean;
+  }>;
   transitionIssueState(input: {
     issueId: string;
     issueKey: string;
@@ -911,13 +931,15 @@ export function createFactoryDeliveryLoopLinearClient(
     issues: HydratedLinearIssue[],
     rawListPayload: unknown,
     signal: AbortSignal,
+    options?: { alreadyFetchedDetails?: boolean },
   ): Promise<{ issues: HydratedLinearIssue[]; warnings: string[] }> {
     const warnings: string[] = [];
     if (issues.length === 0) {
       return { issues, warnings };
     }
     const getIssueTool = findMatchingTool(toolNames, ["get_issue"]);
-    const inlineRelationsPresent = hasInlineRelationFields(rawListPayload);
+    const inlineRelationsPresent = options?.alreadyFetchedDetails === true
+      || hasInlineRelationFields(rawListPayload);
 
     const byId = new Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>();
     const byKeyLower = new Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>();
@@ -1319,6 +1341,68 @@ export function createFactoryDeliveryLoopLinearClient(
       ));
     },
 
+    async fetchIssuesByIds({ ids, signal }): Promise<{
+      issues: HydratedLinearIssue[];
+      warnings?: string[];
+      complete: boolean;
+    }> {
+      const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+      if (uniqueIds.length === 0) {
+        return { issues: [], complete: true };
+      }
+      return await withLinearSession(signal, async (session, toolNames) => {
+        const getIssueTool = findMatchingTool(toolNames, ["get_issue"]);
+        if (!getIssueTool) {
+          throw new Error("Connected Linear MCP server does not expose a get_issue tool.");
+        }
+        const warnings: string[] = [];
+        const batch = uniqueIds.slice(0, MAX_RELATION_HYDRATION_ISSUES);
+        const deferredCount = uniqueIds.length - batch.length;
+        if (deferredCount > 0) {
+          warnings.push(
+            `Linear fetchByIds deferred for ${deferredCount} remaining issue(s); bounded at ${MAX_RELATION_HYDRATION_ISSUES} per sync.`,
+          );
+        }
+        const rawRecords: Record<string, unknown>[] = [];
+        for (const id of batch) {
+          if (signal.aborted) {
+            const abortError = new Error("Factory delivery loop Linear fetchByIds aborted.");
+            abortError.name = "AbortError";
+            throw abortError;
+          }
+          try {
+            const raw = extractMcpToolJson(await session.callTool(getIssueTool, {
+              id,
+              includeRelations: true,
+            }));
+            const rec = asRecord(raw);
+            if (rec) {
+              rawRecords.push(rec);
+            } else {
+              warnings.push(`Linear fetchByIds returned no issue record for ${id}.`);
+            }
+          } catch (error) {
+            if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+              throw error;
+            }
+            warnings.push(`Linear fetchByIds failed for ${id}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        const parsed = parseLinearIssuesPayload(rawRecords);
+        const hydrated = await hydrateBlockedByRelations(session, toolNames, parsed, rawRecords, signal, {
+          alreadyFetchedDetails: true,
+        });
+        if (hydrated.warnings.length > 0) {
+          warnings.push(...hydrated.warnings);
+        }
+        return {
+          issues: hydrated.issues,
+          ...(warnings.length > 0 ? { warnings } : {}),
+          complete: deferredCount === 0 && warnings.length === 0,
+        };
+      });
+    },
+
     async transitionIssueState({ issueId, issueKey, teamKey, previousState, nextState, signal }): Promise<void> {
       // Short-circuit before opening an MCP session when cached team statuses already
       // show that previousState and nextState map to the exact same Linear workflow state.
@@ -1391,6 +1475,159 @@ export function createFactoryDeliveryLoopLinearClient(
         };
         const result = await session.callTool(updateTool, args);
         extractMcpToolJson(result);
+      });
+    },
+  };
+}
+
+export function hydratedLinearIssueToTrackerWorkItem(
+  issue: HydratedLinearIssue,
+): FactoryTrackerWorkItem {
+  return {
+    id: issue.id,
+    key: issue.key,
+    title: issue.title,
+    ...(issue.description ? { description: issue.description } : {}),
+    source: "linear",
+    kind: "issue",
+    state: issue.state,
+    labels: [...issue.labels],
+    ...(issue.branchName ? { branchName: issue.branchName } : {}),
+    ...(issue.url ? { url: issue.url } : {}),
+    priority: mapLinearPriorityToNormalized(issue.priority),
+    updatedAt: issue.updatedAt,
+    blockedBy: issue.blockedBy.map((ref) => ({ ...ref })),
+    ...(issue.blocks && issue.blocks.length > 0 ? { blocks: issue.blocks.map((ref) => ({ ...ref })) } : {}),
+    ...(issue.parent ? { parent: { ...issue.parent } } : {}),
+    ...(issue.relationsHydrated === false ? { relationsHydrated: false } : {}),
+  };
+}
+
+/**
+ * Adapts `FactoryDeliveryLoopLinearClient` onto the shared `owner-core`
+ * `FactoryTracker` contract while preserving cached relation hydration,
+ * coarse-state fallback resolution, and fail-closed sync warnings.
+ */
+export function createLinearFactoryTracker(
+  client: FactoryDeliveryLoopLinearClient,
+): FactoryTracker {
+  return {
+    kind: "linear",
+
+    async isAvailable({ config }): Promise<boolean> {
+      const connected = await client.hasLinearConnection();
+      if (!connected) return false;
+      return config?.linearTeamKey ? true : connected;
+    },
+
+    async fetchCandidates(input: FactoryTrackerFetchCandidatesInput): Promise<FactoryTrackerFetchResult> {
+      const teamKey = input.config.linearTeamKey ?? input.policy?.intake.linearTeam;
+      if (!teamKey) {
+        return { items: [], complete: false, warnings: [] };
+      }
+      if (!(await client.hasLinearConnection())) {
+        return { items: [], complete: false, warnings: [] };
+      }
+      if (client.fetchTeamSyncData) {
+        const syncData = await client.fetchTeamSyncData({
+          teamKey,
+          projectId: input.config.linearProjectId,
+          signal: input.signal,
+        });
+        const warnings = syncData.warnings ? [...syncData.warnings] : [];
+        return {
+          items: syncData.issues.map(hydratedLinearIssueToTrackerWorkItem),
+          complete: syncData.issues.length < MAX_LINEAR_ISSUES_PER_TEAM && warnings.length === 0,
+          warnings,
+          workflowStatuses: syncData.teamStatuses,
+        };
+      }
+      const issues = await client.fetchTeamIssues({
+        teamKey,
+        projectId: input.config.linearProjectId,
+        signal: input.signal,
+      });
+      let workflowStatuses: LinearWorkflowStatus[] | undefined;
+      if (client.fetchTeamStatuses) {
+        try {
+          workflowStatuses = await client.fetchTeamStatuses({
+            teamKey,
+            signal: input.signal,
+          });
+        } catch (error) {
+          if (input.signal.aborted) throw error;
+        }
+      }
+      return {
+        items: issues.map(hydratedLinearIssueToTrackerWorkItem),
+        complete: issues.length < MAX_LINEAR_ISSUES_PER_TEAM,
+        warnings: [],
+        ...(workflowStatuses ? { workflowStatuses } : {}),
+      };
+    },
+
+    async fetchByIds(input: FactoryTrackerFetchByIdsInput): Promise<FactoryTrackerFetchResult> {
+      if (!(await client.hasLinearConnection())) {
+        return { items: [], complete: false, warnings: [] };
+      }
+      if (client.fetchIssuesByIds) {
+        const res = await client.fetchIssuesByIds({
+          ids: input.ids,
+          signal: input.signal,
+        });
+        return {
+          items: res.issues.map(hydratedLinearIssueToTrackerWorkItem),
+          complete: res.complete,
+          warnings: res.warnings ? [...res.warnings] : [],
+        };
+      }
+      const teamKey = input.config?.linearTeamKey;
+      if (!teamKey) {
+        return { items: [], complete: false, warnings: [] };
+      }
+      const wanted = new Set(input.ids.map((id) => id.trim().toLowerCase()).filter(Boolean));
+      const all = await client.fetchTeamIssues({
+        teamKey,
+        projectId: input.config?.linearProjectId,
+        signal: input.signal,
+      });
+      return {
+        items: all
+          .filter((issue) => wanted.has(issue.id.toLowerCase()) || wanted.has(issue.key.toLowerCase()))
+          .map(hydratedLinearIssueToTrackerWorkItem),
+        complete: true,
+        warnings: [],
+      };
+    },
+
+    async transitionState(input): Promise<void> {
+      await client.transitionIssueState({
+        issueId: input.issueId,
+        issueKey: input.issueKey,
+        teamKey: input.teamKey,
+        previousState: input.previousState,
+        nextState: input.nextState,
+        signal: input.signal,
+      });
+    },
+
+    async postComment(input): Promise<void> {
+      await client.postIssueComment({
+        issueId: input.issueId,
+        issueKey: input.issueKey,
+        body: input.body,
+        signal: input.signal,
+      });
+    },
+
+    async applyLabel(input): Promise<void> {
+      if (!client.applyIssueLabel) return;
+      await client.applyIssueLabel({
+        issueId: input.issueId,
+        issueKey: input.issueKey,
+        ...(input.label ? { label: input.label } : {}),
+        ...(input.duplicateOf ? { duplicateOf: input.duplicateOf } : {}),
+        signal: input.signal,
       });
     },
   };

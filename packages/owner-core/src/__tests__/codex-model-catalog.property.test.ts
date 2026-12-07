@@ -108,7 +108,7 @@ describe("Codex model catalog compatibility", () => {
     }
   });
 
-  it("keeps GPT-6.2 Sol with audio beside GPT-6.2 Astra and warns about audio", async () => {
+  it("enables ordinary-turn audio only for the model advertising it", async () => {
     const { client, respond, logger } = fixture();
     respond({ data: [
       model("gpt-6.2-sol", { inputModalities: ["text", "image", "audio"] }),
@@ -118,9 +118,8 @@ describe("Codex model catalog compatibility", () => {
       const models = await client.listModels();
       expect(models.map((entry) => entry.id).sort()).toEqual(["gpt-6.2-astra", "gpt-6.2-sol"]);
       expect(models.every((entry) => entry.supportsImage)).toBe(true);
-      expect(logger.warn).toHaveBeenCalledWith("model/list ignored unsupported input modalities", {
-        modelId: "gpt-6.2-sol", inputModalities: ["audio"],
-      });
+      expect(models.filter((entry) => entry.supportsAudio).map((entry) => entry.id)).toEqual(["gpt-6.2-sol"]);
+      expect(logger.warn).not.toHaveBeenCalled();
     } finally {
       await client.close();
     }
