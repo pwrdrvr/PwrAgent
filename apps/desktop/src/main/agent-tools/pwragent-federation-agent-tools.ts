@@ -128,7 +128,7 @@ function descriptionForOperation(
     case "remove_service":
       return "Remove this thread's service declaration and revoke every active forwarding lease for it. Use when the service stops.";
     case "handoff_instance_thread":
-      return "Copy or move an idle Codex thread to another enrolled PwrAgent instance with history and Git workspace changes. Transfers include unpublished commits, staged changes, unstaged changes, and non-ignored untracked files. Specify sourceThreadId and targetInstanceId. Omit sourceInstanceId for a local source, or set it to the remote owner. For Git threads, get the receiver's native absolute repository path from list_instance_projects and pass targetRepositoryPath. Both machines must support thread_handoff. The receiver must allow file push. operation=move archives the source only after destination validation. Queued or running turns, symlinks, submodules, and conflicted indexes are rejected. Source files are retained. Do not retry a slow request. Check search_federation_threads after a disconnect. Return threadLink verbatim and report warnings. To continue any backend's thread as a fresh thread from a summary, pass sourceBackend and continuation. The receiver must support thread_handoff_continuation_v1. A continuation move locks and settles the source with a link to the new thread. A continuation never raises the receiver's access level.";
+      return "Copy or move a thread to another enrolled PwrAgent with its Git work, including unpushed and uncommitted changes. Set sourceInstanceId for a remote owner. For Git threads, pass targetRepositoryPath from list_instance_projects. Without continuation, an idle Codex thread is copied with history, and move archives it. With sourceBackend and continuation, any backend restarts from a summary, and move locks the source. Do not retry a slow request. Check search_federation_threads after a disconnect. Return threadLink verbatim and report warnings.";
     case "push_instance_file":
       return "Push a local file to another enrolled PwrAgent instance. Use list_federation_instances first: the receiver must advertise receiverPermissions.filePush=true and the file_push capability. sourcePath is an absolute path on this machine. name is an optional plain filename. The receiver chooses the folder (Downloads by default) and never overwrites files. Maximum 512 MiB. Returns the saved remote path, size, and SHA-256. Only send files the user asked to transfer.";
     case "list_federation_instances":
@@ -169,22 +169,21 @@ function inputSchemaForOperation(
         type: "object", additionalProperties: false,
         required: ["sourceThreadId", "targetInstanceId", "operation"],
         properties: {
-          sourceThreadId: { type: "string", description: "Existing idle Codex thread ID." },
+          sourceThreadId: { type: "string" },
           sourceInstanceId: { type: "string", description: "Owning remote instance. Omit for a local source." },
           targetInstanceId: { type: "string", description: "Receiving instance from list_federation_instances." },
-          targetRepositoryPath: { type: "string", description: "Native absolute path of the receiving repository, required for a Git thread." },
+          targetRepositoryPath: { type: "string", description: "Absolute repository path on the receiver." },
           operation: { type: "string", enum: ["copy", "move"] },
-          sourceBackend: { type: "string", description: "The source thread's backend (codex, claude, or acp:<id>). Defaults to codex." },
+          sourceBackend: { type: "string", description: "codex, claude or acp:<id>" },
           continuation: {
             type: "object", additionalProperties: false,
-            description: "Continue as a fresh thread from a summary instead of copying Codex history. Works for every backend.",
             properties: {
-              backend: { type: "string", description: "Receiver backend. Defaults to sourceBackend." },
+              backend: { type: "string" },
               model: { type: "string" },
               reasoningEffort: { type: "string" },
-              summaryMode: { type: "string", enum: ["agent", "digest"], description: "agent: the source agent writes the summary (default). digest: a transcript digest, no model call." },
-              runningPolicy: { type: "string", enum: ["wrap_up", "wait", "stop"], description: "What to do with a running source turn. Defaults to wrap_up." },
-              instructions: { type: "string", description: "Notes for the next agent." },
+              summaryMode: { type: "string", enum: ["agent", "digest"] },
+              runningPolicy: { type: "string", enum: ["wrap_up", "wait", "stop"] },
+              instructions: { type: "string" },
             },
           },
         },

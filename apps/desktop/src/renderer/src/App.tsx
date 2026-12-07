@@ -105,12 +105,8 @@ import {
   type SendThreadToMachineRequest,
   type SendThreadToMachineSource,
 } from "./features/federation/SendThreadToMachineDialog";
-import { EvacuateDialog, type EvacuationCandidate } from "./features/federation/EvacuateDialog";
+import { EvacuationHost } from "./features/federation/EvacuationHost";
 import type { ProjectIdentity } from "./lib/federation-project-match";
-import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread-instance-handoff";
-
-/** What Move Work to Another Machine opens with, from the quit dialog or a menu. */
-type OpenEvacuationRequest = { quitWhenDone?: boolean; targetInstanceId?: string };
 import {
   ThreadHandoffBandContext,
   LiveThreadHandoff,
@@ -3395,53 +3391,6 @@ function DesktopAppShell(props: {
     },
     [listBackends],
   );
-  // Move Work to Another Machine: the dialog's opening request, and the run in main.
-  const [evacuationRequest, setEvacuationRequest] = useState<OpenEvacuationRequest>();
-  const [evacuationSnapshot, setEvacuationSnapshot] = useState<ThreadEvacuationSnapshot>();
-  const [evacuationStart, setEvacuationStart] = useState<{ starting?: boolean; error?: string }>({});
-  useEffect(() => {
-    if (!desktopApi?.onOpenEvacuation) return;
-    return desktopApi.onOpenEvacuation((request) => {
-      setEvacuationStart({});
-      setEvacuationRequest(request);
-    });
-  }, [desktopApi]);
-  useEffect(() => {
-    if (!desktopApi?.onThreadEvacuationUpdated) return;
-    return desktopApi.onThreadEvacuationUpdated(setEvacuationSnapshot);
-  }, [desktopApi]);
-  const evacuationOpen = evacuationRequest !== undefined;
-  useEffect(() => {
-    if (!evacuationOpen || !desktopApi?.readThreadEvacuation) return;
-    let cancelled = false;
-    void desktopApi.readThreadEvacuation().then((snapshot) => {
-      if (!cancelled && snapshot) setEvacuationSnapshot(snapshot);
-    }).catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [desktopApi, evacuationOpen]);
-  // Built only while the dialog is open, from the rows this window holds.
-  const evacuationCandidates = ((): EvacuationCandidate[] => {
-    if (!evacuationOpen) return [];
-    return navigation.threads
-      .filter((thread) => !thread.federation && !thread.codexNativeSubAgent && !thread.archivedAt
-        && !thread.settledAt && !thread.lock?.continuation)
-      .map((thread): EvacuationCandidate => {
-        const project = handoffProjectFor(thread);
-        return {
-          key: threadSummaryIdentityKey(thread),
-          backend: thread.source,
-          threadId: thread.id,
-          title: thread.title,
-          state: thread.threadStatus === "active"
-            ? "running"
-            : thread.lastTurnFailedAt ? "attention" : thread.inbox?.inInbox ? "unread" : "idle",
-          ...(project ? { project } : {}),
-          ...(thread.lock ? { unavailableReason: "Locked" } : {}),
-        };
-      });
-  })();
   const threadHandoffs = useThreadHandoffTransfers(desktopApi);
   const handoffTransfers = threadHandoffs.transfers;
   const removeThreadHandoff = threadHandoffs.remove;
@@ -4563,53 +4512,15 @@ function DesktopAppShell(props: {
         onShowThread={showThreadFromLink}
         threads={navigation.threads}
       >
-        {evacuationRequest ? (
-          <EvacuateDialog
-            candidates={evacuationCandidates}
-            targets={threadHandoffTargets}
-            {...(evacuationRequest.targetInstanceId ? { initialTargetId: evacuationRequest.targetInstanceId } : {})}
-            initialQuitWhenDone={evacuationRequest.quitWhenDone === true}
-            findRepository={findThreadHandoffRepository}
-            loadTargetBackends={loadThreadHandoffTargetBackends}
-            {...(evacuationSnapshot ? { snapshot: evacuationSnapshot } : {})}
-            starting={evacuationStart.starting === true}
-            {...(evacuationStart.error ? { error: evacuationStart.error } : {})}
-            onStart={(request) => {
-              if (!desktopApi?.startThreadEvacuation) return;
-              setEvacuationStart({ starting: true });
-              void desktopApi.startThreadEvacuation(request).then(
-                (snapshot) => {
-                  setEvacuationSnapshot(snapshot);
-                  setEvacuationStart({});
-                },
-                (error: unknown) => setEvacuationStart({ error: error instanceof Error ? error.message : String(error) }),
-              );
-            }}
-            onCancelRun={(evacuationId) => {
-              void desktopApi?.cancelThreadEvacuation?.({ evacuationId });
-            }}
-            onRetryFailed={(evacuationId) => {
-              void desktopApi?.retryFailedThreadEvacuation?.({ evacuationId }).then(setEvacuationSnapshot);
-            }}
-            onOpenResult={(result) => {
-              setEvacuationRequest(undefined);
-              showThreadFromLink({
-                backend: result.backend,
-                threadId: result.threadId,
-                instanceId: result.instanceId,
-                ...(evacuationSnapshot?.targetLabel ? { instanceLabel: evacuationSnapshot.targetLabel } : {}),
-              });
-            }}
-            onQuit={() => {
-              void desktopApi?.quitApp?.();
-            }}
-            onClose={() => {
-              setEvacuationRequest(undefined);
-              // A finished run is done with; a running one is shown again on reopen.
-              setEvacuationSnapshot((current) => current?.phase === "running" ? current : undefined);
-            }}
-          />
-        ) : null}
+        <EvacuationHost
+          desktopApi={desktopApi}
+          threads={navigation.threads}
+          projectFor={handoffProjectFor}
+          targets={threadHandoffTargets}
+          findRepository={findThreadHandoffRepository}
+          loadTargetBackends={loadThreadHandoffTargetBackends}
+          showThread={showThreadFromLink}
+        />
         {sendToMachineThread && sendToMachineSource ? (
           <LiveThreadHandoff store={threadHandoffStore} handoffId={dialogHandoff?.handoffId}>
             {(liveHandoff) => (

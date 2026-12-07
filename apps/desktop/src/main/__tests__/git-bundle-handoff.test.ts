@@ -47,6 +47,9 @@ async function fixture(options: { remote?: boolean } = {}) {
     await git(source, "fetch", "origin");
     await git(source, "branch", "--set-upstream-to=origin/main", "main");
     await git(root, "clone", "--config", "core.autocrlf=false", remote, receiver);
+    // CI runners have no global Git identity; tests commit on the receiver too.
+    await git(receiver, "config", "user.email", "test@example.invalid");
+    await git(receiver, "config", "user.name", "Fixture");
   } else {
     await init(receiver);
     await writeFile(path.join(receiver, "other.txt"), "unrelated\n");

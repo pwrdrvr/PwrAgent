@@ -198,6 +198,7 @@ describe("continuation handoff", () => {
     await git(repository, "init", "-b", "main");
     await git(repository, "config", "user.name", "Fixture");
     await git(repository, "config", "user.email", "fixture@example.invalid");
+    await git(repository, "config", "core.autocrlf", "false");
     await writeFile(path.join(repository, "code.txt"), "committed\n");
     await git(repository, "add", ".");
     await git(repository, "commit", "-m", "fixture");
@@ -206,7 +207,8 @@ describe("continuation handoff", () => {
     await git(root, "clone", "--bare", repository, remote);
     await git(repository, "remote", "add", "origin", remote);
     await git(repository, "fetch", "origin");
-    await git(root, "clone", remote, destination);
+    // Windows runners default to autocrlf=true, which rewrites \n on checkout.
+    await git(root, "clone", "--config", "core.autocrlf=false", remote, destination);
     await writeFile(path.join(repository, "code.txt"), "edited, not committed\n");
     await writeFile(path.join(repository, "notes.md"), "untracked\n");
 

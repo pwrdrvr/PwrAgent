@@ -135,7 +135,7 @@ function MovedThreadLockCard(props: ThreadLockCardProps & { continuation: Thread
 
   return (
     <div className="thread-lock-layer">
-      <section aria-labelledby={headingId} className="thread-lock-card thread-lock-card--moved">
+      <section aria-labelledby={headingId} className="thread-lock-card">
         <h2 id={headingId} className="thread-lock-card__heading">
           <LockIcon size={15} aria-hidden="true" />
           Moved to {machine}
