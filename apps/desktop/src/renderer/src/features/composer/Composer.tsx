@@ -139,6 +139,7 @@ import {
   memo,
   type ReactNode,
   type ClipboardEvent,
+  type Dispatch,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type Ref,
@@ -3415,6 +3416,98 @@ function useScopedComposerError<Meta = undefined>(scopeKey: string) {
     setError,
     clearError,
   };
+}
+
+function useComposerAutocompleteEffects({
+  skillQuery, slashQuery, directoryQuery, directoryKey, threadId,
+  rawHashReferenceQuery, federatedHashSearchSettled, localHashSearchSettled, hashOptionCount,
+  draft, autocompleteKey, dismissedAutocompleteKey, setActiveSkillIndex, setSelectedSlashId,
+  setActiveDirectoryRefIndex, setColdHashAnchors, setDismissedAutocompleteKey,
+}: {
+  skillQuery: string | undefined;
+  slashQuery: string | undefined;
+  directoryQuery: string | undefined;
+  directoryKey: string | undefined;
+  threadId: string | undefined;
+  rawHashReferenceQuery: string | undefined;
+  federatedHashSearchSettled: boolean;
+  localHashSearchSettled: boolean;
+  hashOptionCount: number;
+  draft: string;
+  autocompleteKey: string | undefined;
+  dismissedAutocompleteKey: string | undefined;
+  setActiveSkillIndex: Dispatch<SetStateAction<number>>;
+  setSelectedSlashId: Dispatch<SetStateAction<string | undefined>>;
+  setActiveDirectoryRefIndex: Dispatch<SetStateAction<number>>;
+  setColdHashAnchors: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  setDismissedAutocompleteKey: Dispatch<SetStateAction<string | undefined>>;
+}): void {
+  useEffect(() => {
+    setActiveSkillIndex(0);
+  }, [skillQuery, directoryKey, threadId, setActiveSkillIndex]);
+
+  useEffect(() => {
+    setSelectedSlashId(undefined);
+  }, [slashQuery, directoryKey, threadId, setSelectedSlashId]);
+
+  useEffect(() => {
+    setActiveDirectoryRefIndex(0);
+  }, [directoryQuery, directoryKey, threadId, setActiveDirectoryRefIndex]);
+
+  // Retire a `#` that has run long with nothing to show. Matching is
+  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
+  // past the threshold is terminal for this anchor, not a lull — every
+  // longer query is a subset of one that already matched nothing.
+  useEffect(() => {
+    if (
+      rawHashReferenceQuery === undefined
+      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
+      // A slow peer must not retire a live anchor: "empty" only counts
+      // once the federated search has answered for this exact query,
+      // otherwise the anchor dies a beat before the remote rows land.
+      || !federatedHashSearchSettled
+      || !localHashSearchSettled
+      || hashOptionCount > 0
+    ) {
+      return;
+    }
+
+    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
+    setColdHashAnchors((current) =>
+      current.has(key) ? current : new Set(current).add(key),
+    );
+  }, [
+    federatedHashSearchSettled,
+    localHashSearchSettled,
+    hashOptionCount,
+    rawHashReferenceQuery,
+    setColdHashAnchors,
+  ]);
+
+  // Cold anchors belong to one composing session. Forget them when the
+  // draft empties (sent or cleared) or the composer switches threads, so
+  // a run that matched nothing an hour ago cannot suppress a `#` against
+  // a thread list that has moved on since.
+  useEffect(() => {
+    if (draft.trim().length > 0) {
+      return;
+    }
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [draft, setColdHashAnchors]);
+
+  useEffect(() => {
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [directoryKey, threadId, setColdHashAnchors]);
+
+  useEffect(() => {
+    if (!dismissedAutocompleteKey) {
+      return;
+    }
+
+    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
+      setDismissedAutocompleteKey(undefined);
+    }
+  }, [autocompleteKey, dismissedAutocompleteKey, setDismissedAutocompleteKey]);
 }
 
 function useComposerController(props: ComposerProps) {
@@ -7073,71 +7166,25 @@ function useComposerController(props: ComposerProps) {
     rewoundPromptShownRef.current = Boolean(saved.rewoundPrompt);
   }, [composerScopeKey, draftStore, draftStoreHydrationVersion]);
 
-  useEffect(() => {
-    setActiveSkillIndex(0);
-  }, [trigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setSelectedSlashId(undefined);
-  }, [slashTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setActiveDirectoryRefIndex(0);
-  }, [directoryRefTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  // Retire a `#` that has run long with nothing to show. Matching is
-  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
-  // past the threshold is terminal for this anchor, not a lull — every
-  // longer query is a subset of one that already matched nothing.
-  useEffect(() => {
-    if (
-      rawHashReferenceQuery === undefined
-      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
-      // A slow peer must not retire a live anchor: "empty" only counts
-      // once the federated search has answered for this exact query,
-      // otherwise the anchor dies a beat before the remote rows land.
-      || !federatedHashSearchSettled
-      || !localHashSearchSettled
-      || filteredHashReferenceOptions.length > 0
-    ) {
-      return;
-    }
-
-    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
-    setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
-    );
-  }, [
+  useComposerAutocompleteEffects({
+    skillQuery: trigger?.query,
+    slashQuery: slashTrigger?.query,
+    directoryQuery: directoryRefTrigger?.query,
+    directoryKey: props.launchpad?.directoryKey,
+    threadId: props.thread?.id,
+    rawHashReferenceQuery,
     federatedHashSearchSettled,
     localHashSearchSettled,
-    filteredHashReferenceOptions.length,
-    rawHashReferenceQuery,
-  ]);
-
-  // Cold anchors belong to one composing session. Forget them when the
-  // draft empties (sent or cleared) or the composer switches threads, so
-  // a run that matched nothing an hour ago cannot suppress a `#` against
-  // a thread list that has moved on since.
-  useEffect(() => {
-    if (draft.trim().length > 0) {
-      return;
-    }
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [draft]);
-
-  useEffect(() => {
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    if (!dismissedAutocompleteKey) {
-      return;
-    }
-
-    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
-      setDismissedAutocompleteKey(undefined);
-    }
-  }, [autocompleteKey, dismissedAutocompleteKey]);
+    hashOptionCount: filteredHashReferenceOptions.length,
+    draft,
+    autocompleteKey,
+    dismissedAutocompleteKey,
+    setActiveSkillIndex,
+    setSelectedSlashId,
+    setActiveDirectoryRefIndex,
+    setColdHashAnchors,
+    setDismissedAutocompleteKey,
+  });
 
   useEffect(() => {
     deletedSkillTokenHistoryRef.current = [];
@@ -7774,25 +7821,8 @@ function useComposerController(props: ComposerProps) {
     props.onUpdateLaunchpad,
   ]);
 
-  const tokenMiserConsent = useTokenMiserComposerConsent(props.desktopApi, composerScopeKey);
-  const confirmTokenMiserSend = (): Promise<boolean> | undefined => {
-    if (backendKind !== "codex" || filesystemFederationTarget?.scope === "remote"
-        || !props.desktopApi?.readCodexTokenMiserHookConsent
-        || !(props.tokenMiserCaptureEnabled || props.tokenMiserEnabled)
-        || !(props.launchpad?.tokenMiserEnabled ?? props.thread?.tokenMiserEnabled ?? props.tokenMiserDefaultEnabled)) {
-      return undefined;
-    }
-    const before = latestDraftSnapshotRef.current.snapshot;
-    return tokenMiserConsent.waitForDecision().then((proceed) => {
-      const current = latestDraftSnapshotRef.current.snapshot;
-      return proceed && isLiveComposerScope(composerScopeKey)
-        && before.draft === current.draft
-        && before.editorDocument === current.editorDocument
-        && before.imageAttachments === current.imageAttachments
-        && before.fileAttachments === current.fileAttachments
-        && before.skillTokens === current.skillTokens;
-    });
-  };
+  const { confirmSend: confirmTokenMiserSend, card: tokenMiserConsentCard } =
+    useTokenMiserComposerConsent(props, composerScopeKey, filesystemFederationTarget, latestDraftSnapshotRef, isLiveComposerScope);
 
   const submitReviewCommand = async (reviewCommand: {
     cwd?: string;
@@ -17947,7 +17977,7 @@ function useComposerController(props: ComposerProps) {
             push the input or its toolbar off the window. See
             `composer-band-bounds.test.ts`. */}
         {renderComposerBand()}
-        {tokenMiserConsent.card}
+        {tokenMiserConsentCard}
         {/* Outside the band, which hides itself when it is empty. A bare live
             region, not role="status": several E2E specs expect the window's
             only status to be the turn's own. */}

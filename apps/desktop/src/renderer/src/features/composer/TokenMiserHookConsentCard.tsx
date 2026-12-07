@@ -2,6 +2,8 @@ import { PlugIcon } from "../../icons/PlugIcon";
 import { useEffect, useRef, useState } from "react";
 import type { CodexTokenMiserHookConsent } from "@pwragent/shared/contracts/agent";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { ComposerDraftSnapshot } from "./useComposerDraftStore";
 
 export function TokenMiserHookConsentCard(props: {
   consent: CodexTokenMiserHookConsent;
@@ -84,7 +86,21 @@ export function TokenMiserHookConsentCard(props: {
   );
 }
 
-export function useTokenMiserComposerConsent(api: DesktopApi | undefined, scope: string) {
+export function useTokenMiserComposerConsent(
+  props: {
+    desktopApi?: DesktopApi;
+    launchpad?: { backend?: string; tokenMiserEnabled?: boolean } | null;
+    thread?: { source?: string; tokenMiserEnabled?: boolean } | null;
+    tokenMiserCaptureEnabled?: boolean;
+    tokenMiserEnabled?: boolean;
+    tokenMiserDefaultEnabled?: boolean;
+  },
+  scope: string,
+  target: FederationTarget | undefined,
+  draftSnapshot: { current: { snapshot: ComposerDraftSnapshot } },
+  isLiveScope: (scope: string) => boolean,
+) {
+  const api = props.desktopApi;
   const [consent, setConsent] = useState<CodexTokenMiserHookConsent | null>(null);
   const reply = useRef<((proceed: boolean) => void) | null>(null);
   const generation = useRef(0);
@@ -115,8 +131,28 @@ export function useTokenMiserComposerConsent(api: DesktopApi | undefined, scope:
     return await new Promise<boolean>((resolve) => { reply.current = resolve; });
   };
 
+  const confirmSend = (): Promise<boolean> | undefined => {
+    const backend = props.launchpad?.backend ?? props.thread?.source;
+    if (backend !== "codex" || target?.scope === "remote"
+        || !api?.readCodexTokenMiserHookConsent
+        || !(props.tokenMiserCaptureEnabled || props.tokenMiserEnabled)
+        || !(props.launchpad?.tokenMiserEnabled ?? props.thread?.tokenMiserEnabled ?? props.tokenMiserDefaultEnabled)) {
+      return undefined;
+    }
+    const before = draftSnapshot.current.snapshot;
+    return waitForDecision().then((proceed) => {
+      const current = draftSnapshot.current.snapshot;
+      return proceed && isLiveScope(scope)
+        && before.draft === current.draft
+        && before.editorDocument === current.editorDocument
+        && before.imageAttachments === current.imageAttachments
+        && before.fileAttachments === current.fileAttachments
+        && before.skillTokens === current.skillTokens;
+    });
+  };
+
   return {
-    waitForDecision,
+    confirmSend,
     card: consent && api?.decideCodexTokenMiserHookConsent ? (
       <TokenMiserHookConsentCard
         consent={consent}
