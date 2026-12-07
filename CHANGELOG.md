@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.9 - 2026-12-07
+
+- Factory - Define repository policy in .pwragent/FACTORY.md and load optional workflow files from the default branch. Triage incoming work and record structured outcomes for finished runs. New briefs support screenshots, model selection, and workspace controls.
+- MCP Servers - Configure headers and custom OAuth clients for remote servers, paste back sign-in responses, and import server configurations from Antigravity and Kiro.
+- Claude and Codex - See files returned by Claude tools and preview selectable options. Preserve Claude history and task outcomes, and keep Codex tool groups together while output streams.
+- Grok - Track background and scheduled prompts as turns, and keep operator messages queued until the current turn finishes.
+- Projects and Navigation - Open the forge repository and upstream from a project card, see the thread and PR in merge notices, and automatically fold Settled sections left out of view.
+- Performance - Reopen Factory using retained snapshots and avoid repeated Git checks for broken worktree links.
+
 ## v1.6.8 - 2026-12-06
 
 - Factory - Work with local threads and policies, configure PR workflows, and compose with skills. Find projects more easily in the scope picker and track semi-automatic work on headless owners.
