@@ -1,4 +1,4 @@
-import { useTokenMiserComposerConsent } from "./TokenMiserHookConsentCard";
+import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
@@ -496,6 +496,7 @@ import {
   createQueuedTurnId,
   getNextReleasableQueuedTurn,
   hasComposerDraftContent,
+  reconcileComposerTokenMiserSend,
   useComposerDraftStore,
   type ComposerDraftSnapshot,
   type ComposerDraftStore,
@@ -5114,7 +5115,8 @@ function useComposerController(props: ComposerProps) {
 
     // Shared with the store's draft-presence tracking, so "the composer is
     // empty" and "this thread has no draft" can never diverge.
-    if (!hasComposerDraftContent(state)) {
+    const current = reconcileComposerTokenMiserSend(draftStore.get(scopeKey), state);
+    if (!hasComposerDraftContent(current)) {
       const previous = latestDraftSnapshotRef.current;
       if (
         previous.scopeKey === scopeKey &&
@@ -6977,7 +6979,7 @@ function useComposerController(props: ComposerProps) {
   useEffect(() => {
     return () => {
       const latest = latestDraftSnapshotRef.current;
-      if (hasReviewPlaceholderRef.current) {
+      if (hasReviewPlaceholderRef.current && draftStore.get(latest.scopeKey)?.tokenMiserSend?.kind !== "review") {
         discardReviewPlaceholder(latest.scopeKey, latest.snapshot);
         return;
       }
@@ -7047,7 +7049,7 @@ function useComposerController(props: ComposerProps) {
       }
       saveComposerDraftSnapshot(composerScopeKey, previousSnapshot);
       persistLaunchpadDraftSnapshot(composerScopeKey, previousSnapshot);
-    } else if (hasReviewPlaceholder) {
+    } else if (hasReviewPlaceholder && draftStore.get(previousScopeKey)?.tokenMiserSend?.kind !== "review") {
       discardReviewPlaceholder(previousScopeKey, previousSnapshot);
     } else {
       flushComposerDraftSnapshot(previousScopeKey, previousSnapshot);
@@ -7821,8 +7823,24 @@ function useComposerController(props: ComposerProps) {
     props.onUpdateLaunchpad,
   ]);
 
-  const { confirmSend: confirmTokenMiserSend, card: tokenMiserConsentCard } =
-    useTokenMiserComposerConsent(props, composerScopeKey, filesystemFederationTarget, latestDraftSnapshotRef, isLiveComposerScope);
+  const { confirmSend: confirmTokenMiserSend, sendHeld: tokenMiserSendHeld, card: tokenMiserConsentCard } =
+    useTokenMiserComposerConsent(
+      props, composerScopeKey, filesystemFederationTarget, latestDraftSnapshotRef, draftStore, isLiveComposerScope,
+      (send, release) => {
+        if (props.disabled || props.composerCovered || shouldQueueThreadSubmit()
+            || props.launchpadMaterializing || sendingRef.current
+            || turnPayloadPreparationInFlightRef.current || sendPreparationRef.current) {
+          setSendError("Wait for the current work to finish before sending this draft.");
+          return;
+        }
+        if (!release()) return;
+        if (send.kind === "review") {
+          void submitReviewCommand(send.command, { tokenMiserDecisionMade: true });
+        } else {
+          void submitTurnRef.current("default", { tokenMiserDecisionMade: true });
+        }
+      },
+    );
 
   const submitReviewCommand = async (reviewCommand: {
     cwd?: string;
@@ -7835,7 +7853,9 @@ function useComposerController(props: ComposerProps) {
   }, options?: {
     queueClaimed?: boolean;
     queued?: QueuedTurnDraft;
+    tokenMiserDecisionMade?: boolean;
   }): Promise<void> => {
+    if (!options?.queued && !options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     const submissionKey = reviewSubmissionKey(reviewCommand);
     if (
       sendingRef.current &&
@@ -7885,7 +7905,8 @@ function useComposerController(props: ComposerProps) {
     }
 
     setSendError(undefined);
-    const hookDecision = options?.queued ? undefined : confirmTokenMiserSend();
+    const hookDecision = options?.queued || options?.tokenMiserDecisionMade
+      ? undefined : confirmTokenMiserSend({ kind: "review", command: reviewCommand });
     if (hookDecision && !await hookDecision) return;
 
     const submission = { key: submissionKey, scopeKey: composerScopeKey };
@@ -10416,8 +10437,9 @@ function useComposerController(props: ComposerProps) {
 
   const submitTurn = async (
     mode: "default" | "steer" | "interrupt" = "default",
-    options?: { restoreComposerFocus?: boolean },
+    options?: { restoreComposerFocus?: boolean; tokenMiserDecisionMade?: boolean },
   ): Promise<void> => {
+    if (!options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     // A slash command is not a message: it runs as typed and leaves dictation
     // alone, so a transcript is never appended to the command.
     const submitsCommand = (inputRef.current?.value ?? draft).trimStart().startsWith("/");
@@ -10711,7 +10733,7 @@ function useComposerController(props: ComposerProps) {
     }
 
     if (props.disabled || !hasLiveComposerContent()) return;
-    const hookDecision = confirmTokenMiserSend();
+    const hookDecision = options?.tokenMiserDecisionMade ? undefined : confirmTokenMiserSend({ kind: "turn" });
     if (hookDecision && !await hookDecision) return;
 
     // Unarmed schedule ("send now" on an edited scheduled message) — clear the

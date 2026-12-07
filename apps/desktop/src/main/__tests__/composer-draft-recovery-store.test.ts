@@ -25,6 +25,22 @@ afterEach(() => {
 });
 
 describe("ComposerDraftRecoveryStore", () => {
+  it("restores a held send from the latest draft without reviving it from history", () => {
+    const draft = buildDraft({
+      text: "/review main",
+      tokenMiserSend: {
+        kind: "review",
+        command: { displayText: "/review main", target: { type: "baseBranch", branch: "main" } },
+      },
+    });
+    store.save({ draft, recordHistory: true });
+    expect(store.listLatest()[0]?.tokenMiserSend).toEqual(draft.tokenMiserSend);
+    store.clear(draft.scopeKey);
+    expect(store.listLatest()).toEqual([]);
+    expect(store.listCandidates({ scopeKey: draft.scopeKey })).toMatchObject([{ text: draft.text }]);
+    expect(store.listCandidates({ scopeKey: draft.scopeKey })[0]?.tokenMiserSend).toBeUndefined();
+  });
+
   it("imports viewer-local legacy launchpad drafts once without overwriting recovery history", async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     stateDb.close();

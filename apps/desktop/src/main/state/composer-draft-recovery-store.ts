@@ -304,8 +304,9 @@ export class ComposerDraftRecoveryStore implements ComposerDraftStorage {
   }
 
   private insertJournalDraft(
-    draft: ComposerDraftSnapshotRecord,
+    snapshot: ComposerDraftSnapshotRecord,
   ): ComposerDraftRecoveryCandidate {
+    const { tokenMiserSend: _heldSend, ...draft } = snapshot;
     const db = this.stateDb.raw;
     const previousRow = db
       .prepare(
