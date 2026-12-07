@@ -380,6 +380,44 @@ describe("AcpAgentClient", () => {
     }
   });
 
+  it("owns each native Grok prompt once across duplicate starts, chunks and completions", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onSessionUpdate = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onSessionUpdate });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const promptId = "task-completed-job";
+      const start = () => transport.emitNotification("_x.ai/queue/changed", {
+        sessionId, entries: [], runningKind: "prompt", runningPromptId: promptId,
+      });
+      const chunk = (eventId: string) => transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ha" },
+      }, { promptId, eventId });
+      const end = () => transport.emitNotification("_x.ai/session_notification", {
+        sessionId, update: { sessionUpdate: "turn_completed", prompt_id: promptId, stop_reason: "end_turn" },
+      });
+      start();
+      start();
+      expect(client.hasActiveTurns()).toBe(true);
+      expect(() => client.startPrompt({ sessionId, prompt: "operator" })).toThrow(/already active/);
+      chunk("event-one");
+      chunk("event-one");
+      chunk("event-two");
+      end();
+      end();
+      start();
+      chunk("event-one");
+      expect(client.hasActiveTurns()).toBe(false);
+      expect(client.readReplay(sessionId).entries.filter(row => row.type === "message" && row.role === "assistant")).toMatchObject([
+        { text: "haha", turn: { id: promptId, status: "completed" } },
+      ]);
+      expect(onSessionUpdate.mock.calls.filter(([e]) => e.update.kind === "turn_finished")).toHaveLength(1);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("replays Grok's extension envelope onto the original task without publishing a live finish", async () => {
     const transport = new FakeAcpAgentTransport();
     const onSessionUpdate = vi.fn();

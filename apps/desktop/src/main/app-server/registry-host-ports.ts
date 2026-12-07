@@ -194,6 +194,7 @@ export interface RegistryHostPorts {
     promptPlaceholderTitle?: true;
     acpRuntime?: BackendAcpSessionRuntimeState;
     reasoningEffort?: string;
+    shellEnvironment?: Record<string, string>;
     mcpRegistration?: AcpMcpRegistrationSource;
     hidden?: boolean;
     managedReview?: boolean;

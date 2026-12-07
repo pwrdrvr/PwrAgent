@@ -221,7 +221,7 @@ export function ComposerMenuCascade(props: {
               ref={flyoutRef}
               {...{ [COMPOSER_MENU_OWNER_ATTRIBUTE]: ownerId }}
               aria-label={props.menuLabel}
-              className="composer-dropdown__menu composer-thread-options__menu composer-menu-cascade__flyout"
+              className="composer-dropdown__menu composer-dropdown__menu--dense composer-thread-options__menu composer-menu-cascade__flyout"
               id={flyoutId}
               role="menu"
               style={flyoutStyle}

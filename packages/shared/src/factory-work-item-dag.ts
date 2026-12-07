@@ -103,6 +103,7 @@ export function mapDeliveryLoopStateToDagStatus(
 ): FactoryWorkItemDagStatus {
   switch (state) {
     case "backlog":
+    case "deferred":
       return "backlog";
     case "todo":
       return "open";
@@ -112,12 +113,14 @@ export function mapDeliveryLoopStateToDagStatus(
     case "ready_for_owner_review":
     case "external_review_required":
     case "approved":
+    case "waiting_on_subtasks":
       return "in_progress";
     case "done":
       return "done";
     case "canceled":
     case "duplicate":
       return "canceled";
+    case "input_required":
     case "requires_human":
       return "requires_human";
   }

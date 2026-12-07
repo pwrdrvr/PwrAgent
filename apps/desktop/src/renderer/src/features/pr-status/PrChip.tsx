@@ -262,6 +262,8 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     merge?.thread.backend,
     merge?.thread.threadId,
     merge?.thread.federationTarget?.scope === "remote" ? merge.thread.federationTarget.instanceId : undefined,
+    // The open confirmation also captures the thread label for its result notice.
+    JSON.stringify(merge?.threadLink),
     Boolean(merge?.service),
     pr.url,
     pr.reviewState,

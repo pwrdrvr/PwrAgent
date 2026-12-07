@@ -272,6 +272,7 @@ import type {
 import {
   codexVersionFromUserAgent,
   normalizeCompatibleApprovalPolicy,
+  requiresInlineCodexReview,
   resolveCodexProtocolCompatibility,
   serializeCompatibleDynamicTools,
   usesGeneratedCodexModelListResponse,
@@ -807,6 +808,8 @@ const CODEX_SERVER_NOTIFICATION_DISPOSITIONS = {
   "thread/prediction/updated": "opt-out",
   "app/list/updated": "opt-out",
   "fs/changed": "opt-out",
+  "thread/search/partial": "unmodeled",
+  "thread/section/changed": "unmodeled",
   "thread/attachment/updated": "unmodeled",
   "thread/environment/connected": "unmodeled",
   "thread/environment/disconnected": "unmodeled",
@@ -8438,11 +8441,16 @@ function buildTurnStartPayload(params: {
   return base;
 }
 
+type LegacyDetachedReviewParams = Omit<CodexReviewStartParams, "delivery"> & { delivery: "detached" };
+
 function buildReviewStartPayload(params: {
   threadId: string;
   target: AppServerReviewTarget;
   delivery?: AppServerReviewDelivery;
-}): CodexReviewStartParams {
+}, userAgent?: string): CodexReviewStartParams | LegacyDetachedReviewParams {
+  if (params.delivery === "detached" && requiresInlineCodexReview(userAgent)) {
+    throw new Error("This Codex version runs native reviews inline. Start a separate review thread or select PwrAgent Sub Agent.");
+  }
   return {
     threadId: params.threadId,
     target: nativeReviewTarget(params.target),
@@ -13880,6 +13888,7 @@ export class CodexAppServerClient {
   }): Promise<{ threadId: string; reviewThreadId: string; turnId: string }> {
     params = this.withAgentEnvironmentPolicy(params);
     await this.ensureInitialized();
+    const reviewPayload = buildReviewStartPayload(params, this.initializeResult?.userAgent);
     const connection = this.createThreadOperationConnection();
 
     // Resume and settings updates can mutate the loaded thread even when
@@ -13938,7 +13947,7 @@ export class CodexAppServerClient {
     const result = await requestWithFallbacks({
       client: connection,
       methods: ["review/start"],
-      payloads: [buildReviewStartPayload(params)],
+      payloads: [reviewPayload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     });
     const record = asRecord(result);

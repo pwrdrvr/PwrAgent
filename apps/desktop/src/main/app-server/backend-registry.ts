@@ -9,6 +9,7 @@ import type {
 import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurableTurnStart } from "@pwragent/shared/contracts/durable-turn-requests";
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
+import { GrokTurnTargetChanged, isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
 import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
@@ -774,6 +775,7 @@ import {
 import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
+  ThreadTurnQueueDispatchBusy,
   ThreadTurnQueueDispatchDeferred,
   QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
@@ -7883,6 +7885,7 @@ export class DesktopBackendRegistry {
     promptPlaceholderTitle?: true;
     acpRuntime?: BackendAcpSessionRuntimeState;
     reasoningEffort?: string;
+    shellEnvironment?: Record<string, string>;
     mcpRegistration?: AcpMcpRegistrationSource;
     hidden?: boolean;
     managedReview?: boolean;
@@ -7895,111 +7898,121 @@ export class DesktopBackendRegistry {
     if (params.executionMode === "auto" && params.backend !== "acp:grok") {
       throw new Error("Auto access is supported only by Codex and Grok Build.");
     }
-    using lease = await this.acpBackend.acquireClientForNewSession(
+    const lease = await this.acpBackend.acquireClientForNewSession(
       params.backend,
       params.executionMode,
       params.cwd,
+      params.shellEnvironment,
     );
-    const { client } = lease;
-    const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
-      params.backend,
-    )
-      ? "default"
-      : params.executionMode;
-    const effectiveAcpRuntime =
-      params.backend === "acp:antigravity" && params.executionMode === "full-access"
-        ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
-        : params.acpRuntime;
-    const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
-      cwd: params.cwd,
-      executionMode: initialExecutionMode,
-      ...(params.title !== undefined ? { title: params.title } : {}),
-      ...(params.titleSource !== undefined ? { titleSource: params.titleSource } : {}),
-      ...(params.promptPlaceholderTitle ? { promptPlaceholderTitle: true } : {}),
-      acpRuntime: effectiveAcpRuntime,
-      additionalMcpRegistration: params.mcpRegistration,
-      ...(params.hidden ? { hidden: true } : {}),
-      ...(params.managedReview ? { managedReview: true } : {}),
-      ...(params.taskMonitor ? { taskMonitor: true } : {}),
-    }));
-    lease.bindSession(session.sessionId);
-    const extractRequestedAcpModel = (): string | undefined => {
-      const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
-      const modelOptionId = findAcpModelConfigOption(capabilities)?.id;
-      return effectiveAcpRuntime?.currentModelId
-        ?? (modelOptionId ? effectiveAcpRuntime?.configValues?.[modelOptionId] : undefined)
-        ?? effectiveAcpRuntime?.configValues?.model;
-    };
-    const cleanupFailedStartSession = async (): Promise<void> => {
-      const deleted = await client.deleteSession?.(session.sessionId).catch(() => false);
-      if (!deleted) {
-        await client.closeSessionForArchive?.(session.sessionId).catch(() => undefined);
-      }
-      this.acpBackend.discardFailedSession(params.backend, session.sessionId);
-    };
+    let succeeded = false;
     try {
-      const requestedModel = extractRequestedAcpModel();
-      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
-      if (
-        requestedModel
-        && liveModels.length > 0
-        && !liveModels.some((model) => model.id === requestedModel)
-      ) {
-        throw new Error(formatUnavailableModelMessage({
-          backend: params.backend,
-          model: requestedModel,
-          availableModels: liveModels.map((model) => model.id),
-        }));
-      }
-      if (
-        this.usesSlashControlledAcpExecutionModes(params.backend) &&
-        params.executionMode !== "default"
-      ) {
-        await this.applyAcpThreadExecutionMode({
-          backend: params.backend,
-          threadId: session.sessionId,
-          executionMode: params.executionMode,
-        });
-      }
-      await this.applyAcpRuntimeSelection(
+      const { client } = lease;
+      const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
         params.backend,
-        client,
-        session.sessionId,
-        effectiveAcpRuntime,
-        params.reasoningEffort,
-      );
-    } catch (error) {
-      await cleanupFailedStartSession();
-      const requestedModel = extractRequestedAcpModel();
-      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
-      if (
-        requestedModel
-        && liveModels.length > 0
-        && !liveModels.some((model) => model.id === requestedModel)
-      ) {
-        const message = formatUnavailableModelMessage({
-          backend: params.backend,
-          model: requestedModel,
-          availableModels: liveModels.map((model) => model.id),
-        });
-        if (error instanceof Error && error.message === message) {
-          throw error;
+      )
+        ? "default"
+        : params.executionMode;
+      const effectiveAcpRuntime =
+        params.backend === "acp:antigravity" && params.executionMode === "full-access"
+          ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
+          : params.acpRuntime;
+      const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
+        cwd: params.cwd,
+        executionMode: initialExecutionMode,
+        ...(params.title !== undefined ? { title: params.title } : {}),
+        ...(params.titleSource !== undefined ? { titleSource: params.titleSource } : {}),
+        ...(params.promptPlaceholderTitle ? { promptPlaceholderTitle: true } : {}),
+        acpRuntime: effectiveAcpRuntime,
+        additionalMcpRegistration: params.mcpRegistration,
+        ...(params.hidden ? { hidden: true } : {}),
+        ...(params.managedReview ? { managedReview: true } : {}),
+        ...(params.taskMonitor ? { taskMonitor: true } : {}),
+      }));
+      lease.bindSession(session.sessionId);
+      const extractRequestedAcpModel = (): string | undefined => {
+        const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+        const modelOptionId = findAcpModelConfigOption(capabilities)?.id;
+        return effectiveAcpRuntime?.currentModelId
+          ?? (modelOptionId ? effectiveAcpRuntime?.configValues?.[modelOptionId] : undefined)
+          ?? effectiveAcpRuntime?.configValues?.model;
+      };
+      const cleanupFailedStartSession = async (): Promise<void> => {
+        const deleted = await client.deleteSession?.(session.sessionId).catch(() => false);
+        if (!deleted) {
+          await client.closeSessionForArchive?.(session.sessionId).catch(() => undefined);
         }
-        throw new Error(message, { cause: error });
+        this.acpBackend.discardFailedSession(params.backend, session.sessionId);
+      };
+      try {
+        const requestedModel = extractRequestedAcpModel();
+        const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+        if (
+          requestedModel
+          && liveModels.length > 0
+          && !liveModels.some((model) => model.id === requestedModel)
+        ) {
+          throw new Error(formatUnavailableModelMessage({
+            backend: params.backend,
+            model: requestedModel,
+            availableModels: liveModels.map((model) => model.id),
+          }));
+        }
+        if (
+          this.usesSlashControlledAcpExecutionModes(params.backend) &&
+          params.executionMode !== "default"
+        ) {
+          await this.applyAcpThreadExecutionMode({
+            backend: params.backend,
+            threadId: session.sessionId,
+            executionMode: params.executionMode,
+          });
+        }
+        await this.applyAcpRuntimeSelection(
+          params.backend,
+          client,
+          session.sessionId,
+          effectiveAcpRuntime,
+          params.reasoningEffort,
+        );
+      } catch (error) {
+        await cleanupFailedStartSession();
+        const requestedModel = extractRequestedAcpModel();
+        const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+        if (
+          requestedModel
+          && liveModels.length > 0
+          && !liveModels.some((model) => model.id === requestedModel)
+        ) {
+          const message = formatUnavailableModelMessage({
+            backend: params.backend,
+            model: requestedModel,
+            availableModels: liveModels.map((model) => model.id),
+          });
+          if (error instanceof Error && error.message === message) {
+            throw error;
+          }
+          throw new Error(message, { cause: error });
+        }
+        throw error;
       }
-      throw error;
+      succeeded = true;
+      return {
+        threadId: session.sessionId,
+        executionMode: this.recordStartedAcpExecutionMode(
+          params.backend,
+          session.sessionId,
+          params.executionMode,
+        ),
+        ...(client.sessionSupportsManagedReviewLedger?.(session.sessionId)
+          ? { managedReviewLedgerAvailable: true }
+          : {}),
+      };
+    } finally {
+      lease[Symbol.dispose]();
+      if (!succeeded) {
+        await lease.releaseUnused?.().catch(() => undefined);
+      }
     }
-    return {
-      threadId: session.sessionId,
-      executionMode: this.recordStartedAcpExecutionMode(
-        params.backend,
-        session.sessionId,
-        params.executionMode,
-      ),
-      ...(client.sessionSupportsManagedReviewLedger?.(session.sessionId)
-        ? { managedReviewLedgerAvailable: true }
-        : {}),
-    };
   }
 
   /**
@@ -8234,7 +8247,8 @@ export class DesktopBackendRegistry {
         worktreeRoot,
       });
     }
-    await this.emit({
+    let startPublication: Promise<void> | undefined;
+    const publishStarted = () => startPublication ??= this.emit({
       backend: params.backend,
       notification: {
         method: "turn/started",
@@ -8250,11 +8264,16 @@ export class DesktopBackendRegistry {
       },
     });
 
+    // Grok can start its own turn while the operator prompt is being prepared.
+    // Publish the operator start at dispatch, when the client owns the turn.
+    const grok = params.backend === "acp:grok";
+    if (!grok) await publishStarted();
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
       result = await client.startPrompt({
         sessionId: params.threadId,
+        ...(grok ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
         promptContent: promptPayload.promptContent,
         parts: promptPayload.parts,
@@ -8266,6 +8285,13 @@ export class DesktopBackendRegistry {
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
       });
     } catch (error) {
+      if (error instanceof ThreadTurnQueueDispatchBusy) {
+        if (params.managedReviewLedger) {
+          this.managedReviewService.candidateLedger.retireToolTurn({ ...params, turnId: syntheticStartedTurnId });
+        }
+        throw error;
+      }
+      if (grok) await publishStarted();
       await this.emit({
         backend: params.backend,
         notification: {
@@ -8287,6 +8313,8 @@ export class DesktopBackendRegistry {
       });
       throw error;
     }
+    // Runtime clients that acknowledge dispatch directly also need an owner start.
+    if (grok && !startPublication) await publishStarted();
     this.invalidateThreadListCache(params.backend);
     // ACP agents report no user item for the prompt itself. Publish the copy
     // the owner just recorded, under the replay's id, so a window that holds
@@ -8688,6 +8716,19 @@ export class DesktopBackendRegistry {
 
   async readSelectedWorkspaceGitStatus(path: string): Promise<NavigationDirectoryGitStatus | undefined> {
     return this.gitDirectoryService.readDirectoryStatus({ path });
+  }
+
+  /**
+   * The local checkout path of a navigation directory this instance listed,
+   * for reads the renderer names by key. A peer's project with no checkout
+   * here has none.
+   */
+  readNavigationDirectoryPath(key: string): string | undefined {
+    const directory = this.navigationDirectoriesByKey.get(key);
+    if (!directory || directory.kind === "unlinked" || directory.localAvailability === "unconfigured") {
+      return undefined;
+    }
+    return directory.path?.trim() || undefined;
   }
 
   async readDirectoryStatuses(directories: NavigationDirectorySummary[]): Promise<
@@ -11364,6 +11405,10 @@ export class DesktopBackendRegistry {
       providers: {
         claude: async () => await this.claudeBackend.startThread({ cwd: cwd!, executionMode: effectiveExecutionMode, model: modelSettings.model, linkedDirectories: resolvedLinkedDirectories }),
         acp: async () => {
+          const shellEnvironment = setupVariablesForAgent(
+            codexEnvironmentRuntime,
+            this.resolvePassSetupVariablesToAgentsFn(),
+          );
           const started = await this.startAcpSession({
             backend: backend as AcpBackendId,
             cwd,
@@ -11377,6 +11422,7 @@ export class DesktopBackendRegistry {
               : {}),
             acpRuntime,
             reasoningEffort: modelSettings.reasoningEffort,
+            ...(shellEnvironment ? { shellEnvironment } : {}),
             mcpRegistration: acpMcpRegistration,
           });
           // Less than asked when the session lacked the native Yolo.
@@ -15426,6 +15472,8 @@ export class DesktopBackendRegistry {
       if (event.backend === "codex" && isPendingTurnId(notification.params.threadId, turnId)) {
         return event;
       }
+      // An incoming wake cannot acknowledge a staged operator message.
+      if (event.backend === "acp:grok" && isGrokWakePrompt(turnId)) return event;
       const pending = this.findPendingThreadMessageContext({
         backend: event.backend,
         threadId: notification.params.threadId,
@@ -15946,8 +15994,10 @@ export class DesktopBackendRegistry {
             steered.disposition === "queued" ? "queued" : "steered",
         };
       } catch (error) {
-        if (error instanceof ActiveTurnControlPreconditionError) {
-          return failure(error.code, error.message, {
+        if (error instanceof ActiveTurnControlPreconditionError || error instanceof GrokTurnTargetChanged) {
+          const code = error instanceof ActiveTurnControlPreconditionError ? error.code
+            : error.activeTurnId ? "stale_target" : "no_active_turn";
+          return failure(code, error.message, {
             ...(error.activeTurnId
               ? { activeTurnId: error.activeTurnId }
               : {}),
@@ -16011,12 +16061,15 @@ export class DesktopBackendRegistry {
     // Invoke cancel without an intervening await after the final active-turn
     // check. The shared ACP prompt lock prevents the next queued prompt from
     // starting until this cancellation request has been delivered.
-    const cancellation = lease
-      ? lease.client.cancelSession(params.threadId)
-      : this.acpBackend.cancelRunningSession(params.backend, params.threadId);
-    if (await cancellation === false) {
+    if (lease) {
+      if (params.backend === "acp:grok") await lease.client.cancelSession(params.threadId, params.turnId);
+      else await lease.client.cancelSession(params.threadId);
+    } else if (await this.acpBackend.cancelRunningSession(params.backend, params.threadId) === false) {
       throw new Error("The process running this Antigravity turn has disconnected.");
     }
+    // A native wake has no outstanding session/prompt. Its own correlated
+    // terminal acknowledges cancellation and releases queued sends.
+    if (params.backend === "acp:grok" && isGrokWakePrompt(params.turnId)) return params;
     await this.emit({
       backend: params.backend,
       notification: {
@@ -17090,6 +17143,7 @@ export class DesktopBackendRegistry {
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
+            ...(acpBackend === "acp:grok" ? { expectedTurnId: params.expectedTurnId } : {}),
             prompt: promptPayload.prompt,
             ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
@@ -18404,6 +18458,7 @@ export class DesktopBackendRegistry {
     )) {
       return true;
     }
+    if (backend === "acp:grok" && this.acpBackend.isGrokWakePending(threadId)) return true;
     return this.context.turnState.hasRegisteredTurnForThread({ backend, threadId });
   }
 

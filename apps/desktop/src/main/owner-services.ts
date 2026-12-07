@@ -17,12 +17,21 @@ import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-deliver
 import { createFactoryWorkItemDagGithubClient } from "./factory/factory-work-item-dag-github";
 import { createFactoryWorkItemDagStorage } from "./storage/factory-admission-storage";
 import {
+  createCachedOperatorReplyChecker,
   createFactoryDeliveryLoopOwnerWiring,
   dispatchOrReuseDeliveryLoopThread,
   hydrateLocalTodosAsDeliveryLoopItems,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
+import {
+  createDeliveryLoopIntakeTriager,
+  createSystemOneJevTriageClient,
+} from "./factory/factory-autopilot-intake";
+import {
+  isDecisionProviderEnabled,
+  readSystemOneTarget,
+} from "./openai-decisions/decision-provider-targets";
 import { resolveGitHubRepoForDirectory } from "./pr-status/git-remote";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import {
@@ -2056,11 +2065,30 @@ wireOwnerRendererEvents();
       return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
         || owner?.machineId;
     };
+    const deliveryLoopTriager = createDeliveryLoopIntakeTriager({
+      askJev: createSystemOneJevTriageClient(async () => {
+        if (isDecisionProviderEnabled(settings, "local")) {
+          const localTarget = await readSystemOneTarget(settings, "local");
+          if (localTarget) return localTarget;
+        }
+        if (isDecisionProviderEnabled(settings, "jev")) {
+          const jevTarget = await readSystemOneTarget(settings, "jev");
+          if (jevTarget) return jevTarget;
+        }
+        return undefined;
+      }),
+    });
     const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
       linearClient,
       githubClient,
       githubIssuesClient,
       dagStore: factoryWorkItemDag,
+      triageIssue: async ({ issue, existingIssues, specNeededThreshold }) =>
+        await deliveryLoopTriager.triageIssue({
+          issue,
+          existingIssues,
+          specNeededThreshold,
+        }),
       listLocalWorkItems: async ({ projectKey, persistedIssues }) => {
         const todos = getThreadTodoService().list({ status: "all" });
         return hydrateLocalTodosAsDeliveryLoopItems({
@@ -2173,7 +2201,7 @@ wireOwnerRendererEvents();
           // Ignore already-resolved or missing to-do cards.
         }
       },
-      readTaskStatus: async (taskId) => {
+      readTaskStatus: async (taskId, options) => {
         const ref = parseThreadUrl(taskId);
         const backend = ref?.backend ?? "codex";
         const threadId = ref?.threadId ?? taskId;
@@ -2188,8 +2216,17 @@ wireOwnerRendererEvents();
           countsAsActivity: false,
           preserveAutomaticArchive: true,
         });
-        return observeThreadAsDeliveryLoopTaskStatus(taskId, response);
+        return observeThreadAsDeliveryLoopTaskStatus(taskId, response, options);
       },
+      checkOperatorReply: createCachedOperatorReplyChecker({
+        getCachedThreadSummary: (ref) => registry.getCachedThreadSummary(ref),
+        readThread: async ({ backend, threadId }) => await registry.readThread({
+          backend,
+          threadId,
+          countsAsActivity: false,
+          preserveAutomaticArchive: true,
+        }),
+      }),
     });
     const runtime = createFactoryDeliveryLoopRuntime({
       dagStore: factoryWorkItemDag,

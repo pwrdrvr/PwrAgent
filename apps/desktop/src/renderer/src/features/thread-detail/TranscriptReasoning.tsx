@@ -25,6 +25,7 @@ type ThreadMarkdownProps = ComponentProps<typeof ThreadMarkdown>;
 type TranscriptReasoningProps = {
   applications?: ThreadMarkdownProps["applications"];
   desktopApi?: Pick<DesktopApi, "readThread"> & ThreadMarkdownProps["desktopApi"];
+  directoryPaths?: ThreadMarkdownProps["directoryPaths"];
   entry: AppServerThreadReasoningEntry;
   /** Controlled expansion, keyed by entry id so it survives remounts. */
   expanded?: boolean;
@@ -90,6 +91,7 @@ function useFollowLiveEdge<T extends HTMLElement>(following: boolean) {
 export const TranscriptReasoning = memo(function TranscriptReasoning({
   applications,
   desktopApi,
+  directoryPaths,
   entry: rawEntry,
   expanded: controlledExpanded,
   fileViewerContext,
@@ -143,6 +145,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
   const markdownContext: ReasoningMarkdownContext = {
     applications,
     desktopApi,
+    directoryPaths,
     fileViewerContext,
     skills,
     threadLinkSource,

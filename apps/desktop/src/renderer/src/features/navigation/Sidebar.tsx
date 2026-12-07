@@ -96,7 +96,6 @@ import type {
   NavigationThreadSummary,
   NavigationRelativeChildMove,
   PrSummary,
-  ThreadPullRequestMergeTarget,
 } from "@pwragent/shared/contracts/navigation";
 import type {
   ProjectForgeAutomation,
@@ -198,10 +197,7 @@ import {
 import { resolvePullRequestMergeOffer } from "@pwragent/shared/pull-request-merge-offer";
 import { projectMergesPullRequest } from "@pwragent/shared/project-forge-automation";
 import { MergePullRequestDialog } from "../pr-status/MergePullRequestDialog";
-import {
-  threadPullRequestMergeTarget,
-  usePullRequestMergeService,
-} from "../pr-status/pull-request-merge-context";
+import { type PullRequestMergeSubject, usePullRequestMergeService, useThreadPullRequestMerge } from "../pr-status/pull-request-merge-context";
 import { PullRequestWatchMenuItems } from "../pr-watches/PullRequestWatchMenuItems";
 import { SidebarSearchPopup } from "./SidebarSearchPopup";
 import {
@@ -1382,7 +1378,7 @@ function SidebarContent(props: SidebarProps) {
   >();
   const pullRequestMerge = usePullRequestMergeService();
   const [mergingPullRequest, setMergingPullRequest] = useState<
-    { thread: ThreadPullRequestMergeTarget; pr: PrSummary; stack?: CompactStackMembership } | undefined
+    (PullRequestMergeSubject & { pr: PrSummary; stack?: CompactStackMembership }) | undefined
   >();
   const [renamingRow, setRenamingRow] = useState<RenamingThreadRow>();
   // Another lens unmounts the field without a commit; forget the edit, or it
@@ -3782,13 +3778,13 @@ function SidebarContent(props: SidebarProps) {
   const contextMenuBranchName = contextMenu?.thread.gitBranch;
   const contextMenuPullRequest = contextMenu?.pullRequest;
   // A project that never merges this PR's base offers no merge here.
-  const contextMenuMergeTarget = contextMenuPullRequest && pullRequestMerge
+  const contextMenuMerge = useThreadPullRequestMerge(contextMenuPullRequest && pullRequestMerge
     && projectMergesPullRequest(
       findThreadProjectDirectory(contextMenu.thread, props.directories)?.forgeAutomation,
       contextMenuPullRequest.baseRefName,
     )
-    ? threadPullRequestMergeTarget(contextMenu.thread)
-    : undefined;
+    ? contextMenu.thread
+    : undefined);
   // Opened from the row, not a chip: one item detaches the thread's PRs.
   // Minimal's single chip draws no ✕, so this is its visible way.
   const contextMenuPrThread = contextMenu && !contextMenuIsBulk && !contextMenuPullRequest
@@ -5679,7 +5675,7 @@ function SidebarContent(props: SidebarProps) {
                           />
                           {/* The PR card's merge, for the keyboard. A
                               thread another PwrAgent owns merges there. */}
-                          {pullRequestMerge && contextMenuMergeTarget
+                          {contextMenuMerge
                             && resolvePullRequestMergeOffer({ pr: contextMenuPullRequest }).kind !== "none" ? (
                             <button
                               role="menuitem"
@@ -5687,7 +5683,10 @@ function SidebarContent(props: SidebarProps) {
                               onClick={() => {
                                 const stack = stackMembershipForPr(contextMenu.thread, contextMenuPullRequest);
                                 setMergingPullRequest({
-                                  thread: contextMenuMergeTarget, pr: contextMenuPullRequest, ...(stack ? { stack } : {}),
+                                  thread: contextMenuMerge.thread,
+                                  threadLink: contextMenuMerge.threadLink,
+                                  pr: contextMenuPullRequest,
+                                  ...(stack ? { stack } : {}),
                                 });
                                 setContextMenu(undefined);
                               }}
@@ -5803,9 +5802,7 @@ function SidebarContent(props: SidebarProps) {
 
         {mergingPullRequest && pullRequestMerge ? (
           <MergePullRequestDialog
-            pr={mergingPullRequest.pr}
-            thread={mergingPullRequest.thread}
-            {...(mergingPullRequest.stack ? { stack: mergingPullRequest.stack } : {})}
+            {...mergingPullRequest}
             service={pullRequestMerge}
             returnFocus={contextMenuOpenerRef}
             onClose={() => setMergingPullRequest(undefined)}

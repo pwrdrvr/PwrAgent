@@ -116,6 +116,16 @@ export function codexVersionFromUserAgent(
     : undefined;
 }
 
+/** The published review/start schema dropped detached delivery in 0.166.0-alpha.6. */
+export function requiresInlineCodexReview(userAgent?: string): boolean {
+  const release = codexVersionFromUserAgent(userAgent);
+  const version = parseSemanticVersion(release);
+  if (!release || !version) return false;
+  const alpha = /^0\.166\.0-alpha\.(\d+)(?:$|[.+-])/u.exec(release);
+  if (alpha) return Number(alpha[1]) >= 6;
+  return compareSemanticVersions(version, [0, 166, 0]) >= 0;
+}
+
 export function usesGeneratedCodexModelListResponse(
   serverVersion?: string,
 ): boolean {

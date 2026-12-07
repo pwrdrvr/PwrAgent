@@ -1,4 +1,6 @@
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { ProjectForgeLink } from "@pwragent/shared/contracts/project-forge-links";
+import { FORGE_PRODUCTS } from "@pwragent/shared/forge-product";
 
 /**
  * A project path split for middle truncation: `head` is everything up to and
@@ -76,4 +78,30 @@ export function rankProjectCardPeers<
     .map(({ target }) => target);
   const peers = ranked.slice(0, Math.max(0, limit));
   return { peers, more: targets.length > peers.length };
+}
+
+/**
+ * The forge section's heading: "On GitHub" for the product's public host,
+ * the host itself for a self-hosted server, and "Repositories" when the
+ * links span more than one.
+ */
+export function projectForgeLinksTitle(
+  links: readonly Pick<ProjectForgeLink, "provider" | "host">[],
+): string {
+  const first = links[0];
+  if (!first) return "Repositories";
+  if (links.some((link) => link.provider !== first.provider || link.host !== first.host)) {
+    return "Repositories";
+  }
+  const product = FORGE_PRODUCTS[first.provider];
+  return first.host === product.saasHost ? `On ${product.label}` : `On ${first.host}`;
+}
+
+/** The short state beside a forge link, if it needs one. */
+export function projectForgeLinkState(
+  link: Pick<ProjectForgeLink, "role" | "canPush">,
+): string | undefined {
+  if (link.role === "upstream") return "Upstream";
+  if (link.role === "fork") return link.canPush ? "Your fork" : "Fork";
+  return link.canPush === false ? "Read only" : undefined;
 }

@@ -596,6 +596,7 @@ export const NAVIGATION_READ_WORKTREE_IMAGE_CHANNEL =
   "navigation:read-worktree-image";
 export const WORKTREE_REFLINK_CAPABILITIES_CHANNEL = "worktree-reflink:capabilities";
 export const WORKTREE_REFLINK_RUN_CHANNEL = "worktree-reflink:run";
+export const PROJECT_FORGE_LINKS_READ_CHANNEL = "project-forge-links:read";
 export const THREAD_GIT_SWITCH_BRANCH_CHANNEL = "thread-git:switch-branch";
 export const THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL = "thread-git:read-commit-push-plan";
 export const THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL = "thread-git:draft-commit-message";

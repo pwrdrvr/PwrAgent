@@ -22,7 +22,7 @@ minimumReleaseAgeExclude:
   - 'cross-spawn@7.1.2'
   - 'tar@8.0.4'
   # Explicit Codex protocol upgrade; the published type changes were inspected.
-  - '@pwrdrvr/codex-app-server-protocol@0.164.0'
+  - '@pwrdrvr/codex-app-server-protocol@0.174.0'
   # Operator approved the exact SDK and platform package exceptions on
   # 2026-11-22 for the stopTask and SDK MCP reconnect fixes in 0.3.330.
   # SDK 0.3.330 was published on 2026-11-20.

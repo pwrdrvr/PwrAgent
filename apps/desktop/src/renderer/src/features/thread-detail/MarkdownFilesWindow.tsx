@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { fileViewerKind, type FilePreviewKind } from "@pwragent/shared/file-preview";
+import { formatThreadFilePath } from "@pwragent/shared/path-display";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import { scopeDesktopApiToFederationTarget } from "../../lib/federation-desktop-api";
 import type {
@@ -10,7 +11,7 @@ import type {
 import { AppIcon } from "../../components/AppIcon";
 import { CloseIcon, PopoutIcon } from "../../icons";
 import { useDesktopApi } from "../../lib/desktop-api";
-import { tildifyPath } from "../../lib/tildify-path";
+import { getHomeDir, tildifyPath } from "../../lib/tildify-path";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { BrandLockup } from "../chrome/BrandLockup";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
@@ -168,6 +169,20 @@ export function MarkdownFilesWindow() {
     );
   }, [openTranscriptPdf, selectedFile]);
 
+  const viewerDirectoryPaths = useMemo(() => {
+    const context = snapshot?.context;
+    if (!context) {
+      return undefined;
+    }
+    const paths = [
+      ...(context.directoryPaths ?? []),
+      ...(context.projectPath ? [context.projectPath] : []),
+    ]
+      .map((directory) => directory.trim())
+      .filter(Boolean);
+    return paths.length > 0 ? [...new Set(paths)] : undefined;
+  }, [snapshot?.context]);
+
   return (
     <div className="document-window markdown-files-window">
       {/* Not a landmark: the window is the Files view, and a named section
@@ -222,7 +237,13 @@ export function MarkdownFilesWindow() {
                   onClick={() => selectFile(file)}
                 >
                   <span>{file.label}</span>
-                  <span>{relativeFilePath(file.path, snapshot?.context.projectPath)}</span>
+                  <span>
+                    {formatThreadFilePath(
+                      file.path,
+                      viewerDirectoryPaths,
+                      remoteSource ? undefined : getHomeDir(),
+                    )}
+                  </span>
                 </button>
               ))}
             </div>
@@ -335,6 +356,7 @@ export function MarkdownFilesWindow() {
                   applications={markdownApplications}
                   className="markdown-files-window__markdown"
                   desktopApi={viewerApi}
+                  directoryPaths={viewerDirectoryPaths}
                   fileViewerContext={snapshot?.context}
                   text={loadState.content}
                 />
@@ -354,20 +376,6 @@ function markdownFilesContextKeyFromHash(): string | undefined {
   }
 
   return decodeURIComponent(hash.slice("files/".length));
-}
-
-/** Relative to the project when inside it; otherwise home reads as "~". */
-function relativeFilePath(filePath: string, projectPath: string | undefined): string {
-  // Either separator follows the project, so a Windows path matches too. A
-  // project given with a trailing separator ("/work/app/") is the same folder.
-  const root = projectPath?.replace(/(?<=.)[\\/]+$/, "");
-  const rest = root && filePath.startsWith(root)
-    ? filePath.slice(root.length)
-    : undefined;
-  if (rest !== undefined && (rest === "" || rest.startsWith("/") || rest.startsWith("\\"))) {
-    return rest.replace(/^[\\/]/, "") || filePath;
-  }
-  return tildifyPath(filePath);
 }
 
 function markdownFilesBreadcrumbParts(

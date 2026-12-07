@@ -273,6 +273,8 @@ type ThreadTurnQueueSteer = (entry: ThreadTurnQueueEntry) => Promise<ThreadTurnQ
 export class ThreadTurnQueueDispatchRefused extends Error {}
 /** The owning feature withdrew this delivery before it reached the provider. */
 export class ThreadTurnQueueDispatchCancelled extends Error {}
+/** Another turn took the thread before provider dispatch. Retry on its next idle notification. */
+export class ThreadTurnQueueDispatchBusy extends Error {}
 
 export const QUOTA_HOLD_REASON = "The provider reported a quota limit. Retry this message after the hold expires.";
 
@@ -285,6 +287,10 @@ export class ThreadTurnQueueDispatchDeferred extends Error {
   constructor(readonly until: number) {
     super(`Provider dispatch held until ${new Date(until).toISOString()} because of a quota limit.`);
   }
+}
+
+function isRetryableDispatch(error: unknown): boolean {
+  return error instanceof ThreadTurnQueueDispatchDeferred || error instanceof ThreadTurnQueueDispatchBusy;
 }
 
 /** An entry about to start, or a thread a new entry would start on. */
@@ -737,9 +743,9 @@ export class ThreadTurnQueue {
             if (slot.acquired) {
               this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
             }
-            if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
+            if (!isRetryableDispatch(error)) throw error;
             this.options.onDispatchNotSent?.([entry]);
-            const queuedEntry = this.holdForQuota(key, entry, true);
+            const queuedEntry = this.holdForQuota(key, this.heldByQueue(key, entry), error instanceof ThreadTurnQueueDispatchDeferred);
             // Cancellation can remove the last paused row while dispatch awaits.
             this.fifoFor(key).insert(queuedEntry, 0);
             await this.emitAdmission(queuedEntry, 1);
@@ -810,6 +816,7 @@ export class ThreadTurnQueue {
     const key = this.keyFor(entry);
 
     let positionAfterDeferral: number | undefined;
+    let quotaDeferred = false;
     let heldWaitState: ProviderConcurrencyWaitState | undefined;
     if (this.canStartImmediately(entry)) {
       const slot = this.tryAcquireConcurrencySlot(entry, key);
@@ -823,19 +830,17 @@ export class ThreadTurnQueue {
           if (slot.acquired) {
             this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
           }
-          if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
+          if (!isRetryableDispatch(error)) throw error;
           this.options.onDispatchNotSent?.([entry]);
           positionAfterDeferral = 0;
+          quotaDeferred = error instanceof ThreadTurnQueueDispatchDeferred;
         }
       } else {
         heldWaitState = slot.waitState;
       }
     }
     const fifo = this.fifoFor(key);
-    const holdReason = this.joiningHoldReason(key, entry);
-    const baseQueued = this.holdForQuota(key, holdReason && !entry.manualReleaseRequired
-      ? { ...entry, manualReleaseRequired: true, holdReason }
-      : entry, positionAfterDeferral !== undefined);
+    const baseQueued = this.holdForQuota(key, this.heldByQueue(key, entry), quotaDeferred);
     const queuedEntry = heldWaitState
       ? { ...baseQueued, concurrencyWait: heldWaitState }
       : baseQueued;
@@ -1022,7 +1027,7 @@ export class ThreadTurnQueue {
       if (slot.acquired) {
         this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
       }
-      if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
+      if (!isRetryableDispatch(error)) throw error;
       this.options.onDispatchNotSent?.([entry]);
       return { status: "busy" };
     }
@@ -1921,12 +1926,7 @@ export class ThreadTurnQueue {
           if (!result || result === "retry") {
             this.options.onDispatchNotSent?.(members);
             for (const member of members) this.recentlyAdmittedEntries.delete(member.id);
-            this.restoreMembers(key, members, previousId);
-            // A hold that arrived while it was out covers it too.
-            const reason = this.holdReasonFor(key);
-            if (reason && this.heldQueues.get(key)?.revision !== holdRevision) {
-              await this.holdQueue(key, reason, { keepHeld: true });
-            }
+            await this.restoreUnsentMembers(key, members, previousId, holdRevision);
             if (result === "retry") this.scheduleDrain(key);
             return "none";
           }
@@ -1959,9 +1959,12 @@ export class ThreadTurnQueue {
         if (this.queuedEntries.get(key)?.entries.length) this.scheduleDrain(key);
         return "none";
       }
-      // A rejected start says nothing about whether this thread can safely
-      // accept a different queued request. Keep these entries at the FIFO
-      // head and require an explicit retry instead of looping on idle signals.
+      // Restore the original FIFO position before choosing when to retry.
+      if (error instanceof ThreadTurnQueueDispatchBusy) {
+        this.options.onDispatchNotSent?.(members);
+        await this.restoreUnsentMembers(key, members, previousId, holdRevision);
+        return "none";
+      }
       this.restoreMembers(key, members, previousId);
       if (error instanceof ThreadTurnQueueDispatchDeferred) {
         this.options.onDispatchNotSent?.(members);
@@ -2058,6 +2061,17 @@ export class ThreadTurnQueue {
   }
 
   /** Puts a delivery's members back where they were, in their order. */
+  private async restoreUnsentMembers(
+    key: string, members: readonly ThreadTurnQueueEntry[], previousId: string | undefined, holdRevision: number | undefined,
+  ): Promise<void> {
+    this.restoreMembers(key, members, previousId);
+    // A hold acquired while the delivery was outside the FIFO covers it too.
+    const reason = this.holdReasonFor(key);
+    if (reason && this.heldQueues.get(key)?.revision !== holdRevision) {
+      await this.holdQueue(key, reason, { keepHeld: true });
+    }
+  }
+
   private restoreMembers(
     key: string,
     members: readonly ThreadTurnQueueEntry[],
@@ -2162,7 +2176,7 @@ export class ThreadTurnQueue {
       // caller or queued drain cannot restore/resend its immutable input.
       if (accepted) return accepted;
       for (const member of members) this.recentlyAdmittedEntries.delete(member.id);
-      if (error instanceof ThreadTurnQueueDispatchDeferred) throw error;
+      if (isRetryableDispatch(error)) throw error;
       const normalized = error instanceof Error ? error : new Error(String(error));
       if (!options?.deferFailureEvent) {
         // A rejected direct admission has no acknowledgement to match. Keep

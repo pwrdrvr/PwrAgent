@@ -1,7 +1,7 @@
 {
   "name": "@pwragent/desktop",
   "productName": "PwrAgent",
-  "version": "1.6.8",
+  "version": "1.6.9",
   "private": true,
   "description": "Thread-centric coding agent desktop app",
   "homepage": "https://pwragent.ai",
@@ -88,7 +88,7 @@
     "@pwrdrvr/agent-client": "^0.8.3",
     "@pwrdrvr/agent-core": "^0.2.0",
     "@pwrdrvr/agent-transport": "^0.1.9",
-    "@pwrdrvr/codex-app-server-protocol": "0.164.0",
+    "@pwrdrvr/codex-app-server-protocol": "0.174.0",
     "@pwrdrvr/codex-discovery": "^0.4.0",
     "@shikijs/core": "^4.6.0",
     "@shikijs/engine-javascript": "^4.6.0",

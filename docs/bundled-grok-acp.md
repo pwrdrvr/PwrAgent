@@ -69,14 +69,43 @@ The local capture is
 `apps/desktop/.local/protocol-captures/grok-skill-picker/wire-tasks-load.jsonl`.
 The checked-in transport regressions use the same envelopes with fixture IDs.
 
-The native client also consumes startup progress, announcements, settings,
-queue state and scheduling events. For a PwrAgent-initiated turn the standard
-`session/prompt` reply already supplies completion. A Grok-initiated wake is a
-separate case. In the capture, `will_wake: true` on a task result preceded
-another model response with its own prompt ID after the original reply.
-Tracking that autonomous turn requires ownership of its streaming output,
-usage and terminal event. The task activity records the command outcome
-independently of that follow-up.
+### Native turns in Grok 1.0.104
+
+A running native prompt on the parent session owns its own PwrAgent turn. The
+owner uses the same ID for admission, streamed items, usage, cancellation and
+completion. The launching operator turn keeps its PwrAgent ID and settles on
+its own `session/prompt` reply. Grok's queue entries never enter PwrAgent's
+outgoing queue.
+
+| Capture | Observed wire order |
+| --- | --- |
+| Background command | The original prompt replied after launching `sleep 8`. Grok announced a running `task-completed-<task_id>`, then reported `task_completed` with `will_wake: true`. The earlier exit-7 capture delivered the result before the running announcement. |
+| Native schedule | `scheduler_create` produced `scheduled_task_fired` on the parent. The scheduled child ran under a different session ID. The parent prompt replied, the child completed, and the parent received `subagent_finished` with `will_wake: true`. The subsequent parent queue snapshot identified `subagent-completed-<subagent_id>`. |
+| Interjection | During a background wake, `_x.ai/interject` returned `status: queued`. Grok streamed the requested addition under the running wake's prompt ID. |
+| Cancellation | Sending `session/cancel` after the wake's running announcement produced `turn_completed` with the same `prompt_id` and `stop_reason: cancelled`. |
+
+For both completed wakes, standard chunks carried the parent prompt ID in
+`_meta.promptId`. The signed `response_completed` reported model-call usage.
+The vendor `turn_completed` supplied the turn total and `prompt_id`. No
+second client prompt request was outstanding. A scheduler fire or a
+`will_wake` result alone does not start an owner turn.
+
+On `session/load`, Grok included a hidden synthetic user reminder and replayed
+folded assistant chunks with the original prompt identity. That history
+restores the answer without admitting another turn or recording more usage.
+The two sanitized wire projections retain the observed ordering and relevant
+fields in `apps/desktop/src/main/__tests__/fixtures/grok-native-wakes/`.
+The raw recordings from the official CLI are under the ignored
+`apps/desktop/.local/protocol-captures/grok-owner-wake/` directory in the
+capture worktree.
+
+The ACP session metadata budget is two SQLite commits per completed wake
+(24,720 observed WAL bytes) and three when the connection drops mid-wake
+(37,080 bytes). Ten completed wakes per day at that measured cost produce
+about 0.25 MB of WAL. Repeated chunks add no commits. The separate budget for
+a viewed wake includes the owner lifecycle, the flushed usage ledger and the
+persisted transcript usage activity. It measures six commits and 148,320 WAL
+bytes for one wake, or about 1.48 MB for ten such wakes per day.
 
 ### Shell execution and worktree PATH
 

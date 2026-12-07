@@ -1,3 +1,4 @@
+import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { readAcpClientInfo } from "../acp/acp-client-info";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { applicationHost as app } from "../owner-host";
@@ -361,6 +362,7 @@ export type AcpRuntimeClient = Pick<
       | "didSessionLoadReplayHistory"
       | "disconnected"
       | "hasActiveOperations"
+      | "hasActiveSessionWork"
       | "hasActiveTurns"
       | "hasOpenSessions"
       | "hasRetainableSessions"
@@ -378,6 +380,7 @@ export type AcpRuntimeClient = Pick<
       | "steerSession"
       | "supportsArchivedSessionRestore"
       | "supportsJobMonitorControl"
+      | "supportsSessionClose"
       | "supportsSessionLoad"
       | "supportsTurnSteering"
       | "usesManagedMcpGateway"
@@ -493,7 +496,10 @@ type AcpSessionLease = { count: number; drained?: PromiseWithResolvers<void> };
 
 export type AcpClientLease<Client = AcpRuntimeClient> = Disposable & { client: Client };
 
-type AcpNewSessionLease = AcpClientLease & { bindSession(sessionId: string): void };
+type AcpNewSessionLease = AcpClientLease & {
+  bindSession(sessionId: string): void;
+  releaseUnused?: () => Promise<void>;
+};
 
 // These builds passed the plain ACP workspace and HTTP MCP wire probes.
 function antigravityWorkspaceFrontCwd(agent: AcpInstalledAgentRecord, cwd?: string): string | undefined {
@@ -590,6 +596,8 @@ export type AcpBackendAdapterOptions = {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ) => Promise<unknown>;
+  onGrokWakeReleased?: (sessionId: string) => void;
+  onFollowUpTurnStarted?: (turn: { backend: AcpBackendId; threadId: string; turnId: string }) => void;
   onTurnTerminalIngress?: (turn: { backend: AcpBackendId; threadId: string; turnId: string }) => void;
   recordSubAgents?: (params: {
     backend: AcpBackendId;
@@ -1642,6 +1650,7 @@ export class AcpBackendAdapter {
   private readonly managedMcpGatewayAvailable: boolean;
   private readonly emit: (event: AgentEvent) => Promise<void>;
   private readonly handleServerRequest: AcpBackendAdapterOptions["handleServerRequest"];
+  private readonly awaitedGrokWakes = new Map<string, AcpRuntimeClient>();
   private readonly acpClients = new Map<AcpClientSlot, AcpClientEntry>();
   // Also records the target of an unconfirmed load. A failed load can have
   // opened a worker, so the target must be released before any other load.
@@ -2502,7 +2511,13 @@ export class AcpBackendAdapter {
     if (owner?.client.supportsArchivedSessionRestore?.() === false) {
       return "The running ACP provider does not advertise session/load; the checkout was kept.";
     }
-    if (owner?.leases?.has(sessionId) || owner?.client.hasActiveTurns?.() || owner?.client.hasActiveOperations?.()) {
+    const canCloseSessionIndividually =
+      owner?.client.supportsSessionClose?.() === true
+      && typeof owner.client.hasActiveSessionWork === "function";
+    const ownerBusy = canCloseSessionIndividually
+      ? owner.client.hasActiveSessionWork!(sessionId)
+      : owner?.client.hasActiveTurns?.() === true || owner?.client.hasActiveOperations?.() === true;
+    if (owner?.leases?.has(sessionId) || ownerBusy) {
       return "An ACP operation is still active on the owning process; the checkout was kept.";
     }
     return undefined;
@@ -2980,6 +2995,10 @@ export class AcpBackendAdapter {
     return { ...result, targetPromptIndex };
   }
 
+  isGrokWakePending(sessionId: string): boolean {
+    return this.awaitedGrokWakes.has(sessionId);
+  }
+
   supportsActiveAntigravitySteering(sessionId: string): boolean {
     const owner = this.findSessionOwner("acp:antigravity", sessionId);
     return owner !== undefined
@@ -2993,6 +3012,7 @@ export class AcpBackendAdapter {
     backend: AcpBackendId;
     content: AcpPromptContentBlock[];
     interjectionId: string;
+    expectedTurnId?: string;
     parts?: AppServerThreadMessagePart[];
     prompt?: string;
     sessionId: string;
@@ -3028,6 +3048,7 @@ export class AcpBackendAdapter {
     return await client.steerSession({
       sessionId: params.sessionId,
       text: params.text,
+      ...(params.expectedTurnId ? { expectedTurnId: params.expectedTurnId } : {}),
       ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
       ...(params.parts?.length ? { parts: params.parts } : {}),
       content: params.content,
@@ -3073,23 +3094,92 @@ export class AcpBackendAdapter {
     }
   }
 
+  private sessionEnvironmentKey(shellEnvironment?: Record<string, string>): string {
+    return JSON.stringify(
+      Object.entries(shellEnvironment ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    );
+  }
+
+  private async configureAgentWithSessionEnvironment(
+    agent: AcpInstalledAgentRecord,
+    shellEnvironment?: Record<string, string>,
+  ): Promise<AcpInstalledAgentRecord> {
+    if (!agent.launchDescriptor) {
+      throw new Error(`ACP backend ${agent.backendId} has no launch descriptor`);
+    }
+    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
+    return {
+      ...agent,
+      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment, baseEnv),
+    };
+  }
+
   async acquireClientForNewSession(
     backend: AcpBackendId,
     executionMode: ThreadExecutionMode,
     cwd: string | undefined,
+    shellEnvironment?: Record<string, string>,
   ): Promise<AcpNewSessionLease> {
+    const withSessionLease = (
+      entry: AcpClientEntry,
+      lease: AcpClientLease,
+      onBind?: (sessionId: string) => void,
+      releaseFront = false,
+    ): AcpNewSessionLease => {
+      let sessionLease: AcpClientLease | undefined;
+      return {
+        client: lease.client,
+        bindSession: (sessionId) => {
+          this.setMultiSlotSessionOwner(backend, sessionId, entry);
+          onBind?.(sessionId);
+          sessionLease ??= this.leaseClient(entry.client, entry, sessionId);
+        },
+        ...(releaseFront ? { releaseUnused: () => this.releaseEnvironmentFront(entry) } : {}),
+        [Symbol.dispose]() {
+          sessionLease?.[Symbol.dispose]();
+          sessionLease = undefined;
+          lease[Symbol.dispose]();
+        },
+      };
+    };
+
+    if (usesMultiSlotAccess(backend) && shellEnvironment) {
+      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode);
+      const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, shellEnvironment);
+      const workspaceCwd = backend === "acp:antigravity" && cwd && this.canShareAntigravityWorkspace()
+        ? antigravityWorkspaceFrontCwd(configuredAgent, cwd)
+        : undefined;
+      const { entry, lease } = await this.acquireEnvironmentFront(configuredAgent, workspaceCwd);
+      const environmentKey = this.sessionEnvironmentKey(shellEnvironment);
+      const capturedEnvironment = { ...shellEnvironment };
+      return withSessionLease(
+        entry,
+        lease,
+        (sessionId) => {
+          this.setEnvironmentClient(backend, sessionId, {
+            environmentKey,
+            shellEnvironment: capturedEnvironment,
+            entry,
+          });
+        },
+        true,
+      );
+    }
     if (backend === "acp:antigravity" && cwd && this.canShareAntigravityWorkspace()) {
       const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode);
       const workspaceCwd = antigravityWorkspaceFrontCwd(agent, cwd);
       if (workspaceCwd) {
         const { entry, lease } = await this.acquireEnvironmentFront(agent, workspaceCwd);
-        return {
-          ...lease,
-          bindSession: (sessionId) => this.setMultiSlotSessionOwner(backend, sessionId, entry),
-        };
+        return withSessionLease(entry, lease, undefined, true);
       }
     }
     const client = await this.getClient(backend, executionMode);
+    if (usesMultiSlotAccess(backend)) {
+      const entry = this.acpClients.get(acpClientSlot(backend, executionMode));
+      if (entry && entry.client === client && !entry.disposalStarted) {
+        return withSessionLease(entry, this.leaseClient(client, entry));
+      }
+    }
     return { ...this.leaseClient(client), bindSession() {} };
   }
 
@@ -3144,9 +3234,7 @@ export class AcpBackendAdapter {
     }
     const key = JSON.stringify([backend, sessionId]);
     const previous = this.environmentClients.get(key);
-    const environmentKey = JSON.stringify(
-      Object.entries(shellEnvironment ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-    );
+    const environmentKey = this.sessionEnvironmentKey(shellEnvironment);
     if (!previous && !shellEnvironment) {
       return;
     }
@@ -3155,14 +3243,7 @@ export class AcpBackendAdapter {
       throw new Error(`ACP session not found: ${sessionId}`);
     }
     const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode ?? session.executionMode);
-    if (!agent.launchDescriptor) {
-      throw new Error(`ACP backend ${backend} has no launch descriptor`);
-    }
-    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
-    const configuredAgent = {
-      ...agent,
-      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment, baseEnv),
-    };
+    const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, shellEnvironment);
     const launchIdentity = acpAgentLaunchIdentity(configuredAgent);
     const workspaceCwd = this.scopedWorkspaceCwd(configuredAgent, session, forceWorker);
     const previousEntry = previous?.entry;
@@ -4913,8 +4994,22 @@ export class AcpBackendAdapter {
       agentDisplayName: agent.name,
       initialRuntimeCapabilities: acpRuntimeCapabilitiesForAgent(agent),
       onSessionStartError: (error) => this.recordSessionStartRejection(agent, error),
-      onTurnStarted: ({ sessionId, turnId }) => {
+      onTurnStarted: ({ sessionId, turnId, native }) => {
+        if (native) this.options.onFollowUpTurnStarted?.({ backend: agent.backendId, threadId: sessionId, turnId });
         this.notifyAcpSessionTurnStarted(agent.backendId, sessionId, turnId, client);
+      },
+      onGrokWakePending: (sessionId, pending) => {
+        if (pending) this.awaitedGrokWakes.set(sessionId, client);
+        else if (this.awaitedGrokWakes.get(sessionId) === client) {
+          this.awaitedGrokWakes.delete(sessionId);
+          this.options.onGrokWakeReleased?.(sessionId);
+        }
+      },
+      onNativeTurnStarted: async ({ sessionId, turnId, startedAt }) => {
+        await this.emit({ backend: agent.backendId, notification: {
+          method: "turn/started",
+          params: { threadId: sessionId, turn: { id: turnId, status: "in_progress", startedAt } },
+        } });
       },
       onElicitationComplete: ({ elicitationId, sessionId, requestId }) => {
         if (!sessionId) {
@@ -5487,9 +5582,11 @@ export class AcpBackendAdapter {
           turnId,
           outcome: "failed",
         });
-        this.liveTurnUsage.delete(
-          [agent.backendId, sessionId, turnId].join(":"),
-        );
+        const usageKey = [agent.backendId, sessionId, turnId].join(":");
+        const wakeUsage = agent.backendId === "acp:grok" && isGrokWakePrompt(turnId)
+          ? this.liveTurnUsage.get(usageKey) : undefined;
+        const failedUsage = usage ?? (wakeUsage && { ...wakeUsage, scope: "turn" as const });
+        this.liveTurnUsage.delete(usageKey);
         this.liveToolUpdateResolver.clearTurn({
           backendId: agent.backendId,
           threadId: sessionId,
@@ -5500,12 +5597,12 @@ export class AcpBackendAdapter {
           threadId: sessionId,
           turnId,
         });
-        if (usage) {
+        if (failedUsage) {
           const notification = acpUsageNotification({
-            envelope: usage,
+            envelope: failedUsage,
             model: selectedAcpModel(agent, this.getSession(agent.backendId, sessionId)),
             threadId: sessionId,
-            totalTokenUsage: usage.tokenUsage,
+            totalTokenUsage: failedUsage.tokenUsage,
             turnId,
           });
           if (notification) {

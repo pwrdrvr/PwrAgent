@@ -21,7 +21,7 @@ import {
 import { getDesktopApi } from "./desktop-api";
 import { readRendererFederationTarget } from "./federation-window";
 import { isPendingEntryId } from "./pending-entry-id";
-import { observeThreadLinkRows, readThreadLinkRow, type ThreadLinkRow } from "./thread-link-rows";
+import { observeThreadLinkRows, observeThreadTitle, readThreadLinkRow, threadTitleGeneration, type ThreadLinkRow } from "./thread-link-rows";
 
 export type ResolvedThreadLink = {
   backend: AppServerBackendKind;
@@ -33,6 +33,8 @@ export type ResolvedThreadLink = {
   title: string;
   /** This exact title came from an owner-backed snapshot, rather than a fallback label. */
   titleOrigin?: "owner";
+  /** Orders a one-time title capture against subsequent navigation and owner reads. */
+  titleCaptureGeneration?: number;
   titleSource?: AppServerThreadTitleSource;
   gitBranch?: string;
   linkedDirectories?: LinkedDirectorySummary[];
@@ -386,29 +388,36 @@ function threadLinkMembershipInputsMatch(
   return true;
 }
 
+function indexThreadLinkMembership(threads: NavigationThreadSummary[]) {
+  const firstRow = new Map<string, number>();
+  const keys: string[] = [];
+  const inputs: ThreadLinkMembershipInput[] = [];
+  for (const [index, thread] of threads.entries()) {
+    const target = thread.federation?.ref.target;
+    const identity = {
+      backend: thread.source,
+      instanceId: target?.scope === "remote" ? target.instanceId : undefined,
+      threadId: thread.id,
+    };
+    const key = threadLinkKey(identity);
+    keys.push(key);
+    if (!firstRow.has(key)) firstRow.set(key, index);
+    inputs.push(identity);
+  }
+  // Summary reads follow page order. Context invalidation follows membership,
+  // including duplicates, independently of their order.
+  return { inputs, firstRow, key: keys.sort().join("\u0000") };
+}
+
 /** One committed inventory; metadata churn must not rebuild membership keys. */
-function useThreadLinkMembershipKey(threads: NavigationThreadSummary[]): string {
-  const cache = useRef<{ inputs: ThreadLinkMembershipInput[]; key: string } | null>(null);
+function useThreadLinkMembership(threads: NavigationThreadSummary[]) {
+  const cache = useRef<ReturnType<typeof indexThreadLinkMembership> | null>(null);
   const previous = cache.current;
   const next = previous && threadLinkMembershipInputsMatch(previous.inputs, threads)
     ? previous
-    : {
-        inputs: threads.map((thread) => {
-          const target = thread.federation?.ref.target;
-          return {
-            backend: thread.source,
-            instanceId: target?.scope === "remote" ? target.instanceId : undefined,
-            threadId: thread.id,
-          };
-        }),
-        // Recheck changed input order, retaining the canonical signature's
-        // ordering and duplicate multiplicity rather than caching a Set.
-        key: threads.map((thread) => threadLinkKey(threadSummaryLink(thread)))
-          .sort()
-          .join("\u0000"),
-      };
+    : indexThreadLinkMembership(threads);
   useLayoutEffect(() => { cache.current = next; }, [next]);
-  return next.key;
+  return next;
 }
 
 /**
@@ -422,44 +431,57 @@ function useThreadLinkMembershipKey(threads: NavigationThreadSummary[]): string 
 class ThreadLinkMetadataStore {
   private links = new Map<string, ResolvedThreadLink>();
   private listeners = new Map<string, Set<() => void>>();
+  private mountedLocalKeysById = new Map<string, Set<string>>();
   private admittedKeys = new Set<string>();
 
   constructor(threads: NavigationThreadSummary[]) {
     for (const thread of threads) {
       const link = threadSummaryLink(thread);
-      this.links.set(threadLinkKey(link), link);
+      this.links.set(threadLinkKey(link), observeThreadTitle(link));
       this.admittedKeys.add(threadLinkKey(link));
     }
   }
 
   getSnapshot(fallback: ResolvedThreadLink): ResolvedThreadLink {
     const key = threadLinkKey(fallback);
+    const cached = this.links.get(key);
     // An owner-backed surface can supply a newer title while this thread is
     // off-page. Retained navigation metadata must not freeze that label.
     if (fallback.titleOrigin === "owner"
       && !this.admittedKeys.has(key) && !fallback.inThreadList && fallback.title.trim()) {
-      return fallback;
+      if (fallback.titleCaptureGeneration === undefined || !cached?.title.trim()
+        || cached.titleSource === "fallback" || threadTitleGeneration(cached) < fallback.titleCaptureGeneration) {
+        return fallback;
+      }
     }
-    return this.links.get(key) ?? fallback;
+    return cached ?? fallback;
   }
 
   getMountedLink(ref: ThreadLinkRef): ResolvedThreadLink | undefined {
-    for (const key of this.listeners.keys()) {
-      const link = this.links.get(key);
-      if (link?.threadId === ref.threadId
-        && link.instanceId === ref.instanceId
-        && (!ref.backend || link.backend === ref.backend)) {
-        return link;
-      }
-    }
-    return undefined;
+    const { backend, instanceId, threadId } = ref;
+    const key = backend
+      ? threadLinkKey({ backend, instanceId, threadId })
+      : this.mountedLocalKeysById.get(threadId)?.values().next().value;
+    if (key === undefined || !this.listeners.has(key)) return undefined;
+    const link = this.links.get(key);
+    return link?.threadId === threadId && link.instanceId === instanceId && (!backend || link.backend === backend)
+      ? link : undefined;
   }
 
   subscribe(link: ResolvedThreadLink, listener: () => void): () => void {
     const key = threadLinkKey(link);
-    const listeners = this.listeners.get(key) ?? new Set();
+    let listeners = this.listeners.get(key);
+    if (!listeners) {
+      listeners = new Set();
+      this.listeners.set(key, listeners);
+      if (!link.instanceId) {
+        // A bare local id resolves to the first still-mounted backend.
+        const keys = this.mountedLocalKeysById.get(link.threadId) ?? new Set<string>();
+        keys.add(key);
+        this.mountedLocalKeysById.set(link.threadId, keys);
+      }
+    }
     listeners.add(listener);
-    this.listeners.set(key, listeners);
     if (!this.links.has(key)) {
       // A subscription seeds thread facts, which are shared by every link to
       // the thread, including links with different message anchors.
@@ -470,6 +492,11 @@ class ThreadLinkMetadataStore {
       listeners.delete(listener);
       if (listeners.size === 0) {
         this.listeners.delete(key);
+        if (!link.instanceId) {
+          const keys = this.mountedLocalKeysById.get(link.threadId);
+          keys?.delete(key);
+          if (keys?.size === 0) this.mountedLocalKeysById.delete(link.threadId);
+        }
         if (!this.admittedKeys.has(key)) {
           this.links.delete(key);
         }
@@ -494,8 +521,10 @@ class ThreadLinkMetadataStore {
       linkedDirectories: row.linkedDirectories,
       ...(row.federation?.instanceLabel ? { instanceLabel: row.federation.instanceLabel } : {}),
     };
-    if (sameThreadLink(this.links.get(key), next)) return;
-    this.links.set(key, next);
+    const generation = threadTitleGeneration(row);
+    if (generation < threadTitleGeneration(previous)) return;
+    if (sameThreadLink(previous, next) && generation === threadTitleGeneration(previous)) return;
+    this.links.set(key, observeThreadTitle(next, generation));
     for (const listener of this.listeners.get(key) ?? []) listener();
   }
 
@@ -508,8 +537,9 @@ class ThreadLinkMetadataStore {
       const key = threadLinkKey(nextLink);
       const previousLink = this.links.get(key);
       const unchanged = sameThreadLink(previousLink, nextLink);
-      nextLinks.set(key, unchanged && previousLink ? previousLink : nextLink);
-      if (!unchanged) {
+      const admitted = this.admittedKeys.has(key);
+      nextLinks.set(key, unchanged && previousLink && admitted ? previousLink : observeThreadTitle(nextLink));
+      if (!unchanged || !admitted) {
         changedKeys.add(key);
       }
     }
@@ -563,9 +593,10 @@ export function useLiveThreadLink(link: ResolvedThreadLink): ResolvedThreadLink 
   const links = useThreadLinks();
   const linkRef = useRef(link);
   linkRef.current = link;
+  const subscribeToLink = links?.subscribe;
   const subscribe = useCallback(
-    (listener: () => void) => links?.subscribe(link, listener) ?? (() => {}),
-    [link, links],
+    (listener: () => void) => subscribeToLink?.(link, listener) ?? (() => {}),
+    [link, subscribeToLink],
   );
   const getSnapshot = useCallback(
     () => links?.getSnapshot(link) ?? link,
@@ -578,15 +609,15 @@ export function useLiveThreadLink(link: ResolvedThreadLink): ResolvedThreadLink 
     () => link,
   );
   const identity = threadLinkKey(link);
+  const hydrate = links?.hydrate;
+  const offPage = !link.inThreadList && !links?.readSummary?.(link);
   useEffect(() => {
-    const target = linkRef.current;
-    if (!target.inThreadList && !links?.readSummary?.(target)) {
-      // Failures stay unknown and retryable when the operator opens the card.
-      void links?.hydrate?.(target).catch(() => {});
+    if (offPage) {
+      // Only encountering this identity or losing its row calls for a read.
+      // Failures stay retryable when the operator opens the card.
+      void hydrate?.(linkRef.current).catch(() => {});
     }
-    // Only a different identity needs another encounter read. Metadata
-    // updates must not turn this into a refresh loop.
-  }, [identity, links]);
+  }, [hydrate, identity, offPage]);
   return useMemo(
     () => link.messageId
       ? { ...liveLink, messageId: link.messageId }
@@ -807,8 +838,12 @@ export function ThreadLinkProvider(props: {
     hoverStoreRef.current = new ThreadLinkHoverStore();
   }
   const hoverStore = hoverStoreRef.current;
-  const threadsRef = useRef(threads);
-  threadsRef.current = threads;
+  // A navigation patch can replace every summary. Only membership changes
+  // rebuild transcript context; the metadata store delivers title changes
+  // directly to chips, and the index reads each current summary by position.
+  const { key: membershipKey, firstRow } = useThreadLinkMembership(threads);
+  const inventory = useRef({ threads, firstRow });
+  inventory.current = { threads, firstRow };
   const metadataKey = useThreadLinkMetadataKey(threads);
 
   useLayoutEffect(() => {
@@ -817,19 +852,8 @@ export function ThreadLinkProvider(props: {
   }, [threads]);
 
   useLayoutEffect(() => {
-    metadataStore.update(threadsRef.current);
+    metadataStore.update(inventory.current.threads);
   }, [metadataKey, metadataStore]);
-
-  // `threads` is `navigation.threads` — a fresh array on every snapshot patch
-  // (unread flips, updatedAt bumps, title generation). This provider wraps the
-  // whole app, so a value that changed identity on every patch would re-render
-  // and re-parse every ThreadMarkdown in the open transcript. Instead we key
-  // the value on a *membership* signature: it changes only when the set of
-  // resolvable threads changes — i.e. when a link should flip between a chip
-  // and plain text. Title/branch churn within a stable membership is not
-  // reflected in the context value. The per-thread metadata store above
-  // updates only chips that reference the changed thread.
-  const membershipKey = useThreadLinkMembershipKey(threads);
 
   // Read the latest inputs through refs so the value can be rebuilt from
   // current data at each membership change without listing them as deps.
@@ -838,12 +862,24 @@ export function ThreadLinkProvider(props: {
   const onOpenRemoteViewerRef = useRef(props.onOpenRemoteViewer);
   onOpenRemoteViewerRef.current = props.onOpenRemoteViewer;
 
+  // Page membership can change while a chip stays mounted. Keep its subscription
+  // alive across that change so the last loaded title survives page-out.
+  const subscribe = useCallback((link: ResolvedThreadLink, listener: () => void) =>
+    metadataStore.subscribe(link, listener), [metadataStore]);
+
+  const hydrate = useCallback(async (link: ResolvedThreadLink) => {
+    const api = getDesktopApi();
+    if (!api?.getNavigationQueryPage) return;
+    const scope = threadLinkReadScope(link, localInstanceId);
+    await metadataStore.hydrate(link, () => readThreadLinkRow(api, scope.link, scope.windowTarget));
+  }, [localInstanceId, metadataStore]);
+
   const value = useMemo<ThreadLinkContextValue>(() => {
     const byThreadId = new Map<string, ResolvedThreadLink>();
     const byIdentity = new Map<string, ResolvedThreadLink>();
     const byFederatedIdentity = new Map<string, ResolvedThreadLink>();
 
-    for (const thread of threadsRef.current) {
+    for (const thread of inventory.current.threads) {
       const link = threadSummaryLink(thread);
       if (link.instanceId) {
         byFederatedIdentity.set(threadLinkKey(link), link);
@@ -951,30 +987,25 @@ export function ThreadLinkProvider(props: {
       getSnapshot(link) {
         return metadataStore.getSnapshot(link);
       },
-      subscribe(link, listener) {
-        return metadataStore.subscribe(link, listener);
-      },
-      async hydrate(link) {
-        const api = getDesktopApi();
-        if (!api?.getNavigationQueryPage) return;
-        const scope = threadLinkReadScope(link, localInstanceId);
-        await metadataStore.hydrate(link, () => readThreadLinkRow(api, scope.link, scope.windowTarget));
-      },
+      subscribe,
+      hydrate,
       hoverTarget: hoverStore,
       readSummary(link) {
         const instanceId = link.instanceId === localInstanceId ? undefined : link.instanceId;
         const key = threadLinkKey({ backend: link.backend, instanceId, threadId: link.threadId });
-        return threadsRef.current.find((thread) => threadLinkKey(threadSummaryLink(thread)) === key);
+        const { firstRow, threads } = inventory.current;
+        const index = firstRow.get(key);
+        return index === undefined ? undefined : threads[index];
       },
       readLoadedThreads() {
-        return threadsRef.current;
+        return inventory.current.threads;
       },
       ...(localInstanceId ? { localInstanceId } : {}),
     };
     // Rebuild when membership or the viewer identity changes; refs carry
     // fresh metadata and callbacks without invalidating the whole transcript.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hoverStore, localInstanceId, membershipKey, metadataStore]);
+  }, [hoverStore, hydrate, localInstanceId, membershipKey, metadataStore, subscribe]);
 
   return (
     <ThreadLinkContext.Provider value={value}>

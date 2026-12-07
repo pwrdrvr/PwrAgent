@@ -172,7 +172,7 @@ type TranscriptListProps = {
     | "openTranscriptPdf"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
-  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction" | "normalizeImageForUpload">>;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -1214,6 +1214,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptLaunchedTodo
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           fileViewerContext={props.fileViewerContext}
           record={launchedRecordById.get(launchedTodoIdFromEntry(item.entry)!)!}
           skills={skills}
@@ -1237,6 +1238,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptPlan
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           entry={item.entry}
           fileViewerContext={props.fileViewerContext}
           threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
@@ -1245,6 +1247,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptReasoning
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           entry={item.entry}
           expanded={controlledExpandedActivityIds?.has(item.entry.id)}
           fileViewerContext={props.fileViewerContext}
@@ -1268,6 +1271,7 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptMessage
           applications={props.applications}
           desktopApi={props.desktopApi}
+          directoryPaths={stableDirectoryPaths}
           message={item.entry}
           parentThreadId={props.parentThreadId ?? ""}
           parentThreadBackend={props.parentThreadBackend}

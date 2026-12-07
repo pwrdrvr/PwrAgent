@@ -59,9 +59,9 @@ describe("inline file links", () => {
     render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles, readMarkdownFile, openMarkdownFileViewer }}
       text={`Notes: \`${reference}\` and \`research/pwr-video-pilot/PILOT.md\`.`} />);
     const chip = await screen.findByRole("link", { name: reference });
-    // A file chip, not inline code: it says what a click does.
+    // A file chip, not inline code: it says what a click does without the project prefix.
     expect(chip).toHaveClass("thread-markdown__file-chip");
-    expect(chip).toHaveAttribute("data-tooltip", expect.stringMatching(/^Preview .*\/NOTES\.md$/));
+    expect(chip).toHaveAttribute("data-tooltip", `Preview ${reference}`);
     fireEvent.click(chip);
     expect(await screen.findByRole("heading", { name: "Pilot notes" })).toBeInTheDocument();
     // The header names the file once, though the link text was its path.
@@ -90,7 +90,7 @@ describe("inline file links", () => {
     render(<ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles, readMarkdownFile, copyText }}
       text={`The page is at \`${reference}\`.`} />);
     await screen.findByRole("link", { name: reference });
-    fireEvent.click(screen.getByRole("button", { name: `Copy path ${path}` }));
+    fireEvent.click(screen.getByRole("button", { name: `Copy path ${reference}` }));
     await waitFor(() => expect(copyText).toHaveBeenCalledWith(path));
     expect(await screen.findByRole("button", { name: "Copied path" })).toBeInTheDocument();
     expect(readMarkdownFile).not.toHaveBeenCalled();
@@ -142,7 +142,7 @@ describe("inline file links", () => {
     expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
     expect(chip).toHaveAttribute(
       "data-tooltip",
-      `Preview ${path} (Option+Click to open in VS Code)`,
+      "Preview src/code.ts (Option+Click to open in VS Code)",
     );
 
     // Plain click opens in-app viewer scrolled to lines 2-3.
@@ -350,7 +350,7 @@ describe("inline file links", () => {
     render(<ThreadMarkdown fileViewerContext={context}
       desktopApi={{ resolveTranscriptFiles, openPath, readMarkdownFile }} text="Open `report.json`." />);
     const chip = await screen.findByRole("link", { name: "report.json" });
-    expect(chip).toHaveAttribute("data-tooltip", `Open ${path}`);
+    expect(chip).toHaveAttribute("data-tooltip", "Open report.json");
     fireEvent.click(chip);
     expect(openPath).toHaveBeenCalledExactlyOnceWith({ path });
     expect(readMarkdownFile).not.toHaveBeenCalled();
