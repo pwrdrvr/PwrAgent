@@ -253,11 +253,13 @@ import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
+  SAVED_PROMPTS_DELETE_CHANNEL,
   SAVED_PROMPTS_LIST_CHANNEL,
   SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
 import type {
   SavedPrompt,
+  SavedPromptDeleteRequest,
   SavedPromptSaveRequest,
   SavedPromptsListRequest,
   SavedPromptsListResult,
@@ -2644,6 +2646,8 @@ const desktopApi = Object.freeze({
     request: SavedPromptSaveRequest,
   ): Promise<SavedPrompt> =>
     await ipcRenderer.invoke(SAVED_PROMPTS_SAVE_CHANNEL, request),
+  deleteSavedPrompt: async (request: SavedPromptDeleteRequest): Promise<void> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_DELETE_CHANNEL, request),
   onKeybindingsChanged: (
     callback: (snapshot: KeybindingsSnapshot) => void,
   ): (() => void) => {

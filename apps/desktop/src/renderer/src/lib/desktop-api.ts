@@ -1,6 +1,7 @@
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type {
   SavedPrompt,
+  SavedPromptDeleteRequest,
   SavedPromptSaveRequest,
   SavedPromptsListRequest,
   SavedPromptsListResult,
@@ -2688,6 +2689,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   saveSavedPrompt?: (
     request: SavedPromptSaveRequest,
   ) => Promise<SavedPrompt>;
+  /** Deletes one of the operator's own prompts; a repository's never. */
+  deleteSavedPrompt?: (request: SavedPromptDeleteRequest) => Promise<void>;
   /** Main → renderer push when the file changes, from any profile's window. */
   onKeybindingsChanged?: (
     callback: (snapshot: KeybindingsSnapshot) => void,

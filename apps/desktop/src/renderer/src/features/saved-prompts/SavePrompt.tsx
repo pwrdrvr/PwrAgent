@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useId, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
+  SAVED_PROMPT_DESCRIPTION_MAX_LENGTH,
   SAVED_PROMPT_NAME_MAX_LENGTH,
   sameSavedPromptProject,
   toSavedPromptName,
@@ -11,7 +12,8 @@ import { BookmarkIcon } from "../../icons/BookmarkIcon";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useModalDialog } from "../../lib/useModalDialog";
 
-type SavePromptApi = Required<Pick<DesktopApi, "listSavedPrompts" | "saveSavedPrompt">>;
+export type SavePromptApi = Required<Pick<DesktopApi, "listSavedPrompts" | "saveSavedPrompt">>
+  & Pick<DesktopApi, "deleteSavedPrompt">;
 
 /** Opens Save as prompt for a message's text; absent where saving is unavailable. */
 export const TranscriptSavePromptContext = createContext<((text: string) => void) | undefined>(undefined);
@@ -30,7 +32,11 @@ export function SavePromptHost(props: {
   const open = useCallback((value: string) => setText(value), []);
   const { desktopApi } = props;
   const api = desktopApi?.saveSavedPrompt && desktopApi.listSavedPrompts
-    ? { saveSavedPrompt: desktopApi.saveSavedPrompt, listSavedPrompts: desktopApi.listSavedPrompts }
+    ? {
+      saveSavedPrompt: desktopApi.saveSavedPrompt,
+      listSavedPrompts: desktopApi.listSavedPrompts,
+      deleteSavedPrompt: desktopApi.deleteSavedPrompt,
+    }
     : undefined;
   return (
     <TranscriptSavePromptContext.Provider value={api ? open : undefined}>
@@ -38,7 +44,7 @@ export function SavePromptHost(props: {
       {api && text !== undefined ? (
         <SavePromptDialog
           desktopApi={api}
-          project={props.project}
+          projects={props.project ? [props.project] : []}
           text={text}
           onClose={() => setText(undefined)}
         />
@@ -81,20 +87,38 @@ export function suggestSavedPromptName(text: string): string {
   return toSavedPromptName(words) || "prompt";
 }
 
-type Scope = "project" | "everywhere";
+/** The Offer in value for a prompt offered in every project. Paths are absolute, so never this. */
+const EVERYWHERE = "everywhere";
 
-function SavePromptDialog(props: {
+function projectBaseName(projectPath: string): string {
+  return projectPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || projectPath;
+}
+
+/**
+ * Save a new prompt, or edit one of yours: its name, description, project
+ * and text. Saving under a name its project already has replaces that
+ * prompt, so one name never means two prompts in one place.
+ */
+export function SavePromptDialog(props: {
   desktopApi: SavePromptApi;
-  project?: { label: string; path: string };
+  /** Projects the prompt can be offered in; a new prompt starts in the first. */
+  projects: readonly { label: string; path: string }[];
   text: string;
+  /** The prompt being edited; absent saves a new one. */
+  editing?: SavedPrompt;
   onClose: () => void;
+  onSaved?: (prompt: SavedPrompt) => void;
 }) {
   const headingId = useId();
   const nameId = useId();
+  const descriptionId = useId();
   const scopeId = useId();
   const bodyId = useId();
-  const [name, setName] = useState(() => suggestSavedPromptName(props.text));
-  const [scope, setScope] = useState<Scope>(props.project ? "project" : "everywhere");
+  const { editing } = props;
+  const [name, setName] = useState(() => editing?.name ?? suggestSavedPromptName(props.text));
+  const [description, setDescription] = useState(editing?.description ?? "");
+  const [scope, setScope] = useState<string>(() =>
+    editing ? editing.projectPath ?? EVERYWHERE : props.projects[0]?.path ?? EVERYWHERE);
   const [body, setBody] = useState(props.text);
   const [existing, setExisting] = useState<SavedPrompt[]>([]);
   const [busy, setBusy] = useState(false);
@@ -102,31 +126,44 @@ function SavePromptDialog(props: {
   const ref = useModalDialog({ onClose: () => { if (!busy) props.onClose(); } });
 
   const { listSavedPrompts } = props.desktopApi;
-  const projectPath = props.project?.path;
   useEffect(() => {
     let current = true;
-    void listSavedPrompts({ ...(projectPath ? { projectPath } : {}), includeRepository: false })
+    void listSavedPrompts({ allProjects: true })
       .then((result) => { if (current) setExisting(result.prompts); }, () => undefined);
     return () => { current = false; };
-  }, [listSavedPrompts, projectPath]);
+  }, [listSavedPrompts]);
 
+  // An edited prompt keeps its project in the list even when that project
+  // is no longer in the sidebar.
+  const projects = editing?.projectPath && !props.projects.some((project) =>
+    sameSavedPromptProject(project.path, editing.projectPath))
+    ? [...props.projects, { label: projectBaseName(editing.projectPath), path: editing.projectPath }]
+    : props.projects;
   const slug = toSavedPromptName(name);
-  const targetProject = scope === "project" ? projectPath : undefined;
+  const targetProject = scope === EVERYWHERE ? undefined : scope;
   // Saving under a name this scope already has replaces that prompt.
   const replacing = existing.find((prompt) =>
-    prompt.source === "personal" && prompt.name === slug && sameSavedPromptProject(prompt.projectPath, targetProject));
+    prompt.source === "personal"
+    && prompt.id !== editing?.id
+    && prompt.name === slug
+    && sameSavedPromptProject(prompt.projectPath, targetProject));
+  // Editing into another prompt's name deletes that one after saving.
+  const blocked = Boolean(editing && replacing && !props.desktopApi.deleteSavedPrompt);
 
   const save = async () => {
-    if (!slug || !body.trim()) return;
+    if (!slug || !body.trim() || blocked) return;
     setBusy(true);
     setError(undefined);
     try {
-      await props.desktopApi.saveSavedPrompt({
+      const saved = await props.desktopApi.saveSavedPrompt({
         name: slug,
         body,
+        ...(description.trim() ? { description } : {}),
         ...(targetProject ? { projectPath: targetProject } : {}),
-        ...(replacing ? { id: replacing.id } : {}),
+        ...(editing ? { id: editing.id } : replacing ? { id: replacing.id } : {}),
       });
+      if (editing && replacing) await props.desktopApi.deleteSavedPrompt?.({ id: replacing.id });
+      props.onSaved?.(saved);
       props.onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -145,7 +182,7 @@ function SavePromptDialog(props: {
         aria-labelledby={headingId}
         tabIndex={-1}
       >
-        <h2 id={headingId}>Save as prompt</h2>
+        <h2 id={headingId}>{editing ? `Edit /${editing.name}` : "Save as prompt"}</h2>
         <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <label className="save-prompt-dialog__field" htmlFor={nameId}>
             <span>Name</span>
@@ -163,20 +200,37 @@ function SavePromptDialog(props: {
           <p className="save-prompt-dialog__hint" id={`${nameId}-hint`}>
             {!slug
               ? "Use at least one letter or digit."
-              : replacing
-                ? `Replaces your saved /${slug}.`
-                : `Type /${slug} in the composer, or / then → to browse your prompts.`}
+              : blocked
+                ? `You already have /${slug} there. Choose another name.`
+                : replacing
+                  ? `Replaces your saved /${slug}.`
+                  : `Type /${slug} in the composer, or / then → to browse your prompts.`}
           </p>
+          <label className="save-prompt-dialog__field" htmlFor={descriptionId}>
+            <span>Description</span>
+            <input
+              id={descriptionId}
+              className="settings-input"
+              disabled={busy}
+              maxLength={SAVED_PROMPT_DESCRIPTION_MAX_LENGTH}
+              placeholder="Optional. Shown beside the name in the / picker."
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+            />
+          </label>
           <label className="save-prompt-dialog__field" htmlFor={scopeId}>
             <span>Offer in</span>
-            <Select<Scope>
+            <Select<string>
               id={scopeId}
               className="settings-select"
-              disabled={busy || !props.project}
+              disabled={busy || projects.length === 0}
               value={scope}
               options={[
-                ...(props.project ? [{ value: "project" as const, label: `This project (${props.project.label})` }] : []),
-                { value: "everywhere" as const, label: "All projects" },
+                ...projects.map((project) => ({
+                  value: project.path,
+                  label: !editing && projects.length === 1 ? `This project (${project.label})` : project.label,
+                })),
+                { value: EVERYWHERE, label: "All projects" },
               ]}
               onChange={setScope}
             />
@@ -195,8 +249,8 @@ function SavePromptDialog(props: {
           {error ? <p className="settings-row__error" role="alert">{error}</p> : null}
           <div className="settings-confirm-dialog__actions">
             <button className="button button--secondary" disabled={busy} type="button" onClick={props.onClose}>Cancel</button>
-            <button className="button button--primary" disabled={busy || !slug || !body.trim()} type="submit">
-              {replacing ? "Replace prompt" : "Save prompt"}
+            <button className="button button--primary" disabled={busy || blocked || !slug || !body.trim()} type="submit">
+              {editing ? "Save changes" : replacing ? "Replace prompt" : "Save prompt"}
             </button>
           </div>
         </form>

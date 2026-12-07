@@ -48,6 +48,12 @@ export type SavedPromptsListRequest = {
   projectPath?: string;
   /** Read the project's own `.agents/prompts` too. Off for remote threads. */
   includeRepository?: boolean;
+  /**
+   * Settings: every personal prompt, whatever its project, and the
+   * repository prompts of each of `repositoryProjectPaths`.
+   */
+  allProjects?: boolean;
+  repositoryProjectPaths?: string[];
 };
 
 export type SavedPromptsListResult = {
@@ -68,6 +74,8 @@ export type SavedPromptSaveRequest = {
 
 export type SavedPromptDeleteRequest = { id: string };
 
+/** Repository folders Settings reads at once; more is a typo or a loop. */
+export const SAVED_PROMPT_REPOSITORY_PROJECTS_MAX = 64;
 export const SAVED_PROMPT_NAME_MAX_LENGTH = 64;
 export const SAVED_PROMPT_DESCRIPTION_MAX_LENGTH = 200;
 /** A prompt is something you type; anything bigger is a document. */
