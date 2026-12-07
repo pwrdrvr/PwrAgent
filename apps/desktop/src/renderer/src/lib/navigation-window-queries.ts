@@ -37,7 +37,7 @@ import {
   failNavigationPageRead, isNavigationAnchorMissing, isNavigationContinuationInvalid,
   isNavigationCursorExpired, navigationAnchorsEqual,
   navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity,
-  navigationReadWasBusy, navigationRetainedRange, type NavigationPageState,
+  navigationLoadedRows, navigationPagePredates, navigationReadWasBusy, navigationRetainedRange, retainUnprovenNavigationRows, type NavigationPageState,
 } from "./navigation-query-state";
 
 // Changes to one owner's threads or checkouts. A PR status can affect a local thread
@@ -241,10 +241,6 @@ type SeenDecisionDiagnostic = {
   proofPresent?: boolean;
   proofAdmitted?: boolean;
 };
-
-function loadedRows(page: NavigationQueryPage | undefined): number {
-  return page?.modelGroups?.length || page?.directories?.length || page?.entries.length || 0;
-}
 
 /** Semantic demand ignores object insertion order and identity-set ordering. */
 export function navigationDemandKey(request: NavigationQueryRequest): string {
@@ -1563,7 +1559,7 @@ export class NavigationWindowQueries {
   private armResume(resource: Resource, budget: ResumeBudget | undefined): ResumeBudget | undefined {
     if (!this.resume.loadedRowsByQuery || resource.value.state.rebaselineRequired) return budget;
     const rows = this.resume.loadedRowsByQuery[this.resumeKey(resource)];
-    if (rows === undefined || rows <= Math.max(resource.expandedRows ?? 0, loadedRows(resource.value.state.page))) return budget;
+    if (rows === undefined || rows <= Math.max(resource.expandedRows ?? 0, navigationLoadedRows(resource.value.state))) return budget;
     budget ??= { reads: MAX_LOAD_MORE_READS };
     resource.expandedRows = rows;
     resource.resumeExpansion = true;
@@ -1580,7 +1576,7 @@ export class NavigationWindowQueries {
     // added rows or a transient error never re-collapse the list.
     resource.resumeExpansion = false;
     resource.resumeBudget = undefined;
-    const loaded = loadedRows(resource.value.state.page);
+    const loaded = navigationLoadedRows(resource.value.state);
     const key = this.resumeKey(resource);
     if (resource.value.state.page?.complete) {
       resource.expandedRows = Math.max(resource.expandedRows ?? 0, loaded) || undefined;
@@ -1635,7 +1631,7 @@ export class NavigationWindowQueries {
     if (explicitLoadMore || explicitAnchor || fromStart) this.pendingWindowRefreshes.clear();
     const queryKey = this.resumeKey(resource);
     const previousExpandedRows = resource.expandedRows;
-    const restoringBeforeRead = explicitAnchor || fromStart ? 0 : loadedRows(resource.value.state.page);
+    const restoringBeforeRead = explicitAnchor || fromStart ? 0 : navigationLoadedRows(resource.value.state);
     const read = ++this.nextDiagnosticRead;
     const queuedAt = Date.now();
     const fields = { ...this.diagnostic, read, resource: resource.diagnosticResource,
@@ -1663,6 +1659,10 @@ export class NavigationWindowQueries {
       };
       const acceptReply = (next: RetainableState, reply: ReplyDiagnostic | undefined) => {
         const before = resource.value.state.page;
+        if (started.request.consumer === "main-sidebar" && !explicitAnchor && !fromStart) {
+          const presentation = retainUnprovenNavigationRows(before, next.state);
+          if (presentation !== next.state) next = { state: presentation };
+        }
         this.acceptState(resource, next, Boolean(cursor));
         const page = resource.value.state.page;
         // A reveal can find a newly started root at offset zero. Keep that
@@ -1704,7 +1704,7 @@ export class NavigationWindowQueries {
           if (continuation) {
             // A queued Load more still owns its block, but cannot extend a
             // cursor whose snapshot an event or prior failure invalidated.
-            resource.expandedRows = loadedRows(started.page) + LOAD_MORE_ROWS;
+            resource.expandedRows = navigationLoadedRows(started) + LOAD_MORE_ROWS;
             continuation = false;
             cursor = undefined;
           }
@@ -1807,6 +1807,17 @@ export class NavigationWindowQueries {
               throw error;
             }
             lastReply = replyDiagnostic(page);
+            const previous = started.page;
+            if (!request.cursor && request.consumer === "main-sidebar" && previous
+              && ((page.coverage.state === "checking" && previous.coverage.state !== "checking")
+                || navigationPagePredates(page, previous))) {
+              // A discarded reply cannot settle metadata notices received
+              // during its read. Carry their replacement across the fence.
+              if (!this.needsSeenReplacement(resource)) this.needsWorkingStateReplacement(resource);
+              resource.membershipUncertain = true;
+              resource.value = { ...resource.value, state: { ...resource.value.state, stale: true } };
+              throw READ_OVERTAKEN;
+            }
             if (this.pageBytes(page) <= NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
             discardReply();
             // One row over the budget is the owner's own error to raise.
@@ -1847,7 +1858,7 @@ export class NavigationWindowQueries {
         // A partial inventory can temporarily put a remembered mid-list anchor at zero.
         const seekingFromDirectoryHead = directoryHeadRead && anchor?.kind === "thread" && started.page && !started.page.rangeStart
           && (explicitAnchor !== undefined || started.page.coverage.state === "complete");
-        let restoring = explicitAnchor || fromStart ? 0 : loadedRows(started.page);
+        let restoring = explicitAnchor || fromStart ? 0 : navigationLoadedRows(started);
         const resetExpansion = () => {
           resource.expandedRows = undefined;
           this.sessionExpandedQueries.delete(queryKey);
@@ -1894,7 +1905,7 @@ export class NavigationWindowQueries {
         const applyContinuation = (previous: RetainableState, page: NavigationQueryPage, cursor: string) => {
           const extended = this.retainableState(applyNavigationPage({ state: previous.state, sequence: started.pendingSequence, page, cursor }));
           this.carryChildRowDependencies(extended, previous.ownerProof);
-          if (loadedRows(extended.state.page) <= loadedRows(previous.state.page)) throw new Error("Navigation range refresh did not advance.");
+          if (navigationLoadedRows(extended.state) <= navigationLoadedRows(previous.state)) throw new Error("Navigation range refresh did not advance.");
           assertRetained(extended.state);
           return extended;
         };
@@ -1902,7 +1913,7 @@ export class NavigationWindowQueries {
         let nextReply: ReplyDiagnostic | undefined;
         try {
           const openingSize = started.request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS;
-          const displayedDepth = loadedRows(started.page);
+          const displayedDepth = navigationLoadedRows(started);
           const prefixSize = Math.max(openingSize, displayedDepth);
           // An opening page can be byte-limited. Follow its cursors only within
           // the already displayed prefix, and keep the anchored reply unless
@@ -1919,7 +1930,7 @@ export class NavigationWindowQueries {
                   || (soughtOffset !== undefined && chunk.complete && chunk.coverage.state === "complete" && !prefix.state.page?.rangeStart)) {
                   return prefix;
                 }
-                const remaining = displayedDepth - loadedRows(prefix.state.page);
+                const remaining = displayedDepth - navigationLoadedRows(prefix.state);
                 if (!chunk.nextCursor || remaining <= 0 || soughtOffset === undefined || soughtOffset >= displayedDepth) break;
                 if (this.needsSeenReplacement(resource, prefix) || this.needsWorkingStateReplacement(resource, prefix, "match-only")) throw READ_OVERTAKEN;
                 const cursor = chunk.nextCursor;
@@ -1969,7 +1980,7 @@ export class NavigationWindowQueries {
               restoring = 0;
               wanted = 0;
             } else {
-              restoring = loadedRows(started.page);
+              restoring = navigationLoadedRows(started);
               wanted = Math.max(restoring, resource.expandedRows ?? 0);
             }
           }
@@ -1987,6 +1998,9 @@ export class NavigationWindowQueries {
           nextReply = lastReply;
         }
         const priorState = resource.value.state;
+        if (page.unchanged && priorState.page && next.state.page !== priorState.page) {
+          next.ownerProof = this.ownerPageProofs.get(priorState.page);
+        }
         // applyNavigationPage validated the retained query, epoch, revision
         // and range. Transfer only a proof still admitted for those rows.
         if ((page.rangeUnchanged || cursor) && priorState.page) {
@@ -2002,8 +2016,8 @@ export class NavigationWindowQueries {
         // A complete-baseline acknowledgment reuses the previous page.
         // Only a response with fresh dependency proof can exclude this notice.
         if (this.needsSeenReplacement(resource, page.unchanged ? undefined : next)) return;
-        if (resuming && !sessionExpanded && next.state.page?.nextCursor && loadedRows(next.state.page) >= restoring
-          && loadedRows(next.state.page) < wanted && this.canResumeExpansion(budget) && Date.now() < extendUntil) {
+        if (resuming && !sessionExpanded && next.state.page?.nextCursor && navigationLoadedRows(next.state) >= restoring
+          && navigationLoadedRows(next.state) < wanted && this.canResumeExpansion(budget) && Date.now() < extendUntil) {
           // Saved expansion must not withhold the ordinary first page, nor
           // replace a longer cached range with it.
           if (this.needsWorkingStateReplacement(resource, next)) return;
@@ -2015,11 +2029,11 @@ export class NavigationWindowQueries {
         // Restore displayed rows before applying continuation budgets. Spare
         // capacity from an earlier Load more admits new rows under those same
         // budgets; a short final page does not revoke the operator's demand.
-        while (next.state.page?.nextCursor && loadedRows(next.state.page) < wanted
-          && (loadedRows(next.state.page) < restoring || ((!resuming || sessionExpanded || this.canResumeExpansion(budget))
+        while (next.state.page?.nextCursor && navigationLoadedRows(next.state) < wanted
+          && (navigationLoadedRows(next.state) < restoring || ((!resuming || sessionExpanded || this.canResumeExpansion(budget))
             && extensions < MAX_LOAD_MORE_READS && Date.now() < extendUntil))) {
           const nextCursor = next.state.page.nextCursor;
-          const before = loadedRows(next.state.page);
+          const before = navigationLoadedRows(next.state);
           const restoringDisplayed = before < restoring;
           if (this.needsSeenReplacement(resource, next)) return;
           if ((!resuming || sessionExpanded || restoringDisplayed) && this.needsWorkingStateReplacement(resource, next, "match-only")) return;
@@ -2049,7 +2063,7 @@ export class NavigationWindowQueries {
             // Once restored, commit refreshed membership and metadata plus
             // any growth delivered before the failure. Continuations also
             // retain their progress; both paths still report the error.
-            if (!cursor && loadedRows(next.state.page) < restoring) throw error;
+            if (!cursor && navigationLoadedRows(next.state) < restoring) throw error;
             if (!this.needsSeenReplacement(resource, next) && !this.needsWorkingStateReplacement(resource, next)) acceptReply(next, nextReply);
             throw error;
           }
@@ -2062,7 +2076,7 @@ export class NavigationWindowQueries {
         resource.prAttachmentsUncertain = false;
       } catch (error) {
         if (error === READ_OVERTAKEN) return;
-        if (explicitLoadMore && loadedRows(resource.value.state.page) <= restoringBeforeRead) {
+        if (explicitLoadMore && navigationLoadedRows(resource.value.state) <= restoringBeforeRead) {
           resource.expandedRows = previousExpandedRows;
         }
         // An overtaken cursor cannot establish a new rebaseline requirement.

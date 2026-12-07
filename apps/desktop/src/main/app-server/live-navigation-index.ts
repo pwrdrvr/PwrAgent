@@ -32,6 +32,7 @@ type ViewerState = {
   serveStale: boolean;
   prepare?: Promise<void>;
   apply?: ApplyViewer;
+  observation?: number;
   page?: { owner: NavigationQueryIndex; index: NavigationQueryIndex };
 };
 
@@ -183,6 +184,7 @@ export class LiveNavigationIndex {
   private parentIds = new Map<string, number>();
   private changes = new Map<string, RowChange>();
   private readonly gaps = new Set<AppServerBackendScope | "overlay" | "saved" | "checkout" | "geometry">();
+  private providerRefreshRevision = 0;
   private pending?: Promise<void>;
   private archiveObservation?: ArchiveDisplayDemand;
   private drainingArchiveDisplay?: ArchiveDisplayDemand;
@@ -204,6 +206,7 @@ export class LiveNavigationIndex {
   private visibilityChanged = true;
   private lastDiscovery = 0;
   private snoozeExpiredAt?: number;
+  private readonly snoozeWakeTimes = new WeakMap<NavigationQueryIndex, number>();
   // The mounted remote cache is one source per host. Concurrent callers can
   // finish an older preparation independently when the source is replaced.
   private readonly viewers = new Map<object, ViewerState>();
@@ -323,7 +326,10 @@ export class LiveNavigationIndex {
     this.visibilityChanged ||= !replayed && navigationInvalidationMayChangeMembership(n.method);
     if (n.method === "navigation/providerThreads/refreshed") {
       const provider = (n.params as { backend?: AppServerBackendKind }).backend;
-      if (!provider || this.source.backend === "all" || this.source.backend === provider) this.gaps.add(provider ?? this.source.backend);
+      if (!provider || this.source.backend === "all" || this.source.backend === provider) {
+        this.providerRefreshRevision++;
+        this.gaps.add(provider ?? this.source.backend);
+      }
     } else if (n.method === "thread/pin/reordered") {
       for (const id of Object.keys(n.params.pinnedRanks ?? {})) {
         const ref = parseThreadIdentityKey(id);
@@ -398,15 +404,20 @@ export class LiveNavigationIndex {
     } else this.refreshRows(keys);
   }
 
-  private hasExpiredSnoozeIn(index: NavigationQueryIndex | undefined, now: number): boolean {
+  private hasExpiredSnoozeIn(index: NavigationQueryIndex | undefined, now: number, start = 0): boolean {
     if (!index) return false;
+    // Disclosed trays share this immutable index. Share its deadline check
+    // too, even when their reads straddle different clock ticks.
+    const cached = this.snoozeWakeTimes.get(index);
+    if (cached !== undefined && (start === 0 || cached > now)) return cached <= now;
     const evaluatedAt = index.evaluatedAt ?? 0;
-    for (const row of index.threads) {
-      if (row.snoozedUntil !== undefined && row.snoozedUntil > evaluatedAt && row.snoozedUntil <= now) {
-        return true;
-      }
+    let next = Infinity;
+    for (let position = start; position < index.threads.length; position++) {
+      const until = index.threads[position]!.snoozedUntil;
+      if (until !== undefined && until > evaluatedAt && until < next) next = until;
     }
-    return false;
+    if (start === 0) this.snoozeWakeTimes.set(index, next);
+    return next <= now;
   }
 
   private hasExpiredSnooze(now: number): boolean {
@@ -511,7 +522,7 @@ export class LiveNavigationIndex {
       const externalChange = state && state.version.split(":", 1)[0] !== version.split(":", 1)[0];
       const previous = state;
       const serveStale = Boolean(state?.apply && ((state.epoch !== epoch && epoch === this.viewerGapEpoch) || externalChange));
-      state = { epoch, version, serveStale, apply: state?.apply, page: state?.page };
+      state = { epoch, version, serveStale, apply: state?.apply, observation: state?.observation, page: state?.page };
       this.viewers.clear();
       this.viewers.set(viewer.source, state);
       const observation = state;
@@ -519,17 +530,24 @@ export class LiveNavigationIndex {
         observation.apply = apply;
         const former = observation.page;
         observation.page = undefined;
-        if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
-        if (serveStale && this.source.retentionChanged && this.viewers.get(viewer.source) === observation) {
-          const index = createNavigationQuerySnapshot(apply(owner), undefined, owner);
-          observation.page = { owner, index };
-          this.viewerBytes = index === owner ? 0 : this.charge(index);
-          this.reportRetention();
-        }
         if (serveStale && this.viewers.get(viewer.source) === observation && !this.disposed) {
+          const currentOwner = this.snapshot ?? owner;
+          const applied = apply(currentOwner);
+          if (former?.owner === currentOwner && applied.localInstanceId === former.index.localInstanceId
+            && isDeepStrictEqual(applied.threads, former.index.threads) && isDeepStrictEqual(applied.directories, former.index.directories)) {
+            observation.page = former;
+            return;
+          }
+          const index = this.projectViewerSnapshot(currentOwner, applied, observation, former?.index);
+          observation.page = { owner: currentOwner, index };
+          if (this.source.retentionChanged) {
+            this.viewerBytes = index === currentOwner ? 0 : this.charge(index);
+            this.reportRetention();
+          }
           // Viewer-mounted remote pins only affect this host's local sidebar projection.
           this.source.notify(undefined, { localOnly: true });
         }
+        if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
       }).catch((error: unknown) => {
         if (this.viewers.get(viewer.source) === observation) {
           if (previous?.apply) this.viewers.set(viewer.source, previous);
@@ -540,17 +558,22 @@ export class LiveNavigationIndex {
       if (serveStale) void observation.prepare.catch((error: unknown) => this.source.failed(error));
     }
     if (!state.serveStale) await state.prepare;
+    const current = this.viewers.get(viewer.source);
+    if (current && current !== state) return this.viewer(this.snapshot ?? owner, viewer, current.version);
+    const published = this.snapshot;
+    if (published && (published.observedAt ?? 0) > (owner.observedAt ?? 0)) owner = published;
     const now = Date.now();
     if (state.page?.owner === owner) {
       if (!this.hasExpiredSnoozeIn(state.page.index, now)) return state.page.index;
       // A mounted remote thread woke without changing the local owner index:
       // advance `evaluatedAt` on the cached viewer snapshot (zero DB writes).
       const priorViewer = state.page.index;
+      state.observation = nextNavigationObservation();
       const wokenViewer = replaceNavigationQueryRows(
         priorViewer,
         new Map(),
         priorViewer.inputRequestThreadKeys ?? new Set(),
-        nextNavigationObservation(),
+        state.observation,
         new Map(),
         now,
         priorViewer.openQuestionThreadKeys,
@@ -579,16 +602,14 @@ export class LiveNavigationIndex {
         return [pos, { latestUpdatedAt: local.latestUpdatedAt,
           needsAttentionCount: mounted.needsAttentionCount + local.needsAttentionCount - page.owner.directories[pos]!.needsAttentionCount }] as const;
       }));
-      const nextEvaluatedAt = this.hasExpiredSnoozeIn(page.index, now)
-        ? Math.max(now, owner.evaluatedAt ?? 0)
-        : owner.evaluatedAt;
+      state.observation = nextNavigationObservation();
       index = replaceNavigationQueryRows(
         page.index,
         rows,
         owner.inputRequestThreadKeys ?? new Set(),
-        owner.observedAt!,
+        state.observation,
         counts,
-        nextEvaluatedAt,
+        this.viewerEvaluatedAt(owner, page.index, page.index, now, owner.threads.length),
         owner.openQuestionThreadKeys,
         {
           approvalRequestThreadKeys: owner.approvalRequestThreadKeys,
@@ -596,14 +617,7 @@ export class LiveNavigationIndex {
         },
       );
     } else {
-      const applied = state.apply!(owner);
-      index = createNavigationQuerySnapshot(
-        applied.evaluatedAt === undefined || this.hasExpiredSnoozeIn(applied, now)
-          ? { ...applied, evaluatedAt: Math.max(now, applied.evaluatedAt ?? 0) }
-          : applied,
-        undefined,
-        owner,
-      );
+      index = this.projectViewerSnapshot(owner, state.apply!(owner), state, page?.index);
     }
     state.page = { owner, index };
     if (page && page.index !== index && page.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(page.index, 0);
@@ -613,6 +627,24 @@ export class LiveNavigationIndex {
       this.reportRetention();
     }
     return index;
+  }
+
+  private viewerEvaluatedAt(next: NavigationQueryIndex, previous: NavigationQueryIndex | undefined,
+    mounts: NavigationQueryIndex, now: number, mountStart = 0): number {
+    // Once a viewer has evaluated a peer's wake, a local row patch can
+    // advance its publication without advancing the local evaluation time.
+    const evaluatedAt = Math.max(next.evaluatedAt ?? now, previous?.evaluatedAt ?? 0);
+    return evaluatedAt < now && this.hasExpiredSnoozeIn(mounts, now, mountStart) ? now : evaluatedAt;
+  }
+
+  private projectViewerSnapshot(owner: NavigationQueryIndex, applied: NavigationQueryIndex, state: ViewerState,
+    previous?: NavigationQueryIndex): NavigationQueryIndex {
+    if (applied === owner && (state.observation ?? 0) <= (owner.observedAt ?? 0)) return owner;
+    // A mounted wake, pin publication, or unmount can advance the viewer
+    // independently of the native owner's next observation.
+    state.observation = nextNavigationObservation();
+    const evaluatedAt = this.viewerEvaluatedAt(applied, previous, applied, Date.now());
+    return createNavigationQuerySnapshot({ ...applied, observedAt: state.observation, evaluatedAt }, undefined, owner);
   }
 
   private start(): Promise<void> {
@@ -657,6 +689,7 @@ export class LiveNavigationIndex {
     const unannouncedGap = this.unannouncedGap;
     this.unannouncedGap = false;
     const gaps = [...this.gaps];
+    const providerRefreshRevision = this.providerRefreshRevision;
     this.gaps.clear();
     const seedVerification = this.seedVerification;
     this.seedVerification = undefined;
@@ -779,7 +812,8 @@ export class LiveNavigationIndex {
       index = await this.apply(index!, changes, patch);
     }
     if (this.disposed) throw new Error("Navigation source was replaced.");
-    if (prior && this.directoryReconciliation && this.gaps.size) {
+    const overtakenDiscovery = gaps.length > 0 && providerRefreshRevision !== this.providerRefreshRevision;
+    if (prior && this.gaps.size && (this.directoryReconciliation || overtakenDiscovery)) {
       // A gap discovered while staging this observation has no authority to
       // publish a partial result. Rebuild the writer's staged maps as well.
       if (unannouncedGap) this.unannouncedGap = true;
@@ -815,8 +849,12 @@ export class LiveNavigationIndex {
       else {
         const rowsEqual = <T>(left: readonly T[], right: readonly T[]): boolean =>
           left.length === right.length && left.every((item, pos) => item === right[pos] || JSON.stringify(item) === JSON.stringify(right[pos]));
-        const ownerStateChanged = unannouncedGap && index !== undefined && (
-          prior.coverage?.state !== index.coverage?.state
+        const stateChanged = index !== undefined && (
+          !isDeepStrictEqual(prior.coverage, index.coverage)
+          || !isDeepStrictEqual(prior.directoryCaseAliases, index.directoryCaseAliases)
+          || !isDeepStrictEqual(prior.worktreeProjectAliases, index.worktreeProjectAliases)
+          || !isDeepStrictEqual(prior.worktreeRepositorySources, index.worktreeRepositorySources)
+          || (index.evaluatedAt !== undefined && this.hasExpiredSnoozeIn(prior, index.evaluatedAt))
           || !setsEqual(prior.inputRequestThreadKeys, index.inputRequestThreadKeys)
           || !setsEqual(prior.openQuestionThreadKeys, index.openQuestionThreadKeys)
           || !setsEqual(prior.approvalRequestThreadKeys, index.approvalRequestThreadKeys)
@@ -824,7 +862,7 @@ export class LiveNavigationIndex {
           || !rowsEqual(prior.threads, index.threads)
           || !rowsEqual(prior.directories, index.directories)
         );
-        this.source.notify(undefined, { localOnly: !staleServedToFederation && !ownerStateChanged });
+        if (stateChanged) this.source.notify(undefined, { localOnly: !staleServedToFederation && !unannouncedGap });
       }
     }
     this.directoryReconciliation = false;

@@ -406,9 +406,10 @@ it("fences a disconnect during an active pin projection without discarding the u
       finish();
       return await Promise.all([old, fresh]);
     });
-    expect(old.entries[0]?.row).toMatchObject({ threadStatus: "active", federation: { peerStatus: "connected" } });
     expect(fresh.entries[0]?.row.federation?.peerStatus).toBe("disconnected");
     expect(fresh.entries[0]?.row.threadStatus).not.toBe("active");
+    expect(old.entries).toEqual(fresh.entries);
+    expect(old.observation).toBe(fresh.observation);
     const retained = await f.read(exact);
     expect(retained.entries[0]?.row.federation?.peerStatus).toBe("disconnected");
     expect({ ipc: f.read.mock.calls.length, listings: f.provider.mock.calls.length,

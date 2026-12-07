@@ -18,7 +18,7 @@ import {
   DRAFT_REACTIONS_RESOURCE_PREFIX,
   visibleDisclosedNavigationParents,
 } from "./navigation-window-demand";
-import { navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity } from "./navigation-query-state";
+import { navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity, navigationPagePredates } from "./navigation-query-state";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { prepareNavigationDemand, NavigationWindowQueries, type NavigationWindowQueriesState } from "./navigation-window-queries";
 
@@ -67,15 +67,19 @@ export function useBoundedNavigationWindow(params: Demand & {
     // Pages re-read in any order after one change: a selection read still
     // waiting would otherwise restore a pin the index has just removed.
     const descriptors = new Map<string, { directory: NavigationDirectoryRow; stale: boolean }>();
-    const offer = (directory: NavigationDirectoryRow, stale: boolean): void => {
+    const index = state.resources.get("directory-index")?.state.page;
+    const offer = (directory: NavigationDirectoryRow, stale: boolean, page: NavigationQueryPage, primary: boolean): void => {
       const current = descriptors.get(directory.key);
+      if (!primary && index?.coverage.state === "complete" && navigationPagePredates(page, index)
+        && (current || (index.complete && (index.rangeStart ?? 0) === 0))) return;
       if (current && stale && !current.stale) return;
       descriptors.set(directory.key, { directory, stale });
     };
     for (const id of ["directory-index", "selected-directories"]) {
       const resource = state.resources.get(id);
       if (!federationTargetsEqual(resource?.state.request.federationTarget, params.target)) continue;
-      for (const directory of resource?.state.page?.directories ?? []) offer(directory, Boolean(resource?.state.stale));
+      const page = resource?.state.page;
+      if (page) for (const directory of page.directories ?? []) offer(directory, Boolean(resource?.state.stale), page, id === "directory-index");
     }
     for (const id of ["selected-context", "selected-viewer-mount"]) {
       const resource = state.resources.get(id);
@@ -83,8 +87,8 @@ export function useBoundedNavigationWindow(params: Demand & {
       // counts. Importing their descriptor duplicates peer paths and turns
       // owner-local activity into viewer-local activity.
       if (!federationTargetsEqual(resource?.state.request.federationTarget, params.target)) continue;
-      const directory = resource?.state.page?.selectionDirectory;
-      if (directory) offer(directory, Boolean(resource?.state.stale));
+      const page = resource?.state.page;
+      if (page?.selectionDirectory) offer(page.selectionDirectory, Boolean(resource?.state.stale), page, false);
     }
     const next = [...descriptors.values()].map(({ directory }) => directory);
     return next.length === directoriesRef.current.length && next.every((directory, index) => directory === directoriesRef.current[index])

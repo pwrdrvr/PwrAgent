@@ -6,7 +6,6 @@ import type { ProviderThreadSnapshot } from "@pwragent/owner-core/provider-threa
 import { projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
 import type { AcpBackendId, AppServerBackendKind, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, type NavigationQueryRequest, type ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import {
   ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
   CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
@@ -19,6 +18,7 @@ import {
   type DesktopBackendRegistry,
 } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
 import { loadSidebarNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
@@ -176,33 +176,13 @@ async function createFixture(): Promise<Fixture> {
     await registryModules(registry).subAgentMonitorService.withAcpNativeSubAgents(acpBackendId, [structuredClone(acpThread)]));
 
   const detail = new NavigationDetailService(registry);
-  let reconcileVersion = 0;
-  const reconcileWaiters = new Set<() => void>();
-  registry.onEvent((event) => {
-    if (
-      event.notification.method === "navigation/invalidated"
-      && (event.notification.params as { sourceMethod?: string } | undefined)?.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
-    ) {
-      reconcileVersion += 1;
-      for (const resolve of reconcileWaiters) resolve();
-      reconcileWaiters.clear();
-    }
+  const owners = new WeakMap<Awaited<ReturnType<LiveNavigationIndex["read"]>>, LiveNavigationIndex>();
+  const readOwner = LiveNavigationIndex.prototype.read;
+  vi.spyOn(LiveNavigationIndex.prototype, "read").mockImplementation(async function (this: LiveNavigationIndex, ...args) {
+    const index = await readOwner.apply(this, args);
+    owners.set(index, this);
+    return index;
   });
-
-  async function waitForReconcile(previousVersion: number, timeoutMs = 2_000): Promise<boolean> {
-    if (reconcileVersion > previousVersion) return true;
-    return await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        reconcileWaiters.delete(onReconcile);
-        resolve(reconcileVersion > previousVersion);
-      }, timeoutMs);
-      const onReconcile = () => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      reconcileWaiters.add(onReconcile);
-    });
-  }
 
   async function readSidebarRows(options?: { awaitReconcile?: boolean }): Promise<Map<string, { nativeSubAgentCount: number; nativeSubAgentGroupPresent: boolean }>> {
     const project = (index: Awaited<ReturnType<typeof loadSidebarNavigationQueryIndex>>) => {
@@ -222,11 +202,15 @@ async function createFixture(): Promise<Fixture> {
       }
       return rows;
     };
-    const beforeReconcile = reconcileVersion;
-    let index = await loadSidebarNavigationQueryIndex({ backend: "all", callerReason: "navigation-query" });
+    const read = () => loadSidebarNavigationQueryIndex({ backend: "all", callerReason: "navigation-query" });
+    let index = await read();
     if (index.coverage?.state === "checking" || options?.awaitReconcile) {
-      await waitForReconcile(beforeReconcile);
-      index = await loadSidebarNavigationQueryIndex({ backend: "all", callerReason: "navigation-query" });
+      // An unchanged owner pass settles without broadcasting an invalidation.
+      await vi.waitFor(async () => {
+        index = await read();
+        expect(index.coverage?.state).not.toBe("checking");
+        expect(owners.get(index)?.isCurrent(index)).toBe(true);
+      }, { interval: 1 });
     }
     return project(index);
   }

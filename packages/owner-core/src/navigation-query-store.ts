@@ -66,6 +66,7 @@ export class NavigationQueryError extends Error {
 
 type NavigationQueryGeneration = {
   completeRevision: string;
+  observation?: number;
   createdAt: number;
   generation: string;
   lastAccessedAt: number;
@@ -531,6 +532,7 @@ function pageBase(params: {
     generation: generation.generation,
     ownerEpoch: params.ownerEpoch,
     countsRevision: generation.completeRevision,
+    ...(generation.observation !== undefined ? { observation: generation.observation } : {}),
     coverage: generation.materialization.coverage,
     counts: generation.materialization.counts,
     ...(generation.materialization.metadataDependencies && !generation.materialization.metadataDependencies.workingStatePaths
@@ -740,6 +742,9 @@ export class NavigationQueryStore {
         }
       }
       if (params.request.anchor) offset = this.anchorOffset(generation, params.request, index);
+      if (params.request.consumer === "main-sidebar" && index.observedAt !== undefined) {
+        generation.observation = Math.max(generation.observation ?? 0, index.observedAt);
+      }
       if (hasDeferredPullRequests(generation)) {
         generation.sourceRevision = generation.completeRevision;
         const revision = generation.sourceRevision;
@@ -749,6 +754,9 @@ export class NavigationQueryStore {
         if (lifetime?.closedAt !== undefined) throw new NavigationQueryError("navigation_invalid_request", "This Attention view closed during its owner read.");
         projectedPullRequests = prepared.projected;
         if (prepared.reused) {
+          if (generation.observation !== undefined) {
+            prepared.reused.observation = Math.max(prepared.reused.observation ?? 0, generation.observation);
+          }
           generation = prepared.reused;
           newCurrentKey = undefined;
         } else {
