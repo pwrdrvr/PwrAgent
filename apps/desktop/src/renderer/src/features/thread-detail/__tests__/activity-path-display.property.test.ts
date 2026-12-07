@@ -276,7 +276,11 @@ describe("formatActivityText", () => {
   });
 
   it("round-trips structured path parsing across spaces, parens, and multiple suffixes", () => {
-    const dirSeg = fc.stringMatching(/^[a-zA-Z0-9._-]{1,10}$/);
+    // Directory names can contain dots (e.g. `.github`, `v1.0`), but literal
+    // `.` / `..` are path navigation tokens that normalize out or escape `/repo`.
+    const dirSeg = fc
+      .stringMatching(/^[a-zA-Z0-9._-]{1,10}$/)
+      .filter((segment) => segment !== "." && segment !== "..");
     const fileName = fc.oneof(
       fc.stringMatching(/^[a-zA-Z0-9._-]{1,10}\.[a-z]{1,4}$/),
       fc.tuple(

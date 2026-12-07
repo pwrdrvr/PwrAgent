@@ -1975,34 +1975,10 @@ export function ThreadView(props: ThreadViewProps) {
     selectedThreadKey,
     transcriptTurnPageRequestPending,
   ]);
-  const selectedThreadDirectoryPaths = useMemo(
-    () => (selectedThread ? threadDirectoryPaths(selectedThread) : []),
-    [selectedThread],
-  );
-  const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
-    if (!selectedThread || !selectedThreadKey) {
-      return undefined;
-    }
-
-    const projectPath =
-      selectedThread.projectKey ??
-      selectedThread.linkedDirectories[0]?.worktreePath ??
-      selectedThread.linkedDirectories[0]?.path;
-
-    return {
-      key: selectedThreadKey,
-      title: `Files - ${selectedThread.title}`,
-      thread: { backend: selectedThread.source, threadId: selectedThread.id },
-      threadTitle: selectedThread.title,
-      ...(selectedThread.federation?.ref.target
-        ? { federationTarget: selectedThread.federation.ref.target }
-        : {}),
-      ...(projectPath ? { projectPath } : {}),
-      ...(selectedThreadDirectoryPaths.length > 0
-        ? { directoryPaths: selectedThreadDirectoryPaths }
-        : {}),
-    };
-  }, [selectedThread, selectedThreadDirectoryPaths, selectedThreadKey]);
+  const {
+    directoryPaths: selectedThreadDirectoryPaths,
+    fileViewerContext,
+  } = useThreadFileViewerContext(selectedThread, selectedThreadKey);
   const selectedThreadTerminalOpen = selectedThreadKey
     ? terminals.isPanelOpen(selectedThreadKey)
     : false;
@@ -4270,6 +4246,43 @@ export function ThreadView(props: ThreadViewProps) {
   }
 
   return renderThreadLayout();
+}
+
+function useThreadFileViewerContext(
+  selectedThread: NavigationThreadSummary | undefined,
+  selectedThreadKey: string | undefined,
+): {
+  directoryPaths: string[];
+  fileViewerContext: MarkdownFileViewerContext | undefined;
+} {
+  const directoryPaths = useMemo(
+    () => (selectedThread ? threadDirectoryPaths(selectedThread) : []),
+    [selectedThread],
+  );
+  const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
+    if (!selectedThread || !selectedThreadKey) {
+      return undefined;
+    }
+
+    const projectPath =
+      selectedThread.projectKey ??
+      selectedThread.linkedDirectories[0]?.worktreePath ??
+      selectedThread.linkedDirectories[0]?.path;
+
+    return {
+      key: selectedThreadKey,
+      title: `Files - ${selectedThread.title}`,
+      thread: { backend: selectedThread.source, threadId: selectedThread.id },
+      threadTitle: selectedThread.title,
+      ...(selectedThread.federation?.ref.target
+        ? { federationTarget: selectedThread.federation.ref.target }
+        : {}),
+      ...(projectPath ? { projectPath } : {}),
+      ...(directoryPaths.length > 0 ? { directoryPaths } : {}),
+    };
+  }, [directoryPaths, selectedThread, selectedThreadKey]);
+
+  return { directoryPaths, fileViewerContext };
 }
 
 // Pure header projection shared by the thread, launchpad and setup views.
