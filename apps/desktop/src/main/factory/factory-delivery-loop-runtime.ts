@@ -1625,6 +1625,7 @@ export function createFactoryDeliveryLoopRuntime(
     githubConnected?: boolean;
     availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
     policy?: FactoryPolicy;
+    policyTeamKey?: string;
   }> {
     const stored = store.readConfig(projectKey);
     const parsedPolicy = await options.readRepoPolicy?.(projectKey);
@@ -1632,6 +1633,42 @@ export function createFactoryDeliveryLoopRuntime(
     const policyTeamKey = linearTeamKeyHint
       ?? policy?.intake.linearTeam
       ?? await options.readLinearTeamKey?.(projectKey);
+    const { config, configSources } = mergeStoredConfig(projectKey, stored, policy, policyTeamKey);
+    const effectiveTeamKey = config.linearTeamKey;
+    if (options.checkTrackerAvailability) {
+      const availableTrackers = await options.checkTrackerAvailability({
+        projectKey,
+        config,
+        signal: abortController.signal,
+      });
+      return {
+        config,
+        ...(stored ? { stored } : {}),
+        configSources,
+        linearConnected: availableTrackers.linear,
+        githubConnected: availableTrackers.github,
+        availableTrackers,
+        ...(policy ? { policy } : {}),
+        ...(policyTeamKey ? { policyTeamKey } : {}),
+      };
+    }
+    return {
+      config,
+      ...(stored ? { stored } : {}),
+      configSources,
+      linearConnected: Boolean(effectiveTeamKey || stored?.enrolled),
+      ...(policy ? { policy } : {}),
+      ...(policyTeamKey ? { policyTeamKey } : {}),
+    };
+  }
+
+  /** Merges policy defaults into the stored config. Synchronous, so a caller can merge a fresh read. */
+  function mergeStoredConfig(
+    projectKey: string,
+    stored: FactoryDeliveryLoopConfig | undefined,
+    policy: FactoryPolicy | undefined,
+    policyTeamKey: string | undefined,
+  ): { config: FactoryDeliveryLoopConfig; configSources: FactoryDeliveryLoopConfigSources } {
     const effectiveTeamKey = stored?.linearTeamKey ?? policyTeamKey;
     const policyTrackers = policy?.intake.trackers !== undefined
       ? normalizeEnabledTrackers(policy.intake.trackers)
@@ -1669,29 +1706,7 @@ export function createFactoryDeliveryLoopRuntime(
           ? { specNeededThreshold: policy.triage.specNeededThreshold }
           : {}),
       };
-    if (options.checkTrackerAvailability) {
-      const availableTrackers = await options.checkTrackerAvailability({
-        projectKey,
-        config,
-        signal: abortController.signal,
-      });
-      return {
-        config,
-        ...(stored ? { stored } : {}),
-        configSources,
-        linearConnected: availableTrackers.linear,
-        githubConnected: availableTrackers.github,
-        availableTrackers,
-        ...(policy ? { policy } : {}),
-      };
-    }
-    return {
-      config,
-      ...(stored ? { stored } : {}),
-      configSources,
-      linearConnected: Boolean(effectiveTeamKey || stored?.enrolled),
-      ...(policy ? { policy } : {}),
-    };
+    return { config, configSources };
   }
 
   function requireLease(): void {
@@ -2484,16 +2499,22 @@ export function createFactoryDeliveryLoopRuntime(
 
     requireLease();
     const {
-      config: current,
-      stored: storedConfig,
       linearConnected,
       githubConnected,
       availableTrackers,
       policy: currentPolicy,
+      policyTeamKey,
     } = await resolveConfig(
       cmd.projectKey,
       cmd.action === "enroll" ? cmd.linearTeamKey : undefined,
     );
+    requireLease();
+    // Re-read after the awaits: from here to the save is synchronous, so the
+    // command applies to the latest row. Merging the read taken before the
+    // awaits would let this save erase a write that landed in between, such
+    // as another command or an agent's enrollDryRun.
+    const storedConfig = store.readConfig(cmd.projectKey);
+    const { config: current } = mergeStoredConfig(cmd.projectKey, storedConfig, currentPolicy, policyTeamKey);
     const updatedAt = now();
     let nextConfig: FactoryDeliveryLoopConfig = current;
     const explicitPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
