@@ -1,3 +1,4 @@
+import { canHaveCommandActions, firstReplayDetailId } from "../../lib/activity-detail-match";
 import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { isThreadOutputFile, mergeOutputFiles } from "./thread-output-files";
 import {
@@ -913,6 +914,21 @@ export function buildMcpProgressDetail(
   };
 }
 
+function mergePreviewImages(
+  current: AppServerThreadImagePart[] | undefined,
+  incoming: AppServerThreadImagePart[] | undefined,
+): AppServerThreadImagePart[] | undefined {
+  if (!incoming?.length || incoming === current) return current;
+  if (!current?.length) return incoming;
+  const seen = new Set(current.map((image) => image.url));
+  const added = incoming.filter((image) => {
+    if (seen.has(image.url)) return false;
+    seen.add(image.url);
+    return true;
+  });
+  return added.length ? [...current, ...added] : current;
+}
+
 /** Keep the hydrated invocation when a late result adds files to the same call. */
 export function mergeDetailOutputFiles(
   previous: AppServerThreadActivityDetail,
@@ -921,12 +937,14 @@ export function mergeDetailOutputFiles(
   if (!detail.outputFiles?.length || detail.status !== "completed"
     || previous.status === "failed" || previous.status === "cancelled") return previous;
   const outputFiles = mergeOutputFiles(previous.outputFiles, detail.outputFiles);
-  if (outputFiles === previous.outputFiles && previous.status === "completed") return previous;
-  const command = previous.command && detail.command?.output !== undefined
+  const images = mergePreviewImages(previous.images, detail.images);
+  const command = previous.command && detail.command?.output !== undefined && previous.command.output !== detail.command.output
     ? { ...previous.command, output: detail.command.output }
     : previous.command ?? detail.command;
+  if (outputFiles === previous.outputFiles && previous.status === detail.status
+    && images === previous.images && command === previous.command) return previous;
   return { ...previous, status: detail.status, outputFiles,
-    ...(command ? { command } : {}), ...(detail.images?.length ? { images: detail.images } : {}) };
+    ...(command ? { command } : {}), ...(images ? { images } : {}) };
 }
 
 /** A reopened group can acknowledge many live calls together. Index and copy its details at most once. */
@@ -938,9 +956,11 @@ export function reconcileActivityOutputFiles(
   const positions = new Map(row.details.map((detail, i) => [detail.id, i]));
   let details = row.details;
   for (const update of updates) {
-    const position = positions.get(update.id) ?? positions.get(`${update.id}-1`);
+    const exact = positions.get(update.id);
+    const position = exact ?? positions.get(firstReplayDetailId(update));
     if (position === undefined) continue;
     const previous = details[position]!;
+    if (exact === undefined && !canHaveCommandActions(previous)) continue;
     const revised = mergeDetailOutputFiles(previous, update);
     if (revised === previous) continue;
     if (details === row.details) details = details.slice();
@@ -1168,12 +1188,13 @@ export function mergeCoalescedActivityDetails(
   replayDetails: AppServerThreadActivityDetail[],
   liveDetails: AppServerThreadActivityDetail[],
 ): AppServerThreadActivityDetail[] {
-  const replayIds = new Set(replayDetails.map((detail) => detail.id));
+  const replayById = new Map(replayDetails.map((detail) => [detail.id, detail]));
   const actionUpdatesByPrefix = new Map<string, AppServerThreadActivityDetail>();
   const filteredLive: AppServerThreadActivityDetail[] = [];
 
   for (const detail of liveDetails) {
-    if (replayIds.has(`${detail.id}-1`)) {
+    const expanded = !replayById.has(detail.id) && replayById.get(firstReplayDetailId(detail));
+    if (expanded && canHaveCommandActions(expanded)) {
       actionUpdatesByPrefix.set(`${detail.id}-`, detail);
       continue;
     }
@@ -1184,7 +1205,7 @@ export function mergeCoalescedActivityDetails(
     ? replayDetails
     : replayDetails.map((detail) => {
         const match = detail.id.match(/^(.+-)\d+$/);
-        const incoming = match ? actionUpdatesByPrefix.get(match[1]!) : undefined;
+        const incoming = match && canHaveCommandActions(detail) ? actionUpdatesByPrefix.get(match[1]!) : undefined;
         if (!incoming) {
           return detail;
         }
@@ -1197,18 +1218,7 @@ export function mergeCoalescedActivityDetails(
             ? mergeCommandDetail(detail.command, incoming.command)
             : detail.command;
         const outputFiles = mergeOutputFiles(detail.outputFiles, incoming.outputFiles);
-        let images = detail.images;
-        if (incoming.images?.length) {
-          const seen = new Set(detail.images?.map((image) => image.url));
-          const mergedImages = [...(detail.images ?? [])];
-          for (const image of incoming.images) {
-            if (!seen.has(image.url)) {
-              seen.add(image.url);
-              mergedImages.push(image);
-            }
-          }
-          images = mergedImages;
-        }
+        const images = mergePreviewImages(detail.images, incoming.images);
         if (
           status === detail.status
           && command === detail.command
@@ -1368,7 +1378,9 @@ export function mergeActivityDetails(
       const imageGeneration = detail.imageGeneration ?? existing?.imageGeneration;
       const fileDiff = detail.fileDiff ?? existing?.fileDiff;
       const outputFiles = mergeOutputFiles(existing?.outputFiles, detail.outputFiles);
-      const images = detail.images ?? existing?.images;
+      const images = outputFiles?.length
+        ? mergePreviewImages(existing?.images, detail.images)
+        : detail.images ?? existing?.images;
       const label = incomingRegressesStatus
         ? (existing?.label && !isGenericActivityDetailLabel(existing.label)
             ? existing.label
@@ -1425,7 +1437,9 @@ function isGenericActivityDetailLabel(value: string): boolean {
   );
 }
 
-export function stripActivityActionIndexSuffix(detailId: string): string {
+export function commandActionParentId(detail: AppServerThreadActivityDetail): string {
+  const detailId = detail.id;
+  if (!canHaveCommandActions(detail)) return detailId;
   const dashIndex = detailId.lastIndexOf("-");
   if (dashIndex <= 0 || dashIndex === detailId.length - 1) {
     return detailId;
@@ -1448,7 +1462,7 @@ export function activityDetailMatchesCommandItemId(
   }
   return (
     detail.command !== undefined
-    && stripActivityActionIndexSuffix(detail.id) === itemId
+    && commandActionParentId(detail) === itemId
   );
 }
 
@@ -1492,7 +1506,7 @@ export function appendCommandOutputDeltas(
     const delta =
       deltasByItemId.get(detail.id)
       ?? (detail.command !== undefined
-        ? deltasByItemId.get(stripActivityActionIndexSuffix(detail.id))
+        ? deltasByItemId.get(commandActionParentId(detail))
         : undefined);
     if (!delta) {
       return detail;

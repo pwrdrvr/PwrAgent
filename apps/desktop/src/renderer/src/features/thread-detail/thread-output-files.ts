@@ -22,20 +22,28 @@ export function outputFileKey(file: AppServerThreadOutputFile): string {
     : JSON.stringify([file.kind, file.documentId]);
 }
 
+// Each index belongs to one immutable snapshot. Move it to the appended snapshot;
+// a later merge branching from the old snapshot will build its own index.
+const fileIndexes = new WeakMap<AppServerThreadOutputFile[], Map<string, AppServerThreadOutputFile>>();
+
 export function mergeOutputFiles(
   current: AppServerThreadOutputFile[] | undefined,
   incoming: AppServerThreadOutputFile[] | undefined,
 ): AppServerThreadOutputFile[] | undefined {
   if (!incoming?.length || incoming === current) return current;
   if (!current?.length && incoming.length === 1) return incoming;
-  const files = new Map(current?.map((file) => [outputFileKey(file), file]));
+  const files = (current && fileIndexes.get(current)) ?? new Map(current?.map((file) => [outputFileKey(file), file]));
   const originalSize = files.size;
   for (const file of incoming) {
     const key = outputFileKey(file);
-    if (!files.has(key)) files.set(key, file);
+    if (files.has(key)) continue;
+    if (current && files.size === originalSize) fileIndexes.delete(current);
+    files.set(key, file);
   }
-  if (!originalSize && files.size === incoming.length) return incoming;
-  return files.size === originalSize ? current : [...files.values()];
+  const result = files.size === originalSize ? current
+    : !originalSize && files.size === incoming.length ? incoming : [...files.values()];
+  if (result) fileIndexes.set(result, files);
+  return result;
 }
 
 export function hasOutputFiles(entry: AppServerThreadEntry): boolean {
