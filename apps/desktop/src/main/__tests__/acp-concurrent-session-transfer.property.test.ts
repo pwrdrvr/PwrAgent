@@ -95,7 +95,9 @@ function createFixture(backend: MultiSlotBackend, options?: {
   failStartSession?: () => Error | undefined;
   failSetConfigOption?: (sessionId: string) => Error | undefined;
   scheduler?: fc.Scheduler;
+  supportsSessionClose?: boolean;
 }) {
+  const supportsSessionClose = options?.supportsSessionClose ?? true;
   const records: Parameters<typeof createAcpSessionStoreMock>[0] = [];
   const sessions = {
     ...createAcpSessionStoreMock(records),
@@ -121,6 +123,10 @@ function createFixture(backend: MultiSlotBackend, options?: {
       runtimeCapabilities: {
         schemaVersion: 1 as const,
         status: "discovered" as const,
+        agentCapabilities: {
+          loadSession: true,
+          ...(supportsSessionClose ? { session: { close: true, delete: true } } : {}),
+        },
         configOptions: [{
           id: "mode",
           label: "Mode",
@@ -150,6 +156,10 @@ function createFixture(backend: MultiSlotBackend, options?: {
       runtimeCapabilities: {
         schemaVersion: 1 as const,
         status: "discovered" as const,
+        agentCapabilities: {
+          loadSession: true,
+          ...(supportsSessionClose ? { session: { close: true, delete: true } } : {}),
+        },
         configOptions: [{
           id: "speed",
           label: "Speed",
@@ -235,7 +245,13 @@ function createFixture(backend: MultiSlotBackend, options?: {
             case "initialize":
               return {
                 protocolVersion: 1,
-                agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, delete: {} } },
+                agentCapabilities: {
+                  loadSession: true,
+                  sessionCapabilities: {
+                    ...(supportsSessionClose ? { close: {} } : {}),
+                    delete: {},
+                  },
+                },
               };
             case "session/new": {
               await maybeHold(method, sessionId, group);
@@ -414,9 +430,11 @@ async function exercisePeerOperationDuringTransfer(
         const owner = liveFronts().find((front) => front.loaded.has(first.threadId));
         expect(owner?.group).toBe("full-access/none");
       } else {
-        const client = acpBackend["findSessionOwner"](backend, first.threadId)?.client;
-        if (!(client instanceof AcpAgentClient)) throw new Error("Expected real AcpAgentClient");
-        expect(await client.closeSessionForArchive(first.threadId)).toBe(true);
+        const stored = acpBackend.getSession(backend, first.threadId)!;
+        acpBackend.upsertSession({ ...stored, archivedAt: Date.now() });
+        expect(acpBackend.worktreeArchiveBlockedReason(backend, first.threadId)).toBeUndefined();
+        await acpBackend.prepareWorktreeArchive(backend, first.threadId);
+        acpBackend.assertWorktreeArchiveReleased(backend, first.threadId);
       }
     } finally {
       peerHold.release.resolve();
@@ -731,6 +749,60 @@ describe("ACP concurrent session launches and transfers", () => {
       assertPoolInvariants();
     } finally {
       await fixture.close();
+    }
+  });
+
+  it("archives an idle session through AcpBackendAdapter while a peer turn runs, and still blocks legacy agents without session/close", async () => {
+    const fixture = createFixture("acp:antigravity");
+    try {
+      const { registry, acpBackend, armHold, assertPoolInvariants } = fixture;
+      const idle = await registry.startThread({ backend: "acp:antigravity", cwd: nonRepositoryCwd, executionMode: "default" });
+      const peer = await registry.startThread({ backend: "acp:antigravity", cwd: nonRepositoryCwd, executionMode: "default" });
+      const peerTurnHold = armHold(({ method, sessionId }) => method === "session/prompt" && sessionId === peer.threadId);
+      const peerTurn = registry.startTurn({
+        backend: "acp:antigravity",
+        threadId: peer.threadId,
+        input: [{ type: "text", text: "Busy peer" }],
+      });
+      await peerTurnHold.entered.promise;
+
+      try {
+        const stored = acpBackend.getSession("acp:antigravity", idle.threadId)!;
+        acpBackend.upsertSession({ ...stored, archivedAt: Date.now() });
+        expect(acpBackend.worktreeArchiveBlockedReason("acp:antigravity", idle.threadId)).toBeUndefined();
+        await acpBackend.prepareWorktreeArchive("acp:antigravity", idle.threadId);
+        acpBackend.assertWorktreeArchiveReleased("acp:antigravity", idle.threadId);
+      } finally {
+        peerTurnHold.release.resolve();
+        await peerTurn.catch(() => undefined);
+      }
+      await peerTurn;
+      assertPoolInvariants();
+    } finally {
+      await fixture.close();
+    }
+
+    const legacyFixture = createFixture("acp:antigravity", { supportsSessionClose: false });
+    try {
+      const { registry, acpBackend, armHold } = legacyFixture;
+      const idle = await registry.startThread({ backend: "acp:antigravity", cwd: nonRepositoryCwd, executionMode: "default" });
+      const peerStartHold = armHold(({ method }) => method === "session/new");
+      const peerStart = registry.startThread({ backend: "acp:antigravity", cwd: nonRepositoryCwd, executionMode: "default" });
+      await peerStartHold.entered.promise;
+
+      try {
+        const stored = acpBackend.getSession("acp:antigravity", idle.threadId)!;
+        acpBackend.upsertSession({ ...stored, archivedAt: Date.now() });
+        expect(acpBackend.worktreeArchiveBlockedReason("acp:antigravity", idle.threadId)).toBe(
+          "An ACP operation is still active on the owning process; the checkout was kept.",
+        );
+      } finally {
+        peerStartHold.release.resolve();
+        await peerStart.catch(() => undefined);
+      }
+      await peerStart;
+    } finally {
+      await legacyFixture.close();
     }
   });
 

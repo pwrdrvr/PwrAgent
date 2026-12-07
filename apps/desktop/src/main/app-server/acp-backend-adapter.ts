@@ -361,6 +361,7 @@ export type AcpRuntimeClient = Pick<
       | "didSessionLoadReplayHistory"
       | "disconnected"
       | "hasActiveOperations"
+      | "hasActiveSessionWork"
       | "hasActiveTurns"
       | "hasOpenSessions"
       | "hasRetainableSessions"
@@ -378,6 +379,7 @@ export type AcpRuntimeClient = Pick<
       | "steerSession"
       | "supportsArchivedSessionRestore"
       | "supportsJobMonitorControl"
+      | "supportsSessionClose"
       | "supportsSessionLoad"
       | "supportsTurnSteering"
       | "usesManagedMcpGateway"
@@ -2505,7 +2507,13 @@ export class AcpBackendAdapter {
     if (owner?.client.supportsArchivedSessionRestore?.() === false) {
       return "The running ACP provider does not advertise session/load; the checkout was kept.";
     }
-    if (owner?.leases?.has(sessionId) || owner?.client.hasActiveTurns?.() || owner?.client.hasActiveOperations?.()) {
+    const canCloseSessionIndividually =
+      owner?.client.supportsSessionClose?.() === true
+      && typeof owner.client.hasActiveSessionWork === "function";
+    const ownerBusy = canCloseSessionIndividually
+      ? owner.client.hasActiveSessionWork!(sessionId)
+      : owner?.client.hasActiveTurns?.() === true || owner?.client.hasActiveOperations?.() === true;
+    if (owner?.leases?.has(sessionId) || ownerBusy) {
       return "An ACP operation is still active on the owning process; the checkout was kept.";
     }
     return undefined;

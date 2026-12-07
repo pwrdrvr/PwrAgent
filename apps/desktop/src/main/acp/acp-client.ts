@@ -1406,11 +1406,7 @@ export class AcpAgentClient {
   /** Release just this session; never cancel another session on the process. */
   async closeSessionForArchive(sessionId: string): Promise<boolean> {
     this.options.assertSessionOwner?.(sessionId);
-    if (
-      this.activeTurns.has(sessionId)
-      || this.hasActiveSessionOperations(sessionId)
-      || this.hasNativeBackgroundWork(sessionId)
-    ) {
+    if (this.hasActiveSessionWork(sessionId)) {
       throw new Error("An ACP operation is still active; the checkout was kept.");
     }
     return await this.closeOwnedSession(sessionId);
@@ -1429,16 +1425,20 @@ export class AcpAgentClient {
     this.normalizers.delete(sessionId);
   }
 
-  private hasActiveSessionOperations(sessionId: string): boolean {
-    return (this.activeSessionOperations.get(sessionId) ?? 0) > 0;
-  }
-
-  private sessionTransferBusy(sessionId: string): boolean {
+  hasActiveSessionWork(sessionId: string): boolean {
     return (
       this.activeTurns.has(sessionId)
       || this.hasActiveSessionOperations(sessionId)
       || this.hasNativeBackgroundWork(sessionId)
     );
+  }
+
+  private hasActiveSessionOperations(sessionId: string): boolean {
+    return (this.activeSessionOperations.get(sessionId) ?? 0) > 0;
+  }
+
+  private sessionTransferBusy(sessionId: string): boolean {
+    return this.hasActiveSessionWork(sessionId);
   }
 
   private resolveReadyTransfers(): void {
@@ -1492,7 +1492,7 @@ export class AcpAgentClient {
     }, sessionId);
   }
 
-  private supportsSessionClose(): boolean {
+  supportsSessionClose(): boolean {
     return this.runtimeCapabilities?.agentCapabilities?.session?.close === true;
   }
 
