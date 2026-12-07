@@ -874,9 +874,9 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
       source: {
         ref: "refs/remotes/origin/main",
         commitOid: headOid,
-        path: ".pwragent/factory.toml",
+        path: ".pwragent/FACTORY.md",
         found: true,
-        rawToml: "[autopilot]\nmode = \"observe\"\n",
+        rawMarkdown: "---\nautopilot:\n  mode: observe\n---\n",
       },
       autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
@@ -885,7 +885,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
       review: { maxRounds: 3, laterRounds: "new_diff" },
       seats: {
         byBand: { low: 0, medium: 1, high: 2 },
-        alwaysHuman: ["AGENTS.md", ".pwragent/factory.toml"],
+        alwaysHuman: ["AGENTS.md", ".pwragent/FACTORY.md"],
         agentApprovalCounts: false,
       },
     },
@@ -910,7 +910,7 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
         title: "Improve cache 1",
         referenceLabel: "#1",
         policy: {
-          source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+          source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md", found: true },
           autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
           intake: { label: "factory", redMain: true },
           triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -1005,12 +1005,12 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   // Toggle local-first Autopilot slide-over via mode pill.
   await click(modePill);
   expect(screen.getByRole("heading", { name: "Autopilot" })).toBeVisible();
-  expect(screen.getByTestId("factory-policy-source")).toHaveTextContent("Repo .pwragent/factory.toml");
+  expect(screen.getByTestId("factory-policy-source")).toHaveTextContent("Repo .pwragent/FACTORY.md");
   expect(screen.getByRole("radio", { name: "Observe" })).toHaveAttribute("aria-checked", "true");
   await click(screen.getByRole("button", { name: /Observe ledger/ }));
   expect(screen.getByText("Managed review")).toBeVisible();
   expect(screen.getByText("100%")).toBeVisible();
-  expect(screen.getByRole("button", { name: /Export \.pwragent\/factory\.toml/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Export \.pwragent\/FACTORY\.md/ })).toBeVisible();
   await click(screen.getByRole("button", { name: "Close" }));
 });
 
@@ -1358,7 +1358,7 @@ it("omits snoozed indicator on active Autopilot runs and does not mislabel exter
     referenceLabel: "#1",
     prNumber: 1,
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md", found: true },
       autopilot: { mode: "enforce" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
@@ -1843,7 +1843,7 @@ it("encodes slash default branches per segment and hides semi-auto setup in enfo
   const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
   try {
     const basePolicy = {
-      source: { ref: "refs/remotes/origin/release/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      source: { ref: "refs/remotes/origin/release/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
       autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -2081,9 +2081,9 @@ it("coalesces to-do broadcast bursts with one listener, ignores stale listThread
   expect(screen.getByText("Fresh blocker")).toBeVisible();
 });
 
-it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPanel and retries turnStartFailure without a second worktree", async () => {
+it("starts an isolated worktree PR for .pwragent/FACTORY.md in FactoryPolicyPanel and retries turnStartFailure without a second worktree", async () => {
   const basePolicy = {
-    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
     autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: true },
     triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -2151,7 +2151,7 @@ it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPa
       directoryKey: aster.key,
       workMode: "worktree",
     }),
-    input: [{ type: "text", text: expect.stringContaining(".pwragent/factory.toml") }],
+    input: [{ type: "text", text: expect.stringContaining(".pwragent/FACTORY.md") }],
   }));
   expect(screen.getByRole("alert")).toHaveTextContent("Codex busy");
   // Even on startup/turn failure, record an attention policy handoff so recovery via Open PR thread still surfaces in Project to-dos.
@@ -2224,7 +2224,7 @@ it("ignores stale FactoryPolicyPanel submissions after switching away and back t
     projectKey: key,
     repository: "northwind-labs/Aster",
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
       autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
@@ -2269,7 +2269,7 @@ it("clears walkthrough queue and open PR drawer when opening Project to-dos from
     projectKey,
     repository: "northwind-labs/Aster",
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md" as const, found: false },
       autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },

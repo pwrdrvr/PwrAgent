@@ -256,7 +256,7 @@ function makeRichBoardRows(): FactoryRow[] {
         title: "Pre-flight: AST-241 rate-limit SSO callbacks",
         referenceLabel: "AST-241",
         policy: {
-          source: { ref: "main", commitOid: "b".repeat(40), path: ".pwragent/factory.toml", found: false },
+          source: { ref: "main", commitOid: "b".repeat(40), path: ".pwragent/FACTORY.md", found: false },
           autopilot: { mode: "semi_auto", dailySpendUsd: 20, maxConcurrentRuns: 3 },
           intake: { linearTeam: "AST", label: "factory", redMain: false },
           triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },

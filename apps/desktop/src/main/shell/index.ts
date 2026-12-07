@@ -544,7 +544,7 @@ function disposeMainProcessResourcesSync(options?: {
   disposeQuitBlockerIpcHandlers();
   disposeRestartGateIpcHandlers();
   disposeProfilesIpcHandlers();
-  disposeSettingsIpcHandlers();
+  void disposeSettingsIpcHandlers();
   disposeCodexUserUpdateIpc();
   disposeKeybindingsIpcHandlers();
   disposeAppIconDragIpcHandlers();
@@ -1382,8 +1382,10 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
   registerIntegratedTerminalIpcHandlers();
   registerMcpConnectionIpcHandlers();
   registerSettingsIpcHandlers(undefined, {
-    onConfigPatchWritten: async (patch, previousProviderDefaults) => {
-      await ownerServices.onConfigPatchWritten(patch, previousProviderDefaults);
+    isOwnerRunning: ownerServices.isRunning,
+    onConfigPatchWritten: async (patch) => {
+      await ownerServices.onConfigPatchWritten(patch);
+      if (!ownerServices.isRunning()) return;
       if (
         patch.general?.developerMode !== undefined ||
         patch.general?.hotCpuProfilingEnabled !== undefined ||
@@ -1464,6 +1466,7 @@ async function activateGraduatedBootstrapProfile(
     bootstrapGraduationInProgress = true;
     mainLog.info("graduating bootstrap profile in-process", { profile });
     try {
+      await disposeSettingsIpcHandlers();
       unsubscribeFederationPeerStatus?.();
       unsubscribeFederationPeerStatus = undefined;
       unsubscribeFederationPeerLabels?.();

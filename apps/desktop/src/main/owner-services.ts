@@ -93,7 +93,6 @@ import { disposeScheduledThreadActionService } from "./scheduled-actions/schedul
 import { disposeAppState, stopProfileRuntimeHeartbeatRefresh } from "./storage/desktop-state-lifecycle";
 import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
-  DesktopProviderModelDefaults,
   DesktopSettingsConfigPatch,
 } from "@pwragent/shared/contracts/settings";
 import { type OwnerHostServices, getOwnerHostServices, rendererSubscribers } from "./owner-host";
@@ -426,6 +425,9 @@ export function startOwnerServices(host: OwnerHostServices, options: OwnerStartO
 
 async function constructOwnerServices(host: OwnerHostServices, options: OwnerStartOptions) {
   if (ownerShutdownStarted) throw new Error("Owner startup was cancelled by shutdown.");
+  // Bootstrap graduation starts another owner in this process after clearing the quit flag.
+  const startup = ownerStartup;
+  const isRunning = (): boolean => !ownerShutdownStarted && ownerStartup === startup;
   installOwnerHostServices(host);
   ownerSubscriptions.add(subscribeManagedRuntimeProgress((event) => host.renderer.managedRuntimeProgress(event)));
   shutdownOwner = createShutdownBarrier({
@@ -470,6 +472,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           name: "federation",
           timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
           run: async () => {
+            // Registry events can continue through the app-server drain. Renderer
+            // delivery needs federation to hydrate and route those events.
+            disposeOwnerRendererEvents();
             await disposeDesktopFederationRuntime();
             // Release the profile lease only after the listener is down: a
             // replacement that acquired while the old socket was still bound
@@ -520,7 +525,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       if (!result.acquired) throw new Error(`Profile ${kind} lease is held by another runtime (${result.holder.instanceId}); stop that owner before starting Outpost.`);
     }
   }
-  const config = initializeDesktopConfigStore({ appVersion: host.application.getVersion() });
+  const launchpadStore = getDesktopOverlayStore();
+  const config = initializeDesktopConfigStore({
+    appVersion: host.application.getVersion(),
+    applyProviderModelDefaults: (previous, next) => launchpadStore.applyProviderModelDefaults(previous, next),
+  });
   if (host.runtimePolicy?.exclusiveProfileOwner && host.runtimePolicy.codexCommand) {
     await config.write({ onboarding: { completed: true }, models: { codex: { path: host.runtimePolicy.codexCommand } } }, ["onboarding", "models"]);
   }
@@ -2106,7 +2115,7 @@ wireOwnerRendererEvents();
     return runtime;
   })() : undefined;
   return {
-    registry, service, config, settings, federationRuntime, messagingRuntime,
+    isRunning, registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,
@@ -2115,23 +2124,20 @@ wireOwnerRendererEvents();
     factoryAutopilot,
     factoryDeliveryLoop,
     prewarm: prewarmInitialThreadList,
-    onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
-      if (previousProviderDefaults) {
-        getDesktopOverlayStore().applyProviderModelDefaults(
-          previousProviderDefaults,
-          getDesktopSettingsService().resolveProviderModelDefaults(),
-        );
-      }
+    onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch) => {
+      if (!isRunning()) return;
       // The registry observes the normalized provider domain, including
       // external file replacements. Await the same deduplicated invalidation
       // here so a direct Settings write cannot return ahead of its runtime
       // ownership boundary.
-      await getDesktopBackendRegistry().synchronizeProviderRuntimeSelections();
+      await registry.synchronizeProviderRuntimeSelections();
+      if (!isRunning()) return;
       if (patch.federation !== undefined) {
         // Store subscriptions also cover external config-file edits. Keep
         // direct settings writes awaiting the runtime change, while the
         // Cloudflare ingress switch leaves other peer sessions intact.
-        await applyFederationConfigPatch(getDesktopFederationRuntime(), patch.federation);
+        await applyFederationConfigPatch(federationRuntime, patch.federation);
+        if (!isRunning()) return;
       }
       if (patch.general?.turnRecovery !== undefined) {
         turnRecovery.observeSettingsChanged(patch.general.turnRecovery);

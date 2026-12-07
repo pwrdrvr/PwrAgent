@@ -23,7 +23,7 @@ export type ReviewCoveragePathClass = "logic" | "test" | "doc";
  * govern agent behavior, security, or CI. Never downgraded to docs.
  */
 const BEHAVIORAL_OR_POLICY_PATH =
-  /(^|\/)(AGENTS|CLAUDE|GEMINI|QWEN)\.md$|(^|\/)\.(agents|claude)\/skills\/|(^|\/)\.pwragent\/factory\.toml$|(^|\/)\.github\/(workflows|actions)\//i;
+  /(^|\/)(AGENTS|CLAUDE|GEMINI|QWEN)\.md$|(^|\/)\.(agents|claude)\/skills\/|(^|\/)\.pwragent\/(FACTORY\.md|workflows\/)|(^|\/)\.github\/(workflows|actions)\//i;
 
 /**
  * Sources that enforce Factory policy itself: the always-human glob matcher,

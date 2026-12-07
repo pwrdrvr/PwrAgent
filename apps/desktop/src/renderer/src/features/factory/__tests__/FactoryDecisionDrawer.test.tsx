@@ -27,7 +27,7 @@ const UUID_REVIEWER = "987e6543-e21b-12d3-a456-426614174999";
 
 function makePolicy(mode: FactoryPolicy["autopilot"]["mode"]): FactoryPolicy {
   return {
-    source: { ref: "main", commitOid: BASE, path: ".pwragent/factory.toml", found: true },
+    source: { ref: "main", commitOid: BASE, path: ".pwragent/FACTORY.md", found: true },
     autopilot: { mode, dailySpendUsd: 30, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: false },
     triage: { specNeededThreshold: 0.7, sensitiveForcesHuman: true },

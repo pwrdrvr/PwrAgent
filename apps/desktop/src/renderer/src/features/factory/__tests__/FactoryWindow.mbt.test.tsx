@@ -18,7 +18,7 @@ const borealProject = { key: borealKey, label: "Boreal", path: "/example/boreal"
 
 function makePolicy(mode: FactoryAutopilotMode): FactoryPolicy {
   return {
-    source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/factory.toml", found: true },
+    source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/FACTORY.md", found: true },
     autopilot: { mode, dailySpendUsd: 60, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: false },
     triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },

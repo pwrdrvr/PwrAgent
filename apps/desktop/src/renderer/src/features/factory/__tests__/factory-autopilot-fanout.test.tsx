@@ -12,7 +12,7 @@ import { FactoryWindow } from "../FactoryWindow";
 
 function makePolicy(): FactoryPolicy {
   return {
-    source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/factory.toml", found: false },
+    source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/FACTORY.md", found: false },
     autopilot: { mode: "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
     intake: { label: "factory", redMain: false },
     triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },

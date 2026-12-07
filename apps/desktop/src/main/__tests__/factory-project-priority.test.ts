@@ -220,7 +220,7 @@ describe("Factory project priority, Git storm avoidance, and circuit-breaker han
     }
   });
 
-  it("does not spawn git ls-tree when .pwragent/factory.toml is absent on the default branch", async () => {
+  it("uses at most 2 Git spawns (for-each-ref + ls-tree) and skips blob reads when .pwragent/FACTORY.md is absent on the default branch", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "factory-policy-no-lstree-"));
     try {
       const dir = initGitRepo(root, "NoPolicyRepo", "https://github.com/pwrdrvr/NoPolicyRepo.git");
@@ -228,11 +228,12 @@ describe("Factory project priority, Git storm avoidance, and circuit-breaker han
       const reader = createGitDefaultBranchPolicyReader();
       const parsed = await reader.readDefaultBranchPolicy(dir);
       expect(parsed.policy.source.found).toBe(false);
-      const lsTreeCalls = spy.mock.calls.filter(([, args]) => args[0] === "ls-tree");
-      expect(lsTreeCalls).toHaveLength(0);
-      const showCall = spy.mock.calls.find(([, args]) => args[0] === "show");
-      expect(showCall?.[2]?.env?.LC_ALL).toBe("C");
-      expect(showCall?.[2]?.env?.LANGUAGE).toBe("C");
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(2);
+      const blobReadCalls = spy.mock.calls.filter(([, args]) => args[0] === "show" || args[0] === "cat-file");
+      expect(blobReadCalls).toHaveLength(0);
+      const lsTreeCall = spy.mock.calls.find(([, args]) => args[0] === "ls-tree");
+      expect(lsTreeCall?.[2]?.env?.LC_ALL).toBe("C");
+      expect(lsTreeCall?.[2]?.env?.LANGUAGE).toBe("C");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

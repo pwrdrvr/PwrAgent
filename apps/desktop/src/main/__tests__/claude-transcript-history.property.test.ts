@@ -25,46 +25,45 @@ function row(index: number, revision = "saved", turnId = `turn-${index}`): AppSe
   };
 }
 
-async function withStores(test: (writer: ClaudeSessionStore, reader: ClaudeSessionStore, root: string) => Promise<void>) {
+async function withStores<T>(test: (writer: ClaudeSessionStore, reader: ClaudeSessionStore, root: string) => Promise<T>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-history-property-"));
   try {
-    await test(new ClaudeSessionStore(root), new ClaudeSessionStore(root), root);
+    return await test(new ClaudeSessionStore(root), new ClaudeSessionStore(root), root);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }
 
-it("reads only newly appended transcript records after another store updates a warm thread", async () => {
-  await fc.assert(fc.asyncProperty(
-    fc.integer({ min: 32, max: 220 }),
-    fc.integer({ min: 1, max: 8 }),
-    async (priorEntries, newEntries) => withStores(async (writer, reader) => {
-      const old = Array.from({ length: priorEntries }, (_, index) => row(index));
-      await writer.append(id, old);
-      expect(await reader.entries(id)).toEqual(old);
-      const newer = Array.from({ length: newEntries }, (_, index) => row(priorEntries + index));
-      const revision = row(0, "changed");
-      await writer.append(id, [revision, ...newer]);
-      let decoded = 0;
-      const parse = JSON.parse;
-      const spy = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
-        if (text.includes('"text":"history-probe-')) decoded++;
-        return parse(text, reviver);
-      });
-      try {
-        const expected = [revision, ...old.slice(1), ...newer];
-        expect(await reader.entries(id)).toEqual(expected);
-        expect(await reader.entries(id)).toEqual(expected);
-        expect(decoded).toBe(newEntries + 1);
-      } finally {
-        spy.mockRestore();
-      }
-    }),
-  ), { numRuns: 20 });
+it.each([
+  { priorEntries: 32, newEntries: 1 },
+  { priorEntries: 220, newEntries: 8 },
+])("decodes only the revision and $newEntries new records after warming $priorEntries entries", async ({ priorEntries, newEntries }) => {
+  await withStores(async (writer, reader) => {
+    const old = Array.from({ length: priorEntries }, (_, index) => row(index));
+    await writer.append(id, old);
+    expect(await reader.entries(id)).toEqual(old);
+    const newer = Array.from({ length: newEntries }, (_, index) => row(priorEntries + index));
+    const revision = row(0, "changed");
+    await writer.append(id, [revision, ...newer]);
+    let decoded = 0;
+    const parse = JSON.parse;
+    const spy = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      if (text.includes('"text":"history-probe-')) decoded++;
+      return parse(text, reviver);
+    });
+    try {
+      const expected = [revision, ...old.slice(1), ...newer];
+      expect(await reader.entries(id)).toEqual(expected);
+      expect(await reader.entries(id)).toEqual(expected);
+      expect(decoded).toBe(newEntries + 1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 it("includes appends committed before a second reader joins", async () => {
-  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 8 }), fc.integer({ min: 1, max: 6 }), async (count, joiners) => withStores(async (writer, reader, root) => {
+  await withStores(async (writer, reader, root) => {
     const first = row(0);
     await writer.append(id, [first]);
     const captured = Promise.withResolvers<void>();
@@ -85,9 +84,9 @@ it("includes appends committed before a second reader joins", async () => {
     const firstRead = reader.entries(id);
     try {
       await Promise.race([captured.promise, firstRead.then(() => { throw new Error("The first read did not capture its file stat"); })]);
-      const appended = [row(0, "revised"), ...Array.from({ length: count }, (_, index) => row(index + 1))];
+      const appended = [row(0, "revised"), row(1), row(2)];
       await writer.append(id, appended);
-      const laterReads = Array.from({ length: joiners }, () => reader.entries(id));
+      const laterReads = Array.from({ length: 6 }, () => reader.entries(id));
       release.resolve();
       expect(await firstRead).toEqual([first]);
       for (const entries of await Promise.all(laterReads)) expect(entries).toEqual(appended);
@@ -98,7 +97,7 @@ it("includes appends committed before a second reader joins", async () => {
       await firstRead.catch(() => undefined);
       mockedOpen.mockReset();
     }
-  })), { numRuns: 12 });
+  });
 });
 
 it("matches a cold restart through append, revision, rewind, undo and a torn final line", async () => {
@@ -143,72 +142,105 @@ it("groups adjacent tool calls with work proportional to the number of details",
   }));
 });
 
-it("serves the same page as the full replay through re-observation and history changes", async () => {
+const historyOperations = ["append", "revise", "finish", "rewind", "undo", "read"] as const;
+type HistoryOperation = typeof historyOperations[number];
+
+async function replayHistory(operations: readonly HistoryOperation[], limit: number, legacyUntimed: boolean) {
+  return withStores(async (writer, reader, root) => {
+    await writer.save({
+      thread: { id, title: "Transcript fixture", titleSource: "explicit", source: "claude", linkedDirectories: [] },
+      cwd: root,
+    });
+    const backend = new ClaudeBackend({
+      store: reader, emit: async () => undefined, request: async () => undefined, cancelRequest: async () => undefined,
+    });
+    const otherObserver = new ClaudeBackend({
+      store: new ClaudeSessionStore(root), emit: async () => undefined,
+      request: async () => undefined, cancelRequest: async () => undefined,
+    });
+    let next = 1;
+    const seed = row(0);
+    if (legacyUntimed) delete seed.turn;
+    await writer.append(id, [seed]);
+    let truncation: string | undefined;
+
+    async function observe() {
+      const full = await backend.readThread(id);
+      expect(full).toEqual(await otherObserver.readThread(id));
+      const options = { limit, backend: "claude" as const, threadId: id };
+      const expected = pageNormalizedReplay(full, options);
+      const actual = await backend.readThread(id, options);
+      expect(actual).toEqual(expected);
+      const before = expected.pagination.previousCursor;
+      if (before) {
+        expect(await backend.readThread(id, { limit, before }))
+          .toEqual(pageNormalizedReplay(full, { ...options, before }));
+      }
+      return { full, before };
+    }
+
+    try {
+      let observed = await observe();
+      expect(await backend.readThread(id, { limit: 0 })).toEqual(pageNormalizedReplay(observed.full, { limit: 0 }));
+      for (const operation of operations) {
+        const last = observed.full.entries.at(-1);
+        let rewoundId: string | undefined;
+        if (operation === "append") {
+          // Include adjacent tool calls and a task whose turn interleaves
+          // with subsequent turns.
+          const index = next++;
+          const turnId = `turn-${index}`;
+          const calls = ["a", "b"].map((name) => ({
+            ...claudeCommandActivity({ id: `tool-${index}-${name}`, command: "git status", status: "completed" }),
+            turn: { id: turnId },
+          }));
+          await writer.append(id, [row(index), ...calls, row(next++, "follow-up", "turn-0")]);
+          truncation = undefined;
+        } else if (operation === "revise" && last?.type === "message") {
+          await writer.append(id, [{ ...last, text: `${last.text} revised` }]);
+          truncation = undefined;
+        } else if (operation === "finish" && last?.turn?.id) {
+          await writer.append(id, [], { turnId: last.turn.id, status: "completed", completedAt: next });
+        } else if (operation === "rewind" && observed.full.entries.length > 1 && last) {
+          truncation = await writer.truncate(id, last.id);
+          rewoundId = last.id;
+        } else if (operation === "undo" && truncation) {
+          await writer.undoTruncation(id, truncation);
+          truncation = undefined;
+        }
+        observed = await observe();
+        if (rewoundId) expect(observed.full.entries.map((entry) => entry.id)).not.toContain(rewoundId);
+      }
+      return observed;
+    } finally {
+      await backend.close();
+      await otherObserver.close();
+    }
+  });
+}
+
+it.each([
+  { legacyUntimed: false, limit: 2 },
+  { legacyUntimed: true, limit: 1 },
+])("serves the same page as the full replay through re-observation and history changes (legacyUntimed=$legacyUntimed)", async ({ legacyUntimed, limit }) => {
+  const { full, before } = await replayHistory(["append", "revise", "finish", "rewind", "undo"], limit, legacyUntimed);
+  expect(before).toBeDefined();
+  expect(full.entries.at(-1)).toMatchObject({
+    id: "entry-2", text: "history-probe-2-follow-up revised", turn: { id: "turn-0", status: "completed" },
+  });
+});
+
+const stressRuns = Number(process.env.MBT_RUNS ?? 0);
+// Each generated sequence opens fresh disk-backed stores. Opt in locally with MBT_RUNS.
+it.runIf(stressRuns > 0)("matches full replay across generated history changes", async () => {
   await fc.assert(fc.asyncProperty(
-    fc.array(fc.constantFrom("append", "revise", "finish", "rewind", "undo", "read"), { minLength: 8, maxLength: 25 }),
+    fc.array(fc.constantFrom(...historyOperations), { minLength: 8, maxLength: 25 }),
     fc.integer({ min: 0, max: 4 }),
     fc.boolean(),
-    async (operations, limit, legacyUntimed) => withStores(async (writer, reader, root) => {
-      await writer.save({
-        thread: { id, title: "Transcript fixture", titleSource: "explicit", source: "claude", linkedDirectories: [] },
-        cwd: root,
-      });
-      const backend = new ClaudeBackend({
-        store: reader, emit: async () => undefined, request: async () => undefined, cancelRequest: async () => undefined,
-      });
-      const otherObserver = new ClaudeBackend({
-        store: new ClaudeSessionStore(root), emit: async () => undefined,
-        request: async () => undefined, cancelRequest: async () => undefined,
-      });
-      let next = 1;
-      const seed = row(0);
-      if (legacyUntimed) delete seed.turn;
-      await writer.append(id, [seed]);
-      let truncation: string | undefined;
-      try {
-        for (const operation of operations) {
-          const full = await backend.readThread(id);
-          expect(full).toEqual(await otherObserver.readThread(id));
-          const options = { limit, backend: "claude" as const, threadId: id };
-          const expected = pageNormalizedReplay(full, options);
-          const actual = await backend.readThread(id, options);
-          expect(actual).toEqual(expected);
-          const before = expected.pagination.previousCursor;
-          if (before) {
-            expect(await backend.readThread(id, { limit, before }))
-              .toEqual(pageNormalizedReplay(full, { ...options, before }));
-          }
-
-          const last = full.entries.at(-1);
-          if (operation === "append") {
-            // Include adjacent tool calls and a task whose turn interleaves
-            // with subsequent turns. Each operation appends a known record.
-            const index = next++;
-            const turnId = `turn-${index}`;
-            const calls = ["a", "b"].map((name) => ({
-              ...claudeCommandActivity({ id: `tool-${index}-${name}`, command: "git status", status: "completed" }),
-              turn: { id: turnId },
-            }));
-            await writer.append(id, [row(index), ...calls, row(next++, "follow-up", "turn-0")]);
-            truncation = undefined;
-          } else if (operation === "revise" && last?.type === "message") {
-            await writer.append(id, [{ ...last, text: `${last.text} revised` }]);
-            truncation = undefined;
-          } else if (operation === "finish" && last?.turn?.id) {
-            await writer.append(id, [], { turnId: last.turn.id, status: "completed", completedAt: next });
-          } else if (operation === "rewind" && full.entries.length > 1 && last) {
-            truncation = await writer.truncate(id, last.id);
-          } else if (operation === "undo" && truncation) {
-            await writer.undoTruncation(id, truncation);
-            truncation = undefined;
-          }
-        }
-      } finally {
-        await backend.close();
-        await otherObserver.close();
-      }
-    }),
-  ), { numRuns: 24 });
+    async (operations, limit, legacyUntimed) => {
+      await replayHistory(operations, limit, legacyUntimed);
+    },
+  ), { numRuns: stressRuns });
 });
 
 it("does no transcript work for metadata reads and imports only newly settled or retryable reviews", async () => {

@@ -68,6 +68,9 @@ export type FactoryRiskBand = "low" | "medium" | "high";
 
 export type FactorySeatCount = 0 | 1 | 2;
 
+export const FACTORY_POLICY_PATH = ".pwragent/FACTORY.md" as const;
+export const FACTORY_WORKFLOWS_DIR = ".pwragent/workflows" as const;
+
 export const FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS = [
   "AGENTS.md",
   "**/AGENTS.md",
@@ -75,15 +78,24 @@ export const FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS = [
   "**/CLAUDE.md",
   ".agents/skills/**",
   ".github/workflows/**",
-  ".pwragent/factory.toml",
+  ".pwragent/FACTORY.md",
+  ".pwragent/workflows/**",
 ] as const;
 
 export interface FactoryPolicySource {
   ref: string;
   commitOid: string;
-  path: ".pwragent/factory.toml";
+  path: ".pwragent/FACTORY.md";
   found: boolean;
-  rawToml?: string;
+  rawMarkdown?: string;
+}
+
+export interface FactoryRepoWorkflowDocument {
+  path: string;
+  name: string;
+  description?: string;
+  steps?: FactoryWorkflowStep[];
+  instructionsMarkdown?: string;
 }
 
 export interface FactoryLocalProjectPolicy {
@@ -137,9 +149,9 @@ export interface FactoryPolicy {
     driftThreshold?: number;
     tier1Provider?: FactoryReviewTier1ProviderPreference;
     /**
-     * `[review] coverage`: whether a settled review still covers a moved head
-     * when the change keeps coverage (`substantial`, the default) or only
-     * the exact reviewed commit (`exact_head`). The operator's Settings value
+     * `review.coverage` in `.pwragent/FACTORY.md`: whether a settled review still
+     * covers a moved head when the change keeps coverage (`substantial`, the default)
+     * or only the exact reviewed commit (`exact_head`). The operator's Settings value
      * can only make this stricter.
      */
     coverage?: FactoryReviewCoverageMode;
@@ -153,6 +165,10 @@ export interface FactoryPolicy {
     name?: string;
     steps: FactoryWorkflowStep[];
   };
+  /** Optional Markdown instructions body below `.pwragent/FACTORY.md` YAML frontmatter. */
+  instructionsMarkdown?: string;
+  /** Optional workflow definitions loaded from `.pwragent/workflows/*.md` on the default branch. */
+  repoWorkflows?: FactoryRepoWorkflowDocument[];
 }
 
 export type FactoryRunRole =
@@ -523,7 +539,7 @@ export interface FactoryAutopilotProjectSnapshot {
   repository?: string;
   policy: FactoryPolicy;
   policySource?: "local" | "repo" | "default";
-  repoTomlFound?: boolean;
+  repoPolicyFound?: boolean;
   policyWarnings: string[];
   todaySpendUsd: number;
   dailySpendCapUsd: number;

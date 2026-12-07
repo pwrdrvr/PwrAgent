@@ -18,7 +18,7 @@ it("merges successive operator edits across profile reloads, then overlays only 
   const config = path.join(directory, "config.toml");
   const projectKey = "directory:/projects/a.b";
   const source = { ref: "origin/main", commitOid: "a".repeat(40), found: false };
-  let toml: string | undefined;
+  let markdown: string | undefined;
   let held = true;
   const runtime = createOwnerFactoryAutopilot({
     leaseHeld: () => held,
@@ -28,7 +28,7 @@ it("merges successive operator edits across profile reloads, then overlays only 
       saveRunAndObserveEntries: () => { throw new Error("Unexpected run write"); }, resolveObserveEntry: () => undefined,
     },
     policyReader: { readDefaultBranchPolicy: async () => ({
-      policy: defaultFactoryPolicy({ ...source, found: toml !== undefined, rawToml: toml }), warnings: [],
+      policy: defaultFactoryPolicy({ ...source, found: markdown !== undefined, rawMarkdown: markdown }), warnings: [],
     }) },
     readLocalPolicy: (key) => readDesktopSettingsConfig(config).factory?.projectPolicies?.[key],
     updateLocalPolicy: async (key, patch) => {
@@ -38,16 +38,16 @@ it("merges successive operator edits across profile reloads, then overlays only 
   try {
     writeFileSync(config, "[factory]\nrequire_exact_head_review = true\n");
     const save = (patch: unknown) => runtime.command({ projectKey, action: "update_local_policy", patch });
-    expect(await runtime.command({ projectKey, action: "snapshot" })).toMatchObject({ policySource: "default", repoTomlFound: false });
+    expect(await runtime.command({ projectKey, action: "snapshot" })).toMatchObject({ policySource: "default", repoPolicyFound: false });
     await save({ autopilotMode: "semi_auto", linearTeam: "ENG", riskRouting: { lowRiskMaxFiles: 3 } });
     const saved = await save({ preferredBackend: "claude", reviewPolicy: { coverage: "exact_head", requiredReviewers: { low: 1, high: 2 } }, riskRouting: { allowGithubApprovedReady: false } });
-    expect(saved).toMatchObject({ policySource: "local", repoTomlFound: false, policy: {
+    expect(saved).toMatchObject({ policySource: "local", repoPolicyFound: false, policy: {
       autopilot: { mode: "semi_auto" }, intake: { linearTeam: "ENG" }, preferredBackend: "claude",
       review: { coverage: "exact_head" }, seats: { byBand: { low: 1, high: 2 } }, riskRouting: { lowRiskMaxFiles: 3, allowGithubApprovedReady: false },
     } });
-    toml = '[autopilot]\nmode = "off"\n[seats]\nlow = 2\nalways_human = ["critical/**"]\n[risk_routing]\nlow_risk_max_files = 1\n';
+    markdown = "---\nautopilot:\n  mode: off\nseats:\n  low: 2\n  always_human:\n    - critical/**\nrisk_routing:\n  low_risk_max_files: 1\n---\n";
     const repo = await runtime.command({ projectKey, action: "snapshot" }) as FactoryAutopilotProjectSnapshot;
-    expect(repo).toMatchObject({ policySource: "repo", repoTomlFound: true, policy: {
+    expect(repo).toMatchObject({ policySource: "repo", repoPolicyFound: true, policy: {
       autopilot: { mode: "off" }, intake: { linearTeam: "ENG" }, riskRouting: { lowRiskMaxFiles: 1, allowGithubApprovedReady: false },
     } });
     expect(repo.policy.seats.byBand.low).toBe(2);
@@ -96,7 +96,7 @@ it("holds an unacknowledged merge when the owner's always-human policy cannot be
   expect(merge).not.toHaveBeenCalled();
 });
 
-it("accepts maxRounds: 0 for GitHub-approval-only policy across local validation, TOML parsing, and autopilot transitions", () => {
+it("accepts maxRounds: 0 for GitHub-approval-only policy across local validation, FACTORY.md parsing, and autopilot transitions", () => {
   const patch = parseFactoryProjectPolicy({
     riskRouting: { allowLowRiskFastPath: true, allowGithubApprovedReady: true },
     reviewPolicy: { maxRounds: 0 },
@@ -104,7 +104,7 @@ it("accepts maxRounds: 0 for GitHub-approval-only policy across local validation
   expect(patch.reviewPolicy?.maxRounds).toBe(0);
 
   const source = { ref: "origin/main", commitOid: "a".repeat(40), found: true };
-  const parsed = parseFactoryPolicy('[autopilot]\nmode = "semi_auto"\npreferred_backend = "claude"\n[review]\nmax_rounds = 0\n', source);
+  const parsed = parseFactoryPolicy("---\nautopilot:\n  mode: semi_auto\n  preferred_backend: claude\nreview:\n  max_rounds: 0\n---\n", source);
   expect(parsed.warnings).toEqual([]);
   expect(parsed.policy.review.maxRounds).toBe(0);
   expect(parsed.policy.preferredBackend).toBe("claude");
