@@ -18,7 +18,13 @@ import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
 import { isAutoReviewActivityEntry, isHookActivityEntry } from "./protocol-activity-entries";
 import { isLaunchedTodoEntry } from "./launched-todo-entries";
 import { isRewindMarkerEntry } from "./rewind-marker-entries";
-import { formatFileEditActivitySummary, hasTranscriptFileDiff } from "./live-transcript-activity";
+import {
+  formatFileEditActivitySummary,
+  hasTranscriptFileDiff,
+  mergeCoalescedActivityDetails,
+  summarizeActivityStatus,
+  summarizeLiveActivity,
+} from "./live-transcript-activity";
 
 export type TranscriptRenderItem =
   | {
@@ -65,7 +71,7 @@ export function buildTranscriptRenderItems(params: {
   onCommentaryFallback: () => void;
   priorArtifactEntries?: readonly AppServerThreadEntry[];
 }): TranscriptRenderItem[] {
-  const entries = params.backend === "acp:antigravity"
+  const projectedEntries = params.backend === "acp:antigravity"
     ? groupAntigravityEdits(params.entries, params.alwaysVisibleEntryIds)
     : params.backend === "codex"
       ? projectCodexBrowserUseEntries(
@@ -74,6 +80,7 @@ export function buildTranscriptRenderItems(params: {
           params.alwaysVisibleEntryIds,
         )
       : params.entries;
+  const entries = coalesceLiveToolTails(projectedEntries, params.alwaysVisibleEntryIds);
   const activeTurnId =
     params.activeTurnId ??
     entries.find((entry) => entry.id === params.activeMessageId)?.turn?.id;
@@ -244,6 +251,93 @@ function groupAntigravityEdits(
     run.push(entry);
   }
   flush();
+  return changed ? result : entries;
+}
+
+const coalescedLiveToolCache = new WeakMap<
+  AppServerThreadActivityEntry,
+  {
+    live: AppServerThreadActivityEntry;
+    merged: AppServerThreadActivityEntry;
+  }
+>();
+
+function isMergeableToolActivity(
+  entry: AppServerThreadEntry | undefined,
+  alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
+): entry is AppServerThreadActivityEntry {
+  return Boolean(
+    entry
+    && entry.type === "activity"
+    && entry.turn?.id
+    && entry.details.length > 0
+    && !entry.detailsRef
+    && !entry.tone
+    && !entry.browserUse
+    && !entry.id.startsWith("live-diff-")
+    && !entry.id.startsWith("context-compaction-")
+    && !entry.id.startsWith("acp-compaction:")
+    && !entry.id.startsWith("acp-compact:")
+    && !entry.id.startsWith("acp-notice:")
+    && !entry.id.startsWith("notice:")
+    && !isStandaloneOverlayActivity(entry)
+    && !isTerminalTurnFailureActivity(entry)
+    && !isRewindMarkerEntry(entry)
+    && !isTokenUsageActivity(entry)
+    && !isImageGenerationActivity(entry)
+    && !isRichBrowserUseActivity(entry)
+    && !staysInView(entry, alwaysVisibleEntryIds),
+  );
+}
+
+/**
+ * A mid-turn `thread/read` moves completed commands into a replay activity
+ * while subsequent commands continue streaming into a trailing `live-tools-*`
+ * bucket. Fold that adjacent live tail into the preceding replay activity of
+ * the same turn so one uninterrupted tool run stays one collapsible group with
+ * a stable disclosure id.
+ */
+function coalesceLiveToolTails(
+  entries: AppServerThreadEntry[],
+  alwaysVisibleEntryIds: ReadonlySet<string> | undefined,
+): AppServerThreadEntry[] {
+  let changed = false;
+  const result: AppServerThreadEntry[] = [];
+  for (const entry of entries) {
+    const previous = result.at(-1);
+    if (
+      entry.type === "activity"
+      && entry.id.startsWith("live-tools-")
+      && isMergeableToolActivity(entry, alwaysVisibleEntryIds)
+      && isMergeableToolActivity(previous, alwaysVisibleEntryIds)
+      && !previous.id.startsWith("live-tools-")
+      && previous.turn?.id === entry.turn?.id
+    ) {
+      changed = true;
+      const cached = coalescedLiveToolCache.get(previous);
+      if (cached && cached.live === entry) {
+        result[result.length - 1] = cached.merged;
+        continue;
+      }
+      const details = mergeCoalescedActivityDetails(previous.details, entry.details);
+      const createdAt = previous.createdAt ?? entry.createdAt;
+      const merged: AppServerThreadActivityEntry =
+        details === previous.details
+          ? (createdAt !== previous.createdAt ? { ...previous, createdAt } : previous)
+          : {
+              ...previous,
+              ...(createdAt !== undefined ? { createdAt } : {}),
+              turn: entry.turn ?? previous.turn,
+              details,
+              summary: summarizeLiveActivity(details),
+              status: summarizeActivityStatus(details),
+            };
+      coalescedLiveToolCache.set(previous, { live: entry, merged });
+      result[result.length - 1] = merged;
+      continue;
+    }
+    result.push(entry);
+  }
   return changed ? result : entries;
 }
 

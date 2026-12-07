@@ -1362,3 +1362,46 @@ it("merges multi-file patch details in linear time without quadratic id scans", 
   // indexed merge reads each existing id once while building the lookup table.
   expect(idReads).toBeLessThanOrEqual(count * 3);
 });
+
+it("summarizes live shell commands as Ran N commands instead of Used N tools, matching replay", () => {
+  const cmd1 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-1",
+    command: "git status",
+    status: "completed",
+  });
+  const cmd2 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-2",
+    command: "git status",
+    status: "completed",
+  });
+  const cmd3 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-3",
+    command: "pnpm test",
+    status: "failed",
+    exitCode: 1,
+  });
+  const read1 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "read-1",
+    command: "/bin/zsh -c \"sed -n '1,40p' src/app.ts\"",
+    commandActions: [{ type: "read", path: "src/app.ts" }],
+    status: "completed",
+  });
+  const mcp1 = buildLiveToolDetails({
+    type: "mcpToolCall",
+    id: "mcp-1",
+    server: "pwragent",
+    tool: "resource_checkout_status",
+    status: "completed",
+  });
+
+  // Two identical shell commands still count both runs, never collapsing to one label or "Used 2 tools".
+  expect(summarizeLiveActivity([...cmd1, ...cmd2])).toBe("Ran 2 commands");
+  expect(summarizeLiveActivity([...cmd1, ...cmd2, ...cmd3])).toBe("Ran 3 commands");
+  expect(summarizeLiveActivity([...read1, ...cmd1, ...cmd3, ...mcp1])).toBe(
+    "Explored 1 file · Ran 2 commands · Used 1 tool",
+  );
+});

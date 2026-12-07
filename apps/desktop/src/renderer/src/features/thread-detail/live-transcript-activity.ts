@@ -998,6 +998,18 @@ export function formatFileEditActivitySummary(details: AppServerThreadActivityDe
   return details.length === count ? summary : `${summary} · ${details.length} edits`;
 }
 
+function isShellCommandDetail(detail: AppServerThreadActivityDetail): boolean {
+  return (
+    detail.kind === "command"
+    && detail.command !== undefined
+    && detail.command.source !== "tool"
+    && detail.command.subAgent === undefined
+    && detail.browserUse === undefined
+    && detail.guardianReview === undefined
+    && detail.imageGeneration === undefined
+  );
+}
+
 export function summarizeLiveActivity(details: AppServerThreadActivityDetail[]): string {
   // Worker reports summarize in the replay's words, not as tool names, so the
   // header reads the same before and after the turn is read back.
@@ -1041,30 +1053,128 @@ export function summarizeLiveActivity(details: AppServerThreadActivityDetail[]):
   const exploration = summarizeExploration(
     primaryDetails.filter((detail) => detail.kind === "read" && !detail.browserUse),
   );
-  const commandLabels = [
-    ...new Set(
-      primaryDetails
-        .filter((detail) => detail.kind !== "read" && !isBrowserBatchDetail(detail))
-        .map((detail) => commandSummaryName(detail.label))
-        .filter(Boolean)
-    ),
-  ];
+  const shellCommands: AppServerThreadActivityDetail[] = [];
+  const writeDetails: AppServerThreadActivityDetail[] = [];
+  const toolDetails: AppServerThreadActivityDetail[] = [];
+  let spawnedAgents = 0;
+  let waitedAgents = 0;
+  for (const detail of primaryDetails) {
+    if (detail.kind === "read" || isBrowserBatchDetail(detail)) {
+      continue;
+    }
+    if (detail.kind === "write") {
+      writeDetails.push(detail);
+      continue;
+    }
+    if (isShellCommandDetail(detail)) {
+      shellCommands.push(detail);
+      continue;
+    }
+    const collab = detail.command?.subAgent;
+    if (collab?.origin === "codex-native" && detail.status !== "failed") {
+      const targetCount = Math.max(collab.agents.length, 1);
+      if (collab.operation === "spawn") {
+        spawnedAgents += targetCount;
+        continue;
+      }
+      if (collab.operation === "wait") {
+        waitedAgents += targetCount;
+        continue;
+      }
+    }
+    toolDetails.push(detail);
+  }
+
   const parts: string[] = [];
+  const hasMultipleCategories =
+    Number(Boolean(exploration))
+    + Number(shellCommands.length > 0)
+    + Number(writeDetails.length > 0)
+    + Number(toolDetails.length > 0)
+    + Number(Boolean(browserSummary))
+    + Number(spawnedAgents > 0)
+    + Number(waitedAgents > 0)
+    + Number(subAgentActivityParts.length > 0) > 1;
 
   if (exploration) {
     parts.push(exploration);
   }
-  if (commandLabels.length === 1 && commandLabels[0]) {
-    parts.push(commandLabels[0]);
-  } else if (commandLabels.length > 1) {
-    parts.push(`Used ${commandLabels.length} tools`);
+  if (shellCommands.length === 1 && !hasMultipleCategories) {
+    parts.push(commandSummaryName(shellCommands[0]!.label) ?? "Ran 1 command");
+  } else if (shellCommands.length > 0) {
+    parts.push(`Ran ${shellCommands.length} command${shellCommands.length === 1 ? "" : "s"}`);
+  }
+  if (writeDetails.length > 0) {
+    const paths = new Set(writeDetails.map((detail) => detail.path).filter(Boolean));
+    let additions = 0;
+    let removals = 0;
+    for (const detail of writeDetails) {
+      additions += detail.fileDiff?.additions ?? 0;
+      removals += detail.fileDiff?.removals ?? 0;
+    }
+    parts.push(formatChangedFileSummary({
+      count: paths.size > 0 ? paths.size : writeDetails.length,
+      prefix: "Edited",
+      additions,
+      removals,
+    }));
+  }
+  if (toolDetails.length === 1 && !hasMultipleCategories) {
+    parts.push(commandSummaryName(toolDetails[0]!.label) ?? "Used 1 tool");
+  } else if (toolDetails.length > 0) {
+    parts.push(`Used ${toolDetails.length} tool${toolDetails.length === 1 ? "" : "s"}`);
   }
   if (browserSummary) {
     parts.push(browserSummary);
   }
+  if (spawnedAgents > 0) {
+    parts.push(`Spawned ${spawnedAgents} agent${spawnedAgents === 1 ? "" : "s"}`);
+  }
+  if (waitedAgents > 0) {
+    parts.push(`Waited on ${waitedAgents} agent${waitedAgents === 1 ? "" : "s"}`);
+  }
   parts.push(...subAgentActivityParts);
 
   return parts.join(" · ") || "Activity";
+}
+
+/**
+ * Merges a trailing live tool bucket's details into an immediately preceding
+ * replay tool activity without duplicating Codex `commandActions` items whose
+ * replay details carry `${itemId}-1` while live details carry bare `${itemId}`.
+ */
+export function mergeCoalescedActivityDetails(
+  replayDetails: AppServerThreadActivityDetail[],
+  liveDetails: AppServerThreadActivityDetail[],
+): AppServerThreadActivityDetail[] {
+  const replayIds = new Set(replayDetails.map((detail) => detail.id));
+  const actionStatusUpdates = new Map<string, AppServerThreadActivityDetail["status"]>();
+  const filteredLive: AppServerThreadActivityDetail[] = [];
+
+  for (const detail of liveDetails) {
+    if (replayIds.has(`${detail.id}-1`)) {
+      if (detail.status && detail.status !== "in_progress") {
+        actionStatusUpdates.set(`${detail.id}-`, detail.status);
+      }
+      continue;
+    }
+    filteredLive.push(detail);
+  }
+
+  const baseDetails = actionStatusUpdates.size === 0
+    ? replayDetails
+    : replayDetails.map((detail) => {
+        if (detail.status !== "in_progress") {
+          return detail;
+        }
+        const match = detail.id.match(/^(.+-)\d+$/);
+        const updatedStatus = match ? actionStatusUpdates.get(match[1]!) : undefined;
+        return updatedStatus ? { ...detail, status: updatedStatus } : detail;
+      });
+
+  return filteredLive.length === 0
+    ? baseDetails
+    : mergeActivityDetails(baseDetails, filteredLive);
 }
 
 export function hasTranscriptFileDiff(detail: AppServerThreadActivityDetail): boolean {

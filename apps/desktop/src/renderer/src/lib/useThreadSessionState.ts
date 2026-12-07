@@ -105,6 +105,7 @@ import {
   formatChangedFileSummary,
   getNotificationItem,
   mergeActivityDetails,
+  mergeCoalescedActivityDetails,
   mergeDetailOutputFiles,
   parseFileChangeOutput,
   readRendererSequence,
@@ -2211,11 +2212,31 @@ function hasExactReplayActivity(
     return cached;
   }
   const index = getReplayActivityIndex(entries);
-  const matched = index.activityIds.has(optimistic.id)
-    || (
-      optimistic.details.length > 0
-      && optimistic.details.every((detail) => index.byDetailId.has(detail.id))
+  let matched = false;
+  if (index.activityIds.has(optimistic.id)) {
+    const replayEntry = entries.find(
+      (entry): entry is AppServerThreadActivityEntry =>
+        entry.type === "activity" && entry.id === optimistic.id,
     );
+    const hasUnsettledTerminalUpdate = Boolean(
+      replayEntry
+      && optimistic.details.some((detail) =>
+        isTerminalActivityStatus(detail.status)
+        && replayEntry.details.some((candidate) =>
+          (candidate.id === detail.id || candidate.id === `${detail.id}-1`)
+          && candidate.status === "in_progress",
+        ),
+      ),
+    );
+    matched = !hasUnsettledTerminalUpdate;
+  } else if (
+    optimistic.details.length > 0
+    && optimistic.details.every((detail) =>
+      index.byDetailId.has(detail.id) || index.byDetailId.has(`${detail.id}-1`),
+    )
+  ) {
+    matched = true;
+  }
   matches.set(optimistic, matched);
   return matched;
 }
@@ -2245,13 +2266,17 @@ function hasMatchingReplayActivity(
     matched = true;
   } else if (optimistic.details.length > 0) {
     const firstDetail = optimistic.details[0]!;
-    const byId = index.byDetailId.get(firstDetail.id);
+    const exactById = index.byDetailId.get(firstDetail.id);
+    const expandedById = index.byDetailId.get(`${firstDetail.id}-1`);
     const byFallback = firstDetail.command?.displayCommand
       ? index.byCommand.get(firstDetail.command.displayCommand)
       : firstDetail.fileDiff?.diff
         ? index.byDiffHash.get(hashReplayKeyString(firstDetail.fileDiff.diff))
         : undefined;
-    if (byId?.some((candidate) => activityEntriesMatch(candidate, optimistic))) {
+    if (
+      exactById?.some((candidate) => activityEntriesMatch(candidate, optimistic))
+      || expandedById?.some((candidate) => activityEntriesMatch(candidate, optimistic))
+    ) {
       matched = true;
     } else if (
       byFallback?.some((candidate) => activityEntriesMatch(candidate, optimistic))
@@ -2339,7 +2364,8 @@ function pruneOptimisticEntries(
       return entry;
     }
     const details = entry.details.filter((detail) =>
-      detail.status !== "completed" || (!acknowledged?.has(detail.id) && !mergedFileDetails.has(detail))
+      !isTerminalActivityStatus(detail.status)
+      || (!hasAcknowledgedDetailId(acknowledged, detail.id) && !mergedFileDetails.has(detail))
     );
     return details.length === entry.details.length ? entry : {
       ...entry,
@@ -2456,6 +2482,21 @@ function pruneOptimisticEntries(
 
 const completedReplayToolDetailCache = new WeakMap<AppServerThreadEntry[], Map<string, Set<string>>>();
 
+function isTerminalActivityStatus(
+  status: AppServerThreadActivityDetail["status"],
+): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function hasAcknowledgedDetailId(
+  acknowledged: ReadonlySet<string> | undefined,
+  detailId: string,
+): boolean {
+  return Boolean(
+    acknowledged && (acknowledged.has(detailId) || acknowledged.has(`${detailId}-1`)),
+  );
+}
+
 function completedReplayToolDetails(entries: AppServerThreadEntry[]): Map<string, Set<string>> {
   const cached = completedReplayToolDetailCache.get(entries);
   if (cached) {
@@ -2465,7 +2506,7 @@ function completedReplayToolDetails(entries: AppServerThreadEntry[]): Map<string
   for (const entry of entries) {
     if (entry.type !== "activity" || !entry.turn?.id) continue;
     for (const detail of entry.details) {
-      if (detail.status !== "completed") continue;
+      if (!isTerminalActivityStatus(detail.status)) continue;
       const ids = byTurn.get(entry.turn.id) ?? new Set<string>();
       ids.add(detail.id);
       byTurn.set(entry.turn.id, ids);
@@ -2665,9 +2706,13 @@ function logicalTranscriptMatchKeys(
 
   if (entry.type === "activity") {
     const tokenUsage = isTokenUsageActivityEntry(entry);
+    const liveTools = entry.id.startsWith("live-tools-");
     const keys = new Set<string>();
     for (const detail of entry.details) {
       keys.add(JSON.stringify(["activity-detail-id", detail.id]));
+      if (liveTools) {
+        keys.add(JSON.stringify(["activity-detail-id", `${detail.id}-1`]));
+      }
       if (tokenUsage) {
         keys.add(JSON.stringify(["activity-detail-label", detail.label]));
       }
@@ -3059,7 +3104,10 @@ function carryForwardTranscriptEntryOrder(
     const ownersByDetailId = getSourceDetailOwners();
     let sequence: number | undefined;
     for (const detail of entry.details) {
-      const owners = ownersByDetailId.get(detail.id);
+      const parentId = detail.id.replace(/-\d+$/, "");
+      const owners =
+        ownersByDetailId.get(detail.id)
+        ?? (parentId !== detail.id ? ownersByDetailId.get(parentId) : undefined);
       if (!owners) {
         return undefined;
       }
@@ -3304,10 +3352,18 @@ function retainUnreplayedLiveToolDetails(
   readDetailOwners: DetailOwners,
 ): AppServerThreadActivityEntry | undefined {
   const details = source.details.filter((detail) => {
-    for (const owner of readDetailOwners.get(detail.id) ?? []) {
+    const expandedId = `${detail.id}-1`;
+    const candidateOwners = [
+      ...(readDetailOwners.get(detail.id) ?? []),
+      ...(readDetailOwners.get(expandedId) ?? []),
+    ];
+    for (const owner of candidateOwners) {
       if (owner.type === "activity" && owner.turn?.id === source.turn?.id
-        && owner.details.some((replayed) => replayed.id === detail.id
-          && (hasTranscriptFileDiff(detail) ? hasTranscriptFileDiff(replayed) : replayed.status === "completed"))) {
+        && owner.details.some((replayed) =>
+          (replayed.id === detail.id || replayed.id === expandedId)
+          && (hasTranscriptFileDiff(detail)
+            ? hasTranscriptFileDiff(replayed)
+            : isTerminalActivityStatus(replayed.status)))) {
         return false;
       }
     }
@@ -4580,7 +4636,9 @@ function updateActivityEntry(
   details: AppServerThreadActivityDetail[],
   turn: AppServerThreadTurnMetadata | undefined
 ): AppServerThreadActivityEntry {
-  const mergedDetails = mergeActivityDetails(entry.details, details);
+  const mergedDetails = entry.id.startsWith("live-tools-")
+    ? mergeActivityDetails(entry.details, details)
+    : mergeCoalescedActivityDetails(entry.details, details);
   return {
     ...entry,
     summary: summarizeLiveActivity(mergedDetails),
@@ -4682,7 +4740,10 @@ function upsertLiveActivityEntry(
     const entry = flushed.optimisticEntries[index];
     if (
       entry?.type === "activity"
-      && entry.details.some((detail) => incomingIds.has(detail.id))
+      && entry.details.some((detail) =>
+        incomingIds.has(detail.id)
+        || (!entry.id.startsWith("live-tools-") && incomingIds.has(detail.id.replace(/-\d+$/, ""))),
+      )
     ) {
       matchingIndex = index;
       break;
@@ -4709,21 +4770,42 @@ function upsertLiveActivityEntry(
     };
   }
 
-  // If a Guardian review already settled into the replayed transcript (for
-  // example a Guardian denial overridden after turn completion), update that
-  // entry under its original id so mergeTranscriptEntries replaces it in place.
-  // Keep this scoped to Guardian review updates so streaming tool items never
-  // scan the replayed transcript or merge into hydrated replay rows.
-  if (params.details.some((detail) => detail.guardianReview !== undefined)) {
-    const replayEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
+  // Update a hydrated replay activity in place (in O(1) via the replay index)
+  // when a Guardian review override arrives OR when an in-progress tool from
+  // this turn was already captured by a mid-turn read and now completes (for
+  // example a background command finishing after intervening commentary).
+  const responseEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
+  if (responseEntries.length > 0) {
+    const isGuardianUpdate = params.details.some((detail) => detail.guardianReview !== undefined);
+    const replayIndex = getReplayActivityIndex(responseEntries);
     let replayedMatch: AppServerThreadActivityEntry | undefined;
-    for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
-      const entry = replayEntries[index];
-      if (
-        entry?.type === "activity"
-        && entry.details.some((detail) => incomingIds.has(detail.id))
-      ) {
-        replayedMatch = entry;
+    for (const incomingDetail of params.details) {
+      const expandedId = `${incomingDetail.id}-1`;
+      const candidates =
+        replayIndex.byDetailId.get(incomingDetail.id)
+        ?? replayIndex.byDetailId.get(expandedId);
+      if (!candidates) {
+        continue;
+      }
+      for (let index = candidates.length - 1; index >= 0; index -= 1) {
+        const candidate = candidates[index]!;
+        if (isGuardianUpdate) {
+          replayedMatch = candidate;
+          break;
+        }
+        if (
+          params.turn?.id
+          && candidate.turn?.id === params.turn.id
+          && candidate.details.some((detail) =>
+            (detail.id === incomingDetail.id || detail.id === expandedId)
+            && detail.status === "in_progress",
+          )
+        ) {
+          replayedMatch = candidate;
+          break;
+        }
+      }
+      if (replayedMatch) {
         break;
       }
     }
@@ -4740,7 +4822,6 @@ function upsertLiveActivityEntry(
   }
 
   const lastOptimisticEntry = flushed.optimisticEntries[flushed.optimisticEntries.length - 1];
-  const responseEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
   // New detail joins the last live tool row only while nothing renders below
   // it and no commentary or thought of its turn was observed after it. Other
   // live activity rows, such as a compaction notice, never take tools. The

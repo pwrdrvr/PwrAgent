@@ -84,9 +84,11 @@ import {
   type ThreadUsageTokenBreakdown,
 } from "@pwragent/shared/token-usage-pricing";
 import {
+  formatCommandLabel as formatSharedCommandLabel,
   formatExplorationSummary,
   formatSearchCommandActionLabel,
   formatWebSearchLabel,
+  normalizeCommandText,
   unwrapAutomaticTokenMiserCommand,
 } from "@pwragent/shared/command-action-labels";
 import {
@@ -4192,20 +4194,7 @@ function formatByteSize(bytes: number): string {
 }
 
 function formatCommandLabel(command: string | undefined): string {
-  if (!command) {
-    return "Ran command";
-  }
-
-  const effective = unwrapAutomaticTokenMiserCommand(command) ?? command;
-  const stripped = effective
-    .replace(/^\/bin\/[a-z]+ -lc /, "")
-    .replace(/^['"]|['"]$/g, "");
-  const collapsed = stripped.replace(/\s+/g, " ").trim();
-  if (!collapsed) {
-    return "Ran command";
-  }
-
-  return collapsed.length > 72 ? `${collapsed.slice(0, 69)}...` : collapsed;
+  return formatSharedCommandLabel(command);
 }
 
 function stripShellWrapper(command: string | undefined): string | undefined {
@@ -4213,12 +4202,7 @@ function stripShellWrapper(command: string | undefined): string | undefined {
     return undefined;
   }
 
-  const effective = unwrapAutomaticTokenMiserCommand(command) ?? command;
-  const stripped = effective
-    .replace(/^\/bin\/[a-z]+ -lc /, "")
-    .replace(/^['"]|['"]$/g, "");
-  const collapsed = stripped.replace(/\s+/g, " ").trim();
-  return collapsed || undefined;
+  return normalizeCommandText(command) || undefined;
 }
 
 /**

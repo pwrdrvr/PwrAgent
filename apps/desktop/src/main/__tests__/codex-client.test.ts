@@ -6089,6 +6089,46 @@ describe("CodexAppServerClient", () => {
     },
   );
 
+  it("strips non-login -c shell wrappers on replayed commandExecution items", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.readThreadResultByThreadId.set("shell-c-replay", {
+      thread: {
+        turns: [
+          {
+            id: "turn-shell-c",
+            status: "completed",
+            startedAt: 1_763_500_100,
+            completedAt: 1_763_500_200,
+            items: [
+              {
+                id: "item-shell-c",
+                type: "commandExecution",
+                status: "completed",
+                command: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+                commandActions: [{ type: "unknown", command: "rg 'FAIL' .local/run.log" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+    try {
+      const replay = await client.readThread({ threadId: "shell-c-replay" });
+      const activity = replay.entries.find((entry) => entry.type === "activity");
+      expect(activity?.type === "activity" ? activity.details[0] : undefined).toMatchObject({
+        id: "item-shell-c-1",
+        label: "rg 'FAIL' .local/run.log",
+        command: {
+          displayCommand: "rg 'FAIL' .local/run.log",
+          rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+        },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
   it("extracts transcript messages and pagination metadata from thread/read", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
 

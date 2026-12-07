@@ -42,7 +42,13 @@ export function activityDetailsMatch(
 ): boolean {
   const index = indexDetails(candidate);
   return optimistic.every((detail) => {
-    if (index.ids.has(detail.id) || (matchLabels && index.labels.has(detail.label))) {
+    // Codex replays commandExecution items with commandActions as `${itemId}-1`,
+    // while live streaming keeps the bare `itemId`.
+    if (
+      index.ids.has(detail.id)
+      || index.ids.has(`${detail.id}-1`)
+      || (matchLabels && index.labels.has(detail.label))
+    ) {
       return true;
     }
     // Preserve the original preference: a command detail cannot fall back to
