@@ -22,11 +22,14 @@ interface Layout {
 }
 
 let layout: Layout;
+/** When set, the divider is drawn stuck at this screen top instead of in flow. */
+let stuckDividerTop: number | undefined;
 let scrollTop = 0;
 
 beforeEach(() => {
   vi.useFakeTimers();
   scrollTop = 0;
+  stuckDividerTop = undefined;
   layout = { listTop: 0, listBottom: 400, settledTop: 1_000 };
   vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
     return rectOf(this);
@@ -50,7 +53,7 @@ function rectOf(element: Element): DOMRect {
   const at = (offset: number): number => layout.listTop + layout.settledTop + offset - scrollTop;
   const row = (element as HTMLElement).dataset.settledRow;
   if (row !== undefined) return box(at(Number(row) * ROW), ROW);
-  if (element.classList.contains("divider")) return box(at(-ROW), ROW);
+  if (element.classList.contains("divider")) return box(stuckDividerTop ?? at(-ROW), ROW);
   if (element.classList.contains("project-b")) return box(at(rows * ROW), 200);
   return box(at(-ROW), 0);
 }
@@ -158,4 +161,18 @@ it("folds a section above the viewport without moving the rows on screen", () =>
   // Anchoring is handed back to the list on the next frame.
   advance(SETTLED_AUTO_FOLD_SAMPLE_MS);
   expect((document.querySelector(".list") as HTMLElement).style.overflowAnchor).toBe("");
+});
+
+it("counts rows scrolled under the stuck divider as out of view, and holds the rows below on fold", () => {
+  layout.listTop = 100;
+  render(<Harness rows={10} />);
+  // The last two Settled rows sit under the divider stuck at the list's top.
+  stuckDividerTop = 100;
+  scrollTop = 1_000 + 8 * ROW + ROW;
+  const projectB = document.querySelector(".project-b")!;
+  const before = projectB.getBoundingClientRect().top;
+  expect(before).toBe(120);
+  advance(SETTLED_AUTO_FOLD_MS + SETTLED_AUTO_FOLD_SAMPLE_MS);
+  expect(folded()).toBe(true);
+  expect(projectB.getBoundingClientRect().top).toBe(before);
 });

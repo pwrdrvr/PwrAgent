@@ -86,7 +86,9 @@ export function useSettledAutoFold(params: {
       for (const key of step.fold) {
         const section = sections.get(key)!;
         const bottom = (section.last ?? section.divider).getBoundingClientRect().bottom;
-        const anchor = bottom <= listRect.top ? unstuckSiblingAfter(section.divider.closest(".directory-row")) : null;
+        const anchor = bottom <= visibleTop(section, listRect)
+          ? unstuckSiblingAfter(section.divider.closest(".directory-row"))
+          : null;
         if (anchor) {
           list.style.overflowAnchor = "none";
           pending.current.push({ key, anchor, top: anchor.getBoundingClientRect().top, at: now });
@@ -148,11 +150,20 @@ function unstuckSiblingAfter(row: Element | null): HTMLElement | null {
   return null;
 }
 
+/**
+ * Where the section's rows can first be seen. Every row lies below the
+ * divider, so one stuck at the top (under the project header) hides the rows
+ * scrolled beneath it, and one stuck at the bottom means none is in view.
+ */
+function visibleTop(section: SettledSectionElements, listRect: DOMRect): number {
+  return Math.max(listRect.top, section.divider.getBoundingClientRect().bottom);
+}
+
 function sectionInView(section: SettledSectionElements, listRect: DOMRect): boolean {
   if (!section.first) return false;
   const top = section.first.getBoundingClientRect().top;
   const bottom = (section.last ?? section.first).getBoundingClientRect().bottom;
-  return bottom > listRect.top && top < listRect.bottom;
+  return bottom > visibleTop(section, listRect) && top < listRect.bottom;
 }
 
 /** Focus on the divider or on anything drawn after it in the section. */
