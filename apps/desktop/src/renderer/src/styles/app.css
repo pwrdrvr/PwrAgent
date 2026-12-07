@@ -56674,9 +56674,11 @@ button.composer__subthread-source-parent:hover {
 }
 
 /* A section heading lines up with the rows' 8px inset rather than the
-   pickers' 10px. */
+   pickers' 10px. It can carry a skill profile's name, which can be one long
+   token, so it breaks rather than widening the menu past its cap. */
 .composer-dropdown__menu--dense .composer-thread-options__section {
   padding: 6px 8px 2px;
+  overflow-wrap: anywhere;
 }
 
 /* Opens downward from a trigger near the top of the window; the component
@@ -56823,13 +56825,21 @@ button.composer__subthread-source-parent:hover {
   line-height: 16px;
 }
 
-/* Rows stack with no gap, so the shared 2px-outside ring would paint over the
-   rows above and below the focused one. Draw it inside the row instead. The
+/* Rows stack with no gap in every composer menu, dense or not, so the shared
+   2px-outside ring would paint over the rows above and below the focused one.
+   Draw it inside the row instead, as the branch and project pickers do. The
    shared rule rings plain `:focus` too (a clicked row, or the row the menu
    focuses on open), so both states need the inset. */
-.composer-dropdown__menu--dense .composer-dropdown__option:focus,
-.composer-dropdown__menu--dense .composer-dropdown__option:focus-visible {
+.composer-dropdown__menu .composer-dropdown__option:focus,
+.composer-dropdown__menu .composer-dropdown__option:focus-visible {
   outline-offset: -2px;
+}
+
+/* Environment and command names come from the operator's configuration and
+   can be one long token. Unwrapped, it ran under a command's ▶, pushed a
+   switch out of its row, and scrolled the menu sideways. Break it instead. */
+.composer-dropdown__menu--dense .composer-dropdown__option {
+  overflow-wrap: anywhere;
 }
 
 .composer-dropdown__menu--dense .composer-dropdown__separator {
@@ -56842,6 +56852,9 @@ button.composer__subthread-source-parent:hover {
 }
 
 .composer-thread-options__label {
+  /* Shrinks beside the switch, so a long label wraps instead of pushing the
+     switch past the row's edge. */
+  min-width: 0;
   font-weight: 400;
 }
 

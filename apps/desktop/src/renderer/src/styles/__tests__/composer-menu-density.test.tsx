@@ -180,3 +180,58 @@ describe("branch picker list", () => {
     list.remove();
   });
 });
+
+// The rule: a name from the operator's configuration never widens an action
+// menu past its cap. Environment and command names, and a skill profile's
+// name in a section heading, can be one long token. The local Chromium
+// menu-layout search found three ways one escaped: a command name ran under
+// its ▶ and scrolled the menu sideways, a ⋮ switch's label pushed the switch
+// past the row's edge, and a section heading widened the menu. jsdom does no
+// layout, so these read the declarations that make the text wrap instead.
+describe("long names in action menus", () => {
+  const LONG = `pwrtrader-${"x".repeat(80)}`;
+  const wrapCss = cssWithOnlyProperties(
+    readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../app.css"), "utf8"),
+    ["overflow-wrap", "min-width"],
+  );
+
+  beforeEach(() => {
+    const style = document.createElement("style");
+    style.dataset.menuDensityTest = "";
+    style.textContent = wrapCss;
+    document.head.append(style);
+  });
+
+  it("breaks a long command name in the Run split instead of running under its ▶", () => {
+    render(
+      <ComposerRunSplit
+        commands={[{ id: "long", name: LONG }]}
+        environmentId="trader"
+        environments={[{ id: "trader", name: "PwrTrader" }]}
+        selectedCommandId="long"
+        onRun={vi.fn()}
+        onSelectCommand={vi.fn()}
+        onSelectEnvironment={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Environment: PwrTrader" }));
+    const menu = screen.getByRole("menu", { name: "Environment and commands" });
+    const command = [...menu.querySelectorAll<HTMLElement>(".composer-dropdown__option")].find((row) => row.textContent?.includes(LONG));
+    expect(command).toBeDefined();
+    expect(getComputedStyle(command!).overflowWrap).toBe("anywhere");
+    for (const heading of menu.querySelectorAll<HTMLElement>(".composer-thread-options__section")) {
+      expect(getComputedStyle(heading).overflowWrap).toBe("anywhere");
+    }
+  });
+
+  it("lets a ⋮ switch's label shrink beside its switch", () => {
+    const menu = document.createElement("div");
+    menu.className = THREAD_OPTIONS_MENU;
+    menu.innerHTML = `<button class="composer-dropdown__option composer-thread-options__option"><span class="composer-thread-options__label">${LONG}</span><span class="composer-thread-options__toggle"></span></button>`;
+    document.body.append(menu);
+    const label = menu.querySelector<HTMLElement>(".composer-thread-options__label")!;
+    expect(getComputedStyle(label).minWidth).toBe("0px");
+    expect(getComputedStyle(label.parentElement!).overflowWrap).toBe("anywhere");
+    menu.remove();
+  });
+});
