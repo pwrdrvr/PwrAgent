@@ -88,7 +88,7 @@ test("plays an owner-only clip across a remote viewer connection", async () => {
     const remoteWindow = electronApp.waitForEvent("window");
     await window.getByRole("button", { name: "Browse remote threads" }).click();
     const remote = await remoteWindow;
-    await remote.locator(".thread-row__title", { hasText: title }).first().click();
+    await remote.getByRole("button", { name: `${title}, pinned`, exact: true }).click();
     const transcript = remote.getByRole("region", { name: "Transcript" });
     await expect(transcript.getByText("Playback unavailable · File ID file-remote")).toBeVisible();
     expect(readPaths).toEqual([]);
