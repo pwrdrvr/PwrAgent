@@ -345,8 +345,8 @@ importers:
         specifier: 0.1.9
         version: 0.1.9
       '@pwrdrvr/codex-app-server-protocol':
-        specifier: 0.164.0
-        version: 0.164.0
+        specifier: 0.174.0
+        version: 0.174.0
       '@pwrdrvr/codex-discovery':
         specifier: ^0.4.0
         version: 0.4.0
@@ -597,8 +597,8 @@ importers:
         specifier: ^1.30.0
         version: 1.32.2(supports-color@7.2.0)(zod@4.6.7)
       '@pwrdrvr/codex-app-server-protocol':
-        specifier: 0.164.0
-        version: 0.164.0
+        specifier: 0.174.0
+        version: 0.174.0
       '@types/node':
         specifier: ^24.12.4
         version: 24.19.2
@@ -736,8 +736,8 @@ importers:
         specifier: 0.1.9
         version: 0.1.9
       '@pwrdrvr/codex-app-server-protocol':
-        specifier: 0.164.0
-        version: 0.164.0
+        specifier: 0.174.0
+        version: 0.174.0
       '@shutterstock/p-map-iterable':
         specifier: ^1.2.0
         version: 1.2.0(aggregate-error@3.1.0)
@@ -1975,8 +1975,8 @@ packages:
     resolution: {integrity: sha512-WmURXzmmNEY8lmnNZunNQj/Bnn3yjzS6Rc0gzlDU7sBHMd0kvtskXE9BCMcR+E7sVJ53V/gwjfksRUli0xUgdA==}
     engines: {node: '>=20'}
 
-  '@pwrdrvr/codex-app-server-protocol@0.164.0':
-    resolution: {integrity: sha512-5N21R7AtmB5xsJjqDuKN9vt5uYCc3nWXV/Mn4k7DqJ/xpQ5dj0LB6PKKKExaXB+wRb3faXiBCZfsFAWth4hg6g==}
+  '@pwrdrvr/codex-app-server-protocol@0.174.0':
+    resolution: {integrity: sha512-6ROOiaeZ23aSm9/9Np/4GQILFD9o+XUfon9NHAMkAho6tIAtPehS8vPeBl7hfXrOVEQrEmv9154yjM2UVIvjbg==}
     engines: {node: '>=20'}
 
   '@pwrdrvr/codex-discovery@0.4.0':
@@ -7323,7 +7323,7 @@ snapshots:
 
   '@pwrdrvr/codex-app-server-protocol@0.144.0': {}
 
-  '@pwrdrvr/codex-app-server-protocol@0.164.0': {}
+  '@pwrdrvr/codex-app-server-protocol@0.174.0': {}
 
   '@pwrdrvr/codex-discovery@0.4.0':
     dependencies:
