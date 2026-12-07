@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
-import { Profiler } from "react";
+import { Profiler, useEffect } from "react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -11,6 +11,11 @@ import type {
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import type { FactoryProjectsBatchRequest, FactoryProjectsBatchResult } from "@pwragent/shared/factory-proof";
 import { FactoryWindow } from "../FactoryWindow";
+
+vi.mock("react", async (importOriginal) => {
+  const react = await importOriginal<typeof import("react")>();
+  return { ...react, useEffect: vi.fn(react.useEffect) };
+});
 
 function makePolicy(): FactoryPolicy {
   return {
@@ -98,13 +103,14 @@ function mockEmptyFleet(
       return makeSnapshot(cmd.projectKey, `pwrdrvr/${pathBasename(cmd.projectKey)}`);
     },
   });
-  return () => {
+  function expectOneCallPerProject() {
     expect(readFactoryProjectsBatch).toHaveBeenCalledTimes(1);
     expect(callsByProject.size).toBe(projectCount);
     for (const project of projects) {
       expect(callsByProject.get(project.key), project.key).toHaveLength(1);
     }
-  };
+  }
+  return { callsByProject, expectOneCallPerProject };
 }
 
 afterEach(() => {
@@ -117,37 +123,51 @@ afterEach(() => {
 describe("FactoryWindow Autopilot cold-open fanout scaling", () => {
   it.each([8, 16, 32])("issues exactly 1 Autopilot IPC per empty repository at N=%i even when fleet batch settles mid-snapshot sweep", async (projectCount) => {
     const snapshots = Promise.withResolvers<void>();
-    const expectOneCallPerProject = mockEmptyFleet(projectCount, () => snapshots.promise, async () => {});
+    const { expectOneCallPerProject } = mockEmptyFleet(projectCount, () => snapshots.promise, async () => {});
     await act(async () => { render(<FactoryWindow />); });
     await act(async () => { snapshots.resolve(); });
     expectOneCallPerProject();
   });
 
   it("reuses a snapshot that settles between the fleet commit and its inventory effect", async () => {
-    // Repo1 frees a worker for Repo2. The batch lands, then Repo2 and Repo0 finish.
-    const scheduler = fc.schedulerFor([3, 1, 4, 2]);
-    const inventoryCommit = Promise.withResolvers<void>();
-    let batchReturned = false;
-    const expectOneCallPerProject = mockEmptyFleet(
-      3,
-      (key) => scheduler.schedule(Promise.resolve(), key),
-      async () => {
-        await scheduler.schedule(Promise.resolve(), "fleet batch");
-        batchReturned = true;
-      },
-    );
-    const tree = () => (
-      <Profiler id="factory" onRender={() => { if (batchReturned) inventoryCommit.resolve(); }}>
-        <FactoryWindow />
-      </Profiler>
-    );
-    const view = await act(async () => render(tree()));
-    // Let React commit outside act so the snapshot IPCs can settle before passive effects.
-    const replies = scheduler.waitNext(2)
-      .then(() => inventoryCommit.promise)
-      .then(() => scheduler.waitNext(2));
-    await waitFor(() => replies);
-    await act(async () => { view.rerender(tree()); });
+    // Registration order is the fleet batch, the first two workers, then Repo2.
+    const replies = fc.schedulerFor([1, 2, 3, 4]);
+    const nextSnapshotStarted = Promise.withResolvers<void>();
+    const { callsByProject, expectOneCallPerProject } = mockEmptyFleet(4, (key) => {
+      if (pathBasename(key) === "Repo2") nextSnapshotStarted.resolve();
+      return replies.schedule(Promise.resolve(), key);
+    }, () => replies.schedule(Promise.resolve(), "fleet batch"));
+    const onRender = vi.fn();
+    await act(async () => {
+      render(<Profiler id="factory" onRender={onRender}><FactoryWindow /></Profiler>);
+    });
+
+    // Commit the fleet batch, keeping its passive effects under the test's control.
+    const { useEffect: useOriginalEffect } = await vi.importActual<typeof import("react")>("react");
+    const pendingEffects: Array<() => void> = [];
+    await vi.mocked(useEffect).withImplementation(function useDeferredEffect(setup, deps) {
+      useOriginalEffect(() => {
+        let cleanupEffect: ReturnType<typeof setup>;
+        pendingEffects.push(() => { cleanupEffect = setup(); });
+        return () => { cleanupEffect?.(); };
+      }, deps);
+    }, async () => {
+      await act(async () => { await replies.waitNext(1); });
+    });
+    expect(pendingEffects.length).toBeGreaterThan(0);
+    onRender.mockClear();
+
+    await act(async () => {
+      await replies.waitNext(1);
+      // Repo2 can start only after the worker has stored Repo0's completed reply.
+      // Run the inventory decision inside this act, before the snapshot render.
+      await nextSnapshotStarted.promise;
+      expect(onRender).not.toHaveBeenCalled();
+      for (const run of pendingEffects) run();
+      await replies.waitIdle();
+    });
+    // The inventory effect claimed the still-queued fourth repo.
+    expect(callsByProject.get("directory:/repos/Repo3")).toEqual(["sync_inventory"]);
     expectOneCallPerProject();
   });
 
