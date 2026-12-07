@@ -521,6 +521,7 @@ export function EvacuateDialog(props: {
           <div className="evacuate-dialog__continue">
             <Select
               aria-labelledby="evacuate-continue-label"
+              className="thread-handoff-dialog__select"
               options={backendOptions}
               value={effectiveBackend}
               onChange={(value) => {
@@ -530,13 +531,13 @@ export function EvacuateDialog(props: {
               }}
             />
             {effectiveBackend !== "same" && models.length ? (
-              <Select aria-label="Model" options={modelOptions} value={effectiveModel} onChange={(value) => {
+              <Select aria-label="Model" className="thread-handoff-dialog__select" options={modelOptions} value={effectiveModel} onChange={(value) => {
                 setModel(value);
                 setEffort("same");
               }} />
             ) : null}
             {effectiveBackend !== "same" && efforts.length ? (
-              <Select aria-label="Reasoning effort" options={effortOptions} value={effectiveEffort} onChange={setEffort} />
+              <Select aria-label="Reasoning effort" className="thread-handoff-dialog__select" options={effortOptions} value={effectiveEffort} onChange={setEffort} />
             ) : null}
           </div>
         </div>
