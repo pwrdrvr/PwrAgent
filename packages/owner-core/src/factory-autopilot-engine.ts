@@ -2376,16 +2376,19 @@ function evaluateReadyTransitions(
   }
 
   if (run.stage === "land") {
-    if (run.prFilesIncomplete || run.prFilesHeadOid !== head) return;
-    const pendingCommentCount = run.review.pendingComments?.length ?? 0;
+    if (run.queuedInMergeQueue) return;
     if (!checksPassed || !verifierDone) {
       run.stage = "verify";
       run.status = "waiting";
       run.activeRole = undefined;
       run.blockerKind = undefined;
       run.blockerReason = undefined;
+      run.activeSummary = checksPending
+        ? "Checks in progress"
+        : verifierDone ? "Waiting for checks at current head" : "Waiting for verification";
       return;
     }
+    const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     const reviewSatisfied = (run.review.maxRounds === 0 || (run.review.settled && run.review.lastReviewedHeadOid === head))
       && run.review.openBlockers === 0
       && pendingCommentCount === 0;
@@ -2395,8 +2398,11 @@ function evaluateReadyTransitions(
       run.activeRole = undefined;
       run.blockerKind = undefined;
       run.blockerReason = undefined;
+      run.activeSummary = "Waiting for review";
       return;
     }
+    // File evidence gates seat evaluation and enqueue, even after verification and review pass.
+    if (run.prFilesIncomplete || run.prFilesHeadOid !== head) return;
     const seats = run.seats?.commitOid === head
       ? run.seats
       : evaluateSeats({

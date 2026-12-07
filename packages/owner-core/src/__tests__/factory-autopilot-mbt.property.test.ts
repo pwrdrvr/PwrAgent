@@ -507,11 +507,15 @@ function replay(scenario: Scenario) {
 
     assertInvariants(engine, policy, stepLabel, spentToday, effects, previousById);
   }
+
+  return activeRunId ? engine.readRun(PROJECT_KEY, activeRunId) : undefined;
 }
 
 describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
   it("preserves all run-engine invariants across arbitrary interleaved lifecycle sequences", () => {
-    fc.assert(fc.property(scenarioArb, replay), {
+    fc.assert(fc.property(scenarioArb, (scenario) => {
+      replay(scenario);
+    }), {
       numRuns: Number(process.env.MBT_RUNS ?? 20),
     });
   });
@@ -616,6 +620,59 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
         { kind: "pr_observed", headIdx: 0, checksState: "passed", draft: true, lifecycle: "open" },
       ],
     });
+  });
+
+  // A GitHub queue entry can put an unreviewed head in Land. Losing that entry
+  // restores the normal gates even when the PR file list has not arrived.
+  it("pinned: dequeue with passing checks returns an unreviewed head to Review", () => {
+    const run = replay({
+      mode: "off",
+      requireVerifyCmd: false,
+      ops: [
+        { kind: "attach_or_sync_pr", prNumber: 101, headIdx: 1, checksState: "passed", draft: false, lifecycle: "open", queued: true },
+        { kind: "pr_observed", headIdx: 1, checksState: "passed", draft: false, lifecycle: "open", queued: false },
+      ],
+    });
+    expect(run).toMatchObject({ stage: "review", queuedInMergeQueue: false, review: { settled: false } });
+  });
+
+  it("pinned: dequeue with pending checks returns the head to Verify", () => {
+    const run = replay({
+      mode: "off",
+      requireVerifyCmd: false,
+      ops: [
+        { kind: "attach_or_sync_pr", prNumber: 101, headIdx: 1, checksState: "passed", draft: false, lifecycle: "open", queued: true },
+        { kind: "pr_observed", headIdx: 1, checksState: "pending", draft: false, lifecycle: "open", queued: false },
+      ],
+    });
+    expect(run).toMatchObject({ stage: "verify", queuedInMergeQueue: false });
+  });
+
+  it("pinned: resume after dequeue returns an unreviewed head to Review", () => {
+    const run = replay({
+      mode: "off",
+      requireVerifyCmd: false,
+      ops: [
+        { kind: "attach_or_sync_pr", prNumber: 101, headIdx: 1, checksState: "passed", draft: false, lifecycle: "open", queued: true },
+        { kind: "pause" },
+        { kind: "pr_observed", headIdx: 1, checksState: "passed", draft: false, lifecycle: "open", queued: false },
+        { kind: "resume" },
+      ],
+    });
+    expect(run).toMatchObject({ stage: "review", queuedInMergeQueue: false, review: { settled: false } });
+  });
+
+  // Risk evidence arriving while GitHub still owns the queue entry must keep the run in Land.
+  it("pinned: risk assessment preserves Land while the head is still queued", () => {
+    const run = replay({
+      mode: "off",
+      requireVerifyCmd: false,
+      ops: [
+        { kind: "attach_or_sync_pr", prNumber: 101, headIdx: 1, checksState: "passed", draft: false, lifecycle: "open", queued: true },
+        { kind: "risk_assessed", headIdx: 1, band: "low", jevMissing: false },
+      ],
+    });
+    expect(run).toMatchObject({ stage: "land", queuedInMergeQueue: true, review: { settled: false } });
   });
 
   it("pinned (seed 2007813340): late triage_completed cannot rewind a merged or reverted run", () => {
