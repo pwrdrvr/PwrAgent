@@ -1555,9 +1555,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           const requested = codexHooksRequested();
           if (requested !== lastCodexHooksRequested) {
             lastCodexHooksRequested = requested;
-            if (!resolveTokenMiserBoundedCommands() && !resolveTokenMiserEnabledFn()) {
-              void tokenMiserHookBridge?.close().catch(() => undefined);
-            }
+            // New captures consult the live settings. Keep the owner bridge
+            // available for PostToolUse and reducer acknowledgments from
+            // commands already running on a draining generation.
             ports.codexRuntimeRestartPending = true;
             void ports.requestCodexRuntimeSwitch().catch((error) => {
               backendRegistryLog.warn("Could not apply the Codex Token Miser setting", {

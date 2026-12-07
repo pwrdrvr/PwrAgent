@@ -860,7 +860,8 @@ describe("Composer", () => {
     const reply = screen.getByLabelText("Reply");
     fireEvent.change(reply, { target: { value: "Run the fixture suite." } });
     fireEvent.submit(reply.closest("form")!);
-    await screen.findByRole("group", { name: "Token Miser hook approval" });
+    const firstCard = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(firstCard.closest(".composer__band")).toBeInTheDocument();
     view.rerender(composer("unrelated-thread"));
     await waitFor(() => expect(screen.queryByRole("group", { name: "Token Miser hook approval" })).not.toBeInTheDocument());
     view.rerender(composer(thread.id));
@@ -12445,7 +12446,7 @@ describe("Composer", () => {
     expect(chip).toBeDisabled();
   });
 
-  it("runs a review on a picked reviewer without touching the thread's settings", async () => {
+  it.each([false, true])("runs a review on a picked reviewer without changing thread settings (held: %s)", async (held) => {
     const startReview = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "thread-1",
@@ -12484,7 +12485,7 @@ describe("Composer", () => {
       };
     };
 
-    render(
+    const composer = (id: string) => (
       <Composer
         backends={[
           reviewerBackend("codex", "gpt-5.6-sol"),
@@ -12496,11 +12497,15 @@ describe("Composer", () => {
           recordModelSettingsRecent,
           setThreadModelSettings,
           startReview,
+          ...(held ? {
+            readCodexTokenMiserHookConsent: async () => ({ id: "reviewer-consent", status: "needsApproval" as const, hooks: [] }),
+            decideCodexTokenMiserHookConsent: async () => null,
+          } : {}),
         }}
         disabled={false}
         skills={[]}
         thread={{
-          id: "thread-1",
+          id,
           title: "Reviewer override",
           titleSource: "explicit",
           source: "codex",
@@ -12508,8 +12513,11 @@ describe("Composer", () => {
           linkedDirectories: [],
           inbox: { inInbox: false },
         }}
+        tokenMiserCaptureEnabled={held}
+        tokenMiserDefaultEnabled={held}
       />
     );
+    const window = render(composer("thread-1"));
 
     fireEvent.change(screen.getByLabelText("Reply"), {
       target: { value: "/review" },
@@ -12540,6 +12548,15 @@ describe("Composer", () => {
         within(reviewTarget).getByRole("button", { name: "Start review" })
       );
     });
+    if (held) {
+      await screen.findByRole("group", { name: "Token Miser hook approval" });
+      window.rerender(composer("other-thread"));
+      window.rerender(composer("thread-1"));
+      const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+      expect(startReview).not.toHaveBeenCalled();
+      fireEvent.click(within(card).getByRole("button", { name: "Approve and send" }));
+      await waitFor(() => expect(startReview).toHaveBeenCalledOnce());
+    }
 
     expect(startReview).toHaveBeenCalledWith(
       expect.objectContaining({

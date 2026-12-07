@@ -36,12 +36,15 @@ export async function approveTokenMiserHooks(
   client: BackendClient,
   shown: CodexHookMetadataSummary[],
   isStillEnabled: () => boolean,
+  inventoryFingerprint = tokenMiserConsentFingerprint(shown),
 ): Promise<Inventory> {
   const current = await readTokenMiserHookInventory(client);
   if (current.kind !== "ready" || !client.batchWriteConfig) return current;
   const pending = tokenMiserHooksNeedingConsent(current.hooks);
+  const displayed = new Set(shown.map((hook) => hook.key));
   if (!isStillEnabled() || !pending.length
-      || tokenMiserConsentFingerprint(pending) !== tokenMiserConsentFingerprint(shown)) {
+      || tokenMiserConsentFingerprint(current.hooks) !== inventoryFingerprint
+      || pending.some((hook) => !displayed.has(hook.key))) {
     return current;
   }
   await client.batchWriteConfig({

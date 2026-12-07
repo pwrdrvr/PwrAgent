@@ -13,6 +13,9 @@ import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
+import { disposeAppState, initializeAppState } from "../state/app-state";
+import { disposeDesktopConfigStore, initializeDesktopConfigStore } from "../settings/config-store/desktop-config-store-singleton";
+import { disposeDesktopSettingsService, initializeDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import {
   AutomaticCommandTokenMiser,
 } from "../token-miser/automatic-command-reducer";
@@ -74,7 +77,9 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
     vi.restoreAllMocks();
   });
 
-  it.skipIf(process.platform === "win32")("requires a current explicit decision before writing Codex hook trust", async () => {
+  it.skipIf(process.platform === "win32").each([
+    "current trust", "rollover", "external approval", "overlapping decisions", "recent approval",
+  ])("enforces Codex hook consent for %s", async (scenario) => {
     const service = new TokenMiserService({
       store: tokenMiserStore,
       isEnabled: () => false,
@@ -83,10 +88,12 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
     });
     hookBridge = new TokenMiserHookBridge({ stateDir: path.join(directory, "tm-state"), service });
     let revision = 1;
+    let hooksAvailable = true;
+    let approvalGate: Promise<void> | undefined;
     const saved = new Map();
     const listHooks = vi.fn(async (): Promise<ListCodexHooksResponse> => ({
       supported: true,
-      data: [{
+      data: hooksAvailable ? [{
         cwd: directory, warnings: [], errors: [],
         hooks: CODEX_TOKEN_MISER_HOOKS.map((declaration) => {
           const currentHash = `${declaration.eventName}-opaque-${revision}`;
@@ -97,14 +104,16 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
             currentHash, trustStatus: saved.get(declaration.key) === currentHash ? "trusted" : "untrusted",
           };
         }),
-      }],
+      }] : [],
     }));
     const batchWriteConfig = vi.fn(async (params: Parameters<NonNullable<BackendClient["batchWriteConfig"]>>[0]) => {
+      await approvalGate;
       for (const [key, state] of Object.entries(params.edits[0]!.value as Record<string, { trusted_hash: string }>)) {
         saved.set(key, state.trusted_hash);
       }
       return { status: "ok", version: "sha256:next", filePath: "/tmp/config.toml" };
     });
+    const promotion = Promise.withResolvers<void>();
     const codexClient = {
       close: async () => {},
       getInitializeResult: async () => ({ methods: [] }),
@@ -113,6 +122,11 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
       onRequest: () => () => {},
       listHooks,
       batchWriteConfig,
+      rolloverAppServer: async () => {
+        await promotion.promise;
+        hooksAvailable = true;
+        return { kind: "promoted", generation: 2 };
+      },
     } as unknown as BackendClient;
     registry = createDesktopBackendRegistry({
       codexClient, overlayStore, tokenMiserStore,
@@ -124,6 +138,52 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
     await Promise.all([registry.prepareTokenMiserRuntimeAtStartup(), registry.prepareTokenMiserRuntimeAtStartup()]);
     expect(listHooks).toHaveBeenCalledTimes(1);
     expect(batchWriteConfig).not.toHaveBeenCalled();
+    if (scenario === "rollover") {
+      hooksAvailable = false;
+      const supervisor = registryModules(registry).codexRuntimeSupervisor;
+      supervisor.setRuntimeRestartPending(true);
+      await supervisor.requestCodexRuntimeSwitch();
+      const duringRollover = Promise.all([
+        registry.readCodexTokenMiserHookConsent({ includeSettled: true }),
+        registry.readCodexTokenMiserHookConsent(),
+      ]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      promotion.resolve();
+      expect(await duringRollover).toMatchObject([{ status: "needsApproval" }, { status: "needsApproval" }]);
+      return;
+    }
+
+    if (scenario === "overlapping decisions" || scenario === "recent approval") {
+      const overlapping = await registry.readCodexTokenMiserHookConsent();
+      const write = Promise.withResolvers<void>();
+      approvalGate = write.promise;
+      const approve = registry.decideCodexTokenMiserHookConsent(overlapping!.id, "approve");
+      await vi.waitFor(() => expect(batchWriteConfig).toHaveBeenCalledOnce());
+      if (scenario === "recent approval") {
+        write.resolve();
+        await approve;
+        expect((await registry.readCodexTokenMiserHookConsent({ includeSettled: true }))?.status).toBe("approved");
+      }
+      const decline = registry.decideCodexTokenMiserHookConsent(overlapping!.id, "continue");
+      write.resolve();
+      await expect(Promise.all([approve, decline])).resolves.toEqual([null, null]);
+      expect((await registry.readCodexTokenMiserHookConsent({ includeSettled: true }))?.status).toBe("declined");
+      return;
+    }
+
+    if (scenario === "external approval") {
+      const shown = await registry.readCodexTokenMiserHookConsent();
+      await registry.decideCodexTokenMiserHookConsent(shown!.id, "continue");
+      // Another profile trusts the current declaration in the shared Codex home.
+      for (const hook of CODEX_TOKEN_MISER_HOOKS) saved.set(hook.key, `${hook.eventName}-opaque-${revision}`);
+      expect((await registry.readCodexTokenMiserHookConsent({ includeSettled: true }))?.status).toBe("declined");
+      const optIn = await registry.readCodexTokenMiserHookConsent({ revealDeclined: true, includeSettled: true });
+      expect(optIn?.status).toBe("needsApproval");
+      expect(await registry.decideCodexTokenMiserHookConsent(optIn!.id, "approve")).toBeNull();
+      expect((await registry.readCodexTokenMiserHookConsent({ includeSettled: true }))?.status).toBe("approved");
+      expect(batchWriteConfig).not.toHaveBeenCalled();
+      return;
+    }
     const shown = await registry.readCodexTokenMiserHookConsent();
     expect(shown).toMatchObject({ status: "needsApproval" });
 
@@ -150,6 +210,60 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
     expect((await registry.readCodexTokenMiserHookConsent({ includeSettled: true }))?.status).toBe("declined");
     expect((await registry.readCodexTokenMiserHookConsent({ revealDeclined: true }))?.status).toBe("needsApproval");
     expect(batchWriteConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it.skipIf(process.platform === "win32")("lets a capture finish through PostToolUse after the setting turns off", async () => {
+    vi.stubEnv("PWRAGENT_HOME", path.join(directory, "profile-root"));
+    try {
+      const profile = initializeAppState();
+      const configStore = initializeDesktopConfigStore();
+      initializeDesktopSettingsService();
+      await configStore.write({ experimental: { tokenMiserBoundedCommands: true, tokenMiserDefaultEnabled: true } }, ["experimental"]);
+      registry = createDesktopBackendRegistry({ overlayStore: profile.overlayStore, configStore, mcpConnectionService: null });
+      const owner = registry as unknown as {
+        tokenMiserHookBridge: TokenMiserHookBridge;
+        automaticCommandTokenMiser: AutomaticCommandTokenMiser;
+        tokenMiserStore: Pick<TokenMiserStore, "listMetadata">;
+      };
+      const supervisor = registryModules(registry).codexRuntimeSupervisor;
+      const switchRuntime = vi.spyOn(supervisor, "requestCodexRuntimeSwitch").mockResolvedValue();
+      const descriptor = await owner.tokenMiserHookBridge.start();
+      const invokeHook = async (url: string, event: string, toolUseId: string, command: string, output?: string) => {
+        const response = await fetch(new URL(url, descriptor.url), {
+          method: "POST",
+          headers: { Authorization: `Bearer ${descriptor.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            hook_event_name: event, session_id: "draining-thread", turn_id: "draining-turn",
+            tool_name: "Bash", tool_use_id: toolUseId, tool_input: { command }, tool_response: output,
+          }),
+        });
+        expect(response.status).toBe(200);
+        return await response.json() as { hookOutput: { hookSpecificOutput: { updatedInput: { command: string } } } | null };
+      };
+      const command = "node -e 'console.log(\"fixture output\\n\".repeat(20000))'";
+      const before = await invokeHook("/v1/codex/pre-tool-use", "PreToolUse", "active", command);
+      const wrapped = before.hookOutput?.hookSpecificOutput.updatedInput.command;
+      expect(wrapped).toBeTruthy();
+      expect(owner.automaticCommandTokenMiser.activeSlotCount).toBe(1);
+      await configStore.write({ experimental: { tokenMiserBoundedCommands: false } }, ["experimental"]);
+      expect(switchRuntime).toHaveBeenCalledOnce();
+      const after = await invokeHook("/v1/codex/pre-tool-use", "PreToolUse", "new", command);
+      expect(after.hookOutput).toBeNull();
+      const result = await runShellAsync(wrapped!);
+      expect(result.stdout).toContain("Output reference: o1");
+      await invokeHook("/v1/codex/post-tool-use", "PostToolUse", "active", wrapped!, result.stdout);
+      expect(owner.automaticCommandTokenMiser.activeSlotCount).toBe(0);
+      expect(await owner.tokenMiserStore.listMetadata("draining-thread")).toHaveLength(1);
+    } finally {
+      try {
+        await registry?.close();
+      } finally {
+        disposeDesktopSettingsService();
+        disposeDesktopConfigStore();
+        disposeAppState();
+        vi.unstubAllEnvs();
+      }
+    }
   });
 
   it.skipIf(process.platform === "win32")(

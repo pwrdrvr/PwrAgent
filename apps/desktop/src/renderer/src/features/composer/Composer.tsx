@@ -7905,8 +7905,39 @@ function useComposerController(props: ComposerProps) {
     }
 
     setSendError(undefined);
+    // Claude Code reviews its own thread, so it names no reviewer.
+    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
+    const reviewerResolved = Boolean(reviewCommand.reviewer || options?.tokenMiserDecisionMade);
+    const pickedReviewer = claudeCodeReview
+      ? undefined
+      : reviewerResolved ? reviewCommand.reviewer : reviewConfig?.reviewer;
+    // A thread whose provider cannot review sends the row's default reviewer;
+    // omitting it would ask the thread's own provider to review.
+    const submittedReviewer =
+      pickedReviewer
+      ?? (!reviewerResolved && reviewerSelection.fallback && reviewerSelection.backend
+        ? { backend: reviewerSelection.backend }
+        : undefined);
+    // Queued and held reviewers carry resolved values; only the live panel
+    // needs its chips resolved against the picked provider's catalog.
+    const submittedModel = reviewerResolved
+      ? reviewCommand.reviewer?.model
+      : reviewerSelection.model?.id;
+    const submittedReasoningEffort = reviewerResolved
+      ? reviewCommand.reviewer?.reasoningEffort
+      : reviewerSelection.reasoningEffort;
     const hookDecision = options?.queued || options?.tokenMiserDecisionMade
-      ? undefined : confirmTokenMiserSend({ kind: "review", command: reviewCommand });
+      ? undefined : confirmTokenMiserSend({
+        kind: "review",
+        command: {
+          ...reviewCommand,
+          reviewer: submittedReviewer ? {
+            ...submittedReviewer,
+            model: submittedModel,
+            reasoningEffort: submittedReasoningEffort,
+          } : undefined,
+        },
+      });
     if (hookDecision && !await hookDecision) return;
 
     const submission = { key: submissionKey, scopeKey: composerScopeKey };
@@ -7977,30 +8008,6 @@ function useComposerController(props: ComposerProps) {
     const submittedSnapshot = latestDraftSnapshotRef.current.snapshot;
     const submittedReviewRequestId = reviewConfig?.reviewRequestId ?? props.reviewRequest?.id;
     const submittedReviewConfig = reviewConfig;
-    // A released queued review carries its own reviewer: the panel is long
-    // closed by then, so reviewConfig is empty and would silently downgrade the
-    // review to the thread's provider. Otherwise take the live panel state,
-    // captured before it clears below.
-    // Claude Code reviews its own thread, so it names no reviewer.
-    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
-    const pickedReviewer = claudeCodeReview
-      ? undefined
-      : reviewCommand.reviewer ?? reviewConfig?.reviewer;
-    // A thread whose provider cannot review sends the row's default reviewer;
-    // omitting it would ask the thread's own provider to review.
-    const submittedReviewer =
-      pickedReviewer
-      ?? (reviewerSelection.fallback && reviewerSelection.backend
-        ? { backend: reviewerSelection.backend }
-        : undefined);
-    // A queued reviewer already carries resolved values; only the live panel
-    // needs its chips resolved against the picked provider's catalog.
-    const submittedModel = reviewCommand.reviewer
-      ? reviewCommand.reviewer.model
-      : reviewerSelection.model?.id;
-    const submittedReasoningEffort = reviewCommand.reviewer
-      ? reviewCommand.reviewer.reasoningEffort
-      : reviewerSelection.reasoningEffort;
     if (!options?.queued) {
       resetComposerDraftAndState(submittedScopeKey);
       setReviewConfig(undefined);
@@ -14621,6 +14628,8 @@ function useComposerController(props: ComposerProps) {
         onLevel={dictation.onLevel}
       />
 
+      {tokenMiserConsentCard}
+
       {/* Last in the band, nearest the input it describes. Hidden once the
           launchpad is submitted: the starting thread is no longer a draft
           to detach. */}
@@ -17999,7 +18008,6 @@ function useComposerController(props: ComposerProps) {
             push the input or its toolbar off the window. See
             `composer-band-bounds.test.ts`. */}
         {renderComposerBand()}
-        {tokenMiserConsentCard}
         {/* Outside the band, which hides itself when it is empty. A bare live
             region, not role="status": several E2E specs expect the window's
             only status to be the turn's own. */}

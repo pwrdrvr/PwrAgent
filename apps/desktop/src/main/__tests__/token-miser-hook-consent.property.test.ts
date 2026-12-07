@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { CodexHookMetadataSummary } from "@pwragent/shared/contracts/agent";
 import type { BackendClient } from "../app-server/backend-registry-types";
 import { CODEX_TOKEN_MISER_HOOKS } from "../token-miser/token-miser-codex-hooks";
-import { approveTokenMiserHooks } from "../token-miser/token-miser-hook-consent";
+import { approveTokenMiserHooks, tokenMiserConsentFingerprint } from "../token-miser/token-miser-hook-consent";
 
 function fixture(hashes: string[]): CodexHookMetadataSummary[] {
   return CODEX_TOKEN_MISER_HOOKS.map((hook, index) => ({
@@ -61,4 +61,19 @@ it("writes exactly the displayed opaque hashes iff the owner still offers that s
       expect(result.kind === "ready" && result.hooks.every((hook) => hook.trustStatus === "trusted")).toBe(true);
     },
   ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("asks again if a hook omitted from the card becomes untrusted during review", async () => {
+  const current = fixture(["pre", "post"]);
+  const client = {
+    listHooks: async () => ({
+      supported: true,
+      data: [{ cwd: "/fixture", warnings: [], errors: [], hooks: current }],
+    }),
+    batchWriteConfig: vi.fn(),
+  } as unknown as BackendClient;
+  const before = current.map((hook, index) => index === 0 ? { ...hook, trustStatus: "trusted" as const } : hook);
+  const inventory = await approveTokenMiserHooks(client, [before[1]!], () => true, tokenMiserConsentFingerprint(before));
+  expect(client.batchWriteConfig).not.toHaveBeenCalled();
+  expect(inventory).toEqual({ kind: "ready", hooks: current });
 });

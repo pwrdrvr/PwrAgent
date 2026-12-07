@@ -13191,14 +13191,14 @@ export class CodexAppServerClient {
   private async reloadThreadForHookStateChange(
     threadId: string,
     config: CodexThreadResumeParams["config"],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const desired = asRecord(config?.["hooks.state"]);
-    if (!desired) return;
+    if (!desired) return false;
     const inventory = await this.listHooks({ threadId }).catch(() => undefined);
     if (!inventory?.data.some((entry) => entry.hooks.some((hook) => {
       const enabled = asRecord(desired[hook.key])?.enabled;
       return typeof enabled === "boolean" && enabled !== hook.enabled;
-    }))) return;
+    }))) return false;
 
     // Unsubscribe acknowledges before the server drops the loaded session. A
     // resume in that gap is refused, so wait for the observed unload event.
@@ -13215,6 +13215,7 @@ export class CodexAppServerClient {
       clearTimeout(timer);
       this.hookStateUnloadWaiters.delete(threadId);
     }
+    return true;
   }
 
   async injectThreadItems(params: {
@@ -13622,11 +13623,12 @@ export class CodexAppServerClient {
         throw error;
       }
     }
+    // A fork already has a rollout and can reload even before its first reply.
+    const refreshHookState = !this.threadsAwaitingFirstTurn.has(params.threadId)
+      && !restoreFactoryConfig && reloadDeveloperInstructions === undefined
+      && await this.reloadThreadForHookStateChange(params.threadId, params.config);
     let resumeResult = pendingFirstTurnResult;
-    if (!pendingFirstTurnResult || refreshPendingFirstTurn) {
-      if (!pendingFirstTurnResult && !restoreFactoryConfig && reloadDeveloperInstructions === undefined) {
-        await this.reloadThreadForHookStateChange(params.threadId, params.config);
-      }
+    if (!pendingFirstTurnResult || refreshPendingFirstTurn || refreshHookState) {
       // Resume can replace the catalog or environment even if input
       // preparation or turn/start later fails. Drop proof before sending it.
       this.freshNativeVoiceThreads.delete(params.threadId);
@@ -14273,8 +14275,9 @@ export class CodexAppServerClient {
     const pendingFirstTurn = this.pendingFirstTurnThreadResults.has(
       params.threadId,
     );
-    if (!pendingFirstTurn || params.dynamicTools !== undefined) {
-      if (!pendingFirstTurn) await this.reloadThreadForHookStateChange(params.threadId, params.config);
+    const refreshHookState = !this.threadsAwaitingFirstTurn.has(params.threadId)
+      && await this.reloadThreadForHookStateChange(params.threadId, params.config);
+    if (!pendingFirstTurn || params.dynamicTools !== undefined || refreshHookState) {
       const resume = requestWithFallbacks({
         client: connection,
         methods: ["thread/resume"],

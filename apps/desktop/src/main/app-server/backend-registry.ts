@@ -20829,7 +20829,7 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private tokenMiserHookConsent?: CodexTokenMiserHookConsent;
+  private tokenMiserHookConsent?: { card: CodexTokenMiserHookConsent; inventoryFingerprint: string };
   private tokenMiserHookPreference?: Promise<TokenMiserHookPreference>;
 
   private readTokenMiserHookPreference(): Promise<TokenMiserHookPreference> {
@@ -20851,26 +20851,27 @@ export class DesktopBackendRegistry {
     }
     this.tokenMiserHookPreference = Promise.resolve(preference);
   }
-  private tokenMiserHookApproval?: Promise<CodexTokenMiserHookConsent | null>;
+  private tokenMiserHookDecision?: Promise<CodexTokenMiserHookConsent | null>;
   private readonly codexClientsWithTokenMiserHooks = new WeakSet<BackendClient>();
   private readonly tokenMiserHookInspections = new WeakMap<
-    BackendClient, ReturnType<typeof readTokenMiserHookInventory>
+    BackendClient, { generation?: number; pending: ReturnType<typeof readTokenMiserHookInventory> }
   >();
 
   private async inspectTokenMiserHooks(client: BackendClient) {
-    let pending = this.tokenMiserHookInspections.get(client);
-    if (!pending) {
-      pending = readTokenMiserHookInventory(client);
-      this.tokenMiserHookInspections.set(client, pending);
+    const generation = client.readAppServerGenerationStatus?.().current;
+    let inspection = this.tokenMiserHookInspections.get(client);
+    if (!inspection || inspection.generation !== generation) {
+      inspection = { generation, pending: readTokenMiserHookInventory(client) };
+      this.tokenMiserHookInspections.set(client, inspection);
     }
     try {
-      const inventory = await pending;
+      const inventory = await inspection.pending;
       if (inventory.kind === "ready") this.codexClientsWithTokenMiserHooks.add(client);
       return inventory;
     } catch {
       return undefined;
     } finally {
-      if (this.tokenMiserHookInspections.get(client) === pending) {
+      if (this.tokenMiserHookInspections.get(client) === inspection) {
         this.tokenMiserHookInspections.delete(client);
       }
     }
@@ -20889,34 +20890,41 @@ export class DesktopBackendRegistry {
       this.tokenMiserHookConsent = undefined;
       return null;
     }
-    const hooks = tokenMiserHooksNeedingConsent(inventory.hooks);
     const preference = await this.readTokenMiserHookPreference();
-    if (!hooks.length || (preference.declined && !options?.revealDeclined)) {
-      if (!preference.declined) this.tokenMiserHookConsent = undefined;
+    const pending = tokenMiserHooksNeedingConsent(inventory.hooks);
+    const optIn = preference.declined && options?.revealDeclined && tokenMiserHooksApproved(inventory.hooks);
+    if (!optIn && (!pending.length || (preference.declined && !options?.revealDeclined))) {
       if (!options?.includeSettled) return null;
       return {
         id: "",
-        status: hooks.length ? "declined" : "approved",
+        status: preference.declined ? "declined" : "approved",
         hooks: inventory.hooks,
       };
     }
-    const fingerprint = tokenMiserConsentFingerprint(hooks);
-    if (!this.tokenMiserHookConsent
-        || tokenMiserConsentFingerprint(this.tokenMiserHookConsent.hooks) !== fingerprint) {
+    const hooks = optIn ? inventory.hooks : pending;
+    const inventoryFingerprint = tokenMiserConsentFingerprint(inventory.hooks);
+    const existing = this.tokenMiserHookConsent;
+    if (!existing || existing.inventoryFingerprint !== inventoryFingerprint
+        || tokenMiserConsentFingerprint(existing.card.hooks) !== tokenMiserConsentFingerprint(hooks)) {
       this.tokenMiserHookConsent = {
-        id: randomUUID(),
-        status: "needsApproval",
-        hooks,
-        previouslyApprovedCommands: preference.approvedCommands,
+        inventoryFingerprint,
+        card: {
+          id: randomUUID(),
+          status: "needsApproval",
+          hooks,
+          previouslyApprovedCommands: preference.approvedCommands,
+        },
       };
     }
-    return this.tokenMiserHookConsent;
+    return this.tokenMiserHookConsent!.card;
   }
 
   async readCodexTokenMiserHookConsent(
     options?: ReadCodexTokenMiserHookConsent,
   ): Promise<CodexTokenMiserHookConsent | null> {
     if (!this.tokenMiserHookConsentEnabled() || this.closed || this.isCodexBootstrapDeferredFn()) return null;
+    await this.codexRuntimeSupervisor.settleCodexRuntimeSwitch();
+    if (!this.tokenMiserHookConsentEnabled() || this.closed) return null;
     // Managed reducer hooks already have their own policy and no user trust prompt.
     if (this.resolveTokenMiserEnabledFn() && hasManagedTokenMiserCapabilityContract(
       await this.readTokenMiserServerCapabilities(this.codexClient),
@@ -20930,21 +20938,36 @@ export class DesktopBackendRegistry {
   ): Promise<CodexTokenMiserHookConsent | null> {
     this.assertThreadOwnership();
     if (this.closed || !this.tokenMiserHookConsentEnabled()) return null;
-    if (this.tokenMiserHookApproval) return await this.tokenMiserHookApproval;
+    const previous = this.tokenMiserHookDecision;
     const shown = this.tokenMiserHookConsent;
-    if (shown?.id !== id) return await this.readCodexTokenMiserHookConsent();
-    if (decision === "continue") {
-      await this.saveTokenMiserHookPreference({ ...await this.readTokenMiserHookPreference(), declined: true });
-      this.tokenMiserHookConsent = undefined;
-      return null;
-    }
-    const approval = (async () => {
+    const nextDecision = (async () => {
+      // Each click has its own result. A decline received during an approval
+      // still applies to the profile after the trust write finishes.
+      await previous?.catch(() => undefined);
+      const available = () => this.tokenMiserHookConsentEnabled() && !this.closed;
+      if (!available()) return null;
+      if (shown?.card.id !== id) {
+        const current = await this.readCodexTokenMiserHookConsent({ revealDeclined: true });
+        if (!current && decision === "continue") {
+          throw new Error("The Token Miser request changed. Check the current hook approval before sending.");
+        }
+        return current;
+      }
+      if (decision === "continue") {
+        await this.saveTokenMiserHookPreference({ ...await this.readTokenMiserHookPreference(), declined: true });
+        this.tokenMiserHookConsent = undefined;
+        return null;
+      }
+      await this.codexRuntimeSupervisor.settleCodexRuntimeSwitch();
+      if (!available()) return null;
       const inventory = await approveTokenMiserHooks(
         this.codexClient,
-        shown.hooks,
-        () => this.tokenMiserHookConsentEnabled() && !this.closed,
+        shown.card.hooks,
+        available,
+        shown.inventoryFingerprint,
       );
-      if (inventory.kind === "ready" && tokenMiserHooksApproved(inventory.hooks)) {
+      if (available() && inventory.kind === "ready" && tokenMiserHooksApproved(inventory.hooks)
+          && tokenMiserConsentFingerprint(inventory.hooks) === shown.inventoryFingerprint) {
         await this.saveTokenMiserHookPreference({
           approvedCommands: Object.fromEntries(inventory.hooks.map(({ key, command }) => [key, command ?? ""])),
         });
@@ -20954,11 +20977,11 @@ export class DesktopBackendRegistry {
       }
       return await this.publishTokenMiserHookConsent(inventory, { revealDeclined: true });
     })();
-    this.tokenMiserHookApproval = approval;
+    this.tokenMiserHookDecision = nextDecision;
     try {
-      return await approval;
+      return await nextDecision;
     } finally {
-      this.tokenMiserHookApproval = undefined;
+      if (this.tokenMiserHookDecision === nextDecision) this.tokenMiserHookDecision = undefined;
     }
   }
 

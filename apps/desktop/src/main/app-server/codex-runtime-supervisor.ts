@@ -1387,6 +1387,12 @@ export class CodexRuntimeSupervisor {
     });
   }
 
+  /** Consent describes the selection that will take the next Codex turn. */
+  async settleCodexRuntimeSwitch(): Promise<void> {
+    while (this.codexRuntimeRestartPromise) await this.codexRuntimeRestartPromise;
+    if (this.codexRuntimeRestartPending) await this.maybeRestartCodexForManagedRuntimeChange();
+  }
+
   /** A successful turn may leave commands, but cannot leave an MCP/search call running. */
   private settleCodexToolItems(
     threadId: string,
