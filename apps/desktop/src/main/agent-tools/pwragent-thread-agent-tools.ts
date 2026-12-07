@@ -217,7 +217,7 @@ function descriptionForOperation(
 ): string {
   switch (operation) {
     case "search_threads":
-      return "Search known PwrAgent threads. Set contentMode=metadata for titles, thread routing, or recent candidates. It skips local transcript reads. For local transcript text, set contentMode=available, which is also the default. Metadata matches include connected peers by default. Use instanceId for one peer or includeRemote=false to limit the search to this instance. Omit query to list recent candidates. Results can include pending handoffs and workspace moves. Do not retry a pending operation.";
+      return "Find PwrAgent threads. Set contentMode=metadata for titles and routing without transcript reads. Connected peers contribute metadata. Use instanceId for one peer or includeRemote=false for local search. Omit query for recent threads. Results may include pending handoffs and workspace moves. Do not retry a pending operation.";
     case "read_thread":
       return "Read a bounded page of transcript and activity from another known PwrAgent thread. Use search_threads when threadId is unknown. Pass instanceId for a known remote thread. Otherwise, PwrAgent resolves the owner. The result has a read object. In Code Mode, parse the JSON text and select read.status and read.lastAssistantMessage directly. Printing the whole transcript may be condensed by Token Miser. Set includeEvaluation=true only when bounded aggregate pricing and Token Miser evidence are needed. Return threadLink or a messageLink verbatim when referring to what was read.";
     case "get_thread_status":
@@ -559,7 +559,7 @@ function inputSchemaForOperation(
             type: "string",
             enum: ["metadata", "available", "required"],
             description:
-              "Use `metadata` for titles and routing without loading transcripts. `available` searches bounded local transcript content when possible and is the default. Use `required` when content search is mandatory.",
+              "`metadata` skips transcript reads. `available` (default) searches bounded local transcript text when possible. Use `required` when content search is mandatory.",
           },
           semanticMode: {
             type: "string",
