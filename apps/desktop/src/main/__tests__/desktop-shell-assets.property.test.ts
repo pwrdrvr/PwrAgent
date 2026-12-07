@@ -29,11 +29,15 @@ it("resolves the renderer from the bundle's main directory for every checkout pa
   }));
 });
 
-it("uses the authored icon in both built and source layouts", () => {
+it("uses the authored icon in built, chunked, and source layouts", () => {
   fc.assert(fc.property(directory, (name) => {
     const desktop = path.join(os.tmpdir(), name, "desktop");
     const master = path.join(desktop, "build", "icon.png");
-    for (const mainDirectory of [path.join(desktop, "out", "main"), path.join(desktop, "src", "main", "shell", "ipc")]) {
+    for (const mainDirectory of [
+      path.join(desktop, "out", "main"),
+      path.join(desktop, "out", "main", "chunks"),
+      path.join(desktop, "src", "main", "shell", "ipc"),
+    ]) {
       expect(icon({ __dirname: mainDirectory, process: {}, join: path.join, existsSync: (file: string) => file === master }))
         .toBe(master);
     }

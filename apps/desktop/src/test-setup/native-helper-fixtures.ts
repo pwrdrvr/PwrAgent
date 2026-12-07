@@ -9,7 +9,7 @@ const consumers = {
   maintenanceCargo: "maintenance-cargo-output.property.test.ts",
   maintenanceAllocation: "maintenance-disk-usage.property.test.ts",
   mcpIpc: "mcp-ipc-http.test.ts",
-  markerProbe: ["thread-dependency-marker-probe.property.test.ts", "file-outline.test.ts"],
+  markerProbe: ["thread-dependency-marker-probe.property.test.ts", "file-outline.test.ts", "file-outline.property.test.ts"],
   stackEngine: ["stack-engine-ports.test.ts", "stack-provisioning.property.test.ts", "stack-recovery.property.test.ts"],
   windowsGitJobLauncher: [
     "windows-git-job-launcher.test.ts",
