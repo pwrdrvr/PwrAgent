@@ -7,6 +7,9 @@ import {
   factoryAgentRunActivity,
   factoryRunHasThread,
   factoryRunFilesAtHead,
+  factoryUpdateOverlapInput,
+  findFactoryBotUpdatesWaitingOnHumanPrs,
+  isFactoryBotAuthor,
   classifyFactoryRollback,
   extractFactoryUserSummary,
   groupFactoryChangedFiles,
@@ -92,8 +95,10 @@ export interface FactoryQueueItem {
   fileGroups: Record<FactoryChangedFileGroupName, FactoryGroupedFile[]>;
   /** Files the operator must explicitly acknowledge before merging a `cant_undo` PR. */
   ackFiles: string[];
-  /** True when the item is open and requires the `Can't undo` acknowledgement checkbox. */
+  /** True when the item is open and its rollback or policy gates require the merge acknowledgement checkbox. */
   requiresAck: boolean;
+  /** Open human PR this bot dependency update waits on (see `factoryRowsWaitingOnHumanPrs`). */
+  waitingOnPr?: number;
   /** True when every non-Can't-undo landing gate (CI at head, covered review, confirmed mergeability, zero open findings) passes so single-PR merge can be offered. */
   canDirectMerge: boolean;
   /** True when an agent turn or managed review is actively running. */
@@ -182,10 +187,19 @@ function isMajorVersionBump(title: string): boolean {
   return Number(match[1]) !== Number(match[2]);
 }
 
-function isBotAuthor(author?: string, explicitIsBot?: boolean): boolean {
-  if (explicitIsBot === true) return true;
-  if (!author) return false;
-  return /\[bot\]$/i.test(author) || /^(?:dependabot|renovate|github-actions)$/i.test(author.trim());
+/**
+ * Bare Enter runs the drawer's primary action unless that action is a merge: a Ready
+ * item, or a sign-off item that can be merged directly once acknowledged.
+ */
+export function enterRunsFactoryPrimary(item: Pick<FactoryQueueItem, "section" | "canDirectMerge">): boolean {
+  return item.section !== "ready" && !item.canDirectMerge;
+}
+
+/** Bot dependency updates in one project that wait on an open human PR, keyed by PR number. */
+export function factoryRowsWaitingOnHumanPrs(rows: readonly FactoryRow[]): Map<number, number> {
+  return findFactoryBotUpdatesWaitingOnHumanPrs(rows.flatMap((row) => row.pr && !row.localItem
+    ? [factoryUpdateOverlapInput(row.pr, row.run, Boolean(row.linkedThread))]
+    : []));
 }
 
 export function assessFactoryRollbackRisk(params: {
@@ -325,8 +339,9 @@ function buildReasonLine(params: {
   blast: FactoryBlastRadius;
   rollback: FactoryRollback;
   riskRouting?: FactoryQueueInput["riskRouting"];
+  waitingOnPr?: number;
 }): string {
-  const { row, evidence, decision, headOid, blast, rollback, riskRouting } = params;
+  const { row, evidence, decision, headOid, blast, rollback, riskRouting, waitingOnPr } = params;
   const short = formatShortOid(headOid);
   if (decision.bucket === "ready_to_land") {
     if (decision.readyReason === "github_approved") return "CI green · GitHub approved";
@@ -355,23 +370,8 @@ function buildReasonLine(params: {
     if (row.run?.seats && !row.run.seats.satisfied) {
       return "Commit approval required";
     }
-    if (rollback.kind !== "clean_revert" && blast.alwaysHumanMatches.length > 0) {
-      return `${rollback.label} · always-human path`;
-    }
-    if (rollback.kind !== "clean_revert") {
-      if (rollback.kind === "careful_deps") {
-        const firstFail = evidence?.revisionState === "current"
-          ? evidence.receipts.find((r) => (r.kind === "test" || r.kind === "integration") && (r.status === "failed" || r.status === "conflict"))?.name
-          : undefined;
-        if (firstFail || row.pr?.activity?.checks === "failed") {
-          return firstFail ? `CI failed · ${firstFail}` : "CI failed · dependency change";
-        }
-        return isDevOnlyDepUpdate(row.title) ? "CI green · dev dependency" : "Dependency update";
-      }
-      return rollback.label;
-    }
-    if (blast.alwaysHumanMatches.length > 0) {
-      return `Always-human · ${blast.alwaysHumanMatches[0]}`;
+    if (rollback.kind === "irreversible_ops" || rollback.kind === "careful_migration") {
+      return blast.alwaysHumanMatches.length > 0 ? `${rollback.label} · always-human path` : rollback.label;
     }
     return decision.reasonLabel;
   }
@@ -397,6 +397,12 @@ function buildReasonLine(params: {
   }
   if (decision.reasonKind === "needs_review") {
     if (row.pr?.draft) return "CI green · agent finished";
+    if (decision.reasonLabel === "touches policy") {
+      return blast.alwaysHumanMatches[0] ? `CI green · protected path ${blast.alwaysHumanMatches[0]}` : "CI green · protected path";
+    }
+    if (decision.reasonLabel === "dependency change") {
+      return isDevOnlyDepUpdate(row.title) ? "CI green · dev dependency" : "CI green · dependency update";
+    }
     if (decision.reasonLabel === "files not inspected") return "Inspect changed files before landing";
     if (riskRouting?.allowLowRiskFastPath === false && blast.logicFiles === 0 && (blast.depsConfigFiles ?? 0) === 0 && (blast.docFiles > 0 || blast.testFiles > 0)) {
       return "CI green · fast path off";
@@ -404,6 +410,9 @@ function buildReasonLine(params: {
     const coverageReason = row.pr?.localState?.reviewCoverage?.reason;
     if (coverageReason) return coverageReason;
     return short ? `CI green · no review on ${short}` : "CI green · needs review";
+  }
+  if (waitingOnPr !== undefined && decision.reasonLabel === `waiting on #${waitingOnPr}`) {
+    return `Waiting on #${waitingOnPr} · same dependency files`;
   }
   return row.reason || decision.reasonLabel;
 }
@@ -422,6 +431,8 @@ export function buildFactoryQueueItem(params: {
   policyPending?: boolean;
   requireExactHeadReview?: boolean;
   sentForHead?: boolean;
+  /** From `factoryRowsWaitingOnHumanPrs` over the item's project rows. */
+  waitingOnPr?: number;
 }): FactoryQueueItem {
   const { projectKey, projectLabel, repositorySlug, row } = params;
   if (row.localItem) {
@@ -522,6 +533,7 @@ export function buildFactoryQueueItem(params: {
     postMergeFailure,
     queueEvicted,
     ownerOffline,
+    waitingOnPr: params.waitingOnPr,
   };
 
   let decision: FactoryQueueDecision;
@@ -553,9 +565,10 @@ export function buildFactoryQueueItem(params: {
       : []),
     ...(filesTruncated ? ["the full diff (>100 files)"] : []),
   ])];
+  // The merge sign-off follows the rollback and policy gates themselves, not the queue tier:
+  // a dependency or protected-path PR ranks as a review but still needs it.
   const requiresAck = Boolean(
     pr && pr.lifecycle === "open" && !pr.draft
-    && decision.reasonKind === "cant_undo"
     && (blast.alwaysHumanMatches.length > 0 || rollback.kind !== "clean_revert" || filesTruncated),
   );
   const canDirectMerge = Boolean(
@@ -569,6 +582,7 @@ export function buildFactoryQueueItem(params: {
           rollbackKind: "clean_revert",
           riskRouting: { ...queueInput.riskRouting, allowLowRiskFastPath: false },
           filesObserved: true,
+          waitingOnPr: undefined,
         }).bucket === "ready_to_land")),
   );
 
@@ -600,7 +614,7 @@ export function buildFactoryQueueItem(params: {
   });
 
   return {
-    isBot: isBotAuthor(pr?.activity?.author, pr?.activity?.isBot),
+    isBot: isFactoryBotAuthor(pr?.activity?.author, pr?.activity?.isBot),
     author: pr?.activity?.author,
     hasOwningThread: Boolean(pr?.localState?.threads.length || row.linkedThread || factoryRunHasThread(run)),
     id: `${projectKey}::${row.key}`,
@@ -615,7 +629,9 @@ export function buildFactoryQueueItem(params: {
     decision,
     section,
     reasonKind: decision.reasonKind,
-    reasonLine: buildReasonLine({ row, evidence, decision, headOid, blast, rollback, riskRouting: params.riskRouting }),
+    reasonLine: buildReasonLine({
+      row, evidence, decision, headOid, blast, rollback, riskRouting: params.riskRouting, waitingOnPr: params.waitingOnPr,
+    }),
     rollback,
     rollbackRisk,
     blast,
@@ -627,6 +643,7 @@ export function buildFactoryQueueItem(params: {
     canDirectMerge,
     live,
     hostLabel: resolveHostLabel(row),
+    waitingOnPr: params.waitingOnPr,
     sortTimestamp,
     batchItem,
   };
@@ -879,6 +896,15 @@ export function projectQueueItemToBoardRow(item: FactoryQueueItem): FactoryRow {
       lane: "Needs you",
       reason: `Can't undo · ${item.reasonLine}`,
       queueHold: { reasonKind: "cant_undo", reasonLine: item.reasonLine },
+    };
+  }
+  // A dependency or protected-path PR, or a bot update waiting on a human PR, is held from
+  // Ready to land in the Queue, so the Board must not offer it as ready either.
+  if (item.requiresAck && (item.section === "needs_you" || item.waitingOnPr !== undefined)) {
+    return {
+      ...item.row,
+      ...(item.section === "needs_you" ? { lane: "Needs you" as const, reason: item.reasonLine } : {}),
+      queueHold: { reasonKind: item.reasonKind, reasonLine: item.reasonLine },
     };
   }
   if (item.section === "ready" && item.row.reason === "Landing evidence incomplete") {
