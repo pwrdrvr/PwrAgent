@@ -9837,6 +9837,8 @@ export class DesktopBackendRegistry {
           includeTurns: request.includeTurns,
           before: request.before,
           limit: request.limit,
+          ...(request.display?.resource === "transcript" && request.display.deferCommandOutput
+            ? { deferCommandOutput: true } : {}),
         }),
       // Reads are execution-mode-agnostic; skip the routing diagnostic so
       // content search (one readThread per thread) doesn't spew it.

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isAgentMemoryContext, stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
 import type {
@@ -3929,10 +3930,12 @@ function reviewDisplayText(item: Record<string, unknown>): string | undefined {
 function pushActivityDetail(
   details: AppServerThreadActivityDetail[],
   detailsByKey: Map<string, AppServerThreadActivityDetail>,
-  detail: AppServerThreadActivityDetail
+  detail: AppServerThreadActivityDetail,
+  byInvocation = false,
 ): void {
   const key = JSON.stringify(
-    detail.images?.length
+    byInvocation ? ["invocation", detail.id]
+    : detail.images?.length
       ? ["image", detail.id]
       : detail.browserUse
         ? ["browserUse", detail.id]
@@ -5376,10 +5379,12 @@ function buildCommandDetail(params: {
   }
 
   const cwd = pickString(params.item, ["cwd", "workingDirectory", "working_directory"]);
-  const output = readActivityOutputText(params.item);
+  const output = readActivityOutputText(params.item)
+    ?? (typeof params.item.aggregatedOutput === "string" ? params.item.aggregatedOutput : undefined);
   const exitCode = readActivityExitCode(params.item);
   return {
     displayCommand,
+    ...(params.item.outputDeferred === true ? { outputDeferred: true } : {}),
     ...(params.command ? { rawCommand: params.command } : {}),
     ...(cwd ? { cwd } : {}),
     ...(output ? { output } : {}),
@@ -5391,7 +5396,9 @@ function buildCommandDetail(params: {
 function summarizeActivityItems(
   items: Record<string, unknown>[],
   createdAt?: number,
-  turn?: AppServerThreadTurnMetadata
+  turn?: AppServerThreadTurnMetadata,
+  threadId?: string,
+  resolvingOutput = false,
 ): AppServerThreadActivityEntry | undefined {
   if (items.length === 0) {
     return undefined;
@@ -5453,6 +5460,8 @@ function summarizeActivityItems(
               .filter((entry): entry is Record<string, unknown> => entry !== null)
           : [];
 
+      // Distinct invocations may have the same label but different bodies or failures.
+      const byInvocation = resolvingOutput || item.outputDeferred === true || itemStatus === "failed";
       if (actions.length === 0) {
         commandsRun += 1;
         pushActivityDetail(details, detailsByKey, {
@@ -5461,10 +5470,11 @@ function summarizeActivityItems(
           label: appendElapsedLabel(formatCommandLabel(command), elapsedMs),
           command: buildCommandDetail({ item, command, elapsedMs }),
           status: itemStatus
-        });
+        }, byInvocation);
         continue;
       }
 
+      const actionCommand = byInvocation ? buildCommandDetail({ item, command, elapsedMs }) : undefined;
       for (const [index, action] of actions.entries()) {
         const actionType = pickString(action, ["type"]);
         const actionPath = pickString(action, ["path"]);
@@ -5482,8 +5492,9 @@ function summarizeActivityItems(
               elapsedMs
             ),
             path: actionPath,
+            ...(actionCommand && index === 0 ? { command: actionCommand } : {}),
             status: itemStatus
-          });
+          }, byInvocation);
           continue;
         }
 
@@ -5500,8 +5511,9 @@ function summarizeActivityItems(
               elapsedMs
             ),
             ...(actionPath ? { path: actionPath } : {}),
+            ...(actionCommand && index === 0 ? { command: actionCommand } : {}),
             status: itemStatus
-          });
+          }, byInvocation);
           continue;
         }
 
@@ -5515,8 +5527,9 @@ function summarizeActivityItems(
             kind: "read",
             label: appendElapsedLabel(label, elapsedMs),
             ...(actionPath ? { path: actionPath } : {}),
+            ...(actionCommand && index === 0 ? { command: actionCommand } : {}),
             status: itemStatus
-          });
+          }, byInvocation);
           continue;
         }
 
@@ -5527,9 +5540,9 @@ function summarizeActivityItems(
           kind: "command",
           label: appendElapsedLabel(label, elapsedMs),
           ...(actionPath ? { path: actionPath } : {}),
-          command: buildCommandDetail({ item, command, elapsedMs }),
+          command: actionCommand ?? buildCommandDetail({ item, command, elapsedMs }),
           status: itemStatus
-        });
+        }, byInvocation);
       }
       continue;
     }
@@ -5798,14 +5811,23 @@ function summarizeActivityItems(
     return undefined;
   }
 
+  const entryId = `activity-${pickString(items[0] ?? {}, ["id", "itemId", "item_id"]) ?? "1"}`;
+  const deferred = items.some((item) => item.outputDeferred === true);
+  // These canonical items are self-contained. Other groups can include a
+  // legacy call and a separate output, so expand them through full turn history.
+  const itemIds = items.length <= 100 && items.every((item) =>
+    (item.type === "commandExecution" || (deferred && item.type === "mcpToolCall"))
+    && typeof item.id === "string" && item.id.length > 0)
+    ? items.map((item) => item.id as string) : undefined;
   return {
     type: "activity",
-    id: `activity-${pickString(items[0] ?? {}, ["id", "itemId", "item_id"]) ?? "1"}`,
-    // Only canonical command groups are self-contained here. Legacy calls can
-    // depend on separate output items, and detail IDs can be synthesized.
-    ...(items.length <= 100 && items.every((item) => item.type === "commandExecution"
-      && typeof item.id === "string" && item.id.length > 0)
-      ? { itemIds: items.map((item) => item.id as string) } : {}),
+    id: entryId,
+    ...(itemIds && !deferred ? { itemIds } : {}),
+    ...(deferred && threadId && turn?.id ? { detailsRef: {
+      backend: "codex", threadId, turnId: turn.id, entryId,
+      revision: createHash("sha256").update(JSON.stringify([turn.completedAt, items.map((item) => item.id)])).digest("hex"),
+      ...(itemIds ? { itemIds } : {}),
+    } } : {}),
     summary:
       summaryParts.length > 0
         ? formatActivitySummary(summaryParts)
@@ -6106,7 +6128,7 @@ function timestampFromRecord(record: Record<string, unknown>): number | undefine
 
 function extractThreadEntries(
   value: unknown,
-  options: { threadId?: string } = {},
+  options: { threadId?: string; resolvingOutput?: boolean } = {},
 ): AppServerThreadEntry[] {
   const record = asRecord(value);
   const thread = asRecord(record?.thread);
@@ -6175,7 +6197,9 @@ function extractThreadEntries(
       const activity = summarizeActivityItems(
         pendingActivityItems,
         pendingActivityCreatedAt,
-        turnMetadata
+        turnMetadata,
+        threadId,
+        options.resolvingOutput,
       );
       pendingActivityItems.length = 0;
       pendingActivityById.clear();
@@ -6545,7 +6569,7 @@ function extractReplayPagination(value: unknown): AppServerThreadReplayPaginatio
 
 export function extractThreadReplayFromReadResult(
   value: unknown,
-  options: { threadId?: string } = {}
+  options: { threadId?: string; resolvingOutput?: boolean } = {}
 ): AppServerThreadReplay {
   const entries = extractThreadEntries(value, options);
   const messages = mergeEntryMetadataIntoReplayMessages(
@@ -8519,6 +8543,7 @@ async function requestCodexThreadItemsPage(params: {
   payload: CodexThreadItemsListParams;
   timeoutMs: number;
 }): Promise<CodexThreadItemsListResponse> {
+  const { deferOutput, ...fullPayload } = params.payload;
   try {
     return await requestWithThreadMetadataReadRetry(async () => {
       return await requestWithFallbacks({
@@ -8530,6 +8555,9 @@ async function requestCodexThreadItemsPage(params: {
     });
   } catch (error) {
     if (!isMethodUnavailableError(error, "thread/items/list")) {
+      if (deferOutput && /unknown field.*deferOutput|deferOutput.*not supported/i.test(String(error))) {
+        return await requestCodexThreadItemsPage({ ...params, payload: fullPayload });
+      }
       throw error;
     }
   }
@@ -8538,7 +8566,7 @@ async function requestCodexThreadItemsPage(params: {
     return await requestWithFallbacks({
       client: params.client,
       methods: ["thread/turns/items/list"],
-      payloads: [params.payload],
+      payloads: [fullPayload],
       timeoutMs: params.timeoutMs,
     }) as CodexThreadItemsListResponse;
   });
@@ -8549,6 +8577,7 @@ async function listCodexThreadItems(params: {
   threadId: string;
   timeoutMs: number;
   turnId: string;
+  deferCommandOutput?: boolean;
 }): Promise<CodexThreadItem[]> {
   const items: CodexThreadItem[] = [];
   const seenCursors = new Set<string>();
@@ -8561,6 +8590,7 @@ async function listCodexThreadItems(params: {
       ...(cursor ? { cursor } : {}),
       limit: CODEX_THREAD_HISTORY_PAGE_SIZE,
       sortDirection: "asc",
+      ...(params.deferCommandOutput ? { deferOutput: { commandExecution: true } } : {}),
     } satisfies CodexThreadItemsListParams;
     const page = await requestCodexThreadItemsPage({
       client: params.client,
@@ -8575,6 +8605,15 @@ async function listCodexThreadItems(params: {
       const record = asRecord(value);
       const item = typeof record?.type === "string" ? record : asRecord(record?.item);
       if (!item || typeof item.type !== "string") throw new Error("Invalid Codex thread item page.");
+      if (record?.turnId !== undefined && record.turnId !== params.turnId) throw new Error("Invalid Codex item turn.");
+      if (record?.outputDeferred === true) {
+        if (!params.deferCommandOutput || record.turnId !== params.turnId || item.type !== "commandExecution"
+          || item.status !== "completed" || (typeof item.exitCode === "number" && item.exitCode !== 0)
+          || typeof item.id !== "string" || !item.id) {
+          throw new Error("Codex returned an unresolved item output.");
+        }
+        return { ...(item as CodexThreadItem), outputDeferred: true };
+      }
       return item as CodexThreadItem;
     }));
     const nextCursor = page.nextCursor ?? undefined;
@@ -8589,6 +8628,7 @@ async function listCodexThreadItems(params: {
 }
 
 async function hydrateCodexThreadHistory(params: {
+  deferCommandOutput?: boolean;
   before?: string;
   client: Pick<JsonRpcConnection, "request">;
   limit?: number;
@@ -8618,14 +8658,21 @@ async function hydrateCodexThreadHistory(params: {
       sortDirection: "desc",
       itemsView: "full",
     } satisfies CodexThreadTurnsListParams;
-    const page = await requestWithThreadMetadataReadRetry(async () => {
+    const readPage = async (request: CodexThreadTurnsListParams) => await requestWithThreadMetadataReadRetry(async () => {
       return await requestWithFallbacks({
         client: params.client,
         methods: ["thread/turns/list"],
-        payloads: [payload],
+        payloads: [request],
         timeoutMs: params.timeoutMs,
       });
     }) as CodexThreadTurnsListResponse;
+    // Discover a single visible turn without pulling its outputs across stdio.
+    // Multi-turn pages continue to use one bulk read rather than one RPC per turn.
+    const probe = params.deferCommandOutput && !cursor && requestedLimit !== undefined
+      ? await readPage({ ...payload, itemsView: "notLoaded", limit: Math.min(2, payload.limit) })
+      : undefined;
+    const page = probe && probe.data.length <= 1 && (!probe.nextCursor || requestedLimit === 1)
+      ? probe : await readPage(payload);
     turns.push(...page.data);
     nextCursor = page.nextCursor ?? undefined;
     if (!nextCursor || seenCursors.has(nextCursor)) {
@@ -8651,6 +8698,7 @@ async function hydrateCodexThreadHistory(params: {
             threadId: params.threadId,
             timeoutMs: params.timeoutMs,
             turnId: turn.id,
+            deferCommandOutput: params.deferCommandOutput && turns.length === 1 && turn.status === "completed",
           }),
           itemsView: "full" as const,
         },
@@ -12184,6 +12232,7 @@ export class CodexAppServerClient {
   async readThreadTurn(params: {
     threadId: string;
     turnId: string;
+    resolvingOutput?: boolean;
   }): Promise<AppServerThreadReplay> {
     await this.ensureInitialized();
     const items = await listCodexThreadItems({
@@ -12194,7 +12243,7 @@ export class CodexAppServerClient {
     });
     return extractThreadReplayFromReadResult({ thread: {
       id: params.threadId, turns: [{ id: params.turnId, items }],
-    } }, { threadId: params.threadId });
+    } }, { threadId: params.threadId, resolvingOutput: params.resolvingOutput });
   }
 
   /** A single invocation's bodies, with no claim about its transcript group. */
@@ -12215,7 +12264,7 @@ export class CodexAppServerClient {
           this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
       ) as CodexThreadItemsReadResponse;
       const entry = Array.isArray(response?.data) && response.data.length === 1 ? response.data[0] : undefined;
-      if (entry?.turnId === params.turnId && entry.item?.id === params.itemId && entry.item.type === "commandExecution") {
+      if (entry?.turnId === params.turnId && !entry.outputDeferred && entry.item?.id === params.itemId && entry.item.type === "commandExecution") {
         items = [entry.item];
       }
     } catch (error) {
@@ -12255,14 +12304,15 @@ export class CodexAppServerClient {
         ) as CodexThreadItemsReadResponse;
         const remaining = new Set(ids);
         const valid = Array.isArray(response?.data) && response.data.length === ids.length
-          && response.data.every((entry) => entry?.turnId === params.turnId
-            && entry.item?.type === "commandExecution" && remaining.delete(entry.item.id));
+          && response.data.every((entry) => entry?.turnId === params.turnId && !entry.outputDeferred
+            && (entry.item?.type === "commandExecution" || entry.item?.type === "mcpToolCall")
+            && remaining.delete(entry.item.id));
         if (valid) {
           // Envelopes arrive in canonical stored order, not request order.
           // The viewer retains the original row's timestamps and turn status.
           const replay = extractThreadReplayFromReadResult({ thread: { id: params.threadId,
             turns: [{ id: params.turnId, items: response.data.map((entry) => entry.item) }],
-          } }, { threadId: params.threadId });
+          } }, { threadId: params.threadId, resolvingOutput: true });
           const entry = replay.entries.find((candidate) => candidate.type === "activity" && candidate.id === params.entryId);
           if (entry?.type === "activity") return entry;
         }
@@ -12271,7 +12321,7 @@ export class CodexAppServerClient {
       }
     }
     // No transcript file, whole-thread replay, or accounting read is needed.
-    const replay = await this.readThreadTurn(params);
+    const replay = await this.readThreadTurn({ ...params, resolvingOutput: true });
     const entry = replay.entries.find((candidate) => candidate.type === "activity" && candidate.id === params.entryId);
     if (!entry || entry.type !== "activity") throw new Error("Activity details are no longer available. Reload the thread.");
     return entry;
@@ -12547,6 +12597,7 @@ export class CodexAppServerClient {
 
   async readThread(params: {
     threadId: string;
+    deferCommandOutput?: boolean;
     includeTurns?: boolean;
     before?: string;
     limit?: number;
@@ -12588,6 +12639,8 @@ export class CodexAppServerClient {
         };
       } else if (!threadReadResultIncludesTurns(result)) {
         result = await hydrateCodexThreadHistory({
+          deferCommandOutput: params.deferCommandOutput && !params.before && params.limit !== undefined
+            && this.getProtocolCompatibility().supportsDeferredCommandOutput,
           before: params.before,
           client: this.connection,
           limit: params.limit,

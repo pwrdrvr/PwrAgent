@@ -296,14 +296,14 @@ export function projectThreadDisplay(
             );
         return { ...projected,
           ...(collapsedArtifacts.length > 0 ? { artifacts: collapsedArtifacts } : {}),
-          detailsRef: { backend: response.backend, threadId: response.threadId,
+          detailsRef: entry.detailsRef ?? { backend: response.backend, threadId: response.threadId,
             turnId: entry.turn.id, entryId: entry.id,
             revision: createHash("sha256").update(JSON.stringify(entry.details)).digest("hex"),
             ...(entry.itemIds ? { itemIds: entry.itemIds } : {}),
           },
           // Keep fileDiff metadata/bodies for the independent Edits panel.
           // Only the activity's expandable command/Markdown bodies are deferred.
-          details: entry.details.map((detail) => ({
+          details: entry.details.map((detail) => detail.status === "failed" ? detail : ({
             ...detail, markdown: undefined,
             command: detail.command ? { ...detail.command, displayCommand: "", rawCommand: undefined, output: undefined } : undefined,
           })),

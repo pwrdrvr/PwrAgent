@@ -130,3 +130,36 @@ it("waits for sustained pointer or focus intent and reuses a prefetched activity
     vi.useRealTimers();
   }
 });
+
+it("shows a retry instead of an empty result when a previously omitted command body is missing", async () => {
+  const entry = activity();
+  entry.details[0].command!.outputDeferred = true;
+  const incomplete = full();
+  const row = incomplete.replay.entries[0] as AppServerThreadActivityEntry;
+  row.details[0].command!.output = "";
+  const readThread = vi.fn().mockResolvedValueOnce(incomplete).mockResolvedValue(full());
+  render(<TranscriptActivity entry={entry} expanded desktopApi={{ readThread }} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Saved command output is unavailable");
+  expect(screen.queryByText("No output captured.")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Complete build output")).toBeVisible();
+});
+
+it("waits for expansion before reading native command output even after sustained focus", async () => {
+  vi.useFakeTimers();
+  try {
+    const entry = activity();
+    entry.details[0].command!.outputDeferred = true;
+    const readThread = vi.fn(async () => full());
+    render(<TranscriptActivity entry={entry} desktopApi={{ readThread }} />);
+    const toggle = screen.getByRole("button", { name: "Ran build" });
+    fireEvent.focus(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(readThread).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(toggle));
+    expect(readThread).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Complete build output")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});

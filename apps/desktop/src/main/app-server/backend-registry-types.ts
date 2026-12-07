@@ -345,6 +345,7 @@ export type BackendClient = {
   ): () => void;
   readThread(params: {
     threadId: string;
+    deferCommandOutput?: boolean;
     includeTurns?: boolean;
     before?: string;
     limit?: number;

@@ -988,6 +988,7 @@ class MockTransport implements JsonRpcTransport {
           jsonrpc: "2.0",
           id: payload.id,
           result:
+            MockTransport.threadTurnsListResultByRequest.get(`${threadId}:${cursor}:${payload.params?.itemsView}`) ??
             MockTransport.threadTurnsListResultByRequest.get(
               `${threadId}:${cursor}`,
             ) ?? { data: [], nextCursor: null, backwardsCursor: null },
@@ -7416,6 +7417,90 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("round-trips omitted output while retaining a failed sibling and a genuinely empty command", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "history";
+    const turnId = "settled";
+    const items = [
+      { id: "large", type: "commandExecution", command: "cat log", commandActions: [{ type: "read", path: "log" }], status: "completed", exitCode: 0, aggregatedOutput: "log".repeat(20_000) },
+      { id: "failed", type: "commandExecution", command: "cat log", commandActions: [{ type: "read", path: "log" }], status: "failed", exitCode: 3, aggregatedOutput: "failure-marker" },
+      { id: "empty", type: "commandExecution", command: "true", status: "completed", exitCode: 0, aggregatedOutput: "" },
+    ];
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, {
+      data: [{ id: turnId, items: [], itemsView: "notLoaded", status: "completed" }], nextCursor: null,
+    });
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
+      data: items.map((item) => item.id === "large"
+        ? { turnId, item: { ...item, aggregatedOutput: null }, outputDeferred: true }
+        : { turnId, item }), nextCursor: null,
+    });
+    MockTransport.threadItemsReadResult = { data: items.map((item) => ({ turnId, item })) };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+      const entry = replay.entries.find((row) => row.type === "activity")!;
+      expect(entry.detailsRef).toMatchObject({ threadId, turnId, entryId: entry.id, itemIds: items.map((item) => item.id) });
+      expect(entry.details.map((d) => [d.command?.outputDeferred, d.command?.output, d.command?.exitCode]))
+        .toEqual([[true, undefined, 0], [undefined, "failure-marker", 3], [undefined, undefined, 0]]);
+      const transport = MockTransport.instances.at(-1)!;
+      expect(transport.itemResponseBytes.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(2_048);
+      const requests = transport.sentMessages.map((message) => JSON.parse(message));
+      expect(requests.find((r) => r.method === "thread/turns/list").params.itemsView).toBe("notLoaded");
+      expect(requests.find((r) => r.method === "thread/items/list").params.deferOutput).toEqual({ commandExecution: true });
+      expect(requests.some((r) => r.method === "thread/items/read")).toBe(false);
+      const full = await client.readThreadActivity({ threadId, turnId, entryId: entry.id, itemIds: entry.detailsRef?.itemIds });
+      expect(full.details.map((d) => d.command?.output)).toEqual([items[0].aggregatedOutput, "failure-marker", undefined]);
+      expect(full.detailsRef).toBeUndefined();
+      expect(JSON.parse(transport.sentMessages.at(-1)!).method).toBe("thread/items/read");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each(["old CLI", "multiple turns", "unsupported field", "legacy method"] as const)(
+    "keeps complete history for %s when the viewer accepts output references", async (scenario) => {
+      const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+      const threadId = "history";
+      const turnId = "turn";
+      const command = { id: "cmd", type: "commandExecution", command: "check", status: "failed", exitCode: 1, aggregatedOutput: "diagnostic" };
+      const turn = { id: turnId, status: "completed", itemsView: "full", items: [command] };
+      MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+      const turns = scenario === "multiple turns" ? [turn, { ...turn, id: "other", items: [] }] : [turn];
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, { data: turns, nextCursor: null });
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}::notLoaded`, {
+        data: turns.map((row) => ({ ...row, itemsView: "notLoaded", items: [] })), nextCursor: null,
+      });
+      if (scenario === "old CLI") MockTransport.serverVersion = "0.173.0";
+      if (scenario === "unsupported field" || scenario === "legacy method") {
+        MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:`, [scenario === "legacy method"
+          ? { code: -32601, message: "Method not found" } : { code: -32602, message: "unknown field `deferOutput`" }]);
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: [command], nextCursor: null });
+      }
+      const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+      try {
+        const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+        const entry = replay.entries.find((row) => row.type === "activity")!;
+        expect(entry.detailsRef).toBeUndefined();
+        expect(entry.details[0].command).toMatchObject({ exitCode: 1, output: "diagnostic" });
+        const requests = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message));
+        const views = requests.filter((r) => r.method === "thread/turns/list").map((r) => r.params.itemsView);
+        const itemReads = requests.filter((r) => /items\/list$/.test(r.method));
+        if (scenario === "old CLI" || scenario === "multiple turns") {
+          expect(views).toEqual(scenario === "old CLI" ? ["full"] : ["notLoaded", "full"]);
+          expect(itemReads).toHaveLength(0);
+        } else {
+          expect(views).toEqual(["notLoaded"]);
+          expect(itemReads.map((r) => r.method)).toEqual(["thread/items/list",
+            scenario === "legacy method" ? "thread/turns/items/list" : "thread/items/list"]);
+          expect(itemReads[1].params).not.toHaveProperty("deferOutput");
+        }
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   it("loads one activity from wrapped item pages without reading base history", async () => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const threadId = "activity-thread";
@@ -7475,7 +7560,7 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it.each(["unavailable", "missing", "wrong-turn", "duplicate", "unexpected-item", "non-command", "malformed"])(
+  it.each(["unavailable", "missing", "wrong-turn", "duplicate", "unexpected-item", "non-command", "still-deferred", "malformed"])(
     "falls back to complete turn items for %s bounded responses", async (scenario) => {
       const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
       const threadId = "fallback-thread";
@@ -7491,6 +7576,7 @@ describe("CodexAppServerClient", () => {
       if (scenario === "duplicate") data[1] = data[0];
       if (scenario === "unexpected-item") data[1].item.id = "unrequested";
       if (scenario === "non-command") data[1].item.type = "agentMessage";
+      if (scenario === "still-deferred") Object.assign(data[1], { outputDeferred: true });
       MockTransport.threadItemsReadResult = scenario === "malformed" ? { data: null } : { data };
       MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
         data: items.map((item) => ({ turnId, item })), nextCursor: null, backwardsCursor: null,
