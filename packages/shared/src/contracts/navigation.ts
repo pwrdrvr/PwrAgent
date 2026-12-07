@@ -101,6 +101,8 @@ export const AGENT_PERSONA_INSTRUCTIONS_LINE_GUIDANCE = 200;
 export type ThreadAgentChangeStatus = {
   enabled: boolean;
   error?: string;
+  /** Owner request time, used to distinguish repeated failures with identical text. */
+  requestedAt?: number;
 };
 
 /**

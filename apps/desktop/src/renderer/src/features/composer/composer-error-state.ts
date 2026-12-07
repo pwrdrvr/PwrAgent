@@ -81,7 +81,9 @@ export type ComposerErrorDismissalRegistry = {
   /**
    * Prunes stale dismissals for `scopeKey` only: entries whose message cleared
    * or changed (or whose occurrence bumped) forget their dismissal so a fresh
-   * error with the same text can show again. Other scopes stay untouched.
+   * error with the same text can show again. Reconcile the changed scope when
+   * its entries update, even if it is inactive. Sources that only deliver the
+   * latest snapshot must identify each fresh error by its occurrence.
    */
   reconcile: (scopeKey: string, entries: readonly ComposerErrorDismissalTarget[]) => void;
   dismiss: (scopeKey: string, entry: ComposerErrorDismissalTarget) => void;

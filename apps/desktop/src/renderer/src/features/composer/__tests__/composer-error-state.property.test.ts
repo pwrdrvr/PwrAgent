@@ -119,75 +119,86 @@ describe("scoped composer error slot properties", () => {
   });
 });
 
+function replayDismissalCommands(commands: readonly DismissalCommand[]): void {
+  const registry = createComposerErrorDismissalRegistry();
+  let activeScope: Scope = "thread-a";
+  let occurrenceCounter = 0;
+
+  type ModelEntry = { message?: string; occurrence: number; dismissed: boolean };
+  const scopes = new Map<Scope, Map<EntryId, ModelEntry>>();
+  for (const scope of ["thread-a", "thread-b", "launchpad-a", "launchpad-b"] as const) {
+    const entries = new Map<EntryId, ModelEntry>();
+    for (const id of ["action", "agent-change", "open-application", "skills"] as const) {
+      entries.set(id, { message: undefined, occurrence: 0, dismissed: false });
+    }
+    scopes.set(scope, entries);
+  }
+
+  const buildEntries = (scope: Scope): ComposerErrorDismissalTarget[] =>
+    [...scopes.get(scope)!.entries()].map(([id, state]) => ({
+      id,
+      message: state.message,
+      occurrence: state.occurrence,
+    }));
+
+  const syncActiveScope = () => {
+    const entries = buildEntries(activeScope);
+    registry.reconcile(activeScope, entries);
+    for (const [id, model] of scopes.get(activeScope)!.entries()) {
+      const entry = entries.find((candidate) => candidate.id === id)!;
+      const visible = Boolean(entry.message) && !registry.isDismissed(activeScope, entry);
+      const expectedVisible = Boolean(model.message) && !model.dismissed;
+      expect({ activeScope, id, visible }).toEqual({ activeScope, id, visible: expectedVisible });
+    }
+  };
+
+  for (const cmd of commands) {
+    if (cmd.kind === "switch") {
+      activeScope = cmd.scope;
+      syncActiveScope();
+    } else if (cmd.kind === "setEntry") {
+      const model = scopes.get(cmd.scope)!.get(cmd.id)!;
+      const nextOccurrence = cmd.bumpOccurrence ? ++occurrenceCounter : model.occurrence;
+      const changed =
+        cmd.message !== model.message || nextOccurrence !== model.occurrence;
+      model.message = cmd.message;
+      model.occurrence = nextOccurrence;
+      if (cmd.message === undefined || changed) {
+        model.dismissed = false;
+      }
+      // The source observes every update, including clears while a scope is inactive.
+      registry.reconcile(cmd.scope, buildEntries(cmd.scope));
+      syncActiveScope();
+    } else {
+      const entries = buildEntries(activeScope);
+      const entry = entries.find((candidate) => candidate.id === cmd.id)!;
+      if (entry.message) {
+        registry.dismiss(activeScope, entry);
+        scopes.get(activeScope)!.get(cmd.id)!.dismissed = true;
+      }
+      syncActiveScope();
+    }
+  }
+}
+
 describe("composer error dismissal registry properties", () => {
+  it("reopens an identical error cleared and raised again while its scope is inactive", () => {
+    replayDismissalCommands([
+      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: "Offline", bumpOccurrence: false },
+      { kind: "switch", scope: "launchpad-b" },
+      { kind: "dismiss", id: "agent-change" },
+      { kind: "switch", scope: "thread-a" },
+      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: undefined, bumpOccurrence: false },
+      { kind: "setEntry", scope: "launchpad-b", id: "agent-change", message: "Offline", bumpOccurrence: false },
+      { kind: "switch", scope: "launchpad-b" },
+    ]);
+  });
+
   it("preserves per-scope dismissals across switches while reopening cleared or new errors", () => {
     fc.assert(
       fc.property(
         fc.array(dismissalCommandArb, { minLength: 1, maxLength: 40, size: "max" }),
-        (commands) => {
-          const registry = createComposerErrorDismissalRegistry();
-          let activeScope: Scope = "thread-a";
-          let occurrenceCounter = 0;
-
-          type ModelEntry = { message?: string; occurrence: number; dismissed: boolean };
-          const scopes = new Map<Scope, Map<EntryId, ModelEntry>>();
-          for (const scope of ["thread-a", "thread-b", "launchpad-a", "launchpad-b"] as const) {
-            const entries = new Map<EntryId, ModelEntry>();
-            for (const id of ["action", "agent-change", "open-application", "skills"] as const) {
-              entries.set(id, { message: undefined, occurrence: 0, dismissed: false });
-            }
-            scopes.set(scope, entries);
-          }
-
-          const buildEntries = (scope: Scope): ComposerErrorDismissalTarget[] =>
-            [...scopes.get(scope)!.entries()].map(([id, state]) => ({
-              id,
-              message: state.message,
-              occurrence: state.occurrence,
-            }));
-
-          const syncActiveScope = () => {
-            const entries = buildEntries(activeScope);
-            registry.reconcile(activeScope, entries);
-            for (const [id, model] of scopes.get(activeScope)!.entries()) {
-              const entry = entries.find((candidate) => candidate.id === id)!;
-              const visible = Boolean(entry.message) && !registry.isDismissed(activeScope, entry);
-              const expectedVisible = Boolean(model.message) && !model.dismissed;
-              expect({ activeScope, id, visible }).toEqual({ activeScope, id, visible: expectedVisible });
-            }
-          };
-
-          for (const cmd of commands) {
-            if (cmd.kind === "switch") {
-              activeScope = cmd.scope;
-              // Reconciling a newly entered scope clears any stale dismissal if the
-              // error cleared or changed while we were away.
-              for (const model of scopes.get(activeScope)!.values()) {
-                if (!model.message) model.dismissed = false;
-              }
-              syncActiveScope();
-            } else if (cmd.kind === "setEntry") {
-              const model = scopes.get(cmd.scope)!.get(cmd.id)!;
-              const nextOccurrence = cmd.bumpOccurrence ? ++occurrenceCounter : model.occurrence;
-              const changed =
-                cmd.message !== model.message || nextOccurrence !== model.occurrence;
-              model.message = cmd.message;
-              model.occurrence = nextOccurrence;
-              if (cmd.message === undefined || changed) {
-                model.dismissed = false;
-              }
-              syncActiveScope();
-            } else {
-              const entries = buildEntries(activeScope);
-              const entry = entries.find((candidate) => candidate.id === cmd.id)!;
-              if (entry.message) {
-                registry.dismiss(activeScope, entry);
-                scopes.get(activeScope)!.get(cmd.id)!.dismissed = true;
-              }
-              syncActiveScope();
-            }
-          }
-        },
+        replayDismissalCommands,
       ),
       { numRuns: 100 },
     );

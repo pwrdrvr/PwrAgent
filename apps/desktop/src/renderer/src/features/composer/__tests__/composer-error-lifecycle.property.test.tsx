@@ -10,6 +10,7 @@ import type {
   ThreadAgentChangeStatus,
 } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
+import { summarizeThreadAgentChange } from "@pwragent/shared/navigation-state";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { Composer as ProductionComposer } from "../Composer";
@@ -544,10 +545,16 @@ async function replayComposerErrors(commands: readonly Command[]): Promise<void>
         });
         setExpectedError(currentScope, "goal", cmd.message);
       } else if (cmd.kind === "setAgentChangeError") {
-        const nextStatus: ThreadAgentChangeStatus | undefined = cmd.message
-          ? { enabled: true, error: cmd.message }
+        const previous = agentChangeByThread[cmd.scope];
+        agentChangeByThread[cmd.scope] = cmd.message
+          ? previous?.error === cmd.message
+            ? previous
+            : summarizeThreadAgentChange({
+              agent: { name: "Fixture agent" },
+              requestedAt: step + 1,
+              error: cmd.message,
+            })
           : undefined;
-        agentChangeByThread[cmd.scope] = nextStatus;
         const formatted = cmd.message ? `Agent change failed: ${cmd.message}` : undefined;
         if (!formatted) {
           dismissedAgentChangeByScope.delete(cmd.scope);
@@ -669,6 +676,18 @@ describe("composer error lifecycle model", () => {
       { kind: "remount" },
       { kind: "setAgentChangeError", scope: "agy-1", message: undefined },
       { kind: "setAgentChangeError", scope: "agy-1", message: "Transient backend error" },
+    ]);
+  });
+
+  it("shows the same agent-change failure again after the owner clears it while another composer is open", async () => {
+    await replayComposerErrors([
+      { kind: "setAgentChangeError", scope: "codex-1", message: "Offline" },
+      { kind: "switch", scope: "codex-1" },
+      { kind: "dismiss", errorKind: "agent-change" },
+      { kind: "switch", scope: "agy-1" },
+      { kind: "setAgentChangeError", scope: "codex-1", message: undefined },
+      { kind: "setAgentChangeError", scope: "codex-1", message: "Offline" },
+      { kind: "switch", scope: "codex-1" },
     ]);
   });
 

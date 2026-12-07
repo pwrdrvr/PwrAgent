@@ -918,5 +918,11 @@ export function serializeNavigationSnapshotForHash(params: {
 export function summarizeThreadAgentChange(
   change: ThreadOverlayState["queuedAgentChange"],
 ): NavigationThreadSummary["agentChange"] {
-  return change ? { enabled: change.agent !== null, ...(change.error ? { error: change.error } : {}) } : undefined;
+  return change
+    ? {
+      enabled: change.agent !== null,
+      requestedAt: change.requestedAt,
+      ...(change.error ? { error: change.error } : {}),
+    }
+    : undefined;
 }

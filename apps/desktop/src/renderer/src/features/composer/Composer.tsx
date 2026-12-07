@@ -13698,6 +13698,7 @@ function useComposerController(props: ComposerProps) {
         message: props.thread?.agentChange?.error
           ? formatAgentChangeStatus(props.thread.agentChange)
           : undefined,
+        occurrence: props.thread?.agentChange?.requestedAt,
       },
       {
         id: "open-application",
