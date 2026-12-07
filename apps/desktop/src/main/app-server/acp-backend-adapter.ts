@@ -1,3 +1,4 @@
+import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { readAcpClientInfo } from "../acp/acp-client-info";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { applicationHost as app } from "../owner-host";
@@ -595,6 +596,8 @@ export type AcpBackendAdapterOptions = {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ) => Promise<unknown>;
+  onGrokWakeReleased?: (sessionId: string) => void;
+  onFollowUpTurnStarted?: (turn: { backend: AcpBackendId; threadId: string; turnId: string }) => void;
   onTurnTerminalIngress?: (turn: { backend: AcpBackendId; threadId: string; turnId: string }) => void;
   recordSubAgents?: (params: {
     backend: AcpBackendId;
@@ -1647,6 +1650,7 @@ export class AcpBackendAdapter {
   private readonly managedMcpGatewayAvailable: boolean;
   private readonly emit: (event: AgentEvent) => Promise<void>;
   private readonly handleServerRequest: AcpBackendAdapterOptions["handleServerRequest"];
+  private readonly awaitedGrokWakes = new Map<string, AcpRuntimeClient>();
   private readonly acpClients = new Map<AcpClientSlot, AcpClientEntry>();
   // Also records the target of an unconfirmed load. A failed load can have
   // opened a worker, so the target must be released before any other load.
@@ -2991,6 +2995,10 @@ export class AcpBackendAdapter {
     return { ...result, targetPromptIndex };
   }
 
+  isGrokWakePending(sessionId: string): boolean {
+    return this.awaitedGrokWakes.has(sessionId);
+  }
+
   supportsActiveAntigravitySteering(sessionId: string): boolean {
     const owner = this.findSessionOwner("acp:antigravity", sessionId);
     return owner !== undefined
@@ -3004,6 +3012,7 @@ export class AcpBackendAdapter {
     backend: AcpBackendId;
     content: AcpPromptContentBlock[];
     interjectionId: string;
+    expectedTurnId?: string;
     parts?: AppServerThreadMessagePart[];
     prompt?: string;
     sessionId: string;
@@ -3039,6 +3048,7 @@ export class AcpBackendAdapter {
     return await client.steerSession({
       sessionId: params.sessionId,
       text: params.text,
+      ...(params.expectedTurnId ? { expectedTurnId: params.expectedTurnId } : {}),
       ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
       ...(params.parts?.length ? { parts: params.parts } : {}),
       content: params.content,
@@ -4984,8 +4994,22 @@ export class AcpBackendAdapter {
       agentDisplayName: agent.name,
       initialRuntimeCapabilities: acpRuntimeCapabilitiesForAgent(agent),
       onSessionStartError: (error) => this.recordSessionStartRejection(agent, error),
-      onTurnStarted: ({ sessionId, turnId }) => {
+      onTurnStarted: ({ sessionId, turnId, native }) => {
+        if (native) this.options.onFollowUpTurnStarted?.({ backend: agent.backendId, threadId: sessionId, turnId });
         this.notifyAcpSessionTurnStarted(agent.backendId, sessionId, turnId, client);
+      },
+      onGrokWakePending: (sessionId, pending) => {
+        if (pending) this.awaitedGrokWakes.set(sessionId, client);
+        else if (this.awaitedGrokWakes.get(sessionId) === client) {
+          this.awaitedGrokWakes.delete(sessionId);
+          this.options.onGrokWakeReleased?.(sessionId);
+        }
+      },
+      onNativeTurnStarted: async ({ sessionId, turnId, startedAt }) => {
+        await this.emit({ backend: agent.backendId, notification: {
+          method: "turn/started",
+          params: { threadId: sessionId, turn: { id: turnId, status: "in_progress", startedAt } },
+        } });
       },
       onElicitationComplete: ({ elicitationId, sessionId, requestId }) => {
         if (!sessionId) {
@@ -5558,9 +5582,11 @@ export class AcpBackendAdapter {
           turnId,
           outcome: "failed",
         });
-        this.liveTurnUsage.delete(
-          [agent.backendId, sessionId, turnId].join(":"),
-        );
+        const usageKey = [agent.backendId, sessionId, turnId].join(":");
+        const wakeUsage = agent.backendId === "acp:grok" && isGrokWakePrompt(turnId)
+          ? this.liveTurnUsage.get(usageKey) : undefined;
+        const failedUsage = usage ?? (wakeUsage && { ...wakeUsage, scope: "turn" as const });
+        this.liveTurnUsage.delete(usageKey);
         this.liveToolUpdateResolver.clearTurn({
           backendId: agent.backendId,
           threadId: sessionId,
@@ -5571,12 +5597,12 @@ export class AcpBackendAdapter {
           threadId: sessionId,
           turnId,
         });
-        if (usage) {
+        if (failedUsage) {
           const notification = acpUsageNotification({
-            envelope: usage,
+            envelope: failedUsage,
             model: selectedAcpModel(agent, this.getSession(agent.backendId, sessionId)),
             threadId: sessionId,
-            totalTokenUsage: usage.tokenUsage,
+            totalTokenUsage: failedUsage.tokenUsage,
             turnId,
           });
           if (notification) {

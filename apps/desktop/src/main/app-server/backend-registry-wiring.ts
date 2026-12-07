@@ -1430,6 +1430,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     acpSessionStore: options?.acpSessionStore,
     recordSubAgents: async (params) => await ports.recordAcpSubAgents(params),
     agentToolMcpServer,
+    onGrokWakeReleased: (threadId) => threadTurnQueue.scheduleThreadDrain({ backend: "acp:grok", threadId }),
+    onFollowUpTurnStarted: (turn) => {
+      // Admission observes the wake even while the preceding terminal is
+      // still making its way through this session's notification queue.
+      context.turnState.registerTurn(turn);
+      context.turnState.rememberTurnInputSource(turn, "agent");
+    },
     onTurnTerminalIngress: (turn) => managedReviewCandidateLedger.retireToolTurn(turn),
     readJobMonitorCreationPreference: (backend, threadId) => ports.isJobMonitorCreationEnabled({ backend, threadId }),
     isTaskMonitorThread: (backend, threadId) => ports.isTaskMonitorThread({ backend, threadId }),

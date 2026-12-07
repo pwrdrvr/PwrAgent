@@ -9,6 +9,7 @@ import type {
 import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurableTurnStart } from "@pwragent/shared/contracts/durable-turn-requests";
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
+import { GrokTurnTargetChanged, isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
 import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
@@ -774,6 +775,7 @@ import {
 import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
+  ThreadTurnQueueDispatchBusy,
   ThreadTurnQueueDispatchDeferred,
   QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
@@ -8245,7 +8247,8 @@ export class DesktopBackendRegistry {
         worktreeRoot,
       });
     }
-    await this.emit({
+    let startPublication: Promise<void> | undefined;
+    const publishStarted = () => startPublication ??= this.emit({
       backend: params.backend,
       notification: {
         method: "turn/started",
@@ -8261,11 +8264,16 @@ export class DesktopBackendRegistry {
       },
     });
 
+    // Grok can start its own turn while the operator prompt is being prepared.
+    // Publish the operator start at dispatch, when the client owns the turn.
+    const grok = params.backend === "acp:grok";
+    if (!grok) await publishStarted();
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
       result = await client.startPrompt({
         sessionId: params.threadId,
+        ...(grok ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
         promptContent: promptPayload.promptContent,
         parts: promptPayload.parts,
@@ -8277,6 +8285,13 @@ export class DesktopBackendRegistry {
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
       });
     } catch (error) {
+      if (error instanceof ThreadTurnQueueDispatchBusy) {
+        if (params.managedReviewLedger) {
+          this.managedReviewService.candidateLedger.retireToolTurn({ ...params, turnId: syntheticStartedTurnId });
+        }
+        throw error;
+      }
+      if (grok) await publishStarted();
       await this.emit({
         backend: params.backend,
         notification: {
@@ -8298,6 +8313,8 @@ export class DesktopBackendRegistry {
       });
       throw error;
     }
+    // Runtime clients that acknowledge dispatch directly also need an owner start.
+    if (grok && !startPublication) await publishStarted();
     this.invalidateThreadListCache(params.backend);
     // ACP agents report no user item for the prompt itself. Publish the copy
     // the owner just recorded, under the replay's id, so a window that holds
@@ -15455,6 +15472,8 @@ export class DesktopBackendRegistry {
       if (event.backend === "codex" && isPendingTurnId(notification.params.threadId, turnId)) {
         return event;
       }
+      // An incoming wake cannot acknowledge a staged operator message.
+      if (event.backend === "acp:grok" && isGrokWakePrompt(turnId)) return event;
       const pending = this.findPendingThreadMessageContext({
         backend: event.backend,
         threadId: notification.params.threadId,
@@ -15975,8 +15994,10 @@ export class DesktopBackendRegistry {
             steered.disposition === "queued" ? "queued" : "steered",
         };
       } catch (error) {
-        if (error instanceof ActiveTurnControlPreconditionError) {
-          return failure(error.code, error.message, {
+        if (error instanceof ActiveTurnControlPreconditionError || error instanceof GrokTurnTargetChanged) {
+          const code = error instanceof ActiveTurnControlPreconditionError ? error.code
+            : error.activeTurnId ? "stale_target" : "no_active_turn";
+          return failure(code, error.message, {
             ...(error.activeTurnId
               ? { activeTurnId: error.activeTurnId }
               : {}),
@@ -16040,12 +16061,15 @@ export class DesktopBackendRegistry {
     // Invoke cancel without an intervening await after the final active-turn
     // check. The shared ACP prompt lock prevents the next queued prompt from
     // starting until this cancellation request has been delivered.
-    const cancellation = lease
-      ? lease.client.cancelSession(params.threadId)
-      : this.acpBackend.cancelRunningSession(params.backend, params.threadId);
-    if (await cancellation === false) {
+    if (lease) {
+      if (params.backend === "acp:grok") await lease.client.cancelSession(params.threadId, params.turnId);
+      else await lease.client.cancelSession(params.threadId);
+    } else if (await this.acpBackend.cancelRunningSession(params.backend, params.threadId) === false) {
       throw new Error("The process running this Antigravity turn has disconnected.");
     }
+    // A native wake has no outstanding session/prompt. Its own correlated
+    // terminal acknowledges cancellation and releases queued sends.
+    if (params.backend === "acp:grok" && isGrokWakePrompt(params.turnId)) return params;
     await this.emit({
       backend: params.backend,
       notification: {
@@ -17119,6 +17143,7 @@ export class DesktopBackendRegistry {
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
+            ...(acpBackend === "acp:grok" ? { expectedTurnId: params.expectedTurnId } : {}),
             prompt: promptPayload.prompt,
             ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
@@ -18433,6 +18458,7 @@ export class DesktopBackendRegistry {
     )) {
       return true;
     }
+    if (backend === "acp:grok" && this.acpBackend.isGrokWakePending(threadId)) return true;
     return this.context.turnState.hasRegisteredTurnForThread({ backend, threadId });
   }
 
