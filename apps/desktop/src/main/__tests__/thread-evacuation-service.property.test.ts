@@ -1,0 +1,156 @@
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
+import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread-instance-handoff";
+import { ThreadEvacuationService, type ThreadEvacuationDependencies } from "../federation/thread-evacuation-service";
+
+async function ticks(count: number): Promise<void> {
+  for (let index = 0; index < count; index += 1) await Promise.resolve();
+}
+
+type Plan = { summaryTicks: number; sendTicks: number; summaryFails: boolean; sendFails: boolean };
+
+function harness(plans: Plan[], limits = { summary: 4, transfer: 2 }) {
+  let id = 0;
+  const active = { summary: 0, transfer: 0, maxSummary: 0, maxTransfer: 0 };
+  const updates: ThreadEvacuationSnapshot[] = [];
+  const plan = (threadId: string) => plans[Number(threadId.slice(1))]!;
+  const deps: ThreadEvacuationDependencies = {
+    newId: () => `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+    now: () => 1,
+    summaryConcurrency: limits.summary,
+    transferConcurrency: limits.transfer,
+    onUpdate: (snapshot) => updates.push(snapshot),
+    summarize: vi.fn(async ({ threadId }) => {
+      active.summary += 1;
+      active.maxSummary = Math.max(active.maxSummary, active.summary);
+      try {
+        await ticks(plan(threadId).summaryTicks);
+        if (plan(threadId).summaryFails) throw new Error("summary failed");
+        return { summary: `summary of ${threadId}`, source: "agent" as const, warnings: [] };
+      } finally {
+        active.summary -= 1;
+      }
+    }),
+    send: vi.fn(async (request, options) => {
+      active.transfer += 1;
+      active.maxTransfer = Math.max(active.maxTransfer, active.transfer);
+      try {
+        await ticks(plan(request.sourceThreadId).sendTicks);
+        options.signal?.throwIfAborted();
+        if (plan(request.sourceThreadId).sendFails) throw new Error("Studio can't reach commit 3f9a1c2.");
+        return {
+          handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+          backend: "codex" as const, threadId: `moved-${request.sourceThreadId}`, directoryPath: "/w",
+          sourceArchived: false, sourceLocked: true, warnings: [],
+        };
+      } finally {
+        active.transfer -= 1;
+      }
+    }),
+  };
+  const service = new ThreadEvacuationService(deps);
+  const start = (overrides: { defaults?: object } = {}) => service.start({
+    targetInstanceId: "pwr_studio", targetLabel: "Studio", quitWhenDone: true,
+    defaults: { summaryMode: "agent", ...overrides.defaults },
+    threads: plans.map((_, index) => ({ backend: "codex" as const, threadId: `t${index}` })),
+  });
+  const settled = async () => {
+    for (let index = 0; index < 10_000 && service.snapshot()?.phase === "running"; index += 1) await Promise.resolve();
+    return service.snapshot()!;
+  };
+  return { service, deps, active, updates, start, settled };
+}
+
+const planArbitrary = fc.record({
+  summaryTicks: fc.nat({ max: 6 }),
+  sendTicks: fc.nat({ max: 6 }),
+  summaryFails: fc.boolean(),
+  sendFails: fc.boolean(),
+});
+
+describe("ThreadEvacuationService", () => {
+  it("settles every thread as its own move would, within the concurrency bounds", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(planArbitrary, { minLength: 1, maxLength: 9 }), async (plans) => {
+      const { active, start, settled } = harness(plans);
+      start();
+      const snapshot = await settled();
+      const expected = plans.map((plan) => plan.summaryFails || plan.sendFails ? "failed" : "moved");
+      expect(snapshot.threads.map((thread) => thread.status)).toEqual(expected);
+      expect(snapshot.phase).toBe(expected.includes("failed") ? "partial" : "done");
+      expect(active.maxSummary).toBeLessThanOrEqual(4);
+      expect(active.maxTransfer).toBeLessThanOrEqual(2);
+      for (const thread of snapshot.threads) {
+        if (thread.status === "failed") expect(thread.error).toBeTruthy();
+        if (thread.status === "moved") expect(thread.result?.threadId).toBe(`moved-${thread.threadId}`);
+      }
+    }));
+  });
+
+  it("never runs a third transfer when a slot frees as a newcomer arrives", async () => {
+    // Counterexample the property found: the woken waiter and a newcomer both took one freed slot.
+    const plans = [
+      { summaryTicks: 0, sendTicks: 2, summaryFails: false, sendFails: false },
+      { summaryTicks: 5, sendTicks: 0, summaryFails: false, sendFails: false },
+      { summaryTicks: 0, sendTicks: 5, summaryFails: false, sendFails: false },
+      { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: false },
+    ];
+    const { active, start, settled } = harness(plans);
+    start();
+    await settled();
+    expect(active.maxTransfer).toBeLessThanOrEqual(2);
+  });
+
+  it("moves each thread with its own summary and the run's defaults", async () => {
+    const plans = [{ summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: false }];
+    const { deps, start, settled } = harness(plans);
+    start({ defaults: { backend: "claude", model: "opus" } });
+    await settled();
+    expect(deps.send).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "move", sourceThreadId: "t0", continuation: { summaryMode: "agent", backend: "claude", model: "opus" } }),
+      expect.objectContaining({ summary: { summary: "summary of t0", source: "agent", warnings: [] } }),
+    );
+  });
+
+  it("cancels what has not moved and keeps what has", async () => {
+    const plans = [
+      { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: false },
+      { summaryTicks: 50, sendTicks: 0, summaryFails: false, sendFails: false },
+    ];
+    const { service, start, settled } = harness(plans);
+    const { evacuationId } = start();
+    for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    expect(service.snapshot()!.threads[0]!.status).toBe("moved");
+    service.cancel(evacuationId);
+    const snapshot = await settled();
+    expect(snapshot.threads.map((thread) => thread.status)).toEqual(["moved", "cancelled"]);
+    expect(snapshot.phase).toBe("cancelled");
+  });
+
+  it("retries only failed threads, keeping summaries already written", async () => {
+    const plans = [
+      { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: false },
+      { summaryTicks: 0, sendTicks: 0, summaryFails: false, sendFails: true },
+    ];
+    const { service, deps, start, settled } = harness(plans);
+    const { evacuationId } = start();
+    const first = await settled();
+    expect(first.phase).toBe("partial");
+    const failedHandoff = first.threads[1]!.handoffId;
+    plans[1]!.sendFails = false;
+    service.retryFailed(evacuationId);
+    const second = await settled();
+    expect(second.phase).toBe("done");
+    expect(second.threads[1]!.handoffId).not.toBe(failedHandoff);
+    expect(deps.summarize).toHaveBeenCalledTimes(2);
+    expect(deps.send).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses a second run while one is running, and an empty selection", () => {
+    const plans = [{ summaryTicks: 5, sendTicks: 5, summaryFails: false, sendFails: false }];
+    const { service, start } = harness(plans);
+    start();
+    expect(() => start()).toThrow("A move to another machine is already running.");
+    expect(() => service.start({ targetInstanceId: "x", threads: [], defaults: {}, quitWhenDone: false }))
+      .toThrow();
+  });
+});

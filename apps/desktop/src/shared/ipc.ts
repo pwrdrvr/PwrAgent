@@ -30,6 +30,14 @@ export const FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL =
  * it, so the window can tell a cancel from a failure without reading prose.
  */
 export const THREAD_HANDOFF_CANCELLED_MESSAGE = "thread_handoff_cancelled";
+export const FEDERATION_EVACUATION_START_CHANNEL = "federation:evacuation-start";
+export const FEDERATION_EVACUATION_CANCEL_CHANNEL = "federation:evacuation-cancel";
+export const FEDERATION_EVACUATION_RETRY_FAILED_CHANNEL = "federation:evacuation-retry-failed";
+export const FEDERATION_EVACUATION_SNAPSHOT_CHANNEL = "federation:evacuation-snapshot";
+/** Main → this machine's windows: a Move Work to Another Machine run changed. */
+export const FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL = "federation:evacuation-updated";
+/** Main → one main window: open Move Work to Another Machine (the quit dialog, the app menu). */
+export const WINDOW_OPEN_EVACUATION_CHANNEL = "window:open-evacuation";
 export const FEDERATION_PUSH_COMPOSER_FILE_CHANNEL =
   "federation:push-composer-file";
 export const FEDERATION_CANCEL_COMPOSER_FILE_PUSH_CHANNEL =

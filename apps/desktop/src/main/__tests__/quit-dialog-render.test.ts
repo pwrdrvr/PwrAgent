@@ -50,6 +50,20 @@ const items: QuitBlockerItem[] = [
 ];
 
 describe("quit dialog HTML", () => {
+  it("offers Move Work to Another Machine on its own row above Wait and Quit, and sizes for it", () => {
+    const base = {
+      countdownSeconds: 10, inProgressThreadCount: 1, terminalSessionCount: 0, actionRunCount: 0,
+      items: items.slice(0, 1), navigationPrefix: "pwragent-quit-confirmation://tok/",
+      colorScheme: "dark" as const, palette: QUIT_DIALOG_PALETTES.dark,
+    };
+    const html = buildQuitConfirmationHtml({ ...base, moveWorkAvailable: true });
+    expect(html).toContain('<button id="move-work" class="secondary" type="button">Move Work to Another Machine…</button>');
+    expect(html.indexOf('id="move-work"')).toBeLessThan(html.indexOf('id="wait"'));
+    expect(html).toContain('send("move-work")');
+    expect(buildQuitConfirmationHtml(base)).not.toContain('id="move-work"');
+    expect(estimateQuitDialogHeight({ ...base, moveWorkAvailable: true }) - estimateQuitDialogHeight(base)).toBe(42);
+  });
+
   it("names pending cleanup work and explains restart recovery", () => {
     const html = buildQuitConfirmationHtml({ countdownSeconds: 10, inProgressThreadCount: 0,
       terminalSessionCount: 0, actionRunCount: 0, archiveCleanupCount: 130, items: [],

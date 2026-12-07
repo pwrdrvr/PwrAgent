@@ -101,9 +101,16 @@ import { buildThreadHandoffTargets } from "./features/federation/thread-handoff-
 import {
   SendThreadToMachineDialog,
   type FindThreadHandoffRepository,
+  type LoadThreadHandoffTargetBackends,
   type SendThreadToMachineRequest,
   type SendThreadToMachineSource,
 } from "./features/federation/SendThreadToMachineDialog";
+import { EvacuateDialog, type EvacuationCandidate } from "./features/federation/EvacuateDialog";
+import type { ProjectIdentity } from "./lib/federation-project-match";
+import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread-instance-handoff";
+
+/** What Move Work to Another Machine opens with, from the quit dialog or a menu. */
+type OpenEvacuationRequest = { quitWhenDone?: boolean; targetInstanceId?: string };
 import {
   ThreadHandoffBandContext,
   LiveThreadHandoff,
@@ -3317,13 +3324,11 @@ function DesktopAppShell(props: {
     },
     [findFederatedCounterpartDirectory],
   );
-  const sendToMachineSource = ((): SendThreadToMachineSource | undefined => {
-    if (!sendToMachineThread) {
-      return undefined;
-    }
-    const identityKey = threadSummaryIdentityKey(sendToMachineThread);
-    const live = navigation.threads.find((thread) =>
-      threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
+  /**
+   * The thread's Git project as a receiver looks it up, or undefined for a
+   * workspace without Git, which travels as an archive.
+   */
+  const handoffProjectFor = (live: NavigationThreadSummary): ProjectIdentity | undefined => {
     // The primary workspace decides the project, as sidebar grouping does.
     const linked = live.linkedDirectories[0];
     const descriptor = linked ? classifyDirectory(linked) : undefined;
@@ -3340,7 +3345,7 @@ function DesktopAppShell(props: {
       || live.gitWorkingState
       || directoryRow?.gitStatus,
     );
-    const project = isGitProject && descriptor
+    return isGitProject && descriptor
       ? {
           kind: "directory" as const,
           label: directoryRow?.label ?? descriptor.label,
@@ -3351,8 +3356,24 @@ function DesktopAppShell(props: {
           ...(directoryRow?.repositoryKeys !== undefined ? { repositoryKeys: directoryRow.repositoryKeys } : {}),
         }
       : undefined;
+  };
+  const sendToMachineSource = ((): SendThreadToMachineSource | undefined => {
+    if (!sendToMachineThread) {
+      return undefined;
+    }
+    const identityKey = threadSummaryIdentityKey(sendToMachineThread);
+    const live = navigation.threads.find((thread) =>
+      threadSummaryIdentityKey(thread) === identityKey) ?? sendToMachineThread;
+    const linked = live.linkedDirectories[0];
+    const project = handoffProjectFor(live);
+    const backend = windowBackendSummaries.backends.find((summary) => summary.kind === live.source);
     return {
       title: live.title,
+      backend: live.source,
+      ...(backend ? { backendLabel: backend.label, backendAvailable: backend.available } : {}),
+      executionMode: live.executionMode ?? "default",
+      ...(live.model ? { model: live.model } : {}),
+      ...(live.reasoningEffort ? { reasoningEffort: live.reasoningEffort } : {}),
       ...(project ? { project } : {}),
       ...(live.gitBranch ?? linked?.gitBranch
         ? { gitBranch: live.gitBranch ?? linked?.gitBranch }
@@ -3360,6 +3381,66 @@ function DesktopAppShell(props: {
       ...(live.gitWorkingState ? { gitWorkingState: live.gitWorkingState } : {}),
       busy: live.threadStatus === "active",
     };
+  })();
+  // The receiver's agents, models and access levels, for "Continue with".
+  const listBackends = desktopApi?.listBackends;
+  const loadThreadHandoffTargetBackends = useCallback<LoadThreadHandoffTargetBackends>(
+    async (instanceId) => {
+      if (!listBackends) return [];
+      const response = await listBackends({
+        includeUnavailable: true,
+        federationTarget: { scope: "remote", instanceId },
+      });
+      return response.backends;
+    },
+    [listBackends],
+  );
+  // Move Work to Another Machine: the dialog's opening request, and the run in main.
+  const [evacuationRequest, setEvacuationRequest] = useState<OpenEvacuationRequest>();
+  const [evacuationSnapshot, setEvacuationSnapshot] = useState<ThreadEvacuationSnapshot>();
+  const [evacuationStart, setEvacuationStart] = useState<{ starting?: boolean; error?: string }>({});
+  useEffect(() => {
+    if (!desktopApi?.onOpenEvacuation) return;
+    return desktopApi.onOpenEvacuation((request) => {
+      setEvacuationStart({});
+      setEvacuationRequest(request);
+    });
+  }, [desktopApi]);
+  useEffect(() => {
+    if (!desktopApi?.onThreadEvacuationUpdated) return;
+    return desktopApi.onThreadEvacuationUpdated(setEvacuationSnapshot);
+  }, [desktopApi]);
+  const evacuationOpen = evacuationRequest !== undefined;
+  useEffect(() => {
+    if (!evacuationOpen || !desktopApi?.readThreadEvacuation) return;
+    let cancelled = false;
+    void desktopApi.readThreadEvacuation().then((snapshot) => {
+      if (!cancelled && snapshot) setEvacuationSnapshot(snapshot);
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopApi, evacuationOpen]);
+  // Built only while the dialog is open, from the rows this window holds.
+  const evacuationCandidates = ((): EvacuationCandidate[] => {
+    if (!evacuationOpen) return [];
+    return navigation.threads
+      .filter((thread) => !thread.federation && !thread.codexNativeSubAgent && !thread.archivedAt
+        && !thread.settledAt && !thread.lock?.continuation)
+      .map((thread): EvacuationCandidate => {
+        const project = handoffProjectFor(thread);
+        return {
+          key: threadSummaryIdentityKey(thread),
+          backend: thread.source,
+          threadId: thread.id,
+          title: thread.title,
+          state: thread.threadStatus === "active"
+            ? "running"
+            : thread.lastTurnFailedAt ? "attention" : thread.inbox?.inInbox ? "unread" : "idle",
+          ...(project ? { project } : {}),
+          ...(thread.lock ? { unavailableReason: "Locked" } : {}),
+        };
+      });
   })();
   const threadHandoffs = useThreadHandoffTransfers(desktopApi);
   const handoffTransfers = threadHandoffs.transfers;
@@ -3407,11 +3488,14 @@ function DesktopAppShell(props: {
     handoffThreadsRef.current.set(threadKey, thread);
     const targetLabel = threadHandoffTargets.find((target) =>
       target.instanceId === request.targetInstanceId)?.label ?? request.targetInstanceId;
+    const agentLabel = windowBackendSummaries.backends.find((summary) => summary.kind === thread.source)?.label;
     void threadHandoffs.start({
       sourceThreadId: thread.id,
+      sourceBackend: thread.source,
       threadKey,
       title: thread.title,
       targetLabel,
+      ...(agentLabel ? { agentLabel } : {}),
       choice: request,
     });
   };
@@ -3497,21 +3581,26 @@ function DesktopAppShell(props: {
         const result = transfer.result;
         // A Move whose archive could not be confirmed is a completed Copy, and
         // says so: the backend returns the ready destination with a warning.
-        const moved = transfer.choice.operation === "move" && result.sourceArchived;
+        // A continuation Move locks the source rather than archiving it.
+        const moved = transfer.choice.operation === "move"
+          && (result.sourceArchived || result.sourceLocked === true);
         const link = {
           backend: result.backend,
           threadId: result.threadId,
           instanceId: result.instanceId,
           instanceLabel: transfer.targetLabel,
         };
+        const continuedTitle = result.title ?? transfer.title;
         showAppNotice({
           id: `thread-handoff:${result.handoffId}`,
           title: `${moved ? "Moved" : "Copied"} to ${transfer.targetLabel}`,
-          message: moved
-            ? `The original thread is archived.${
-              transfer.choice.targetRepositoryPath ? " Its worktree stays on disk." : ""
-            }`
-            : "The original thread is still here.",
+          message: transfer.choice.continuation
+            ? `\u201c${continuedTitle}\u201d continues there${moved ? "" : " too"}.`
+            : moved
+              ? `The original thread is archived.${
+                transfer.choice.targetRepositoryPath ? " Its worktree stays on disk." : ""
+              }`
+              : "The original thread is still here.",
           ...(result.warnings.length > 0 ? { detail: result.warnings.join("\n") } : {}),
           tone: result.warnings.length > 0 ? "warning" : "success",
           autoDismiss: result.warnings.length === 0,
@@ -3519,7 +3608,13 @@ function DesktopAppShell(props: {
           // operator went back to work. It offers the way there instead.
           ...(inDialog
             ? {}
-            : { actions: [{ label: "Open Thread", tone: "primary" as const, onClick: () => showThreadFromLink(link) }] }),
+            : {
+                actions: [{
+                  label: `Open on ${transfer.targetLabel}`,
+                  tone: "primary" as const,
+                  onClick: () => showThreadFromLink(link),
+                }],
+              }),
         });
         removeThreadHandoff(transfer.handoffId);
         if (inDialog) {
@@ -4468,6 +4563,53 @@ function DesktopAppShell(props: {
         onShowThread={showThreadFromLink}
         threads={navigation.threads}
       >
+        {evacuationRequest ? (
+          <EvacuateDialog
+            candidates={evacuationCandidates}
+            targets={threadHandoffTargets}
+            {...(evacuationRequest.targetInstanceId ? { initialTargetId: evacuationRequest.targetInstanceId } : {})}
+            initialQuitWhenDone={evacuationRequest.quitWhenDone === true}
+            findRepository={findThreadHandoffRepository}
+            loadTargetBackends={loadThreadHandoffTargetBackends}
+            {...(evacuationSnapshot ? { snapshot: evacuationSnapshot } : {})}
+            starting={evacuationStart.starting === true}
+            {...(evacuationStart.error ? { error: evacuationStart.error } : {})}
+            onStart={(request) => {
+              if (!desktopApi?.startThreadEvacuation) return;
+              setEvacuationStart({ starting: true });
+              void desktopApi.startThreadEvacuation(request).then(
+                (snapshot) => {
+                  setEvacuationSnapshot(snapshot);
+                  setEvacuationStart({});
+                },
+                (error: unknown) => setEvacuationStart({ error: error instanceof Error ? error.message : String(error) }),
+              );
+            }}
+            onCancelRun={(evacuationId) => {
+              void desktopApi?.cancelThreadEvacuation?.({ evacuationId });
+            }}
+            onRetryFailed={(evacuationId) => {
+              void desktopApi?.retryFailedThreadEvacuation?.({ evacuationId }).then(setEvacuationSnapshot);
+            }}
+            onOpenResult={(result) => {
+              setEvacuationRequest(undefined);
+              showThreadFromLink({
+                backend: result.backend,
+                threadId: result.threadId,
+                instanceId: result.instanceId,
+                ...(evacuationSnapshot?.targetLabel ? { instanceLabel: evacuationSnapshot.targetLabel } : {}),
+              });
+            }}
+            onQuit={() => {
+              void desktopApi?.quitApp?.();
+            }}
+            onClose={() => {
+              setEvacuationRequest(undefined);
+              // A finished run is done with; a running one is shown again on reopen.
+              setEvacuationSnapshot((current) => current?.phase === "running" ? current : undefined);
+            }}
+          />
+        ) : null}
         {sendToMachineThread && sendToMachineSource ? (
           <LiveThreadHandoff store={threadHandoffStore} handoffId={dialogHandoff?.handoffId}>
             {(liveHandoff) => (
@@ -4476,6 +4618,10 @@ function DesktopAppShell(props: {
                 source={sendToMachineSource}
                 targets={threadHandoffTargets}
                 findRepository={findThreadHandoffRepository}
+                loadTargetBackends={loadThreadHandoffTargetBackends}
+                desktopApi={desktopApi}
+                fullAccessWarningDismissed={settings.snapshot?.experimental.fullAccessRiskWarningDismissed.value ?? false}
+                onDismissFullAccessWarning={handleDismissFullAccessRiskWarning}
                 {...(liveHandoff ? { transfer: liveHandoff } : {})}
                 {...(sendToMachineEntry.flyFrom ? { flyFrom: sendToMachineEntry.flyFrom } : {})}
                 {...(sendToMachineEntry.initialChoice

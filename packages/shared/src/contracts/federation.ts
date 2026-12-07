@@ -44,6 +44,11 @@ export const FEDERATION_CAPABILITIES = [
   "service_forward_v2",
   "file_push",
   "thread_handoff",
+  /**
+   * The receiver imports continuation handoffs (package v3): a fresh thread on
+   * any backend from a summary, with Git state as a bundle.
+   */
+  "thread_handoff_continuation_v1",
   "file_pull",
   "event_subscriptions",
   "turn_input_blobs",

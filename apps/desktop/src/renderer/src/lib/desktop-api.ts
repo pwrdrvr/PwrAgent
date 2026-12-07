@@ -173,6 +173,9 @@ import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
   RetryThreadHandoffNowRequest,
+  StartThreadEvacuationRequest,
+  ThreadEvacuationIdRequest,
+  ThreadEvacuationSnapshot,
   ThreadHandoffProgress,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import type {
@@ -1245,6 +1248,19 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Progress of handoffs this window started. Returns an unsubscribe. */
   onThreadHandoffProgress?: (
     callback: (progress: ThreadHandoffProgress) => void,
+  ) => () => void;
+  /** Starts Move Work to Another Machine. Refused while one is running. */
+  startThreadEvacuation?: (request: StartThreadEvacuationRequest) => Promise<ThreadEvacuationSnapshot>;
+  /** Stops what has not reached the receiver. Moved threads stay moved. */
+  cancelThreadEvacuation?: (request: ThreadEvacuationIdRequest) => Promise<void>;
+  retryFailedThreadEvacuation?: (request: ThreadEvacuationIdRequest) => Promise<ThreadEvacuationSnapshot>;
+  /** The current or last run, or null. */
+  readThreadEvacuation?: () => Promise<ThreadEvacuationSnapshot | null>;
+  /** Every change to a run. Returns an unsubscribe. */
+  onThreadEvacuationUpdated?: (callback: (snapshot: ThreadEvacuationSnapshot) => void) => () => void;
+  /** Main asks this window to open Move Work to Another Machine (quit dialog, app menu). */
+  onOpenEvacuation?: (
+    callback: (request: { quitWhenDone?: boolean; targetInstanceId?: string }) => void,
   ) => () => void;
   /**
    * Copy a file from this machine to the owner of a remote thread, for a

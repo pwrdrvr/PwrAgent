@@ -27,6 +27,7 @@ import {
   type IntegratedTerminalQuitThread,
 } from "../terminal/integrated-terminal-service";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { requestOpenEvacuation } from "./window-open-evacuation";
 import {
   focusActiveQuitConfirmationDialog,
   showQuitConfirmationDialog,
@@ -88,6 +89,7 @@ export type QuitManagerDependencies = {
     items?: QuitBlockerItem[];
     refresh?: () => Promise<QuitConfirmationDialogSnapshot>;
     quietRestart?: () => Promise<boolean>;
+    moveWork?: () => void;
   }) => Promise<QuitConfirmationDialogResult>;
   /**
    * Raise the confirmation prompt that is already open. Returns false when
@@ -109,6 +111,12 @@ export type QuitManagerDependencies = {
    */
   quietForRestart?: () => Promise<void>;
   resumeAfterCancelledQuietRestart?: () => void;
+  /**
+   * Move Work to Another Machine: returns an opener when a federation peer
+   * can take this machine's threads, read when the dialog opens. Choosing
+   * it cancels the quit and opens that dialog set to quit when done.
+   */
+  moveWorkOpener?: () => (() => void) | undefined;
   /** Hold new automation launches until quitting proceeds or the prompt closes. */
   quiesceAutomationDispatch?: () => () => Promise<void> | void;
   /**
@@ -327,6 +335,7 @@ export function createQuitManager(
             return true;
           })()
         : undefined;
+      const moveWork = snapshot.threadIds.length > 0 ? dependencies.moveWorkOpener?.() : undefined;
       try {
         resolution = await (dependencies.confirm ?? showQuitConfirmationDialog)({
           countdownSeconds: QUIT_CONFIRMATION_COUNTDOWN_SECONDS,
@@ -345,6 +354,7 @@ export function createQuitManager(
               dependencies.log,
             ),
           ...(quietRestart ? { quietRestart } : {}),
+          ...(moveWork ? { moveWork } : {}),
         });
         // Quit Now is the operator's explicit override of the quiet default.
         if (resolution === "countdown-expired" && options.quietRestart && quietRestart) {
@@ -352,6 +362,7 @@ export function createQuitManager(
         }
         if (
           resolution !== "manual-cancel"
+          && resolution !== "move-work"
           && !beforeQuitAuthorized
           && pendingBeforeQuit
           && !pendingBeforeQuit()
@@ -377,7 +388,7 @@ export function createQuitManager(
         terminalThreadKeys: snapshot.terminalThreadKeys,
         threadIds: snapshot.threadIds,
       });
-      if (resolution === "manual-cancel") {
+      if (resolution === "manual-cancel" || resolution === "move-work") {
         dependencies.cancelShutdown?.();
         pendingPerformQuit = undefined;
         pendingBeforeQuit = undefined;
@@ -813,6 +824,12 @@ export const appQuitManager = createQuitManager({
     });
   },
   resumeAfterCancelledQuietRestart: () => getDesktopBackendRegistry().cancelQuietRestart(true),
+  moveWorkOpener: () => getDesktopFederationRuntime().connectedPeerTargets()
+    .some((peer) => peer.capabilities.includes("thread_handoff_continuation_v1"))
+    ? () => {
+        requestOpenEvacuation({ quitWhenDone: true });
+      }
+    : undefined,
   // Map/store reads only, no peer round trip. Names remembered from peer
   // snapshots keep remote blockers readable without delaying shutdown.
   resolveThreadTitles: resolveCurrentQuitBlockerTitles,

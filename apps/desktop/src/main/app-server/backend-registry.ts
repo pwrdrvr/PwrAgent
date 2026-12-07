@@ -321,6 +321,7 @@ import {
   type NavigationLaunchpadAgent,
   type SetThreadLockResponse,
   type ThreadLock,
+  type ThreadLockContinuation,
   type ThreadLockSource,
   type CodexEnvironmentOption,
   type EditGroupCommitInput,
@@ -11554,8 +11555,12 @@ export class DesktopBackendRegistry {
     }
   }
 
-  withThreadHandoff<T>(threadId: string, work: () => Promise<T>): Promise<T> {
-    return this.threadWorkspaceService.withThreadHandoff(threadId, work);
+  withThreadHandoff<T>(threadId: string, work: () => Promise<T>, backend: AppServerBackendKind = "codex"): Promise<T> {
+    return this.threadWorkspaceService.withThreadHandoff(threadId, work, backend);
+  }
+
+  resolveHandoffSourceCwd(backend: AppServerBackendKind, threadId: string): Promise<string | undefined> {
+    return this.threadWorkspaceService.resolveHandoffSourceCwd(backend, threadId);
   }
 
   allocateHandoffWorktreePath(repositoryPath: string): Promise<string> {
@@ -12910,6 +12915,17 @@ export class DesktopBackendRegistry {
       }
     }));
     return results.filter(Boolean).length;
+  }
+
+  /**
+   * Resolves once the thread has no registered turn, or at the deadline. A
+   * handoff waits on this for a turn to wrap up or for its summary turn.
+   */
+  async waitForThreadTurnsToEnd(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    timeoutMs: number,
+  ): Promise<"ended" | "deadline"> {
+    return await this.waitForQuietRestartTurns([{ ...thread, turnId: "" }], timeoutMs);
   }
 
   /** Resolves once no targeted thread has a registered turn, or at the deadline. */
@@ -18691,6 +18707,11 @@ export class DesktopBackendRegistry {
       threadId: string;
       locked: boolean;
       note?: string;
+      /**
+       * A Move to another machine: replaces any lock with a `handoff` lock
+       * that links to the thread that took the work over.
+       */
+      continuation?: ThreadLockContinuation;
     },
     origin: { source: ThreadLockSource; sourceInstanceId?: FederationInstanceId },
     /** False leaves a queue the lock held for the caller to resume. */
@@ -18699,7 +18720,18 @@ export class DesktopBackendRegistry {
     const identity = { backend: request.backend, threadId: request.threadId };
     const current = await this.readThreadLock(request.backend, request.threadId);
     let lock: ThreadLock | undefined;
-    if (request.locked) {
+    if (request.locked && request.continuation) {
+      if (current?.continuation?.handoffId === request.continuation.handoffId) {
+        return { ...identity, lock: current };
+      }
+      const note = normalizeThreadLockNote(request.note);
+      lock = {
+        ...(note ? { note } : {}),
+        lockedAt: Date.now(),
+        source: "handoff",
+        continuation: request.continuation,
+      };
+    } else if (request.locked) {
       const note = request.note === undefined
         ? current?.note
         : normalizeThreadLockNote(request.note);
@@ -18710,6 +18742,8 @@ export class DesktopBackendRegistry {
         ...(current
           ? current.sourceInstanceId ? { sourceInstanceId: current.sourceInstanceId } : {}
           : origin.sourceInstanceId ? { sourceInstanceId: origin.sourceInstanceId } : {}),
+        // Re-noting a moved thread keeps its link to where the work went.
+        ...(current?.continuation ? { continuation: current.continuation } : {}),
       };
       if (current && current.note === lock.note) {
         return { ...identity, lock: current };

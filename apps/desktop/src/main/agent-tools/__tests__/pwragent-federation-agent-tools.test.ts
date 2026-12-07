@@ -20,6 +20,27 @@ describe("pwragent federation agent tools", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it("passes a continuation through, and refuses one that sets access", async () => {
+    const handler = vi.fn(async () => ({ ok: false as const, error: { code: "peer_unavailable" as const, message: "offline" } }));
+    const router = buildPwrAgentFederationToolRouter(handler);
+    const args = {
+      sourceThreadId: "t", targetInstanceId: "pwr_mac", operation: "move", sourceBackend: "acp:antigravity",
+      continuation: { backend: "claude", model: " opus ", summaryMode: "digest", runningPolicy: "wait", instructions: "Run tests" },
+    };
+    const call = { threadId: "caller", turnId: "turn", callId: "call", namespace: "pwragent", tool: "handoff_instance_thread", arguments: args };
+    await router.handleDynamicToolCall({ backend: "codex", call });
+    expect(handler).toHaveBeenCalledWith(expect.objectContaining({ args: {
+      sourceThreadId: "t", targetInstanceId: "pwr_mac", operation: "move", sourceBackend: "acp:antigravity",
+      continuation: { backend: "claude", model: "opus", summaryMode: "digest", runningPolicy: "wait", instructions: "Run tests" },
+    } }));
+    handler.mockClear();
+    for (const continuation of [{ executionMode: "full-access" }, { backend: "nope" }, { summaryMode: "fast" }]) {
+      const response = await router.handleDynamicToolCall({ backend: "codex", call: { ...call, arguments: { ...args, continuation } } });
+      expect(response).toMatchObject({ success: false });
+    }
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("projects the federation tools under the unified pwragent namespace", () => {
     const router = buildPwrAgentFederationToolRouter(undefined);
 

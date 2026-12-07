@@ -221,6 +221,7 @@ import { isLocalMainWindowWebContents, subscribersForChannel } from "./window-ch
 import { requestOpenMainView } from "./window-open-main-view";
 import { requestOpenNewThread } from "./window-open-new-thread";
 import { requestOpenThreadMaintenance } from "./window-open-thread-maintenance";
+import { requestOpenEvacuation } from "./window-open-evacuation";
 import { requestOpenSettings } from "./window-open-settings";
 import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { requestReplayOnboarding } from "./window-replay-onboarding";
@@ -1102,6 +1103,9 @@ function installApplicationMenu(): void {
       },
       openThreadMaintenance: () => {
         requestOpenThreadMaintenance();
+      },
+      openMoveWork: () => {
+        requestOpenEvacuation();
       },
       openThreadSearch: () => {
         requestOpenMainView("search");

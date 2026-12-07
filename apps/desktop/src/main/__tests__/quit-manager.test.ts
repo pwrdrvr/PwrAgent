@@ -1269,3 +1269,54 @@ describe("resolveQuitCountdownSeconds", () => {
     expect(resolveQuitCountdownSeconds(10, 100)).toBe(60);
   });
 });
+
+describe("Move Work to Another Machine from the quit dialog", () => {
+  const blockers = (threadIds: string[]) => () => ({
+    count: threadIds.length, threadIds, terminalSessionCount: 0,
+    terminalThreadKeys: [], actionRunCount: 0, items: [],
+  });
+
+  it("offers it only when a peer can take thread work, and choosing it keeps the app open", async () => {
+    const open = vi.fn();
+    const performQuit = vi.fn();
+    const cancelShutdown = vi.fn();
+    const beforeQuit = vi.fn(() => true);
+    let offered: (() => void) | undefined;
+    const confirm = vi.fn(async (options: Parameters<NonNullable<QuitManagerDependencies["confirm"]>>[0]) => {
+      offered = options.moveWork;
+      options.moveWork?.();
+      return "move-work" as const;
+    });
+    const manager = createQuitManager({
+      getConfirmationEnabled: () => true,
+      getQuitBlockers: blockers(["codex:thread-1"]),
+      moveWorkOpener: () => open,
+      confirm, performQuit, cancelShutdown, log: {},
+    });
+    await expect(manager.requestQuit({ source: "menu", beforeQuit })).resolves.toBe(false);
+    expect(offered).toBe(open);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(performQuit).not.toHaveBeenCalled();
+    expect(cancelShutdown).toHaveBeenCalled();
+    // Moving work is not a confirmation: an update's authorization never runs.
+    expect(beforeQuit).not.toHaveBeenCalled();
+  });
+
+  it("is not offered when nothing is running or no peer can take it", async () => {
+    const offers: Array<(() => void) | undefined> = [];
+    const confirm = vi.fn(async (options: Parameters<NonNullable<QuitManagerDependencies["confirm"]>>[0]) => {
+      offers.push(options.moveWork);
+      return "manual-cancel" as const;
+    });
+    for (const [threadIds, opener] of [[[], () => vi.fn()], [["codex:t"], () => undefined]] as const) {
+      const manager = createQuitManager({
+        getConfirmationEnabled: () => true,
+        getQuitBlockers: () => ({ ...blockers([...threadIds])(), count: 1, terminalSessionCount: threadIds.length ? 0 : 1 }),
+        moveWorkOpener: opener,
+        confirm, performQuit: vi.fn(), log: {},
+      });
+      await manager.requestQuit({ source: "menu" });
+    }
+    expect(offers).toEqual([undefined, undefined]);
+  });
+});

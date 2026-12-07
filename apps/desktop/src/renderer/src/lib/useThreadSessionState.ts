@@ -6580,6 +6580,7 @@ function threadMessageOriginFromUnknown(
     || record.systemReason === "app-restart"
     || record.systemReason === "compaction-recovery"
     || record.systemReason === "auto-compaction"
+    || record.systemReason === "thread-handoff"
       ? record.systemReason
       : undefined;
   const correspondenceRevision = systemReason === "thread-correspondence"

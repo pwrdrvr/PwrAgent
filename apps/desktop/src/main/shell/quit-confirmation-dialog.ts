@@ -21,7 +21,9 @@ export type QuitConfirmationDialogResult =
   | "countdown-expired"
   | "work-completed"
   /** The operator chose Quiet & Continue After Restart, and it ran. */
-  | "quiet-restart";
+  | "quiet-restart"
+  /** The operator chose Move Work to Another Machine: no quit; that dialog opens instead. */
+  | "move-work";
 
 /** One row in the dialog's "still running" list. */
 export type { QuitBlockerItem } from "../../shared/quit-blockers";
@@ -42,6 +44,11 @@ export type QuitConfirmationDialogOptions = {
    * true once the work is quiet and the quit may proceed, false to stay open.
    */
   quietRestart?: () => Promise<boolean>;
+  /**
+   * Offers Move Work to Another Machine. Choosing it closes this dialog
+   * without quitting and calls this to open that one.
+   */
+  moveWork?: () => void;
 };
 
 export type QuitConfirmationDialogSnapshot = QuitBlockerQueueSnapshot;
@@ -453,6 +460,7 @@ export async function showQuitConfirmationDialog(
     estimateQuitDialogHeight({
       ...options,
       quietRestartAvailable: Boolean(options.quietRestart),
+      moveWorkAvailable: Boolean(options.moveWork),
       automationRunCount: options.automationRunCount ?? 0,
       actionRunCount: options.actionRunCount ?? 0,
       archiveCleanupCount: options.archiveCleanupCount ?? 0,
@@ -666,6 +674,12 @@ export async function showQuitConfirmationDialog(
         return;
       }
 
+      if (action === "move-work" && options.moveWork) {
+        finish("move-work");
+        options.moveWork();
+        return;
+      }
+
       if (action === "wait-for-work") {
         options.onCountdownChanged?.(null);
         waitForWork = true;
@@ -744,6 +758,7 @@ export async function showQuitConfirmationDialog(
         archiveCleanupCount: options.archiveCleanupCount ?? 0,
         items,
         quietRestartAvailable: Boolean(options.quietRestart),
+        moveWorkAvailable: Boolean(options.moveWork),
         navigationPrefix,
         colorScheme,
         palette,
@@ -858,6 +873,8 @@ const DIALOG_CHROME_HEIGHT =
   + 4; // rounding slack: an underestimate would scroll the middle region
 /** The quit group's own row, once Quiet & Continue After Restart wraps it. */
 const DIALOG_QUIET_RESTART_HEIGHT = 34 + 8;
+/** Move Work to Another Machine's own row above the others. */
+const DIALOG_MOVE_WORK_HEIGHT = 34 + 8;
 const DIALOG_TEXT_LINE_HEIGHT = 20;
 const DIALOG_PARAGRAPH_GAP = 12;
 /** 14px text across the 412px column. */
@@ -880,7 +897,8 @@ export function estimateQuitDialogHeight(
     + (copy.peerText ? estimateParagraphHeight(copy.peerText) : 0)
     + estimateParagraphHeight(copy.countText)
     + estimateParagraphHeight(copy.impactText)
-    + (copy.quietRestart ? DIALOG_QUIET_RESTART_HEIGHT : 0);
+    + (copy.quietRestart ? DIALOG_QUIET_RESTART_HEIGHT : 0)
+    + (options.moveWorkAvailable && !copy.peerOnly ? DIALOG_MOVE_WORK_HEIGHT : 0);
   if (options.items.length > 0) {
     const groups = QUIT_ITEM_GROUPS.filter((group) =>
       options.items.some((item) => item.kind === group.kind));
@@ -1010,6 +1028,8 @@ type QuitDialogCopyOptions = {
   archiveCleanupCount?: number;
   items: QuitBlockerItem[];
   quietRestartAvailable?: boolean;
+  /** Move Work to Another Machine is offered: a federation peer can take this machine's threads. */
+  moveWorkAvailable?: boolean;
 };
 
 /**
@@ -1348,6 +1368,10 @@ export function buildQuitConfirmationHtml(options: QuitDialogCopyOptions & {
       .actions__group--quit:has(> #quiet-restart:not([hidden])) {
         flex: 1 0 100%;
       }
+      .actions__group--move {
+        flex: 1 0 100%;
+        justify-content: flex-end;
+      }
       .actions__group--quit > .help {
         margin-right: auto;
       }
@@ -1507,6 +1531,7 @@ export function buildQuitConfirmationHtml(options: QuitDialogCopyOptions & {
       <footer class="footer">
         <p class="countdown" id="countdown"></p>
         <div class="actions">
+          ${options.moveWorkAvailable && !peerOnly ? '<div class="actions__group actions__group--move"><button id="move-work" class="secondary" type="button">Move Work to Another Machine…</button></div>' : ""}
           ${peerOnly ? "" : '<button id="wait" class="secondary" type="button">Wait for Work</button>'}
           <div class="actions__group actions__group--quit">
             ${quietRestartWired ? `<button id="quiet-help-toggle" class="help" type="button" aria-label="About Quiet &amp; Continue After Restart" aria-expanded="false" aria-controls="quiet-help"${quietRestart ? "" : " hidden"}>?</button>
@@ -1679,6 +1704,10 @@ export function buildQuitConfirmationHtml(options: QuitDialogCopyOptions & {
         send("wait-for-work");
       });
       quitButton.addEventListener("click", () => send("manual-confirm"));
+      document.getElementById("move-work")?.addEventListener("click", () => {
+        cancelCountdown();
+        send("move-work");
+      });
       quietButton?.addEventListener("click", () => {
         if (!quietApplies) return;
         cancelCountdown();

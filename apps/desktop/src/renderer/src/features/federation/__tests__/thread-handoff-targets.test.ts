@@ -11,6 +11,7 @@ const RECEIVER_CAPABILITIES = [
   "environment_actions",
   "file_push",
   "thread_handoff",
+  "thread_handoff_continuation_v1",
 ] as const;
 
 type Peer = FederationHealthStatus["peers"][number];
@@ -80,6 +81,17 @@ describe("buildThreadHandoffTargets", () => {
     expect(target?.availability).toBe("update-required");
   });
 
+  it("names a needed update for a receiver that takes threads but not continuations", () => {
+    const [target] = buildThreadHandoffTargets(health([
+      peer({
+        id: "pwr_a",
+        label: "studio-mac",
+        capabilities: RECEIVER_CAPABILITIES.filter((capability) => capability !== "thread_handoff_continuation_v1"),
+      }),
+    ]));
+    expect(target?.availability).toBe("needs-update");
+  });
+
   it("drops revoked peers and this instance", () => {
     const targets = buildThreadHandoffTargets(health([
       peer({ id: "pwr_a", label: "studio-mac", revokedAt: 1 }),
@@ -97,5 +109,7 @@ describe("buildThreadHandoffTargets", () => {
       .toBe("Turn on Allow file push in Settings › Federation on studio-mac");
     expect(describeThreadHandoffTargetAvailability({ ...base, availability: "update-required" }))
       .toBe("Update PwrAgent on studio-mac to receive threads");
+    expect(describeThreadHandoffTargetAvailability({ ...base, availability: "needs-update" }))
+      .toBe("Update PwrAgent on studio-mac to continue threads there.");
   });
 });

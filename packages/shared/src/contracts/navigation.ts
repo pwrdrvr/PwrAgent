@@ -3439,8 +3439,29 @@ export type SetThreadReactionResponse = {
   reactions: string[];
 };
 
-/** Who set a thread lock. `messaging` is a contact on a bound chat's status card. */
-export type ThreadLockSource = "operator" | "agent_tool" | "peer" | "messaging";
+/**
+ * Who set a thread lock. `messaging` is a contact on a bound chat's status card.
+ * `handoff` is a Move to another machine: the lock carries a `continuation`.
+ */
+export type ThreadLockSource = "operator" | "agent_tool" | "peer" | "messaging" | "handoff";
+
+/**
+ * Where a moved thread's work continues. Kept on the source's lock so opening
+ * the thread later, settled or not, links to the thread that took it over.
+ */
+export type ThreadLockContinuation = {
+  /** The machine the thread moved to. */
+  instanceId: FederationInstanceId;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  handoffId: string;
+  /** The machine's label when the thread moved, for when it is offline. */
+  instanceLabel?: string;
+  /** The title when the thread moved. A live link shows the current one. */
+  title?: string;
+  /** Epoch milliseconds. */
+  movedAt: number;
+};
 
 /**
  * A lock parks a thread: every path that starts or steers a turn refuses it
@@ -3458,6 +3479,8 @@ export type ThreadLock = {
   source: ThreadLockSource;
   /** For `source: "peer"`: the instance that locked it. */
   sourceInstanceId?: FederationInstanceId;
+  /** For `source: "handoff"`: the thread that took the work over. */
+  continuation?: ThreadLockContinuation;
 };
 
 export type SetThreadLockRequest = {

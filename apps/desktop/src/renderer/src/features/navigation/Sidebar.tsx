@@ -3647,16 +3647,17 @@ function SidebarContent(props: SidebarProps) {
       !contextMenuIsBulk &&
       threadCanMarkRead(contextMenu.thread),
   );
-  // A transfer needs an idle Codex thread this window owns: a peer's row
-  // belongs to its owner, and a native sub-agent belongs to its parent.
+  // A transfer needs a thread this window owns, on any backend: a peer's row
+  // belongs to its owner, and a native sub-agent belongs to its parent. A
+  // thread that already moved points at its continuation instead.
   const contextMenuCanSendToMachine = Boolean(
     contextMenu &&
       !contextMenuIsBulk &&
       props.onSendThreadToMachine &&
-      contextMenu.thread.source === "codex" &&
       !contextMenu.thread.federation &&
       !contextMenu.thread.codexNativeSubAgent &&
-      !contextMenu.thread.archivedAt,
+      !contextMenu.thread.archivedAt &&
+      !contextMenu.thread.lock?.continuation,
   );
   const contextMenuCanContinueAfter = Boolean(
     contextMenu &&

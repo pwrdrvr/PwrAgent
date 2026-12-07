@@ -94,9 +94,14 @@ import { FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANS
 import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
+  ThreadHandoffContinuationChoice,
+  ThreadHandoffSummarizeState,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { resolveActiveProfileDir } from "../profile";
-import { ThreadInstanceHandoffService, THREAD_HANDOFF_METHODS, type ImportInstanceThreadRequest, type ThreadHandoffSendOptions } from "./thread-instance-handoff-service";
+import { ThreadInstanceHandoffService, THREAD_HANDOFF_METHODS, type ImportInstanceThreadRequest, type ThreadHandoffSendOptions, type ThreadHandoffSummary } from "./thread-instance-handoff-service";
+import type { ContinuationHandoffBackend } from "@pwragent/federation/thread-instance-handoff-service";
+import { createContinuationHandoffBackend } from "./thread-continuation-handoff-backend";
+import { threadHistoryDigest } from "@pwragent/federation/thread-handoff-package";
 import { FEDERATION_MESSAGING_DESTINATION_METHOD, handleFederationMessagingDestination,
   type FederationMessagingDestinationOperation, type FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { FederationMessagingAttachmentExports, MESSAGING_ORIGINALS_CAPABILITY, MESSAGING_ORIGINALS_METHOD } from "./federation-messaging-attachments";
@@ -825,6 +830,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   FEDERATION_SERVICE_V2_CAPABILITY,
   "file_push",
   "thread_handoff",
+  "thread_handoff_continuation_v1",
   "file_pull",
   "event_subscriptions",
   "turn_input_blobs",
@@ -1865,6 +1871,7 @@ export class DesktopFederationRuntime {
   private releaseWorktreeTerminalOwner?: () => void;
   private filePushReceiver?: FederationFilePushReceiver;
   private threadHandoffService?: ThreadInstanceHandoffService;
+  private continuationHandoffBackend?: ContinuationHandoffBackend;
   private readonly messagingFileReceipts = new FederationFilePushReceipts();
   private readonly handoffFileReceipts = new Map<string, { peerId: string; sizeBytes: number; sha256: string }>();
   private readonly remotePtyEventListeners = new Set<
@@ -3824,6 +3831,24 @@ export class DesktopFederationRuntime {
     };
   }
 
+  /** Writes one thread's handoff summary ahead of its transfer, for a bulk move. */
+  async summarizeForHandoff(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    handoffId: string;
+    choice: ThreadHandoffContinuationChoice;
+    signal: AbortSignal;
+    onState: (state: ThreadHandoffSummarizeState) => void;
+  }): Promise<ThreadHandoffSummary> {
+    const continuation = this.continuationHandoffBackend;
+    if (!continuation) throw new Error("Federation is not running on this machine.");
+    return await continuation.summarize({
+      backend: params.backend, threadId: params.threadId, handoffId: params.handoffId,
+      mode: params.choice.summaryMode ?? "agent", runningPolicy: params.choice.runningPolicy ?? "wrap_up",
+      signal: params.signal, onState: params.onState,
+    });
+  }
+
   async handoffInstanceThread(request: HandoffInstanceThreadRequest, sourceInstanceId?: string, sendOptions?: ThreadHandoffSendOptions): Promise<HandoffInstanceThreadResult> {
     if (!sourceInstanceId || sourceInstanceId === this.localFederationInstanceId()) {
       if (!this.threadHandoffService) throw new Error("Federation is not running on the source instance.");
@@ -4978,9 +5003,27 @@ export class DesktopFederationRuntime {
         }
         if (peer.receiverPermissions?.filePush !== true) throw new Error("Enable Allow file push on the receiving instance.");
       },
-      assertMovable: async (threadId) => {
-        const scheduled = await localBackendOperations().listScheduledThreadActions({ backend: "codex", threadId });
+      assertMovable: async (threadId, backend = "codex") => {
+        const scheduled = await localBackendOperations().listScheduledThreadActions({ backend, threadId });
         if (scheduled.actions.length) throw new Error("Cancel the source thread's scheduled actions before Move, or use Copy.");
+      },
+      continuation: this.continuationHandoffBackend = createContinuationHandoffBackend({
+        registry: () => getDesktopBackendRegistry(),
+        settle: async (request) => await setLocalThreadSettled(request),
+        historyDigest: threadHistoryDigest,
+        assertAutomationAllowed: (provider) => assertDesktopProviderAutomationAllowed({ provider, callerOrigin: "federated_agent" }),
+        log,
+      }),
+      supportsContinuation: (instanceId) => this.visiblePeers().some((peer) =>
+        peer.id === instanceId && peer.capabilities.includes("thread_handoff_continuation_v1")),
+      machineLabel: (instanceId) => {
+        if (!instanceId) {
+          const label = this.readRuntimeConfig().instanceLabel || defaultInstanceLabel();
+          const id = this.localFederationInstanceId();
+          return (id ? this.shortNames.shortLabelFor(id, label) : undefined) ?? label;
+        }
+        const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
+        return peer ? this.shortNames.shortLabelFor(peer.id, peer.label) ?? peer.label : "the receiving machine";
       },
       prepareTarget: async (instanceId, request) => await this.rpcFor({ scope: "remote", instanceId }).request({
         method: THREAD_HANDOFF_METHODS.prepare, params: request, timeoutMs: null,
