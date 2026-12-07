@@ -1218,6 +1218,65 @@ function useSidebarRowHandlers(
 
 const MemoSidebarContent = memo(SidebarContent);
 
+/**
+ * The project index's actions, which are its project header's: the hover
+ * card, the "+" and the machine chevron. The machine menu is shared, so this
+ * also says which opener shows it as open, the index's chevron or the
+ * header's.
+ */
+function useProjectIndexActions(
+  directories: readonly NavigationDirectorySummary[],
+  projectCardRef: RefObject<ProjectHeaderCardHandle | null>,
+  startHere: (directory: NavigationDirectorySummary) => void,
+  openMachineMenu: (
+    directory: NavigationDirectorySummary,
+    position: ThreadContextMenuPosition,
+    fromIndex?: boolean,
+  ) => void,
+  hasPeers: boolean,
+  openMenu: { directoryKey: string; fromIndex?: boolean } | undefined,
+) {
+  const directoryFor = useEventCallback((key: string) =>
+    directories.find((directory) => directory.key === key));
+  const projectCard = useMemo(() => ({
+    enter: (key: string, target: HTMLElement): boolean => {
+      const card = projectCardRef.current;
+      const directory = directoryFor(key);
+      if (!card || !directory || !card.applies(directory)) return false;
+      card.enter(target, directory);
+      return true;
+    },
+    leave: (target: HTMLElement): void => projectCardRef.current?.leave(target),
+    hide: (): void => projectCardRef.current?.hide(),
+  }), [directoryFor, projectCardRef]);
+  const onNewThread = useEventCallback((key: string): void => {
+    const directory = directoryFor(key);
+    if (directory) startHere(directory);
+  });
+  const onOpenMachineMenu = useEventCallback((key: string, anchor: HTMLElement): void => {
+    const directory = directoryFor(key);
+    if (!directory) return;
+    // Hang the card from the pair's "+", so it reads as the pair's menu.
+    const rect = anchor.getBoundingClientRect();
+    const plus = anchor.parentElement?.querySelector("button")?.getBoundingClientRect() ?? rect;
+    openMachineMenu(directory, {
+      x: plus.left,
+      y: rect.bottom + 4,
+      anchorTop: rect.top,
+      anchorLeft: plus.left,
+      anchorRight: rect.right,
+    }, true);
+  });
+  const fromIndex = openMenu?.fromIndex === true;
+  return {
+    projectCard,
+    onNewThread,
+    onOpenMachineMenu: hasPeers ? onOpenMachineMenu : undefined,
+    machineMenuKey: fromIndex ? openMenu?.directoryKey : undefined,
+    headerMenuKey: fromIndex ? undefined : openMenu?.directoryKey,
+  };
+}
+
 function SidebarContent(props: SidebarProps) {
   useNativeDragInteractionGuard();
   const pinnedThreadsOnTop = props.pinnedThreadsOnTop ?? true;
@@ -3072,38 +3131,14 @@ function SidebarContent(props: SidebarProps) {
     () => ({ ...projectCard, threads: renderedThreads }),
     [projectCard, renderedThreads],
   );
-  const directoryForProjectCard = useEventCallback((key: string) =>
-    renderedDirectories.find((directory) => directory.key === key));
-  const projectIndexCard = useMemo(() => ({
-    enter: (key: string, target: HTMLElement): boolean => {
-      const card = projectCardRef.current;
-      const directory = directoryForProjectCard(key);
-      if (!card || !directory || !card.applies(directory)) return false;
-      card.enter(target, directory);
-      return true;
-    },
-    leave: (target: HTMLElement): void => projectCardRef.current?.leave(target),
-    hide: (): void => projectCardRef.current?.hide(),
-  }), [directoryForProjectCard]);
-  // The index's "+" and chevron do what the header's do.
-  const startThreadFromIndex = useEventCallback((key: string): void => {
-    const directory = directoryForProjectCard(key);
-    if (directory) startProjectCardThreadHere(directory);
-  });
-  const openMachineMenuFromIndex = useEventCallback((key: string, anchor: HTMLElement): void => {
-    const directory = directoryForProjectCard(key);
-    if (!directory) return;
-    // Hang the card from the pair's "+", so it reads as the pair's menu.
-    const rect = anchor.getBoundingClientRect();
-    const plus = anchor.parentElement?.querySelector("button")?.getBoundingClientRect() ?? rect;
-    openDirectoryTargetMenu(directory, {
-      x: plus.left,
-      y: rect.bottom + 4,
-      anchorTop: rect.top,
-      anchorLeft: plus.left,
-      anchorRight: rect.right,
-    }, true);
-  });
+  const indexLaunch = useProjectIndexActions(
+    renderedDirectories,
+    projectCardRef,
+    startProjectCardThreadHere,
+    openDirectoryTargetMenu,
+    listedFederationThreadTargets.length > 0,
+    directoryTargetMenu,
+  );
 
   // One card for every thread row, opened by delegation from the sidebar
   // root. Its actions are the row's context-menu handlers, bound per thread.
@@ -4780,18 +4815,10 @@ function SidebarContent(props: SidebarProps) {
               onOpenContextMenu={openProjectIndexContextMenu}
               onDropProject={projectIndexReorders ? dropProjectFromIndex : undefined}
               onMoveProject={projectIndexReorders ? moveProjectFromIndex : undefined}
-              projectCard={projectIndexCard}
-              onNewThread={startThreadFromIndex}
-              onOpenMachineMenu={
-                listedFederationThreadTargets.length > 0
-                  ? openMachineMenuFromIndex
-                  : undefined
-              }
-              machineMenuKey={
-                directoryTargetMenu?.fromIndex
-                  ? directoryTargetMenu.directoryKey
-                  : undefined
-              }
+              projectCard={indexLaunch.projectCard}
+              onNewThread={indexLaunch.onNewThread}
+              onOpenMachineMenu={indexLaunch.onOpenMachineMenu}
+              machineMenuKey={indexLaunch.machineMenuKey}
             />
           ) : null}
           <div
@@ -4864,11 +4891,7 @@ function SidebarContent(props: SidebarProps) {
                     ? openDirectoryTargetMenu
                     : undefined
                 }
-                openFederationTargetMenuDirectoryKey={
-                  directoryTargetMenu?.fromIndex
-                    ? undefined
-                    : directoryTargetMenu?.directoryKey
-                }
+                openFederationTargetMenuDirectoryKey={indexLaunch.headerMenuKey}
                 projectCardRef={projectCardRef}
                 onPrefetchPullRequests={forwardedPrefetchPullRequests}
                 onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}
