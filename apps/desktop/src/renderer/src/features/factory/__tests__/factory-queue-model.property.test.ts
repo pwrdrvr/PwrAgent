@@ -10,6 +10,7 @@ import { classifyTimelineGroup, projectFactoryTimeline } from "../factory-dwell"
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
+  enterRunsFactoryPrimary,
   factoryRowsWaitingOnHumanPrs,
   isTombstonePhase,
   nextOpenQueueItemId,
@@ -246,7 +247,8 @@ describe("factory-queue-model invariants", () => {
         changedFiles: ["packages/writer/package.json"],
       },
     });
-    const rows = [human, overlapping, separate].map((pr) => makeRow(pr));
+    // `prStatus` gives a green, review-covered PR the Waiting lane, not Needs you.
+    const rows = [human, overlapping, separate].map((pr): FactoryRow => ({ ...makeRow(pr), lane: "Waiting" }));
     const waiting = factoryRowsWaitingOnHumanPrs(rows);
     expect([...waiting]).toEqual([[15, 7]]);
     const [humanItem, overlappingItem, separateItem] = rows.map((row) => buildFactoryQueueItem({
@@ -260,12 +262,34 @@ describe("factory-queue-model invariants", () => {
     expect(separateItem!).toMatchObject({
       section: "needs_you", reasonKind: "needs_review", requiresAck: true, reasonLine: "CI green · dependency update",
     });
-    expect(projectQueueItemToBoardRow(separateItem!).queueHold).toBeUndefined();
+    // Both are green and review-covered, so the Board would call them ready without the queue's hold.
+    expect(factoryKanbanColumn(projectQueueItemToBoardRow(separateItem!))).toBe("Needs you");
+    expect(factoryKanbanColumn(projectQueueItemToBoardRow(overlappingItem!))).not.toBe("Ready to land");
+    expect(classifyTimelineGroup(projectQueueItemToBoardRow(overlappingItem!))).not.toBe("ready");
     expect(overlappingItem!).toMatchObject({
       section: "background", requiresAck: true, canDirectMerge: true, reasonLine: "Waiting on #7 · same dependency files",
     });
     expect(partitionFactoryQueue([humanItem!, overlappingItem!, separateItem!], {}).needs.map((item) => item.row.pr!.number))
       .toEqual([7, 21]);
+  });
+
+  // Enter must never merge, but a sign-off PR whose primary is "fix CI" should still answer Enter.
+  it("lets bare Enter run a sign-off PR's primary action only when that action is not a merge", () => {
+    const build = (number: number, checks: "passed" | "failed", changedFiles: string[]) => buildFactoryQueueItem({
+      projectKey: "directory:/example/aster",
+      projectLabel: "Aster",
+      row: makeRow(makePr({ number, activity: { checks, updatedAt: 1_790_000_000_000, changedFiles } })),
+    });
+    const failingBump = build(61, "failed", ["package.json"]);
+    const greenBump = build(62, "passed", ["package.json"]);
+    const readyDocs = build(63, "passed", ["docs/guide.md"]);
+
+    expect(failingBump).toMatchObject({ requiresAck: true, canDirectMerge: false, reasonKind: "blocked" });
+    expect(enterRunsFactoryPrimary(failingBump)).toBe(true);
+    expect(greenBump).toMatchObject({ requiresAck: true, canDirectMerge: true });
+    expect(enterRunsFactoryPrimary(greenBump)).toBe(false);
+    expect(readyDocs.section).toBe("ready");
+    expect(enterRunsFactoryPrimary(readyDocs)).toBe(false);
   });
 
   it("wakes up a session-snoozed PR automatically as soon as headOid advances", () => {
@@ -360,6 +384,7 @@ describe("factory-queue-model invariants", () => {
       conflict: fc.boolean(),
       reviewed: fc.boolean(),
       isMigration: fc.boolean(),
+      isDependency: fc.boolean(),
       alwaysHuman: fc.boolean(),
       running: fc.boolean(),
       withEvidence: fc.boolean(),
@@ -427,14 +452,23 @@ describe("factory-queue-model invariants", () => {
               truncated: false,
               visualProof: false,
             }
-            : {
-              files: [{ path: "src/app.ts", additions: 10, deletions: 2 }],
-              additions: 10,
-              deletions: 2,
-              changedFiles: 1,
-              truncated: false,
-              visualProof: false,
-            };
+            : spec.isDependency
+              ? {
+                files: [{ path: "package.json", additions: 1, deletions: 1 }],
+                additions: 1,
+                deletions: 1,
+                changedFiles: 1,
+                truncated: false,
+                visualProof: false,
+              }
+              : {
+                files: [{ path: "src/app.ts", additions: 10, deletions: 2 }],
+                additions: 10,
+                deletions: 2,
+                changedFiles: 1,
+                truncated: false,
+                visualProof: false,
+              };
 
           items.push(buildFactoryQueueItem({
             projectKey: "directory:/example/aster",
@@ -461,8 +495,8 @@ describe("factory-queue-model invariants", () => {
           const kanbanCol = factoryKanbanColumn(boardRow);
           const prNumber = item.row.pr!.number;
 
-          // 1. Any Can't-undo (migration / always-human) PR is NEVER Ready to land anywhere.
-          if (item.reasonKind === "cant_undo") {
+          // 1. Any Can't-undo or sign-off (migration / always-human / dependency) PR is NEVER Ready to land anywhere.
+          if (item.reasonKind === "cant_undo" || (item.requiresAck && item.section !== "ready")) {
             expect(kanbanCol).not.toBe("Ready to land");
             expect(classifyTimelineGroup(boardRow)).not.toBe("ready");
             expect(timelineReadyKeys.has(boardRow.key)).toBe(false);

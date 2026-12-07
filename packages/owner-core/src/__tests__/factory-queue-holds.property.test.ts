@@ -89,6 +89,13 @@ describe("Can't undo tier", () => {
       .toMatchObject({ bucket: "needs_you", reasonKind: "needs_review", reasonLabel: "touches policy" });
   });
 
+  // A reviewed diff whose file list was truncated must keep the "files not inspected"
+  // hold that callers raise to Can't undo, even when the visible files are manifests.
+  it("keeps a truncated dependency diff on the files-not-inspected hold", () => {
+    expect(classifyFactoryQueueBucket({ ...green, rollbackKind: "careful_deps", filesObserved: false }))
+      .toMatchObject({ bucket: "needs_you", reasonLabel: "files not inspected" });
+  });
+
   it("reports a green dependency update as a review", () => {
     expect(classifyFactoryQueueBucket({ ...green, rollbackKind: "careful_deps" }))
       .toMatchObject({ bucket: "needs_you", reasonKind: "needs_review", reasonLabel: "dependency change" });
@@ -110,6 +117,7 @@ const overlapPr = (number: number) => fc.record({
   number: fc.constant(number),
   lifecycle: fc.constantFrom("open", "open", "merged", "closed"),
   isBot: fc.boolean(),
+  firstParty: fc.constantFrom(true, true, false, undefined),
   hasOwningThread: fc.boolean(),
   changedFiles: fc.option(fc.uniqueArray(fc.constantFrom(...FILES), { minLength: 1, maxLength: 4 }), { nil: undefined }),
 }) satisfies fc.Arbitrary<FactoryUpdateOverlapPr>;
@@ -121,7 +129,7 @@ const overlapPrs = fc.uniqueArray(fc.integer({ min: 1, max: 60 }), { minLength: 
 // PR: landing it changes the same manifests, and the bot then rebases or
 // closes the update. Until then the update is not the operator's next decision.
 describe("bot updates waiting on a human PR", () => {
-  it("maps exactly the unowned bot dependency updates that share a file with an open human PR, to the lowest such PR", () => {
+  it("maps exactly the unowned bot dependency updates that share a file with an open first-party human PR, to the lowest such PR", () => {
     fc.assert(fc.property(overlapPrs, (prs) => {
       const waiting = findFactoryBotUpdatesWaitingOnHumanPrs(prs);
       for (const pr of prs) {
@@ -129,7 +137,8 @@ describe("bot updates waiting on a human PR", () => {
         const eligible = pr.lifecycle === "open" && pr.isBot && !pr.hasOwningThread
           && Boolean(files?.length) && files!.every((file) => DEPENDENCY_FILES.has(file));
         const humans = prs
-          .filter((other) => other.lifecycle === "open" && !other.isBot && other.changedFiles?.some((file) => files?.includes(file)))
+          .filter((other) => other.lifecycle === "open" && !other.isBot && other.firstParty !== false
+            && other.changedFiles?.some((file) => files?.includes(file)))
           .map((other) => other.number);
         const expected = eligible && humans.length ? Math.min(...humans) : undefined;
         expect(waiting.get(pr.number)).toBe(expected);
@@ -152,6 +161,7 @@ describe("bot updates waiting on a human PR", () => {
       { number: 7, lifecycle: "open", isBot: false, hasOwningThread: false,
         changedFiles: [".github/workflows/ci.yml", "package.json", "packages/writer/package.json", "pnpm-lock.yaml", "src/app.ts"] },
       { number: 8, lifecycle: "open", isBot: false, hasOwningThread: false, changedFiles: ["package.json", "src/cli.ts"] },
+      { number: 3, lifecycle: "open", isBot: false, firstParty: false, hasOwningThread: false, changedFiles: ["pnpm-lock.yaml"] },
       { number: 11, lifecycle: "open", isBot: true, hasOwningThread: false,
         changedFiles: [".github/workflows/build-role.yml", ".github/workflows/codeql.yml"] },
       { number: 15, lifecycle: "open", isBot: true, hasOwningThread: false, changedFiles: ["package.json", "pnpm-lock.yaml"] },

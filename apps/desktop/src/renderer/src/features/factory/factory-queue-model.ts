@@ -95,8 +95,10 @@ export interface FactoryQueueItem {
   fileGroups: Record<FactoryChangedFileGroupName, FactoryGroupedFile[]>;
   /** Files the operator must explicitly acknowledge before merging a `cant_undo` PR. */
   ackFiles: string[];
-  /** True when the item is open and requires the `Can't undo` acknowledgement checkbox. */
+  /** True when the item is open and its rollback or policy gates require the merge acknowledgement checkbox. */
   requiresAck: boolean;
+  /** Open human PR this bot dependency update waits on (see `factoryRowsWaitingOnHumanPrs`). */
+  waitingOnPr?: number;
   /** True when every non-Can't-undo landing gate (CI at head, covered review, confirmed mergeability, zero open findings) passes so single-PR merge can be offered. */
   canDirectMerge: boolean;
   /** True when an agent turn or managed review is actively running. */
@@ -183,6 +185,14 @@ function isMajorVersionBump(title: string): boolean {
   const match = title.match(/\bfrom\s+v?(\d+)\.\d+(?:\.\d+)?\s+to\s+v?(\d+)\.\d+(?:\.\d+)?/i);
   if (!match) return false;
   return Number(match[1]) !== Number(match[2]);
+}
+
+/**
+ * Bare Enter runs the drawer's primary action unless that action is a merge: a Ready
+ * item, or a sign-off item that can be merged directly once acknowledged.
+ */
+export function enterRunsFactoryPrimary(item: Pick<FactoryQueueItem, "section" | "canDirectMerge">): boolean {
+  return item.section !== "ready" && !item.canDirectMerge;
 }
 
 /** Bot dependency updates in one project that wait on an open human PR, keyed by PR number. */
@@ -633,6 +643,7 @@ export function buildFactoryQueueItem(params: {
     canDirectMerge,
     live,
     hostLabel: resolveHostLabel(row),
+    waitingOnPr: params.waitingOnPr,
     sortTimestamp,
     batchItem,
   };
@@ -885,6 +896,15 @@ export function projectQueueItemToBoardRow(item: FactoryQueueItem): FactoryRow {
       lane: "Needs you",
       reason: `Can't undo · ${item.reasonLine}`,
       queueHold: { reasonKind: "cant_undo", reasonLine: item.reasonLine },
+    };
+  }
+  // A dependency or protected-path PR, or a bot update waiting on a human PR, is held from
+  // Ready to land in the Queue, so the Board must not offer it as ready either.
+  if (item.requiresAck && (item.section === "needs_you" || item.waitingOnPr !== undefined)) {
+    return {
+      ...item.row,
+      ...(item.section === "needs_you" ? { lane: "Needs you" as const, reason: item.reasonLine } : {}),
+      queueHold: { reasonKind: item.reasonKind, reasonLine: item.reasonLine },
     };
   }
   if (item.section === "ready" && item.row.reason === "Landing evidence incomplete") {

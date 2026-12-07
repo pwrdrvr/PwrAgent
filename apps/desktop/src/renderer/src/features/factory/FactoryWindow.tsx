@@ -100,6 +100,7 @@ import { factoryPrKey, factoryPrSummaries } from "./factory-pr-summary";
 import {
   buildFactoryQueueItem,
   effectiveQueueRuntimeEntry,
+  enterRunsFactoryPrimary,
   factoryRowsWaitingOnHumanPrs,
   groupFactoryRailNeeds,
   isTombstonePhase,
@@ -2104,7 +2105,7 @@ function FactoryWorkspace(props: {
     onPrimaryEnter: () => {
       if (!activeDrawerItem) return;
       // Never auto-merge on bare Enter (only armed merge).
-      if (activeDrawerItem.section === "ready" || activeDrawerItem.requiresAck) return;
+      if (!enterRunsFactoryPrimary(activeDrawerItem)) return;
       drawerRef.current?.querySelector<HTMLButtonElement>('[data-testid="factory-decision-primary"]')?.click();
     },
     onSnooze: () => {

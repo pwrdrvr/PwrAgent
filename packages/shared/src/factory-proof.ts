@@ -80,6 +80,8 @@ export interface FactoryUpdateOverlapPr {
   number: number;
   lifecycle: FactoryProjectPullRequest["lifecycle"];
   isBot: boolean;
+  /** False for a PR from outside the selected repository, which never parks a bot update. */
+  firstParty?: boolean;
   hasOwningThread: boolean;
   /** Undefined when the full changed-file list has not been observed. */
   changedFiles?: readonly string[];
@@ -347,6 +349,7 @@ export function factoryUpdateOverlapInput(
     number: pr.number,
     lifecycle: pr.lifecycle,
     isBot: isFactoryBotAuthor(pr.activity?.author, pr.activity?.isBot),
+    firstParty: pr.firstParty,
     hasOwningThread: Boolean(pr.localState?.threads.length || hasLinkedThread || factoryRunHasThread(run)),
     changedFiles: pr.activity?.changedFilesTruncated
       ? undefined
@@ -355,15 +358,15 @@ export function factoryUpdateOverlapInput(
 }
 
 /**
- * Maps each unowned bot dependency update to the lowest-numbered open human PR
- * that changes one of the same files. Landing that PR rewrites the update's
+ * Maps each unowned bot dependency update to the lowest-numbered open, first-party
+ * human PR that changes one of the same files. Landing that PR rewrites the update's
  * manifests, and the bot then rebases or closes it, so until then the update
  * is not the operator's next decision.
  */
 export function findFactoryBotUpdatesWaitingOnHumanPrs(prs: readonly FactoryUpdateOverlapPr[]): Map<number, number> {
   const lowestHumanPrByFile = new Map<string, number>();
   for (const pr of prs) {
-    if (pr.lifecycle !== "open" || pr.isBot || !pr.changedFiles) continue;
+    if (pr.lifecycle !== "open" || pr.isBot || pr.firstParty === false || !pr.changedFiles) continue;
     for (const file of pr.changedFiles) {
       const current = lowestHumanPrByFile.get(file);
       if (current === undefined || pr.number < current) lowestHumanPrByFile.set(file, pr.number);
@@ -416,8 +419,11 @@ export function classifyFactoryQueueBucket(input: FactoryQueueInput): FactoryQue
   if (input.checks === "failed") return human("blocked", "CI failed");
   if (input.checks !== "passed") return background("checks pending");
   // A protected path or a dependency change still reverts cleanly in Git: hold it for review, not as Can't undo.
-  if (input.alwaysHumanMatches.length) return human("needs_review", "touches policy");
-  if (input.rollbackKind === "careful_deps") return human("needs_review", "dependency change");
+  // An incomplete file list keeps its own hold below, which callers raise to Can't undo for large diffs.
+  if (input.filesObserved !== false) {
+    if (input.alwaysHumanMatches.length) return human("needs_review", "touches policy");
+    if (input.rollbackKind === "careful_deps") return human("needs_review", "dependency change");
+  }
   const coverage = input.reviewCoverage;
   const exact = input.requireExactHeadReview || coverage?.mode === "exact_head";
   const reviewed = coverage?.verdict === "covered" && coverage.currentHead === input.headOid
