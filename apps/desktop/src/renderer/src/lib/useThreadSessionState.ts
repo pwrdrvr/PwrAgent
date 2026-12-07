@@ -2103,6 +2103,7 @@ function hashReplayKeyString(value: string): string {
 type ReplayActivityIndex = {
   entryIds: Set<string>;
   activityIds: Set<string>;
+  activityById: Map<string, AppServerThreadActivityEntry>;
   turnIds: Set<string>;
   completedTurnIds: Set<string>;
   tokenUsageByKey: Map<string, AppServerThreadActivityEntry[]>;
@@ -2139,6 +2140,7 @@ function getReplayActivityIndex(entries: AppServerThreadEntry[]): ReplayActivity
   const index: ReplayActivityIndex = {
     entryIds: new Set(),
     activityIds: new Set(),
+    activityById: new Map(),
     turnIds: new Set(),
     completedTurnIds: new Set(),
     tokenUsageByKey: new Map(),
@@ -2158,6 +2160,7 @@ function getReplayActivityIndex(entries: AppServerThreadEntry[]): ReplayActivity
       continue;
     }
     index.activityIds.add(entry.id);
+    index.activityById.set(entry.id, entry);
     if (isTokenUsageActivityEntry(entry)) {
       const scope = tokenUsageActivityScope(entry) ?? "";
       pushActivityBucket(index.tokenUsageByKey, `${scope}\0${entry.summary}`, entry);
@@ -2193,6 +2196,46 @@ const replayActivityExactMatches = new WeakMap<
   WeakMap<AppServerThreadActivityEntry, boolean>
 >();
 
+function replayCandidateHasUnsettledTerminalDetail(
+  candidate: AppServerThreadActivityEntry,
+  optimistic: AppServerThreadActivityEntry,
+): boolean {
+  return optimistic.details.some((detail) =>
+    isTerminalActivityStatus(detail.status)
+    && candidate.details.some((replayed) =>
+      (
+        replayed.id === detail.id
+        || replayed.id === `${detail.id}-1`
+        || detail.id === `${replayed.id}-1`
+      )
+      && replayed.status === "in_progress",
+    ),
+  );
+}
+
+function replayDetailMatchesOptimisticDetail(
+  index: ReplayActivityIndex,
+  detail: AppServerThreadActivityDetail,
+): boolean {
+  const expandedId = `${detail.id}-1`;
+  const candidates = [
+    ...(index.byDetailId.get(detail.id) ?? []),
+    ...(index.byDetailId.get(expandedId) ?? []),
+  ];
+  if (candidates.length === 0) {
+    return false;
+  }
+  if (!isTerminalActivityStatus(detail.status)) {
+    return true;
+  }
+  return candidates.some((candidate) =>
+    candidate.details.some((replayed) =>
+      (replayed.id === detail.id || replayed.id === expandedId)
+      && isTerminalActivityStatus(replayed.status),
+    ),
+  );
+}
+
 /**
  * The replay holds this live row under its own ids. A command-text or diff
  * match cannot settle a row the read could not have seen: the same command
@@ -2213,27 +2256,12 @@ function hasExactReplayActivity(
   }
   const index = getReplayActivityIndex(entries);
   let matched = false;
-  if (index.activityIds.has(optimistic.id)) {
-    const replayEntry = entries.find(
-      (entry): entry is AppServerThreadActivityEntry =>
-        entry.type === "activity" && entry.id === optimistic.id,
-    );
-    const hasUnsettledTerminalUpdate = Boolean(
-      replayEntry
-      && optimistic.details.some((detail) =>
-        isTerminalActivityStatus(detail.status)
-        && replayEntry.details.some((candidate) =>
-          (candidate.id === detail.id || candidate.id === `${detail.id}-1`)
-          && candidate.status === "in_progress",
-        ),
-      ),
-    );
-    matched = !hasUnsettledTerminalUpdate;
+  const replayEntry = index.activityById.get(optimistic.id);
+  if (replayEntry) {
+    matched = !replayCandidateHasUnsettledTerminalDetail(replayEntry, optimistic);
   } else if (
     optimistic.details.length > 0
-    && optimistic.details.every((detail) =>
-      index.byDetailId.has(detail.id) || index.byDetailId.has(`${detail.id}-1`),
-    )
+    && optimistic.details.every((detail) => replayDetailMatchesOptimisticDetail(index, detail))
   ) {
     matched = true;
   }
@@ -2262,8 +2290,9 @@ function hasMatchingReplayActivity(
     matched = Boolean(
       candidates?.some((candidate) => activityEntriesMatch(candidate, optimistic)),
     );
-  } else if (index.activityIds.has(optimistic.id)) {
-    matched = true;
+  } else if (index.activityById.has(optimistic.id)) {
+    const replayEntry = index.activityById.get(optimistic.id)!;
+    matched = !replayCandidateHasUnsettledTerminalDetail(replayEntry, optimistic);
   } else if (optimistic.details.length > 0) {
     const firstDetail = optimistic.details[0]!;
     const exactById = index.byDetailId.get(firstDetail.id);
@@ -2273,14 +2302,15 @@ function hasMatchingReplayActivity(
       : firstDetail.fileDiff?.diff
         ? index.byDiffHash.get(hashReplayKeyString(firstDetail.fileDiff.diff))
         : undefined;
+    const matchesCandidate = (candidate: AppServerThreadActivityEntry): boolean =>
+      activityEntriesMatch(candidate, optimistic)
+      && !replayCandidateHasUnsettledTerminalDetail(candidate, optimistic);
     if (
-      exactById?.some((candidate) => activityEntriesMatch(candidate, optimistic))
-      || expandedById?.some((candidate) => activityEntriesMatch(candidate, optimistic))
+      exactById?.some(matchesCandidate)
+      || expandedById?.some(matchesCandidate)
     ) {
       matched = true;
-    } else if (
-      byFallback?.some((candidate) => activityEntriesMatch(candidate, optimistic))
-    ) {
+    } else if (byFallback?.some(matchesCandidate)) {
       matched = true;
     }
   }
@@ -2551,7 +2581,13 @@ function liveRowsSeenAfterCapture(
   return (entry) =>
     (observedVersions.get(entry.id) ?? 0) > capture
     || (entry.type === "activity"
-      && entry.details.some((detail) => (observedVersions.get(detail.id) ?? 0) > capture));
+      && entry.details.some((detail) => {
+        if ((observedVersions.get(detail.id) ?? 0) > capture) {
+          return true;
+        }
+        const parentId = detail.id.replace(/-\d+$/, "");
+        return parentId !== detail.id && (observedVersions.get(parentId) ?? 0) > capture;
+      }));
 }
 
 function isLiveToolRowSettledByReplay(
@@ -4811,12 +4847,28 @@ function upsertLiveActivityEntry(
     }
     if (replayedMatch) {
       const updated = updateActivityEntry(replayedMatch, params.details, params.turn);
+      // Place replay-ID overrides before any trailing `live-tools-*` tail so
+      // finishing an earlier background command never displaces the active
+      // tail row and splits subsequent live tools into adjacent groups.
+      let insertIndex = flushed.optimisticEntries.length;
+      while (
+        insertIndex > 0
+        && flushed.optimisticEntries[insertIndex - 1]?.type === "activity"
+        && flushed.optimisticEntries[insertIndex - 1]!.id.startsWith("live-tools-")
+      ) {
+        insertIndex -= 1;
+      }
+      const optimisticEntries = [
+        ...flushed.optimisticEntries.slice(0, insertIndex),
+        updated,
+        ...flushed.optimisticEntries.slice(insertIndex),
+      ];
       return {
         ...flushed,
         expectOwnUpdate: true,
         interacted: true,
         lastTouchedAt: params.now,
-        optimisticEntries: [...flushed.optimisticEntries, updated],
+        optimisticEntries,
       };
     }
   }

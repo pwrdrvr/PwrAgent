@@ -1148,28 +1148,71 @@ export function mergeCoalescedActivityDetails(
   liveDetails: AppServerThreadActivityDetail[],
 ): AppServerThreadActivityDetail[] {
   const replayIds = new Set(replayDetails.map((detail) => detail.id));
-  const actionStatusUpdates = new Map<string, AppServerThreadActivityDetail["status"]>();
+  const actionUpdatesByPrefix = new Map<string, AppServerThreadActivityDetail>();
   const filteredLive: AppServerThreadActivityDetail[] = [];
 
   for (const detail of liveDetails) {
     if (replayIds.has(`${detail.id}-1`)) {
-      if (detail.status && detail.status !== "in_progress") {
-        actionStatusUpdates.set(`${detail.id}-`, detail.status);
-      }
+      actionUpdatesByPrefix.set(`${detail.id}-`, detail);
       continue;
     }
     filteredLive.push(detail);
   }
 
-  const baseDetails = actionStatusUpdates.size === 0
+  const baseDetails = actionUpdatesByPrefix.size === 0
     ? replayDetails
     : replayDetails.map((detail) => {
-        if (detail.status !== "in_progress") {
+        const match = detail.id.match(/^(.+-)\d+$/);
+        const incoming = match ? actionUpdatesByPrefix.get(match[1]!) : undefined;
+        if (!incoming) {
           return detail;
         }
-        const match = detail.id.match(/^(.+-)\d+$/);
-        const updatedStatus = match ? actionStatusUpdates.get(match[1]!) : undefined;
-        return updatedStatus ? { ...detail, status: updatedStatus } : detail;
+        const status =
+          incoming.status && (incoming.status !== "in_progress" || detail.status === "in_progress")
+            ? incoming.status
+            : detail.status;
+        const command =
+          detail.command && incoming.command
+            ? mergeCommandDetail(detail.command, incoming.command)
+            : detail.command;
+        let outputFiles = detail.outputFiles;
+        if (incoming.outputFiles?.length) {
+          const files = new Map(detail.outputFiles?.map((file) => [outputFileKey(file), file]));
+          for (const file of incoming.outputFiles) {
+            const key = outputFileKey(file);
+            if (!files.has(key)) {
+              files.set(key, file);
+            }
+          }
+          outputFiles = [...files.values()];
+        }
+        let images = detail.images;
+        if (incoming.images?.length) {
+          const seen = new Set(detail.images?.map((image) => image.url));
+          const mergedImages = [...(detail.images ?? [])];
+          for (const image of incoming.images) {
+            if (!seen.has(image.url)) {
+              seen.add(image.url);
+              mergedImages.push(image);
+            }
+          }
+          images = mergedImages;
+        }
+        if (
+          status === detail.status
+          && command === detail.command
+          && outputFiles === detail.outputFiles
+          && images === detail.images
+        ) {
+          return detail;
+        }
+        return {
+          ...detail,
+          ...(status ? { status } : {}),
+          ...(command ? { command } : {}),
+          ...(outputFiles?.length ? { outputFiles } : {}),
+          ...(images?.length ? { images } : {}),
+        };
       });
 
   return filteredLive.length === 0

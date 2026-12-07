@@ -9,6 +9,7 @@ import {
   buildTokenUsageActivityEntry,
   buildTurnUsageActivityEntryFromLine,
   mergeActivityDetails,
+  mergeCoalescedActivityDetails,
   mergeCommandDetail,
   summarizeLiveActivity,
 } from "../live-transcript-activity";
@@ -1404,4 +1405,72 @@ it("summarizes live shell commands as Ran N commands instead of Used N tools, ma
   expect(summarizeLiveActivity([...read1, ...cmd1, ...cmd3, ...mcp1])).toBe(
     "Explored 1 file · Ran 2 commands · Used 1 tool",
   );
+});
+
+it("preserves command output, exitCode, durationMs, and outputFiles when coalescing into replayed commandActions details", () => {
+  const replayedDetails: AppServerThreadActivityDetail[] = [
+    {
+      id: "exec-cmd-1",
+      kind: "command",
+      label: "rg 'FAIL' .local/run.log",
+      status: "in_progress",
+      command: {
+        displayCommand: "rg 'FAIL' .local/run.log",
+        rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+      },
+    },
+    {
+      id: "exec-read-1",
+      kind: "read",
+      label: "Read app.ts",
+      path: "src/app.ts",
+      status: "in_progress",
+    },
+  ];
+  const liveDetails: AppServerThreadActivityDetail[] = [
+    {
+      id: "exec-cmd",
+      kind: "command",
+      label: "rg 'FAIL' .local/run.log",
+      status: "failed",
+      command: {
+        displayCommand: "rg 'FAIL' .local/run.log",
+        rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+        output: "FAIL src/app.test.ts",
+        exitCode: 1,
+        durationMs: 420,
+      },
+      outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "out.txt" }],
+    },
+    {
+      id: "exec-read",
+      kind: "read",
+      label: "Read app.ts",
+      path: "src/app.ts",
+      status: "completed",
+      command: {
+        displayCommand: "sed -n '1,40p' src/app.ts",
+        output: "export const ok = true;",
+      },
+    },
+  ];
+
+  const merged = mergeCoalescedActivityDetails(replayedDetails, liveDetails);
+  expect(merged).toHaveLength(2);
+  expect(merged[0]).toMatchObject({
+    id: "exec-cmd-1",
+    status: "failed",
+    command: {
+      displayCommand: "rg 'FAIL' .local/run.log",
+      output: "FAIL src/app.test.ts",
+      exitCode: 1,
+      durationMs: 420,
+    },
+    outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "out.txt" }],
+  });
+  expect(merged[1]).toMatchObject({
+    id: "exec-read-1",
+    status: "completed",
+  });
+  expect(merged[1]?.command).toBeUndefined();
 });

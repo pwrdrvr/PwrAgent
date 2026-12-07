@@ -12,6 +12,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { afterEach, expect, it, vi } from "vitest";
+import { summarizeActivityStatus } from "../../features/thread-detail/live-transcript-activity";
 import { buildTranscriptRenderItems } from "../../features/thread-detail/transcript-render-items";
 import type { DesktopApi } from "../desktop-api";
 import { useThreadSessionState } from "../useThreadSessionState";
@@ -558,19 +559,38 @@ async function replay(commands: Command[]): Promise<void> {
 
     const context = `${label}\ntrace:\n  ${trace.join("\n  ")}\nraw:\n  ${describe(rawEntries)}\nrendered:\n  ${describe(renderedEntries)}`;
 
-    // 1. Every tool appears once across rendered entries (no duplicates between replay and live).
+    // 1. Every tool appears once across rendered entries with its latest status,
+    //    and no row mixes tools from different commentary/compaction segments.
     const seenToolIds: string[] = [];
+    const renderedStatuses: Record<string, string | undefined> = {};
     for (const entry of renderedEntries) {
       if (!isPlainToolActivity(entry)) continue;
+      expect(
+        entry.status,
+        `activity status mismatch on ${entry.id} in ${context}`,
+      ).toBe(summarizeActivityStatus(entry.details));
+      const segmentsInRow = new Set<number>();
       for (const detail of entry.details) {
         const canonical = canonicalToolId(detail.id, expectedTools);
-        if (expectedTools.has(canonical)) {
+        const expected = expectedTools.get(canonical);
+        if (expected) {
           seenToolIds.push(canonical);
+          renderedStatuses[canonical] = detail.status;
+          segmentsInRow.add(expected.segment);
         }
       }
+      expect(
+        segmentsInRow.size,
+        `mixed segments in ${entry.id} in ${context}`,
+      ).toBeLessThanOrEqual(1);
     }
     expect(seenToolIds.length, `duplicate or missing tools in ${context}`).toBe(expectedTools.size);
     expect(new Set(seenToolIds), `tool set mismatch in ${context}`).toEqual(new Set(expectedTools.keys()));
+    expect(renderedStatuses, `tool status mismatch in ${context}`).toEqual(
+      Object.fromEntries(
+        [...expectedTools.entries()].map(([id, info]) => [id, info.status]),
+      ),
+    );
 
     // 2. No two plain tool activity entries are directly adjacent in the rendered transcript.
     for (let index = 1; index < renderedEntries.length; index += 1) {
@@ -731,6 +751,30 @@ it("updates an in-progress replayed background command in place when it complete
     { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
     { kind: "compaction" },
     { kind: "read" },
+  ]));
+
+// Regression for P1 finding #1: an in-progress commandActions item replayed as
+// `${id}-1` that subsequently finishes must not be pruned back to in_progress.
+it("preserves terminal status updates for in-progress replayed commandActions items", () =>
+  replay([
+    { kind: "runTool", toolKind: "unwrapped_read", finish: undefined },
+    { kind: "runTool", toolKind: "unwrapped_unknown", finish: undefined },
+    { kind: "read" },
+    { kind: "finishOpen", pick: 0, status: "completed" },
+    { kind: "finishOpen", pick: 0, status: "failed" },
+  ]));
+
+// Regression for P1 finding #2: completing an earlier replayed background tool
+// while a new live-tools-* tail is open must not displace that tail or split
+// subsequent live tools into two adjacent live-tools-* groups.
+it("keeps subsequent live tools in one group when an earlier replayed command finishes mid-tail", () =>
+  replay([
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "commentary" },
+    { kind: "read" },
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: "completed" },
+    { kind: "finishOpen", pick: 0, status: "completed" },
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: "completed" },
   ]));
 
 it("keeps active Codex tool groups deduplicated and unsplit across mid-turn reads", async () => {
