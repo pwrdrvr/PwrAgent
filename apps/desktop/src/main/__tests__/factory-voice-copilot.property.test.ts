@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { WebContents } from "electron";
 import fc from "fast-check";
+import { z } from "zod";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine, type FactoryAutopilotStore } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
@@ -15,7 +16,8 @@ import type {
 } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
-import { buildPwrAgentFactoryToolRouter } from "../agent-tools/pwragent-factory-agent-tools";
+import { configureFactoryProjectWorkflowSchema, setupRead } from "../agent-tools/factory-project-setup-validation";
+import { buildPwrAgentFactoryToolDefinitions, buildPwrAgentFactoryToolRouter } from "../agent-tools/pwragent-factory-agent-tools";
 import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
 import { createFactoryConditionalMergeCoordinator } from "../factory/factory-conditional-merge-coordinator";
 import {
@@ -1387,6 +1389,22 @@ describe("Factory Voice scaling probes (linear O(n) work)", () => {
       expect(readProject).toHaveBeenCalledTimes(1);
     }
   });
+});
+
+it("advertises the same setup fields the first-use validators accept", () => {
+  const tools = buildPwrAgentFactoryToolDefinitions(undefined);
+  const schemaFor = (name: string) => tools.find((tool) => tool.name === name)?.inputSchema;
+  const [assign, enroll] = configureFactoryProjectWorkflowSchema.options;
+  // Codex requires one top-level object. Each action's specific fields are
+  // optional in discovery and validated together on dispatch.
+  const configure = setupRead.extend({
+    ...assign.partial().shape,
+    ...enroll.partial().shape,
+    ...setupRead.shape,
+    action: z.enum([assign.shape.action.value, enroll.shape.action.value]),
+  });
+  expect(schemaFor("read_factory_project_setup")).toEqual(z.toJSONSchema(setupRead));
+  expect(schemaFor("configure_factory_project_workflow")).toEqual(z.toJSONSchema(configure));
 });
 
 it("accepts project setup only for workflow assignments and dry-run enrollment", async () => {

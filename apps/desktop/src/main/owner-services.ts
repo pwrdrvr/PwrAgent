@@ -1585,6 +1585,21 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     }));
   }
+  let factoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
+  factoryConditionalMergeRef = wireOwnerFactoryTools({
+    host,
+    registry,
+    service,
+    settings,
+    federationRuntime,
+    decisionHandler,
+    factoryAutopilot,
+    getDeliveryLoop: () => factoryDeliveryLoop,
+    mcpGateway,
+    factoryAutopilotLanding: factoryAutopilotLandingRef,
+    recordTerminalPrLifecycle,
+    ownerSubscriptions,
+  }).conditionalMerge;
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -2014,7 +2029,7 @@ wireOwnerRendererEvents();
 
   const factoryWorkItemDag = factoryOperator ? createFactoryWorkItemDagStorage() : undefined;
 
-  const factoryDeliveryLoop = factoryOperator ? (() => {
+  factoryDeliveryLoop = factoryOperator ? (() => {
     const linearClient = createFactoryDeliveryLoopLinearClient({
       listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
       openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),
@@ -2243,20 +2258,6 @@ wireOwnerRendererEvents();
     }
     return runtime;
   })() : undefined;
-  factoryConditionalMergeRef = wireOwnerFactoryTools({
-    host,
-    registry,
-    service,
-    settings,
-    federationRuntime,
-    decisionHandler,
-    factoryAutopilot,
-    deliveryLoop: factoryDeliveryLoop,
-    mcpGateway,
-    factoryAutopilotLanding: factoryAutopilotLandingRef,
-    recordTerminalPrLifecycle,
-    ownerSubscriptions,
-  }).conditionalMerge;
   return {
     isRunning, registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,

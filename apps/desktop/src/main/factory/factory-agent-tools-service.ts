@@ -58,7 +58,6 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import { configureFactoryProjectWorkflowSchema } from "../agent-tools/pwragent-factory-agent-tools";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import {
   FACTORY_PR_PRESET,
@@ -116,8 +115,8 @@ export async function handleFactoryProjectSetup(
   // The owner resolves a registered, tracked directory before any project path
   // reaches skill discovery or the delivery loop.
   const { policy, warnings } = await ports.readRegisteredPolicy(projectKey);
-  const library = ports.readLibrary();
   if (request.operation === "read_factory_project_setup") {
+    const library = ports.readLibrary();
     const projectSkills = await ports.listSkills(projectKey);
     const discovery = ports.linearDiscovery();
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
@@ -153,6 +152,7 @@ export async function handleFactoryProjectSetup(
     } };
   }
 
+  const { configureFactoryProjectWorkflowSchema } = await import("../agent-tools/factory-project-setup-validation");
   const parsed = configureFactoryProjectWorkflowSchema.safeParse(request.args);
   if (!parsed.success) return { ok: false, error: { code: "invalid_arguments", message: parsed.error.message } };
   const args = parsed.data;
@@ -166,6 +166,7 @@ export async function handleFactoryProjectSetup(
     return { ok: true, data: { projectKey, deliveryLoop: alreadyEnrolled ? current : await ports.enroll(args) } };
   }
 
+  const library = ports.readLibrary();
   const preset = allFactoryWorkflows(library.workflows).find((workflow) => workflow.id === args.workflowId);
   if (!preset) return { ok: false, error: { code: "not_found", message: "Unknown profile workflow preset." } };
   const missing = args.steps?.find((step) => step.snippetId && !resolvePromptSnippet(step.snippetId, projectKey, library.snippets));

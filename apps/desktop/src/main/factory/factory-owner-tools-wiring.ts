@@ -55,7 +55,7 @@ export interface WireOwnerFactoryToolsOptions {
   federationRuntime: DesktopFederationRuntime;
   decisionHandler: Pick<OpenAIDecisionsService, "invokeFactoryAssessment">;
   factoryAutopilot?: FactoryAutopilotRuntime;
-  deliveryLoop?: FactoryDeliveryLoopRuntime;
+  getDeliveryLoop?: () => FactoryDeliveryLoopRuntime | undefined;
   mcpGateway?: Pick<McpConnectionGatewayService, "peekConnectionDiscovery">;
   factoryAutopilotLanding?: FactoryAutopilotLanding;
   evaluateReviewCoverage?: EvaluateFactoryReviewCoverage;
@@ -633,9 +633,9 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     }
   }
 
-  const { deliveryLoop, mcpGateway } = options;
+  const { getDeliveryLoop, mcpGateway } = options;
   const factoryHandler = createFactoryAgentToolsHandler({
-    projectSetup: factoryAutopilot && deliveryLoop && mcpGateway ? {
+    projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
       readRegisteredPolicy: (projectKey) => factoryAutopilot.readPolicy(projectKey),
       readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
       saveLibrary: (library) => service.saveFactoryWorkflowLibrary(library),
@@ -645,8 +645,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
         return dedupeProjectSkills(await readFactoryRepoSkills(directory), []);
       },
       readLoopConfig: (projectKey) => createFactoryDeliveryLoopStorage().readConfig(projectKey),
-      enroll: async ({ projectKey, linearTeamKey, linearProjectId }) =>
-        (await deliveryLoop.command({ action: "enroll", projectKey, linearTeamKey, linearProjectId })).config,
+      enroll: async ({ projectKey, linearTeamKey, linearProjectId }) => {
+        const deliveryLoop = getDeliveryLoop();
+        if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
+        return (await deliveryLoop.command({ action: "enroll", projectKey, linearTeamKey, linearProjectId })).config;
+      },
       linearDiscovery: () => mcpGateway.peekConnectionDiscovery(isEnabledLinearConnection),
     } : undefined,
     listProjects: async () => {
