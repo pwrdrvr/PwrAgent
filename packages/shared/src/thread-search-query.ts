@@ -29,6 +29,22 @@ export function matchesThreadSearchProjects(
   }));
 }
 
+/** Decode OR and | outside quoted phrases, with a bounded number of alternatives. */
+export function threadSearchAlternatives(query: string): string[] {
+  const alternatives: string[] = [];
+  let start = 0;
+  for (const separator of query.matchAll(/"[^"]*"|\||(?<=\s)or(?=\s)/gi)) {
+    if (separator[0].startsWith('"')) continue;
+    const alternative = query.slice(start, separator.index).trim();
+    if (alternative) alternatives.push(alternative);
+    if (alternatives.length === 12) return alternatives;
+    start = separator.index + separator[0].length;
+  }
+  const last = query.slice(start).trim();
+  if (last) alternatives.push(last);
+  return alternatives;
+}
+
 /** Decode text only after project mentions have been extracted. Do not reparse
  * decoded literals as mentions: quoted "@disk" must remain searchable text.
  */

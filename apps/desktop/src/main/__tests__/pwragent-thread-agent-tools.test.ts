@@ -318,6 +318,7 @@ describe("PwrAgent thread agent tools", () => {
       context: {
         backend: "codex",
         threadId: "agent-thread",
+        callId: "call-1",
       },
       args: {
         query: "PwrAgent",

@@ -34,6 +34,31 @@ function thread(
 }
 
 describe("FederatedSearchService", () => {
+  it("finds either quoted alternative on the owning peer", async () => {
+    const listThreads = vi.fn(async () => ({
+      threads: [thread("first", "Ad hoc", 1), thread("second", "White oak", 2), thread("miss", "White tall oak", 3)],
+      backend: "codex" as const, fetchedAt: 1000,
+    }));
+    const result = await searchFederatedThreadsOnOwner({ listThreads }, { query: '"ad hoc" | "white oak"', limit: 2 });
+    expect(result.threads.map(({ id }) => id)).toEqual(["second", "first"]);
+    expect(result.totalCount).toBe(2);
+  });
+
+  it("scores a visible title once even when sorting requires comparisons", async () => {
+    const titles = ["Build report", "Build", "Rebuild", "Build", "Job build"];
+    const readTitle = vi.fn((index: number) => titles[index]!);
+    const listThreads = vi.fn(async () => ({
+      threads: titles.map((_, index) => ({
+        ...thread(String(index), "", index),
+        get title() { return readTitle(index); },
+      })),
+      backend: "codex" as const, fetchedAt: 1000,
+    }));
+    const result = await searchFederatedThreadsOnOwner({ listThreads }, { query: "build", limit: 3 });
+    expect(result.threads.map(({ id }) => id)).toEqual(["3", "1", "0"]);
+    expect(readTitle.mock.calls.map(([index]) => index)).toEqual([0, 1, 2, 3, 4]);
+  });
+
   it("matches quoted literal mentions and phrases on the owner without requiring quotes", async () => {
     const listThreads = vi.fn(async () => ({
       threads: [

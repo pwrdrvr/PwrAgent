@@ -244,9 +244,10 @@ describe("ThreadSearchStore", () => {
 
 describe("buildThreadSearchFtsQuery", () => {
   it("preserves quoted phrases and strips unsupported FTS syntax", () => {
-    expect(buildThreadSearchFtsQuery('branch OR "drift"')).toBe(
-      '"branch"* "OR"* "drift"',
+    expect(buildThreadSearchFtsQuery('branch NEAR "drift"')).toBe(
+      '"branch"* "NEAR"* "drift"',
     );
+    expect(buildThreadSearchFtsQuery('branch "OR" "drift"')).toBe('"branch"* "OR" "drift"');
     expect(buildThreadSearchFtsQuery('"ad hoc" build')).toBe('"ad hoc" "build"*');
     expect(buildThreadSearchFtsQuery("!!!")).toBeNull();
   });

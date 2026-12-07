@@ -1,4 +1,4 @@
-import { threadSearchTextTerms } from "@pwragent/shared/thread-search-query";
+import { threadSearchAlternatives, threadSearchTextTerms } from "@pwragent/shared/thread-search-query";
 
 const MAX_FTS_TOKENS = 12;
 const MAX_TYPO_TERMS = 2;
@@ -17,11 +17,28 @@ function buildFtsTerms(raw: string | undefined): FtsTerm[] {
 }
 
 export function buildThreadSearchFtsQuery(raw: string | undefined): string | null {
-  return buildFtsTerms(raw).map((term) => term.expression).join(" ") || null;
+  const alternatives = threadSearchAlternatives(raw ?? "");
+  if (alternatives.length <= 1) {
+    return buildFtsTerms(alternatives[0]).map((term) => term.expression).join(" ") || null;
+  }
+  const expressions: string[] = [];
+  let remaining = MAX_FTS_TOKENS;
+  for (const alternative of alternatives) {
+    const terms = buildFtsTerms(alternative).slice(0, remaining);
+    if (!terms.length) continue;
+    expressions.push(`(${terms.map((term) => term.expression).join(" ")})`);
+    remaining -= terms.length;
+    if (remaining === 0) break;
+  }
+  return expressions.join(" OR ") || null;
 }
 
 export function buildPartialThreadSearchFtsQuery(raw: string | undefined): string | undefined {
-  const terms = buildFtsTerms(raw);
+  const alternatives = threadSearchAlternatives(raw ?? "");
+  // Explicit alternatives are whole clauses. Relaxing them would admit a
+  // fragment that satisfies none of the clauses the caller supplied.
+  if (alternatives.length > 1) return undefined;
+  const terms = buildFtsTerms(alternatives[0]);
   const bare = terms.filter((term) => term.word !== undefined);
   const phrases = terms.filter((term) => term.word === undefined);
   if (bare.length === 0 || terms.length < 2) return undefined;
@@ -51,7 +68,9 @@ function oneEditSpellings(word: string): string[] {
 }
 
 export function buildTypoThreadSearchFtsQuery(raw: string | undefined): string | undefined {
-  const terms = buildFtsTerms(raw);
+  const alternatives = threadSearchAlternatives(raw ?? "");
+  if (alternatives.length > 1) return undefined;
+  const terms = buildFtsTerms(alternatives[0]);
   // Keep index work bounded. Exact variants are only useful for words long
   // enough that a single edit is discriminating. Paths, IDs, and explicit
   // phrases retain their literal behavior.

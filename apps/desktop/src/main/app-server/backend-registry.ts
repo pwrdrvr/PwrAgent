@@ -9503,6 +9503,10 @@ export class DesktopBackendRegistry {
         threadId: request.threadId,
         durationMs,
         resource: request.display?.resource ?? "data",
+        ...(request.searchOrigin ? {
+          callerReason: request.searchOrigin.caller,
+          callId: request.searchOrigin.callId,
+        } : {}),
         ...(request.before !== undefined ? { olderPage: true } : {}),
         entries: response.replay.entries.length,
       });

@@ -14,6 +14,7 @@ import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   parseThreadSearchQuery,
+  threadSearchAlternatives,
   threadSearchTextTerms,
   matchesThreadSearchProjects,
 } from "@pwragent/shared/thread-search-query";
@@ -178,9 +179,10 @@ export class FederatedSearchService {
           rpcOptions,
         );
     // Older peers may treat mentions as text. Never admit an out-of-scope hit.
-    const projects = parseThreadSearchQuery(query).projects;
+    const parsed = parseThreadSearchQuery(query);
+    const phrases = searchPhrases(parsed.query);
     const scopedThreads = ownerResponse.threads.filter((thread) =>
-      matchesThreadSearchProjects(thread, projects),
+      matchesThreadSearchProjects(thread, parsed.projects),
     );
     return {
       results: scopedThreads.map((thread) => ({
@@ -190,7 +192,7 @@ export class FederatedSearchService {
         }),
         thread,
         instanceLabel: "This Mac",
-        score: scoreThread(thread, query),
+        score: scoreThread(thread, phrases),
       })),
       totalCount: scopedThreads.length === ownerResponse.threads.length
         ? ownerResponse.totalCount
@@ -218,9 +220,10 @@ export class FederatedSearchService {
       throw new Error("Upgrade this PwrAgent peer and its gateways: bounded federated search is required.");
     }
     // Older peers may treat mentions as text. Never admit an out-of-scope hit.
-    const projects = parseThreadSearchQuery(query).projects;
+    const parsed = parseThreadSearchQuery(query);
+    const phrases = searchPhrases(parsed.query);
     const scopedThreads = ownerResponse.threads.filter((thread) =>
-      matchesThreadSearchProjects(thread, projects),
+      matchesThreadSearchProjects(thread, parsed.projects),
     );
     return {
       results: scopedThreads.map((thread) => ({
@@ -232,7 +235,7 @@ export class FederatedSearchService {
         thread,
         instanceLabel: peer.label,
         peerStatus: peer.status,
-        score: scoreThread(thread, query),
+        score: scoreThread(thread, phrases),
       })),
       totalCount: scopedThreads.length === ownerResponse.threads.length
         ? ownerResponse.totalCount
@@ -283,18 +286,24 @@ export async function searchFederatedThreadsOnOwner(
     request,
     rpcOptions,
   );
-  const text = threadSearchTextTerms(query).map((term) => term.text).join(" ");
-  const exact = looksLikeExactThreadId(text);
-  const normalized = text.toLowerCase();
-  const matches = threads
-    .filter((thread) => matchesThreadSearchProjects(thread, projects))
-    .filter((thread) => exact
-      ? thread.id.toLowerCase() === normalized
-      : !query || scoreThread(thread, query) > 0 || thread.id.toLowerCase().includes(normalized));
-  matches.sort(compareFederatedSearchThreads(query));
+  const phrases = searchPhrases(query);
+  const exact = phrases.length === 1 && looksLikeExactThreadId(phrases[0]!);
+  const matches = [];
+  for (const thread of threads) {
+    if (!matchesThreadSearchProjects(thread, projects)) continue;
+    if (exact && thread.id.toLowerCase() !== phrases[0]) continue;
+    const score = scoreThread(thread, phrases);
+    if (exact || !phrases.length || score > 0 || phrases.some((phrase) => thread.id.toLowerCase().includes(phrase))) {
+      matches.push({ thread, score });
+    }
+  }
+  matches.sort((left, right) =>
+    right.score - left.score
+    || (right.thread.updatedAt ?? right.thread.createdAt ?? 0)
+      - (left.thread.updatedAt ?? left.thread.createdAt ?? 0));
   checkSearchDeadline(rpcOptions);
   return {
-    threads: matches.slice(0, limit),
+    threads: matches.slice(0, limit).map(({ thread }) => thread),
     totalCount: matches.length,
     truncated: matches.length > limit,
   };
@@ -388,37 +397,31 @@ function withTimeout<T>(
   });
 }
 
-function scoreThread(thread: AppServerThreadSummary, query: string): number {
-  query = threadSearchTextTerms(parseThreadSearchQuery(query).query)
-    .map((term) => term.text).join(" ");
-  if (!query) return 0;
-  const normalized = query.toLowerCase();
+function searchPhrases(query: string): string[] {
+  return threadSearchAlternatives(query).map((alternative) =>
+    threadSearchTextTerms(alternative).map((term) => term.text).join(" ").toLowerCase(),
+  ).filter(Boolean);
+}
+
+function scoreThread(thread: AppServerThreadSummary, phrases: string[]): number {
+  if (!phrases.length) return 0;
   const title = thread.title.toLowerCase();
   const summary = thread.summary?.toLowerCase() ?? "";
   const directories = thread.linkedDirectories
     .map((directory) => `${directory.label} ${directory.path} ${directory.worktreePath ?? ""}`)
     .join(" ")
     .toLowerCase();
-  let score = 0;
-  if (title === normalized) score += 1_000;
-  if (title.startsWith(normalized)) score += 500;
-  if (title.includes(normalized)) score += 250;
-  if (summary.includes(normalized)) score += 100;
-  if (directories.includes(normalized)) score += 50;
-  if (thread.projectKey?.toLowerCase().includes(normalized)) score += 50;
-  return score;
-}
-
-function compareFederatedSearchThreads(query: string) {
-  return (
-    left: AppServerThreadSummary,
-    right: AppServerThreadSummary,
-  ): number => {
-    const scoreDifference = scoreThread(right, query) - scoreThread(left, query);
-    if (scoreDifference !== 0) return scoreDifference;
-    return (
-      (right.updatedAt ?? right.createdAt ?? 0)
-      - (left.updatedAt ?? left.createdAt ?? 0)
-    );
-  };
+  const projectKey = thread.projectKey?.toLowerCase();
+  let best = 0;
+  for (const phrase of phrases) {
+    let score = 0;
+    if (title === phrase) score += 1_000;
+    if (title.startsWith(phrase)) score += 500;
+    if (title.includes(phrase)) score += 250;
+    if (summary.includes(phrase)) score += 100;
+    if (directories.includes(phrase)) score += 50;
+    if (projectKey?.includes(phrase)) score += 50;
+    best = Math.max(best, score);
+  }
+  return best;
 }
