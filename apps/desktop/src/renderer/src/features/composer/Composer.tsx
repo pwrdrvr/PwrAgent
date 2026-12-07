@@ -18051,8 +18051,12 @@ function useComposerController(props: ComposerProps) {
 
           {renderComposerAutocomplete()}
         </div>
-        {renderComposerDirectoryReferences()}
         </fieldset>
+        {/* Outside the fieldset, which must keep the input wrap as its only
+            child: in Chromium, the row arriving there in the same frame as
+            an `@` pick left the input with no box. See `.composer__input-wrap`
+            in app.css. The row holds no controls to disable. */}
+        {renderComposerDirectoryReferences()}
         {renderComposerFooter()}
         </div>
         <fieldset className="composer__pending-controls" disabled={preparingSend}>
