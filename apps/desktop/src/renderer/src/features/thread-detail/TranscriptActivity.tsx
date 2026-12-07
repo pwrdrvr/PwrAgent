@@ -566,7 +566,7 @@ function TranscriptActivityDetailRow(props: {
       data-expanded={hasNestedDetails && isDetailExpanded ? "true" : undefined}
     >
       {markdownContent && !detail.fileDiff && !detail.status ? (
-        markdownContent
+        detail.hookRunId ? <div>{label}{markdownContent}</div> : markdownContent
       ) : (
         <div className="transcript-activity__detail-row">
           {hasNestedDetails ? (

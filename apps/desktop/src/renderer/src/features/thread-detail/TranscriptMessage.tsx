@@ -137,13 +137,29 @@ export const TranscriptMessage = memo(function TranscriptMessage(props: Transcri
   const browserCompletion = codexBrowserCompletionActivity(message, props.parentThreadBackend);
   // One store per message: its Markdown reports the images it placed.
   const [placedImageStore] = useState(createPlacedImageStore);
-  return browserCompletion
-    ? <TranscriptActivity entry={browserCompletion} desktopApi={props.desktopApi} />
-    : (
-      <PlacedImageStoreContext.Provider value={placedImageStore}>
-        <TranscriptMessageContent {...props} message={message} />
-      </PlacedImageStoreContext.Provider>
-    );
+  return (
+    <PlacedImageStoreContext.Provider value={placedImageStore}>
+      {browserCompletion
+        ? <TranscriptActivity entry={browserCompletion} desktopApi={props.desktopApi} />
+        : <TranscriptMessageContent {...props} message={message} />}
+      {message.role === "assistant" && message.memoryCitation ? (
+        <details className="transcript-message__memory-citation">
+          <summary>Memory sources</summary>
+          <ul>
+            {message.memoryCitation.entries.map((entry, index) => (
+              <li key={index}>
+                <code>{entry.path}:{entry.lineStart}{entry.lineEnd !== entry.lineStart ? `–${entry.lineEnd}` : ""}</code>
+                {entry.note ? ` — ${entry.note}` : ""}
+              </li>
+            ))}
+            {message.memoryCitation.threadIds.map((id, index) => (
+              <li key={`thread-${index}`}>Thread <code>{id}</code></li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </PlacedImageStoreContext.Provider>
+  );
 });
 
 function TranscriptMessageContent(props: TranscriptMessageProps) {

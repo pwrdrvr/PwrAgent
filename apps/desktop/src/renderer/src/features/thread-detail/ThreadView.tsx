@@ -100,6 +100,7 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { isBranchDrifted } from "@pwragent/shared/contracts/branch-drift";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
+import { codexItemTimes } from "@pwragent/shared/codex-protocol-items";
 import { parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import {
   PWRSNAP_MCP_CONNECTION_ID,
@@ -3032,6 +3033,7 @@ export function ThreadView(props: ThreadViewProps) {
         const params = event.notification.params as Record<string, unknown>;
         const markdown = readCompletedPlanMarkdown(params);
         if (markdown) {
+          const times = codexItemTimes(event.notification.params.item, params);
           const itemId = getPlanNotificationItemId(params);
           const turnId =
             liveNotificationTurnId(getPlanNotificationTurnId(params)) ??
@@ -3044,7 +3046,8 @@ export function ThreadView(props: ThreadViewProps) {
           setPendingPlanEntry((current) => ({
             type: "plan",
             id: `live-plan-${turnId}`,
-            createdAt: current?.createdAt ?? Date.now(),
+            ...times,
+            createdAt: times.startedAtMs ?? times.completedAtMs ?? current?.createdAt ?? Date.now(),
             ...(current?.turn ?? turn ? { turn: current?.turn ?? turn } : {}),
             ...(current?.explanation ? { explanation: current.explanation } : {}),
             markdown,

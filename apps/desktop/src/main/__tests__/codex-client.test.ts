@@ -1950,13 +1950,13 @@ describe("CodexAppServerClient", () => {
       const transport = MockTransport.instances.at(-1)!;
       const ids = { threadId: "phase-thread", turnId: "phase-turn" };
       transport.emitInbound({ method: "item/started", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
+        ...ids, startedAtMs: 1234, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
       } });
       transport.emitInbound({ method: "item/agentMessage/delta", params: {
         ...ids, itemId: "partial", delta: "Initial result.",
       } });
       transport.emitInbound({ method: "item/completed", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
+        ...ids, completedAtMs: 1280, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
       } });
       transport.emitInbound({ method: "item/started", params: {
         ...ids, item: { id: "final", type: "agentMessage", phase: "final_answer", text: "" },
@@ -1973,7 +1973,9 @@ describe("CodexAppServerClient", () => {
       } });
       await vi.waitFor(() => expect(notifications).toHaveLength(7));
       expect(notifications[0]).toMatchObject({ params: { item: { phase: "partial" } } });
-      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial" } } });
+      expect(notifications[1]).toMatchObject({ params: { startedAtMs: 1234 } });
+      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial", startedAtMs: 1234, completedAtMs: 1280 } } });
+      expect(notifications[6]?.params).not.toHaveProperty("startedAtMs");
       expect(notifications.filter((event) => event.method === "item/agentMessage/delta")
         .map((event) => (event.params as { phase?: string }).phase))
         .toEqual(["partial", "final", undefined]);
@@ -7455,11 +7457,13 @@ describe("CodexAppServerClient", () => {
     const items = ids.map((id) => ({ id, type: "commandExecution", command: id,
       aggregatedOutput: `${id} output`, status: "completed", exitCode: 0,
     }));
-    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items }] } }, { threadId });
-    const first = expected.entries.find((entry) => entry.type === "activity")!;
-    MockTransport.threadItemsReadResult = { data: items.map((item, index) => ({
+    const data = items.map((item, index) => ({
       turnId, item, startedAtMs: 1000 + index, completedAtMs: 2000 + index,
-    })) };
+    }));
+    const inline = data.map(({ item, startedAtMs, completedAtMs }) => ({ ...item, startedAtMs, completedAtMs }));
+    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items: inline }] } }, { threadId });
+    const first = expected.entries.find((entry) => entry.type === "activity")!;
+    MockTransport.threadItemsReadResult = { data };
     const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
     try {
       const entry = await client.readThreadActivity({ threadId, turnId, entryId: first.id, itemIds: requestedIds });
@@ -8050,6 +8054,82 @@ describe("CodexAppServerClient", () => {
     expect(replay.lastUserMessage).toBe("Describe this image");
 
     await client.close();
+  });
+
+  it("keeps repeated page opens distinct in old untimed history and shows the active search", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const open = { type: "webSearch", query: "", action: { type: "openPage", url: "https://example.org" } };
+    const items = [{ ...open, id: "one" }, { ...open, id: "two" }, {
+      type: "webSearch", id: "active", query: "legacy query", action: null, startedAtMs: 123,
+    }];
+    const live = items.flatMap((item) => buildLiveToolDetails(item, undefined, item.id === "active" ? "item/started" : "item/completed"));
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", status: "inProgress", items }] } });
+    const activity = replay.entries[0];
+    const rows = (details: typeof live) => details.map(({ id, label }) => ({ id, label }));
+    expect(activity?.type === "activity" && rows(activity.details)).toEqual(rows(live));
+    expect(live.at(-1)?.label).toBe("Searching Web: legacy query");
+  });
+
+  it.each(["inline", "hydrated"])("preserves 0.174 transcript items in %s history", async (source) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "transcript-0174";
+    const turnId = "revision-turn";
+    const memoryCitation = {
+      entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 5, note: "Prior decision" }],
+      threadIds: ["earlier-thread"],
+    };
+    const items = [
+      { type: "userMessage", id: "image", content: [{ type: "image", fileId: "file-A" }] },
+      { type: "agentMessage", id: "draft", text: "First draft" },
+      { type: "hookPrompt", id: "hook", fragments: [
+        { text: "Revise the draft", hookRunId: "run-1" },
+        { text: "Include sources", hookRunId: "run-2" },
+      ] },
+      { type: "webSearch", id: "search", query: "third", action: { type: "search", queries: ["first", "second"], query: "first" } },
+      { type: "webSearch", id: "open", query: "", action: { type: "openPage", url: "https://example.org" } },
+      { type: "webSearch", id: "find", query: "", action: { type: "findInPage", url: "https://example.org", pattern: "needle" } },
+      { type: "agentMessage", id: "revision", text: "Revised answer", memoryCitation },
+    ];
+    const times = (index: number) => ({ startedAtMs: 1000 + index * 10, completedAtMs: 1004 + index * 10 });
+    const turn = { id: turnId, status: "completed", startedAt: 1, completedAt: 2 };
+    if (source === "inline") {
+      MockTransport.readThreadResultByThreadId.set(threadId, {
+        thread: { turns: [{ ...turn, items: items.map((item, i) => ({ ...item, ...times(i) })) }] },
+      });
+    } else {
+      MockTransport.readThreadResultByThreadId.set(threadId, { thread: { turns: [] } });
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, {
+        data: [{ ...turn, itemsView: "notLoaded", items: [] }], nextCursor: null,
+      });
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
+        data: items.map((item, i) => ({ turnId, item, ...times(i) })), nextCursor: null,
+      });
+    }
+    const client = new CodexAppServerClient();
+    try {
+      const replay = await client.readThread({ threadId });
+      expect.soft(replay.messages.map(({ id }) => id)).toEqual(["image", "draft", "revision"]);
+      expect.soft(replay.messages[0]?.parts).toMatchObject([{ type: "image", unavailableReason: expect.stringContaining("file-A") }]);
+      expect.soft(replay.messages.at(-1)).toMatchObject({ createdAt: 1060, memoryCitation });
+      expect.soft(replay.entries.map((entry) => entry.createdAt)).toEqual([1000, 1010, 1020, 1030, 1060]);
+      expect.soft(replay.entries.find((entry) => entry.id === "hook")).toMatchObject({
+        type: "activity", summary: "Hook prompt", details: [
+          { hookRunId: "run-1", markdown: "Revise the draft" }, { hookRunId: "run-2", markdown: "Include sources" },
+        ],
+      });
+      const searchItems = items.slice(3, 6);
+      const activity = replay.entries.find((entry) => entry.type === "activity" && entry.details[0]?.id === "search");
+      const labels = activity?.type === "activity" ? activity.details.map(({ label }) => label) : [];
+      expect.soft(labels).toEqual([
+        "Searched Web (4ms): first, second, third", expect.stringMatching(/Opened page.*example.org/),
+        expect.stringMatching(/Searched page.*needle.*example.org/),
+      ]);
+      const live = searchItems.flatMap((item, i) => buildLiveToolDetails({ ...item, ...times(i + 3) }, undefined, "item/completed"));
+      expect.soft(labels).toEqual(live.map(({ label }) => label));
+      expect.soft(activity?.type === "activity" && activity.summary).toBe(summarizeLiveActivity(live));
+    } finally {
+      await client.close();
+    }
   });
 
   it("projects native imageView history into local image placeholders for safe materialization", async () => {

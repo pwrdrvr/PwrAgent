@@ -1,4 +1,7 @@
 import type {
+  AppServerItemTimes,
+  AppServerMemoryCitation,
+  AppServerThreadActivityEntry,
   AppServerThreadActivityDetail,
   AppServerThreadActivityStatus,
   AppServerThreadImageGenerationDetail,
@@ -40,6 +43,76 @@ function readNumber(record: Record<string, unknown> | undefined, keys: readonly 
 function readStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((entry): entry is string => typeof entry === "string");
+}
+
+/** Item and envelope dates are explicitly milliseconds, even for small values. */
+export function codexItemTimes(value: unknown, envelope?: Record<string, unknown>): AppServerItemTimes {
+  const item = asRecord(value);
+  const startedAtMs = readNumber(item, ["startedAtMs"]) ?? readNumber(envelope, ["startedAtMs"]);
+  const completedAtMs = readNumber(item, ["completedAtMs"]) ?? readNumber(envelope, ["completedAtMs"]);
+  return {
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+    ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+  };
+}
+
+export function codexFileImagePlaceholder(part: Record<string, unknown>): AppServerThreadImagePart | undefined {
+  if (part.type !== "image") return undefined;
+  const fileId = readString(part, ["fileId"]);
+  if (!fileId) return undefined;
+  return {
+    type: "image",
+    // An opaque identity for image deduplication. The unavailable tile never loads it.
+    url: `codex-file:${fileId}`,
+    alt: "Attached image",
+    unavailableReason: `Image unavailable · Codex file ${fileId}`,
+  };
+}
+
+export function codexMemoryCitation(value: unknown): { memoryCitation?: AppServerMemoryCitation } {
+  const citation = asRecord(value);
+  if (!citation) return {};
+  const entries = Array.isArray(citation.entries) ? citation.entries.flatMap((raw) => {
+    const entry = asRecord(raw);
+    const path = readString(entry, ["path"]);
+    const lineStart = readNumber(entry, ["lineStart"]);
+    const lineEnd = readNumber(entry, ["lineEnd"]);
+    if (!path || lineStart === undefined || lineEnd === undefined || typeof entry?.note !== "string") return [];
+    return [{ path, lineStart, lineEnd, note: entry.note }];
+  }) : [];
+  const threadIds = readStringArray(citation.threadIds).filter((id) => id.trim());
+  return entries.length || threadIds.length ? { memoryCitation: { entries, threadIds } } : {};
+}
+
+export function buildCodexHookPromptEntry(
+  item: Record<string, unknown>,
+  turn?: AppServerThreadTurnMetadata,
+): AppServerThreadActivityEntry | undefined {
+  if (item.type !== "hookPrompt" || typeof item.id !== "string" || !Array.isArray(item.fragments)) return undefined;
+  const details = item.fragments.flatMap((raw, index): AppServerThreadActivityDetail[] => {
+    const fragment = asRecord(raw);
+    const text = readString(fragment, ["text"]);
+    const hookRunId = readString(fragment, ["hookRunId"]);
+    if (!text || !hookRunId) return [];
+    return [{
+      id: `${item.id}-fragment-${index}`,
+      kind: "command",
+      label: `Hook run ${hookRunId}`,
+      hookRunId,
+      markdown: text,
+    }];
+  });
+  if (!details.length) return undefined;
+  const times = codexItemTimes(item);
+  return {
+    type: "activity",
+    id: item.id,
+    summary: "Hook prompt",
+    details,
+    ...times,
+    createdAt: times.startedAtMs ?? times.completedAtMs,
+    ...(turn ? { turn } : {}),
+  };
 }
 
 function formatDurationCompact(durationMs: number): string {
@@ -398,8 +471,9 @@ export function buildCodexReasoningEntry(
       : (options.existing?.content.some((part) => /\S/.test(part))
         ? options.existing.content
         : (incomingContent.length > 0 ? incomingContent : (options.existing?.content ?? [])));
-  const createdAt = options.existing?.createdAt ?? options.createdAt;
-  const completedAt = options.completedAt ?? options.existing?.completedAt;
+  const times = { ...codexItemTimes(options.existing ?? {}), ...codexItemTimes(item) };
+  const createdAt = times.startedAtMs ?? options.existing?.createdAt ?? options.createdAt;
+  const completedAt = times.completedAtMs ?? options.completedAt ?? options.existing?.completedAt;
   const durationMs =
     readNumber(item, ["durationMs", "duration_ms"])
     ?? (typeof createdAt === "number" && typeof completedAt === "number" && completedAt >= createdAt
@@ -408,6 +482,7 @@ export function buildCodexReasoningEntry(
 
   return {
     type: "reasoning",
+    ...times,
     id: itemId,
     ...(createdAt !== undefined ? { createdAt } : {}),
     ...(completedAt !== undefined ? { completedAt } : {}),

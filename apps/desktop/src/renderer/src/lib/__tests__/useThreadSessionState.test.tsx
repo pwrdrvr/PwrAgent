@@ -205,6 +205,61 @@ async function flushReactUpdates(): Promise<void> {
 }
 
 describe("useThreadSessionState", () => {
+  it("projects a live 0.174 image, hook revision boundary and cited reply", async () => {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const readThread = vi.fn().mockResolvedValue(readThreadResponse({ entries: [], hasPreviousPage: false }));
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread,
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(result);
+    const memoryCitation = { entries: [{ path: "MEMORY.md", lineStart: 1, lineEnd: 2, note: "Decision" }], threadIds: ["prior"] };
+    const items = [
+      { id: "image", type: "userMessage", content: [{ type: "image", fileId: "file-A" }] },
+      { id: "draft", type: "agentMessage", text: "Draft" },
+      { id: "hook", type: "hookPrompt", fragments: [{ text: "Revise", hookRunId: "run-A" }] },
+      { id: "revision", type: "agentMessage", text: "Revised", memoryCitation },
+    ];
+    act(() => {
+      for (const [i, item] of items.entries()) {
+        const params = { threadId: "thread-1", turnId: "turn-1", item: { ...item, startedAtMs: 1000 + i * 10 } };
+        emit({ backend: "codex", notification: { method: "item/started", params } });
+        const completed = { ...params, completedAtMs: 1004 + i * 10 };
+        emit({ backend: "codex", notification: { method: "item/completed", params: completed } });
+        emit({ backend: "codex", notification: { method: "item/completed", params: completed } });
+      }
+    });
+    await flushReactUpdates();
+    expect(result.current.entries).toMatchObject([
+      { id: "image", role: "user", createdAt: 1000, parts: [{ type: "image", unavailableReason: expect.stringContaining("file-A") }] },
+      { id: "draft", role: "assistant", createdAt: 1010 },
+      { id: "hook", type: "activity", createdAt: 1020, details: [{ hookRunId: "run-A", markdown: "Revise" }] },
+      { id: "revision", role: "assistant", createdAt: 1030, completedAtMs: 1034, memoryCitation },
+    ]);
+
+    // An older snapshot of the same items can omit lifecycle and citation
+    // fields. Its known start is authoritative when both copies have one.
+    const entries = result.current.entries.map((entry): AppServerThreadEntry => {
+      if (entry.type === "message" && entry.id === "revision") {
+        return { type: "message", id: entry.id, role: entry.role, text: entry.text, turn: entry.turn,
+          createdAt: 1034, completedAtMs: 1034 };
+      }
+      if (entry.type === "message" && entry.id === "draft") {
+        return { ...entry, createdAt: 1009, startedAtMs: 1009 };
+      }
+      return entry;
+    });
+    readThread.mockResolvedValue(readThreadResponse({ entries, hasPreviousPage: false }));
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.entries.find((entry) => entry.id === "draft")).toMatchObject({ createdAt: 1009 });
+    expect(result.current.response?.replay.messages.at(-1)).toMatchObject({
+      id: "revision", createdAt: 1030, startedAtMs: 1030, completedAtMs: 1034, memoryCitation,
+    });
+  });
+
   it("keeps a completed native image view completed when its turn settles", async () => {
     let emit: (event: AgentEvent) => void = () => undefined;
     const desktopApi: DesktopApi = {
