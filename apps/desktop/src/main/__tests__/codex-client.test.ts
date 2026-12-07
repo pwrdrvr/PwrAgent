@@ -2121,10 +2121,17 @@ describe("CodexAppServerClient", () => {
     try {
       await client.startTurn({ threadId: "thread-2", model: "other-model", input: [clip] });
       await client.startTurn({ threadId: "thread-2", input: [clip] });
+      for (const [model, override] of [["audio-model", "other-model"], ["other-model", "audio-model"]]) {
+        await client.startTurn({ threadId: "thread-2", model, input: [clip],
+          collaborationMode: { mode: "plan", settings: { model: override } } });
+      }
       await client.steerTurn({ threadId: "thread-2", expectedTurnId: "turn-1", input: [clip] });
       const requests = MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message)));
       const turns = requests.filter((request) => request.method === "turn/start" || request.method === "turn/steer");
+      expect(turns.slice(2, 4).map((turn) => turn.params.model)).toEqual(["other-model", "audio-model"]);
       expect(turns.map((turn) => turn.params.input)).toEqual([
+        [expect.objectContaining({ type: "text" }), { type: "mention", name: clip.name, path: clip.path }],
+        [{ type: "localAudio", path: clip.path }],
         [expect.objectContaining({ type: "text" }), { type: "mention", name: clip.name, path: clip.path }],
         [{ type: "localAudio", path: clip.path }],
         [{ type: "localAudio", path: clip.path }],

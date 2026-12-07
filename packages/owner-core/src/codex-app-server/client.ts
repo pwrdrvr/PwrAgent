@@ -13357,49 +13357,49 @@ export class CodexAppServerClient {
           });
     }
 
+    const resumedModel = extractStringProperty(resumeResult, "model");
+    const payload = buildTurnStartPayload(
+      {
+        threadId: params.threadId,
+        clientUserMessageId: params.clientUserMessageId,
+        additionalContext: params.additionalContext,
+        input: [],
+        parentTurnId: params.parentTurnId,
+        rootTurnId: params.rootTurnId,
+        cwd: params.cwd,
+        model: params.model,
+        reasoningEffort: params.reasoningEffort,
+        reasoningSummary: params.reasoningSummary,
+        serviceTier: params.serviceTier,
+        fastMode: params.fastMode,
+        approvalPolicy: params.approvalPolicy,
+        approvalsReviewer: params.approvalsReviewer,
+        sandbox: params.sandbox,
+        sandboxPolicy: this.buildSandboxPolicy(params.sandbox, params.cwd),
+        collaborationMode: params.collaborationMode,
+        collaborationFallbackModel: params.model?.trim() || resumedModel,
+        collaborationFallbackReasoningEffort: extractStringProperty(
+          resumeResult,
+          "reasoningEffort",
+          "reasoning_effort"
+        ),
+      },
+      this.getProtocolCompatibility(),
+    );
     const codexInput = await prepareCodexUserInput({
-      supportsAudio: await this.supportsTurnAudio(params.input, params.model ?? extractStringProperty(resumeResult, "model")),
+      supportsAudio: await this.supportsTurnAudio(params.input, payload.model ?? resumedModel),
       input: params.input,
       onInputTextPrepared: params.onInputTextPrepared,
     });
+    payload.input = params.agentMemoryContext
+      ? [...codexInput, { type: "text", text: params.agentMemoryContext, text_elements: [] }]
+      : codexInput;
     if (restoreFactoryConfig) this.factoryConfiguredThreads.delete(params.threadId);
     params.onFactoryBuilderConfigReplaced?.();
     const result = await requestWithFallbacks({
       client: connection,
       methods: ["turn/start"],
-      payloads: [
-        buildTurnStartPayload(
-          {
-            threadId: params.threadId,
-            clientUserMessageId: params.clientUserMessageId,
-            additionalContext: params.additionalContext,
-            input: params.agentMemoryContext
-              ? [...codexInput, { type: "text", text: params.agentMemoryContext, text_elements: [] }]
-              : codexInput,
-            parentTurnId: params.parentTurnId,
-            rootTurnId: params.rootTurnId,
-            cwd: params.cwd,
-            model: params.model,
-            reasoningEffort: params.reasoningEffort,
-            reasoningSummary: params.reasoningSummary,
-            serviceTier: params.serviceTier,
-            fastMode: params.fastMode,
-            approvalPolicy: params.approvalPolicy,
-            approvalsReviewer: params.approvalsReviewer,
-            sandbox: params.sandbox,
-            sandboxPolicy: this.buildSandboxPolicy(params.sandbox, params.cwd),
-            collaborationMode: params.collaborationMode,
-            collaborationFallbackModel:
-              params.model?.trim() || extractStringProperty(resumeResult, "model"),
-            collaborationFallbackReasoningEffort: extractStringProperty(
-              resumeResult,
-              "reasoningEffort",
-              "reasoning_effort"
-            ),
-          },
-          this.getProtocolCompatibility(),
-        ),
-      ],
+      payloads: [payload],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     });
 

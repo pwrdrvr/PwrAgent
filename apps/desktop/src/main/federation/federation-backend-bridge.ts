@@ -393,6 +393,7 @@ import type {
   FederationRpcEndpoint,
   FederationRpcRequestOptions,
 } from "./federation-rpc";
+import { retainReplayAudio } from "../app-server/retain-replay-audio";
 import {
   fitNormalizedReplayWithinByteBudget,
   pageNormalizedReplay,
@@ -1678,7 +1679,7 @@ export function registerFederationBackendHandlers(params: {
         cursorIdSpace: alreadyPaged
           ? threadReplayCursorIdSpace(response.backend)
           : "entry-id",
-        replay: pagedReplay,
+        replay: await retainReplayAudio(pagedReplay, { backend: response.backend, threadId: response.threadId }),
         maxBytes: FEDERATION_RESPONSE_BYTE_BUDGET - responseWrapperBytes,
         measureJsonBytes: (value) => Buffer.byteLength(JSON.stringify(value), "utf8"),
       });
