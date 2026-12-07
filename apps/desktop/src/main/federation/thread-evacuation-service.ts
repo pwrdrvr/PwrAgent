@@ -21,6 +21,7 @@ export const EVACUATE_MAX_THREADS = 200;
 
 export type ThreadEvacuationDependencies = {
   summarize: (params: {
+    targetInstanceId: string;
     backend: AppServerBackendKind;
     threadId: string;
     handoffId: string;
@@ -139,11 +140,13 @@ export class ThreadEvacuationService {
     if (run.snapshot.phase !== "running") return;
     run.cancelled = true;
     for (const entry of run.entries) {
-      if (entry.state.status === "queued" || entry.state.status === "summarizing") {
+      if (entry.state.status === "queued") {
         entry.state.status = "cancelled";
         delete entry.state.progress;
+        entry.controller.abort();
+      } else if (!SETTLED.has(entry.state.status) && entry.state.progress?.cancelable !== false) {
+        entry.controller.abort();
       }
-      if (entry.state.progress?.cancelable !== false) entry.controller.abort();
     }
     this.finishIfSettled(run);
     this.publish(run);
@@ -183,7 +186,9 @@ export class ThreadEvacuationService {
         await this.moveOne(run, entry, summaries, transfers);
       } catch (error) {
         if (entry.state.status !== "cancelled") {
-          entry.state.status = run.cancelled || entry.controller.signal.aborted ? "cancelled" : "failed";
+          const aborted = entry.controller.signal.aborted
+            || (error instanceof Error && error.name === "AbortError");
+          entry.state.status = aborted ? "cancelled" : "failed";
           if (entry.state.status === "failed") entry.state.error = error instanceof Error ? error.message : String(error);
         }
         delete entry.state.progress;
@@ -202,6 +207,7 @@ export class ThreadEvacuationService {
     const signal = entry.controller.signal;
     const choice: ThreadHandoffContinuationChoice = { ...run.request.defaults, ...entry.request.continuation };
     const progress = (update: Partial<ThreadHandoffProgress> & Pick<ThreadHandoffProgress, "phase">): void => {
+      if (SETTLED.has(entry.state.status) || run.snapshot.phase !== "running") return;
       entry.state.progress = {
         handoffId: entry.state.handoffId, sourceThreadId: entry.state.threadId,
         link: "connected", cancelable: true, transport: "resumable",
@@ -210,16 +216,19 @@ export class ThreadEvacuationService {
       this.publish(run);
     };
     if (!entry.summary) {
+      signal.throwIfAborted();
       entry.summary = await summaries(async () => {
         signal.throwIfAborted();
         entry.state.status = "summarizing";
         progress({ phase: "summarize" });
         return await this.deps.summarize({
+          targetInstanceId: run.request.targetInstanceId,
           backend: entry.state.backend, threadId: entry.state.threadId, handoffId: entry.state.handoffId,
           choice, signal, onState: (summarize) => progress({ phase: "summarize", summarize }),
         });
       });
     }
+    signal.throwIfAborted();
     const result = await transfers(async () => {
       signal.throwIfAborted();
       entry.state.status = "transferring";

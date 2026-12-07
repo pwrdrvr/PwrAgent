@@ -3833,6 +3833,7 @@ export class DesktopFederationRuntime {
 
   /** Writes one thread's handoff summary ahead of its transfer, for a bulk move. */
   async summarizeForHandoff(params: {
+    targetInstanceId: string;
     backend: AppServerBackendKind;
     threadId: string;
     handoffId: string;
@@ -3841,7 +3842,14 @@ export class DesktopFederationRuntime {
     onState: (state: ThreadHandoffSummarizeState) => void;
   }): Promise<ThreadHandoffSummary> {
     const continuation = this.continuationHandoffBackend;
-    if (!continuation) throw new Error("Federation is not running on this machine.");
+    const handoff = this.threadHandoffService;
+    if (!continuation || !handoff) throw new Error("Federation is not running on this machine.");
+    await handoff.preflightContinuation({
+      targetInstanceId: params.targetInstanceId,
+      sourceThreadId: params.threadId,
+      sourceBackend: params.backend,
+      operation: "move",
+    });
     return await continuation.summarize({
       backend: params.backend, threadId: params.threadId, handoffId: params.handoffId,
       mode: params.choice.summaryMode ?? "agent", runningPolicy: params.choice.runningPolicy ?? "wrap_up",

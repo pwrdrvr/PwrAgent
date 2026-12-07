@@ -192,19 +192,57 @@ export function createGitBundleHandoff(
     const defaultRef = remoteHead.startsWith(`refs/remotes/${remote}/`)
       ? `refs/heads/${remoteHead.slice(`refs/remotes/${remote}/`.length)}`
       : undefined;
-    const fetchRefs = [...new Set([upstreamRef, defaultRef].filter((ref): ref is string => Boolean(ref)))];
-    const exclusion = remote && origin ? ["--not", `--remotes=${remote}`] : [];
+    const preferredFetchRefs = [...new Set([upstreamRef, defaultRef].filter((ref): ref is string => Boolean(ref)))];
+    let exclusion = remote && origin ? ["--not", `--remotes=${remote}`] : [];
     const prefix = `refs/pwragent/handoff-out/${params.handoffId}`;
     // HEAD is the index snapshot's parent. It is not a ref of its own: Git
     // drops a bundle ref whose tip a remote already has.
     const refs = { index: `${prefix}/index`, worktree: `${prefix}/worktree` };
-    try {
-      await git(repository, ["update-ref", refs.index, indexCommit]);
-      await git(repository, ["update-ref", refs.worktree, worktreeCommit]);
-      await git(repository, ["bundle", "create", params.bundlePath, refs.index, refs.worktree, ...exclusion])
+    const writeBundle = async (bundleExclusion: string[]): Promise<string[]> => {
+      await git(repository, ["bundle", "create", params.bundlePath, refs.index, refs.worktree, ...bundleExclusion])
         .catch((error: unknown) => {
           throw new Error(`Git could not bundle this thread's changes: ${stderrOf(error).trim()}`, { cause: error });
         });
+      return await readBundlePrerequisites(params.bundlePath);
+    };
+    let prerequisites: string[];
+    let fetchRefs: string[] = [];
+    try {
+      await git(repository, ["update-ref", refs.index, indexCommit]);
+      await git(repository, ["update-ref", refs.worktree, worktreeCommit]);
+      prerequisites = await writeBundle(exclusion);
+      if (remote && origin && prerequisites.length) {
+        const remotePrefix = `refs/remotes/${remote}/`;
+        const remoteHeadRef = `${remotePrefix}HEAD`;
+        const selected = new Set<string>();
+        let allCovered = true;
+        for (const oid of prerequisites) {
+          const containing = lines(await optional(repository, [
+            "for-each-ref", "--format=%(refname)", `--contains=${oid}`, `refs/remotes/${remote}`,
+          ]))
+            .filter((ref) => ref !== remoteHeadRef && ref.startsWith(remotePrefix))
+            .map((ref) => `refs/heads/${ref.slice(remotePrefix.length)}`)
+            .filter((ref) => ref.length <= 1024);
+          if (containing.some((ref) => selected.has(ref))) continue;
+          const chosen = preferredFetchRefs.find((ref) => containing.includes(ref)) ?? containing[0];
+          if (chosen && selected.size < 8) {
+            selected.add(chosen);
+          } else {
+            allCovered = false;
+          }
+        }
+        fetchRefs = [...selected];
+        if (!allCovered) {
+          // More remote branches than fetchRefs carries (or an unfetchable ref):
+          // exclude only the remote-tracking refs the receiver will actually fetch.
+          exclusion = fetchRefs.length
+            ? ["--not", ...fetchRefs.map((ref) => `${remotePrefix}${ref.slice("refs/heads/".length)}`)]
+            : [];
+          prerequisites = await writeBundle(exclusion);
+        }
+      } else {
+        fetchRefs = preferredFetchRefs.slice(0, 8);
+      }
     } finally {
       for (const ref of Object.values(refs)) await git(repository, ["update-ref", "-d", ref]).catch(() => undefined);
     }
@@ -212,7 +250,6 @@ export function createGitBundleHandoff(
     if (size > params.maxBytes) {
       throw new Error(`This thread's changes are ${Math.ceil(size / (1024 * 1024))} MiB, over the ${Math.floor(params.maxBytes / (1024 * 1024))} MiB handoff limit. Push the branch, then retry.`);
     }
-    const prerequisites = await readBundlePrerequisites(params.bundlePath);
     const stats = await countStats(repository, trees.head, indexCommit, worktreeCommit, exclusion);
     const bundle: ThreadHandoffGitBundle = {
       head: trees.head, indexCommit, worktreeCommit, bundleRefPrefix: prefix,
@@ -270,8 +307,14 @@ export function createGitBundleHandoff(
     if (absent.length && remote && bundle.fetchRefs.length) {
       const scratch = `refs/pwragent/handoffs/${randomUUID()}`;
       try {
-        await git(repository, ["fetch", "--no-tags", "--no-write-fetch-head", "--", remote,
-          ...bundle.fetchRefs.map((ref, index) => `+${ref}:${scratch}/${index}`)]).catch(() => undefined);
+        const fetched = await git(repository, ["fetch", "--no-tags", "--no-write-fetch-head", "--", remote,
+          ...bundle.fetchRefs.map((ref, index) => `+${ref}:${scratch}/${index}`)]).then(() => true, () => false);
+        if (!fetched && bundle.fetchRefs.length > 1) {
+          for (let index = 0; index < bundle.fetchRefs.length; index += 1) {
+            await git(repository, ["fetch", "--no-tags", "--no-write-fetch-head", "--", remote,
+              `+${bundle.fetchRefs[index]!}:${scratch}/${index}`]).catch(() => undefined);
+          }
+        }
       } finally {
         for (let index = 0; index < bundle.fetchRefs.length; index += 1) {
           await git(repository, ["update-ref", "-d", `${scratch}/${index}`]).catch(() => undefined);
@@ -303,17 +346,21 @@ export function createGitBundleHandoff(
     const warnings: string[] = [];
     let created = false;
     let branchChange: { branch: string; previous?: string } | undefined;
+    const revertBranchChange = async () => {
+      const change = branchChange;
+      if (!change) return;
+      branchChange = undefined;
+      const ref = `refs/heads/${change.branch}`;
+      const current = await optional(repository, ["rev-parse", "--verify", ref]);
+      if (current === bundle.head) {
+        await (change.previous
+          ? git(repository, ["update-ref", ref, change.previous, bundle.head])
+          : git(repository, ["branch", "-D", change.branch])).catch(() => undefined);
+      }
+    };
     const rollback = async () => {
       if (created) await git(repository, ["worktree", "remove", "--force", worktree]).catch(() => undefined);
-      if (branchChange) {
-        const ref = `refs/heads/${branchChange.branch}`;
-        const current = await optional(repository, ["rev-parse", "--verify", ref]);
-        if (current === bundle.head) {
-          await (branchChange.previous
-            ? git(repository, ["update-ref", ref, branchChange.previous, bundle.head])
-            : git(repository, ["branch", "-D", branchChange.branch])).catch(() => undefined);
-        }
-      }
+      await revertBranchChange();
     };
     const scratch = `refs/pwragent/handoffs/${randomUUID()}`;
     try {
@@ -353,6 +400,7 @@ export function createGitBundleHandoff(
             }
             await git(worktree, ["switch", "--no-guess", branch]);
           } catch (error) {
+            await revertBranchChange();
             warnings.push(`The new worktree is detached at the source commit: ${stderrOf(error).trim() || `branch ${branch} could not be used`}.`);
           }
         } else {

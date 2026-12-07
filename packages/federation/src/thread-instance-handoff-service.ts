@@ -382,6 +382,24 @@ export class ThreadInstanceHandoffService {
     }
   }
 
+  /** Checks target and source movability before interrupting or summarizing a thread. */
+  async preflightContinuation(params: {
+    targetInstanceId: string;
+    sourceThreadId: string;
+    sourceBackend: AppServerBackendKind;
+    operation: "copy" | "move";
+  }): Promise<void> {
+    this.options.assertTarget(params.targetInstanceId);
+    if (!this.options.continuation) throw new Error("Continuation handoff is not available on this machine.");
+    const targetLabel = this.options.machineLabel?.(params.targetInstanceId) ?? "the receiving machine";
+    if (!(this.options.supportsContinuation?.(params.targetInstanceId) ?? false)) {
+      throw new Error(`Update PwrAgent on ${targetLabel} to continue threads there.`);
+    }
+    if (params.operation === "move") {
+      await this.options.assertMovable?.(params.sourceThreadId, params.sourceBackend);
+    }
+  }
+
   /**
    * A continuation handoff: summarize, package the workspace, send, have the
    * receiver start a fresh thread, and (Move) lock and settle the source.

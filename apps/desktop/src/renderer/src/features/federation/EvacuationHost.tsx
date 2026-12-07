@@ -5,6 +5,7 @@ import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ProjectIdentity } from "../../lib/federation-project-match";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
+import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { EvacuateDialog, type EvacuationCandidate } from "./EvacuateDialog";
 import type { FindThreadHandoffRepository } from "./SendThreadToMachineDialog";
@@ -21,14 +22,21 @@ type EvacuationApi = Pick<DesktopApi,
 export function buildEvacuationCandidates(
   threads: readonly NavigationThreadSummary[],
   projectFor: (thread: NavigationThreadSummary) => ProjectIdentity | undefined,
+  queuedMessageThreadKeys?: Readonly<Record<string, ThreadQueuedMessageState>>,
 ): EvacuationCandidate[] {
   return threads
     .filter((thread) => !thread.federation && !thread.codexNativeSubAgent && !thread.archivedAt
       && !thread.settledAt && !thread.lock?.continuation)
     .map((thread): EvacuationCandidate => {
+      const key = threadSummaryIdentityKey(thread);
       const project = projectFor(thread);
+      const hasScheduledActions = thread.scheduledStart?.state === "scheduled"
+        || queuedMessageThreadKeys?.[key] === "scheduled";
+      const unavailableReason = thread.lock
+        ? "Locked"
+        : hasScheduledActions ? "Scheduled actions" : undefined;
       return {
-        key: threadSummaryIdentityKey(thread),
+        key,
         backend: thread.source,
         threadId: thread.id,
         title: thread.title,
@@ -36,7 +44,7 @@ export function buildEvacuationCandidates(
           ? "running"
           : thread.lastTurnFailedAt ? "attention" : thread.inbox?.inInbox ? "unread" : "idle",
         ...(project ? { project } : {}),
-        ...(thread.lock ? { unavailableReason: "Locked" } : {}),
+        ...(unavailableReason ? { unavailableReason } : {}),
       };
     });
 }
@@ -49,6 +57,7 @@ export function buildEvacuationCandidates(
 export function EvacuationHost(props: {
   desktopApi: EvacuationApi | undefined;
   threads: readonly NavigationThreadSummary[];
+  queuedMessageThreadKeys?: Readonly<Record<string, ThreadQueuedMessageState>>;
   projectFor: (thread: NavigationThreadSummary) => ProjectIdentity | undefined;
   targets: readonly ThreadHandoffTarget[];
   findRepository: FindThreadHandoffRepository;
@@ -75,7 +84,8 @@ export function EvacuationHost(props: {
     if (!open || !desktopApi?.readThreadEvacuation) return;
     let cancelled = false;
     void desktopApi.readThreadEvacuation().then((current) => {
-      if (!cancelled && current) setSnapshot(current);
+      // Only a live run replaces the picker; a finished run stays dismissed after Close.
+      if (!cancelled && current?.phase === "running") setSnapshot(current);
     }).catch(() => undefined);
     return () => {
       cancelled = true;
@@ -84,7 +94,7 @@ export function EvacuationHost(props: {
   if (!request) return null;
   return (
     <EvacuateDialog
-      candidates={buildEvacuationCandidates(props.threads, props.projectFor)}
+      candidates={buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys)}
       targets={props.targets}
       {...(request.targetInstanceId ? { initialTargetId: request.targetInstanceId } : {})}
       initialQuitWhenDone={request.quitWhenDone === true}
@@ -112,6 +122,7 @@ export function EvacuationHost(props: {
       }}
       onOpenResult={(result) => {
         setRequest(undefined);
+        setSnapshot((current) => current?.phase === "running" ? current : undefined);
         props.showThread({
           backend: result.backend,
           threadId: result.threadId,

@@ -34,7 +34,13 @@ function fakeContinuation() {
   return { backend };
 }
 
-async function setup(options: { cwd?: string; capability?: boolean; receiverBackends?: string[] } = {}) {
+async function setup(options: {
+  cwd?: string;
+  capability?: boolean;
+  receiverBackends?: string[];
+  assertTarget?: (instanceId: string) => void;
+  assertMovable?: (threadId: string) => Promise<void>;
+} = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-continuation-handoff-"));
   roots.push(root);
   const legacy = {
@@ -71,7 +77,9 @@ async function setup(options: { cwd?: string; capability?: boolean; receiverBack
   });
   const sender = new ThreadInstanceHandoffService({
     backend: legacy, directory: path.join(root, "sender"), localInstanceId: () => "pwr_sender",
-    assertTarget: vi.fn(), receipt: vi.fn(), remoteImport, prepareTarget, push,
+    assertTarget: options.assertTarget ?? vi.fn(),
+    ...(options.assertMovable ? { assertMovable: options.assertMovable } : {}),
+    receipt: vi.fn(), remoteImport, prepareTarget, push,
     continuation: senderSide.backend,
     supportsContinuation: () => options.capability ?? true,
     machineLabel: (instanceId) => instanceId ? "Studio" : "Laptop",
@@ -222,5 +230,33 @@ describe("continuation handoff", () => {
     const started = receiverSide.backend.startContinuation.mock.calls[0]![0];
     expect(started.importedWorktree?.worktreePath).toBe(result.directoryPath);
     expect(started.prompt).toContain("uncommitted and unpushed work is already in this workspace on branch main");
+  });
+
+  it("preflightContinuation rejects unmovable threads and ineligible targets before summarize runs", async () => {
+    const { sender, senderSide } = await setup({ capability: false });
+    await expect(sender.preflightContinuation({
+      targetInstanceId: "pwr_receiver", sourceThreadId: "s", sourceBackend: "codex", operation: "move",
+    })).rejects.toThrow("Update PwrAgent on Studio to continue threads there.");
+    expect(senderSide.backend.summarize).not.toHaveBeenCalled();
+
+    const offline = await setup({
+      assertTarget: () => {
+        throw new Error("Enable Allow file push on the receiving instance.");
+      },
+    });
+    await expect(offline.sender.preflightContinuation({
+      targetInstanceId: "pwr_receiver", sourceThreadId: "s", sourceBackend: "codex", operation: "move",
+    })).rejects.toThrow("Enable Allow file push on the receiving instance.");
+    expect(offline.senderSide.backend.summarize).not.toHaveBeenCalled();
+
+    const movable = await setup({
+      assertMovable: async () => {
+        throw new Error("Cancel the source thread's scheduled actions before Move, or use Copy.");
+      },
+    });
+    await expect(movable.sender.preflightContinuation({
+      targetInstanceId: "pwr_receiver", sourceThreadId: "s", sourceBackend: "claude", operation: "move",
+    })).rejects.toThrow("Cancel the source thread's scheduled actions before Move, or use Copy.");
+    expect(movable.senderSide.backend.summarize).not.toHaveBeenCalled();
   });
 });

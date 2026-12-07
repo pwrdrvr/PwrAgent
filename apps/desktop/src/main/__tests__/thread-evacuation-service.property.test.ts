@@ -153,4 +153,91 @@ describe("ThreadEvacuationService", () => {
     expect(() => service.start({ targetInstanceId: "x", threads: [], defaults: {}, quitWhenDone: false }))
       .toThrow();
   });
+
+  it("keeps phase running until an aborted summary settles and ignores late progress", async () => {
+    let releaseSummary!: () => void;
+    let capturedOnState!: (state: "wrap_up" | "wait" | "agent" | "digest") => void;
+    const service = new ThreadEvacuationService({
+      newId: (() => {
+        let n = 0;
+        return () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+      })(),
+      onUpdate: () => undefined,
+      summarize: async ({ signal, onState }) => {
+        capturedOnState = onState;
+        await new Promise<void>((resolve) => {
+          releaseSummary = resolve;
+        });
+        signal.throwIfAborted();
+        return { summary: "done", source: "agent", warnings: [] };
+      },
+      send: vi.fn(),
+    });
+    const started = service.start({
+      targetInstanceId: "pwr_studio", quitWhenDone: false, defaults: { summaryMode: "agent" },
+      threads: [{ backend: "codex", threadId: "t0" }],
+    });
+    await ticks(3);
+    expect(service.snapshot()!.threads[0]!.status).toBe("summarizing");
+    service.cancel(started.evacuationId);
+    // Summary cleanup is still running: phase remains running and a second start is refused.
+    expect(service.snapshot()!.phase).toBe("running");
+    expect(() => service.start({
+      targetInstanceId: "pwr_studio", quitWhenDone: false, defaults: { summaryMode: "agent" },
+      threads: [{ backend: "codex", threadId: "t0" }],
+    })).toThrow("A move to another machine is already running.");
+    releaseSummary();
+    for (let index = 0; index < 20 && service.snapshot()!.phase === "running"; index += 1) await Promise.resolve();
+    expect(service.snapshot()!.phase).toBe("cancelled");
+    expect(service.snapshot()!.threads[0]!.status).toBe("cancelled");
+    // Late onState callbacks after settlement must not write progress back.
+    capturedOnState("digest");
+    expect(service.snapshot()!.threads[0]!.progress).toBeUndefined();
+  });
+
+  it("records a failed uncancelable transfer as failed (retryable) rather than cancelled", async () => {
+    let failTransfer!: (error: Error) => void;
+    let attempt = 0;
+    const service = new ThreadEvacuationService({
+      newId: (() => {
+        let n = 0;
+        return () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+      })(),
+      onUpdate: () => undefined,
+      summarize: async () => ({ summary: "brief", source: "agent", warnings: [] }),
+      send: async (request, options) => {
+        attempt += 1;
+        if (attempt === 1) {
+          options.onProgress?.({
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId,
+            phase: "import", link: "connected", cancelable: false, transport: "resumable",
+          });
+          await new Promise<void>((_resolve, reject) => {
+            failTransfer = reject;
+          });
+        }
+        return {
+          handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+          backend: "codex", threadId: "moved-t0", directoryPath: "/w",
+          sourceArchived: false, sourceLocked: true, warnings: [],
+        };
+      },
+    });
+    const started = service.start({
+      targetInstanceId: "pwr_studio", quitWhenDone: false, defaults: { summaryMode: "agent" },
+      threads: [{ backend: "codex", threadId: "t0" }],
+    });
+    await ticks(5);
+    service.cancel(started.evacuationId);
+    failTransfer(new Error("Receiver disk full"));
+    for (let index = 0; index < 20 && service.snapshot()!.phase === "running"; index += 1) await Promise.resolve();
+    const afterFailure = service.snapshot()!;
+    expect(afterFailure.phase).toBe("partial");
+    expect(afterFailure.threads[0]!.status).toBe("failed");
+    expect(afterFailure.threads[0]!.error).toBe("Receiver disk full");
+    service.retryFailed(started.evacuationId);
+    for (let index = 0; index < 20 && service.snapshot()!.phase === "running"; index += 1) await Promise.resolve();
+    expect(service.snapshot()!.phase).toBe("done");
+    expect(service.snapshot()!.threads[0]!.status).toBe("moved");
+  });
 });

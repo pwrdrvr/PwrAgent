@@ -106,6 +106,30 @@ describe("createQuitManager", () => {
     expect(confirm).toHaveBeenCalledOnce();
     expect(performQuit).not.toHaveBeenCalled();
   });
+
+  it("prompts when a background move to another machine is in progress", async () => {
+    const { buildQuitBlockerSnapshot } = await import("../shell/quit-manager");
+    let moving = true;
+    const confirm = vi.fn(async (options: Parameters<NonNullable<QuitManagerDependencies["confirm"]>>[0]) => {
+      expect(options.evacuationRunning).toBe(true);
+      moving = false;
+      expect(await options.refresh!()).not.toHaveProperty("evacuationRunning");
+      return "manual-cancel" as const;
+    });
+    const performQuit = vi.fn();
+    const manager = createQuitManager({
+      getConfirmationEnabled: () => true,
+      getQuitBlockers: () => buildQuitBlockerSnapshot({
+        inProgressThreads: { count: 0, threadIds: [] },
+        terminalSessions: { count: 0, threads: [] },
+        evacuationRunning: moving,
+      }),
+      confirm, performQuit, log: {},
+    });
+    expect(await manager.requestQuit({ source: "menu" })).toBe(false);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(performQuit).not.toHaveBeenCalled();
+  });
   it.each(["no-work", "confirmation-disabled", "confirmed"] as const)("does not commit quit state when authorization fails (%s)", async (scenario) => {
     const resumeDispatch = vi.fn();
     const commitShutdown = vi.fn();

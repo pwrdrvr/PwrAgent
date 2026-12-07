@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { createGitBundleHandoff } from "@pwragent/federation/git-bundle-handoff";
 import {
   assertGitBundleUnchanged,
   exportGitBundleHandoff,
+  handoffRepositoryIdentity,
   importGitBundleHandoff,
   prepareGitBundleHandoff,
 } from "../app-server/git-instance-handoff";
@@ -235,5 +237,85 @@ describe("Git bundle handoff", () => {
     await git(source, "commit", "-am", "b");
     await git(source, "merge", "a").catch(() => undefined);
     await expect(exportFrom(source)).rejects.toThrow("Resolve the merge conflicts");
+  });
+
+  it("fetches prerequisites from pushed remote branches other than upstream/default, even without origin/HEAD", async () => {
+    const { root, source, receiver } = await fixture();
+    await git(source, "switch", "-c", "stacked/base");
+    await writeFile(path.join(source, "stacked.txt"), "stacked base\n");
+    await git(source, "add", "stacked.txt");
+    await git(source, "commit", "-m", "stacked base");
+    await git(source, "push", "origin", "stacked/base");
+    // Drop origin/HEAD and fork a child branch with no configured upstream.
+    await git(source, "update-ref", "-d", "refs/remotes/origin/HEAD").catch(() => undefined);
+    await git(source, "switch", "-c", "stacked/child");
+    await writeFile(path.join(source, "child.txt"), "unpushed child\n");
+    await git(source, "add", "child.txt");
+    await git(source, "commit", "-m", "child");
+    await writeFile(path.join(source, "wip.txt"), "wip\n");
+
+    const { bundle, bundlePath } = await exportFrom(source);
+    expect(bundle.fetchRefs).toContain("refs/heads/stacked/base");
+    const worktree = path.join(root, "receiver-stacked");
+    await importGitBundleHandoff({ repository: receiver, worktree, bundle, bundlePath });
+    expect(await readFile(path.join(worktree, "stacked.txt"), "utf8")).toBe("stacked base\n");
+    expect(await readFile(path.join(worktree, "child.txt"), "utf8")).toBe("unpushed child\n");
+    expect(await readFile(path.join(worktree, "wip.txt"), "utf8")).toBe("wip\n");
+  });
+
+  it("falls back to excluding only fetchRefs when more than 8 remote branches form the boundary", async () => {
+    const { root, source, receiver } = await fixture();
+    const branches: string[] = [];
+    for (let index = 0; index < 9; index += 1) {
+      const name = `remote-branch-${index}`;
+      branches.push(name);
+      await git(source, "switch", "-c", name, "main");
+      await writeFile(path.join(source, `f${index}.txt`), `branch ${index}\n`);
+      await git(source, "add", `f${index}.txt`);
+      await git(source, "commit", "-m", `commit ${index}`);
+      await git(source, "push", "origin", name);
+    }
+    await git(source, "switch", "-c", "octopus", branches[0]!);
+    await git(source, "merge", "--no-ff", "-m", "merge all", ...branches.slice(1));
+
+    const { bundle, bundlePath } = await exportFrom(source);
+    expect(bundle.fetchRefs.length).toBeLessThanOrEqual(8);
+    const worktree = path.join(root, "receiver-octopus");
+    await importGitBundleHandoff({ repository: receiver, worktree, bundle, bundlePath });
+    for (let index = 0; index < 9; index += 1) {
+      expect(await readFile(path.join(worktree, `f${index}.txt`), "utf8")).toBe(`branch ${index}\n`);
+    }
+  });
+
+  it("reverts newly created and fast-forwarded branches and skips tracking config when git switch fails", async () => {
+    const { root, source, receiver } = await fixture();
+    await dirty(source);
+    await git(source, "push", "-u", "origin", "feature/move");
+    const { bundle, bundlePath } = await exportFrom(source);
+
+    const failingSwitch = createGitBundleHandoff(async (cwd, args, options) => {
+      if (args.includes("switch")) {
+        throw Object.assign(new Error("switch failed"), { stderr: "simulated switch error" });
+      }
+      const result = await execute("git", ["-C", cwd, ...args], { encoding: "utf8", ...(options?.env ? { env: options.env } : {}) });
+      return { stdout: result.stdout, stderr: result.stderr };
+    }, handoffRepositoryIdentity);
+
+    // Case 1: brand-new branch on receiver — deleted and no tracking config written.
+    const wt1 = path.join(root, "receiver-wt-new");
+    const importedNew = await failingSwitch.importGitBundleHandoff({ repository: receiver, worktree: wt1, bundle, bundlePath });
+    expect(importedNew.warnings[0]).toContain("simulated switch error");
+    await expect(git(receiver, "rev-parse", "--verify", "refs/heads/feature/move")).rejects.toThrow();
+    await expect(git(receiver, "config", "--get", "branch.feature/move.remote")).rejects.toThrow();
+    await expect(git(wt1, "symbolic-ref", "-q", "HEAD")).rejects.toThrow();
+
+    // Case 2: fast-forwarded existing branch on receiver — restored to previous commit.
+    await git(receiver, "branch", "feature/move", "main");
+    const before = (await git(receiver, "rev-parse", "feature/move")).trim();
+    const wt2 = path.join(root, "receiver-wt-ff");
+    const importedFf = await failingSwitch.importGitBundleHandoff({ repository: receiver, worktree: wt2, bundle, bundlePath });
+    expect(importedFf.warnings[0]).toContain("simulated switch error");
+    expect((await git(receiver, "rev-parse", "feature/move")).trim()).toBe(before);
+    await expect(git(wt2, "symbolic-ref", "-q", "HEAD")).rejects.toThrow();
   });
 });

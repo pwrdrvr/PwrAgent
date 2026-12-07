@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -211,19 +211,35 @@ export function EvacuateDialog(props: {
   const running = snapshot?.phase === "running";
   const finished = snapshot && snapshot.phase !== "running";
   const allMoved = snapshot?.phase === "done";
+  const quitFiredRef = useRef<string | undefined>(undefined);
+  const onQuitRef = useRef(props.onQuit);
+  onQuitRef.current = props.onQuit;
   useEffect(() => {
     if (!allMoved || !snapshot?.quitWhenDone) {
       setCountdown(undefined);
       return;
     }
+    quitFiredRef.current = undefined;
     setCountdown(EVACUATE_QUIT_COUNTDOWN_SECONDS);
-    const timer = setInterval(() => setCountdown((value) => value === undefined ? undefined : value - 1), 1_000);
+    const timer = setInterval(() => {
+      setCountdown((value) => {
+        if (value === undefined || value <= 0) {
+          clearInterval(timer);
+          return value;
+        }
+        const next = value - 1;
+        if (next <= 0) clearInterval(timer);
+        return next;
+      });
+    }, 1_000);
     return () => clearInterval(timer);
   }, [allMoved, snapshot?.quitWhenDone, snapshot?.evacuationId]);
-  const onQuit = props.onQuit;
   useEffect(() => {
-    if (countdown !== undefined && countdown <= 0) onQuit();
-  }, [countdown, onQuit]);
+    if (countdown !== undefined && countdown <= 0 && snapshot && quitFiredRef.current !== snapshot.evacuationId) {
+      quitFiredRef.current = snapshot.evacuationId;
+      onQuitRef.current();
+    }
+  }, [countdown, snapshot]);
 
   const start = (): void => {
     if (!targetId || !chosen.length || props.starting) return;
@@ -493,6 +509,7 @@ export function EvacuateDialog(props: {
                 const key = candidate.project ? projectKey(candidate.project) : undefined;
                 const lookup = key ? lookups[key] : undefined;
                 const pathKey = key && targetId ? `${targetId}\n${key}` : undefined;
+                const typedPath = pathKey ? typedPaths[pathKey]?.trim() || undefined : undefined;
                 const path = pathFor(candidate);
                 const canMove = movable(candidate);
                 const projectText = !candidate.project
@@ -525,15 +542,15 @@ export function EvacuateDialog(props: {
                         <span className={`evacuate-dialog__state evacuate-dialog__state--${candidate.state}`}>
                           {STATE_LABEL[candidate.state]}
                         </span>
-                        <span className="evacuate-dialog__project">
+                        <span className="evacuate-dialog__project" title={typedPath ?? path}>
                           {projectText}
-                          {candidate.project && !path && lookup?.state !== "checking" && pathKey ? (
+                          {candidate.project && lookup?.state !== "checking" && pathKey && (!path || typedPath) ? (
                             <button
                               className="evacuate-dialog__link"
                               type="button"
                               onClick={() => setEditingPath(pathKey)}
                             >
-                              Choose path
+                              {typedPath ? "Edit path" : "Choose path"}
                             </button>
                           ) : null}
                         </span>

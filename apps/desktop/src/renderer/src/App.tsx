@@ -4515,6 +4515,7 @@ function DesktopAppShell(props: {
         <EvacuationHost
           desktopApi={desktopApi}
           threads={navigation.threads}
+          queuedMessageThreadKeys={queuedMessageThreadKeys}
           projectFor={handoffProjectFor}
           targets={threadHandoffTargets}
           findRepository={findThreadHandoffRepository}

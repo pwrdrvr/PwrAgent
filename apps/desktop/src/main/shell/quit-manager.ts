@@ -21,6 +21,7 @@ import { getDesktopAutomationService } from "../automations/desktop-automation-s
 import { runQuietRestart } from "./quiet-restart";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { getIntegratedTerminalQuitSnapshot } from "./ipc/integrated-terminal";
+import { isThreadEvacuationRunning } from "./ipc/federation-thread-evacuation";
 import { getMainLogger } from "../log";
 import {
   byQuitTerminal,
@@ -74,6 +75,7 @@ export type QuitBlockerSnapshot = {
   actionRunCount: number;
   automationRunCount?: number;
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
   items: QuitBlockerItem[];
 };
 
@@ -86,6 +88,7 @@ export type QuitManagerDependencies = {
     terminalSessionCount: number;
     actionRunCount?: number;
     archiveCleanupCount?: number;
+    evacuationRunning?: boolean;
     items?: QuitBlockerItem[];
     refresh?: () => Promise<QuitConfirmationDialogSnapshot>;
     quietRestart?: () => Promise<boolean>;
@@ -267,6 +270,7 @@ export function createQuitManager(
           count: snapshot.count,
           actionRunCount: snapshot.actionRunCount,
           ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+          ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
           automationRunCount: snapshot.automationRunCount ?? 0,
           source: options.source,
           terminalSessionCount: snapshot.terminalSessionCount,
@@ -283,6 +287,7 @@ export function createQuitManager(
       count: snapshot.count,
       actionRunCount: snapshot.actionRunCount,
       ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+      ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
       automationRunCount: snapshot.automationRunCount ?? 0,
       source: options.source,
       terminalSessionCount: snapshot.terminalSessionCount,
@@ -335,7 +340,7 @@ export function createQuitManager(
             return true;
           })()
         : undefined;
-      const moveWork = snapshot.threadIds.length > 0 ? dependencies.moveWorkOpener?.() : undefined;
+      const moveWork = (snapshot.threadIds.length > 0 || snapshot.evacuationRunning) ? dependencies.moveWorkOpener?.() : undefined;
       try {
         resolution = await (dependencies.confirm ?? showQuitConfirmationDialog)({
           countdownSeconds: QUIT_CONFIRMATION_COUNTDOWN_SECONDS,
@@ -346,6 +351,7 @@ export function createQuitManager(
           terminalSessionCount: snapshot.terminalSessionCount,
           actionRunCount: snapshot.actionRunCount,
           ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+          ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
           items,
           refresh: async () =>
             await buildQuitConfirmationSnapshot(
@@ -381,6 +387,7 @@ export function createQuitManager(
         count: snapshot.count,
         actionRunCount: snapshot.actionRunCount,
         ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+        ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
         automationRunCount: snapshot.automationRunCount ?? 0,
         resolution,
         source: options.source,
@@ -440,6 +447,7 @@ export async function buildQuitConfirmationSnapshot(
     terminalSessionCount: snapshot.terminalSessionCount,
     actionRunCount: snapshot.actionRunCount,
     ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),
+    ...(snapshot.evacuationRunning ? { evacuationRunning: true } : {}),
     items,
   };
 }
@@ -464,6 +472,7 @@ export function buildQuitBlockerSnapshot(params: {
   };
   actionRuns?: DetachedCommandSummary[];
   archiveCleanupCount?: number;
+  evacuationRunning?: boolean;
 }): QuitBlockerSnapshot {
   const threadIds = [...params.inProgressThreads.threadIds].sort();
   const terminalThreads = [...params.terminalSessions.threads].sort(
@@ -533,12 +542,14 @@ export function buildQuitBlockerSnapshot(params: {
       + automationRuns.length
       + params.terminalSessions.count
       + actionRuns.length
-      + (params.archiveCleanupCount ?? 0),
+      + (params.archiveCleanupCount ?? 0)
+      + (params.evacuationRunning ? 1 : 0),
     terminalSessionCount: params.terminalSessions.count,
     terminalThreadKeys,
     threadIds,
     actionRunCount: actionRuns.length,
     ...(params.archiveCleanupCount ? { archiveCleanupCount: params.archiveCleanupCount } : {}),
+    ...(params.evacuationRunning ? { evacuationRunning: true } : {}),
     automationRunCount: automationRuns.length,
     items,
   };
@@ -772,6 +783,7 @@ export function getCurrentQuitBlockers(options?: { includeIdleTerminals?: boolea
     terminalSessions: getIntegratedTerminalQuitSnapshot({ includeIdle: options?.includeIdleTerminals }),
     actionRuns: listRunningDetachedCommands(),
     archiveCleanupCount: getDesktopBackendRegistry().getArchiveCleanupCountForQuit(),
+    evacuationRunning: isThreadEvacuationRunning(),
   });
 }
 

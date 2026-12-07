@@ -72,6 +72,15 @@ describe("quit dialog HTML", () => {
     expect(html).toContain("unfinished worktree cleanups will be saved and resumed at the next start");
     expect(html).not.toContain("PwrAgent is ready to quit.");
   });
+
+  it("names a running move to another machine and explains interruption", () => {
+    const html = buildQuitConfirmationHtml({ countdownSeconds: 10, inProgressThreadCount: 0,
+      terminalSessionCount: 0, actionRunCount: 0, evacuationRunning: true, items: [],
+      navigationPrefix: "pwragent-quit-confirmation://tok/", colorScheme: "dark", palette: QUIT_DIALOG_PALETTES.dark });
+    expect(html).toContain("1 move to another machine is in progress.");
+    expect(html).toContain("threads still moving to another machine will be interrupted");
+    expect(html).not.toContain("PwrAgent is ready to quit.");
+  });
   it("renders each blocker as a link and keeps the list scrollable", () => {
     const html = buildQuitConfirmationHtml({
       countdownSeconds: 10,
