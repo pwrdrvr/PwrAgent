@@ -206,6 +206,7 @@ export class LiveNavigationIndex {
   private visibilityChanged = true;
   private lastDiscovery = 0;
   private snoozeExpiredAt?: number;
+  private readonly snoozeWakeTimes = new WeakMap<NavigationQueryIndex, number>();
   // The mounted remote cache is one source per host. Concurrent callers can
   // finish an older preparation independently when the source is replaced.
   private readonly viewers = new Map<object, ViewerState>();
@@ -405,14 +406,18 @@ export class LiveNavigationIndex {
 
   private hasExpiredSnoozeIn(index: NavigationQueryIndex | undefined, now: number, start = 0): boolean {
     if (!index) return false;
+    // Disclosed trays share this immutable index. Share its deadline check
+    // too, even when their reads straddle different clock ticks.
+    const cached = this.snoozeWakeTimes.get(index);
+    if (cached !== undefined && (start === 0 || cached > now)) return cached <= now;
     const evaluatedAt = index.evaluatedAt ?? 0;
+    let next = Infinity;
     for (let position = start; position < index.threads.length; position++) {
       const until = index.threads[position]!.snoozedUntil;
-      if (until !== undefined && until > evaluatedAt && until <= now) {
-        return true;
-      }
+      if (until !== undefined && until > evaluatedAt && until < next) next = until;
     }
-    return false;
+    if (start === 0) this.snoozeWakeTimes.set(index, next);
+    return next <= now;
   }
 
   private hasExpiredSnooze(now: number): boolean {

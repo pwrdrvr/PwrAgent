@@ -1432,3 +1432,38 @@ it("keeps mounted wake visibility through interleaved local and peer publication
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...mountedWakeSteps), { minLength: 5, maxLength: 16 }),
     replayMountedWake), { numRuns: 5 });
 });
+
+it("checks snooze deadlines across repeated viewer reads without rescanning a published inventory", async () => {
+  const sizes = process.env.SIDEBAR_SNOOZE_SIZES?.split(",").map(Number) ?? [16];
+  const clock = vi.spyOn(Date, "now");
+  const f = fixture();
+  try {
+    const owner = await f.live.read();
+    const checks: { rows: number; visits: number }[] = [];
+    for (const size of sizes) {
+      const start = 10_000;
+      const deadline = start + 100;
+      clock.mockReturnValue(start);
+      let visits = 0;
+      const rows = Array.from({ length: size }, (_, position) => ({ ...owner.threads[0]!, id: `row-${position}`,
+        snoozedUntil: position === size - 1 ? deadline : undefined }));
+      const index = { ...owner, evaluatedAt: start, threads: new Proxy(rows, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) visits++;
+          return Reflect.get(target, key, receiver);
+        },
+      }) };
+      const viewer = { source: {}, prepare: async () => (snapshot: typeof owner) => snapshot };
+      await f.live.viewer(index, viewer, "1");
+      for (let tick = 1; tick < 17; tick++) {
+        clock.mockReturnValue(start + tick);
+        await f.live.viewer(index, viewer, "1");
+      }
+      if (process.env.SIDEBAR_SNOOZE_SIZES) console.log("snooze deadline checks", { rows: size, reads: 16, visits });
+      checks.push({ rows: size, visits });
+      clock.mockReturnValue(deadline);
+      expect((await f.live.viewer(index, viewer, "1")).evaluatedAt).toBe(deadline);
+    }
+    expect(checks.filter(({ visits, rows }) => visits > rows)).toEqual([]);
+  } finally { clock.mockRestore(); f.close(); }
+});
