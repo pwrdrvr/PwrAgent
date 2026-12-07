@@ -693,6 +693,7 @@ export class AcpSessionReplayNormalizer {
   private currentResponseReasoningId?: string;
   private activeReasoningChunkBoundary = false;
   private activeStreamStartMs?: number;
+  private lastVendorTaskActivity?: AppServerThreadActivityEntry;
   private lastAppliedReasoningDelta?: AcpSessionReasoningDelta;
   private assistantMessageSequence = 0;
   private reasoningSequence = 0;
@@ -1172,6 +1173,7 @@ export class AcpSessionReplayNormalizer {
   }
 
   apply(update: AcpSessionUpdate): AppServerThreadReplay {
+    this.lastVendorTaskActivity = undefined;
     this.lastAppliedReasoningDelta = undefined;
     const kind = readKind(update.update);
     if (this.providerPromptReplay?.pendingText && kind !== "user_message_chunk" && !isAcpSessionMetadataUpdateKind(kind)
@@ -1319,7 +1321,6 @@ export class AcpSessionReplayNormalizer {
       this.removeCurrentAgentWaitingActivity();
       this.upsertNoticeActivity(update, createdAt);
     } else if (isGrokVendorTaskUpdate(update.update)) {
-      this.removeCurrentAgentWaitingActivity();
       this.upsertVendorTaskActivity(update, createdAt);
     } else if (kind === "state_update") {
       this.applyV2StateUpdate(update, createdAt);
@@ -2331,6 +2332,12 @@ export class AcpSessionReplayNormalizer {
     return delta;
   }
 
+  consumeVendorTaskActivity(): AppServerThreadActivityEntry | undefined {
+    const activity = this.lastVendorTaskActivity;
+    this.lastVendorTaskActivity = undefined;
+    return activity;
+  }
+
   /** Read a message entry by its replay id so live completions match replay. */
   readMessageEntry(id: string): AppServerThreadMessageEntry | undefined {
     const entryIndex = this.typedEntryIndexes.get(`message:${id}`);
@@ -2796,26 +2803,36 @@ export class AcpSessionReplayNormalizer {
     const id = `acp-task:${update.sessionId}:${task.taskId}`;
     const index = this.typedEntryIndexes.get(`activity:${id}`);
     const existing = index === undefined ? undefined : this.entries[index];
+    if (existing?.type === "activity" && existing.status !== "in_progress") return;
     const hasDistinctDetail = Boolean(
       task.detail && task.detail.trim() && task.detail.trim() !== task.title.trim(),
     );
-    this.upsertEntry({
+    const activity: AppServerThreadActivityEntry = {
       type: "activity",
       id,
       createdAt: existing?.createdAt ?? createdAt,
       summary: task.title,
       status: task.status,
-      details: hasDistinctDetail
-        ? [
-            {
-              id: `${id}:detail`,
-              kind: "command",
-              label: task.detail!,
-              status: task.status,
-            },
-          ]
-        : [],
-    });
+      details: task.command || hasDistinctDetail ? [{
+        id: `${id}:detail`,
+        kind: "command",
+        label: task.command ?? task.detail!,
+        status: task.status,
+        ...(task.command ? { command: {
+          displayCommand: task.command, cwd: task.cwd, output: task.detail, exitCode: task.exitCode,
+        } } : {}),
+      }] : [],
+    };
+    if (existing?.type === "activity" && index !== undefined) {
+      if (existing.status === activity.status && existing.summary === activity.summary
+        && existing.details[0]?.label === activity.details[0]?.label) return;
+      // The command can finish while another turn owns the foreground.
+      this.lastVendorTaskActivity = { ...activity, turn: existing.turn };
+      this.entries[index] = this.lastVendorTaskActivity;
+    } else {
+      this.lastVendorTaskActivity = task.status === "in_progress" ? this.withCurrentTurn(activity) : activity;
+      this.appendEntry(this.lastVendorTaskActivity);
+    }
   }
 
   private applyV2StateUpdate(update: AcpSessionUpdate, createdAt: number): void {

@@ -299,6 +299,104 @@ describe("AcpAgentClient", () => {
       await client.dispose();
     },
   );
+  it("publishes a changed Grok wire model menu once without selecting a thread model", async () => {
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: {}, _meta: {
+        grokShell: true, modelState: { currentModelId: "initial", availableModels: [{ modelId: "initial" }] },
+      } },
+      "session/new": { sessionId: "grok-wire", models: { currentModelId: "a", availableModels: [{ modelId: "a" }] } },
+    });
+    const onRuntimeCapabilities = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRuntimeCapabilities });
+    try {
+      await client.initialize();
+      expect(onRuntimeCapabilities).toHaveBeenCalledWith(expect.objectContaining({
+        runtimeCapabilities: expect.objectContaining({
+          models: { currentModelId: "initial", availableModels: [expect.objectContaining({ id: "initial" })] },
+        }),
+      }));
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const prior = store.getSession("acp:grok", sessionId)?.acpRuntime;
+      onRuntimeCapabilities.mockClear();
+      const menu = {
+        currentModelId: "b",
+        availableModels: [{ modelId: "b", name: "B", _meta: { totalContextTokens: 128000 } }],
+      };
+      for (let i = 0; i < 32; i++) transport.emitNotification("_x.ai/models/update", menu);
+      expect(onRuntimeCapabilities).toHaveBeenCalledTimes(1);
+      expect(onRuntimeCapabilities.mock.calls[0]?.[0]).toMatchObject({
+        runtimeCapabilities: { models: { currentModelId: "b", availableModels: [{ id: "b", contextWindow: 128000 }] } },
+      });
+      expect(store.getSession("acp:grok", sessionId)?.acpRuntime).toEqual(prior);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("keeps each Grok wire task's terminal outcome across late and duplicate frames", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onSessionUpdate = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onSessionUpdate });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const emit = (kind: string, fields: Record<string, unknown>) => transport.emitNotification(`_x.ai/${kind}`, {
+        sessionId, update: { sessionUpdate: kind, ...fields },
+      });
+      // Captured Grok 1.0.104 sends the result after session/prompt returns.
+      for (const [id, exit, killed, status] of [
+        ["failed-cmd", 7, false, "failed"], [42, 0, false, "completed"], ["killed-cmd", null, true, "cancelled"],
+      ] as const) {
+        const start = { task_id: id, description: "Check", command: "sleep 4" };
+        const end = { task_snapshot: { ...start, exit_code: exit, explicitly_killed: killed, completed: true, output: "" } };
+        if (!killed) emit("task_backgrounded", start);
+        emit("task_completed", end);
+        emit("task_completed", end);
+        emit("task_backgrounded", start);
+        const key = `acp-task:${sessionId}:${id}`;
+        expect(client.readReplay(sessionId).entries.filter(entry => entry.id === key)).toMatchObject([
+          { type: "activity", summary: "Check", status },
+        ]);
+        expect(onSessionUpdate.mock.calls.flatMap(([event]) =>
+          event.vendorTaskActivity?.id === key ? [event.vendorTaskActivity.status] : [],
+        )).toEqual(killed ? [status] : ["in_progress", status]);
+      }
+      emit("task_completed", { task_snapshot: { completed: true } });
+      expect(client.readReplay(sessionId).entries.some(entry => entry.id.endsWith(":default"))).toBe(false);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("replays Grok's extension envelope onto the original task without publishing a live finish", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const onSessionUpdate = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onSessionUpdate });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const emit = (sessionUpdate: string, fields: Record<string, unknown>, at: number) => {
+        transport.emitNotification("_x.ai/session/update", {
+          sessionId, update: { sessionUpdate, ...fields }, _meta: { agentTimestampMs: 1_790_000_000_000 + at, isReplay: true },
+        });
+      };
+      const prompt = (turnId: string) => transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "pwragent_user_prompt", turnId, text: "Run the check",
+      });
+      prompt("first");
+      emit("task_backgrounded", { task_id: "job", description: "Check" }, 1000);
+      emit("turn_completed", { stop_reason: "end_turn" }, 2000);
+      prompt("second");
+      emit("task_completed", { task_snapshot: { task_id: "job", description: "Check", exit_code: 7, completed: true } }, 3000);
+      const entries = client.readReplay(sessionId).entries.filter(entry => entry.id === `acp-task:${sessionId}:job`);
+      expect(entries).toMatchObject([{ status: "failed", createdAt: 1_790_000_001_000, turn: { id: "first", status: "completed" } }]);
+      expect(onSessionUpdate.mock.calls.filter(([event]) => event.vendorTaskActivity).map(([event]) => event.fromSessionLoad))
+        .toEqual([true, true]);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("rejects unsupported Grok steering before sending the extension RPC", async () => {
     const transport = new FakeAcpAgentTransport({
       "_x.ai/session/steer": { result: { delivery: "currentTurn" } },
@@ -2690,6 +2788,31 @@ describe("AcpAgentClient", () => {
       expect(await transport.emitRequest("session/request_permission", request, 2))
         .toEqual({ outcome: { outcome: "selected", optionId: retained ? "allow" : "deny" } });
       expect(onRequest).toHaveBeenCalledTimes(retained ? 1 : 2);
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("releases a waiting Grok transfer when its last native task leaves the running set", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ executionMode: "default" });
+      const send = (status: string) => transport.emitNotification("_x.ai/session_notification", {
+        sessionId, update: { sessionUpdate: "background_tasks", tasks: [{ task_id: "check", status }] },
+      });
+      send("running");
+      const busy = await client.closeSessionForTransfer(sessionId).catch((error: unknown) => error);
+      expect(busy).toBeInstanceOf(AcpSessionTransferBusyError);
+      const ready = vi.fn();
+      void (busy as AcpSessionTransferBusyError).ready.then(ready);
+      send("pending");
+      await Promise.resolve();
+      expect(ready).not.toHaveBeenCalled();
+      send("failed");
+      await Promise.resolve();
+      expect(ready).toHaveBeenCalledOnce();
     } finally {
       await client.dispose();
     }

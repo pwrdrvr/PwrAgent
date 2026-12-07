@@ -1166,6 +1166,9 @@ export function buildAcpLaunchpadOptions(
         };
       },
     ) ?? [];
+  if (registryId === "grok" && runtimeCapabilities?.models?.availableModels.length === 0) {
+    return { models: [] };
+  }
   const configModelOption =
     runtimeCapabilities?.configOptions
       ?.find((option) => option.category === "model")
@@ -4965,6 +4968,7 @@ export class AcpBackendAdapter {
           ]),
         }),
       onSessionUpdate: async ({
+        vendorTaskActivity,
         assistantMessageItemId,
         completedAssistantMessage,
         completedReasoning,
@@ -5088,6 +5092,7 @@ export class AcpBackendAdapter {
         const liveSessionUpdateNotifications = fromSessionLoad
           ? []
           : acpLiveUpdateNotifications({
+              vendorTaskActivity,
               threadId: sessionId,
               turnId,
               update: this.liveToolUpdateResolver.resolveTerminalUpdate({
@@ -5543,6 +5548,11 @@ export class AcpBackendAdapter {
             },
           },
         });
+      },
+      onMcpServerHealth: (threadId, health) => {
+        void this.emit({ backend: agent.backendId, notification: {
+          method: "mcpServer/startupStatus/updated", params: { threadId, ...health },
+        } }).catch((error: unknown) => acpBackendAdapterLog.warn("Could not publish Grok MCP server status", { error: String(error) }));
       },
       onRuntimeCapabilities: async ({
         reportedModelMenu,

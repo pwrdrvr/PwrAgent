@@ -1,6 +1,7 @@
 import { TOOL_DETAILS_UNAVAILABLE_LABEL } from "@pwragent/shared/tool-activity-burst";
 import {
   type AppServerNotification,
+  type AppServerThreadActivityEntry,
   type AppServerThreadImagePart,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -470,11 +471,33 @@ export function acpToolUpdateNotifications(params: {
  * of waiting for Desktop replay.
  */
 export function acpLiveUpdateNotifications(params: {
+  vendorTaskActivity?: AppServerThreadActivityEntry;
   threadId: string;
   turnId?: string;
   update: Record<string, unknown>;
 }): AppServerNotification[] {
   const kind = readKind(params.update);
+
+  const task = params.vendorTaskActivity;
+  if (task) {
+    const detail = task.details[0];
+    const command = detail?.command;
+    const output = command ? command.output : detail?.label;
+    return [{
+      method: task.status === "in_progress" ? "item/started" : "item/completed",
+      params: {
+        threadId: params.threadId,
+        ...(task.turn ? { turnId: task.turn.id } : {}),
+        item: {
+          id: task.id, type: "commandExecution", toolName: "background_task",
+          command: command?.displayCommand ?? task.summary, status: task.status,
+          ...(command?.cwd ? { cwd: command.cwd } : {}),
+          ...(command?.exitCode !== undefined ? { exitCode: command.exitCode } : {}),
+          ...(output ? { data: { output } } : {}),
+        },
+      },
+    }];
+  }
 
   if (kind === "notice") {
     const notice = parseAcpNoticeUpdate(params.update);

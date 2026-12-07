@@ -18,7 +18,7 @@ export function replyReportsAcpModelMenu(value: unknown, runtime: BackendAcpRunt
     // With a modern selector the legacy models list contains effort aliases.
     return readConfigOptions(record?.configOptions ?? record?.config_options).some(option => option.category === "model");
   }
-  return readModels(record?.models) !== undefined;
+  return readAcpModels(record?.models) !== undefined;
 }
 
 export function normalizeAcpRuntimeCapabilities(params: {
@@ -37,7 +37,9 @@ export function normalizeAcpRuntimeCapabilities(params: {
     : undefined;
   const configOptions = readConfigOptions(record.configOptions ?? record.config_options);
   const modes = readModes(record.modes);
-  const models = readModels(record.models);
+  const meta = asRecord(record._meta);
+  const grokModelState = params.source === "initialize" && meta?.grokShell === true ? meta.modelState : undefined;
+  const models = readAcpModels(record.models) ?? readAcpModels(grokModelState);
   const agentCapabilities = parsedInit
     ? {
         ...parsedInit.agentCapabilities,
@@ -404,7 +406,7 @@ function readMode(value: unknown): BackendAcpRuntimeMode[] {
   ];
 }
 
-function readModels(value: unknown): BackendAcpRuntimeCapabilities["models"] {
+export function readAcpModels(value: unknown): BackendAcpRuntimeCapabilities["models"] {
   const record = asRecord(value);
   const models = Array.isArray(record?.availableModels)
     ? record.availableModels.flatMap(readModel)

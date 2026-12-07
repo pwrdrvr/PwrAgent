@@ -57,6 +57,9 @@ export type AcpDialectPermissionQuestion = {
 
 export type AcpDialectTaskUpdate = {
   taskId: string;
+  command?: string;
+  cwd?: string;
+  exitCode?: number;
   status: "in_progress" | "completed" | "failed" | "cancelled";
   title: string;
   detail?: string;
@@ -107,6 +110,11 @@ export const GROK_ACP_DIALECT: AcpDialect = {
   vendorNotificationMethods: [
     "_x.ai/session_notification",
     "x.ai/session_notification",
+    "_x.ai/session/update", "x.ai/session/update",
+    "_x.ai/task_backgrounded", "x.ai/task_backgrounded",
+    "_x.ai/task_completed", "x.ai/task_completed",
+    "_x.ai/models/update", "x.ai/models/update",
+    "_x.ai/mcp/server_status", "x.ai/mcp/server_status",
     ...GROK_MCP_ELICIT_COMPLETE_METHODS,
   ],
   parseUserQuestionRequest(method, params) {
@@ -191,18 +199,22 @@ export const GROK_ACP_DIALECT: AcpDialect = {
     if (!normalizedKind.startsWith("x.ai/task_")) {
       return undefined;
     }
-    const taskId =
-      readText(update.taskId ?? update.task_id ?? update.id)
-      ?? "default";
+    const snapshot = asRecord(update.task_snapshot);
+    const fields = snapshot ?? update;
+    const id = fields.taskId ?? fields.task_id ?? fields.id;
+    const taskId = typeof id === "number" && Number.isSafeInteger(id) ? String(id) : readText(id);
+    if (!taskId) return undefined;
     const title =
-      readText(update.description ?? update.title ?? update.command ?? update.name)
+      readText(fields.description ?? fields.title ?? fields.command ?? fields.name)
       ?? `Background task ${taskId}`;
-    const detail = readText(update.output ?? update.message ?? update.error ?? update.reason);
+    const detail = readText(fields.output ?? fields.message ?? fields.error ?? fields.reason);
     let status: AcpDialectTaskUpdate["status"];
     switch (normalizedKind) {
       case "x.ai/task_completed":
       case "x.ai/task_finished":
-        status = "completed";
+        if (snapshot?.explicitly_killed === true) status = "cancelled";
+        else if (snapshot?.signal || (typeof snapshot?.exit_code === "number" && snapshot.exit_code !== 0)) status = "failed";
+        else status = "completed";
         break;
       case "x.ai/task_failed":
       case "x.ai/task_error":
@@ -219,6 +231,9 @@ export const GROK_ACP_DIALECT: AcpDialect = {
     }
     return {
       taskId,
+      command: readText(fields.command),
+      cwd: readText(fields.cwd),
+      exitCode: typeof fields.exit_code === "number" ? fields.exit_code : undefined,
       status,
       title,
       ...(detail ? { detail } : {}),

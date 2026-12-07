@@ -125,7 +125,7 @@ export type BackendAcpRuntimeCapabilities = {
   status: BackendAcpRuntimeDiscoveryStatus;
   discoveredAt?: number;
   checkedAt?: number;
-  source?: "initialize" | "session-new" | "session-load" | "local-probe";
+  source?: "initialize" | "session-new" | "session-load" | "local-probe" | "models-update";
   protocolVersion?: number;
   protocolGeneration?: 1 | 2;
   agentInfo?: {
