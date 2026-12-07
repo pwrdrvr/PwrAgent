@@ -1,14 +1,18 @@
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactElement,
 } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { CopyIcon, FolderIcon, NewThreadIcon } from "../../icons";
+import type { ProjectForgeLink } from "@pwragent/shared/contracts/project-forge-links";
+import { CopyIcon, FolderIcon, GitHubIcon, GitLabIcon, NewThreadIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
+import { openExternalUrl } from "../../lib/open-external-url";
 import {
   type BridgedHoverCard,
   cardIsBesideSidebar,
@@ -21,7 +25,13 @@ import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels"
 import { tildifyPath } from "../../lib/tildify-path";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { FederationThreadTarget } from "../chrome/federation-thread-targets";
-import { rankProjectCardPeers, splitProjectPath } from "./project-header-card";
+import { useProjectForgeLinks } from "./project-forge-links-store";
+import {
+  projectForgeLinkState,
+  projectForgeLinksTitle,
+  rankProjectCardPeers,
+  splitProjectPath,
+} from "./project-header-card";
 
 /** Everything a project card needs beyond its row. Read when the card shows. */
 export type ProjectHeaderCardOptions = {
@@ -34,6 +44,12 @@ export type ProjectHeaderCardOptions = {
   /** "Show in Finder" and the like; absent where the folder cannot be shown. */
   revealLabel?: string;
   onReveal?: (path: string, label: string) => void;
+  /**
+   * Opens a forge page; the OS browser by default. The card links the
+   * project's repository and, for a fork, its upstream, except in a window
+   * that fronts another machine, whose checkout and remotes are not here.
+   */
+  onOpenForgeLink?: (url: string) => void;
   onStartLocal: (directory: NavigationDirectoryView) => void;
   peers: readonly FederationThreadTarget[];
   threads: readonly NavigationThreadSummary[];
@@ -100,10 +116,22 @@ export const ProjectHeaderCardHost = forwardRef<
   // The same trigger, read by the bridge: another header is a swap (`showsFor`).
   const triggerRef = useRef<HTMLElement | null>(null);
   bridgeCardRef.current.showsFor = (candidate) => triggerRef.current === candidate;
-  const aboutTrigger = (target: HTMLElement): void => {
+  // What the visible card renders, so a card that grows can be shown again.
+  const contentRef = useRef<(() => ReactElement) | null>(null);
+  const aboutTrigger = (target: HTMLElement, content: () => ReactElement): void => {
     triggerRef.current = target;
+    contentRef.current = content;
     setTrigger(target);
   };
+  // The tooltip measures and clamps the card when it is shown, not when its
+  // own content changes. Forge links arrive after the card opens, so the card
+  // is shown again with the same content to fit it back in the window.
+  const relayout = useCallback((): void => {
+    const target = triggerRef.current;
+    const content = contentRef.current;
+    if (!visibleRef.current || !target?.isConnected || !content) return;
+    show(target, content());
+  }, [show]);
   useEffect(() => {
     if (!visible || !trigger) return;
     trigger.setAttribute("aria-describedby", tooltipId);
@@ -142,12 +170,13 @@ export const ProjectHeaderCardHost = forwardRef<
           directory={directory}
           options={optionsRef.current}
           onDone={hide}
+          onContentResize={relayout}
         />
       );
       const card = bridgeCardRef.current;
       const wait = sidebarPrCardBridge.enterTrigger(card, target, PROJECT_CARD_HOVER_DELAY_MS);
       if (wait === 0) {
-        aboutTrigger(target);
+        aboutTrigger(target, content);
         show(target, content());
         return;
       }
@@ -157,7 +186,7 @@ export const ProjectHeaderCardHost = forwardRef<
           swapTimerRef.current = undefined;
           // Render state lags a card that took over this frame; the bridge does not.
           if (!target.isConnected || !visibleRef.current || !sidebarPrCardBridge.isShowing(card)) return;
-          aboutTrigger(target);
+          aboutTrigger(target, content);
           show(target, content());
           sidebarPrCardBridge.keep(card);
         }, wait);
@@ -165,7 +194,7 @@ export const ProjectHeaderCardHost = forwardRef<
       }
       showAfterDelay(target, () => {
         sidebarPrCardBridge.takeOver(card);
-        aboutTrigger(target);
+        aboutTrigger(target, content);
         return content();
       }, wait);
     },
@@ -182,7 +211,7 @@ export const ProjectHeaderCardHost = forwardRef<
       hide();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [getElement, hide, show, showAfterDelay]);
+  }), [getElement, hide, relayout, show, showAfterDelay]);
 
   return <>{tooltip.tooltipNode}</>;
 });
@@ -206,6 +235,8 @@ export function ProjectHeaderCard(props: {
   directory: NavigationDirectoryView;
   options: ProjectHeaderCardOptions;
   onDone: () => void;
+  /** The card's height changed after it was shown. */
+  onContentResize?: () => void;
 }): ReactElement {
   const { directory, options, onDone } = props;
   const [copied, setCopied] = useState(false);
@@ -226,6 +257,19 @@ export function ProjectHeaderCard(props: {
     : { peers: [], more: false };
   const showMore = more && Boolean(options.onOtherMachines);
   const canReveal = Boolean(path && options.revealLabel && options.onReveal);
+  const openForgeLink = options.remoteMachineLabel
+    ? undefined
+    : options.onOpenForgeLink ?? openExternalUrl;
+  const forgeLinks = useProjectForgeLinks(path && openForgeLink ? directory.key : undefined);
+  // Links that arrive or change after the card is up change its height.
+  const shownForgeLinks = useRef(forgeLinks);
+  const onContentResizeRef = useRef(props.onContentResize);
+  onContentResizeRef.current = props.onContentResize;
+  useLayoutEffect(() => {
+    if (shownForgeLinks.current === forgeLinks) return;
+    shownForgeLinks.current = forgeLinks;
+    onContentResizeRef.current?.();
+  }, [forgeLinks]);
 
   return (
     <>
@@ -293,6 +337,15 @@ export function ProjectHeaderCard(props: {
           </button>
         </div>
       ) : null}
+      {forgeLinks && forgeLinks.length > 0 && openForgeLink ? (
+        <ProjectForgeLinks
+          links={forgeLinks}
+          onOpen={(url) => {
+            onDone();
+            openForgeLink(url);
+          }}
+        />
+      ) : null}
       <div className="project-card__section" aria-hidden="true">
         <span className="pr-status-card__section-title project-card__section-title">
           New thread on
@@ -349,3 +402,35 @@ export function ProjectHeaderCard(props: {
     </>
   );
 }
+
+/** The project's forge pages: its repository, then a fork's upstream. */
+function ProjectForgeLinks(props: {
+  links: readonly ProjectForgeLink[];
+  onOpen: (url: string) => void;
+}): ReactElement {
+  return (
+    <div className="project-card__section" aria-hidden="true">
+      <span className="pr-status-card__section-title project-card__section-title">
+        {projectForgeLinksTitle(props.links)}
+      </span>
+      {props.links.map((link) => {
+        const state = projectForgeLinkState(link);
+        return (
+          <button
+            key={link.url}
+            type="button"
+            tabIndex={-1}
+            className="project-card__target"
+            title={link.url}
+            onClick={() => props.onOpen(link.url)}
+          >
+            {link.provider === "github" ? <GitHubIcon size={14} /> : <GitLabIcon size={14} />}
+            <span className="project-card__target-name">{link.nameWithOwner}</span>
+            {state ? <span className="project-card__target-state">{state}</span> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+

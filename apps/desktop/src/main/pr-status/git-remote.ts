@@ -469,6 +469,32 @@ function collectForgeRepositories(remotes: ParsedGitRemote[], kind?: ForgeKind):
   return [...repos.values()];
 }
 
+export type NamedForgeRemote = { name: string; provider: ForgeKind; repo: GitHubRepoRef };
+
+/**
+ * Each fetch remote that names an enabled forge repository, in Git's order,
+ * with its remote name kept so callers can tell `origin` from `upstream`.
+ * SSH aliases are already expanded to the forge host.
+ */
+export async function readNamedForgeRemotesForDirectory(
+  cwd: string,
+  options: ResolveGitHubRepoOptions = {},
+): Promise<NamedForgeRemote[]> {
+  const registry = getForgeHostRegistry();
+  const observation = await readParsedGitRemotes(cwd, options);
+  return observation.value.flatMap(({ name, url, repo: parsed }) => {
+    if (!parsed) return [];
+    // GitHub's SSH-over-443 endpoint names the same repositories as github.com.
+    const repo = parsed.host === "ssh.github.com" && readSshHost(url)
+      ? { ...parsed, host: "github.com" }
+      : parsed;
+    const provider = registry.resolveHostKind(repo.host);
+    if (!provider || !registry.isHostEnabled(provider, repo.host)) return [];
+    if (!FORGE_PRODUCTS[provider].nestedNamespaces && repo.owner.includes("/")) return [];
+    return [{ name, provider, repo }];
+  });
+}
+
 /** Unclassified hosts require explicit product evidence from the caller. */
 export async function readForgeRepositoryRemotes(cwd: string): Promise<GitHubRepoRef[]> {
   return (await readParsedGitRemotes(cwd, {})).value.flatMap(({ repo }) => repo ? [repo] : []);

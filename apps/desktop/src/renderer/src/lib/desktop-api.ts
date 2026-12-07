@@ -42,6 +42,10 @@ import type {
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
 import type {
+  ReadProjectForgeLinksRequest,
+  ReadProjectForgeLinksResponse,
+} from "@pwragent/shared/contracts/project-forge-links";
+import type {
   CommitAndPushThreadRequest,
   CommitAndPushThreadResponse,
   DraftThreadCommitMessageRequest,
@@ -2285,6 +2289,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readWorktreeImage?: (
     request: ReadWorktreeImageRequest
   ) => Promise<ReadWorktreeImageResponse>;
+  /** A local project's forge pages: its repository and, for a fork, its upstream. */
+  readProjectForgeLinks?: (
+    request: ReadProjectForgeLinksRequest
+  ) => Promise<ReadProjectForgeLinksResponse>;
   /** What the selected Git's `git worktree reflink` offers, for one worktree. */
   readWorktreeReflinkCapabilities?: (
     request: ReadWorktreeReflinkCapabilitiesRequest

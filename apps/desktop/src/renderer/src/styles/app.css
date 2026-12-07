@@ -10869,6 +10869,11 @@ button.stack-display__thread,
   color: var(--text-secondary);
 }
 
+/* Forge marks are vendor files drawn as <img>; they keep their size. */
+.project-card__target > img {
+  flex: 0 0 auto;
+}
+
 .project-card__target:hover {
   background: var(--accent-soft);
   color: var(--accent-bright);

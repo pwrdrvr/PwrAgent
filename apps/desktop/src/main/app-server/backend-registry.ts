@@ -8690,6 +8690,19 @@ export class DesktopBackendRegistry {
     return this.gitDirectoryService.readDirectoryStatus({ path });
   }
 
+  /**
+   * The local checkout path of a navigation directory this instance listed,
+   * for reads the renderer names by key. A peer's project with no checkout
+   * here has none.
+   */
+  readNavigationDirectoryPath(key: string): string | undefined {
+    const directory = this.navigationDirectoriesByKey.get(key);
+    if (!directory || directory.kind === "unlinked" || directory.localAvailability === "unconfigured") {
+      return undefined;
+    }
+    return directory.path?.trim() || undefined;
+  }
+
   async readDirectoryStatuses(directories: NavigationDirectorySummary[]): Promise<
     Record<string, NavigationDirectoryGitStatus | undefined>
   > {

@@ -126,6 +126,11 @@ import {
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
 import { WORKTREE_REFLINK_CAPABILITIES_CHANNEL, WORKTREE_REFLINK_RUN_CHANNEL } from "../shared/ipc";
+import { PROJECT_FORGE_LINKS_READ_CHANNEL } from "../shared/ipc";
+import type {
+  ReadProjectForgeLinksRequest,
+  ReadProjectForgeLinksResponse,
+} from "@pwragent/shared/contracts/project-forge-links";
 import {
   THREAD_GIT_COMMIT_AND_PUSH_CHANNEL,
   THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL,
@@ -3894,6 +3899,10 @@ const desktopApi = Object.freeze({
     request: RunWorktreeReflinkRequest,
   ): Promise<RunWorktreeReflinkResponse> =>
     await ipcRenderer.invoke(WORKTREE_REFLINK_RUN_CHANNEL, request),
+  readProjectForgeLinks: async (
+    request: ReadProjectForgeLinksRequest,
+  ): Promise<ReadProjectForgeLinksResponse> =>
+    await ipcRenderer.invoke(PROJECT_FORGE_LINKS_READ_CHANNEL, request),
   switchThreadBranch: async (
     request: SwitchThreadBranchRequest,
   ): Promise<SwitchThreadBranchResponse> =>
