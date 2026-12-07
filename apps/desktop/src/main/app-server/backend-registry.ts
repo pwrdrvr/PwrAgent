@@ -9620,6 +9620,14 @@ export class DesktopBackendRegistry {
           overlay: pricingOverlay, gateSelection: request.display.pricingGateGroup, deferGates: request.display.deferPricingGates,
         })
       : undefined;
+    const snapshot = backend === "codex" && resource === "pricing" && !request.display.pricingGateGroup
+      ? await this.withCodexThreadClient(request.threadId, async (client) =>
+          await client.readThreadPricingSnapshot?.(request.threadId), undefined, false).catch((error: unknown) => {
+          // A disconnected provider must not hide the owner's recorded pricing.
+          backendRegistryLog.debug("Codex pricing snapshot unavailable", { threadId: request.threadId, error: String(error) });
+          return undefined;
+        })
+      : undefined;
     if (pricingHistoryPage && (backend !== "codex" || pricingHistoryPage.summary)) {
       const thread = { backend, threadId: request.threadId };
       const accounting = backend === "codex" && this.tokenMiserStore && !pricingHistoryPage.savings ? await this.overlayStore.readThreadToolAccounting(thread) : undefined;
@@ -9628,22 +9636,22 @@ export class DesktopBackendRegistry {
         ...thread, fetchedAt: Date.now(), toolAccounting,
         replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
       }, request, {
-        ...overlay, pricingHistoryPage, tokenMiserGateTotals: pricingHistoryPage.tokenMiserGateTotals,
+        ...overlay, pricingHistoryPage: { ...pricingHistoryPage, nativeUsageUsdMicros: snapshot?.nativeUsageUsdMicros },
+        tokenMiserGateTotals: pricingHistoryPage.tokenMiserGateTotals,
         activeTurnId: this.getActiveTurnForThread(thread)?.turnId,
       });
     }
     const pricing = await this.threadUsageLedger.readThreadPricingWithLiveTokenMiser({ backend, threadId: request.threadId });
-    if (backend === "codex" && request.display.resource === "pricing"
-      && pricing.summaries.length === 0 && !pricing.lines.some((line) => line.status !== "superseded")) {
-      const snapshot = await this.withCodexThreadClient(request.threadId, async (client) =>
-        await client.readThreadPricingSnapshot?.(request.threadId), undefined, false);
-      if (snapshot) {
+    if (snapshot) {
+      if (pricing.summaries.length === 0 && !pricing.lines.some((line) => line.status !== "superseded")) {
         const modelLabel = this.codexBackendSummary?.launchpadOptions?.models?.find((model) => model.id === snapshot.model)?.label;
         const localModel = Boolean(snapshot.model && this.resolveCodexLocalModelIdsFn().includes(snapshot.model));
         pricing.snapshot = withCodexProviderSnapshotRates(
           { ...snapshot, ...(modelLabel ? { modelLabel } : {}), localModel },
           this.resolveCodexModelProvidersFn(),
         );
+      } else if (snapshot.nativeUsageUsdMicros !== undefined) {
+        pricing.snapshot = { nativeUsageUsdMicros: snapshot.nativeUsageUsdMicros };
       }
     }
     const stored = await this.overlayStore.readThreadToolAccounting({

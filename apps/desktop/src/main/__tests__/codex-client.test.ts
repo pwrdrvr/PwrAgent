@@ -4678,7 +4678,7 @@ describe("CodexAppServerClient", () => {
     const thread = { id: "external-thread", model: "gpt-6.1-sol", updatedAt: 100, status: { type: "notLoaded" } };
     MockTransport.readThreadResultByThreadId.set(thread.id, { thread });
     MockTransport.threadResumeError = { message: "thread already has an active writer" };
-    MockTransport.accountUsageResult = { threadUsage: { threadId: thread.id, estimatedUsageUsdMicros: 42_000, groups: [
+    MockTransport.accountUsageResult = { threadUsage: { threadId: thread.id, nativeUsageUsdMicros: 21_000, estimatedUsageUsdMicros: 42_000, groups: [
       { model: "gpt-6-astra", inputTokens: 1_000, cachedInputTokens: 800, netNewInputTokens: 200, outputTokens: 100, totalTokens: 1_100 },
       { model: "gpt-6.1-sol", inputTokens: 500, cachedInputTokens: 100, netNewInputTokens: 400, outputTokens: 50, totalTokens: 550 },
     ] } };
@@ -4688,7 +4688,7 @@ describe("CodexAppServerClient", () => {
     client.onNotification(observer);
     try {
       const results = await Promise.all([client.readThreadPricingSnapshot(thread.id), client.readThreadPricingSnapshot(thread.id)]);
-      expect(results).toEqual([expect.objectContaining({ model: thread.model, pricingSource: "provider", estimatedCostMicros: 42_000,
+      expect(results).toEqual([expect.objectContaining({ model: thread.model, pricingSource: "provider", nativeUsageUsdMicros: 21_000, estimatedCostMicros: 42_000,
         tokens: { inputTokens: 1_500, cachedInputTokens: 900, uncachedInputTokens: 600, outputTokens: 150, totalTokens: 1_650 },
       }), expect.objectContaining({ estimatedCostMicros: 42_000 })]);
       expect(MockTransport.instances).toHaveLength(1);
@@ -4716,6 +4716,26 @@ describe("CodexAppServerClient", () => {
       } finally { await client.close(); }
     },
   );
+
+  it("reads the current thread's native amount independently of token groups and credit estimates", async () => {
+    const threadId = "history";
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId } });
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient({ command: "codex" });
+    try {
+      for (const [id, native, expected] of [
+        [threadId, 12_345, 12_345], [threadId, 12_345, 12_345], [threadId, 0, 0],
+        [threadId, null, undefined], [threadId, undefined, undefined], [threadId, -1, undefined],
+        [threadId, 0.5, undefined], [threadId, Number.MAX_SAFE_INTEGER + 1, undefined],
+        [threadId, "2025-01-01", undefined], ["another-thread", 999, undefined],
+      ] as const) {
+        MockTransport.accountUsageResult = { threadUsage: { threadId: id, nativeUsageUsdMicros: native, groups: [] } };
+        const snapshot = await client.readThreadPricingSnapshot(threadId);
+        expect(snapshot.nativeUsageUsdMicros).toBe(expected);
+        expect(buildThreadPricingSnapshotEstimate(snapshot).totalCostMicros).toBeUndefined();
+      }
+    } finally { await client.close(); }
+  });
 
   it("keeps partial historical counts unknown and rejects unsafe counts", async () => {
     MockTransport.readThreadResultByThreadId.set("history", { thread: { id: "history" } });
@@ -4791,10 +4811,14 @@ describe("CodexAppServerClient", () => {
       await client.getInitializeResult();
       const transport = MockTransport.instances[0];
       transport.notify("thread/tokenUsage/updated", { threadId: "owned", turnId: "active", tokenUsage: { total, last, modelContextWindow: 128_000 } });
-      expect(await client.readThreadPricingSnapshot("owned")).toMatchObject({ model: "gpt-6.1-sol", tokens: total });
-      expect(transport.sentMessages.map((message) => JSON.parse(message)).some((request) => ["thread/resume", "account/usage/read"].includes(request.method))).toBe(false);
+      MockTransport.accountUsageResult = { threadUsage: { threadId: "owned", nativeUsageUsdMicros: 0, groups: [{ totalTokens: 12 }] } };
+      expect(await client.readThreadPricingSnapshot("owned")).toMatchObject({ model: "gpt-6.1-sol", tokens: total, nativeUsageUsdMicros: 0 });
+      expect(transport.sentMessages.map((message) => JSON.parse(message)).some((request) => request.method === "thread/resume")).toBe(false);
+      MockTransport.accountUsageError = { code: -32601, message: "Method not found" };
       transport.notify("thread/tokenUsage/updated", { threadId: "owned", tokenUsage: { total: { ...total, totalTokens: 2_100 } } });
-      expect((await client.readThreadPricingSnapshot("owned")).tokens?.totalTokens).toBe(2_100);
+      const fallback = await client.readThreadPricingSnapshot("owned");
+      expect(fallback.tokens?.totalTokens).toBe(2_100);
+      expect(fallback.nativeUsageUsdMicros).toBeUndefined();
       transport.notify(invalidation, { threadId: "owned", ...(invalidation === "item/completed" ? { item: { type: "contextCompaction", id: "compact" } } : {}) });
       expect((await client.readThreadPricingSnapshot("owned")).tokens).toBeUndefined();
       await client.close();

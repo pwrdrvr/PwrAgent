@@ -24,6 +24,8 @@ import type {
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import type { ThreadSpendAlert, ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 
 describe("DesktopBackendRegistry", () => {
@@ -69,10 +71,10 @@ describe("DesktopBackendRegistry", () => {
     expect(cleared.display?.pricingPage?.rows.every((row) => row.line.priceStatus === "unpriced")).toBe(true);
   });
 
-  it("loads an unobserved thread pricing snapshot only on pricing demand and replaces it with observed usage", async () => {
+  it("keeps the cumulative native amount separate when historical rows replace a snapshot estimate", async () => {
     const tokens = { inputTokens: 1_000, cachedInputTokens: 800, cacheWriteInputTokens: 0, outputTokens: 100, reasoningOutputTokens: 50, totalTokens: 1_100 };
     const codexClient = Object.assign(new MockBackendClient({ models: [{ id: "gpt-6.1-sol", label: "GPT-6.1 Sol" }] }), {
-      readThreadPricingSnapshot: vi.fn(async () => ({ model: "gpt-6.1-sol", tokens })),
+      readThreadPricingSnapshot: vi.fn(async () => ({ model: "gpt-6.1-sol", tokens, nativeUsageUsdMicros: 5_000 })),
     });
     const lines: ThreadUsageLineRecord[] = [];
     const overlayStore = { ...createOverlayStoreMock(), readThreadPricing: vi.fn(async () => ({ lines, summaries: [] })) };
@@ -84,6 +86,7 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.readThreadPricingSnapshot).not.toHaveBeenCalled();
     const response = await registry.readThread({ backend: "codex", threadId: "thread-1", display: { resource: "pricing" } });
     expect(response.display?.pricingPage?.fallbackEstimate).toMatchObject({ model: "gpt-6.1-sol", modelLabel: "GPT-6.1 Sol", tokens });
+    expect(response.display?.pricingPage?.nativeUsageUsdMicros).toBe(5_000);
     expect(response.display?.pricingPage?.rows).toEqual([]);
     expect(response.display?.pricingPage?.summary).toBeUndefined();
     expect(writes).not.toHaveBeenCalled();
@@ -96,7 +99,49 @@ describe("DesktopBackendRegistry", () => {
     const observed = await registry.readThread({ backend: "codex", threadId: "thread-1", display: { resource: "pricing" } });
     expect(observed.display?.pricingPage?.fallbackEstimate).toBeUndefined();
     expect(observed.display?.pricingPage?.summary?.totalCostMicros).toBe(148);
-    expect(codexClient.readThreadPricingSnapshot).toHaveBeenCalledOnce();
+    expect(observed.display?.pricingPage?.nativeUsageUsdMicros).toBe(5_000);
+    expect(observed.display?.pricingPage?.rows).toHaveLength(1);
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("reads one thread-level native amount across restored SQLite history pages", async () => {
+    const db = openInMemoryStateDb();
+    const writer = new SqliteOverlayStore(db);
+    const thread = { backend: "codex", threadId: "restored" } as const;
+    const snapshot = vi.fn(async () => ({ nativeUsageUsdMicros: 5_000 }));
+    const store = new SqliteOverlayStore(db);
+    const registry = createDesktopBackendRegistry({
+      codexClient: Object.assign(new MockBackendClient({}), { readThreadPricingSnapshot: snapshot }),
+      overlayStore: store,
+    });
+    onTestFinished(async () => { await registry.close(); db.close(); });
+    for (const id of ["one", "two"]) {
+      await writer.upsertThreadUsageLine({ line: {
+        ...thread, usageLineId: id, turnId: id, provider: "openai", model: "gpt-6.1-sol", currency: "USD",
+        createdAt: Date.UTC(2026, 11, 1), scope: "turn", source: "live", status: "finalized", priceStatus: "priced",
+        inputTokens: 100, uncachedInputTokens: 20, cachedInputTokens: 80, outputTokens: 10, reasoningOutputTokens: 0, totalTokens: 110,
+        uncachedInputCostMicros: 40, cachedInputCostMicros: 8, outputCostMicros: 100, totalCostMicros: 148,
+      } });
+    }
+    const fullRead = vi.spyOn(store, "readThreadPricing");
+    const read = async (cursor?: string) => (await registry.readThread({
+      ...thread, display: { resource: "pricing", limit: 1, cursor },
+    })).display!;
+    const first = await read();
+    expect(first.nextCursor).toBeTruthy();
+    const second = await read(first.nextCursor);
+    expect(second.nextCursor).toBeUndefined();
+    for (const page of [first, second]) {
+      expect(page.pricingPage).toMatchObject({
+        nativeUsageUsdMicros: 5_000, totalRows: 2, summary: { totalCostMicros: 296 },
+      });
+      expect(page.pricingPage?.rows).toHaveLength(1);
+    }
+    snapshot.mockRejectedValueOnce(new Error("offline"));
+    const offline = await read();
+    expect(offline.pricingPage?.nativeUsageUsdMicros).toBeUndefined();
+    expect(offline.pricingPage?.summary?.totalCostMicros).toBe(296);
+    expect(fullRead).not.toHaveBeenCalled();
   });
 
   it.each(["gpt-6.1-sol", "/models/bonsai.gguf"])("projects zero-cost historical estimates for declared local model %s", async (model) => {

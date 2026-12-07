@@ -42,6 +42,22 @@ it("shows current-model historical estimates above account usage with an attribu
   expect(view.container.querySelector(".pricing-usage-row")).toBeNull();
 });
 
+it("shows the provider's exact native amount beside the independent credit estimate", () => {
+  const snapshot = { pricingSource: "provider" as const, estimatedCostMicros: 50_000, nativeUsageUsdMicros: 12_345 };
+  const view = render(<PricingPanel pricing={{ lines: [], summaries: [], snapshot }} />);
+  const card = view.container.querySelector(".pricing-snapshot-card")!;
+  expect(card).toHaveTextContent("Provider-reported native usage$0.012345");
+  expect(card).toHaveTextContent("$0.050 estimated");
+  expect(card).toHaveTextContent("credit estimate");
+
+  const { pricing } = buildTokenMiserPricingFixture();
+  view.rerender(<PricingPanel pricing={{ ...pricing, snapshot: { nativeUsageUsdMicros: 0 } }} />);
+  expect(view.container.querySelector(".pricing-summary-card")).toHaveTextContent("Provider-reported native usage$0.00");
+  expect(view.queryAllByText("Provider-reported native usage")).toHaveLength(1);
+  view.rerender(<PricingPanel pricing={pricing} />);
+  expect(view.queryByText("Provider-reported native usage")).not.toBeInTheDocument();
+});
+
 it("shows unavailable historical totals without inventing a price", () => {
   const view = render(<PricingPanel pricing={{ lines: [], summaries: [], snapshot: { model: "gpt-6.1-sol", modelLabel: "GPT-6.1 Sol" } }} />);
   const card = view.container.querySelector(".pricing-snapshot-card")!;

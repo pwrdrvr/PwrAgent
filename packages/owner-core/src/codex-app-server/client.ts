@@ -12075,68 +12075,63 @@ export class CodexAppServerClient {
         model && modelProvider && modelProvider !== "openai" && !model.startsWith("@")
           ? formatCodexProviderModelId(modelProvider, model) : model;
       const model = qualifyModel(pickString(thread, ["model"]));
+      // The native amount and credit estimate are cumulative for this thread.
+      // Only the read-only usage API supplies them, even on the owning client.
+      let usage: Record<string, unknown> | undefined;
+      try {
+        const result = asRecord(await this.connection.request("account/usage/read", { threadId },
+          this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+        const reported = asRecord(result?.threadUsage);
+        if (reported?.threadId === threadId) usage = reported;
+      } catch (error) {
+        this.host.logger.debug("thread pricing snapshot unavailable", { threadId, error: String(error) });
+      }
+      const count = (value: unknown): number | undefined =>
+        typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+      const nativeUsageUsdMicros = count(usage?.nativeUsageUsdMicros);
+      const estimatedCostMicros = count(usage?.estimatedUsageUsdMicros);
+      const snapshot: ThreadPricingSnapshot = {
+        model,
+        ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),
+        ...(estimatedCostMicros !== undefined ? { estimatedCostMicros, pricingSource: "provider" } : {}),
+      };
+      // A live notification may arrive (or invalidate the tokens) during the read.
       const live = this.liveUsageSnapshots.get(threadId);
       if (live?.tokens) return {
-        model: model ?? live.model, tokens: live.tokens,
+        ...snapshot, model: model ?? live.model, tokens: live.tokens,
         ...(live.serviceTier ? { serviceTier: live.serviceTier } : {}),
       };
-
-      // account/usage/read supports thread estimates without loading a thread
-      // or acquiring its writer. Some billing routes/older servers supply no
-      // threadUsage; keep unknown counts unknown instead of resuming to get it.
-      try {
-        const usageResult = asRecord(await this.connection.request("account/usage/read", { threadId },
-          this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
-        // A live notification may arrive while the read is in flight.
-        const latest = this.liveUsageSnapshots.get(threadId);
-        if (latest?.tokens) return {
-          model: model ?? latest.model, tokens: latest.tokens,
-          ...(latest.serviceTier ? { serviceTier: latest.serviceTier } : {}),
-        };
-        const usage = asRecord(usageResult?.threadUsage);
-        if (usage?.threadId !== threadId || !Array.isArray(usage.groups) || usage.groups.length === 0) return { model };
-        const groups = usage.groups.map((group) => asRecord(group) ?? {});
-        const sum = (key: string): number | undefined => {
-          let total = 0;
-          for (const group of groups) {
-            const count = pickNumber(group, [key]);
-            if (count === undefined || !Number.isSafeInteger(count) || count < 0) return undefined;
-            total += count;
-          }
-          return Number.isSafeInteger(total) ? total : undefined;
-        };
-        const tokens: ThreadUsageTokenBreakdown = {
-          inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
-          uncachedInputTokens: sum("netNewInputTokens"), outputTokens: sum("outputTokens"), totalTokens: sum("totalTokens"),
-        };
-        const estimatedCostMicros = pickNumber(usage, ["estimatedUsageUsdMicros"]);
-        const hasEstimate = estimatedCostMicros !== undefined && Number.isSafeInteger(estimatedCostMicros) && estimatedCostMicros >= 0;
-        const count = (group: Record<string, unknown>, key: string): number | undefined => {
-          const value = pickNumber(group, [key]);
-          return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-        };
-        return { model, tokens, pricingSource: "provider" as const,
-          ...(hasEstimate
-            ? { estimatedCostMicros } : {}),
-          ...(!hasEstimate ? { groups: groups.map((group) => {
-            const recordedModel = pickString(group, ["model"]);
-            const speed = pickString(group, ["speed"]);
-            return {
-              // A provider's plain model id must not borrow OpenAI's price.
-              model: qualifyModel(recordedModel),
-              serviceTier: speed === "fast" ? "priority" : speed,
-              tokens: {
-                inputTokens: count(group, "inputTokens"), cachedInputTokens: count(group, "cachedInputTokens"),
-                uncachedInputTokens: count(group, "netNewInputTokens"), outputTokens: count(group, "outputTokens"),
-                totalTokens: count(group, "totalTokens"),
-              },
-            };
-          }) } : {}),
-        };
-      } catch (error) {
-        this.host.logger.debug("historical pricing snapshot unavailable", { threadId, error: String(error) });
-        return { model };
-      }
+      if (!Array.isArray(usage?.groups) || !usage.groups.length) return snapshot;
+      const groups = usage.groups.map((group) => asRecord(group) ?? {});
+      const sum = (key: string): number | undefined => {
+        let total = 0;
+        for (const group of groups) {
+          const value = count(group[key]);
+          if (value === undefined) return undefined;
+          total += value;
+        }
+        return count(total);
+      };
+      const tokens: ThreadUsageTokenBreakdown = {
+        inputTokens: sum("inputTokens"), cachedInputTokens: sum("cachedInputTokens"),
+        uncachedInputTokens: sum("netNewInputTokens"), outputTokens: sum("outputTokens"), totalTokens: sum("totalTokens"),
+      };
+      return { ...snapshot, tokens, pricingSource: "provider" as const,
+        ...(estimatedCostMicros === undefined ? { groups: groups.map((group) => {
+          const recordedModel = pickString(group, ["model"]);
+          const speed = pickString(group, ["speed"]);
+          return {
+            // A provider's plain model id must not borrow OpenAI's price.
+            model: qualifyModel(recordedModel),
+            serviceTier: speed === "fast" ? "priority" : speed,
+            tokens: {
+              inputTokens: count(group.inputTokens), cachedInputTokens: count(group.cachedInputTokens),
+              uncachedInputTokens: count(group.netNewInputTokens), outputTokens: count(group.outputTokens),
+              totalTokens: count(group.totalTokens),
+            },
+          };
+        }) } : {}),
+      };
     });
     this.pricingSnapshotReads.set(threadId, pending);
     try {
