@@ -119,6 +119,20 @@ export function createFederatedThreadMutationHandler(
         `${threadLabel} has no update time to mark unread against.`,
       );
     }
+    if (request.settled !== undefined) {
+      if (!match.backend.setThreadSettledV1) {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "invalid_arguments",
+          `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
+        );
+      }
+      if (request.settled === true && match.thread.threadStatus === "active") {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "invalid_arguments",
+          `Could not settle thread ${request.backend}:${request.threadId} on ${match.peer.label} (running).`,
+        );
+      }
+    }
     // A pin sent as `pinned` rather than a rank needs the owner to append it
     // after its own order, which only the current navigation protocol does.
     if (request.pinned !== undefined) {
@@ -204,6 +218,27 @@ export function createFederatedThreadMutationHandler(
       }
     }
     if (!request.dryRun) {
+      if (request.settled !== undefined) {
+        try {
+          const settleResult = await match.backend.setThreadSettledV1!({
+            backend: request.backend,
+            threadId: request.threadId,
+            settled: request.settled,
+          });
+          if (settleResult.refusal) {
+            throw new PwrAgentFederatedThreadInspectionError(
+              "invalid_arguments",
+              `Could not settle thread ${request.backend}:${request.threadId} on ${match.peer.label} (${settleResult.refusal}).`,
+            );
+          }
+        } catch (error) {
+          if (!hasFederationErrorCode(error, "method_not_found")) throw error;
+          throw new PwrAgentFederatedThreadInspectionError(
+            "invalid_arguments",
+            `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
+          );
+        }
+      }
       if (request.title !== undefined) {
         await match.backend.renameThread({
           backend: request.backend,
@@ -241,33 +276,6 @@ export function createFederatedThreadMutationHandler(
       }
       if (request.locked === true) {
         await setLock(true);
-      }
-      if (request.settled !== undefined) {
-        if (!match.backend.setThreadSettledV1) {
-          throw new PwrAgentFederatedThreadInspectionError(
-            "invalid_arguments",
-            `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
-          );
-        }
-        try {
-          const settleResult = await match.backend.setThreadSettledV1({
-            backend: request.backend,
-            threadId: request.threadId,
-            settled: request.settled,
-          });
-          if (settleResult.refusal) {
-            throw new PwrAgentFederatedThreadInspectionError(
-              "invalid_arguments",
-              `Could not settle thread ${request.backend}:${request.threadId} on ${match.peer.label} (${settleResult.refusal}).`,
-            );
-          }
-        } catch (error) {
-          if (!hasFederationErrorCode(error, "method_not_found")) throw error;
-          throw new PwrAgentFederatedThreadInspectionError(
-            "invalid_arguments",
-            `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
-          );
-        }
       }
     }
     return {

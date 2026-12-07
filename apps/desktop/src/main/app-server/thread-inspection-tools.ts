@@ -151,6 +151,10 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
 > {
   readonly pendingServerRequests: Map<string, PendingServerRequest>;
   readonly agentThreadActions: RegistryHandlers["agentThreadActions"];
+  threadSettleBusy?(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "running" | "queued" | undefined;
   readonly federationHandler: RegistryHandlers["federationHandler"];
   readonly federatedThreadInspectionHandler: RegistryHandlers["federatedThreadInspectionHandler"];
   readonly threadDependencyToolHandler: RegistryHandlers["threadDependencyToolHandler"];
@@ -1692,6 +1696,24 @@ export class ThreadInspectionTools {
           "Pinning and read state are not available in this process.",
         );
       }
+      if (settled !== undefined) {
+        if (!this.host().agentThreadActions?.setThreadSettled) {
+          return threadInspectionFailure(
+            "unsupported_operation",
+            "Thread settlement is not available in this PwrAgent host.",
+          );
+        }
+        if (settled === true) {
+          const settleBusy = this.host().threadSettleBusy?.({ backend: args.backend, threadId })
+            ?? (this.host().threadHasActiveTurn(threadId, args.backend) ? "running" : undefined);
+          if (settleBusy) {
+            return threadInspectionFailure(
+              "invalid_arguments",
+              `Could not settle thread ${args.backend}:${threadId} (${settleBusy}).`,
+            );
+          }
+        }
+      }
       if (parentChange) {
         const refusal = await this.checkThreadParentChange({
           backend: args.backend,
@@ -1790,6 +1812,23 @@ export class ThreadInspectionTools {
       await this.host().threadTurnQueue.releaseHold({ backend: args.backend, threadId }, isThreadLockRefusal);
     }
 
+    // Apply settlement before title/model/mode/pin/read/lock mutations so a
+    // runtime settle refusal (for example a working subthread) does not leave
+    // earlier mutations partially applied.
+    if (mutateLocally && settled !== undefined && !dryRun) {
+      const settleResult = await this.host().agentThreadActions!.setThreadSettled!({
+        backend: args.backend,
+        threadId,
+        settled,
+      });
+      if (settleResult.refusal) {
+        return threadInspectionFailure(
+          "invalid_arguments",
+          `Could not settle thread ${args.backend}:${threadId} (${settleResult.refusal}).`,
+        );
+      }
+    }
+
     if (mutateLocally && title !== undefined && !dryRun) {
       await this.host().renameThread({
         backend: args.backend,
@@ -1839,27 +1878,6 @@ export class ThreadInspectionTools {
         locked: true,
         ...(lockNote !== undefined ? { note: lockNote } : {}),
       }, { source: "agent_tool" });
-    }
-
-    if (mutateLocally && settled !== undefined && !dryRun) {
-      const setThreadSettled = this.host().agentThreadActions?.setThreadSettled;
-      if (!setThreadSettled) {
-        return threadInspectionFailure(
-          "unsupported_operation",
-          "Thread settlement is not available in this PwrAgent host.",
-        );
-      }
-      const settleResult = await setThreadSettled({
-        backend: args.backend,
-        threadId,
-        settled,
-      });
-      if (settleResult.refusal) {
-        return threadInspectionFailure(
-          "invalid_arguments",
-          `Could not settle thread ${args.backend}:${threadId} (${settleResult.refusal}).`,
-        );
-      }
     }
 
     return {

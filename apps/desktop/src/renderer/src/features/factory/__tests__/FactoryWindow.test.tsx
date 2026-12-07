@@ -3792,11 +3792,16 @@ it("refreshes PR projections and autopilot linked threads when thread PR attachm
     },
   }));
 
+  const readFactoryLocalItems = vi.fn(async () => []);
+  const readFactoryWorkflowLibrary = vi.fn(async () => ({ workflows: [], snippets: [] }));
+
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [aster],
     openFactoryThread: vi.fn(async () => {}),
     readFactoryProject,
     factoryAutopilot,
+    readFactoryLocalItems,
+    readFactoryWorkflowLibrary,
     onAgentEvent: (listener: (event: AgentEvent) => void) => {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -3811,6 +3816,34 @@ it("refreshes PR projections and autopilot linked threads when thread PR attachm
 
   const initialReads = readFactoryProject.mock.calls.length;
   const initialAutopilotCalls = factoryAutopilot.mock.calls.length;
+  const initialLocalCalls = readFactoryLocalItems.mock.calls.length;
+  const initialLibraryCalls = readFactoryWorkflowLibrary.mock.calls.length;
+
+  // Unrelated turn/title events (e.g. Voice manager or untracked project) must not
+  // trigger Factory project, autopilot, local-items, or workflow-library refreshes.
+  await act(async () => {
+    for (const listener of listeners) {
+      listener({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "voice-manager-unrelated", turnId: "t-1" },
+        },
+      } as AgentEvent);
+      listener({
+        backend: "codex",
+        notification: {
+          method: "thread/name/updated",
+          params: { threadId: "unrelated-thread", name: "Scratch" },
+        },
+      } as AgentEvent);
+    }
+    await new Promise((resolve) => setTimeout(resolve, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS + 60));
+  });
+  expect(readFactoryProject.mock.calls.length).toBe(initialReads);
+  expect(factoryAutopilot.mock.calls.length).toBe(initialAutopilotCalls);
+  expect(readFactoryLocalItems.mock.calls.length).toBe(initialLocalCalls);
+  expect(readFactoryWorkflowLibrary.mock.calls.length).toBe(initialLibraryCalls);
 
   // Simulate creating/attaching the replacement thread and locking/settling the old thread.
   replaced = true;
@@ -3838,4 +3871,7 @@ it("refreshes PR projections and autopilot linked threads when thread PR attachm
     expect(readFactoryProject.mock.calls.length).toBeGreaterThan(initialReads);
     expect(factoryAutopilot.mock.calls.length).toBeGreaterThan(initialAutopilotCalls);
   });
+  // Coalesced local-items refresh fires at most once per burst, and workflow library is untouched.
+  expect(readFactoryLocalItems.mock.calls.length).toBe(initialLocalCalls + 1);
+  expect(readFactoryWorkflowLibrary.mock.calls.length).toBe(initialLibraryCalls);
 });

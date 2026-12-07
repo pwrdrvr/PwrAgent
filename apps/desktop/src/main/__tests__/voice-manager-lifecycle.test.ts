@@ -145,9 +145,10 @@ describe("Voice manager tool catalog refresh, rotation, and tool contracts", () 
     }
   });
 
-  it("uses replaceThreadDeveloperInstructions when available so updated instructions survive compaction", async () => {
+  it("does not double-deliver developerInstructions on a workspace-file manager thread, and clears legacy overrides with empty developerInstructions", async () => {
     const threadId = "01a1a1f4-9707-72e1-87f5-7970f2fcce74";
     const replaceSpy = vi.fn(async (_params: unknown) => {});
+    const injectSpy = vi.fn(async (_params: unknown) => {});
     const codexClient = Object.assign(new MockBackendClient({
       initializeResult: { userAgent: "pwragent-desktop/0.164.0-pwragent.1" },
       serverCapabilities: {
@@ -155,6 +156,7 @@ describe("Voice manager tool catalog refresh, rotation, and tool contracts", () 
       },
     }), {
       replaceThreadDeveloperInstructions: replaceSpy,
+      injectThreadItems: injectSpy,
     });
     const overlayStore = createOverlayStoreMock({
       overlays: {
@@ -173,31 +175,125 @@ describe("Voice manager tool catalog refresh, rotation, and tool contracts", () 
             updatedAt: 1,
           },
         },
+        "codex:legacy-manager": {
+          backend: "codex",
+          threadId: "legacy-manager",
+          executionMode: "default",
+          extraLinkedDirectories: [],
+          codexCapabilityToolNames: ["tool_search", "read_operator_focus"],
+          agent: {
+            name: VOICE_MANAGER_AGENT_NAME,
+            instructions: "Legacy provider instructions",
+            instructionLineCount: 1,
+            instructionsTooLong: false,
+            updatedAt: 1,
+          },
+        },
       },
     });
     const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
     registry.setPwrAgentFactoryHandler(async () => ({ ok: true, data: {} }) as never);
     try {
-      const result = await registry.prepareVoiceManagerThread({
+      // Workspace-file delivered thread must refresh tools + inject update message
+      // without setting developerInstructions (which would double-deliver AGENTS.md).
+      const wsResult = await registry.prepareVoiceManagerThread({
         threadId,
         instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
         requiredTools: [...VOICE_MANAGER_EAGER_TOOLS],
       });
-      expect(result).toEqual({ status: "ready" });
+      expect(wsResult).toEqual({ status: "ready" });
+      expect(replaceSpy).not.toHaveBeenCalled();
+      expect(codexClient.refreshThreadTools).toHaveBeenCalledOnce();
+      expect(injectSpy).toHaveBeenCalledOnce();
+
+      // Legacy non-workspace-file thread clears developerInstructions ("") while
+      // refreshing tools and injecting the update message.
+      const legacyResult = await registry.prepareVoiceManagerThread({
+        threadId: "legacy-manager",
+        instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        requiredTools: [...VOICE_MANAGER_EAGER_TOOLS],
+      });
+      expect(legacyResult).toEqual({ status: "ready" });
       expect(replaceSpy).toHaveBeenCalledOnce();
       const params = replaceSpy.mock.calls[0]![0] as {
         developerInstructions?: string;
         updateMessage?: string;
         dynamicTools?: unknown;
       };
-      expect(params.developerInstructions).toBe(VOICE_MANAGER_AGENT_INSTRUCTIONS);
+      expect(params.developerInstructions).toBe("");
       expect(params.updateMessage).toContain("settle (settled=true) the superseded thread");
       const eagerNames = new Set(
         pwragentDynamicTools(params.dynamicTools).filter((t) => !t.deferLoading).map((t) => t.name),
       );
       expect(eagerNames.has("read_factory_pr_evidence")).toBe(true);
-      const updatedOverlay = await overlayStore.getThreadOverlayState({ backend: "codex", threadId });
+      const updatedOverlay = await overlayStore.getThreadOverlayState({ backend: "codex", threadId: "legacy-manager" });
       expect(updatedOverlay?.codexCapabilityToolNames).toContain("read_factory_pr_evidence");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("rotates when refreshThreadTools fails or is unavailable on a stale tool catalog, and skips when a turn is active", async () => {
+    const threadId = "01a1a1f4-9707-72e1-87f5-7970f2fcce74";
+    const codexClient = new MockBackendClient({
+      initializeResult: { userAgent: "pwragent-desktop/0.164.0-pwragent.1" },
+      serverCapabilities: {
+        codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" },
+      },
+    });
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        [`codex:${threadId}`]: {
+          backend: "codex",
+          threadId,
+          executionMode: "default",
+          extraLinkedDirectories: [],
+          codexCapabilityToolNames: ["tool_search"],
+          agent: {
+            name: VOICE_MANAGER_AGENT_NAME,
+            instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+            instructionsDelivery: "workspace-file",
+            instructionLineCount: 1,
+            instructionsTooLong: false,
+            updatedAt: 1,
+          },
+        },
+      },
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    registry.setPwrAgentFactoryHandler(async () => ({ ok: true, data: {} }) as never);
+    try {
+      // refreshThreadTools throwing a transport/capability error triggers rotation.
+      codexClient.refreshThreadTools.mockRejectedValueOnce(new Error("refresh unsupported"));
+      await expect(registry.prepareVoiceManagerThread({
+        threadId,
+        instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        requiredTools: [...VOICE_MANAGER_EAGER_TOOLS],
+      })).resolves.toEqual({ status: "needs_rotation" });
+
+      // Active-turn race error never triggers rotation.
+      codexClient.refreshThreadTools.mockRejectedValueOnce(
+        new Error("Wait for the current turn to finish or stop it, then change Agent thread status."),
+      );
+      await expect(registry.prepareVoiceManagerThread({
+        threadId,
+        instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        requiredTools: [...VOICE_MANAGER_EAGER_TOOLS],
+      })).resolves.toEqual({ status: "skipped_busy" });
+
+      // An already-active turn skips without touching Codex or rotating.
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId, turnId: "turn-busy", turn: { id: "turn-busy" } },
+        },
+      });
+      await expect(registry.prepareVoiceManagerThread({
+        threadId,
+        instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        requiredTools: [...VOICE_MANAGER_EAGER_TOOLS],
+      })).resolves.toEqual({ status: "skipped_busy" });
     } finally {
       await registry.close();
     }
@@ -299,18 +395,44 @@ describe("Voice manager tool catalog refresh, rotation, and tool contracts", () 
         settled: true,
       });
 
-      // Refusal from setLocalThreadSettled (e.g. thread running) must surface as an error.
-      setThreadSettled.mockResolvedValueOnce({ settled: false, refusal: "running" } as never);
+      // Refusal from setLocalThreadSettled (e.g. subthread-working) must surface as an error
+      // AND must not apply combined fields like locked=true partially.
+      setThreadSettled.mockResolvedValueOnce({ settled: false, refusal: "subthread-working" } as never);
       const refused = await callMutate("call-settle-2", {
         backend: "codex",
         threadId: "thr-old",
+        locked: true,
         settled: true,
       });
       expect(refused.success).toBe(false);
       expect(refused.payload).toMatchObject({
         code: "invalid_arguments",
+        message: expect.stringContaining("subthread-working"),
+      });
+      const overlayAfterRefusal = await overlayStore.getThreadOverlayState({ backend: "codex", threadId: "thr-old" });
+      expect(overlayAfterRefusal?.lock).toBeUndefined();
+
+      // Pre-flight validation must also reject dryRun=true when the target thread is actively running.
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thr-old", turnId: "turn-target", turn: { id: "turn-target" } },
+        },
+      });
+      const dryRunRefused = await callMutate("call-settle-3", {
+        backend: "codex",
+        threadId: "thr-old",
+        locked: true,
+        settled: true,
+        dryRun: true,
+      });
+      expect(dryRunRefused.success).toBe(false);
+      expect(dryRunRefused.payload).toMatchObject({
+        code: "invalid_arguments",
         message: expect.stringContaining("running"),
       });
+      expect(setThreadSettled).toHaveBeenCalledTimes(2);
     } finally {
       await registry.close();
     }

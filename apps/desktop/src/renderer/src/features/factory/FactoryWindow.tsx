@@ -598,6 +598,7 @@ function FactoryWorkspace(props: {
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
+  const [workflowLibraryRefreshNonce, setWorkflowLibraryRefreshNonce] = useState(0);
   const [localItems, setLocalItems] = useState<FactoryLocalItem[]>([]);
   const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
   const [workflowLibrary, setWorkflowLibrary] = useState<FactoryWorkflowLibrarySnapshot | undefined>(undefined);
@@ -779,66 +780,112 @@ function FactoryWorkspace(props: {
   }, [isFleetBusy, readFleetProjects]);
 
   const localRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const threadLifecycleRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pendingAutopilotRefreshRef = useRef(false);
+  const knownFactoryThreadsRef = useRef<{ prThreadIds: Set<string>; localThreadIds: Set<string> }>({
+    prThreadIds: new Set(),
+    localThreadIds: new Set(),
+  });
+
+  useEffect(() => {
+    const prThreadIds = new Set<string>();
+    for (const entry of fleet.entriesByProject.values()) {
+      for (const pr of entry.inventory?.pullRequests ?? []) {
+        for (const thread of pr.localState?.threads ?? []) {
+          const parsed = parseThreadUrl(thread.threadRef);
+          if (parsed?.threadId) prThreadIds.add(parsed.threadId);
+        }
+      }
+    }
+    for (const snapshot of Object.values(autopilotSnapshots)) {
+      for (const linked of Object.values(snapshot?.linkedThreadsByPrUrl ?? {})) {
+        if (linked?.threadId) prThreadIds.add(linked.threadId);
+      }
+    }
+    const localThreadIds = new Set<string>();
+    for (const item of localItems) {
+      if (item.threadId) localThreadIds.add(item.threadId);
+    }
+    knownFactoryThreadsRef.current = { prThreadIds, localThreadIds };
+  }, [autopilotSnapshots, fleet.entriesByProject, localItems]);
 
   useEffect(() => {
     const onAgentEvent = api?.onAgentEvent;
     if (!onAgentEvent) return undefined;
+    const scheduleLocalRefresh = () => {
+      if (localRefreshTimerRef.current !== undefined) clearTimeout(localRefreshTimerRef.current);
+      localRefreshTimerRef.current = setTimeout(() => {
+        localRefreshTimerRef.current = undefined;
+        setLocalRefreshNonce((n) => n + 1);
+      }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+    };
     const scheduleThreadProjectionRefresh = () => {
       if (scopedProjectsRef.current.length === 0) return;
       coverageGenRef.current += 1;
       for (const project of scopedProjectsRef.current) {
         dirtyCoverageKeysRef.current.add(project.key);
       }
+      pendingAutopilotRefreshRef.current = true;
       if (coverageTimerRef.current !== undefined) clearTimeout(coverageTimerRef.current);
       coverageTimerRef.current = setTimeout(() => {
         coverageTimerRef.current = undefined;
         flushDirtyCoverage();
-      }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
-      if (threadLifecycleRefreshTimerRef.current !== undefined) {
-        clearTimeout(threadLifecycleRefreshTimerRef.current);
-      }
-      threadLifecycleRefreshTimerRef.current = setTimeout(() => {
-        threadLifecycleRefreshTimerRef.current = undefined;
-        setAutopilotRefreshNonce((n) => n + 1);
+        if (pendingAutopilotRefreshRef.current) {
+          pendingAutopilotRefreshRef.current = false;
+          setAutopilotRefreshNonce((n) => n + 1);
+        }
       }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
     };
     const unsubscribe = onAgentEvent((event: AgentEvent) => {
       const method = event.notification.method;
-      const isReplayedThreadStart = method === "thread/started"
-        && (event.notification.params as { navigationChanged?: boolean } | undefined)?.navigationChanged === false;
-      const isThreadLifecycleEvent = !isReplayedThreadStart && (
-        method === "thread/started"
-        || method === "thread/pullRequests/updated"
-        || method === "thread/lock/updated"
+      const isRemote = event.federationTarget?.scope === "remote";
+      const params = event.notification.params as { threadId?: string; navigationChanged?: boolean } | undefined;
+      const eventThreadId = typeof params?.threadId === "string" ? params.threadId : undefined;
+      const { prThreadIds, localThreadIds } = knownFactoryThreadsRef.current;
+
+      if (method === "thread/pullRequests/updated") {
+        scheduleThreadProjectionRefresh();
+        if (!isRemote) scheduleLocalRefresh();
+      } else if (
+        method === "thread/lock/updated"
         || method === "thread/settled/updated"
         || method === "thread/snooze/updated"
         || method === "thread/archived"
         || method === "thread/unarchived"
         || method === "thread/closed"
-        || method === "thread/name/updated"
-        || method === "turn/started"
-        || method === "turn/completed"
-      );
-      if (
-        isThreadLifecycleEvent
-        || method === "thread/gitWorkingState/updated"
-        || method === "factory/reviewCoverage/updated"
       ) {
-        if (localRefreshTimerRef.current !== undefined) clearTimeout(localRefreshTimerRef.current);
-        localRefreshTimerRef.current = setTimeout(() => {
-          localRefreshTimerRef.current = undefined;
-          setLocalRefreshNonce((n) => n + 1);
-        }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+        if (!eventThreadId || prThreadIds.has(eventThreadId)) {
+          scheduleThreadProjectionRefresh();
+        }
+        if (!isRemote && (!eventThreadId || localThreadIds.has(eventThreadId))) {
+          scheduleLocalRefresh();
+        }
+      } else if (
+        method === "turn/started"
+        || method === "turn/completed"
+        || method === "thread/name/updated"
+      ) {
+        // Only refresh Factory projections for threads already shown in Factory;
+        // ignore Voice manager turns and unrelated repository activity.
+        if (eventThreadId && prThreadIds.has(eventThreadId)) {
+          scheduleThreadProjectionRefresh();
+        }
+        if (!isRemote && eventThreadId && localThreadIds.has(eventThreadId)) {
+          scheduleLocalRefresh();
+        }
+      } else if (
+        !isRemote && (
+          (method === "thread/started" && params?.navigationChanged !== false)
+          || method === "thread/gitWorkingState/updated"
+          || method === "factory/reviewCoverage/updated"
+        )
+      ) {
+        scheduleLocalRefresh();
       }
-      if (isThreadLifecycleEvent) {
-        scheduleThreadProjectionRefresh();
-      }
-      if (event.federationTarget?.scope === "remote") return;
+      if (isRemote) return;
       if (method === "pullRequest/status/updated") {
-        const params = event.notification.params as { pr?: PrSummary } | undefined;
-        if (params?.pr) {
-          prStatusStore.observeLiveStatuses([params.pr], Date.now());
+        const prParams = event.notification.params as { pr?: PrSummary } | undefined;
+        if (prParams?.pr) {
+          prStatusStore.observeLiveStatuses([prParams.pr], Date.now());
         }
         return;
       }
@@ -852,6 +899,10 @@ function FactoryWorkspace(props: {
       coverageTimerRef.current = setTimeout(() => {
         coverageTimerRef.current = undefined;
         flushDirtyCoverage();
+        if (pendingAutopilotRefreshRef.current) {
+          pendingAutopilotRefreshRef.current = false;
+          setAutopilotRefreshNonce((n) => n + 1);
+        }
       }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
     });
     return () => {
@@ -859,13 +910,10 @@ function FactoryWorkspace(props: {
         clearTimeout(coverageTimerRef.current);
         coverageTimerRef.current = undefined;
       }
+      pendingAutopilotRefreshRef.current = false;
       if (localRefreshTimerRef.current !== undefined) {
         clearTimeout(localRefreshTimerRef.current);
         localRefreshTimerRef.current = undefined;
-      }
-      if (threadLifecycleRefreshTimerRef.current !== undefined) {
-        clearTimeout(threadLifecycleRefreshTimerRef.current);
-        threadLifecycleRefreshTimerRef.current = undefined;
       }
       unsubscribe();
     };
@@ -885,7 +933,7 @@ function FactoryWorkspace(props: {
     return () => {
       active = false;
     };
-  }, [api?.readFactoryWorkflowLibrary, autopilotRefreshNonce]);
+  }, [api?.readFactoryWorkflowLibrary, workflowLibraryRefreshNonce]);
 
   // Read local pre-PR threads across tracked projects (in-memory git state + SQLite workflow runs).
   useEffect(() => {
@@ -901,7 +949,7 @@ function FactoryWorkspace(props: {
     return () => {
       active = false;
     };
-  }, [api?.readFactoryLocalItems, autopilotRefreshNonce, localRefreshNonce, props.projects]);
+  }, [api?.readFactoryLocalItems, localRefreshNonce, props.projects]);
 
   const localItemsByProject = useMemo(() => {
     const map = new Map<string, FactoryLocalItem[]>();
@@ -1995,6 +2043,7 @@ function FactoryWorkspace(props: {
     setPinnedRailOrder(undefined);
     setRuntimeById({});
     setAutopilotRefreshNonce((n) => n + 1);
+    setWorkflowLibraryRefreshNonce((n) => n + 1);
     setLocalRefreshNonce((n) => n + 1);
     federationTodos.sharedTodos.refresh();
     if (coverageTimerRef.current !== undefined) {

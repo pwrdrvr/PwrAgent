@@ -29,13 +29,17 @@ function deps(options: {
   launchpadBackend?: string;
   tokenMiserEnabled?: boolean;
   overlayAgent?: { name: string; instructions: string; instructionsDelivery?: "workspace-file" };
-  prepareResult?: { status: "ready" | "needs_rotation" };
+  prepareResult?: { status: "ready" | "needs_rotation" | "skipped_busy" | "failed" };
+  prepareReject?: Error;
 } = {}) {
   const startThread = vi.fn(async (_params: Record<string, unknown>) => ({ backend: "codex", threadId: "sample-made" }));
   const renameThread = vi.fn(async () => ({}));
   const setThreadTokenMiser = vi.fn(async () => ({}));
   const setThreadAgent = vi.fn(async () => ({}));
-  const prepareVoiceManagerThread = vi.fn(async () => options.prepareResult ?? { status: "ready" as const });
+  const prepareVoiceManagerThread = vi.fn(async () => {
+    if (options.prepareReject) throw options.prepareReject;
+    return options.prepareResult ?? { status: "ready" as const };
+  });
   const setVoiceManagerThread = vi.fn();
   const listThreads = vi.fn(async () => options.threads ?? []);
   return {
@@ -209,5 +213,27 @@ describe("Voice manager thread", () => {
     expect(await openVoiceManagerThread(f.deps)).toEqual({ status: "ready", threadId: "sample-made", created: true });
     expect(f.startThread).toHaveBeenCalledOnce();
     expect(f.setVoiceManagerThread).toHaveBeenCalledWith({ backend: "codex", threadId: "sample-made" });
+  });
+
+  it("does not stamp overlay instructions as current when live refresh is skipped (busy) or fails", async () => {
+    const busy = deps({
+      remembered: { backend: "codex", threadId: "sample-busy" },
+      threads: [{ id: "sample-busy" }],
+      tokenMiserEnabled: false,
+      overlayAgent: { name: VOICE_MANAGER_AGENT_NAME, instructions: "Stale instructions", instructionsDelivery: "workspace-file" },
+      prepareResult: { status: "skipped_busy" },
+    });
+    expect(await openVoiceManagerThread(busy.deps)).toEqual({ status: "ready", threadId: "sample-busy", created: false });
+    expect(busy.setThreadAgent).not.toHaveBeenCalled();
+
+    const failed = deps({
+      remembered: { backend: "codex", threadId: "sample-failed" },
+      threads: [{ id: "sample-failed" }],
+      tokenMiserEnabled: false,
+      overlayAgent: { name: VOICE_MANAGER_AGENT_NAME, instructions: "Stale instructions", instructionsDelivery: "workspace-file" },
+      prepareReject: new Error("transient failure"),
+    });
+    expect(await openVoiceManagerThread(failed.deps)).toEqual({ status: "ready", threadId: "sample-failed", created: false });
+    expect(failed.setThreadAgent).not.toHaveBeenCalled();
   });
 });

@@ -2814,6 +2814,7 @@ export class DesktopBackendRegistry {
       get threadHandoffReservations() { return current().threadWorkspaceService.threadHandoffReservationRecords; },
       threadHasActiveCodexReviewTurn: (...args: Parameters<typeof this.threadHasActiveCodexReviewTurn>) => this.threadHasActiveCodexReviewTurn(...args),
       threadHasActiveTurn: (...args: Parameters<typeof this.threadHasActiveTurn>) => this.threadHasActiveTurn(...args),
+      threadSettleBusy: (params: { backend: AppServerBackendKind; threadId: string }) => current().threadSettleBusy(params),
       threadArchiveBusy: (params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined => current().threadArchiveBusy(params),
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
       threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
@@ -23225,120 +23226,165 @@ export class DesktopBackendRegistry {
     threadId: string;
     instructions: string;
     requiredTools: readonly string[];
-  }): Promise<{ status: "ready" | "needs_rotation" }> {
+  }): Promise<{ status: "ready" | "needs_rotation" | "skipped_busy" | "failed" }> {
     const identity = { backend: "codex" as const, threadId: params.threadId };
-    if (this.threadHasActiveTurn(params.threadId)) {
-      return { status: "ready" };
-    }
-    const overlay = await this.overlayStore.getThreadOverlayState(identity);
-    const currentDynamicTools = await this.buildCodexParentDynamicTools(
-      this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
-      {
-        eagerTools: VOICE_MANAGER_EAGER_TOOLS,
-        caller: identity,
-        tokenMiserOverride: overlay?.tokenMiserEnabled,
-      },
-    );
-    const liveCatalogNames = new Set(allCodexDynamicToolNames(currentDynamicTools));
-    const expectedRequired = params.requiredTools.filter((name) => liveCatalogNames.has(name));
-    const recordedCatalog = overlay?.codexCapabilityToolNames
-      ? new Set(overlay.codexCapabilityToolNames)
-      : undefined;
-    const missingRequiredTools = !overlay?.codexAgentToolsMcp
-      && expectedRequired.some((name) => !recordedCatalog?.has(name));
-    const instructionsChanged = overlay?.agent?.instructions !== params.instructions;
-
-    if (!missingRequiredTools && !instructionsChanged) {
-      return { status: "ready" };
-    }
-
-    return await this.withCodexThreadClient(params.threadId, async (client, mode) => {
-      const canRefreshDynamicTools = await this.supportsTokenMiserDynamicToolsResume(client)
-        && (typeof client.replaceThreadDeveloperInstructions === "function"
-          || typeof client.refreshThreadTools === "function");
-      if (missingRequiredTools && !canRefreshDynamicTools) {
-        return { status: "needs_rotation" as const };
+    return await this.serializeCodexAgentChange(params.threadId, async () => {
+      if (this.threadHasActiveTurn(params.threadId) || this.inFlightCodexAttachments.has(params.threadId)) {
+        return { status: "skipped_busy" as const };
       }
-      const canUpdateInstructions = typeof client.replaceThreadDeveloperInstructions === "function"
-        || typeof client.injectThreadItems === "function";
-      if (instructionsChanged && !canUpdateInstructions) {
-        return { status: "needs_rotation" as const };
-      }
+      const reservation = this.context.turnState.reserveStart(params.threadId, "voice");
+      try {
+        if (this.threadHasActiveTurn(params.threadId, "codex", true)) {
+          return { status: "skipped_busy" as const };
+        }
+        const overlay = await this.overlayStore.getThreadOverlayState(identity);
+        const currentDynamicTools = await this.buildCodexParentDynamicTools(
+          this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+          {
+            eagerTools: VOICE_MANAGER_EAGER_TOOLS,
+            caller: identity,
+            tokenMiserOverride: overlay?.tokenMiserEnabled,
+          },
+        );
+        const liveCatalogNames = new Set(allCodexDynamicToolNames(currentDynamicTools));
+        const expectedRequired = params.requiredTools.filter((name) => liveCatalogNames.has(name));
+        const recordedCatalog = overlay?.codexCapabilityToolNames
+          ? new Set(overlay.codexCapabilityToolNames)
+          : undefined;
+        const missingRequiredTools = !overlay?.codexAgentToolsMcp
+          && expectedRequired.some((name) => !recordedCatalog?.has(name));
+        const instructionsChanged = overlay?.agent?.instructions !== params.instructions;
+        const workspaceFileDelivered = overlay?.agent?.instructionsDelivery === "workspace-file";
 
-      const cwd = await this.resolveThreadEnvironmentCwd("codex", params.threadId, overlay);
-      const settings = await this.resolveModelSettings("codex", {
-        model: overlay?.model,
-        reasoningEffort: overlay?.reasoningEffort,
-        serviceTier: overlay?.serviceTier,
-        fastMode: overlay?.fastMode,
-      });
-      const modeSettings = executionModeSettings(mode);
-      const admission = {
-        threadId: params.threadId,
-        ...settings,
-        ...(cwd ? { cwd } : {}),
-        codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
-        approvalPolicy: modeSettings.approvalPolicy,
-        approvalsReviewer: modeSettings.approvalsReviewer,
-        sandbox: modeSettings.sandbox,
-        defaultModeRequestUserInput: this.resolveCodexDefaultModeRequestUserInputFn(),
-      };
+        if (!missingRequiredTools && !instructionsChanged) {
+          return { status: "ready" as const };
+        }
 
-      if (instructionsChanged && typeof client.replaceThreadDeveloperInstructions === "function") {
-        try {
-          await client.replaceThreadDeveloperInstructions({
-            ...admission,
-            ...(missingRequiredTools ? { dynamicTools: currentDynamicTools } : {}),
-            ...(overlay?.codexAgentToolsMcp ? {
-              config: await this.buildCodexAgentToolsMcpConfigForThread(
-                params.threadId,
-                this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
-              ),
-            } : {}),
-            developerInstructions: params.instructions,
-            updateMessage: buildCodexAgentInstructionUpdate(params.instructions),
+        const isActiveTurnRaceError = (error: unknown): boolean => {
+          if (this.threadHasActiveTurn(params.threadId, "codex", true)) return true;
+          const message = error instanceof Error ? error.message : String(error);
+          return /Wait for the current turn to finish/i.test(message);
+        };
+
+        return await this.withCodexThreadClient(params.threadId, async (client, mode) => {
+          const supportsDynamicToolsResume = await this.supportsTokenMiserDynamicToolsResume(client);
+          // Voice manager delivers instructions via workspace files (AGENTS.md etc.).
+          // Only use replaceThreadDeveloperInstructions (with empty developerInstructions)
+          // to clear a legacy non-workspace-file override without double-delivering instructions.
+          const useReplaceLegacyDeveloperInstructions = instructionsChanged
+            && !workspaceFileDelivered
+            && typeof client.replaceThreadDeveloperInstructions === "function";
+
+          if (missingRequiredTools) {
+            const hasToolRefreshPath = supportsDynamicToolsResume && (
+              useReplaceLegacyDeveloperInstructions
+              || typeof client.refreshThreadTools === "function"
+            );
+            if (!hasToolRefreshPath) {
+              return { status: "needs_rotation" as const };
+            }
+          }
+          if (instructionsChanged && !useReplaceLegacyDeveloperInstructions && typeof client.injectThreadItems !== "function") {
+            return { status: "needs_rotation" as const };
+          }
+
+          const cwd = await this.resolveThreadEnvironmentCwd("codex", params.threadId, overlay);
+          const settings = await this.resolveModelSettings("codex", {
+            model: overlay?.model,
+            reasoningEffort: overlay?.reasoningEffort,
+            serviceTier: overlay?.serviceTier,
+            fastMode: overlay?.fastMode,
           });
-        } catch (error) {
-          backendRegistryLog.warn("could not replace voice manager developer instructions; rotating thread", {
+          const modeSettings = executionModeSettings(mode);
+          const admission = {
             threadId: params.threadId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return { status: "needs_rotation" as const };
-        }
-        if (missingRequiredTools) {
-          await this.syncRefreshedCodexCapabilityToolNames(params.threadId, overlay, currentDynamicTools);
-        }
-        return { status: "ready" as const };
-      }
+            ...settings,
+            ...(cwd ? { cwd } : {}),
+            codexEnvironmentRuntime: overlay?.codexEnvironmentRuntime,
+            approvalPolicy: modeSettings.approvalPolicy,
+            approvalsReviewer: modeSettings.approvalsReviewer,
+            sandbox: modeSettings.sandbox,
+            defaultModeRequestUserInput: this.resolveCodexDefaultModeRequestUserInputFn(),
+          };
 
-      if (missingRequiredTools) {
-        await client.refreshThreadTools!({
-          ...admission,
-          dynamicTools: currentDynamicTools,
+          if (useReplaceLegacyDeveloperInstructions) {
+            try {
+              await client.replaceThreadDeveloperInstructions!({
+                ...admission,
+                ...(missingRequiredTools ? { dynamicTools: currentDynamicTools } : {}),
+                ...(overlay?.codexAgentToolsMcp ? {
+                  config: await this.buildCodexAgentToolsMcpConfigForThread(
+                    params.threadId,
+                    this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
+                  ),
+                } : {}),
+                // Clear any legacy provider-delivered override; AGENTS.md in the
+                // manager workspace is the single instruction delivery.
+                developerInstructions: "",
+                updateMessage: buildCodexAgentInstructionUpdate(params.instructions),
+              });
+            } catch (error) {
+              if (isActiveTurnRaceError(error)) {
+                return { status: "skipped_busy" as const };
+              }
+              backendRegistryLog.warn("could not clear legacy voice manager developer instructions; rotating thread", {
+                threadId: params.threadId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return { status: "needs_rotation" as const };
+            }
+            if (missingRequiredTools) {
+              await this.syncRefreshedCodexCapabilityToolNames(params.threadId, overlay, currentDynamicTools);
+            }
+            return { status: "ready" as const };
+          }
+
+          if (missingRequiredTools) {
+            try {
+              await client.refreshThreadTools!({
+                ...admission,
+                dynamicTools: currentDynamicTools,
+              });
+            } catch (error) {
+              if (isActiveTurnRaceError(error)) {
+                return { status: "skipped_busy" as const };
+              }
+              backendRegistryLog.warn("could not refresh voice manager dynamic tools; rotating thread", {
+                threadId: params.threadId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return { status: "needs_rotation" as const };
+            }
+            await this.syncRefreshedCodexCapabilityToolNames(params.threadId, overlay, currentDynamicTools);
+          }
+          if (instructionsChanged) {
+            try {
+              await client.injectThreadItems!({
+                threadId: params.threadId,
+                items: [
+                  {
+                    type: "message",
+                    role: "developer",
+                    content: [{ type: "input_text", text: buildCodexAgentInstructionUpdate(params.instructions) }],
+                  },
+                ],
+              });
+            } catch (error) {
+              if (isActiveTurnRaceError(error)) {
+                return { status: "skipped_busy" as const };
+              }
+              backendRegistryLog.warn("could not inject updated voice manager instructions; rotating thread", {
+                threadId: params.threadId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return { status: "needs_rotation" as const };
+            }
+          }
+          return { status: "ready" as const };
         });
-        await this.syncRefreshedCodexCapabilityToolNames(params.threadId, overlay, currentDynamicTools);
+      } finally {
+        this.context.turnState.releaseStart(params.threadId, reservation);
       }
-      if (instructionsChanged && typeof client.injectThreadItems === "function") {
-        try {
-          await client.injectThreadItems({
-            threadId: params.threadId,
-            items: [
-              {
-                type: "message",
-                role: "developer",
-                content: [{ type: "input_text", text: buildCodexAgentInstructionUpdate(params.instructions) }],
-              },
-            ],
-          });
-        } catch (error) {
-          backendRegistryLog.warn("could not inject updated voice manager instructions; rotating thread", {
-            threadId: params.threadId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return { status: "needs_rotation" as const };
-        }
-      }
-      return { status: "ready" as const };
     });
   }
 

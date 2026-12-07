@@ -105,7 +105,12 @@ export async function openVoiceManagerThread(
       await refreshManagerWorkspace(deps.workspaceDir);
       const prepared = await prepareRememberedManagerThread(registry, remembered.threadId);
       if (prepared !== "needs_rotation") {
-        await syncVoiceManagerOverlayAgent(overlayStore, remembered.threadId);
+        // Only stamp overlay instructions as current when live preparation confirmed
+        // the session applied (or already matched) them. Skipped-busy and failed
+        // refreshes leave the previous overlay intact so the next idle open retries.
+        if (prepared === "ready") {
+          await syncVoiceManagerOverlayAgent(overlayStore, remembered.threadId);
+        }
         await turnOffTokenMiser(remembered.threadId, deps);
         return { status: "ready", threadId: remembered.threadId, created: false };
       }
@@ -183,7 +188,7 @@ function codexSettingsFrom(defaults: NavigationLaunchpadDefaults) {
 async function prepareRememberedManagerThread(
   registry: NonNullable<VoiceManagerDeps["registry"]>,
   threadId: string,
-): Promise<"ready" | "needs_rotation"> {
+): Promise<"ready" | "needs_rotation" | "skipped_busy" | "failed"> {
   if (!registry.prepareVoiceManagerThread) return "ready";
   try {
     const result = await registry.prepareVoiceManagerThread({
@@ -197,7 +202,7 @@ async function prepareRememberedManagerThread(
       threadId,
       error: error instanceof Error ? error.message : String(error),
     });
-    return "ready";
+    return "failed";
   }
 }
 
