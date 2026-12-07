@@ -20,6 +20,7 @@ import {
 import type {
   AppServerBackendKind,
   ThreadCompactionRecord,
+  ThreadDisplayData,
   ThreadTokenMiserAccounting,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -88,7 +89,7 @@ type PricingPanelProps = {
    */
   ownerBackends?: BackendSummary[];
   thread?: PricingGateSource["thread"];
-  display?: ThreadPricingDisplay;
+  display?: ThreadDisplayData["pricingPage"];
   onLoadMore?: () => void;
   loading?: boolean;
   activeTurnId?: string;
@@ -221,6 +222,9 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
     desktopApi: props.desktopApi,
     thread: id !== undefined && source !== undefined ? { id, source, federation, updatedAt: snapshotVersion } : undefined,
   }), [props.desktopApi, id, source, federation, snapshotVersion]);
+  const nativeUsage = useThreadDisplayResource({
+    ...gateSource, resource: props.display?.nativeUsageDeferred ? "native-usage" : undefined,
+  });
 
   return (
     <section className="context-panel__section">
@@ -253,7 +257,7 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
                 <RailStatusChip tone="warning">Partial</RailStatusChip>
               ) : null}
             </div>
-            <NativeUsageRow micros={model.nativeUsageUsdMicros} />
+            <NativeUsageRow micros={nativeUsage.error ? undefined : nativeUsage.data?.pricing.nativeUsageUsdMicros ?? model.nativeUsageUsdMicros} />
             <div className="rail-summary-card__caption">
               {summary.pricedUsageLineCount.toLocaleString()} priced ·{" "}
               {summary.unpricedUsageLineCount.toLocaleString()} unpriced ·{" "}

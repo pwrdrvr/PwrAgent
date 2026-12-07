@@ -96,12 +96,35 @@ describe("DesktopBackendRegistry", () => {
       inputTokens: 100, uncachedInputTokens: 20, cachedInputTokens: 80, outputTokens: 10, reasoningOutputTokens: 5, totalTokens: 110,
       uncachedInputCostMicros: 40, cachedInputCostMicros: 8, outputCostMicros: 100, totalCostMicros: 148,
     });
-    const observed = await registry.readThread({ backend: "codex", threadId: "thread-1", display: { resource: "pricing" } });
-    expect(observed.display?.pricingPage?.fallbackEstimate).toBeUndefined();
-    expect(observed.display?.pricingPage?.summary?.totalCostMicros).toBe(148);
-    expect(observed.display?.pricingPage?.nativeUsageUsdMicros).toBe(5_000);
-    expect(observed.display?.pricingPage?.rows).toHaveLength(1);
+    lines.push({ ...lines[0]!, usageLineId: "second-turn", turnId: "turn-2" });
+    const read = async (cursor?: string) => (await registry.readThread({
+      backend: "codex", threadId: "thread-1", display: { resource: "pricing", limit: 1, cursor },
+    })).display!;
+    const observed = await read();
+    expect(observed.pricingPage?.fallbackEstimate).toBeUndefined();
+    expect(observed.pricingPage?.summary?.totalCostMicros).toBe(296);
+    expect(observed.nextCursor).toBeTruthy();
+    codexClient.readThreadPricingSnapshot.mockResolvedValue({ model: "gpt-6.1-sol", tokens, nativeUsageUsdMicros: 8_000 });
+    const changed = await read(observed.nextCursor);
+    expect(changed.revision).toBe(observed.revision);
+    expect(changed.pricingPage?.rows[0]?.line.usageLineId).not.toBe(observed.pricingPage?.rows[0]?.line.usageLineId);
+    codexClient.readThreadPricingSnapshot.mockRejectedValue(new Error("offline"));
+    expect((await read(observed.nextCursor)).revision).toBe(observed.revision);
+    expect(codexClient.readThreadPricingSnapshot).toHaveBeenCalledOnce();
     expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("propagates a failed provider-only pricing read and retries it on the next read", async () => {
+    const snapshot = vi.fn(async () => ({ nativeUsageUsdMicros: 5_000 }));
+    const registry = createDesktopBackendRegistry({
+      codexClient: Object.assign(new MockBackendClient({}), { readThreadPricingSnapshot: snapshot }),
+      overlayStore: createOverlayStoreMock(),
+    });
+    onTestFinished(() => registry.close());
+    const read = () => registry.readThread({ backend: "codex", threadId: "unobserved", display: { resource: "pricing" } });
+    snapshot.mockRejectedValueOnce(new Error("thread/read failed"));
+    await expect(read()).rejects.toThrow("thread/read failed");
+    expect((await read()).display?.pricingPage?.fallbackEstimate?.nativeUsageUsdMicros).toBe(5_000);
   });
 
   it("reads one thread-level native amount across restored SQLite history pages", async () => {
@@ -129,18 +152,29 @@ describe("DesktopBackendRegistry", () => {
     })).display!;
     const first = await read();
     expect(first.nextCursor).toBeTruthy();
+    expect(snapshot).not.toHaveBeenCalled();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    snapshot.mockImplementationOnce(async () => { await pending; return { nativeUsageUsdMicros: 5_000 }; });
+    const readNative = () => registry.readThread({ ...thread, display: { resource: "native-usage" } });
+    const native = readNative();
     const second = await read(first.nextCursor);
+    finish();
+    expect((await native).display?.pricing.nativeUsageUsdMicros).toBe(5_000);
     expect(second.nextCursor).toBeUndefined();
     for (const page of [first, second]) {
       expect(page.pricingPage).toMatchObject({
-        nativeUsageUsdMicros: 5_000, totalRows: 2, summary: { totalCostMicros: 296 },
+        nativeUsageDeferred: true, totalRows: 2, summary: { totalCostMicros: 296 },
       });
       expect(page.pricingPage?.rows).toHaveLength(1);
     }
+    expect(snapshot).toHaveBeenCalledOnce();
     snapshot.mockRejectedValueOnce(new Error("offline"));
+    await expect(readNative()).rejects.toThrow("offline");
     const offline = await read();
     expect(offline.pricingPage?.nativeUsageUsdMicros).toBeUndefined();
     expect(offline.pricingPage?.summary?.totalCostMicros).toBe(296);
+    expect(snapshot).toHaveBeenCalledTimes(2);
     expect(fullRead).not.toHaveBeenCalled();
   });
 

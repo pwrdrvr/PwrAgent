@@ -574,7 +574,6 @@ export function estimateCodexCreditsForLine(line: PricingUsageLine):
 }
 
 export type PricingHistoryPage = {
-  nativeUsageUsdMicros?: number;
   revision: string;
   savings?: { summary?: TokenMiserSavingsSummary };
   cards?: ThreadSubAgentSummary[];
@@ -693,7 +692,7 @@ export function buildThreadPricingDisplay(params: {
   const offset = page ? 0 : params.offset ?? 0;
   // Earlier rows still claim their compactions when reading a later page.
   for (const line of pageLines.slice(0, offset)) selectRowCompactions(compactionsByRow, line, claimedCompactionTurns);
-  const nativeUsageUsdMicros = page?.nativeUsageUsdMicros ?? params.pricing?.snapshot?.nativeUsageUsdMicros;
+  const nativeUsageUsdMicros = params.pricing?.snapshot?.nativeUsageUsdMicros;
   return {
     summary,
     ...(nativeUsageUsdMicros !== undefined ? { nativeUsageUsdMicros } : {}),

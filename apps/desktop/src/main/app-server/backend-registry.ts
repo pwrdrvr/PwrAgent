@@ -9490,6 +9490,11 @@ export class DesktopBackendRegistry {
     return response;
   }
 
+  private readCodexPricingSnapshot(threadId: string) {
+    return this.withCodexThreadClient(threadId, async (client) =>
+      await client.readThreadPricingSnapshot?.(threadId), undefined, false);
+  }
+
   private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
     if (!request.display) return await this.readThreadData(request);
     const backend = request.backend ?? "codex";
@@ -9577,6 +9582,15 @@ export class DesktopBackendRegistry {
         },
       };
     }
+    if (request.display.resource === "native-usage") {
+      this.assertNotBootstrap("readThread");
+      if (backend !== "codex") throw new Error("Native usage is available only for Codex threads.");
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId);
+      return projectThreadDisplay({
+        backend, threadId: request.threadId, fetchedAt: Date.now(),
+        replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      }, request, { nativeUsageUsdMicros: snapshot?.nativeUsageUsdMicros });
+    }
     if (request.display.resource === "accounting") {
       this.assertNotBootstrap("readThread");
       const thread = { backend, threadId: request.threadId };
@@ -9620,14 +9634,6 @@ export class DesktopBackendRegistry {
           overlay: pricingOverlay, gateSelection: request.display.pricingGateGroup, deferGates: request.display.deferPricingGates,
         })
       : undefined;
-    const snapshot = backend === "codex" && resource === "pricing" && !request.display.pricingGateGroup
-      ? await this.withCodexThreadClient(request.threadId, async (client) =>
-          await client.readThreadPricingSnapshot?.(request.threadId), undefined, false).catch((error: unknown) => {
-          // A disconnected provider must not hide the owner's recorded pricing.
-          backendRegistryLog.debug("Codex pricing snapshot unavailable", { threadId: request.threadId, error: String(error) });
-          return undefined;
-        })
-      : undefined;
     if (pricingHistoryPage && (backend !== "codex" || pricingHistoryPage.summary)) {
       const thread = { backend, threadId: request.threadId };
       const accounting = backend === "codex" && this.tokenMiserStore && !pricingHistoryPage.savings ? await this.overlayStore.readThreadToolAccounting(thread) : undefined;
@@ -9636,22 +9642,21 @@ export class DesktopBackendRegistry {
         ...thread, fetchedAt: Date.now(), toolAccounting,
         replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
       }, request, {
-        ...overlay, pricingHistoryPage: { ...pricingHistoryPage, nativeUsageUsdMicros: snapshot?.nativeUsageUsdMicros },
-        tokenMiserGateTotals: pricingHistoryPage.tokenMiserGateTotals,
+        ...overlay, pricingHistoryPage, tokenMiserGateTotals: pricingHistoryPage.tokenMiserGateTotals,
         activeTurnId: this.getActiveTurnForThread(thread)?.turnId,
       });
     }
     const pricing = await this.threadUsageLedger.readThreadPricingWithLiveTokenMiser({ backend, threadId: request.threadId });
-    if (snapshot) {
-      if (pricing.summaries.length === 0 && !pricing.lines.some((line) => line.status !== "superseded")) {
+    if (backend === "codex" && resource === "pricing" && !request.display.pricingGateGroup
+      && pricing.summaries.length === 0 && !pricing.lines.some((line) => line.status !== "superseded")) {
+      const snapshot = await this.readCodexPricingSnapshot(request.threadId);
+      if (snapshot) {
         const modelLabel = this.codexBackendSummary?.launchpadOptions?.models?.find((model) => model.id === snapshot.model)?.label;
         const localModel = Boolean(snapshot.model && this.resolveCodexLocalModelIdsFn().includes(snapshot.model));
         pricing.snapshot = withCodexProviderSnapshotRates(
           { ...snapshot, ...(modelLabel ? { modelLabel } : {}), localModel },
           this.resolveCodexModelProvidersFn(),
         );
-      } else if (snapshot.nativeUsageUsdMicros !== undefined) {
-        pricing.snapshot = { nativeUsageUsdMicros: snapshot.nativeUsageUsdMicros };
       }
     }
     const stored = await this.overlayStore.readThreadToolAccounting({

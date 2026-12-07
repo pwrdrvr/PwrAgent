@@ -58,6 +58,34 @@ it("shows the provider's exact native amount beside the independent credit estim
   expect(view.queryByText("Provider-reported native usage")).not.toBeInTheDocument();
 });
 
+it("renders recorded rows while native usage is pending and shares the amount across pages", async () => {
+  const { pricing } = buildTokenMiserPricingFixture();
+  const page = (limit: number) => ({ ...spend.buildThreadPricingDisplay({ pricing, limit }), nativeUsageDeferred: true as const });
+  const thread = { id: "recorded", source: "codex" as const };
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const readThread = vi.fn<NonNullable<DesktopApi["readThread"]>>(async () => {
+    await pending;
+    return {
+      backend: "codex", threadId: thread.id, fetchedAt: 1,
+      replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      display: { pricing: { ...spend.buildThreadPricingDisplay({}), nativeUsageUsdMicros: 0 }, revision: "native-zero" },
+    };
+  });
+  const desktopApi = { readThread };
+  const view = render(<PricingPanel desktopApi={desktopApi} thread={thread} display={page(1)} />);
+  await waitFor(() => expect(readThread).toHaveBeenCalledTimes(1));
+  expect(readThread.mock.calls[0]![0]).toMatchObject({ threadId: thread.id, display: { resource: "native-usage" } });
+  expect(view.container.querySelector(".pricing-usage-row")).toBeInTheDocument();
+  expect(view.queryByText("Provider-reported native usage")).not.toBeInTheDocument();
+  view.rerender(<PricingPanel desktopApi={desktopApi} thread={thread} display={page(2)} />);
+  await act(async () => { finish(); });
+  expect(view.container.querySelector(".pricing-summary-card")).toHaveTextContent("Provider-reported native usage$0.00");
+  view.rerender(<PricingPanel desktopApi={desktopApi} thread={thread} display={page(3)} />);
+  expect(readThread).toHaveBeenCalledTimes(1);
+  expect(view.container.querySelector(".pricing-summary-card")).toHaveTextContent("Provider-reported native usage$0.00");
+});
+
 it("shows unavailable historical totals without inventing a price", () => {
   const view = render(<PricingPanel pricing={{ lines: [], summaries: [], snapshot: { model: "gpt-6.1-sol", modelLabel: "GPT-6.1 Sol" } }} />);
   const card = view.container.querySelector(".pricing-snapshot-card")!;
