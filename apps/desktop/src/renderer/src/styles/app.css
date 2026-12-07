@@ -35783,8 +35783,10 @@ a.transcript-message__messaging-origin:focus-visible {
   cursor: default;
 }
 
-.transcript-rewind-button.is-disabled:hover,
-.transcript-rewind-button.is-disabled:focus-visible {
+/* An open confirmation keeps its accent frame: a turn that starts while it
+   is open disables the button but leaves the dialog it belongs to. */
+.transcript-rewind-button.is-disabled:not([aria-expanded="true"]):hover,
+.transcript-rewind-button.is-disabled:not([aria-expanded="true"]):focus-visible {
   border-color: var(--border-strong);
   color: var(--text-muted);
   background: transparent;

@@ -1916,8 +1916,9 @@ for (const useWindow of [false, true]) {
     const unchangedWithoutNext = async (button: Locator, state: string) => {
       await settled(button);
       const box = (await button.boundingBox())!;
-      // 4px past the button: the reach of its 2px focus ring at 2px offset.
-      const clip = { x: box.x - 4, y: box.y - 4, width: box.width + 8, height: box.height + 8 };
+      // The button's own box, where its frame and (inset) focus ring draw;
+      // past it, the next entry's own top edge is fair game.
+      const clip = { x: box.x, y: box.y, width: box.width, height: box.height };
       const shown = await page.screenshot({ clip, animations: "disabled" });
       await next.evaluate((element) => { element.style.visibility = "hidden"; });
       const hidden = await page.screenshot({ clip, animations: "disabled" });
@@ -1939,8 +1940,50 @@ for (const useWindow of [false, true]) {
     await copy.focus();
     await expect(copy).toHaveAttribute("data-focus-origin", "keyboard");
     await unchangedWithoutNext(copy, "focused Copy");
+    // The ring itself stays above the next entry, which paints over it.
+    const ringReach = await copy.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
+    });
+    const copyBox = (await copy.boundingBox())!;
+    const nextTop = (await next.boundingBox())!.y;
+    expect(copyBox.y + copyBox.height + ringReach, "the focus ring ends above the next entry").toBeLessThanOrEqual(nextTop + 0.5);
   });
 }
+
+// The same reach from an open activity row's pinned header, the other
+// sticky surface that can follow your prompt directly.
+test("an open activity under your prompt does not paint over your row's Copy", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "ask", role: "user", text: "Check the build", createdAt: 1_000 },
+      {
+        type: "activity",
+        id: "build",
+        summary: "Ran the build",
+        status: "completed",
+        details: [{ kind: "command", id: "build-command", label: "pnpm build" }],
+      },
+    ], { height: 560, rewind: { messageIds: ["ask"] } });
+  });
+  const activity = page.locator('[data-entry-id="build"] .transcript-activity').first();
+  await activity.locator(".transcript-activity__toggle").first().click();
+  await expect(activity).toHaveAttribute("data-expanded", "true");
+  const bubble = page.locator('[data-entry-id="ask"] article.transcript-message--user');
+  const copy = bubble.locator(":scope > .transcript-message__controls").getByRole("button", { name: "Copy message" });
+  const activityBox = (await activity.boundingBox())!;
+  await bubble.hover();
+  await copy.hover();
+  await settled(copy);
+  const box = (await copy.boundingBox())!;
+  expect(activityBox.y - (box.y + box.height), "the activity starts right under the row").toBeLessThan(4);
+  const clip = { x: box.x, y: box.y, width: box.width, height: box.height };
+  const shown = await page.screenshot({ clip, animations: "disabled" });
+  await activity.evaluate((element) => { element.style.visibility = "hidden"; });
+  const hidden = await page.screenshot({ clip, animations: "disabled" });
+  expect(await largestPixelDifference(page, shown, hidden), "the activity paints over Copy").toBeLessThanOrEqual(4);
+});
 
 // Rewind waits for the running turn. It stays a ghost beside Copy at rest,
 // and the pointer still finds it, so its reason (the title) has somewhere to
