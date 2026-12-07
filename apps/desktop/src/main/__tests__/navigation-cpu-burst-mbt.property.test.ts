@@ -1097,7 +1097,10 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
         source: viewerSource,
         prepare: async () => {
           await prepareGate.promise;
-          return (idx) => idx;
+          return (idx) => ({ ...idx, threads: [...idx.threads, {
+            ...idx.threads[0]!, id: "mount", inbox: { inInbox: true },
+            federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer-1" }), instanceLabel: "Peer" },
+          }] });
         },
       }, "vp:1");
       prepareGate.resolve();
@@ -1121,15 +1124,13 @@ describe("main-process CPU burst MBT and scaling oracles", () => {
       expect(notifications).toHaveLength(1);
       expect(notifications[0]?.options?.localOnly).toBe(false);
 
-      // 3. When NO federated reader was served stale and an unannounced recheck finds
-      // identical state (no-op), reconciliation stays localOnly: true.
+      // 3. An unannounced recheck with identical state has no publication.
       notifications.length = 0;
       version++;
       await live.read();
       await new Promise<void>((resolve) => setImmediate(resolve));
       await settleMicrotasks(40);
-      expect(notifications).toHaveLength(1);
-      expect(notifications[0]?.options?.localOnly).toBe(true);
+      expect(notifications).toHaveLength(0);
 
       // 4. When an unannounced gap discovers a real owner change after a scoped
       // incomplete-coverage fallback, unannouncedGap is preserved and notifies localOnly: false.

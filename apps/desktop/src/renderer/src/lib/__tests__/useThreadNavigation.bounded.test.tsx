@@ -1548,3 +1548,32 @@ async (scenario) => {
     expect(result.current.threads.some(({ id }) => id === selected.id)).toBe(false);
   } finally { unmount(); }
 });
+
+it("shows healthy provider updates while retaining unproven rows and reporting degraded coverage", async () => {
+  const f = fixture();
+  const read = f.read.getMockImplementation()!;
+  const retained = { ...row("retained"), source: "claude" as const, ref: { backend: "claude" as const, threadId: "retained" } };
+  let phase: "complete" | "degraded" | "recovered" = "complete";
+  f.read.mockImplementation(async (request) => {
+    const page = await read(request);
+    const healthy = { ...row("healthy"), title: phase === "complete" ? "Before" : "Renamed" };
+    const threads = phase === "complete" ? [healthy, retained] : [healthy, row("new")];
+    const listing = request.query.kind === "lens" && request.query.roots !== "pinned";
+    return { ...page, complete: true, nextCursor: undefined,
+      coverage: phase === "degraded" ? { state: "degraded", failedProviders: 1 } : { state: "complete" },
+      entries: listing ? threads.map((row) => ({ row, placement: { kind: "root" }, orderKey: row.id })) : [] };
+  });
+  const { result, unmount } = renderHook(() => useThreadNavigation(f.api));
+  const rows = () => result.current.threads.map(({ id, title }) => [id, title]).sort();
+  try {
+    await waitFor(() => expect(rows()).toEqual([["healthy", "Before"], ["retained", "retained"]]));
+    phase = "degraded";
+    await act(async () => { await result.current.refresh(); });
+    expect(rows()).toEqual([["healthy", "Renamed"], ["new", "new"], ["retained", "retained"]]);
+    expect(result.current.providerRefresh).toEqual({ state: "degraded", failedProviders: 1 });
+    phase = "recovered";
+    await act(async () => { await result.current.refresh(); });
+    expect(rows()).toEqual([["healthy", "Renamed"], ["new", "new"]]);
+    expect(result.current.providerRefresh?.state).toBe("ready");
+  } finally { unmount(); }
+});

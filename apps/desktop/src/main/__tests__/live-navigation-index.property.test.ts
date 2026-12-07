@@ -1342,3 +1342,93 @@ it("keeps a late viewer preparation from reviving a mount removed during its rea
     expect((await pending).threads.map(({ id }) => id)).toEqual(["a", "b", "c", "d"]);
   } finally { gate.resolve(); f.close(); }
 });
+
+it("keeps owner pages ordered when a peer renames a mounted thread after its snooze wakes", async () => {
+  const f = fixture();
+  const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+  try {
+    const owner = await f.live.read();
+    const ref = buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer" });
+    let pin: NavigationThreadSummary = { ...owner.threads[0]!, id: "mount", snoozedUntil: 10_010,
+      federation: { ref, instanceLabel: "Peer" } };
+    const viewer = { source: {}, appendsPins: true as const,
+      prepare: async () => (index: typeof owner) => appendViewerNavigationPins(index, [pin]) };
+    const store = new NavigationQueryStore();
+    const read = async () => store.readPage({ incremental: true, scopeKey: "viewer",
+      request: { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+        query: { kind: "exact", identities: [{ backend: "codex", threadId: pin.id, ownerInstanceId: "peer" }] } },
+      loadIndex: () => f.live.viewer(owner, viewer, "1"),
+    });
+    const sleeping = await read();
+    now.mockReturnValue(10_010);
+    const awake = await read();
+    expect(awake.observation!).toBeGreaterThan(sleeping.observation!);
+    pin = { ...pin, title: "Renamed on peer" };
+    f.emit({ method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } });
+    const renamed = await read();
+    expect(renamed.entries[0]?.row.title).toBe(pin.title);
+    expect(renamed.observation!).toBeGreaterThan(awake.observation!);
+  } finally { now.mockRestore(); f.close(); }
+});
+
+const mountedWakeSteps = ["wake", "wake-with-local-rename", "local-rename", "peer-rename", "peer-reconnect"] as const;
+
+async function replayMountedWake(steps: readonly typeof mountedWakeSteps[number][]) {
+  const f = fixture();
+  let time = 10_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => time);
+  const join = f.join.getMockImplementation()!;
+  f.join.mockImplementationOnce(async (...args) => ({ ...await join(...args), evaluatedAt: time }));
+  try {
+    const owner = await f.live.read();
+    const ref = buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer" });
+    const deadline = 10_010;
+    let pin: NavigationThreadSummary = { ...owner.threads[0]!, id: "mount", snoozedUntil: deadline, inbox: { inInbox: true },
+      federation: { ref, instanceLabel: "Peer" } };
+    const viewer = { source: {}, appendsPins: true as const,
+      prepare: async () => (index: typeof owner) => appendViewerNavigationPins(index, [pin]) };
+    const store = new NavigationQueryStore();
+    const read = (snapshot: typeof owner) => store.readPage({ incremental: true, scopeKey: "viewer",
+      request: { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+        query: { kind: "exact", identities: [{ backend: "codex", threadId: pin.id, ownerInstanceId: "peer" }] } },
+      loadIndex: () => f.live.viewer(snapshot, viewer, "1") });
+    let observation = (await read(owner)).observation!;
+    for (const [i, step] of steps.entries()) {
+      if (step === "wake" || step === "wake-with-local-rename") time = deadline;
+      if (step === "local-rename" || step === "wake-with-local-rename") {
+        f.emit({ method: "thread/name/updated", params: { threadId: "a", threadName: `Local ${i}` } });
+      }
+      if (step === "peer-rename") {
+        pin = { ...pin, title: `Peer ${i}` };
+        f.emit({ method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } });
+      }
+      const snapshot = await settledOwner(f.live);
+      if (step === "peer-reconnect") {
+        const previousTitle = pin.title;
+        pin = { ...pin, title: `Reconnected ${i}` };
+        const complete = f.completion();
+        f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: String(i) } });
+        const retained = await read(snapshot);
+        expect(retained.entries[0]?.row.title).toBe(previousTitle);
+        expect(retained.counts.unread).toBe(Number(time >= deadline));
+        await complete;
+      }
+      const page = await read(snapshot);
+      expect({ step, unread: page.counts.unread, title: page.entries[0]?.row.title })
+        .toEqual({ step, unread: Number(time >= deadline), title: pin.title });
+      expect(page.observation!).toBeGreaterThanOrEqual(observation);
+      observation = page.observation!;
+    }
+  } finally { clock.mockRestore(); f.close(); }
+}
+
+it("does not put an awake mount back to sleep when a local row is patched", () =>
+  replayMountedWake(["local-rename", "wake", "local-rename"]));
+
+it("keeps a mounted wake visible through a stale-served peer reconnect", () =>
+  replayMountedWake(["wake", "peer-reconnect"]));
+
+it("keeps mounted wake visibility through interleaved local and peer publications", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...mountedWakeSteps), { minLength: 5, maxLength: 16 }),
+    replayMountedWake), { numRuns: 5 });
+});

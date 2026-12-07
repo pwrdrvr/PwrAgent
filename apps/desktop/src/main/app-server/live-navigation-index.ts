@@ -32,6 +32,7 @@ type ViewerState = {
   serveStale: boolean;
   prepare?: Promise<void>;
   apply?: ApplyViewer;
+  observation?: number;
   page?: { owner: NavigationQueryIndex; index: NavigationQueryIndex };
 };
 
@@ -402,11 +403,12 @@ export class LiveNavigationIndex {
     } else this.refreshRows(keys);
   }
 
-  private hasExpiredSnoozeIn(index: NavigationQueryIndex | undefined, now: number): boolean {
+  private hasExpiredSnoozeIn(index: NavigationQueryIndex | undefined, now: number, start = 0): boolean {
     if (!index) return false;
     const evaluatedAt = index.evaluatedAt ?? 0;
-    for (const row of index.threads) {
-      if (row.snoozedUntil !== undefined && row.snoozedUntil > evaluatedAt && row.snoozedUntil <= now) {
+    for (let position = start; position < index.threads.length; position++) {
+      const until = index.threads[position]!.snoozedUntil;
+      if (until !== undefined && until > evaluatedAt && until <= now) {
         return true;
       }
     }
@@ -515,7 +517,7 @@ export class LiveNavigationIndex {
       const externalChange = state && state.version.split(":", 1)[0] !== version.split(":", 1)[0];
       const previous = state;
       const serveStale = Boolean(state?.apply && ((state.epoch !== epoch && epoch === this.viewerGapEpoch) || externalChange));
-      state = { epoch, version, serveStale, apply: state?.apply, page: state?.page };
+      state = { epoch, version, serveStale, apply: state?.apply, observation: state?.observation, page: state?.page };
       this.viewers.clear();
       this.viewers.set(viewer.source, state);
       const observation = state;
@@ -531,7 +533,7 @@ export class LiveNavigationIndex {
             observation.page = former;
             return;
           }
-          const index = createNavigationQuerySnapshot(applied, undefined, currentOwner);
+          const index = this.projectViewerSnapshot(currentOwner, applied, observation, former?.index);
           observation.page = { owner: currentOwner, index };
           if (this.source.retentionChanged) {
             this.viewerBytes = index === currentOwner ? 0 : this.charge(index);
@@ -553,17 +555,20 @@ export class LiveNavigationIndex {
     if (!state.serveStale) await state.prepare;
     const current = this.viewers.get(viewer.source);
     if (current && current !== state) return this.viewer(this.snapshot ?? owner, viewer, current.version);
+    const published = this.snapshot;
+    if (published && (published.observedAt ?? 0) > (owner.observedAt ?? 0)) owner = published;
     const now = Date.now();
     if (state.page?.owner === owner) {
       if (!this.hasExpiredSnoozeIn(state.page.index, now)) return state.page.index;
       // A mounted remote thread woke without changing the local owner index:
       // advance `evaluatedAt` on the cached viewer snapshot (zero DB writes).
       const priorViewer = state.page.index;
+      state.observation = nextNavigationObservation();
       const wokenViewer = replaceNavigationQueryRows(
         priorViewer,
         new Map(),
         priorViewer.inputRequestThreadKeys ?? new Set(),
-        nextNavigationObservation(),
+        state.observation,
         new Map(),
         now,
         priorViewer.openQuestionThreadKeys,
@@ -592,16 +597,14 @@ export class LiveNavigationIndex {
         return [pos, { latestUpdatedAt: local.latestUpdatedAt,
           needsAttentionCount: mounted.needsAttentionCount + local.needsAttentionCount - page.owner.directories[pos]!.needsAttentionCount }] as const;
       }));
-      const nextEvaluatedAt = this.hasExpiredSnoozeIn(page.index, now)
-        ? Math.max(now, owner.evaluatedAt ?? 0)
-        : owner.evaluatedAt;
+      state.observation = nextNavigationObservation();
       index = replaceNavigationQueryRows(
         page.index,
         rows,
         owner.inputRequestThreadKeys ?? new Set(),
-        owner.observedAt!,
+        state.observation,
         counts,
-        nextEvaluatedAt,
+        this.viewerEvaluatedAt(owner, page.index, page.index, now, owner.threads.length),
         owner.openQuestionThreadKeys,
         {
           approvalRequestThreadKeys: owner.approvalRequestThreadKeys,
@@ -609,14 +612,7 @@ export class LiveNavigationIndex {
         },
       );
     } else {
-      const applied = state.apply!(owner);
-      index = createNavigationQuerySnapshot(
-        applied.evaluatedAt === undefined || this.hasExpiredSnoozeIn(applied, now)
-          ? { ...applied, evaluatedAt: Math.max(now, applied.evaluatedAt ?? 0) }
-          : applied,
-        undefined,
-        owner,
-      );
+      index = this.projectViewerSnapshot(owner, state.apply!(owner), state, page?.index);
     }
     state.page = { owner, index };
     if (page && page.index !== index && page.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(page.index, 0);
@@ -626,6 +622,24 @@ export class LiveNavigationIndex {
       this.reportRetention();
     }
     return index;
+  }
+
+  private viewerEvaluatedAt(next: NavigationQueryIndex, previous: NavigationQueryIndex | undefined,
+    mounts: NavigationQueryIndex, now: number, mountStart = 0): number {
+    // Once a viewer has evaluated a peer's wake, a local row patch can
+    // advance its publication without advancing the local evaluation time.
+    const evaluatedAt = Math.max(next.evaluatedAt ?? now, previous?.evaluatedAt ?? 0);
+    return evaluatedAt < now && this.hasExpiredSnoozeIn(mounts, now, mountStart) ? now : evaluatedAt;
+  }
+
+  private projectViewerSnapshot(owner: NavigationQueryIndex, applied: NavigationQueryIndex, state: ViewerState,
+    previous?: NavigationQueryIndex): NavigationQueryIndex {
+    if (applied === owner && (state.observation ?? 0) <= (owner.observedAt ?? 0)) return owner;
+    // A mounted wake, pin publication, or unmount can advance the viewer
+    // independently of the native owner's next observation.
+    state.observation = nextNavigationObservation();
+    const evaluatedAt = this.viewerEvaluatedAt(applied, previous, applied, Date.now());
+    return createNavigationQuerySnapshot({ ...applied, observedAt: state.observation, evaluatedAt }, undefined, owner);
   }
 
   private start(): Promise<void> {

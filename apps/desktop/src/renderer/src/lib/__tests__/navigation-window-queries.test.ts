@@ -349,6 +349,52 @@ function directoryRows(start: number, end: number) {
     pinnedRootCount: 0, unpinnedRootCount: 0, launchpadPresent: false,
   }));
 }
+
+it("does not turn retained degraded membership into extra pagination demand", async () => {
+  const unavailable = 1_000;
+  let observation = 1;
+  let degraded = false;
+  const reads = vi.fn(async (sent: NavigationQueryRequest) => {
+    const revision = String(observation);
+    const incoming = await owner(revision, degraded ? 80 : 10)(sent);
+    return { ...incoming, observation, ...(degraded ? {
+      coverage: { state: "degraded" as const },
+      directories: incoming.directories?.map((row) => ({ ...row, key: String(Number(row.key) + unavailable) })),
+    } : {}) };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: reads });
+  const committed = () => queries.getSnapshot().resources.get("lens")?.state.page?.directories?.map((row) => row.key);
+  const initial = directoryRows(0, 10).map((row) => row.key);
+  const healthy = directoryRows(unavailable, unavailable + 10).map((row) => row.key);
+  const frames: (string[] | undefined)[] = [];
+  const unsubscribe = queries.subscribe(() => frames.push(committed()));
+  try {
+    queries.setDemand(new Map([["lens", request()]]));
+    await queries.refresh();
+    expect(committed()).toEqual(initial);
+    const depths: (number | undefined)[] = [];
+    const continuationReads: number[] = [];
+    degraded = true;
+    for (let refresh = 0; refresh < 4; refresh++) {
+      observation++;
+      reads.mockClear();
+      await queries.refresh();
+      depths.push(committed()?.length);
+      continuationReads.push(reads.mock.calls.filter(([sent]) => sent.cursor).length);
+    }
+    if (process.env.NAVIGATION_OPERATION_REPORT) console.info("degraded refresh work", { depths, continuationReads });
+    expect(depths).toEqual([20, 20, 20, 20]);
+    expect(continuationReads).toEqual([0, 0, 0, 0]);
+    expect(frames.filter(Boolean).every((frame) => frame?.length === 10 || frame?.length === 20)).toBe(true);
+    expect(committed()).toEqual([...initial, ...healthy]);
+    await queries.loadMore("lens");
+    expect(committed()).toHaveLength(90);
+    degraded = false;
+    observation++;
+    await queries.refresh();
+    expect(committed()).toEqual(initial);
+  } finally { unsubscribe(); queries.dispose(); }
+});
 /** An owner serves the rows a request asks for, from its cursor's offset. */
 function owner(revision: string, total: number, expiredCursor?: string) {
   return async (request: NavigationQueryRequest): Promise<NavigationQueryPage> => {

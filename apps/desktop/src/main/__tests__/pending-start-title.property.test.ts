@@ -79,14 +79,6 @@ describe("started thread titles", () => {
     const project = (rows: AppServerThreadSummary[]): NavigationThreadSummary[] =>
       rows.map((row) => ({ ...row, inbox: { inInbox: false } }));
     const failures: unknown[] = [];
-    let publication = Promise.withResolvers<void>();
-    const signalPublication = () => {
-      // The index notifies readers before it clears the pending reconciliation.
-      setImmediate(() => {
-        publication.resolve();
-        publication = Promise.withResolvers<void>();
-      });
-    };
     const live = new LiveNavigationIndex({
       backend: "codex", version: () => "0:0", changedKeys: () => undefined,
       sqlite: async (rows) => rows,
@@ -99,10 +91,7 @@ describe("started thread titles", () => {
       refresh: (backend, threadId, activity, workers) => registry.refreshNavigationThread({ backend, threadId }, activity, workers),
       projectRows: async (rows) => project(rows),
       directories: async (threads) => ({ directories: buildDirectorySummaries({ threads }) }),
-      inputKeys: () => new Set(), notify: signalPublication, failed: (error) => {
-        failures.push(error);
-        signalPublication();
-      },
+      inputKeys: () => new Set(), notify: () => {}, failed: (error) => { failures.push(error); },
     });
     const stop = registry.onEvent((event) => live.event(event));
     let expected = "Untitled thread";
@@ -110,11 +99,11 @@ describe("started thread titles", () => {
     let named = false;
     const settle = async () => {
       for (let attempt = 0; attempt < 50; attempt++) {
-        const published = publication.promise;
         const index = await live.read();
         expect(failures).toEqual([]);
         if (live.isCurrent(index)) return index;
-        await published;
+        // Revalidating unchanged membership settles without publishing.
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
       throw new Error("navigation index did not settle");
     };
@@ -249,6 +238,12 @@ describe("started thread titles", () => {
     false, [{ kind: "catchUp" }, { kind: "catchUp" },
       { kind: "nav", method: "navigation/providerThreads/refreshed" },
       { kind: "nativeFails", on: false }, { kind: "echo" }],
+  ]));
+
+  it("settles a duplicate listing without waiting for another navigation notice", () => replay([
+    false, [{ kind: "materialize" }, { kind: "rename", n: 1 }, { kind: "read" },
+      { kind: "nav", method: "navigation/providerThreads/refreshed" }, { kind: "read" },
+      { kind: "nav", method: "navigation/providerThreads/refreshed" }, { kind: "read" }],
   ]));
 
   it("every settled read shows the owner's latest name for a started thread", async () => {

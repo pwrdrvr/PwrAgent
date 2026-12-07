@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
   buildFederatedThreadRef,
   type FederationRemoteTarget,
@@ -2390,10 +2391,11 @@ it("does not certify sparse membership when a requested mount is absent from the
   let observed = [root, child];
   const fetchPinnedSnapshot = vi.fn(async () => snapshotOf(observed));
   const onPeerInterestChanged = vi.fn();
+  const fetchArchivedThreads = vi.fn(noArchivedThreads);
   const cache = new RemoteThreadSummaryCache({
     peers: () => [{ ...peer("peer-a"), capabilities: ["thread_navigation", "navigation_group_invalidations"] }],
     fetchSnapshot: vi.fn(), fetchPinnedSnapshot, onPeerInterestChanged,
-    fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+    fetchArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
   });
   try {
     cache.readPinnedThreads([pin({ instanceId: "peer-a", threadId: root.id })]);
@@ -2403,6 +2405,15 @@ it("does not certify sparse membership when a requested mount is absent from the
     await settle();
     expect(onPeerInterestChanged).toHaveBeenLastCalledWith([{ instanceId: "peer-a", threadSelection: { kind: "all" } }]);
     fetchPinnedSnapshot.mockClear();
+    fetchArchivedThreads.mockClear();
+    for (let i = 0; i < 12; i++) {
+      cache.invalidate("peer-a", { backend: "codex", notification: {
+        method: "navigation/invalidated", params: { sourceMethod: "thread/backgroundTasks/updated", threadId: `unrelated-${i}` },
+      } });
+      await settle();
+    }
+    expect(fetchPinnedSnapshot).not.toHaveBeenCalled();
+    expect(fetchArchivedThreads).not.toHaveBeenCalled();
     observed = [root, { ...child, title: "Renamed" }];
     cache.invalidate("peer-a", { backend: "codex", notification: {
       method: "navigation/invalidated", params: { sourceMethod: "thread/name/updated", threadId: child.id },
@@ -2410,4 +2421,108 @@ it("does not certify sparse membership when a requested mount is absent from the
     await settle();
     expect(fetchPinnedSnapshot).toHaveBeenCalledOnce();
   } finally { cache.dispose(); }
+});
+
+it("withdraws running activity when a pin is missing and republishes it when the owner confirms activity", async () => {
+  const root = { ...stampedThread({ instanceId: "peer-a", threadId: "root", title: "Observed" }),
+    threadStatus: "active" as const, hasActiveSubAgent: true, hasBackgroundTasks: true };
+  let observed: NavigationThreadSummary[] = [root];
+  const onPinnedSummariesRefreshed = vi.fn();
+  const cache = new RemoteThreadSummaryCache({
+    peers: () => [peer("peer-a")], fetchSnapshot: vi.fn(), fetchPinnedSnapshot: async () => snapshotOf(observed),
+    fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+    onPinnedSummariesRefreshed,
+  });
+  const mounts = [pin({ instanceId: "peer-a", threadId: root.id })];
+  try {
+    cache.readPinnedThreads(mounts);
+    await settle();
+    expect(cache.readPinnedThreads(mounts).threads[0]).toMatchObject({ threadStatus: "active" });
+    onPinnedSummariesRefreshed.mockClear();
+    observed = [];
+    cache.invalidate("peer-a");
+    await settle();
+    const retained = cache.readPinnedThreads(mounts).threads[0]!;
+    expect(retained.title).toBe(root.title);
+    expect([retained.threadStatus, retained.hasActiveSubAgent, retained.hasBackgroundTasks]).toEqual([undefined, undefined, undefined]);
+    expect(onPinnedSummariesRefreshed).toHaveBeenCalledOnce();
+    observed = [root];
+    cache.invalidate("peer-a");
+    await settle();
+    expect(cache.readPinnedThreads(mounts).threads[0]).toMatchObject({ threadStatus: "active", hasBackgroundTasks: true });
+  } finally { cache.dispose(); }
+});
+
+async function ignoredNoticeWork(owners: number, rowsPerOwner: number, notices: number) {
+  let visits = 0;
+  const peers = Array.from({ length: owners }, (_, i) => peer(`peer-${i}`));
+  const rows = new Map(peers.map(({ target }) => [target.instanceId, Array.from({ length: rowsPerOwner }, (_, i) => ({
+    ...stampedThread({ instanceId: target.instanceId, threadId: `row-${i}`, title: `Row ${i}` }),
+    get source() { visits++; return "codex" as const; },
+  }))]));
+  const pins = peers.flatMap(({ target }) => [
+    ...rows.get(target.instanceId)!.map((row) => pin({ instanceId: target.instanceId, threadId: row.id })),
+    pin({ instanceId: target.instanceId, threadId: "missing" }),
+  ]);
+  const fetchPinnedSnapshot = vi.fn(async (target: FederationRemoteTarget) => snapshotOf(rows.get(target.instanceId)!));
+  const cache = new RemoteThreadSummaryCache({
+    peers: () => peers, fetchSnapshot: vi.fn(), fetchPinnedSnapshot,
+    fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+  });
+  const noise: AgentEvent = { backend: "codex", notification: {
+    method: "navigation/invalidated", params: { sourceMethod: "thread/backgroundTasks/updated", threadId: "unrelated" },
+  } };
+  try {
+    cache.readPinnedThreads(pins);
+    await settle();
+    for (const { target } of peers) cache.invalidate(target.instanceId, noise);
+    visits = 0;
+    fetchPinnedSnapshot.mockClear();
+    for (let i = 0; i < notices; i++) for (const { target } of peers) cache.invalidate(target.instanceId, noise);
+    return { owners, rowsPerOwner, notices, visits, reads: fetchPinnedSnapshot.mock.calls.length };
+  } finally { cache.dispose(); }
+}
+
+it("rejects unrelated peer notices without walking an already observed mount closure", async () => {
+  const sizes = process.env.SIDEBAR_NOTICE_SIZES?.split(",").map(Number) ?? [8];
+  const outcomes = [];
+  for (const size of sizes) {
+    for (const owners of process.env.SIDEBAR_NOTICE_SIZES ? [1, 4] : [1]) {
+      const outcome = await ignoredNoticeWork(owners, size, 24);
+      if (process.env.SIDEBAR_NOTICE_SIZES) console.log("ignored notice work", outcome);
+      outcomes.push(outcome);
+    }
+  }
+  expect(outcomes.map(({ visits, reads }) => [visits, reads])).toEqual(outcomes.map(() => [0, 0]));
+});
+
+it("takes one peer capability snapshot per interest publication", async () => {
+  const sizes = process.env.SIDEBAR_PEER_SIZES?.split(",").map(Number) ?? [4];
+  const counts = [];
+  for (const size of sizes) {
+    const owners = Array.from({ length: size }, (_, i) => ({
+      ...peer(`peer-${i}`), capabilities: ["thread_navigation", "navigation_group_invalidations"] as const,
+    }));
+    const peers = vi.fn((): RemoteThreadSummaryPeer[] => owners.map((owner) => ({ ...owner, capabilities: [...owner.capabilities] })));
+    const pins = owners.map(({ target }) => pin({ instanceId: target.instanceId, threadId: "root" }));
+    const fetchPinnedSnapshot = vi.fn(async (target: FederationRemoteTarget) => snapshotOf([
+      stampedThread({ instanceId: target.instanceId, threadId: "root", title: "Root" }),
+    ]));
+    const cache = new RemoteThreadSummaryCache({
+      peers, fetchSnapshot: vi.fn(), fetchPinnedSnapshot, onPeerInterestChanged: vi.fn(),
+      fetchArchivedThreads: noArchivedThreads, hasNavigationSubscription: () => true, peerStatus: () => ({ status: "connected" }),
+    });
+    try {
+      cache.readPinnedThreads(pins);
+      await settle();
+      peers.mockClear();
+      fetchPinnedSnapshot.mockClear();
+      expect(cache.readPinnedThreads(pins).threads).toHaveLength(size);
+      expect(fetchPinnedSnapshot).not.toHaveBeenCalled();
+      if (process.env.SIDEBAR_PEER_SIZES) console.log("peer inventory reads", { owners: size, reads: peers.mock.calls.length });
+      counts.push(peers.mock.calls.length);
+    } finally { cache.dispose(); }
+  }
+  // One inventory for the mounted read and one for subscription capabilities.
+  expect(counts).toEqual(sizes.map(() => 2));
 });

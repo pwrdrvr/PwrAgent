@@ -4504,7 +4504,7 @@ export function useThreadNavigation(
     : undefined, [coverageState, failedProviders]);
   const threadLensesEmpty = ownerIndexPage?.counts.total === 0 && ownerIndexPage.coverage.state !== "checking";
   const shownBrowseMode: BrowseMode = threadLensesEmpty ? "directories" : browseMode;
-  const [acceptedPages, setAcceptedPages] = useState(() => new Map<string, unknown>());
+  const [acceptedPages, setAcceptedPages] = useState(() => new Map<string, NavigationQueryPage>());
   // Each resource's read when a command or event last patched a directory
   // row. A page from a read that began no later predates that patch.
   const directoryPatchReadsRef = useRef(new Map<string, ReadonlyMap<string, { request: unknown; sequence: number }>>());
@@ -4707,10 +4707,14 @@ export function useThreadNavigation(
             ...(resource.state.request.query.kind === "exact"
               ? resource.state.request.query.identities.map((ref) => navigationThreadSelectionKey(ref)) : []),
           ]));
-        for (const [id, page] of orderedPages) for (const { row, placement, siblingOrder } of page.entries) {
+        const heldEntries = new Map(orderedPages.flatMap(([id, page]) => page.coverage.state === "degraded"
+          ? [[id, new Set(acceptedPages.get(id)?.entries)] as const] : []));
+        for (const [id, page] of orderedPages) for (const entry of page.entries) {
+          const { row, placement, siblingOrder } = entry;
           const key = threadSummaryIdentityKey(row);
           const ownerPage = boundedNavigation.resources.get(id)?.state.request.federationTarget?.scope === "remote";
           const previous = threadRows.get(key);
+          if (previous && heldEntries.get(id)?.has(entry)) continue;
           const observationKey = (ownerPage ? "owner:" : "local:") + key;
           const latest = observations.get(observationKey);
           if (latest && navigationPagePredates(page, latest)) continue;

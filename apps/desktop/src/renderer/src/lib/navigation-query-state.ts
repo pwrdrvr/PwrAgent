@@ -29,6 +29,8 @@ export function hydrateSelectedCollections(
 export type NavigationPageState = {
   request: NavigationQueryRequest;
   page?: NavigationQueryPage;
+  /** Owner range depth when presentation also retains rows from an earlier observation. */
+  ownerRows?: number;
   pendingSequence: number;
   /** Sequence of the read that produced `page` (preserved across cursor continuations of the same generation). */
   acceptedSequence?: number;
@@ -160,10 +162,15 @@ function mergeEntries(
   return [...byIdentity.values()];
 }
 
+export function navigationLoadedRows(state: NavigationPageState): number {
+  const page = state.page;
+  return state.ownerRows ?? (page?.modelGroups?.length || page?.directories?.length || page?.entries.length || 0);
+}
+
 export function navigationRetainedRange(state: NavigationPageState): NavigationQueryRequest["retainedRange"] {
   const page = state.page;
   if (!page || state.stale) return undefined;
-  const count = page.modelGroups?.length || page.directories?.length || page.entries.length;
+  const count = navigationLoadedRows(state);
   return count ? { revision: page.countsRevision, ownerEpoch: page.ownerEpoch,
     start: page.rangeStart ?? 0, count } : undefined;
 }
@@ -173,6 +180,25 @@ export function navigationPagePredates(page: NavigationQueryPage, previous: Navi
   return page.ownerEpoch === previous.ownerEpoch && page.observation !== undefined && previous.observation !== undefined
     && Number.isSafeInteger(page.observation) && Number.isSafeInteger(previous.observation)
     && page.observation < previous.observation;
+}
+
+/** Degraded inventory can name current rows but cannot prove which old rows left. */
+export function retainUnprovenNavigationRows(previous: NavigationQueryPage | undefined, state: NavigationPageState): NavigationPageState {
+  const page = state.page;
+  if (!previous || previous.coverage.state === "checking" || page?.coverage.state !== "degraded" || page.queryKey !== previous.queryKey
+    || (page.rangeStart ?? 0) !== (previous.rangeStart ?? 0)) return state;
+  const entries = mergeEntries(previous.entries, page.entries);
+  const directories = new Map(previous.directories?.map((directory) => [directory.key, directory]));
+  for (const directory of page.directories ?? []) directories.set(directory.key, directory);
+  const selectionDirectory = page.selectionDirectory ?? previous.selectionDirectory;
+  if (entries.length === page.entries.length && directories.size === (page.directories?.length ?? 0)
+    && selectionDirectory === page.selectionDirectory) return state;
+  // This union is presentation data. It cannot acknowledge an owner's exact
+  // range, and a later complete observation replaces it outright.
+  return { ...state, stale: true, ownerRows: navigationLoadedRows(state), page: { ...page, entries,
+    directories: directories.size ? [...directories.values()] : page.directories,
+    selectionDirectory,
+    metadataDependencies: undefined } };
 }
 
 /** A continuation can extend only the precise generation that requested it. */
@@ -234,7 +260,8 @@ export function applyNavigationPage(params: {
       },
     };
   }
-  return { ...state, page, acceptedSequence: sequence, stale: false, error: undefined, rebaselineRequired: false, ancestryWithdrawn: undefined };
+  return { ...state, page, ownerRows: undefined, acceptedSequence: sequence, stale: false, error: undefined,
+    rebaselineRequired: false, ancestryWithdrawn: undefined };
 }
 
 export function isNavigationCursorExpired(error: unknown): boolean {

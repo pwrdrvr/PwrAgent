@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+import type { NavigationListingDiagnostics } from "../src/renderer/src/lib/navigation-listing-diagnostics";
 import type { NavigationWiggleSnapshot } from "../src/renderer/src/lib/navigation-wiggle-tripwire";
 import { validateReplayFixture, type ReplayFixture } from "../src/main/testing/replay-fixture";
 import { launchElectronApp, threadRowCard } from "./fixtures/electron-app";
@@ -44,7 +45,10 @@ async function makeReplay(root: string): Promise<string> {
           turn: { id: "demo-turn", status: "completed", output: [] } },
       } },
       { id: "duplicate-provider-refresh", kind: "notification", notification: {
-        method: "navigation/providerThreads/refreshed", params: { backend: "codex", failedProviders: 0 },
+        method: "navigation/providerThreads/refreshed", params: { failedProviders: 0 },
+      } },
+      { id: "renderer-refresh-barrier", kind: "notification", notification: {
+        method: "thread/name/updated", params: { threadId: "anchor", threadName: ANCHOR, titleSource: "explicit" },
       } },
     ],
   };
@@ -91,18 +95,21 @@ test("replays quiet refreshes and one real tray change in the desktop sidebar", 
           const tray = await api.getNavigationQueryPage!({ protocol: 2, consumer: "main-sidebar", inventory: "viewer",
             query: { kind: "children", parent: { backend: "codex", threadId: "parent" }, directoryKey: projectKey },
             pageSize: 20 }, "sidebar-demo-oracle");
-          return { coverage: tray.coverage.state, complete: tray.complete, ids: tray.entries.map(({ row }) => row.id).sort() };
+          return { coverage: tray.coverage.state, complete: tray.complete, observation: tray.observation,
+            ids: tray.entries.map(({ row }) => row.id).sort() };
         } finally { await api.releaseNavigationQuery!("sidebar-demo-oracle"); }
       }, directoryKey!);
       const ids = CHILDREN.map((_, i) => `child-${i + 1}`).sort();
-      await expect.poll(readTray).toEqual({ coverage: "complete", complete: true, ids });
+      await expect.poll(readTray).toMatchObject({ coverage: "complete", complete: true, ids });
 
       // Record actual sidebar commits even when a mutation bounces back between Playwright assertions.
       await page.evaluate((selector) => {
         const sidebar = document.querySelector(selector);
         if (!sidebar) throw new Error("Missing sidebar fixture surface.");
-        const wiggles = (globalThis as unknown as { __pwragentNavigationWiggles: { clear(): void } }).__pwragentNavigationWiggles;
-        wiggles.clear();
+        const host = globalThis as unknown as { __pwragentNavigationWiggles: { clear(): void };
+          __pwragentSetNavigationListingDiagnosticsEnabled(enabled: boolean): void };
+        host.__pwragentNavigationWiggles.clear();
+        host.__pwragentSetNavigationListingDiagnosticsEnabled(true);
         const frames: string[] = [];
         const sample = () => {
           const parent = sidebar.querySelector('[data-thread-key="codex:parent"]');
@@ -127,10 +134,35 @@ test("replays quiet refreshes and one real tray change in the desktop sidebar", 
       await expect(page.getByTestId("composer-stop-turn")).toBeVisible();
       await app.advance({ stepId: "turn-complete" });
       await expect(page.getByTestId("composer-stop-turn")).toBeHidden();
+      const beforeRefresh = (await readTray()).observation;
+      expect(beforeRefresh).toBeDefined();
       await app.advance({ stepId: "duplicate-provider-refresh" });
-      await expect.poll(readTray).toEqual({ coverage: "complete", complete: true, ids });
+      const reconciled = async () => {
+        const tray = await readTray();
+        return tray.coverage === "complete" && tray.complete && JSON.stringify(tray.ids) === JSON.stringify(ids)
+          ? tray.observation ?? 0 : 0;
+      };
+      await expect.poll(reconciled).toBeGreaterThan(beforeRefresh!);
+      const ownerObservation = await reconciled();
+      // A no-op reconciliation may send no completion notice. Send an
+      // idempotent event after the owner barrier so the renderer reads again.
+      await app.advance({ stepId: "renderer-refresh-barrier" });
+      await expect.poll(() => page.evaluate((observation) => {
+        const host = globalThis as unknown as {
+          __pwragentNavigationListingDiagnostics(): ReturnType<NavigationListingDiagnostics["snapshot"]>;
+        };
+        const { events } = host.__pwragentNavigationListingDiagnostics();
+        const barrier = events.findLast((event) => event.phase === "invalidate" && event.trigger === "thread/name/updated");
+        if (!barrier) return false;
+        const after = events.filter((event) => event.view === barrier.view && event.at >= barrier.at);
+        return after.some((event) => event.phase === "reply" && event.query === "directory-index"
+          && event.disposition === "accepted" && (event.observation ?? 0) >= observation)
+          && after.filter((event) => event.phase === "dispatch").every((dispatch) =>
+            after.some((event) => event.phase === "settled" && event.read === dispatch.read && event.attempt === dispatch.attempt));
+      }, ownerObservation), { message: "Wait for the sidebar to accept reads at or after the reconciled owner observation" }).toBe(true);
 
-      const result = await page.evaluate(() => {
+      const result = await page.evaluate(async () => {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
         const host = globalThis as unknown as { sidebarDemo: { stop(): string[] };
           __pwragentNavigationWiggles: { snapshot(): NavigationWiggleSnapshot } };
         return { frames: host.sidebarDemo.stop(), events: host.__pwragentNavigationWiggles.snapshot().events };
@@ -148,7 +180,7 @@ test("replays quiet refreshes and one real tray change in the desktop sidebar", 
           expectedParent: { backend: "codex", threadId: "parent" } });
       });
       expect(receipt.parentThreadId).toBeUndefined();
-      await expect.poll(readTray).toEqual({ coverage: "complete", complete: true, ids: ids.filter((id) => id !== "child-1") });
+      await expect.poll(readTray).toMatchObject({ coverage: "complete", complete: true, ids: ids.filter((id) => id !== "child-1") });
       const detached = browser.locator('[data-thread-key="codex:child-1"]');
       await expect(detached).toBeVisible();
       await expect(detached).not.toHaveAttribute("data-nested-depth", /.+/);
