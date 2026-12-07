@@ -40,6 +40,27 @@ The timeout repeat cost slightly more with guidance ($0.1868 vs $0.1803). Guided
 
 A separate PwrAgent decision batch scored each final answer on three case-specific criteria against facts checked in the pinned sources. It received the answer and a single criterion, in shuffled order, without arm labels, trajectories or costs. Scores count probabilities of at least 0.5. Screening and 45 grading decisions together cost an estimated $0.004734. The raw grades are retained above. Spot checks found false negatives on the tooltip question, including a baseline answer citing the relative label and raw hover title at the same diff-header element. Equal scores on this small sample do not establish equivalent answer quality across workloads.
 
+## Does a name-filter hint help?
+
+We tested one edit to the MCP description. We replaced “Optionally filter by a name substring, then use Read for selected bodies.” with “Use query for a likely name fragment, or omit it to browse. Read selected bodies.” Both guided arms received the same system prompt, inputs, model, tools and source snapshots. This tests how Claude uses a discovered tool. The optional-discovery condition was outside this comparison.
+
+Before inspecting results, we selected two further operator prompts and fixed the acceptance rule. The hint had to reduce outline-result bytes on each new case, preserve completeness, and keep their combined list cost at or below the original wording. Each held-out case ran the two wordings twice, in opposite orders, with a single no-outline reference between pairs. The original three cases each received one fresh pair. Provider caching remained enabled.
+
+- **Forge merge permission** at `ed1a58e9f`. Can the app tell that the viewer lacks write permission and withhold merge and squash-merge? We used the original text and omitted its screenshot. The rubric covered the answer, a concrete fetch-to-control gap, and the distinction between PR mergeability and viewer authorization.
+- **Bulk archive cleanup** at `b1b7ae2ae`. Why can cleanup keep a worktree after a successful thread archive? We retained the original diagnostic context and scoped the request to source diagnosis. The rubric covered the safety guard, the stale active listing overwriting archive membership, and the distinction from a real restore.
+
+| Cases | Description | Runs | Filtered / all outline calls | Outline bytes | All tool-result bytes | Assistant messages | List-price USD | Blind criteria met |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original three | Original | 3 | 3/6 | 7,413 | 195,834 | 19 | 0.5352 | 7/9 |
+| Original three | Hint | 3 | 5/11 | 15,836 | 172,862 | 18 | 0.4734 | 8/9 |
+| Two held out | Original | 4 | 5/23 | 39,013 | 483,910 | 39 | 1.4328 | 12/12 |
+| Two held out | Hint | 4 | 8/32 | 48,316 | 529,339 | 43 | 1.5797 | 12/12 |
+| Two held out | No outline | 2 | 0/0 | 0 | 293,301 | 18 | 0.8176 | 5/5 graded |
+
+**We kept the original description.** On forge, outline bytes grew from 15,814 to 17,850 and cost from $0.4438 to $0.4618. On archive, bytes grew from 23,199 to 30,466 and cost from $0.9891 to $1.1180. All outline calls succeeded and returned symbols. The hint produced three additional filtered calls and six additional unfiltered calls on the held-out cases. The lower cost on the original prompts did not carry over.
+
+All 16 replays together used $4.8387 at CLI list prices. The blinded grader cost an estimated $0.005158 and declined one of the six no-outline criteria. We excluded that abstention from the denominator. These two new cases served as a one-time check of this wording.
+
 ## Replay another prompt
 
 Install the workspace dependencies and use an authenticated Claude CLI. Export an immutable source snapshot outside the development checkout, without Git history, any answer keys or previous results. Keep private prompts and event streams outside Git. The original exports included `apps`, `packages`, `docs`, `scripts`, `AGENTS.md`, `ARCHITECTURE.md` and `README.md`.
