@@ -94,6 +94,8 @@ it("shows a turn's first files with their actions in view and sends the rest to 
 
 it("formats a location without credentials", () => {
   expect(formatOutputFileLocation("file:///reports/Q3%20plan.csv")).toBe("/reports/Q3 plan.csv");
+  expect(formatOutputFileLocation("file://alpha/reports/q3.csv")).toBe("//alpha/reports/q3.csv");
+  expect(formatOutputFileLocation("file://localhost/reports/q3.csv")).toBe("/reports/q3.csv");
   expect(formatOutputFileLocation("https://user:secret@example.org/a?b=1")).toBe("example.org/a?b=1");
   expect(formatOutputFileLocation("reports://documents/1")).toBe("reports://documents/1");
   expect(formatOutputFileLocation("not a uri")).toBe("not a uri");

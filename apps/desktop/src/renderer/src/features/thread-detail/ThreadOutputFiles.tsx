@@ -19,7 +19,11 @@ const COPIED_RESET_MS = 1_500;
 export function formatOutputFileLocation(uri: string): string {
   try {
     const url = new URL(uri);
-    if (url.protocol === "file:") return decodeURIComponent(url.pathname);
+    if (url.protocol === "file:") {
+      // Keep a remote host: two hosts can hold the same path.
+      const path = decodeURIComponent(url.pathname);
+      return url.host ? `//${url.host}${path}` : path;
+    }
     url.username = "";
     url.password = "";
     return url.protocol === "https:" ? url.href.slice("https://".length) : url.href;

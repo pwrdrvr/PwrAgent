@@ -6,6 +6,7 @@ import { PendingQuestionnaire, PREVIEW_HOVER_SWITCH_MS } from "../PendingQuestio
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
 
 function buildState(): PendingQuestionnaireState {

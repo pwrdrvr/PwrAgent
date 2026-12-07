@@ -522,6 +522,9 @@ function QuestionnaireOptions({
               aria-describedby={blockedByScreenshots ? screenshotChoiceHintId
                 : previewed ? previewId : undefined}
               onMouseEnter={hasPreviews ? () => hoverOption(option.key) : undefined}
+              // A pointer that only passed over the option, into the gap below
+              // it, did not rest on it.
+              onMouseLeave={hasPreviews ? cancelHoverSwitch : undefined}
               onFocus={hasPreviews ? () => {
                 cancelHoverSwitch();
                 setInPreview(false);

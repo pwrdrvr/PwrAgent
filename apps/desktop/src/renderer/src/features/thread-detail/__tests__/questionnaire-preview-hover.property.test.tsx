@@ -89,3 +89,14 @@ it("switches to a later option the pointer rests on, and at once to an earlier o
   fireEvent.mouseOut(options[2]!, { relatedTarget: options[1] });
   expect(shownPreview()).toBe("preview 1");
 });
+
+it("keeps the preview when the pointer passes a later option and stops in the gap below it", () => {
+  vi.useFakeTimers();
+  const options = renderOptions(3);
+  fireEvent.mouseEnter(options[0]!);
+  fireEvent.mouseOut(options[0]!, { relatedTarget: options[1] });
+  wait(PREVIEW_HOVER_SWITCH_MS / 2);
+  fireEvent.mouseOut(options[1]!, { relatedTarget: options[1]!.parentElement });
+  wait(2 * PREVIEW_HOVER_SWITCH_MS);
+  expect(shownPreview()).toBe("preview 0");
+});
