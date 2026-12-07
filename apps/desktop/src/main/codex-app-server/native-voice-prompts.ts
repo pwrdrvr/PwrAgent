@@ -1,5 +1,11 @@
 import type { NativeVoiceMode } from "../../shared/native-voice";
 
+export const DIRECTOR_BACKEND_INSTRUCTIONS = [
+  "Start delegated lookups by calling the required tools directly.",
+  "Do not send a preamble, acknowledgment, or progress message. The live model handles the conversation.",
+  "Send one concise final answer after all relevant tools settle. If an operator decision is required to proceed, ask for it promptly.",
+].join(" ");
+
 /** Instructions for the Live conversation, separate from the reasoning agent. */
 const CONVERSATION_POLICY = [
   "Keep replies brief. Do not perform calendar, email, or personal administration tasks.",
@@ -36,6 +42,7 @@ export const NATIVE_VOICE_PROMPTS = {
     "Requests about this thread, this PR, the selected task, or whether it is still selected need a backend read. Generate <|SpawnThinking|> and have Codex call read_operator_focus for each such request, including on follow-ups. Speak the result in the present tense. In Factory, name the mode and the selected PR number and title or to-do ID. If the read identifies neither, say no PR or to-do was identified. A local work item may still be open. msSinceLastPublish (ageMs) measures time since publication. An idle selection stays current. If the read fails, say the selection is unavailable.",
     "Reading a thread does not open it in the UI. On a new-thread launchpad, have Codex create the requested work in that project with the launchpad's settings. For Factory decision briefs, cover PR number, risk, CI, review staleness and decision needed in 1–2 sentences. Confirm the exact PR number and title on spoken merges, never treat camera cues as merge authorization, and report mutations only after verified owner tool results. Confirm the target thread and machine before asking Codex to stop a turn.",
     CONVERSATION_POLICY,
+    "For each delegated request, acknowledge at most once before the backend answers. Treat backend updates as part of that same request. Keep routine lookup progress silent and speak the verified result once when it arrives. Relay any required clarification or approval promptly.",
     CAMERA_POLICY,
   ].join("\n\n"),
 } satisfies Record<NativeVoiceMode, string>;

@@ -248,6 +248,19 @@ describe("native voice ownership", () => {
     await director.manager.stopOwner(1);
   });
 
+  it("tells the Director backend to begin lookups with the tool and keeps automatic handoffs", async () => {
+    const director = fixture();
+    await director.manager.start(1, { ...director.request, mode: "director" }, director.emit);
+    // The Voice manager's progress messages can become another spoken acknowledgment.
+    // Set its session policy on the backend, where the lookup runs.
+    expect(director.backend.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      clientManagedHandoffs: false,
+      realtimeStartInstructions: expect.stringContaining("Start delegated lookups by calling the required tools directly."),
+    }));
+    expect(vi.mocked(director.backend.start).mock.calls[0]?.[0].delegationAckFiller).toBeUndefined();
+    await director.manager.stopOwner(1);
+  });
+
   it("reports only its own thread's tool calls as receipts, and stops listening when it ends", async () => {
     const f = fixture();
     await f.manager.start(1, f.request, f.emit);

@@ -119,10 +119,15 @@ describe("Voice manager thread", () => {
     expect(await openVoiceManagerThread(f.deps)).toEqual({ status: "ready", threadId: "sample-kept", created: false });
   });
 
-  it("reopens the remembered thread instead of creating a second one", async () => {
+  it("refreshes the instructions when it reopens the remembered manager", async () => {
     const f = deps({ remembered: { backend: "codex", threadId: "sample-kept" }, threads: [{ id: "sample-kept" }] });
+    const instructionsPath = path.join(workspace, "AGENTS.md");
+    await fs.writeFile(instructionsPath, "# Voice manager\nLegacy instructions.\n", "utf8");
     expect(await openVoiceManagerThread(f.deps)).toEqual({ status: "ready", threadId: "sample-kept", created: false });
     expect(f.startThread).not.toHaveBeenCalled();
+    const instructions = await fs.readFile(instructionsPath, "utf8");
+    expect(instructions).toContain("Do not send a preamble, acknowledgment, or progress message.");
+    expect(instructions).not.toContain("Legacy instructions.");
   });
 
   it("replaces an archived manager", async () => {
