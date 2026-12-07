@@ -21165,7 +21165,17 @@ button.stack-display__thread,
   -webkit-app-region: no-drag;
 }
 
-.settings-switch:hover,
+/* A neutral lift, per UI-THEME's "hover is a neutral wash": a bordered
+   control raises its border to `--border-strong`, and accent stays with
+   focus. This was grouped with `:focus-visible` until #4261 inserted the
+   enterprise host-list divider between the two selectors, which left the
+   switch's hover painting the divider's `--border-subtle` top border, the
+   colour it already had. A switch that cannot be pressed does not answer
+   the pointer, and a focused one keeps its focus border. */
+.settings-switch:hover:not(:disabled):not(.is-locked):not(:focus-visible) {
+  border-color: var(--border-strong);
+}
+
 .settings-enterprise-host-list .settings-field {
   border-top: 1px solid var(--border-subtle);
 }
@@ -40626,25 +40636,95 @@ ul.transcript-message__list > li::marker {
   max-height: min(44vh, 420px);
 }
 
+/* Every section of the body (rows, verification, Boat sandboxes, states,
+   footer) lines its text up with the header title's 10px inset. Paid once
+   here rather than per section, so a section added later cannot sit 2px
+   off the rows above it. */
+.mcp-access-panel > .live-work-rail__body {
+  padding-inline: 10px;
+}
+
+/* Both MCP panels open over the transcript's black canvas, and the rail's
+   `--border-subtle` edge on `--bg-panel-elevated` (#101010 on #000) barely
+   separated the panel from the page behind it. */
+.mcp-inventory-panel,
+.mcp-access-panel {
+  border-color: var(--border-strong);
+}
+
+/* The panel opens on the composer it configures. In a thread the transcript
+   above takes the column's slack, so the panel already sits on the composer.
+   A launchpad has no transcript: its composer takes the slack with
+   `margin-top: auto`, which left the panel stranded at the top of the column
+   with the whole empty launchpad between it and the composer. Hand the auto
+   margin to the panel so the two travel together, as they do in a thread. */
+.thread-view__primary > .mcp-access-panel:has(+ .thread-view__launchpad-composer) {
+  margin-top: auto;
+}
+
+.thread-view__primary > .mcp-access-panel + .thread-view__launchpad-composer {
+  margin-top: 0;
+}
+
+/* One list of rows split by hairlines, not a card per row: the panel is
+   already the card, and a bordered box for every connection stacked a card
+   inside a card and spent ~18px of chrome and gap on each row. */
 .mcp-access-panel__list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
+/* Every row in the panel (a connection, the provider policy, a Boat sandbox
+   and its tunnels) is text beside its controls, and wraps the controls onto
+   their own line, right-aligned, once the text would have less than 160px.
+   Without the wrap the controls held their width and the text took what was
+   left: at a 300px thread column a row with Fix in Settings, Reconnect and a
+   switch crushed the name to a letter per line and pushed the switch past
+   the panel's edge. */
 .mcp-access-panel__row,
-.mcp-access-panel__policy {
+.mcp-access-panel__policy,
+.mcp-access-panel__sandbox,
+.mcp-access-panel__forwards li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
+  gap: 6px 10px;
+}
+
+.mcp-access-panel__row,
+.mcp-access-panel__policy {
+  padding: 6px 0;
+}
+
+/* Spelled out rather than `:is(…) > :is(.button, .settings-switch)`: a
+   multi-argument `:is()` on the right is not indexed by class, so Chromium
+   tried that one rule against every element on every style recalc (every
+   streamed transcript message included). */
+.mcp-access-panel__row-actions,
+.mcp-access-panel__row > .button,
+.mcp-access-panel__row > .settings-switch,
+.mcp-access-panel__policy > .settings-switch,
+.mcp-access-panel__forwards li > .button {
+  /* `.settings-switch` is `align-self: flex-start` for Settings' stacked
+     fields, which hung a row's switch off the top of its two-line text. */
+  align-self: center;
+  margin-left: auto;
+}
+
+/* A hairline above every row but the first. Not `.row + .row`: a sibling
+   rule restyles every later row when one is inserted, so adding a
+   connection at the top of a 20-row list restyled all 20. `:first-child`
+   changes only the old and new first rows. */
+.mcp-access-panel__row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.mcp-access-panel__row:first-child {
+  border-top: 0;
 }
 
 /*
@@ -40652,11 +40732,12 @@ ul.transcript-message__list > li::marker {
  * above it, so it gets a rule rather than sitting flush against the list.
  */
 .mcp-access-panel__policy {
-  margin-top: 10px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .mcp-access-panel__row-body {
   display: flex;
+  flex: 1 1 160px;
   flex-direction: column;
   gap: 3px;
   min-width: 0;
@@ -40685,14 +40766,19 @@ ul.transcript-message__list > li::marker {
    switch that can drop it, as one group at the row's end. */
 .mcp-access-panel__row-actions {
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  min-width: 0;
 }
 
 /* Its buttons match the 28px switch beside them rather than the 34px
-   dialog-footer default. */
-.mcp-access-panel__row-actions .button {
+   dialog-footer default, and so does a row's lone Authorize, so a row that
+   needs a sign-in is no taller than its neighbours. */
+.mcp-access-panel__row-actions .button,
+.mcp-access-panel__row > .button {
   min-height: 28px;
 }
 
@@ -40709,6 +40795,8 @@ ul.transcript-message__list > li::marker {
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 1.45;
+  /* "<name> is turned off for every thread." carries a connection name. */
+  overflow-wrap: anywhere;
 }
 
 .mcp-access-panel__state--error {
@@ -40737,6 +40825,16 @@ ul.transcript-message__list > li::marker {
   text-transform: uppercase;
 }
 
+/* The lists below are one-column grids. An implicit `auto` column takes its
+   items' min-content width, which a `nowrap` status or tunnel URL set wider
+   than the panel, so every row in the list ran off its right edge. */
+.mcp-access-panel__verify-list,
+.mcp-access-panel__sandboxes,
+.mcp-access-panel__sandboxes > li,
+.mcp-access-panel__forwards {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .mcp-access-panel__verify-list {
   display: grid;
   gap: 4px;
@@ -40745,20 +40843,26 @@ ul.transcript-message__list > li::marker {
   list-style: none;
 }
 
+/* A name and its status share a line while both fit; a narrow column puts
+   the status on the next line, still right-aligned. */
 .mcp-access-panel__verify-list li {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  gap: 2px 10px;
 }
 
 .mcp-access-panel__verify-name {
+  min-width: 0;
   color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .mcp-access-panel__verify-meta {
+  margin-left: auto;
   color: var(--text-muted);
   font-size: 11px;
   white-space: nowrap;
@@ -40775,15 +40879,6 @@ ul.transcript-message__list > li::marker {
 .mcp-access-panel__sandboxes > li {
   display: grid;
   gap: 5px;
-}
-
-/* A sandbox's name and actions, with its open tunnels listed beneath. */
-.mcp-access-panel__sandbox,
-.mcp-access-panel__forwards li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
 }
 
 .mcp-access-panel__forwards {
@@ -40821,7 +40916,7 @@ ul.transcript-message__list > li::marker {
   align-items: center;
   justify-content: space-between;
   gap: 8px 10px;
-  margin-top: 10px;
+  /* The body's 8px gap is the air above the rule. */
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
 }
@@ -40837,38 +40932,49 @@ ul.transcript-message__list > li::marker {
   flex: 0 0 auto;
 }
 
-.mcp-inventory-panel__reload,
-.mcp-inventory-panel__dismiss {
+.mcp-inventory-panel__reload {
+  display: inline-flex;
   flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 3px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
   background: var(--bg-input);
   color: var(--text-secondary);
   cursor: pointer;
-}
-
-.mcp-inventory-panel__reload {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 3px 8px;
   font-size: 11px;
   font-weight: 600;
 }
 
+/* The panel-header close every other surface uses (`.thread-find__close`,
+   `.thread-todo-launches__close`): a bare glyph with a hover wash. The old
+   one was an `--bg-input` well darker than the header it sat in, so the
+   control read as a hole and its glyph as the faintest thing in the bar. */
 .mcp-inventory-panel__dismiss {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
   padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
 }
 
-.mcp-inventory-panel__reload:hover:not(:disabled),
+/* Hover is neutral (UI-THEME); accent belongs to focus and selection. */
+.mcp-inventory-panel__reload:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
 .mcp-inventory-panel__dismiss:hover {
-  border-color: var(--accent-border);
+  background: var(--surface-overlay-hover);
   color: var(--text-primary);
 }
 

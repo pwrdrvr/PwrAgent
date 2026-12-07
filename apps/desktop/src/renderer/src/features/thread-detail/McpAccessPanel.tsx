@@ -174,7 +174,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
             type="button"
             onClick={props.onDismiss}
           >
-            <CloseIcon size={13} aria-hidden="true" />
+            <CloseIcon size={14} aria-hidden="true" />
           </button>
         </div>
       </header>
