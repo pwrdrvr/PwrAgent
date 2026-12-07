@@ -593,6 +593,10 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
         />
       </code>
     </pre>
+  ) : command.outputDeferred ? (
+    <p>Command output is available on expansion.</p>
+  ) : rawOutput ? (
+    <p>Output contains only terminal control characters.</p>
   ) : (
     <p>No output captured.</p>
   );

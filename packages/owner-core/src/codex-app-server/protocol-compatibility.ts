@@ -18,6 +18,7 @@ export type CodexProtocolCompatibility = {
   supportsThreadRevert: boolean;
   supportsThreadGoals: boolean;
   supportsTurnAncestry: boolean;
+  supportsDeferredCommandOutput: boolean;
 };
 
 type ModernDynamicToolFunction = Extract<
@@ -91,6 +92,7 @@ export function resolveCodexProtocolCompatibility(
     supportsThreadSkillExclusions: isAtLeast([0, 164, 0]),
     supportsThreadGoals: isAtLeast([0, 164, 0]),
     supportsTurnAncestry: isAtLeast([0, 164, 0]),
+    supportsDeferredCommandOutput: isAtLeast([0, 174, 0]),
   };
 }
 

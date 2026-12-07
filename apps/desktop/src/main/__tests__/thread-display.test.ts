@@ -163,6 +163,33 @@ it("defers completed provider activity bodies only for a viewer that can resolve
   expect(projectedEdits).toMatchObject({ detailsRef: { entryId: activity.id }, details: [{ command: { output: undefined } }, { fileDiff }] });
 });
 
+it("bounds collapsed failure diagnostics and references only omitted bodies", () => {
+  const data = snapshot(0);
+  const failure = (output: string, displayCommand = "test") => ({
+    id: "failed", kind: "command" as const, label: "test", status: "failed" as const,
+    command: { displayCommand, exitCode: 7, output },
+  });
+  const project = (details: ReturnType<typeof failure>[]) => {
+    data.replay.entries = [{ type: "activity", id: "activity-failed", summary: "Failed", details,
+      turn: { id: "turn", status: "completed" }, status: "failed" }];
+    const response = projectThreadDisplay(data, { threadId: "fixture", display: { resource: "transcript", deferActivityDetails: true } });
+    return response.replay.entries.find((entry) => entry.type === "activity")!;
+  };
+  const diagnostic = "💥build output\n".repeat(4_096) + "final diagnostic";
+  const large = project([failure(diagnostic)]);
+  expect(large.details[0].command).toMatchObject({ exitCode: 7, outputDeferred: true });
+  expect(large.details[0].command?.output).not.toContain("�");
+  expect(large.details[0].command?.output).toMatch(/final diagnostic$/);
+  expect(Buffer.byteLength(large.details[0].command!.output!)).toBeLessThanOrEqual(1_024);
+  expect(large.detailsRef?.entryId).toBe(large.id);
+  expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThan(2_048);
+  expect(data.replay.entries[0]).toMatchObject({ details: [failure(diagnostic)] });
+  // Many small diagnostics cross the group threshold without omitting any body.
+  const small = project(Array.from({ length: 32 }, (_, i) => ({ ...failure("short error".repeat(8)), id: String(i) })));
+  expect(small.detailsRef).toBeUndefined();
+  expect(small.details[0].command?.output).toBe("short error".repeat(8));
+});
+
 it("defers settled reasoning bodies across Codex, Claude, and ACP while keeping transcript page size O(1) in body length", () => {
   for (const backend of ["codex", "claude", "acp:grok"] as const) {
     const sizes: number[] = [];
