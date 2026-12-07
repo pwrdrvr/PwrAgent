@@ -52971,6 +52971,14 @@ button.details-row {
    empty-state floor was decorative. Reintroduce a real textarea with
    its own measured height contract if the composer ever swaps back. */
 
+/* The wrap is a size container for the review panel's narrow layouts, and it
+   sits in a `<fieldset>` (`composer__pending-controls`). Chromium 152 and 153
+   drop the layout boxes of a size container's children in a fieldset when,
+   in one frame, the fieldset gains or loses a child while something inside
+   the container is removed and its text changes. Picking another project
+   from `@` did all three while the Referenced folders row lived in that
+   fieldset, and the editor vanished from the box. Keep the wrap the
+   fieldset's only child. See `renderer-layout/composer-input-box.spec.ts`. */
 .composer__input-wrap {
   position: relative;
   min-width: 0;
