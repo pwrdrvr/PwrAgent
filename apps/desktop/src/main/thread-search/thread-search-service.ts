@@ -99,7 +99,7 @@ export class ThreadSearchService {
       contentMode === "metadata" || !this.contentAdapter
         ? emptyContentSearchResponse()
         : await this.contentAdapter.searchContent({
-            candidates: buildContentCandidates({
+            candidates: () => buildContentCandidates({
               backend,
               filters,
               identityKeys,

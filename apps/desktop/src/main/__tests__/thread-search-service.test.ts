@@ -31,6 +31,45 @@ afterEach(() => {
 });
 
 describe("ThreadSearchService", () => {
+  it("keeps each quoted alternative intact in metadata and transcripts", async () => {
+    const service = buildService([
+      threadSummary({ id: "title", title: "ad hoc" }),
+      threadSummary({ id: "transcript", title: "Other topic" }),
+    ], "white oak");
+    const query = '"ad hoc" OR "white oak"';
+    expect((await service.search({ query, contentMode: "metadata" })).results.map(({ threadId }) => threadId))
+      .toEqual(["title"]);
+    const content = await service.search({ query, contentMode: "available" });
+    expect(content.results.map(({ threadId }) => threadId).sort()).toEqual(["title", "transcript"]);
+    expect(content.results.find(({ threadId }) => threadId === "transcript")?.snippets)
+      .toContainEqual(expect.objectContaining({ scope: "provider_content", text: "white oak" }));
+  });
+
+  it("selects no transcript candidates for a project-only query", async () => {
+    const store = new ThreadSearchStore(stateDb);
+    const lookup = vi.spyOn(store, "search");
+    const read = vi.fn(async () => readThreadResponse("No search terms"));
+    const service = new ThreadSearchService(store, async () => [
+      threadSummary({ projectKey: "/workspace/Orchard" }),
+    ], new ProviderTranscriptThreadSearchAdapter(read));
+    const result = await service.search({ query: "@orchard", contentMode: "available" });
+    expect(result.results.map(({ threadId }) => threadId)).toEqual(["thread"]);
+    expect(read).not.toHaveBeenCalled();
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("can find a prerequisite by its single-digit PR number without matching a longer number", async () => {
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => [
+      threadSummary({ id: "other", title: "More recent work", updatedAt: 2000 }),
+      threadSummary({ id: "owner", title: "Prerequisite work", updatedAt: 1000 }),
+    ], new ProviderTranscriptThreadSearchAdapter(async ({ threadId }) =>
+      readThreadResponse(threadId === "owner" ? "Follow up on PR #9." : "Follow up on PR #90.")));
+    const request = { query: "#9", limit: 1 } as const;
+    expect((await service.search({ ...request, contentMode: "metadata" })).results).toEqual([]);
+    const fallback = await service.search({ ...request, contentMode: "available" });
+    expect(fallback.results.map(({ threadId }) => threadId)).toEqual(["owner"]);
+  });
+
   it("keeps quoted phrases together in metadata search", async () => {
     const service = buildService([
       threadSummary({ id: "phrase", title: "An ad hoc task" }),

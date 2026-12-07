@@ -1,4 +1,4 @@
-import { threadSearchTextTerms } from "@pwragent/shared/thread-search-query";
+import { threadSearchAlternatives, threadSearchTextTerms } from "@pwragent/shared/thread-search-query";
 import { awaitThreadSearchRead } from "./thread-search-cancellation";
 import type {
   AppServerBackendKind,
@@ -15,7 +15,7 @@ const MAX_TRANSCRIPT_CANDIDATES = 50;
 
 export type ThreadContentSearchRequest = {
   query: string;
-  candidates: ThreadSearchResult[];
+  candidates: ThreadSearchResult[] | (() => ThreadSearchResult[]);
   limit: number;
   signal?: AbortSignal;
   searchOrigin?: RegistryThreadSearchOrigin;
@@ -56,14 +56,15 @@ export class ProviderTranscriptThreadSearchAdapter {
   async searchContent(
     request: ThreadContentSearchRequest,
   ): Promise<ThreadContentSearchResponse> {
-    const terms = tokenizeQuery(request.query);
-    if (terms.length === 0 || request.candidates.length === 0) {
+    const alternatives = tokenizeAlternatives(request.query);
+    if (alternatives.length === 0) {
       return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
     }
 
     const results: ThreadSearchResult[] = [];
     const unavailableScopes: ThreadSearchUnavailableScope[] = [];
-    const candidates = request.candidates.slice(0, MAX_TRANSCRIPT_CANDIDATES);
+    const candidates = (typeof request.candidates === "function" ? request.candidates() : request.candidates)
+      .slice(0, MAX_TRANSCRIPT_CANDIDATES);
     const readsByBackend: ThreadContentSearchResponse["readsByBackend"] = {};
 
     for (const candidate of candidates) {
@@ -82,7 +83,7 @@ export class ProviderTranscriptThreadSearchAdapter {
           });
         }, request.signal);
         request.signal?.throwIfAborted();
-        const snippet = findTranscriptSnippet(response, terms);
+        const snippet = findTranscriptSnippet(response, alternatives);
         if (!snippet) {
           continue;
         }
@@ -124,20 +125,22 @@ export class ProviderTranscriptThreadSearchAdapter {
 }
 
 const READ_THREAD_TOOL = /(?:^|[/.])read_thread$/i;
+type TranscriptSearchTerm = string | RegExp;
 
 function findTranscriptSnippet(
   response: AppServerReadThreadResponse,
-  terms: string[],
+  alternatives: TranscriptSearchTerm[][],
 ): { field: string; text: string; truncated?: boolean; turnId?: string } | undefined {
   for (const message of response.replay.messages) {
     const text = message.text.trim();
-    if (text && textMatchesTerms(text, terms)) {
+    const index = matchingTextOffset(text, alternatives);
+    if (index >= 0) {
       return {
         field: `message:${message.role}`,
         // Plain messages carry no turn; recover it from the matching entry so
         // the desktop can deep-link the result to the turn's `data-turn-id`.
         turnId: turnIdForMessage(response, message.id),
-        ...buildSnippet(text, terms[0] ?? ""),
+        ...buildSnippet(text, index),
       };
     }
   }
@@ -158,11 +161,12 @@ function findTranscriptSnippet(
       ]),
     ].filter((value): value is string => Boolean(value?.trim()));
     for (const text of texts) {
-      if (textMatchesTerms(text, terms)) {
+      const index = matchingTextOffset(text, alternatives);
+      if (index >= 0) {
         return {
           field: "activity",
           turnId: entry.turn?.id,
-          ...buildSnippet(text, terms[0] ?? ""),
+          ...buildSnippet(text, index),
         };
       }
     }
@@ -183,26 +187,43 @@ function turnIdForMessage(
   return undefined;
 }
 
-function tokenizeQuery(query: string): string[] {
-  const tokens = threadSearchTextTerms(query.toLowerCase()).flatMap((term) =>
-    term.quoted ? [term.text] : term.text.match(/[\p{L}\p{N}_./:-]+/gu) ?? [],
-  );
-  return [...new Set(tokens.filter((token) => token.length > 1))].slice(0, 8);
+function tokenizeAlternatives(query: string): TranscriptSearchTerm[][] {
+  const alternatives: TranscriptSearchTerm[][] = [];
+  let remaining = 8;
+  for (const alternative of threadSearchAlternatives(query.toLowerCase())) {
+    const tokens = threadSearchTextTerms(alternative).flatMap((term) =>
+      term.quoted ? [term.text] : term.text.match(/[\p{L}\p{N}_./:-]+/gu) ?? [],
+    );
+    const terms = [...new Set(tokens.filter((token) => token.length > 1 || /^[0-9]$/.test(token)))].slice(0, remaining);
+    if (!terms.length) continue;
+    // A single digit can name a prerequisite PR. Match the whole number so
+    // a newer transcript mentioning #90 cannot fill the page for #9.
+    alternatives.push(terms.map((term) => term.length === 1
+      ? new RegExp(`(?<![0-9])${term}(?![0-9])`)
+      : term));
+    remaining -= terms.length;
+    if (remaining === 0) break;
+  }
+  return alternatives;
 }
 
-function textMatchesTerms(text: string, terms: string[]): boolean {
+function matchingTextOffset(text: string, alternatives: TranscriptSearchTerm[][]): number {
   const normalized = text.toLowerCase();
-  return terms.every((term) => normalized.includes(term));
+  const offset = (term: TranscriptSearchTerm) =>
+    typeof term === "string" ? normalized.indexOf(term) : normalized.search(term);
+  for (const terms of alternatives) {
+    const index = offset(terms[0]!);
+    if (index >= 0 && terms.every((term, position) => position === 0 || offset(term) >= 0)) return index;
+  }
+  return -1;
 }
 
 function buildSnippet(
   text: string,
-  firstTerm: string,
+  index: number,
 ): { text: string; truncated?: boolean } {
-  const normalized = text.toLowerCase();
-  const index = firstTerm ? normalized.indexOf(firstTerm) : -1;
   const start = Math.max(0, index - 120);
-  const end = Math.min(text.length, (index >= 0 ? index : 0) + 220);
+  const end = Math.min(text.length, index + 220);
   const prefix = start > 0 ? "..." : "";
   const suffix = end < text.length ? "..." : "";
   return {

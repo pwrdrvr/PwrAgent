@@ -25,26 +25,40 @@ export async function searchFederatedContent(options: {
 }): Promise<ThreadSearchResponse> {
   const { request, signal } = options;
   const searchId = randomUUID();
-  const answers = new Map<string, ThreadSearchResponse>();
+  const limit = normalizeThreadSearchLimit(request.limit);
+  let localResponse: ThreadSearchResponse | undefined;
+  let rankedResults: ThreadSearchResponse["results"] = [];
+  let resultCount = 0;
+  let truncated = false;
+  const searchedScopes = new Set<ThreadSearchResponse["searchedScopes"][number]>();
+  const reportedUnavailableScopes: ThreadSearchResponse["unavailableScopes"] = [];
   const instances = new Map<string, ThreadSearchRemoteInstance>(options.peers.map((peer) => [peer.instanceId, {
     instanceId: peer.instanceId, instanceLabel: peer.label, resultCount: 0, searching: true,
   }]));
   const failures: ThreadSearchResponse["unavailableScopes"] = [];
+  const addResponse = (response: ThreadSearchResponse): void => {
+    resultCount += response.results.length;
+    truncated ||= response.truncated === true;
+    if (response.results.length) {
+      // Results only arrive once per owner. A row already below the limit
+      // cannot reenter the page. Stable sorting keeps earlier replies first
+      // on ties, including ties at the cutoff.
+      rankedResults = [...rankedResults, ...response.results].sort((left, right) =>
+        right.score - left.score || (right.updatedAt ?? 0) - (left.updatedAt ?? 0)).slice(0, limit);
+    }
+    for (const scope of response.searchedScopes) searchedScopes.add(scope);
+    reportedUnavailableScopes.push(...response.unavailableScopes);
+  };
   const snapshot = (): ThreadSearchResponse => {
-    const local = answers.get("local");
-    const responses = [...answers.values()];
-    const results = responses.flatMap((response) => response.results).sort((left, right) =>
-      right.score - left.score || (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
-    const limit = normalizeThreadSearchLimit(request.limit);
     return {
       backend: request.filters?.backend ?? "all", fetchedAt: Date.now(), query: request.query?.trim() ?? "",
       filters: request.filters ?? {}, contentMode: request.contentMode ?? "available",
-      semanticMode: request.semanticMode ?? "disabled", ...local,
-      results: results.slice(0, limit),
-      searchedScopes: [...new Set(responses.flatMap((response) => response.searchedScopes))],
-      unavailableScopes: [...failures, ...responses.flatMap((response) => response.unavailableScopes)],
+      semanticMode: request.semanticMode ?? "disabled", ...localResponse,
+      results: [...rankedResults],
+      searchedScopes: [...searchedScopes],
+      unavailableScopes: [...failures, ...reportedUnavailableScopes],
       remoteInstances: [...instances.values()],
-      truncated: results.length > limit || responses.some((response) => response.truncated),
+      truncated: resultCount > limit || truncated,
     };
   };
   const publish = (): void => {
@@ -54,7 +68,8 @@ export async function searchFederatedContent(options: {
   await Promise.all([
     (async () => {
       try {
-        answers.set("local", await options.local(request, signal));
+        localResponse = await options.local(request, signal);
+        addResponse(localResponse);
       } catch (error) {
         if (!signal?.aborted) failures.push({ scope: "provider_content", reason: "error",
           message: `This instance: ${error instanceof Error ? error.message : String(error)}` });
@@ -72,7 +87,7 @@ export async function searchFederatedContent(options: {
           signal, deadlineAt: Date.now() + 120_000,
         });
         signal?.throwIfAborted();
-        answers.set(peer.instanceId, {
+        addResponse({
           ...response,
           unavailableScopes: response.unavailableScopes.map((scope) => ({ ...scope, message: `${peer.label}: ${scope.message}` })),
           results: response.results.map((result) => {

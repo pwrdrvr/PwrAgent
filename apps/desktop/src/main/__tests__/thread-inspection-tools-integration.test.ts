@@ -373,7 +373,7 @@ describe("DesktopBackendRegistry", () => {
         method: "item/tool/call",
         params: {
           threadId: "agent-thread", turnId: "turn-1", callId, requestId: callId, namespace: "pwragent",
-          tool: "search_threads", arguments: { query: "orchard willow", contentMode },
+          tool: "search_threads", arguments: { query: '"apple tree" OR "orchard willow"', contentMode },
         },
       } as AppServerPendingRequestNotification);
       return JSON.parse((response as { contentItems: Array<{ text: string }> }).contentItems[0]!.text);
