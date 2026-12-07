@@ -84,6 +84,7 @@
     "backend.readThreadMcpConnections",
     "backend.readThreadPullRequestMergeV1",
     "backend.readThreadWorktreeLock",
+    "backend.readTranscriptAudio",
     "backend.readTranscriptImage",
     "backend.readTranscriptPdf",
     "backend.readTurnAssistantReply",
