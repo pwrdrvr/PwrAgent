@@ -42,7 +42,7 @@ import {
   parseAssistantReviewerVerdict,
   parseAssistantRunDisposition,
 } from "../factory/factory-delivery-loop-wiring";
-import { createDeliveryLoopIntakeTriager } from "../factory/factory-autopilot-intake";
+import { createDeliveryLoopIntakeTriager } from "../factory/factory-intake-triage";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";

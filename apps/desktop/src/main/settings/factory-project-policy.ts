@@ -5,9 +5,12 @@ type Validator = (value: unknown) => boolean;
 const bool: Validator = (value) => typeof value === "boolean";
 const text: Validator = (value) => typeof value === "string" && value.trim().length > 0 && value.length <= 128;
 const score: Validator = (value) => typeof value === "number" && value >= 0 && value <= 1;
+const nonNegNumber: Validator = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const integer = (min: number, max = Number.MAX_SAFE_INTEGER): Validator =>
   (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 const oneOf = (...values: string[]): Validator => (value) => typeof value === "string" && values.includes(value);
+const trackerKind = oneOf("local", "github", "linear");
+const trackerList: Validator = (value) => Array.isArray(value) && value.length <= 3 && value.every(trackerKind);
 
 function matchesFields(value: unknown, fields: Record<string, Validator>): boolean {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -28,6 +31,10 @@ const reviewValidators = {
 function isFactoryProjectPolicy(value: unknown): value is FactoryLocalProjectPolicy {
   return matchesFields(value, {
     autopilotMode: oneOf("off", "observe", "semi_auto"), preferredBackend: text, linearTeam: text,
+    dailySpendUsd: nonNegNumber,
+    maxConcurrentRuns: integer(1, 20),
+    enabledTrackers: trackerList,
+    standingMergeAuthority: bool,
     riskRouting: (routing) => matchesFields(routing, riskValidators),
     reviewPolicy: (review) => matchesFields(review, reviewValidators),
   } satisfies Record<keyof FactoryLocalProjectPolicy, Validator>);
@@ -46,6 +53,8 @@ type FactorySettings = {
 
 const fields = [
   ["autopilotMode", "autopilot_mode"], ["linearTeam", "linear_team"], ["preferredBackend", "preferred_backend"],
+  ["dailySpendUsd", "daily_spend_usd"], ["maxConcurrentRuns", "max_concurrent_runs"],
+  ["enabledTrackers", "enabled_trackers"], ["standingMergeAuthority", "standing_merge_authority"],
 ] as const;
 const reviewFields = [
   ["maxRounds", "review_max_rounds"], ["laterRounds", "review_later_rounds"], ["coverage", "review_coverage"],
