@@ -52,3 +52,17 @@ The cached replay carries the omission flag and activity reference. Codex retain
 In the exploratory 4 MiB trial, enabling both native deferral flags further reduced provider traffic from 112,169 to 46,669 bytes by removing the successful 64 KiB MCP result. MCP output stays inline at the protocol boundary because PwrAgent also extracts images and browser metadata from text-wrapped MCP results. Failed commands retain their exit code. A collapsed remote display can send the last 1,024 UTF-8 bytes of a diagnostic, including the truncation marker, and expansion restores the saved output. Older CLIs use the existing pager, including the legacy turn-item method fallback. Searches and unbounded data reads continue to request complete history.
 
 A local seeded model exercised 200 histories and 487 activity groups across item-page boundaries, repeated command labels, read/search/list actions, mixed failures, empty outputs and groups over 100 items. All 730 omitted command outputs and 270 failure diagnostics matched their source items after expansion.
+
+## Verification after rebase
+
+A fresh run against main at `3a63dd13c` repeated the 4 MiB comparison on CLI 0.174.0 with 12 alternating pairs after warm-up. Local provider traffic fell from 4,296,963 to 112,169 bytes. Median owner work fell from 5.01 to 2.00 ms locally and from 20.30 to 1.54 ms with the remote display policy. Local first open through row projection fell from 22.91 to 12.98 ms. The separate Chromium run measured 41.75 to 13.85 ms through mount and layout, with 2.80 ms spent mounting and laying out the rows in both arms.
+
+The expansion probe opened groups of 101 commands concurrently in the same turn, with commentary separating the groups and 100 items per page. Every output was checked against its source command. The owner now shares the page walk and activity lookup index until that read settles. Reopening after settlement reads fresh pages.
+
+| Groups opened together | Item-page requests before | Item-page requests after |
+|---:|---:|---:|
+| 2 | 6 | 3 |
+| 4 | 20 | 5 |
+| 8 | 72 | 9 |
+
+A second probe repeated a cursor before the final command arrived. Both waiting expansions previously reported success with a partial group. Both now report a read error, and a retry after the cursor recovers returns all three outputs.

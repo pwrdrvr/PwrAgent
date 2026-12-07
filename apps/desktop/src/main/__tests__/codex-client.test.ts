@@ -7593,6 +7593,70 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it.each([2, 4, 8])("walks each turn once for %i overlapping oversized activity reads", async (groups) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "shared-history";
+    const turnId = "large-turn";
+    const commands = Array.from({ length: groups }, (_, group) =>
+      Array.from({ length: 101 }, (_, index) => ({
+        type: "commandExecution", id: `cmd-${group}-${index}`, command: `command ${group} ${index}`,
+        aggregatedOutput: `result ${group} ${index}`, status: "completed", exitCode: 0,
+      })),
+    );
+    const items = commands.flatMap((group, index) => [
+      ...group, { type: "agentMessage", id: `boundary-${index}`, text: "Next group", phase: "commentary" },
+    ]);
+    const pages = Math.ceil(items.length / 100);
+    for (let offset = 0; offset < items.length; offset += 100) {
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:${offset || ""}`, {
+        data: items.slice(offset, offset + 100).map((item) => ({ turnId, item })),
+        nextCursor: offset + 100 < items.length ? String(offset + 100) : null, backwardsCursor: null,
+      });
+    }
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const requests = commands.map((group) => ({ threadId, turnId,
+        entryId: `activity-${group[0].id}`, itemIds: group.map((command) => command.id),
+      }));
+      const results = await Promise.all(requests.map((request) => client.readThreadActivity(request)));
+      for (const [index, entry] of results.entries()) {
+        expect(entry.details.map((detail) => detail.command?.output)).toEqual(commands[index].map((command) => command.aggregatedOutput));
+      }
+      const transport = MockTransport.instances.at(-1)!;
+      expect(transport.itemResponseBytes).toHaveLength(pages);
+      await client.readThreadActivity(requests[0]);
+      expect(transport.itemResponseBytes).toHaveLength(pages * 2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("rejects a partial activity on a repeated cursor and retries the full walk on reopen", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "partial-thread";
+    const turnId = "partial-turn";
+    const page = (id: string, nextCursor: string | null) => ({
+      data: [{ turnId, item: { id, type: "commandExecution", command: id, status: "completed", aggregatedOutput: id } }],
+      nextCursor, backwardsCursor: null,
+    });
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, page("first", "next"));
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:next`, page("second", "next"));
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    const request = { threadId, turnId, entryId: "activity-first" };
+    try {
+      await Promise.all([
+        expect(client.readThreadActivity(request)).rejects.toThrow(/repeated a thread item cursor/),
+        expect(client.readThreadActivity(request)).rejects.toThrow(/repeated a thread item cursor/),
+      ]);
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:next`, page("second", "last"));
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:last`, page("third", null));
+      const complete = await client.readThreadActivity(request);
+      expect(complete.details.map((detail) => detail.command?.output)).toEqual(["first", "second", "third"]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it.each([3, 100])("reads an exact %i-command group in canonical order with experimental opt-in", async (count) => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const threadId = "bounded-thread";

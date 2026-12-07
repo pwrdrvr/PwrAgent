@@ -8565,9 +8565,8 @@ async function listCodexThreadItems(params: {
       return item as CodexThreadItem;
     }));
     const nextCursor = page.nextCursor ?? undefined;
-    if (!nextCursor || seenCursors.has(nextCursor)) {
-      break;
-    }
+    if (!nextCursor) break;
+    if (seenCursors.has(nextCursor)) throw new Error("Codex repeated a thread item cursor before the turn was complete.");
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
@@ -8903,6 +8902,7 @@ export class CodexAppServerClient {
     model?: string;
     serviceTier?: string;
   }>();
+  private readonly activityReadsByTurn = new Map<string, Promise<Map<string, AppServerThreadActivityEntry>>>();
   private readonly pricingSnapshotReads = new Map<string, Promise<ThreadPricingSnapshot>>();
   // Bumped whenever a turn may have ended (a terminal, a thread status change,
   // a helper turn's cleanup, or a close). History recovery waits on it rather
@@ -12270,9 +12270,24 @@ export class CodexAppServerClient {
       }
     }
     // No transcript file, whole-thread replay, or accounting read is needed.
-    const replay = await this.readThreadTurn({ ...params, resolvingOutput: true });
-    const entry = replay.entries.find((candidate) => candidate.type === "activity" && candidate.id === params.entryId);
-    if (!entry || entry.type !== "activity") throw new Error("Activity details are no longer available. Reload the thread.");
+    // Several rows or viewers can expand the same turn before its last page
+    // arrives. Share that walk and its index only while the read is pending.
+    const key = JSON.stringify([this.closeGeneration, params.threadId, params.turnId]);
+    let pending = this.activityReadsByTurn.get(key);
+    if (!pending) {
+      pending = this.readThreadTurn({ threadId: params.threadId, turnId: params.turnId, resolvingOutput: true })
+        .then((replay) => {
+          const activities = new Map<string, AppServerThreadActivityEntry>();
+          for (const entry of replay.entries) {
+            if (entry.type === "activity") activities.set(entry.id, entry);
+          }
+          return activities;
+        })
+        .finally(() => this.activityReadsByTurn.delete(key));
+      this.activityReadsByTurn.set(key, pending);
+    }
+    const entry = (await pending).get(params.entryId);
+    if (!entry) throw new Error("Activity details are no longer available. Reload the thread.");
     return entry;
   }
 
