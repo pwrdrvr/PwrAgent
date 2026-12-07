@@ -218,7 +218,13 @@ test("renders a wide assistant markdown findings table without crushing the colu
       .poll(async () => await app.getClipboardSnapshot())
       .toMatchObject({ text: harnessTableBlock.slice(harnessTableBlock.indexOf("| Harness")) });
 
-    await harnessProseMessage
+    // The message's Copy sits under its last segment, after the split-off
+    // table, and still copies the whole message.
+    await expect(harnessProseMessage.getByRole("button", { name: "Copy message" })).toHaveCount(0);
+    await transcript
+      .locator(".transcript-message--assistant")
+      .filter({ hasText: "Implementation note" })
+      .first()
       .getByRole("button", { name: "Copy message" })
       .click();
     await expect

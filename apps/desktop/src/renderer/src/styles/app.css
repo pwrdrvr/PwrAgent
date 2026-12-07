@@ -34865,14 +34865,20 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
    inside its 10px bottom padding, and a last answer resting at the end
    reaches 4px into that padding (its -4px margin). A -4px inset leaves that
    answer's row where it is instead of lifting it over its own last line,
-   and pins a row 6px above the visible edge. */
+   and pins a row 6px above the visible edge.
+
+   It pins only while it shows. Hidden, it stays static at the answer's end:
+   a pinned row at opacity 0 still took the pointer over the text beneath
+   it, and on touch, where it always shows, it would cover that text for
+   good. An answer split around a wide table keeps the row under its last
+   segment, and hovering or focusing any segment of the entry shows it. */
 .transcript-message:has(> .transcript-message__answer-actions) {
   padding-bottom: 0;
   margin-bottom: -4px;
 }
 
 .transcript-message__answer-actions {
-  position: sticky;
+  position: static;
   bottom: -4px;
   z-index: 3;
   display: flex;
@@ -34890,7 +34896,10 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 .transcript-message:hover > .transcript-message__answer-actions,
 .transcript-message:focus-within > .transcript-message__answer-actions,
+.transcript-list__item:hover > .transcript-message > .transcript-message__answer-actions,
+.transcript-list__item:focus-within > .transcript-message > .transcript-message__answer-actions,
 .transcript-message__answer-actions:has(> [data-copied="true"]) {
+  position: sticky;
   opacity: 1;
 }
 
@@ -35043,15 +35052,19 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   margin-bottom: 14px;
 }
 
+/* The row's box starts at the bubble's border edge and pads its buttons 2px
+   down, so the pointer never crosses a gap that belongs to neither the
+   bubble nor the row on its way to Copy: either one keeps the bubble
+   hovered. */
 .transcript-message__controls {
   position: absolute;
-  top: calc(100% + 3px);
+  top: calc(100% + 1px);
   inset-inline-end: 0;
   display: inline-flex;
   align-items: center;
   /* 20px targets 26px apart clear WCAG 2.5.8's 24px spacing. */
   gap: 6px;
-  height: 20px;
+  padding-top: 2px;
 }
 
 /* Ghost buttons, as in bb and t3code: no frame until you point at one. */

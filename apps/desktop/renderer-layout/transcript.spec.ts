@@ -1566,7 +1566,8 @@ test("stays scrolled up on overlay-scrollbar drag or focused-child PageUp during
 // edge under an answer. The row never covers another entry, and while you
 // read a long answer whose end is out of view, its Copy stays in view and
 // clickable. Before this, your controls floated to the left of the bubble
-// and an answer's Copy hung below its last line, off screen.
+// and an answer's Copy hung below its last line, off screen. A hidden row
+// pins nowhere, so it never takes the pointer over the text.
 for (const useWindow of [false, true]) {
   test(`message actions sit under each message and stay reachable on a long answer${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
     await open(page);
@@ -1646,6 +1647,18 @@ for (const useWindow of [false, true]) {
       const answer = element.querySelector<HTMLElement>('[data-entry-id="long-answer"] article')!;
       element.scrollTop += answer.getBoundingClientRect().top - element.getBoundingClientRect().top - 40;
     });
+    // Hidden, the row pins nowhere: the text where it would pin, at the
+    // bottom-left of the view, stays the pointer's.
+    await page.mouse.move(1_500, 1_500);
+    const underHiddenRow = await scroller.evaluate((element) => {
+      const box = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + 30, box.bottom - 14);
+      return {
+        inRow: Boolean(hit?.closest(".transcript-message__answer-actions")),
+        inAnswer: Boolean(hit?.closest('[data-entry-id="long-answer"]')),
+      };
+    });
+    expect(underHiddenRow, "a hidden row leaves the text under it to the pointer").toEqual({ inRow: false, inAnswer: true });
     const answer = page.locator('[data-entry-id="long-answer"] article.transcript-message--assistant').last();
     await answer.hover({ position: { x: 200, y: 200 } });
     await expect(answer.locator(".transcript-message__answer-actions")).toHaveCSS("opacity", "1");
@@ -1673,5 +1686,63 @@ for (const useWindow of [false, true]) {
         expect(overlaps(g.row!, other), `${id}: row covers another message`).toBe(false);
       }
     }
+  });
+}
+
+// An answer split around a wide table keeps its Copy under its last segment,
+// and hovering any segment shows it.
+for (const useWindow of [false, true]) {
+  test(`a split answer's Copy shows from any segment${useWindow ? " (windowed)" : ""}`, async ({ page }) => {
+    await open(page);
+    await page.evaluate((useWindow) => {
+      const turn = { id: "turn-split", status: "completed" as const, startedAt: 1_000, completedAt: 9_000 };
+      const intro = Array.from(
+        { length: 24 },
+        (_, index) => `Finding ${index + 1}: the harness setup differs by platform and by sign-in method.`,
+      ).join("\n\n");
+      const table = [
+        "| Harness | Executable | Install | First run |",
+        "|---|---|---|---|",
+        "| Alpha | `alpha` | Shell installer | Browser sign-in |",
+        "| Beta | `beta` | Package manager | API key |",
+      ].join("\n");
+      window.transcriptLayout.renderEntries([
+        { type: "message", id: "ask", role: "user", text: "Compare the harnesses.", turn, createdAt: 1_000 },
+        {
+          type: "message",
+          id: "split-answer",
+          role: "assistant",
+          phase: "final",
+          text: `${intro}\n\n${table}\n\nKeep the matrix scrollable.`,
+          turn,
+          createdAt: 8_000,
+        },
+      ], { height: 560, useWindow });
+    }, useWindow);
+    const scroller = page.locator(".transcript-list__items");
+    const segments = page.locator('[data-entry-id="split-answer"] article.transcript-message');
+    await expect(segments).toHaveCount(3);
+    const row = segments.last().locator(":scope > .transcript-message__answer-actions");
+    await expect(segments.first().locator(".transcript-message__answer-actions")).toHaveCount(0);
+
+    // Read the intro from its top: hovering it shows the Copy under the
+    // last segment.
+    await scroller.evaluate((element) => {
+      const answer = element.querySelector<HTMLElement>('[data-entry-id="split-answer"] article')!;
+      element.scrollTop += answer.getBoundingClientRect().top - element.getBoundingClientRect().top - 40;
+    });
+    await page.mouse.move(1_500, 1_500);
+    await expect(row).toHaveCSS("opacity", "0");
+    await segments.first().hover({ position: { x: 200, y: 60 } });
+    await expect(row).toHaveCSS("opacity", "1");
+    await segments.last().evaluate((element) => element.scrollIntoView({ block: "end" }));
+    await segments.last().hover({ position: { x: 20, y: 4 } });
+    const copy = row.getByRole("button", { name: "Copy message" });
+    const box = (await copy.boundingBox())!;
+    const hit = await page.evaluate(({ x, y }) => {
+      const element = document.elementFromPoint(x, y);
+      return element?.closest("[aria-label='Copy message']") !== null;
+    }, { x: box.x + box.width / 2, y: box.y + box.height / 2 });
+    expect(hit, "Copy under the last segment is clickable").toBe(true);
   });
 }
