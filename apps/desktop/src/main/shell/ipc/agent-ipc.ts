@@ -17,6 +17,8 @@ import {
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
   AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
   AGENT_LIST_CODEX_HOOKS_CHANNEL,
+  AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+  AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
 } from "../../../shared/ipc";
 import { projectThreadDisplayEvent } from "../../app-server/thread-display-events";
 import { getDesktopNavigationQueryPool } from "../../app-server/navigation-query-pool";
@@ -127,6 +129,8 @@ import {
   type ApproveGuardianDeniedActionResponse,
   type ListCodexHooksRequest,
   type ListCodexHooksResponse,
+  type CodexTokenMiserHookConsent,
+  type ReadCodexTokenMiserHookConsent,
   type SubmitServerRequestRequest,
   type SubmitServerRequestResponse,
   type TrustCodexProjectRequest,
@@ -1668,6 +1672,26 @@ export function registerAgentIpcHandlers(): void {
           .approveGuardianDeniedAction(stripFederationTarget(request));
       }
       return await registry.approveGuardianDeniedAction(request);
+    },
+  );
+
+  ipcMain.removeHandler(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
+  ipcMain.handle(
+    AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+    async (_event, options?: ReadCodexTokenMiserHookConsent): Promise<CodexTokenMiserHookConsent | null> =>
+      await registry.readCodexTokenMiserHookConsent({
+        revealDeclined: options?.revealDeclined === true,
+        includeSettled: options?.includeSettled === true,
+      }),
+  );
+  ipcMain.removeHandler(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
+  ipcMain.handle(
+    AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+    async (_event, id: string, decision: string): Promise<CodexTokenMiserHookConsent | null> => {
+      if (typeof id !== "string" || (decision !== "approve" && decision !== "continue")) {
+        throw new Error("Invalid Token Miser hook consent decision.");
+      }
+      return await registry.decideCodexTokenMiserHookConsent(id, decision);
     },
   );
 

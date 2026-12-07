@@ -1,3 +1,4 @@
+import { useTokenMiserComposerConsent } from "./TokenMiserHookConsentCard";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
@@ -7773,6 +7774,26 @@ function useComposerController(props: ComposerProps) {
     props.onUpdateLaunchpad,
   ]);
 
+  const tokenMiserConsent = useTokenMiserComposerConsent(props.desktopApi, composerScopeKey);
+  const confirmTokenMiserSend = (): Promise<boolean> | undefined => {
+    if (backendKind !== "codex" || filesystemFederationTarget?.scope === "remote"
+        || !props.desktopApi?.readCodexTokenMiserHookConsent
+        || !(props.tokenMiserCaptureEnabled || props.tokenMiserEnabled)
+        || !(props.launchpad?.tokenMiserEnabled ?? props.thread?.tokenMiserEnabled ?? props.tokenMiserDefaultEnabled)) {
+      return undefined;
+    }
+    const before = latestDraftSnapshotRef.current.snapshot;
+    return tokenMiserConsent.waitForDecision().then((proceed) => {
+      const current = latestDraftSnapshotRef.current.snapshot;
+      return proceed && isLiveComposerScope(composerScopeKey)
+        && before.draft === current.draft
+        && before.editorDocument === current.editorDocument
+        && before.imageAttachments === current.imageAttachments
+        && before.fileAttachments === current.fileAttachments
+        && before.skillTokens === current.skillTokens;
+    });
+  };
+
   const submitReviewCommand = async (reviewCommand: {
     cwd?: string;
     displayText: string;
@@ -7834,6 +7855,9 @@ function useComposerController(props: ComposerProps) {
     }
 
     setSendError(undefined);
+    const hookDecision = options?.queued ? undefined : confirmTokenMiserSend();
+    if (hookDecision && !await hookDecision) return;
+
     const submission = { key: submissionKey, scopeKey: composerScopeKey };
     inFlightReviewSubmissionRef.current = submission;
     const clearReviewSubmission = () => {
@@ -10655,6 +10679,10 @@ function useComposerController(props: ComposerProps) {
       }
       return;
     }
+
+    if (props.disabled || !hasLiveComposerContent()) return;
+    const hookDecision = confirmTokenMiserSend();
+    if (hookDecision && !await hookDecision) return;
 
     // Unarmed schedule ("send now" on an edited scheduled message) — clear the
     // pending time so the toggle doesn't reappear after the immediate send.
@@ -17919,6 +17947,7 @@ function useComposerController(props: ComposerProps) {
             push the input or its toolbar off the window. See
             `composer-band-bounds.test.ts`. */}
         {renderComposerBand()}
+        {tokenMiserConsent.card}
         {/* Outside the band, which hides itself when it is empty. A bare live
             region, not role="status": several E2E specs expect the window's
             only status to be the turn's own. */}

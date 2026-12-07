@@ -61,7 +61,6 @@ import type { AutomaticCommandTokenMiser } from "../token-miser/automatic-comman
 import type { BoundedCommandCaller } from "../token-miser/bounded-command";
 import type { BoundedCommandHelper } from "../token-miser/bounded-command-helper";
 import type { TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
-import type { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
 import type { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
 import type { TokenMiserService } from "../token-miser/token-miser-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -318,7 +317,6 @@ export interface RegistryDependencies {
   tokenMiserHookBridge?: TokenMiserHookBridge;
   tokenMiserCodeModeReducerDescriptorPath?: string;
   tokenMiserStateDir?: string;
-  tokenMiserPluginManager?: TokenMiserPluginManager;
   acpWorktreeRepositoryResolver: (
     cwd: string,
     options?: { fresh?: boolean },

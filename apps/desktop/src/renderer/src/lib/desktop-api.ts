@@ -389,6 +389,8 @@ import type {
   ApproveGuardianDeniedActionRequest,
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
+  CodexTokenMiserHookConsent,
+  ReadCodexTokenMiserHookConsent,
   ListCodexHooksResponse,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -1811,6 +1813,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   approveGuardianDeniedAction?: (
     request: ApproveGuardianDeniedActionRequest,
   ) => Promise<ApproveGuardianDeniedActionResponse>;
+  readCodexTokenMiserHookConsent?: (options?: ReadCodexTokenMiserHookConsent) => Promise<CodexTokenMiserHookConsent | null>;
+  decideCodexTokenMiserHookConsent?: (
+    id: string,
+    decision: "approve" | "continue",
+  ) => Promise<CodexTokenMiserHookConsent | null>;
   listCodexHooks?: (
     request?: ListCodexHooksRequest,
   ) => Promise<ListCodexHooksResponse>;

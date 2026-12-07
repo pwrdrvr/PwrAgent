@@ -22,7 +22,7 @@ import {
   parseCodexPreToolUsePayload,
   TokenMiserHookBridge,
 } from "../token-miser/token-miser-hook-bridge";
-import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
+import { CODEX_TOKEN_MISER_HOOKS } from "../token-miser/token-miser-codex-hooks";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import {
   estimateTokenCount,
@@ -74,153 +74,82 @@ describe("stock upstream Codex Token Miser v2 end-to-end harness", () => {
     vi.restoreAllMocks();
   });
 
-  it.skipIf(process.platform === "win32")("prepares runtime, installs plugin, and trusts only PwrAgent plugin hooks on stock Codex without legacy fork capabilities", async () => {
-    const runCodexCommand = vi.fn(async () => undefined);
-    const pluginManager = new TokenMiserPluginManager({
-      stateDir: path.join(directory, "tm-state"),
-      profileName: "default",
-      executablePath: process.execPath,
-      hookEntryPath: path.join(directory, "token-miser-hook.js"),
-      platform: "darwin",
-      runCodexCommand,
-    });
+  it.skipIf(process.platform === "win32")("requires a current explicit decision before writing Codex hook trust", async () => {
     const service = new TokenMiserService({
       store: tokenMiserStore,
       isEnabled: () => false,
       isEnabledByDefault: () => true,
       generateSummary: async () => ({ status: "unavailable", reason: "stock_codex" }),
     });
-    hookBridge = new TokenMiserHookBridge({
-      stateDir: path.join(directory, "tm-state"),
-      service,
-    });
-
-    type BatchWriteParams = Parameters<NonNullable<BackendClient["batchWriteConfig"]>>[0];
-    const batchWrites: BatchWriteParams[] = [];
-    const preKey = `${pluginManager.pluginId}:hooks/hooks.json:pre_tool_use:0:0`;
-    const postKey = `${pluginManager.pluginId}:hooks/hooks.json:post_tool_use:0:0`;
-    const thirdPartyKey = "other-plugin@other-marketplace:hooks/hooks.json:pre_tool_use:0:0";
-
+    hookBridge = new TokenMiserHookBridge({ stateDir: path.join(directory, "tm-state"), service });
+    let revision = 1;
+    const saved = new Map();
     const listHooks = vi.fn(async (): Promise<ListCodexHooksResponse> => ({
       supported: true,
       data: [{
-        cwd: directory,
-        warnings: [],
-        errors: [],
-        hooks: [
-          {
-            key: preKey,
-            eventName: "preToolUse",
-            matcher: "Bash",
-            statusMessage: null,
-            sourcePath: "/tmp/cache/hooks.json",
-            source: "plugin",
-            pluginId: pluginManager.pluginId,
-            enabled: true,
-            isManaged: false,
-            currentHash: "sha256:pre-hash/sha256:bundle-hash",
-            trustStatus: "untrusted",
-            handlerType: "command",
-            command: "node hook.js --codex-pre-tool-use",
-          },
-          {
-            key: postKey,
-            eventName: "postToolUse",
-            matcher: null,
-            statusMessage: null,
-            sourcePath: "/tmp/cache/hooks.json",
-            source: "plugin",
-            pluginId: pluginManager.pluginId,
-            enabled: true,
-            isManaged: false,
-            currentHash: "sha256:post-hash/sha256:bundle-hash",
-            trustStatus: "untrusted",
-            handlerType: "command",
-            command: "node hook.js",
-          },
-          {
-            key: thirdPartyKey,
-            eventName: "preToolUse",
-            matcher: "Bash",
-            statusMessage: null,
-            sourcePath: "/tmp/other/hooks.json",
-            source: "plugin",
-            pluginId: "other-plugin@other-marketplace",
-            enabled: true,
-            isManaged: false,
-            currentHash: "sha256:other-hash/sha256:other-bundle",
-            trustStatus: "untrusted",
-            handlerType: "command",
-            command: "echo other",
-          },
-        ],
+        cwd: directory, warnings: [], errors: [],
+        hooks: CODEX_TOKEN_MISER_HOOKS.map((declaration) => {
+          const currentHash = `${declaration.eventName}-opaque-${revision}`;
+          return {
+            key: declaration.key, eventName: declaration.eventName, matcher: declaration.matcher, command: declaration.command,
+            statusMessage: declaration.status, sourcePath: "/<session-flags>/config.toml",
+            source: "sessionFlags", pluginId: null, enabled: false, isManaged: false, handlerType: "command",
+            currentHash, trustStatus: saved.get(declaration.key) === currentHash ? "trusted" : "untrusted",
+          };
+        }),
       }],
     }));
-    const batchWriteConfig = vi.fn(async (params: BatchWriteParams) => {
-      batchWrites.push(params);
+    const batchWriteConfig = vi.fn(async (params: Parameters<NonNullable<BackendClient["batchWriteConfig"]>>[0]) => {
+      for (const [key, state] of Object.entries(params.edits[0]!.value as Record<string, { trusted_hash: string }>)) {
+        saved.set(key, state.trusted_hash);
+      }
       return { status: "ok", version: "sha256:next", filePath: "/tmp/config.toml" };
     });
-    const readServerCapabilities = vi.fn(async () => {
-      throw new Error("Method not found: server/capabilities/read");
-    });
-
     const codexClient = {
       close: async () => {},
       getInitializeResult: async () => ({ methods: [] }),
       listThreads: async () => [],
       onNotification: () => () => {},
       onRequest: () => () => {},
-      readServerCapabilities,
       listHooks,
       batchWriteConfig,
     } as unknown as BackendClient;
-
     registry = createDesktopBackendRegistry({
-      codexClient,
-      overlayStore,
-      tokenMiserStore,
+      codexClient, overlayStore, tokenMiserStore,
       resolveTokenMiserEnabled: () => false,
       resolveTokenMiserBoundedCommands: () => true,
     });
-    const raw = registry as unknown as {
-      tokenMiserHookBridge?: TokenMiserHookBridge;
-      tokenMiserPluginManager?: TokenMiserPluginManager;
-      tokenMiserStateDir?: string;
-      resolveTokenMiserCodexRuntimeFn?: () => Promise<{ codexCommand: string; codexEnv: NodeJS.ProcessEnv }>;
-    };
-    raw.tokenMiserHookBridge = hookBridge;
-    raw.tokenMiserPluginManager = pluginManager;
-    raw.tokenMiserStateDir = path.join(directory, "tm-state");
-    raw.resolveTokenMiserCodexRuntimeFn = async () => ({
-      codexCommand: "/opt/homebrew/bin/codex",
-      codexEnv: { CODEX_HOME: path.join(directory, "codex-home") },
+    Object.assign(registry, { tokenMiserHookBridge: hookBridge, tokenMiserStateDir: path.join(directory, "tm-state") });
+
+    await Promise.all([registry.prepareTokenMiserRuntimeAtStartup(), registry.prepareTokenMiserRuntimeAtStartup()]);
+    expect(listHooks).toHaveBeenCalledTimes(1);
+    expect(batchWriteConfig).not.toHaveBeenCalled();
+    const shown = await registry.readCodexTokenMiserHookConsent();
+    expect(shown).toMatchObject({ status: "needsApproval" });
+
+    revision++;
+    const changed = await registry.decideCodexTokenMiserHookConsent(shown!.id, "approve");
+    expect(changed?.id).not.toBe(shown!.id);
+    expect(batchWriteConfig).not.toHaveBeenCalled();
+    expect(await registry.decideCodexTokenMiserHookConsent(changed!.id, "approve")).toBeNull();
+    expect(batchWriteConfig).toHaveBeenCalledExactlyOnceWith({
+      edits: [{
+        keyPath: "hooks.state",
+        value: Object.fromEntries(changed!.hooks.map((hook) => [hook.key, { trusted_hash: hook.currentHash }])),
+        mergeStrategy: "upsert",
+      }],
+      reloadUserConfig: true,
     });
-
-    await registry.prepareTokenMiserRuntimeAtStartup();
-
-    // Legacy fork capability probe is NOT required when only v2 is enabled.
-    expect(readServerCapabilities).not.toHaveBeenCalled();
-    expect(runCodexCommand).toHaveBeenCalledTimes(3);
-    expect(listHooks).toHaveBeenCalledTimes(1);
-    expect(batchWrites).toEqual([{
-      edits: [
-        {
-          keyPath: `hooks.state.${JSON.stringify(preKey)}.trusted_hash`,
-          value: "sha256:pre-hash/sha256:bundle-hash",
-          mergeStrategy: "replace",
-        },
-        {
-          keyPath: `hooks.state.${JSON.stringify(postKey)}.trusted_hash`,
-          value: "sha256:post-hash/sha256:bundle-hash",
-          mergeStrategy: "replace",
-        },
-      ],
-    }]);
-
-    // Second call is memoized and does not re-write config.toml.
-    await registry.prepareTokenMiserRuntimeAtStartup();
-    expect(listHooks).toHaveBeenCalledTimes(1);
-    expect(batchWrites).toHaveLength(1);
+    expect((await registry.readCodexTokenMiserHookConsent({ includeSettled: true }))?.status).toBe("approved");
+    revision++;
+    const next = await registry.readCodexTokenMiserHookConsent();
+    expect(await registry.decideCodexTokenMiserHookConsent(next!.id, "continue")).toBeNull();
+    revision++;
+    Object.assign(registry, { tokenMiserHookPreference: undefined });
+    expect(await registry.readCodexTokenMiserHookConsent()).toBeNull();
+    expect((await registry.readCodexTokenMiserHookConsent({ includeSettled: true }))?.status).toBe("declined");
+    expect((await registry.readCodexTokenMiserHookConsent({ revealDeclined: true }))?.status).toBe("needsApproval");
+    expect(batchWriteConfig).toHaveBeenCalledTimes(1);
   });
 
   it.skipIf(process.platform === "win32")(

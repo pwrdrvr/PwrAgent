@@ -44155,6 +44155,13 @@ div.composer-error-row__toggle {
   line-height: 1.4;
 }
 
+.transcript-request__hook-command {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .transcript-request__fact-mono {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -71593,6 +71600,18 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 /* Token Miser (v2): the two worked examples, then one model pill per
    thread type under the excerpt picker. */
+.settings-token-miser-hooks__status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-token-miser-hooks__review {
+  grid-column: 1 / -1;
+  padding: 0 16px 12px;
+}
+
 .settings-token-miser__examples {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));

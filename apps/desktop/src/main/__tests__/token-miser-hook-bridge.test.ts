@@ -809,7 +809,7 @@ describe("TokenMiserHookBridge", () => {
     expect(nonBash.status).toBe(200);
     expect(await nonBash.json()).toEqual({ hookOutput: null });
 
-    const confirmed = await fetch(postUrl, {
+    const post = () => fetch(postUrl, {
       method: "POST",
       headers: { Authorization: `Bearer ${descriptor.token}` },
       body: JSON.stringify({
@@ -822,8 +822,11 @@ describe("TokenMiserHookBridge", () => {
         tool_response: "Output reference: o1 (...)",
       }),
     });
-    expect(confirmed.status).toBe(200);
-    expect(await confirmed.json()).toEqual({ hookOutput: null });
+    const confirms = await Promise.all([post(), post()]);
+    for (const confirmed of confirms) {
+      expect(confirmed.status).toBe(200);
+      expect(await confirmed.json()).toEqual({ hookOutput: null });
+    }
     expect(seenPost).toEqual([
       {
         threadId: "codex-thread-1",

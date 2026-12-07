@@ -1160,6 +1160,18 @@ export type CodexHookMetadataSummary = {
   tool?: string;
 };
 
+export type CodexTokenMiserHookConsent = {
+  id: string;
+  status: "needsApproval" | "approved" | "declined";
+  hooks: CodexHookMetadataSummary[];
+  previouslyApprovedCommands?: Record<string, string>;
+};
+
+export type ReadCodexTokenMiserHookConsent = {
+  revealDeclined?: boolean;
+  includeSettled?: boolean;
+};
+
 export type CodexHooksListDirectoryEntry = {
   cwd: string;
   hooks: CodexHookMetadataSummary[];

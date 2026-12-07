@@ -794,6 +794,51 @@ function autoFixMenuItemDisabled(): string | null {
 }
 
 describe("Composer", () => {
+  it.each([
+    ["Approve and send", "approve"],
+    ["Send without Token Miser", "continue"],
+    ["Keep draft", null],
+  ] as const)("holds a local Codex draft until %s", async (label, decision) => {
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "hook-thread", turnId: "fixture-turn" }));
+    const decide = vi.fn(async () => null);
+    render(
+      <Composer
+        desktopApi={{
+          startTurn,
+          readCodexTokenMiserHookConsent: async () => ({
+            id: "request-1", status: "needsApproval", hooks: [{
+              key: "hook-key", source: "sessionFlags", sourcePath: "/<session-flags>/config.toml",
+              eventName: "preToolUse", matcher: "Bash", statusMessage: null,
+              enabled: false, isManaged: false, pluginId: null, handlerType: "command",
+              command: "fixture relay source", currentHash: "opaque", trustStatus: "untrusted",
+            }],
+          }),
+          decideCodexTokenMiserHookConsent: decide,
+        }}
+        disabled={false}
+        skills={[]}
+        thread={{ id: "hook-thread", title: "Fixture", titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }}
+        tokenMiserCaptureEnabled
+        tokenMiserDefaultEnabled
+      />
+    );
+    const reply = screen.getByLabelText("Reply");
+    fireEvent.change(reply, { target: { value: "Run the fixture suite." } });
+    fireEvent.submit(reply.closest("form")!);
+    const card = await screen.findByRole("group", { name: "Token Miser hook approval" });
+    expect(startTurn).not.toHaveBeenCalled();
+    fireEvent.click(within(card).getByRole("button", { name: label }));
+    if (decision) {
+      await waitFor(() => expect(startTurn).toHaveBeenCalledTimes(1));
+      expect(decide).toHaveBeenCalledExactlyOnceWith("request-1", decision);
+    } else {
+      await waitFor(() => expect(card).not.toBeInTheDocument());
+      expect(decide).not.toHaveBeenCalled();
+      expect(startTurn).not.toHaveBeenCalled();
+      expect(screen.getByLabelText("Reply")).toHaveTextContent("Run the fixture suite.");
+    }
+  });
+
   it.each(["$", "/"])("checks skill freshness once per %s picker opening, across query and summary updates", (prefix) => {
     const refresh = vi.fn();
     const thread: NavigationThreadSummary = {

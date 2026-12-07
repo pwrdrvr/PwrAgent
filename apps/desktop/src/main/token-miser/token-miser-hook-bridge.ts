@@ -191,6 +191,8 @@ export class TokenMiserHookBridge {
     string,
     PendingReduction
   >();
+  private readonly codexPreToolUse = new Map<string, Promise<CodexPreToolUseHookOutput | undefined>>();
+  private readonly codexPostToolUse = new Map<string, Promise<void>>();
   private readonly acceptanceTimeoutMs: number;
   readonly bridgeDescriptorPath: string;
   readonly codeModeReducerDescriptorPath: string;
@@ -326,6 +328,8 @@ export class TokenMiserHookBridge {
     const server = this.server;
     this.server = undefined;
     this.descriptor = undefined;
+    this.codexPreToolUse.clear();
+    this.codexPostToolUse.clear();
     await this.disposePendingReductions();
     await Promise.all([
       fs.rm(this.bridgeDescriptorPath, { force: true }),
@@ -528,6 +532,24 @@ export class TokenMiserHookBridge {
     }
   }
 
+  private runCodexHookOnce<T>(
+    events: Map<string, Promise<T>>,
+    payload: unknown,
+    run: (payload: unknown) => Promise<T>,
+  ): Promise<T> {
+    const parsed = payload as { session_id?: unknown; turn_id?: unknown; tool_use_id?: unknown } | null;
+    if (typeof parsed?.session_id !== "string" || typeof parsed?.tool_use_id !== "string") {
+      return run(payload);
+    }
+    const key = JSON.stringify([parsed.session_id, parsed.turn_id, parsed.tool_use_id]);
+    const cached = events.get(key);
+    if (cached) return cached;
+    const result = run(payload);
+    events.set(key, result);
+    if (events.size > 128) events.delete(events.keys().next().value!);
+    return result;
+  }
+
   private async handleCodexPreToolUseRequest(
     request: IncomingMessage,
     response: ServerResponse,
@@ -536,7 +558,7 @@ export class TokenMiserHookBridge {
       const body = await readBody(request);
       const payload: unknown = JSON.parse(body);
       const hookOutput = this.options.handleCodexPreToolUse
-        ? await this.options.handleCodexPreToolUse(payload)
+        ? await this.runCodexHookOnce(this.codexPreToolUse, payload, this.options.handleCodexPreToolUse)
             .catch((): undefined => undefined)
         : undefined;
       sendJson(response, 200, { hookOutput: hookOutput ?? null });
@@ -554,7 +576,7 @@ export class TokenMiserHookBridge {
       const body = await readBody(request);
       const payload: unknown = JSON.parse(body);
       if (this.options.handleCodexPostToolUse) {
-        await this.options.handleCodexPostToolUse(payload)
+        await this.runCodexHookOnce(this.codexPostToolUse, payload, this.options.handleCodexPostToolUse)
           .catch(() => undefined);
       }
       sendJson(response, 200, { hookOutput: null });
