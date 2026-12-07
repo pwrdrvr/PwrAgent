@@ -25,7 +25,7 @@ import {
   THREAD_DOCK_DRAG_LIFT_EVENT,
   TOP_DOCK_CLASS,
   TOP_DOCK_RESERVE_CHANGE_EVENT,
-  TOP_DOCK_RESERVE_PROPERTY as RESERVE_PROPERTY,
+  DOCK_RESERVE_PROPERTY as RESERVE_PROPERTY,
   TOP_DOCK_RESERVE_SAMPLE_EVENT,
   bottomDockReserve,
   clearTopDockReserve,
@@ -138,9 +138,10 @@ function unliftedStickyExtent(element: Element, stickyEdge: number, lift: number
   if (lift === 0 || height <= 0) return extent;
   // The divider's origin marker sits at its normal-flow top.
   const origin = element.previousElementSibling;
+  if (!origin?.classList.contains("directory-row__thread-divider-origin")) return extent;
   // The computed inset already includes the lift.
   const inset = Number.parseFloat(getComputedStyle(element).bottom);
-  if (!origin || !Number.isFinite(inset)) return extent;
+  if (!Number.isFinite(inset)) return extent;
   const flowTop = origin.getBoundingClientRect().top;
   const top = Math.max(extent.top, Math.min(flowTop, stickyEdge - inset * zoom + lift - height));
   return { top, bottom: top + height };
@@ -272,8 +273,12 @@ function measure(
     // as the top resolves its headers without the reserve.
     const zoom = lane.currentCSSZoom ?? 1;
     const lift = bottomReserve * zoom;
-    // The scrollport's bottom: above a bottom border or horizontal scrollbar.
-    const stickyEdge = listBottom - (lane.offsetHeight - lane.clientTop - lane.clientHeight) * zoom;
+    // Where a bottom-stuck box's inset is measured from: the scrollport's
+    // bottom (above a bottom border or horizontal scrollbar), less the lane's
+    // end pad, which Chromium keeps sticky boxes above.
+    const endPad = lift > 0 ? Number.parseFloat(getComputedStyle(lane).paddingBottom) || 0 : 0;
+    const stickyEdge = listBottom
+      - (lane.offsetHeight - lane.clientTop - lane.clientHeight + endPad) * zoom;
     bandBottom = stuckBandBottom(listBottom, stickyMembers(lane, elements).dividers,
       lift > 0 ? (element) => unliftedStickyExtent(element, stickyEdge, lift, zoom) : extentOf);
   }

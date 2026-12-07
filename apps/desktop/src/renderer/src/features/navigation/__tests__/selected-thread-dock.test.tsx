@@ -295,7 +295,8 @@ describe("SelectedThreadDock", () => {
    * y=500 while the project's pins run past it; its own place in the flow
    * is far below, at y=1200. While the region carries the bottom class, the
    * divider sticks higher by the reserve, as the headers stick lower for a
-   * top dock.
+   * top dock. As in the app, the lane has a 16px end pad that sticky boxes
+   * stop above, and the divider's inset cancels it.
    */
   function stickDividerToBottom(region: HTMLElement): HTMLElement {
     const divider = region.querySelector<HTMLElement>(".directory-row__thread-divider")!;
@@ -305,10 +306,14 @@ describe("SelectedThreadDock", () => {
       return { x: 0, y: top, top, bottom: top + 24, left: 0, right: 300, width: 300, height: 24, toJSON: () => ({}) } as DOMRect;
     });
     place(region.querySelector(".directory-row__thread-divider-origin")!, 1200, 0);
+    const lane = region.querySelector<HTMLElement>(".directory-groups")!;
     const computed = window.getComputedStyle.bind(window);
     vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+      if (element === lane) {
+        return { paddingBottom: "16px", overflowY: "auto", getPropertyValue: () => "" } as unknown as CSSStyleDeclaration;
+      }
       if (element !== divider) return computed(element, pseudo);
-      return { bottom: `${lifted()}px`, getPropertyValue: () => "" } as unknown as CSSStyleDeclaration;
+      return { bottom: `${lifted() - 16}px`, getPropertyValue: () => "" } as unknown as CSSStyleDeclaration;
     });
     return divider;
   }

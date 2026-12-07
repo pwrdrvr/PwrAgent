@@ -20,7 +20,7 @@ export const TOP_DOCK_CLASS = "has-selected-thread-dock-top";
 /** On the lane region while the dock is at the bottom. */
 export const BOTTOM_DOCK_CLASS = "has-selected-thread-dock-bottom";
 /** On the lane region: the card plus its plate, in px. */
-export const TOP_DOCK_RESERVE_PROPERTY = "--selected-thread-dock-reserve";
+export const DOCK_RESERVE_PROPERTY = "--selected-thread-dock-reserve";
 /**
  * Dispatched on the lane region, synchronously, whenever the reserve the
  * headers stick under changes: the dock arriving at the top, leaving it, or
@@ -43,7 +43,7 @@ function dockReserve(element: Element, edgeClass: string): number {
   if (!region?.classList.contains(edgeClass)) {
     return 0;
   }
-  const reserve = Number.parseFloat(region.style.getPropertyValue(TOP_DOCK_RESERVE_PROPERTY));
+  const reserve = Number.parseFloat(region.style.getPropertyValue(DOCK_RESERVE_PROPERTY));
   return Number.isFinite(reserve) && reserve > 0 ? reserve : 0;
 }
 
