@@ -280,6 +280,14 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     bottom; stuck together at the bottom, Unpinned sits above Settled and the
     band ends above both. Its fold is `settledCollapsed` (absent means
     folded), saved on the owner like the Unpinned fold.
+  - An open Settled section folds itself, saved like a click, once none of
+    its rows has been visible, and neither focus, the selected thread, nor
+    its Archive Settled menu has been in it, for two minutes
+    (`settled-auto-fold.ts`). Rows under the header, the stuck divider, or
+    the selected-thread dock at the top of the list are not visible. It never
+    folds mid-scroll, and a fold above the viewport holds the rows on screen
+    in place. It never folds the selected thread's section: the selected row
+    would move into the folded section's slot and scroll itself into view.
   - Settled rows page as their own resource (`directory-settled:<key>`,
     `settled: "only"`); Unpinned then asks `settled: "exclude"`, and so does
     each tray (`children` with `settled: "exclude"`), which leaves out the

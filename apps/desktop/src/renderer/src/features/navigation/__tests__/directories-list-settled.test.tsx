@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildThreadIdentityKey, type NavigationQueryPage, type NavigationQueryRequest, type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
@@ -9,6 +9,7 @@ import { createNavigationPageState, navigationThreadSelectionKey } from "../../.
 import type { NavigationWindowResource } from "../../../lib/navigation-window-queries";
 import { FixtureDirectoriesList as DirectoriesList } from "../../../test/navigation-presentation-fixture";
 import { buildLargeDirectoryFixture } from "./fixtures/directory-performance";
+import { SETTLED_AUTO_FOLD_MS, SETTLED_AUTO_FOLD_SAMPLE_MS } from "../settled-auto-fold";
 
 /**
  * A project draws pins, then Unpinned, then Settled. Settled shows only while
@@ -93,6 +94,49 @@ it("lists settled roots once the section is opened, and folds it on its own key"
   fireEvent.click(within(list).getByRole("button", { name: "Hide settled threads for Project 1" }));
   expect(onSetDirectorySettledCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: expect.any(String) }), true);
   expect(onSetDirectoryThreadsCollapsed).not.toHaveBeenCalled();
+});
+
+it("folds an open Settled section the user has left out of view, saved like a click", () => {
+  vi.useFakeTimers();
+  try {
+    // jsdom lays nothing out, so the section's rows are never in view.
+    const { onSetDirectorySettledCollapsed } = renderProject({ settled: 2, settledCollapsed: false });
+    act(() => {
+      vi.advanceTimersByTime(SETTLED_AUTO_FOLD_MS);
+    });
+    expect(onSetDirectorySettledCollapsed).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(SETTLED_AUTO_FOLD_SAMPLE_MS);
+    });
+    expect(onSetDirectorySettledCollapsed).toHaveBeenCalledTimes(1);
+    expect(onSetDirectorySettledCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: expect.any(String) }), true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps an open Settled section whose rows are in view (Chromium search)", () => {
+  // The real markup puts the divider in its own list item. Reading the rows
+  // as the divider's next sibling found none, so an open section folded
+  // after two minutes while the user was reading it.
+  vi.useFakeTimers();
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const box = (top: number, height: number) => ({ top, bottom: top + height, left: 0, right: 100, width: 100, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    if (this.classList.contains("directory-list")) return box(0, 1_000);
+    if (this.classList.contains("directory-row__header")) return box(0, 24);
+    if (this.matches('.directory-row__thread-divider[data-section="settled"]')) return box(40, 24);
+    return box(100, 20);
+  });
+  try {
+    const { onSetDirectorySettledCollapsed } = renderProject({ settled: 2, settledCollapsed: false });
+    act(() => {
+      vi.advanceTimersByTime(SETTLED_AUTO_FOLD_MS * 3);
+    });
+    expect(onSetDirectorySettledCollapsed).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
 });
 
 it("keeps Settled reachable while Unpinned is folded", () => {
