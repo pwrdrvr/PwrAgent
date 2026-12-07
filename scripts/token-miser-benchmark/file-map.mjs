@@ -1,5 +1,6 @@
 // Developer prototype. Run in the agent's normal shell so its file permissions apply.
-import { open } from "node:fs/promises";
+import { open, realpath } from "node:fs/promises";
+import { outlineLanguage } from "../../apps/desktop/src/main/file-outline/file-outline-language.ts";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { outlineSource } from "../../apps/desktop/src/main/file-outline/file-outline.ts";
@@ -12,13 +13,14 @@ const { values, positionals } = parseArgs({
 
 async function main() {
   if (positionals.length !== 1 || !/^\d+$/.test(values.offset)) throw new Error(usage);
-  const file = path.resolve(positionals[0]);
+  const file = await realpath(path.resolve(positionals[0]));
+  outlineLanguage(file);
   const handle = await open(file, "r");
   let source;
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error("Expected a regular file of at most 4 MiB.");
-    source = await handle.readFile("utf8");
+    source = await handle.readFile();
   } finally {
     await handle.close();
   }

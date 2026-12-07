@@ -4,11 +4,32 @@ import { parser as go } from "@lezer/go";
 import { parser as python } from "@lezer/python";
 import { parser as rust } from "@lezer/rust";
 import ts from "typescript";
+import { outlineLanguage } from "./file-outline-language.ts";
 
 type Span = { start: number; end: number; kind: string; name: string };
 type Node = ReturnType<typeof rust.parse>["topNode"];
 
-function typescriptSpans(file: string, source: string): Span[] {
+// Navigation kinds describe the binding (e.g. property or const). Match the
+// declaration span to its initializer to distinguish named callbacks from data.
+function functionBindingStarts(tree: ts.SourceFile): Set<number> {
+  const starts = new Set<number>();
+  function visit(node: ts.Node) {
+    if (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node)) {
+      let value = node.initializer;
+      while (value && (ts.isParenthesizedExpression(value) || ts.isAsExpression(value)
+        || ts.isSatisfiesExpression(value) || ts.isTypeAssertionExpression(value) || ts.isNonNullExpression(value))) {
+        value = value.expression;
+      }
+      if (value && (ts.isFunctionExpression(value) || ts.isArrowFunction(value))) starts.add(node.getStart(tree));
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(tree);
+  return starts;
+}
+
+function typescriptSpans(filename: string, source: string): Span[] {
+  const file = path.resolve(filename).split(path.sep).join("/");
   const snapshot = ts.ScriptSnapshot.fromString(source);
   const service = ts.createLanguageService({
     getScriptFileNames: () => [file],
@@ -22,12 +43,20 @@ function typescriptSpans(file: string, source: string): Span[] {
   });
   const spans: Span[] = [];
   const callable = new Set(["function", "method", "constructor", "getter", "setter"]);
+  let bindings: Set<number> | undefined;
   function collect(items: readonly ts.NavigationTree[] = [], parent = "") {
     for (const item of items) {
       if (item.kind === "alias") continue;
       const name = parent ? parent + "." + item.text : item.text;
-      if (!parent || callable.has(item.kind)) {
-        for (const { start, length } of item.spans) spans.push({ start, end: start + length, kind: item.kind, name });
+      for (const { start, length } of item.spans) {
+        if (parent && ["property", "const", "let", "var"].includes(item.kind)) {
+          // Stay syntactic: asking the service for a Program would construct a
+          // type-checking project just to inspect the initializer.
+          bindings ??= functionBindingStarts(ts.createSourceFile(file, source, ts.ScriptTarget.Latest));
+        }
+        if (!parent || callable.has(item.kind) || bindings?.has(start)) {
+          spans.push({ start, end: start + length, kind: item.kind, name });
+        }
       }
       collect(item.childItems, name);
     }
@@ -65,10 +94,26 @@ function declarationName(node: Node, source: string): string | undefined {
     const receiver = text(param?.lastChild)?.replace(/^\*/, "").split("[")[0];
     return receiver && method ? receiver + "." + method : method;
   }
-  if (node.name === "AssignStatement") return node.firstChild?.name === "VariableName" ? text(node.firstChild) : undefined;
   if (node.name === "MethodElem") return text(node.getChild("FieldName"));
   return text(node.getChild("DefName") ?? node.getChild("BoundIdentifier") ?? node.getChild("TypeIdentifier")
     ?? node.getChild("VariableName") ?? node.getChild("Identifier"));
+}
+
+function assignmentNames(statement: Node, source: string): string[] {
+  const names = new Set<string>();
+  function collect(target: Node) {
+    if (target.name === "VariableName") names.add(source.slice(target.from, target.to));
+    if (["TupleExpression", "ArrayExpression", "ParenthesizedExpression"].includes(target.name)) {
+      for (let child = target.firstChild; child; child = child.nextSibling) collect(child);
+    }
+  }
+  // Everything preceding the final '=' is on the binding side of the chain.
+  // An annotation without a value ends at its TypeDef instead.
+  const end = statement.getChildren("AssignOp").at(-1) ?? statement.getChild("TypeDef");
+  for (let child = statement.firstChild; child && end && child.from < end.from; child = child.nextSibling) {
+    collect(child);
+  }
+  return [...names];
 }
 
 function grammarSpans(parser: typeof rust, source: string): Span[] {
@@ -79,10 +124,11 @@ function grammarSpans(parser: typeof rust, source: string): Span[] {
     enter(node) {
       const kind = kinds[node.name];
       if (!kind) return;
-      // Go var and const declarations within a function are local implementation details.
+      // Only top-level variable and constant bindings belong in the outline.
       if ((node.name === "VarSpec" || node.name === "ConstSpec" || node.name === "AssignStatement") && parents.length) return;
       const syntax = node.node;
-      const names = node.name === "VarSpec" || node.name === "ConstSpec"
+      const names = node.name === "AssignStatement" ? assignmentNames(syntax, source)
+        : node.name === "VarSpec" || node.name === "ConstSpec"
         ? syntax.getChildren("DefName").map((child) => source.slice(child.from, child.to))
         : [declarationName(syntax, source)];
       let declaration = syntax;
@@ -111,12 +157,20 @@ function grammarSpans(parser: typeof rust, source: string): Span[] {
   return spans;
 }
 
-export function outlineSource(file: string, source: string, query = "", offset = 0): string {
-  const extension = path.extname(file).toLowerCase();
-  const parser = extension === ".py" || extension === ".pyi" ? python
-    : extension === ".go" ? go : extension === ".rs" ? rust : undefined;
-  if (!parser && !/^\.(?:[cm]?[jt]s|[jt]sx)$/.test(extension)) {
-    throw new Error("Expected a JavaScript, TypeScript, Python, Go, or Rust source file.");
+export function outlineSource(file: string, bytes: Uint8Array, query = "", offset = 0): string {
+  const language = outlineLanguage(file);
+  const parser = { python, go, rust, typescript: undefined }[language];
+  let source: string;
+  try {
+    source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("File outlines require UTF-8 source text.");
+  }
+  if (language === "python") {
+    const [first, second] = source.split(/\r\n|\r|\n/, 2);
+    const cookie = /^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)/;
+    const encoding = cookie.exec(first) ?? (/^[ \t\f]*(?:#|$)/.test(first) && second ? cookie.exec(second) : null);
+    if (encoding && !/^utf[-_]?8(?:[-_]sig)?$/i.test(encoding[1])) throw new Error("File outlines require UTF-8 source text.");
   }
   const filter = query.toLowerCase();
   // Lezer grammars consume LF input. Keep the digest over the original file.
@@ -125,7 +179,7 @@ export function outlineSource(file: string, source: string, query = "", offset =
     .filter(({ name }) => name.toLowerCase().includes(filter)).sort((a, b) => a.start - b.start);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > spans.length) throw new Error("Offset exceeds the matching span count.");
   const starts = [0];
-  for (const newline of parsedSource.matchAll(/\r\n|[\r\n\u2028\u2029]/g)) starts.push(newline.index + newline[0].length);
+  for (const newline of parsedSource.matchAll(/\r\n|[\r\n]/g)) starts.push(newline.index + newline[0].length);
   function lineAt(position: number): number {
     let low = 0;
     let high = starts.length;
@@ -136,7 +190,7 @@ export function outlineSource(file: string, source: string, query = "", offset =
     }
     return low + 1;
   }
-  const revision = createHash("sha256").update(source).digest("hex").slice(0, 12);
+  const revision = createHash("sha256").update(bytes).digest("hex").slice(0, 12);
   let output = `${parsedSource.length ? lineAt(parsedSource.length - 1) : 0} lines | ${spans.length} matching spans | sha256 ${revision}\n`;
   for (let index = offset; index < spans.length; index++) {
     const { start, end, kind, name } = spans[index];

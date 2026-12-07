@@ -1,11 +1,24 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
-import { outlineSource } from "../file-outline/file-outline";
+import { expect, inject, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { nativeRelayPath } from "../native-relay-path";
+import { canonicalFilePathParts } from "../canonical-file-path";
+import { outlineSource as outlineBytes } from "../file-outline/file-outline";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
 import { buildPwrAgentCapabilityOrientation, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+
+function outlineSource(file: string, source: string | Uint8Array, query?: string, offset?: number) {
+  return outlineBytes(file, typeof source === "string" ? Buffer.from(source) : source, query, offset);
+}
+
+vi.mock("../native-relay-path", () => ({
+  nativeRelayPath: vi.fn(() => inject("nativeHelperFixtures").markerProbe!.relay),
+}));
 
 it.each([
   ["src.tsx", "class Box {\r\n  render() { return <p />; }\r\n}", "2-2 method Box.render"],
@@ -45,7 +58,7 @@ it("gates the native and MCP catalogs, orientation, workspace access and stale c
     await symlink(path.join(folder, "outside.py"), path.join(workspace, "escape.py"), "file");
     let enabled = true;
     const tool = buildFileOutlineTool({
-      enabled: () => enabled, workspace: async () => workspace, privateStorageRoots: [],
+      enabled: () => enabled, workspace: async () => workspace, roots: async () => [workspace], privateStorageRoots: [],
       run: async ({ file, source, query, offset }) => outlineSource(file, source, query, offset),
     });
     const context = { backend: "codex", threadId: "t", transport: "codex_dynamic_tool" } as const;
@@ -65,6 +78,135 @@ it("gates the native and MCP catalogs, orientation, workspace access and stale c
       }
     }
     expect((await tool.dispatch({ path: "ok.py" }, context)).ok).toBe(false);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+it("retains function-valued fields and local bindings while omitting ordinary nested values", () => {
+  const result = outlineSource("view.ts", [
+    "class View {",
+    "  private render = () => 1;",
+    "  count = 1;",
+    "  run() {",
+    "    const handler = (function () { return 2; });",
+    "    const value = 2;",
+    "  }",
+    "}",
+  ].join("\n"));
+  expect(result).toContain("2-2 property View.render\n");
+  expect(result).toContain("5-5 const View.run.handler\n");
+  expect(result).not.toContain("View.count");
+  expect(result).not.toContain("View.run.value");
+});
+
+it("lists only Python assignment targets in unpacks, chains and annotations", () => {
+  const result = outlineSource("pairs.py", [
+    "LEFT, RIGHT = pair()",
+    "(A, [B, *REST]) = make()",
+    "obj[INDEX] = C = D = rhs",
+    "E: Annotation = other",
+  ].join("\n"));
+  expect(result.split("\n").slice(1, -1)).toEqual([
+    "1-1 var LEFT", "1-1 var RIGHT", "2-2 var A", "2-2 var B", "2-2 var REST",
+    "3-3 var C", "3-3 var D", "4-4 var E",
+  ]);
+});
+
+it("indexes the physical lines used by ranged reads", () => {
+  for (const separator of ["\u2028", "\u2029"]) {
+    for (const newline of ["\r", "\r\n", "\n"]) {
+      const result = outlineSource("example.py", `# before${separator}after${newline}def target(): pass${newline}`);
+      expect(result).toContain("2 lines |");
+      expect(result).toContain("2-2 function target");
+    }
+  }
+});
+
+it("stamps the original bytes including a BOM and rejects unsupported encodings", () => {
+  const source = Buffer.from("\ufeffdef entry(): pass\r\n");
+  expect(outlineSource("example.py", source)).toContain(createHash("sha256").update(source).digest("hex").slice(0, 12));
+  for (const byte of [0xe8, 0xe9]) {
+    const encoded = Buffer.concat([Buffer.from("# coding: latin-1\n# "), Buffer.from([byte])]);
+    expect(() => outlineSource("example.py", encoded)).toThrow(/UTF-8/);
+  }
+});
+
+it("reads relative paths in the active directory and absolute paths in other linked roots", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "outline-linked-"));
+  try {
+    const cwd = path.join(folder, "first");
+    const linked = path.join(folder, "second");
+    await mkdir(cwd);
+    await mkdir(linked);
+    await writeFile(path.join(cwd, "code.py"), "def first(): pass");
+    await writeFile(path.join(linked, "code.py"), "def second(): pass");
+    await writeFile(path.join(folder, "outside.py"), "def outside(): pass");
+    const tool = buildFileOutlineTool({
+      enabled: () => true, workspace: async () => cwd, roots: async () => [cwd, linked], privateStorageRoots: [],
+      run: async ({ file, source }) => outlineSource(file, source),
+    });
+    const call = (file: string) => tool.dispatch({ path: file }, { backend: "codex", threadId: "t", transport: "mcp" });
+    expect(await call("code.py")).toMatchObject({ ok: true, data: expect.stringContaining("first") });
+    expect(await call(path.join(linked, "code.py"))).toMatchObject({ ok: true, data: expect.stringContaining("second") });
+    expect(await call(path.join(folder, "outside.py"))).toMatchObject({ ok: false });
+
+    await writeFile(path.join(cwd, "ignored.db"), "");
+    await symlink(path.join(cwd, "ignored.db"), path.join(cwd, "alias.py"), "file");
+    vi.mocked(nativeRelayPath).mockClear();
+    expect(await call("alias.py")).toMatchObject({ ok: false, message: expect.stringMatching(/source file/) });
+    expect(nativeRelayPath).not.toHaveBeenCalled();
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+it("admits at most two calls across catalogs before resolving or reading source", async () => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "outline-parallel-"));
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let started = 0;
+  const options = {
+    enabled: () => true, privateStorageRoots: [], roots: async () => [folder],
+    workspace: async () => {
+      if (++started === 2) entered.resolve();
+      await release.promise;
+      return folder;
+    },
+  };
+  const controller = new AbortController();
+  const calls = Array.from({ length: 5 }, (_, i) => buildFileOutlineTool(options).dispatch({ path: "missing.py" }, {
+    backend: "codex", threadId: "t", transport: "mcp", signal: i === 2 ? controller.signal : undefined,
+  }));
+  try {
+    await entered.promise;
+    expect(started).toBe(2);
+    controller.abort();
+    expect(await calls[2]).toMatchObject({ ok: false });
+    expect(started).toBe(2);
+  } finally {
+    release.resolve();
+    await Promise.all(calls);
+    await rm(folder, { recursive: true, force: true });
+  }
+  expect(started).toBe(4);
+});
+
+it("reads exact bytes via the native directory walk and rejects links at either step", async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "outline-native-")));
+  try {
+    const dir = path.join(folder, "data");
+    await mkdir(dir);
+    const source = path.join(dir, "sample.py");
+    const bytes = Buffer.from([0xef, 0xbb, 0xbf, 0x23, 0xe9, 13, 10]);
+    await writeFile(source, bytes);
+    const read = (file: string) => promisify(execFile)(nativeRelayPath(), ["--outline-source", ...canonicalFilePathParts(file)], { encoding: "buffer" });
+    expect((await read(source)).stdout).toEqual(bytes);
+    await symlink(dir, path.join(folder, "alias"), process.platform === "win32" ? "junction" : "dir");
+    await symlink(source, path.join(dir, "alias.py"), "file");
+    for (const alias of [path.join(folder, "alias", "sample.py"), path.join(dir, "alias.py")]) {
+      await expect(read(alias)).rejects.toMatchObject({ stdout: Buffer.alloc(0) });
+    }
   } finally {
     await rm(folder, { recursive: true, force: true });
   }

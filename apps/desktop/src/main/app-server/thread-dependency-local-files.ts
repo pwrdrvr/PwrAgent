@@ -3,28 +3,12 @@ import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ThreadDependencyLocalFile } from "@pwragent/shared/contracts/thread-dependencies";
+import { canonicalFilePathParts } from "../canonical-file-path";
 import { nativeRelayPath } from "../native-relay-path";
 
 export const LOCAL_FILE_CHECK_INTERVAL_MS = 30_000;
 
 const runProbe = promisify(execFile);
-const WINDOWS_FILESYSTEM_ROOT = /^\\\\\?\\(?:[a-z]:\\|Volume\{[\da-f-]{36}\}\\|UNC\\[^\\/:]+\\[^\\/:]+\\)/i;
-
-function markerPathParts(filename: string): [root: string, relative: string] {
-  if (process.platform === "win32") {
-    // Reject drive-relative, device and dot-component paths before passing a
-    // volume or share root to Win32. The helper validates each relative name.
-    if (path.isAbsolute(filename) && path.parse(filename).root.length > 1
-      && !filename.split(/[\\/]/).some((name) => name === "." || name === "..")) {
-      const namespaced = path.toNamespacedPath(filename);
-      const root = WINDOWS_FILESYSTEM_ROOT.exec(namespaced)?.[0];
-      if (root) return [root, namespaced.slice(root.length)];
-    }
-  } else if (filename.startsWith("/")) {
-    return ["/", filename.slice(1)];
-  }
-  throw new Error("The watcher marker path is unsafe.");
-}
 
 async function authorizePath(filename: string, workspace: string): Promise<string> {
   if (!path.isAbsolute(filename)) throw new Error("Use an absolute watcher marker path in the waiting thread's workspace.");
@@ -53,7 +37,7 @@ export async function authorizeLocalFile(
 }
 
 async function markerReady(filename: string, since: number): Promise<boolean> {
-  const parts = markerPathParts(filename);
+  const parts = canonicalFilePathParts(filename);
   try {
     const { stdout } = await runProbe(nativeRelayPath(), ["--local-file-marker", ...parts], {
       env: process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {},

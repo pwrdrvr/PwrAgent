@@ -3489,6 +3489,7 @@ export class DesktopBackendRegistry {
     return this.fileOutlineEnabled ? buildFileOutlineTool({
       enabled: () => this.fileOutlineEnabled,
       workspace: ({ backend, threadId }) => this.resolveThreadWorkspaceCwd(backend, threadId),
+      roots: ({ backend, threadId }) => this.resolveThreadFileAccessRoots(backend, threadId),
       privateStorageRoots: [...this.localFilePrivateStorageRoots, resolvePwragentRoot()],
     }) : undefined;
   }
