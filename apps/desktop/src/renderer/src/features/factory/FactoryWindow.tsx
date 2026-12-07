@@ -589,7 +589,12 @@ function FactoryWorkspace(props: {
 
   const [autopilotSnapshots, setAutopilotSnapshots] = useState<Record<string, FactoryAutopilotProjectSnapshot | undefined>>({});
   const autopilotSnapshotsRef = useRef(autopilotSnapshots);
-  autopilotSnapshotsRef.current = autopilotSnapshots;
+  const storeAutopilotSnapshot = useCallback((projectKey: string, snapshot: FactoryAutopilotProjectSnapshot) => {
+    // Inventory can arrive after an IPC settles but before React renders its snapshot.
+    const next = { ...autopilotSnapshotsRef.current, [projectKey]: snapshot };
+    autopilotSnapshotsRef.current = next;
+    setAutopilotSnapshots(next);
+  }, []);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
@@ -969,10 +974,7 @@ function FactoryWorkspace(props: {
             }
             continue;
           }
-          setAutopilotSnapshots((prev) => ({
-            ...prev,
-            [project.key]: snapshot,
-          }));
+          storeAutopilotSnapshot(project.key, snapshot);
           setAutopilotError(undefined);
         } catch {
           if (inFlightSnapshotRef.current.get(project.key) === inFlightEntry) {
@@ -997,7 +999,7 @@ function FactoryWorkspace(props: {
         }
       }
     };
-  }, [props.autopilot, props.projects, autopilotRefreshNonce]);
+  }, [props.autopilot, props.projects, autopilotRefreshNonce, storeAutopilotSnapshot]);
 
   // Sync observed inventory into Autopilot runs (zero extra GitHub queries).
   useEffect(() => {
@@ -1073,10 +1075,7 @@ function FactoryWorkspace(props: {
             return;
           }
           fetchedSnapshotNonceRef.current.set(project.key, autopilotRefreshNonce);
-          setAutopilotSnapshots((prev) => ({
-            ...prev,
-            [project.key]: result as FactoryAutopilotProjectSnapshot,
-          }));
+          storeAutopilotSnapshot(project.key, result as FactoryAutopilotProjectSnapshot);
         } catch {
           if (syncedInventoryRef.current[project.key] === syncKey) {
             delete syncedInventoryRef.current[project.key];
@@ -1107,7 +1106,7 @@ function FactoryWorkspace(props: {
         }
       }
     };
-  }, [props.autopilot, fleet.entriesByProject, scopedProjects, autopilotRefreshNonce]);
+  }, [props.autopilot, fleet.entriesByProject, scopedProjects, autopilotRefreshNonce, storeAutopilotSnapshot]);
 
   const deliveryLoopState = useFactoryDeliveryLoop({
     command: props.deliveryLoop,
@@ -1884,10 +1883,7 @@ function FactoryWorkspace(props: {
         patch,
       }) as FactoryAutopilotProjectSnapshot | undefined;
       if (result && typeof result.projectKey === "string") {
-        setAutopilotSnapshots((prev) => ({
-          ...prev,
-          [projectKey]: result,
-        }));
+        storeAutopilotSnapshot(projectKey, result);
       }
       const label = projectByKey.get(projectKey)?.label ?? "profile";
       setAutopilotSavedLabel(`✓ Saved to profile · ${label}`);
@@ -1896,7 +1892,7 @@ function FactoryWorkspace(props: {
     } finally {
       setAutopilotBusy(false);
     }
-  }, [projectByKey, props.autopilot]);
+  }, [projectByKey, props.autopilot, storeAutopilotSnapshot]);
 
   const handleCloseBotPr = useCallback((item: FactoryQueueItem) => {
     const pr = item.row.pr;
@@ -1987,10 +1983,7 @@ function FactoryWorkspace(props: {
     try {
       const response = await props.autopilot(cmd) as Partial<FactoryAutopilotProjectSnapshot> | undefined;
       if (response && typeof response.projectKey === "string" && Array.isArray(response.runs)) {
-        setAutopilotSnapshots((prev) => ({
-          ...prev,
-          [projectKey]: response as FactoryAutopilotProjectSnapshot,
-        }));
+        storeAutopilotSnapshot(projectKey, response as FactoryAutopilotProjectSnapshot);
       } else {
         const proj = projectByKey.get(projectKey);
         const snap = await props.autopilot({
@@ -1998,14 +1991,14 @@ function FactoryWorkspace(props: {
           projectKey,
           repository: proj?.origin ? `${proj.origin.owner}/${proj.origin.repository}` : undefined,
         }) as FactoryAutopilotProjectSnapshot;
-        setAutopilotSnapshots((prev) => ({ ...prev, [projectKey]: snap }));
+        storeAutopilotSnapshot(projectKey, snap);
       }
     } catch (cause) {
       setAutopilotError(cause instanceof Error ? cause.message : "Could not update Autopilot run.");
     } finally {
       setAutopilotBusy(false);
     }
-  }, [projectByKey, props.autopilot]);
+  }, [projectByKey, props.autopilot, storeAutopilotSnapshot]);
 
   const prevBoardSelectedKeyRef = useRef<string | undefined>(undefined);
   useEffect(() => {
