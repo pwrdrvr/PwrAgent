@@ -1843,9 +1843,12 @@ describe("McpConnectionGatewayService", () => {
     }).remoteSecrets;
 
     // Updating IPC URL -> HTTPS URL with oauthClient inherits authMode "oauth".
+    const ipcServerUrl = process.platform === "win32"
+      ? "pipe:///pipe/migrated-mcp#/mcp"
+      : "unix:///tmp/migrated-mcp.sock";
     const ipcConn = await service.createConnection({
       displayName: "Migrated",
-      serverUrl: "unix:///tmp/migrated-mcp.sock",
+      serverUrl: ipcServerUrl,
     });
     const upgraded = await service.updateConnection({
       connectionId: ipcConn.id,
