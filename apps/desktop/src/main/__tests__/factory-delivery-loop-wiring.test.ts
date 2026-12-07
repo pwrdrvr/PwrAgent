@@ -30,6 +30,7 @@ import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-lo
 import {
   buildDeliveryLoopDispatchPrompt,
   createFactoryDeliveryLoopOwnerWiring,
+  dispatchOrReuseDeliveryLoopThread,
   hydrateLocalTodosAsDeliveryLoopItems,
   observeThreadAsDeliveryLoopTaskStatus,
   parseAssistantReviewerVerdict,
@@ -1168,5 +1169,195 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     });
     expect(interrupted).toEqual(["wt-thread-local-1"]);
     expect(cleanedUp).toEqual(["wt-thread-local-1"]);
+  });
+
+  it("falls back to includeRelations when fields is ignored, fails closed on get_issue errors, and resolves external compact blockers outside list_issues", async () => {
+    let clock = 1_790_000_000_000;
+    const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let failGetIssue = false;
+
+    const linearClient = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [makeLinearConnection({ id: "lin-1" })],
+      openSession: async () => ({
+        listToolNames: async () => ["list_issues", "get_issue", "list_issue_statuses"],
+        callTool: async (name: string, args: Record<string, unknown>) => {
+          toolCalls.push({ name, args });
+          if (name === "list_issues") {
+            return mcpJson({
+              issues: [
+                {
+                  id: "PWR-299",
+                  uuid: "uuid-299",
+                  title: "Dependent issue",
+                  status: "Todo",
+                  statusType: "unstarted",
+                  updatedAt: "2026-12-06T21:00:00.000Z",
+                },
+              ],
+            });
+          }
+          if (name === "get_issue") {
+            if (failGetIssue) {
+              throw new Error("Linear 429 rate limit");
+            }
+            if (args.id === "PWR-299") {
+              // Simulate an MCP server that ignores `fields` and omits relations without throwing!
+              if (Array.isArray(args.fields)) {
+                return mcpJson({ id: "PWR-299", title: "Dependent issue" });
+              }
+              return mcpJson({
+                id: "PWR-299",
+                relations: {
+                  blocks: [],
+                  // PWR-100 is completed/archived and absent from list_issues.
+                  blockedBy: [{ id: "PWR-100", title: "Completed prerequisite" }],
+                  relatedTo: [],
+                  duplicateOf: null,
+                },
+              });
+            }
+            if (args.id === "PWR-100") {
+              return mcpJson({
+                id: "PWR-100",
+                uuid: "uuid-100",
+                status: "Done",
+                statusType: "completed",
+              });
+            }
+          }
+          return mcpJson({ statuses: [{ id: "st-1", name: "Todo", type: "unstarted" }] });
+        },
+        close: () => undefined,
+      }),
+    }, { now: () => clock });
+
+    const first = await linearClient.fetchTeamSyncData!({
+      teamKey: "PWR",
+      signal: new AbortController().signal,
+    });
+    expect(first.warnings).toBeUndefined();
+    // Fell back from ignored `fields` to `includeRelations: true` and resolved external PWR-100 -> done!
+    expect(toolCalls.some((c) => c.name === "get_issue" && c.args.includeRelations === true)).toBe(true);
+    expect(first.issues[0]?.blockedBy).toEqual([{ id: "uuid-100", key: "PWR-100", state: "done" }]);
+
+    // Repeating within TTL hits both relationCache and externalBlockerStateCache (0 extra get_issue calls).
+    const callsBeforeRepeat = toolCalls.length;
+    clock += 30_000;
+    const cachedRepeat = await linearClient.fetchTeamSyncData!({
+      teamKey: "PWR",
+      signal: new AbortController().signal,
+    });
+    expect(cachedRepeat.warnings).toBeUndefined();
+    expect(cachedRepeat.issues[0]?.blockedBy).toEqual([{ id: "uuid-100", key: "PWR-100", state: "done" }]);
+    expect(toolCalls.filter((c, i) => i >= callsBeforeRepeat && c.name === "get_issue")).toHaveLength(0);
+
+    // After cache expiry, a get_issue failure emits a warning and preserves the cached
+    // blocker edge in fail-closed state instead of failing open with blockedBy: [],
+    // and causes live mode to fail closed.
+    clock += 6 * 60_000;
+    failGetIssue = true;
+    const degraded = await linearClient.fetchTeamSyncData!({
+      teamKey: "PWR",
+      signal: new AbortController().signal,
+    });
+    expect(degraded.warnings?.length).toBeGreaterThan(0);
+    expect(degraded.issues[0]?.blockedBy).toEqual([{ id: "PWR-100", key: "PWR-100", state: "todo" }]);
+
+    // Verify owner wiring propagates syncData.warnings into live runtime fail-closed guard.
+    const dispatchSpy = vi.fn(async () => ({ threadId: "t-should-not-run" }));
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient,
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      dispatchThread: dispatchSpy,
+    });
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-dl-failclosed-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store: new SqliteFactoryDeliveryLoopStore(db),
+      leaseHeld: () => true,
+      syncProjectIssues: wiring.syncProjectIssues,
+      ports: wiring.ports,
+      now: () => clock,
+    });
+    const pk = "directory:/example/failclosed";
+    await runtime.command({ action: "enroll", projectKey: pk, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_mode", projectKey: pk, mode: "live" });
+    const res = await runtime.evaluateTick({ projectKey: pk });
+    expect(res.tick.controls.ok).toBe(false);
+    expect(res.tick.controls.errors.some((e) => e.includes("Linear relation hydration failed"))).toBe(true);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+  });
+
+  it("dispatchOrReuseDeliveryLoopThread rejects busy owning threads without dropping prompts and recreates archived-in-overlay or deleted threads", async () => {
+    const startThread = vi.fn(async () => ({ threadId: "new-wt-1", worktreePath: "/tmp/wt/new-1" }));
+    const baseOps = {
+      workMode: "worktree" as const,
+      prompt: "Fix failing unit test",
+      existingThreadId: "existing-wt-1",
+      existingWorktreePath: "/tmp/wt/existing-1",
+      assertAutomationAllowed: () => undefined,
+      getThreadArchivedInMemory: () => undefined,
+      getThreadOverlayArchiveOrLock: async () => ({ archived: false, locked: false }),
+      hasActiveTurn: () => false,
+      submitTurnIfIdle: async () => ({ status: "started" }),
+      probeThreadExists: async () => true,
+      resolveNewBackend: async () => "codex" as const,
+      startThread,
+    };
+
+    // 1. Busy active turn throws instead of silently dropping prompt or starting a duplicate worktree.
+    await expect(dispatchOrReuseDeliveryLoopThread({
+      ...baseOps,
+      hasActiveTurn: () => true,
+    })).rejects.toThrow(/already has an active turn/);
+    expect(startThread).not.toHaveBeenCalled();
+
+    // 2. Race where submitTurnIfIdle returns busy and active turn started in between also throws.
+    let calls = 0;
+    await expect(dispatchOrReuseDeliveryLoopThread({
+      ...baseOps,
+      hasActiveTurn: () => {
+        calls += 1;
+        return calls > 1;
+      },
+      submitTurnIfIdle: async () => ({ status: "busy" }),
+    })).rejects.toThrow(/already has an active turn/);
+    expect(startThread).not.toHaveBeenCalled();
+
+    // 3. Archived in durable overlay (even when threadInfoStore is empty and readThread succeeds) recreates.
+    const recreatedArchived = await dispatchOrReuseDeliveryLoopThread({
+      ...baseOps,
+      getThreadArchivedInMemory: () => undefined,
+      getThreadOverlayArchiveOrLock: async () => ({ archived: true, locked: false }),
+    });
+    expect(recreatedArchived).toMatchObject({
+      threadId: "new-wt-1",
+      worktreePath: "/tmp/wt/new-1",
+      reusedOwningThread: false,
+    });
+    expect(startThread).toHaveBeenCalledTimes(1);
+
+    // 4. Deleted/missing thread where submitTurnIfIdle throws "thread not found" recreates cleanly.
+    const submitForDeleted = vi.fn(async ({ threadId }: { threadId: string }) => {
+      if (threadId === "existing-wt-1") throw new Error("Codex thread not found");
+      return { status: "started" };
+    });
+    const recreatedDeleted = await dispatchOrReuseDeliveryLoopThread({
+      ...baseOps,
+      submitTurnIfIdle: submitForDeleted,
+    });
+    expect(recreatedDeleted).toMatchObject({
+      threadId: "new-wt-1",
+      reusedOwningThread: false,
+    });
+    expect(startThread).toHaveBeenCalledTimes(2);
   });
 });

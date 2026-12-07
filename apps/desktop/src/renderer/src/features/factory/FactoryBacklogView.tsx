@@ -8,6 +8,7 @@ import {
   type ThreadTodoStalenessThreadContext,
 } from "@pwragent/shared/thread-todo-staleness";
 import {
+  FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   mapDeliveryStateToColumn,
   type FactoryDeliveryLoopCommand,
   type FactoryDeliveryLoopIssueInput,
@@ -381,7 +382,9 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           const isLocal = issue.source === "local_todo" || issue.source === "local_brief";
           const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key));
           const origin: "todo" | "linear" | "github" = isLocal ? "todo" : isGithub ? "github" : "linear";
-          const firstBlocker = issue.blockedBy?.[0];
+          const firstBlocker = issue.blockedBy?.find(
+            (blocker) => !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(blocker.state),
+          );
           const ready = !firstBlocker;
           list.push({
             id: `loop:${issue.id}`,

@@ -16,6 +16,7 @@ import { createFactoryDeliveryLoopLinearClient } from "./factory/factory-deliver
 import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
 import {
   createFactoryDeliveryLoopOwnerWiring,
+  dispatchOrReuseDeliveryLoopThread,
   hydrateLocalTodosAsDeliveryLoopItems,
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
@@ -2064,107 +2065,75 @@ wireOwnerRendererEvents();
         issue,
         existingThreadId,
         existingWorktreePath,
-      }) => {
-        const hostLabel = resolveDeliveryLoopHostLabel();
-
-        if (workMode === "worktree" && existingThreadId) {
-          const ref = parseThreadUrl(existingThreadId);
-          const existingBackend = ref?.backend ?? "codex";
-          const rawThreadId = ref?.threadId ?? existingThreadId;
+      }) => await dispatchOrReuseDeliveryLoopThread({
+        workMode,
+        prompt,
+        ...(issue.branchName ? { branchName: issue.branchName } : {}),
+        ...(existingThreadId ? { existingThreadId } : {}),
+        ...(existingWorktreePath ? { existingWorktreePath } : {}),
+        hostLabel: resolveDeliveryLoopHostLabel(),
+        assertAutomationAllowed: (provider) => {
           assertDesktopProviderAutomationAllowed({
-            provider: existingBackend,
+            provider,
             callerOrigin: "factory",
           });
-          const existingInfo = registry.getThreadInfo({
-            backend: existingBackend,
-            threadId: rawThreadId,
-          });
-          let shouldRecreate = existingInfo?.archived === true;
-          if (!shouldRecreate) {
-            const submitted = await registry.submitTurnIfIdle({
-              backend: existingBackend,
-              threadId: rawThreadId,
-              input: [{ type: "text", text: prompt }],
-              origin: "automation",
-              messageOrigin: { kind: "automation" },
+        },
+        getThreadArchivedInMemory: (ref) => registry.getThreadInfo(ref)?.archived,
+        getThreadOverlayArchiveOrLock: async (ref) => {
+          const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);
+          return {
+            archived: overlay?.archiveRetentionStartedAt !== undefined
+              || overlay?.archiveTombstonedAt !== undefined,
+            locked: Boolean(overlay?.lock),
+          };
+        },
+        hasActiveTurn: (ref) => Boolean(registry.context.turnState.activeTurnIdForThread(ref)),
+        submitTurnIfIdle: async ({ backend, threadId, prompt: turnPrompt }) =>
+          await registry.submitTurnIfIdle({
+            backend,
+            threadId,
+            input: [{ type: "text", text: turnPrompt }],
+            origin: "automation",
+            messageOrigin: { kind: "automation" },
+          }),
+        probeThreadExists: async (ref) => {
+          try {
+            await registry.readThread({
+              ...ref,
+              countsAsActivity: false,
+              preserveAutomaticArchive: true,
             });
-            if (submitted.status !== "busy") {
-              return {
-                threadId: existingThreadId,
-                ...(existingWorktreePath ? { worktreePath: existingWorktreePath } : {}),
-                ...(hostLabel ? { hostLabel } : {}),
-                reusedOwningThread: true,
-              };
-            }
-            if (registry.context.turnState.activeTurnIdForThread({ backend: existingBackend, threadId: rawThreadId })) {
-              return {
-                threadId: existingThreadId,
-                ...(existingWorktreePath ? { worktreePath: existingWorktreePath } : {}),
-                ...(hostLabel ? { hostLabel } : {}),
-                reusedOwningThread: true,
-              };
-            }
-            const refreshedInfo = registry.getThreadInfo({
-              backend: existingBackend,
-              threadId: rawThreadId,
-            });
-            if (refreshedInfo?.archived === true) {
-              shouldRecreate = true;
-            } else {
-              try {
-                await registry.readThread({
-                  backend: existingBackend,
-                  threadId: rawThreadId,
-                  countsAsActivity: false,
-                  preserveAutomaticArchive: true,
-                });
-              } catch {
-                shouldRecreate = true;
-              }
-            }
-            if (!shouldRecreate) {
-              throw new Error(`Owning thread '${existingThreadId}' is busy or locked; skipping duplicate worktree creation.`);
-            }
+            return true;
+          } catch {
+            return false;
           }
-        }
-
-        const backend = await dispatchBackend(projectKey);
-        assertDesktopProviderAutomationAllowed({
-          provider: backend,
-          callerOrigin: "factory",
-        });
-        const started = await registry.startThread({
-          backend,
-          cwd: projectDir,
-          directoryKey: projectKey,
-          workMode,
-          ...(workMode === "worktree"
-            ? {
-              requiredWorkMode: "worktree" as const,
-              ...(issue.branchName ? { branchName: issue.branchName } : {}),
-            }
-            : {}),
-        });
-        await registry.submitTurnIfIdle({
-          backend,
-          threadId: started.threadId,
-          input: [{ type: "text", text: prompt }],
-          origin: "automation",
-          messageOrigin: { kind: "automation" },
-        });
-        const startedWorktreePath = workMode === "worktree"
-          ? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
-            ?.linkedDirectories
-            .find((dir) => dir.kind === "worktree" && dir.worktreePath)
-            ?.worktreePath
-          : undefined;
-        return {
-          threadId: backend === "codex" ? started.threadId : buildThreadUrl({ backend, threadId: started.threadId }),
-          ...(startedWorktreePath ? { worktreePath: startedWorktreePath } : {}),
-          ...(hostLabel ? { hostLabel } : {}),
-          reusedOwningThread: false,
-        };
-      },
+        },
+        resolveNewBackend: async () => await dispatchBackend(projectKey),
+        startThread: async ({ backend, workMode: startWorkMode, branchName }) => {
+          const started = await registry.startThread({
+            backend,
+            cwd: projectDir,
+            directoryKey: projectKey,
+            workMode: startWorkMode,
+            ...(startWorkMode === "worktree"
+              ? {
+                requiredWorkMode: "worktree" as const,
+                ...(branchName ? { branchName } : {}),
+              }
+              : {}),
+          });
+          const worktreePath = startWorkMode === "worktree"
+            ? registry.getCachedThreadSummary({ backend, threadId: started.threadId })
+              ?.linkedDirectories
+              .find((dir) => dir.kind === "worktree" && dir.worktreePath)
+              ?.worktreePath
+            : undefined;
+          return {
+            threadId: started.threadId,
+            ...(worktreePath ? { worktreePath } : {}),
+          };
+        },
+      }),
       interruptThread: async ({ threadId: taskRef }) => {
         const ref = parseThreadUrl(taskRef);
         const backend = ref?.backend ?? "codex";

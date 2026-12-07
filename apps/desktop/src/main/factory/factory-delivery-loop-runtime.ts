@@ -84,6 +84,8 @@ export interface FactoryDeliveryLoopSyncResult {
 
 export interface FactoryDeliveryLoopDispatchResult {
   taskId?: string;
+  /** Unique per-turn run identity so reused owning threads classify every turn independently. */
+  runId?: string;
   hostLabel?: string;
   /** Owning thread reference for worktree-backed builder/fixer tasks. */
   owningThreadId?: string;
@@ -359,6 +361,7 @@ function parseLiveTask(raw: unknown, field: string): FactoryDeliveryLoopLiveTask
   }
   return {
     taskId: requireText(input.taskId, `${field}.taskId`, 256),
+    ...(input.runId !== undefined ? { runId: requireText(input.runId, `${field}.runId`, 512) } : {}),
     role: input.role as FactoryDeliveryLoopTaskRole,
     category: input.category as FactoryDeliveryLoopAttemptCategory | "preflight",
     startedAt: parseFiniteNumber(input.startedAt, `${field}.startedAt`),
@@ -797,6 +800,7 @@ function applyPlannedActionToIssue(
   planned: FactoryDeliveryLoopPlannedAction,
   now: number,
   dispatchMeta?: FactoryDeliveryLoopDispatchResult,
+  dispatchSeq = 0,
 ): FactoryDeliveryLoopIssueInput {
   let preflightStatus = issue.preflightStatus;
   if (planned.action === "dispatch_preflight") {
@@ -825,9 +829,13 @@ function applyPlannedActionToIssue(
 
   const liveTaskSpec = !planned.deferredByTickCap ? liveTaskSpecForAction(planned.action) : undefined;
   const cancelledRunningTask = Boolean(planned.cancelTask);
-  const nextLiveTask: FactoryDeliveryLoopLiveTask | undefined = liveTaskSpec
+  const dispatchedTaskId = liveTaskSpec
+    ? (dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${now}`)
+    : undefined;
+  const nextLiveTask: FactoryDeliveryLoopLiveTask | undefined = liveTaskSpec && dispatchedTaskId
     ? {
-      taskId: dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${now}`,
+      taskId: dispatchedTaskId,
+      runId: dispatchMeta?.runId ?? `${dispatchedTaskId}@${now}#${dispatchSeq}`,
       role: liveTaskSpec.role,
       category: planned.dispatchCategory ?? liveTaskSpec.category,
       startedAt: now,
@@ -924,6 +932,7 @@ export function createFactoryDeliveryLoopRuntime(
   const lastSyncedIssuesByProject = new Map<string, FactoryDeliveryLoopIssueInput[]>();
   const lastScheduledAtByProject = new Map<string, number>();
   const inFlightByProject = new Set<string>();
+  let dispatchRunSeq = 0;
   let schedulerTimer: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
   let abortController = new AbortController();
@@ -1196,7 +1205,10 @@ export function createFactoryDeliveryLoopRuntime(
             }
           }
         }
-        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta);
+        const nextDispatchSeq = !planned.deferredByTickCap && liveTaskSpecForAction(planned.action)
+          ? ++dispatchRunSeq
+          : 0;
+        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq);
         const changed = applied !== issue
           || (hydratedFromSync && persistedById.get(applied.id) !== JSON.stringify(applied));
         if (changed) mutatedIssues.push(applied);
@@ -1481,7 +1493,9 @@ export function createFactoryDeliveryLoopRuntime(
       }
     }
 
-    store.saveConfig(nextConfig);
+    if (cmd.action !== "upsert_local_item" && cmd.action !== "transition_local_item") {
+      store.saveConfig(nextConfig);
+    }
     if (cmd.action === "enroll" || cmd.action === "set_enrolled" || cmd.action === "set_mode") {
       lastScheduledAtByProject.delete(cmd.projectKey);
       if (schedulerTimer && nextConfig.enrolled) {

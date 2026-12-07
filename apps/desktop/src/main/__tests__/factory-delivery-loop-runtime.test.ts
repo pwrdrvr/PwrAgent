@@ -549,4 +549,79 @@ describe("factory-delivery-loop-runtime", () => {
       { action: "dispatch_review_fix", reuseOwningThreadId: "thread-local-wt-1", owningThreadId: "thread-local-wt-1" },
     ]);
   });
+
+  it("assigns distinct per-turn runIds on a reused owning thread so failures after cancellation still classify and refund", async () => {
+    const store = createMemoryStore();
+    // Frozen clock proves uniqueness does not even depend on clock ticks.
+    const frozenNow = 1_790_000_000_000;
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      ports: {
+        dispatchTask: async () => ({
+          taskId: "thread-reused-1",
+          owningThreadId: "thread-reused-1",
+        }),
+        interruptTask: async () => undefined,
+        transitionIssueState: async () => undefined,
+      },
+      now: () => frozenNow,
+    });
+
+    const projectKey = "directory:/example/reused-classification";
+    await runtime.command({ action: "enroll", projectKey });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    await runtime.command({
+      action: "upsert_local_item",
+      projectKey,
+      item: { id: "loc-1", key: "LOCAL-1", title: "Reuse classification", state: "todo" },
+    });
+
+    // Turn 1 dispatches, then gets cancelled when moved to Backlog.
+    const t1 = await runtime.evaluateTick({ projectKey });
+    const runId1 = t1.snapshot.issues[0]?.liveTask?.runId;
+    expect(runId1).toBeTruthy();
+
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "loc-1",
+      nextState: "backlog",
+    });
+    const cancelTick = await runtime.evaluateTick({ projectKey });
+    expect(cancelTick.tick.actions[0]?.action).toBe("cancel_task");
+    expect(cancelTick.snapshot.issues[0]?.attempts.lastClassifiedTaskId).toBe(runId1);
+    expect(cancelTick.snapshot.issues[0]?.attempts.infra).toBe(0);
+
+    // Turn 2 reuses thread-reused-1 and fails with HTTP 429 infra error.
+    await runtime.command({
+      action: "transition_local_item",
+      projectKey,
+      issueId: "loc-1",
+      nextState: "todo",
+    });
+    const t2 = await runtime.evaluateTick({ projectKey });
+    const runId2 = t2.snapshot.issues[0]?.liveTask?.runId;
+    expect(runId2).toBeTruthy();
+    expect(runId2).not.toBe(runId1);
+
+    store.saveIssuesBatch(projectKey, [{
+      ...t2.snapshot.issues[0]!,
+      liveTask: undefined,
+      lastCompletedTask: {
+        ...t2.snapshot.issues[0]!.liveTask!,
+        status: "failed",
+        lastUpdatedAt: frozenNow + 20_000,
+        failureReason: "HTTP 429 rate limit",
+        madeProgress: false,
+      },
+    }]);
+
+    // Tick 3 MUST classify Turn 2's infra failure and refund implement instead of skipping!
+    const t3 = await runtime.evaluateTick({ projectKey });
+    expect(t3.tick.actions[0]?.failureClassification?.classification).toBe("infra");
+    expect(t3.tick.actions[0]?.refundApplied?.category).toBe("implement");
+    expect(t3.snapshot.issues[0]?.attempts.infra).toBe(1);
+    expect(t3.snapshot.issues[0]?.attempts.failureLog).toHaveLength(1);
+  });
 });

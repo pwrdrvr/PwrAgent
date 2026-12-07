@@ -1,12 +1,13 @@
 import {
   isWorktreeBackedDeliveryLoopAction,
 } from "@pwragent/owner-core/factory-delivery-loop";
-import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   threadTodoBlockingItems,
   type ThreadTodo,
 } from "@pwragent/shared/contracts/thread-todos";
 import type {
+  AppServerBackendKind,
   AppServerReadThreadResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -202,6 +203,158 @@ export function parseAssistantReviewerVerdict(text: string | undefined): Record<
   return undefined;
 }
 
+const MISSING_OR_ARCHIVED_THREAD_RE = /\b(?:thread\s+not\s+found|no\s+such\s+thread|session\s+not\s+found|unknown\s+thread|thread\s+(?:is\s+|was\s+)?(?:archived|deleted|missing)|archived\s+thread)\b/i;
+
+export function isMissingOrArchivedThreadError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return MISSING_OR_ARCHIVED_THREAD_RE.test(message);
+}
+
+export interface DispatchOrReuseDeliveryLoopThreadInput {
+  workMode: "worktree" | "local";
+  prompt: string;
+  branchName?: string;
+  existingThreadId?: string;
+  existingWorktreePath?: string;
+  hostLabel?: string;
+  assertAutomationAllowed: (backend: AppServerBackendKind) => void;
+  getThreadArchivedInMemory: (ref: { backend: AppServerBackendKind; threadId: string }) => boolean | undefined;
+  getThreadOverlayArchiveOrLock?: (ref: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }) => Promise<{ archived: boolean; locked: boolean }>;
+  hasActiveTurn: (ref: { backend: AppServerBackendKind; threadId: string }) => boolean;
+  submitTurnIfIdle: (params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    prompt: string;
+  }) => Promise<{ status: string }>;
+  probeThreadExists?: (ref: { backend: AppServerBackendKind; threadId: string }) => Promise<boolean>;
+  resolveNewBackend: () => Promise<AppServerBackendKind>;
+  startThread: (params: {
+    backend: AppServerBackendKind;
+    workMode: "worktree" | "local";
+    branchName?: string;
+  }) => Promise<{ threadId: string; worktreePath?: string }>;
+}
+
+/**
+ * Reuses a work item's owning worktree thread when alive and idle; refuses to
+ * silently drop prompts or spawn duplicate worktrees when busy/locked; and
+ * recreates the worktree thread cleanly when archived (in memory or durable
+ * overlay) or missing/deleted on the backend.
+ */
+export async function dispatchOrReuseDeliveryLoopThread(
+  input: DispatchOrReuseDeliveryLoopThreadInput,
+): Promise<{
+  threadId: string;
+  worktreePath?: string;
+  hostLabel?: string;
+  reusedOwningThread: boolean;
+}> {
+  const { workMode, prompt, existingThreadId, existingWorktreePath, hostLabel } = input;
+
+  if (workMode === "worktree" && existingThreadId) {
+    const ref = parseThreadUrl(existingThreadId);
+    const existingBackend: AppServerBackendKind = ref?.backend ?? "codex";
+    const rawThreadId = ref?.threadId ?? existingThreadId;
+    const identity = { backend: existingBackend, threadId: rawThreadId };
+    input.assertAutomationAllowed(existingBackend);
+
+    const inMemoryArchived = input.getThreadArchivedInMemory(identity);
+    const initialOverlay = inMemoryArchived === true
+      ? undefined
+      : await input.getThreadOverlayArchiveOrLock?.(identity);
+    let shouldRecreate = inMemoryArchived === true || initialOverlay?.archived === true;
+
+    if (!shouldRecreate) {
+      if (input.hasActiveTurn(identity)) {
+        throw new Error(
+          `Owning thread '${existingThreadId}' already has an active turn; skipping duplicate dispatch and worktree creation.`,
+        );
+      }
+      if (initialOverlay?.locked) {
+        throw new Error(
+          `Owning thread '${existingThreadId}' is busy or locked; skipping duplicate dispatch and worktree creation.`,
+        );
+      }
+
+      let submitted: { status: string } | undefined;
+      try {
+        submitted = await input.submitTurnIfIdle({
+          backend: existingBackend,
+          threadId: rawThreadId,
+          prompt,
+        });
+      } catch (error) {
+        if (isMissingOrArchivedThreadError(error)) {
+          shouldRecreate = true;
+        } else if (input.probeThreadExists && !(await input.probeThreadExists(identity))) {
+          shouldRecreate = true;
+        } else {
+          throw error;
+        }
+      }
+
+      if (!shouldRecreate && submitted) {
+        if (submitted.status !== "busy") {
+          return {
+            threadId: existingThreadId,
+            ...(existingWorktreePath ? { worktreePath: existingWorktreePath } : {}),
+            ...(hostLabel ? { hostLabel } : {}),
+            reusedOwningThread: true,
+          };
+        }
+        // Never treat a busy/active turn as a successful dispatch of a new prompt.
+        if (input.hasActiveTurn(identity)) {
+          throw new Error(
+            `Owning thread '${existingThreadId}' already has an active turn; skipping duplicate dispatch and worktree creation.`,
+          );
+        }
+        const refreshedArchived = input.getThreadArchivedInMemory(identity) === true;
+        const refreshedOverlay = refreshedArchived
+          ? undefined
+          : await input.getThreadOverlayArchiveOrLock?.(identity);
+        if (refreshedArchived || refreshedOverlay?.archived === true) {
+          shouldRecreate = true;
+        } else if (refreshedOverlay?.locked) {
+          throw new Error(
+            `Owning thread '${existingThreadId}' is busy or locked; skipping duplicate dispatch and worktree creation.`,
+          );
+        } else if (input.probeThreadExists && !(await input.probeThreadExists(identity))) {
+          shouldRecreate = true;
+        } else {
+          throw new Error(
+            `Owning thread '${existingThreadId}' is busy or locked; skipping duplicate dispatch and worktree creation.`,
+          );
+        }
+      }
+    }
+  }
+
+  const backend = await input.resolveNewBackend();
+  input.assertAutomationAllowed(backend);
+  const started = await input.startThread({
+    backend,
+    workMode,
+    ...(workMode === "worktree" && input.branchName ? { branchName: input.branchName } : {}),
+  });
+  const initialSubmit = await input.submitTurnIfIdle({
+    backend,
+    threadId: started.threadId,
+    prompt,
+  });
+  if (initialSubmit.status === "busy") {
+    throw new Error(`Newly started thread '${started.threadId}' refused initial dispatch while busy.`);
+  }
+  return {
+    threadId: backend === "codex" ? started.threadId : buildThreadUrl({ backend, threadId: started.threadId }),
+    ...(workMode === "worktree" && started.worktreePath ? { worktreePath: started.worktreePath } : {}),
+    ...(hostLabel ? { hostLabel } : {}),
+    reusedOwningThread: false,
+  };
+}
+
 export function observeThreadAsDeliveryLoopTaskStatus(
   taskId: string,
   response: AppServerReadThreadResponse,
@@ -344,6 +497,9 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           });
           linearIssues = syncData.issues;
           teamStatuses = syncData.teamStatuses;
+          if (syncData.warnings && syncData.warnings.length > 0) {
+            warnings.push(...syncData.warnings);
+          }
         } else {
           linearIssues = await deps.linearClient.fetchTeamIssues({
             teamKey: input.config.linearTeamKey,

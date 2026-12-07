@@ -272,6 +272,12 @@ function categoryHumanLabel(category: FactoryDeliveryLoopAttemptCategory): strin
   }
 }
 
+export function deliveryLoopTaskClassificationId(
+  task: Pick<FactoryDeliveryLoopLiveTask, "taskId" | "runId" | "startedAt">,
+): string {
+  return task.runId ?? `${task.taskId}@${task.startedAt}`;
+}
+
 export function applyCompletedTaskClassification(
   attempts: FactoryDeliveryLoopIssueAttempts,
   task: FactoryDeliveryLoopLiveTask | undefined,
@@ -288,7 +294,8 @@ export function applyCompletedTaskClassification(
   if (task.status !== "failed" && task.status !== "cancelled" && task.status !== "superseded") {
     return { nextAttempts: next };
   }
-  if (next.lastClassifiedTaskId === task.taskId) {
+  const classificationId = deliveryLoopTaskClassificationId(task);
+  if (next.lastClassifiedTaskId === classificationId) {
     return { nextAttempts: next };
   }
 
@@ -300,7 +307,7 @@ export function applyCompletedTaskClassification(
     madeProgress: task.madeProgress,
   });
 
-  next.lastClassifiedTaskId = task.taskId;
+  next.lastClassifiedTaskId = classificationId;
   const category = task.category;
   const event: FactoryDeliveryLoopFailureEvent = {
     at: task.lastUpdatedAt || now,
@@ -985,9 +992,10 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       } else if (action === "escalate") {
         nextAttempts = resetAttemptsAfterEscalation(nextAttempts);
         if (cancelTask) {
-          // Mark the interrupted stuck/active task as already accounted for so
-          // moving the issue back from Requires human does not double-charge infra.
-          nextAttempts.lastClassifiedTaskId = cancelTask.taskId;
+          // Mark the interrupted stuck/active turn as already accounted for so
+          // moving the issue back from Requires human does not double-charge infra,
+          // while still allowing future turns on a reused thread to classify.
+          nextAttempts.lastClassifiedTaskId = cancelTask.classificationId ?? cancelTask.taskId;
         }
         if (tickBudgetUsed.notifications < config.caps.perTick.notifications) {
           tickBudgetUsed.notifications += 1;
@@ -997,8 +1005,9 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }
       } else if (action === "cancel_task" && cancelTask) {
         // Intentional cancellation on ticket state/blocker change must not burn
-        // the infra failure budget on subsequent ticks.
-        nextAttempts.lastClassifiedTaskId = cancelTask.taskId;
+        // the infra failure budget on subsequent ticks, while leaving future
+        // turns on the same owning thread classifiable.
+        nextAttempts.lastClassifiedTaskId = cancelTask.classificationId ?? cancelTask.taskId;
       }
 
       const reuseOwningThreadId = !deferredByTickCap
@@ -1055,6 +1064,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         ...(runningTask ? {
           cancelTask: {
             taskId: runningTask.taskId,
+            classificationId: deliveryLoopTaskClassificationId(runningTask),
             role: runningTask.role,
             category: runningTask.category,
             reason,
@@ -1078,10 +1088,21 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         const reason = cycleDetected
           ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
           : `blocks: ${blockerSummary}.`;
+        const disarm = Boolean(issue.pr?.autoMergeArmed);
         return finalize({
           action: "hold",
           nextState: issue.state,
           reason,
+          disarmAutoMerge: disarm,
+          ...(disarm && issue.pr ? {
+            autoMergeDisarmed: {
+              prNumber: issue.pr.number,
+              previousHeadOid: issue.agentReviewedHeadOid,
+              currentHeadOid: issue.pr.headOid,
+              reason: `Disarmed auto-merge while blocked (${reason})`,
+              disarmedAt: now,
+            },
+          } : {}),
         });
       }
       // Check infra cap first.
@@ -1153,6 +1174,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           reason,
           cancelTask: {
             taskId: issue.liveTask.taskId,
+            classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
             role: issue.liveTask.role,
             category: issue.liveTask.category,
             reason,
@@ -1187,6 +1209,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           reason,
           cancelTask: {
             taskId: issue.liveTask.taskId,
+            classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
             role: issue.liveTask.role,
             category: issue.liveTask.category,
             reason,
@@ -1225,6 +1248,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           reason,
           cancelTask: {
             taskId: issue.liveTask.taskId,
+            classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
             role: issue.liveTask.role,
             category: issue.liveTask.category,
             reason,
@@ -1279,6 +1303,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           reason,
           cancelTask: {
             taskId: issue.liveTask.taskId,
+            classificationId: deliveryLoopTaskClassificationId(issue.liveTask),
             role: issue.liveTask.role,
             category: issue.liveTask.category,
             reason,
@@ -1720,6 +1745,29 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     }
 
     // issue.state === "approved"
+    if (openBlockers.length > 0) {
+      const blockerSummary = openBlockers.map((b) => `${b.key} (${b.state})`).join(", ");
+      const reason = cycleDetected
+        ? `Blocking cycle detected: ${cycleDetected.join(" → ")}.`
+        : `blocks: ${blockerSummary}.`;
+      const disarm = pr.autoMergeArmed;
+      actions.push(finalize({
+        action: "hold",
+        nextState: "approved",
+        reason,
+        disarmAutoMerge: disarm,
+        ...(disarm ? {
+          autoMergeDisarmed: {
+            prNumber: pr.number,
+            previousHeadOid: issue.agentReviewedHeadOid,
+            currentHeadOid: pr.headOid,
+            reason: `Disarmed auto-merge while blocked (${reason})`,
+            disarmedAt: now,
+          },
+        } : {}),
+      }));
+      continue;
+    }
     if (!headApprovedByAgent) {
       const disarm = pr.autoMergeArmed;
       actions.push(finalize({

@@ -1,4 +1,5 @@
 {
+  "factory-delivery-loop-local-item-commands": {"commits": 2, "note": "One commit each for local-item upsert and state transition; zero commits for unchanged repeats and zero unintended default config writes.", "observedWalBytes": 20632, "rowsChanged": 2, "statements": 2},
   "factory-workflow-run-lifecycle": {"commits": 4, "note": "Four commits across start, pass, gate resume, and hold; zero commits on reads and duplicate no-op upserts.", "observedWalBytes": 20632, "rowsChanged": 4, "statements": 4},
   "factory-headless-client-merge-blocked": {"commits": 3, "note": "One green inventory observation, followed by the armed merge attempt and its terminal result.", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
   "factory-headless-client-merge-merged": {"commits": 3, "note": "One green inventory observation, followed by the armed merge attempt and its terminal result.", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},

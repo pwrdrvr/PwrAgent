@@ -2,7 +2,10 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
-import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import {
+  createEmptyDeliveryLoopAttempts,
+  defaultFactoryDeliveryLoopConfig,
+} from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import type {
   FactoryProjectOption,
@@ -10,6 +13,7 @@ import type {
 } from "@pwragent/shared/factory-projection";
 
 type FactoryPullRequestProjection = FactoryProjectProjection["pullRequests"][number];
+import { FactoryBacklogView } from "../FactoryBacklogView";
 import { FactoryWindow } from "../FactoryWindow";
 import { formatFactoryProjectMarkdownExport } from "../FactoryPolicyPanel";
 
@@ -658,5 +662,64 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(screen.getByRole("tab", { name: /^Board/ })).toHaveAttribute("aria-selected", "true");
     const boardDrawer = await screen.findByRole("complementary");
     expect(within(boardDrawer).getByRole("heading", { name: /active background pipeline PR/i })).toBeVisible();
+  });
+
+  it("treats done, canceled, and duplicate Linear blockers as ready in FactoryBacklogView while holding open blockers", () => {
+    render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={{
+          projectKey: pwrAgntProject.key,
+          linearConnected: true,
+          liveExecutionAvailable: true,
+          config: { ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR" }), enrolled: true },
+          issues: [
+            {
+              id: "iss-ready",
+              key: "PWR-299",
+              title: "Unblocked after prerequisite completed",
+              state: "todo",
+              labels: [],
+              updatedAt: NOW,
+              blockedBy: [
+                { id: "iss-done", key: "PWR-281", state: "done" },
+                { id: "iss-canceled", key: "PWR-282", state: "canceled" },
+              ],
+              preflightStatus: "posted",
+              attempts: createEmptyDeliveryLoopAttempts(),
+            },
+            {
+              id: "iss-blocked",
+              key: "PWR-300",
+              title: "Still waiting on open prerequisite",
+              state: "todo",
+              labels: [],
+              updatedAt: NOW - 10_000,
+              blockedBy: [
+                { id: "iss-done", key: "PWR-281", state: "done" },
+                { id: "iss-open", key: "PWR-285", state: "in_progress" },
+              ],
+              preflightStatus: "posted",
+              attempts: createEmptyDeliveryLoopAttempts(),
+            },
+          ],
+        }}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const rows = screen.getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    // Unblocked item sorts ahead of blocked item and shows Ready (not Waiting on PWR-281).
+    expect(within(rows[0]!).getByText("Unblocked after prerequisite completed")).toBeVisible();
+    expect(within(rows[0]!).getByText("Ready")).toBeVisible();
+    expect(within(rows[0]!).queryByText(/Waiting on/)).toBeNull();
+    // Blocked item skips done PWR-281 and shows Waiting on open PWR-285.
+    expect(within(rows[1]!).getByText("Still waiting on open prerequisite")).toBeVisible();
+    expect(within(rows[1]!).getByText("Waiting on PWR-285")).toBeVisible();
   });
 });

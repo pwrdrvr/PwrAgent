@@ -272,6 +272,8 @@ export type FactoryDeliveryLoopTaskRole = "builder" | "fixer" | "reviewer" | "re
 
 export interface FactoryDeliveryLoopLiveTask {
   taskId: string;
+  /** Per-turn unique run key (separate from reusable `taskId` thread identity) used to deduplicate failure classification. */
+  runId?: string;
   role: FactoryDeliveryLoopTaskRole;
   category: FactoryDeliveryLoopAttemptCategory | "preflight";
   startedAt: number;
@@ -368,6 +370,8 @@ export type FactoryDeliveryLoopActionKind =
 
 export interface FactoryDeliveryLoopCancelTaskIntent {
   taskId: string;
+  /** Per-turn classification identity for the cancelled task so future turns on a reused thread remain classifiable. */
+  classificationId?: string;
   role: FactoryDeliveryLoopTaskRole;
   category: FactoryDeliveryLoopAttemptCategory | "preflight";
   reason: string;

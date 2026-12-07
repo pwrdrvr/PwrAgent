@@ -11,6 +11,7 @@ const LINEAR_SCOPE_KEY = JSON.stringify(["pwragent-factory-delivery-loop"]);
 const STATUS_CACHE_TTL_MS = 5 * 60_000;
 export const MAX_LINEAR_ISSUES_PER_TEAM = 100;
 const MAX_RELATION_HYDRATION_ISSUES = 30;
+const MAX_EXTERNAL_BLOCKER_LOOKUPS = 30;
 const MAX_RELATION_CACHE_ENTRIES = 500;
 const LINEAR_KEY_RE = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
 
@@ -59,6 +60,7 @@ export interface FactoryDeliveryLoopLinearClient {
   }): Promise<{
     issues: HydratedLinearIssue[];
     teamStatuses: LinearWorkflowStatus[];
+    warnings?: string[];
   }>;
   fetchTeamStatuses?(input: {
     teamKey: string;
@@ -372,8 +374,19 @@ function extractStateInfo(raw: unknown, fallbackType?: unknown): { name?: string
   };
 }
 
-export function extractBlockedByRefs(rec: Record<string, unknown>): FactoryDeliveryLoopBlockingIssueRef[] {
-  const refs: FactoryDeliveryLoopBlockingIssueRef[] = [];
+interface ExtractedBlockedByEntry {
+  ref: FactoryDeliveryLoopBlockingIssueRef;
+  hasInlineState: boolean;
+}
+
+function hasRelationKeys(rec: Record<string, unknown>): boolean {
+  return rec.relations !== undefined
+    || rec.blockedBy !== undefined
+    || rec.inverseRelations !== undefined;
+}
+
+function extractBlockedByEntries(rec: Record<string, unknown>): ExtractedBlockedByEntry[] {
+  const entries: ExtractedBlockedByEntry[] = [];
   const seenKeys = new Set<string>();
 
   const pushRef = (candidate: unknown) => {
@@ -389,13 +402,14 @@ export function extractBlockedByRefs(rec: Record<string, unknown>): FactoryDeliv
     if (seenKeys.has(dedupeKey)) return;
     seenKeys.add(dedupeKey);
     const stateInfo = extractStateInfo(node.state ?? node.status, node.statusType);
+    const hasInlineState = Boolean(stateInfo.name || stateInfo.type);
     // Linear MCP compact relation refs ({ id: "PWR-281", title: "..." }) omit
     // workflow state; fail closed as non-terminal ("todo") until reconciled
-    // against live team issues.
-    const state = (stateInfo.name || stateInfo.type)
+    // against live team issues or an external blocker get_issue lookup.
+    const state = hasInlineState
       ? mapLinearStateToDeliveryLoopState(stateInfo.name, stateInfo.type)
       : "todo";
-    refs.push({ id, key, state });
+    entries.push({ ref: { id, key, state }, hasInlineState });
   };
 
   for (const entry of unwrapArray(rec.blockedBy, ["nodes", "items"])) {
@@ -428,13 +442,17 @@ export function extractBlockedByRefs(rec: Record<string, unknown>): FactoryDeliv
     }
   }
 
-  return refs;
+  return entries;
+}
+
+export function extractBlockedByRefs(rec: Record<string, unknown>): FactoryDeliveryLoopBlockingIssueRef[] {
+  return extractBlockedByEntries(rec).map((entry) => entry.ref);
 }
 
 function reconcileBlockedByWithIssues(
   blockedBy: readonly FactoryDeliveryLoopBlockingIssueRef[],
-  byId: ReadonlyMap<string, HydratedLinearIssue>,
-  byKeyLower: ReadonlyMap<string, HydratedLinearIssue>,
+  byId: ReadonlyMap<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>,
+  byKeyLower: ReadonlyMap<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>,
 ): FactoryDeliveryLoopBlockingIssueRef[] {
   if (blockedBy.length === 0) return [];
   return blockedBy.map((ref) => {
@@ -577,20 +595,136 @@ export function createFactoryDeliveryLoopLinearClient(
   const relationCache = new Map<string, {
     updatedAt: number;
     fetchedAt: number;
-    blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
+    entries: ExtractedBlockedByEntry[];
+  }>();
+  const externalBlockerStateCache = new Map<string, {
+    fetchedAt: number;
+    id: string;
+    key: string;
+    state: FactoryDeliveryLoopState;
   }>();
 
   function rememberRelations(
     issueId: string,
     updatedAt: number,
-    blockedBy: FactoryDeliveryLoopBlockingIssueRef[],
+    entries: ExtractedBlockedByEntry[],
   ): void {
     relationCache.delete(issueId);
-    relationCache.set(issueId, { updatedAt, fetchedAt: now(), blockedBy });
+    relationCache.set(issueId, { updatedAt, fetchedAt: now(), entries });
     while (relationCache.size > MAX_RELATION_CACHE_ENTRIES) {
       const oldest = relationCache.keys().next().value;
       if (oldest === undefined) break;
       relationCache.delete(oldest);
+    }
+  }
+
+  function rememberExternalBlockerState(
+    blocker: { id: string; key: string; state: FactoryDeliveryLoopState },
+  ): void {
+    const cacheKey = blocker.key.toLowerCase();
+    externalBlockerStateCache.delete(cacheKey);
+    externalBlockerStateCache.set(cacheKey, {
+      fetchedAt: now(),
+      id: blocker.id,
+      key: blocker.key,
+      state: blocker.state,
+    });
+    while (externalBlockerStateCache.size > MAX_RELATION_CACHE_ENTRIES) {
+      const oldest = externalBlockerStateCache.keys().next().value;
+      if (oldest === undefined) break;
+      externalBlockerStateCache.delete(oldest);
+    }
+  }
+
+  async function resolveExternalBlockerStates(
+    session: SandboxerCleanupTransport,
+    getIssueTool: string,
+    unresolvedRefs: readonly FactoryDeliveryLoopBlockingIssueRef[],
+    byId: Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>,
+    byKeyLower: Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>,
+    signal: AbortSignal,
+    warnings: string[],
+  ): Promise<void> {
+    const uniqueKeys: FactoryDeliveryLoopBlockingIssueRef[] = [];
+    const seen = new Set<string>();
+    for (const ref of unresolvedRefs) {
+      const lower = ref.key.toLowerCase();
+      if (seen.has(lower) || byId.has(ref.id) || byKeyLower.has(lower)) continue;
+      seen.add(lower);
+      uniqueKeys.push(ref);
+      if (uniqueKeys.length >= MAX_EXTERNAL_BLOCKER_LOOKUPS) break;
+    }
+
+    let usePlainGetFallback = false;
+    for (const ref of uniqueKeys) {
+      if (signal.aborted) {
+        const abortError = new Error("Factory delivery loop Linear blocker state hydration aborted.");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+      const lower = ref.key.toLowerCase();
+      const cached = externalBlockerStateCache.get(lower);
+      if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
+        byId.set(cached.id, cached);
+        byKeyLower.set(lower, cached);
+        continue;
+      }
+
+      let detailRec: Record<string, unknown> | undefined;
+      let lastError: unknown;
+      if (!usePlainGetFallback) {
+        try {
+          const raw = extractMcpToolJson(await session.callTool(getIssueTool, {
+            id: ref.key,
+            fields: ["id", "uuid", "status", "statusType"],
+          }));
+          const candidate = asRecord(raw);
+          const candidateState = candidate
+            ? extractStateInfo(candidate.state ?? candidate.status, candidate.statusType)
+            : {};
+          if (candidate && (candidateState.name || candidateState.type)) {
+            detailRec = candidate;
+          } else {
+            usePlainGetFallback = true;
+          }
+        } catch (error) {
+          lastError = error;
+          usePlainGetFallback = true;
+        }
+      }
+
+      if (!detailRec) {
+        try {
+          const raw = extractMcpToolJson(await session.callTool(getIssueTool, { id: ref.key }));
+          detailRec = asRecord(raw);
+        } catch (error) {
+          lastError = error;
+        }
+      }
+
+      const stateInfo = detailRec
+        ? extractStateInfo(detailRec.state ?? detailRec.status, detailRec.statusType)
+        : {};
+      if (!detailRec || (!stateInfo.name && !stateInfo.type)) {
+        const detail = lastError instanceof Error ? lastError.message : "missing workflow status";
+        warnings.push(`Linear external blocker lookup failed for ${ref.key}: ${detail}`);
+        continue;
+      }
+
+      const explicitKey = nonEmptyString(detailRec.identifier) ?? nonEmptyString(detailRec.key);
+      const rawId = nonEmptyString(detailRec.id);
+      const uuid = nonEmptyString(detailRec.uuid);
+      const resolvedId = explicitKey ? (rawId ?? uuid ?? ref.id) : (uuid ?? rawId ?? ref.id);
+      const resolvedKey = explicitKey ?? rawId ?? ref.key;
+      const resolved = {
+        id: resolvedId,
+        key: resolvedKey,
+        state: mapLinearStateToDeliveryLoopState(stateInfo.name, stateInfo.type),
+      };
+      rememberExternalBlockerState(resolved);
+      byId.set(resolved.id, resolved);
+      byKeyLower.set(lower, resolved);
+      byKeyLower.set(resolved.key.toLowerCase(), resolved);
     }
   }
 
@@ -600,93 +734,176 @@ export function createFactoryDeliveryLoopLinearClient(
     issues: HydratedLinearIssue[],
     rawListPayload: unknown,
     signal: AbortSignal,
-  ): Promise<HydratedLinearIssue[]> {
-    if (issues.length === 0 || hasInlineRelationFields(rawListPayload)) {
-      return issues;
+  ): Promise<{ issues: HydratedLinearIssue[]; warnings: string[] }> {
+    const warnings: string[] = [];
+    if (issues.length === 0) {
+      return { issues, warnings };
     }
     const getIssueTool = findMatchingTool(toolNames, ["get_issue"]);
-    if (!getIssueTool) {
-      return issues;
-    }
+    const inlineRelationsPresent = hasInlineRelationFields(rawListPayload);
 
-    const byId = new Map<string, HydratedLinearIssue>();
-    const byKeyLower = new Map<string, HydratedLinearIssue>();
+    const byId = new Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>();
+    const byKeyLower = new Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>();
     for (const issue of issues) {
       byId.set(issue.id, issue);
       byKeyLower.set(issue.key.toLowerCase(), issue);
     }
 
-    // Prioritize releasable/active non-terminal issues; skip terminal issues.
-    const activeCandidates: number[] = [];
-    const secondaryCandidates: number[] = [];
-    for (let i = 0; i < issues.length; i += 1) {
-      const issue = issues[i]!;
-      if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") {
-        continue;
-      }
-      if (issue.state === "backlog" || issue.state === "requires_human") {
-        secondaryCandidates.push(i);
-      } else {
-        activeCandidates.push(i);
-      }
-    }
-    const candidateIndices = [...activeCandidates, ...secondaryCandidates]
-      .slice(0, MAX_RELATION_HYDRATION_ISSUES);
-
     const hydrated = [...issues];
-    let useIncludeRelationsFallback = false;
-    for (const idx of candidateIndices) {
-      if (signal.aborted) {
-        const abortError = new Error("Factory delivery loop Linear relation hydration aborted.");
-        abortError.name = "AbortError";
-        throw abortError;
-      }
-      const issue = hydrated[idx]!;
-      const cached = relationCache.get(issue.id);
-      if (
-        cached
-        && cached.updatedAt === issue.updatedAt
-        && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS
-      ) {
-        hydrated[idx] = {
-          ...issue,
-          blockedBy: reconcileBlockedByWithIssues(cached.blockedBy, byId, byKeyLower),
-        };
-        continue;
-      }
+    const entriesByIssueIdx = new Map<number, ExtractedBlockedByEntry[]>();
 
-      let rawDetail: unknown;
-      try {
-        const args = useIncludeRelationsFallback
-          ? { id: issue.key, includeRelations: true }
-          : { id: issue.key, fields: ["id", "relations"] };
-        rawDetail = extractMcpToolJson(await session.callTool(getIssueTool, args));
-      } catch {
-        if (!useIncludeRelationsFallback) {
-          try {
-            rawDetail = extractMcpToolJson(
-              await session.callTool(getIssueTool, { id: issue.key, includeRelations: true }),
-            );
-            useIncludeRelationsFallback = true;
-          } catch {
-            continue;
-          }
-        } else {
-          continue;
+    if (inlineRelationsPresent && getIssueTool) {
+      const rawEntries = unwrapArray(rawListPayload, ["issues", "nodes", "data", "items", "results"]);
+      const issueIdxById = new Map<string, number>();
+      const issueIdxByKeyLower = new Map<string, number>();
+      for (let i = 0; i < issues.length; i += 1) {
+        issueIdxById.set(issues[i]!.id, i);
+        issueIdxByKeyLower.set(issues[i]!.key.toLowerCase(), i);
+      }
+      for (const rawEntry of rawEntries) {
+        const rec = asRecord(rawEntry);
+        if (!rec || !hasRelationKeys(rec)) continue;
+        const explicitKey = nonEmptyString(rec.identifier) ?? nonEmptyString(rec.key);
+        const rawId = nonEmptyString(rec.id);
+        const uuid = nonEmptyString(rec.uuid);
+        const idx = (uuid ? issueIdxById.get(uuid) : undefined)
+          ?? (rawId ? issueIdxById.get(rawId) : undefined)
+          ?? (explicitKey ? issueIdxByKeyLower.get(explicitKey.toLowerCase()) : undefined)
+          ?? (rawId ? issueIdxByKeyLower.get(rawId.toLowerCase()) : undefined);
+        if (idx === undefined) continue;
+        const extracted = extractBlockedByEntries(rec);
+        if (extracted.length > 0) {
+          entriesByIssueIdx.set(idx, extracted);
         }
       }
+    }
 
-      const detailRec = asRecord(rawDetail);
-      if (!detailRec) continue;
-      const refs = extractBlockedByRefs(detailRec);
-      rememberRelations(issue.id, issue.updatedAt, refs);
+    if (!inlineRelationsPresent && getIssueTool) {
+      // Prioritize releasable/active non-terminal issues; skip terminal issues.
+      const activeCandidates: number[] = [];
+      const secondaryCandidates: number[] = [];
+      for (let i = 0; i < issues.length; i += 1) {
+        const issue = issues[i]!;
+        if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") {
+          continue;
+        }
+        if (issue.state === "backlog" || issue.state === "requires_human") {
+          secondaryCandidates.push(i);
+        } else {
+          activeCandidates.push(i);
+        }
+      }
+      const candidateIndices = [...activeCandidates, ...secondaryCandidates]
+        .slice(0, MAX_RELATION_HYDRATION_ISSUES);
+
+      let useIncludeRelationsFallback = false;
+      for (const idx of candidateIndices) {
+        if (signal.aborted) {
+          const abortError = new Error("Factory delivery loop Linear relation hydration aborted.");
+          abortError.name = "AbortError";
+          throw abortError;
+        }
+        const issue = hydrated[idx]!;
+        const cached = relationCache.get(issue.id);
+        if (
+          cached
+          && cached.updatedAt === issue.updatedAt
+          && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS
+        ) {
+          entriesByIssueIdx.set(idx, cached.entries);
+          continue;
+        }
+
+        let detailRec: Record<string, unknown> | undefined;
+        let lastError: unknown;
+        if (!useIncludeRelationsFallback) {
+          try {
+            const rawDetail = extractMcpToolJson(
+              await session.callTool(getIssueTool, { id: issue.key, fields: ["id", "relations"] }),
+            );
+            const candidate = asRecord(rawDetail);
+            if (candidate && hasRelationKeys(candidate)) {
+              detailRec = candidate;
+            } else {
+              // MCP server ignored unknown `fields` without throwing — fall back to includeRelations.
+              useIncludeRelationsFallback = true;
+            }
+          } catch (error) {
+            lastError = error;
+            useIncludeRelationsFallback = true;
+          }
+        }
+
+        if (!detailRec) {
+          try {
+            const rawDetail = extractMcpToolJson(
+              await session.callTool(getIssueTool, { id: issue.key, includeRelations: true }),
+            );
+            const candidate = asRecord(rawDetail);
+            if (candidate && hasRelationKeys(candidate)) {
+              detailRec = candidate;
+            }
+          } catch (error) {
+            lastError = error;
+          }
+        }
+
+        if (!detailRec) {
+          // Fail closed: preserve any prior cached blockers instead of overwriting
+          // with [] and emit a sync warning so live mode pauses dispatch.
+          if (cached) {
+            entriesByIssueIdx.set(idx, cached.entries);
+          }
+          const detail = lastError instanceof Error
+            ? lastError.message
+            : "get_issue response omitted relations";
+          warnings.push(`Linear relation hydration failed for ${issue.key}: ${detail}`);
+          continue;
+        }
+
+        const extracted = extractBlockedByEntries(detailRec);
+        rememberRelations(issue.id, issue.updatedAt, extracted);
+        entriesByIssueIdx.set(idx, extracted);
+      }
+    }
+
+    // Collect compact blockers that lacked inline state and were absent from the
+    // list_issues page (e.g., archived, completed outside top-100, or another project/team).
+    if (getIssueTool && entriesByIssueIdx.size > 0) {
+      const unresolvedExternalRefs: FactoryDeliveryLoopBlockingIssueRef[] = [];
+      for (const entries of entriesByIssueIdx.values()) {
+        for (const entry of entries) {
+          if (entry.hasInlineState) continue;
+          if (byId.has(entry.ref.id) || byKeyLower.has(entry.ref.key.toLowerCase())) continue;
+          unresolvedExternalRefs.push(entry.ref);
+        }
+      }
+      if (unresolvedExternalRefs.length > 0) {
+        await resolveExternalBlockerStates(
+          session,
+          getIssueTool,
+          unresolvedExternalRefs,
+          byId,
+          byKeyLower,
+          signal,
+          warnings,
+        );
+      }
+    }
+
+    for (const [idx, entries] of entriesByIssueIdx) {
+      const issue = hydrated[idx]!;
       hydrated[idx] = {
         ...issue,
-        blockedBy: reconcileBlockedByWithIssues(refs, byId, byKeyLower),
+        blockedBy: reconcileBlockedByWithIssues(
+          entries.map((entry) => entry.ref),
+          byId,
+          byKeyLower,
+        ),
       };
     }
 
-    return hydrated;
+    return { issues: hydrated, warnings };
   }
 
   async function withLinearSession<T>(
@@ -772,13 +989,18 @@ export function createFactoryDeliveryLoopLinearClient(
         };
         const raw = extractMcpToolJson(await session.callTool(listTool, args));
         const parsed = parseLinearIssuesPayload(raw);
-        return await hydrateBlockedByRelations(session, toolNames, parsed, raw, signal);
+        const hydrated = await hydrateBlockedByRelations(session, toolNames, parsed, raw, signal);
+        if (hydrated.warnings.length > 0) {
+          throw new Error(hydrated.warnings.join("; "));
+        }
+        return hydrated.issues;
       });
     },
 
     async fetchTeamSyncData({ teamKey, projectId, signal }): Promise<{
       issues: HydratedLinearIssue[];
       teamStatuses: LinearWorkflowStatus[];
+      warnings?: string[];
     }> {
       return await withLinearSession(signal, async (session, toolNames) => {
         const listTool = findMatchingTool(toolNames, [
@@ -797,9 +1019,13 @@ export function createFactoryDeliveryLoopLinearClient(
         };
         const raw = extractMcpToolJson(await session.callTool(listTool, args));
         const parsed = parseLinearIssuesPayload(raw);
-        const issues = await hydrateBlockedByRelations(session, toolNames, parsed, raw, signal);
+        const hydrated = await hydrateBlockedByRelations(session, toolNames, parsed, raw, signal);
         const teamStatuses = await loadTeamStatuses(session, toolNames, teamKey);
-        return { issues, teamStatuses };
+        return {
+          issues: hydrated.issues,
+          teamStatuses,
+          ...(hydrated.warnings.length > 0 ? { warnings: hydrated.warnings } : {}),
+        };
       });
     },
 
