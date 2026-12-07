@@ -239,7 +239,7 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
             title={`Close ${heading}`}
             onClick={props.onDismiss}
           >
-            <CloseIcon size={13} aria-hidden="true" />
+            <CloseIcon size={14} aria-hidden="true" />
           </button>
         </div>
       </header>

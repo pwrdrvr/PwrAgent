@@ -40623,10 +40623,34 @@ ul.transcript-message__list > li::marker {
   max-height: min(44vh, 420px);
 }
 
+/* Both MCP panels open over the transcript's black canvas, and the rail's
+   `--border-subtle` edge on `--bg-panel-elevated` (#101010 on #000) barely
+   separated the panel from the page behind it. */
+.mcp-inventory-panel,
+.mcp-access-panel {
+  border-color: var(--border-strong);
+}
+
+/* The panel opens on the composer it configures. In a thread the transcript
+   above takes the column's slack, so the panel already sits on the composer.
+   A launchpad has no transcript: its composer takes the slack with
+   `margin-top: auto`, which left the panel stranded at the top of the column
+   with the whole empty launchpad between it and the composer. Hand the auto
+   margin to the panel so the two travel together, as they do in a thread. */
+.thread-view__primary > .mcp-access-panel:has(+ .thread-view__launchpad-composer) {
+  margin-top: auto;
+}
+
+.thread-view__primary > .mcp-access-panel + .thread-view__launchpad-composer {
+  margin-top: 0;
+}
+
+/* One list of rows split by hairlines, not a card per row: the panel is
+   already the card, and a bordered box for every connection stacked a card
+   inside a card and spent ~18px of chrome and gap on each row. */
 .mcp-access-panel__list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -40638,10 +40662,12 @@ ul.transcript-message__list > li::marker {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
+  /* 2px inline lines each name up with the header title's 10px inset. */
+  padding: 6px 2px;
+}
+
+.mcp-access-panel__row + .mcp-access-panel__row {
+  border-top: 1px solid var(--border-subtle);
 }
 
 /*
@@ -40649,7 +40675,7 @@ ul.transcript-message__list > li::marker {
  * above it, so it gets a rule rather than sitting flush against the list.
  */
 .mcp-access-panel__policy {
-  margin-top: 10px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .mcp-access-panel__row-body {
@@ -40688,8 +40714,10 @@ ul.transcript-message__list > li::marker {
 }
 
 /* Its buttons match the 28px switch beside them rather than the 34px
-   dialog-footer default. */
-.mcp-access-panel__row-actions .button {
+   dialog-footer default, and so does a row's lone Authorize, so a row that
+   needs a sign-in is no taller than its neighbours. */
+.mcp-access-panel__row-actions .button,
+.mcp-access-panel__row > .button {
   min-height: 28px;
 }
 
@@ -40818,8 +40846,9 @@ ul.transcript-message__list > li::marker {
   align-items: center;
   justify-content: space-between;
   gap: 8px 10px;
-  margin-top: 10px;
-  padding-top: 8px;
+  /* The body's 8px gap is the air above the rule; the 2px inline padding
+     keeps the sentence and button on the rows' text edges. */
+  padding: 8px 2px 0;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -40834,38 +40863,48 @@ ul.transcript-message__list > li::marker {
   flex: 0 0 auto;
 }
 
-.mcp-inventory-panel__reload,
-.mcp-inventory-panel__dismiss {
+.mcp-inventory-panel__reload {
+  display: inline-flex;
   flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 3px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
   background: var(--bg-input);
   color: var(--text-secondary);
   cursor: pointer;
-}
-
-.mcp-inventory-panel__reload {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 3px 8px;
   font-size: 11px;
   font-weight: 600;
 }
 
+/* The panel-header close every other surface uses (`.thread-find__close`,
+   `.thread-todo-launches__close`): a bare glyph with a hover wash. The old
+   one was an `--bg-input` well darker than the header it sat in, so the
+   control read as a hole and its glyph as the faintest thing in the bar. */
 .mcp-inventory-panel__dismiss {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
   padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
 }
 
-.mcp-inventory-panel__reload:hover:not(:disabled),
-.mcp-inventory-panel__dismiss:hover {
+.mcp-inventory-panel__reload:hover:not(:disabled) {
   border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.mcp-inventory-panel__dismiss:hover {
+  background: var(--surface-overlay-hover);
   color: var(--text-primary);
 }
 
