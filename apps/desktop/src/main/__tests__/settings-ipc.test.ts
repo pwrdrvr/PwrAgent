@@ -11,6 +11,8 @@ import type {
   ProviderCatalogRefreshState,
   ReadProviderCatalogRefreshResponse,
 } from "@pwragent/shared/contracts/backend";
+import type { ReadDesktopMessagingSettingsResponse } from "@pwragent/shared/contracts/settings";
+import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -316,7 +318,7 @@ describe("settings ipc", () => {
     leaseCoordinatorMock.snapshot.mockClear();
     runtimeMock.applyConfig.mockClear();
     runtimeMock.getPlatformCredentialMetadata.mockReset();
-    runtimeMock.isEnabled.mockClear();
+    runtimeMock.isEnabled.mockReset();
     runtimeMock.requestCredentialValidation.mockReset();
     childProcessMocks.execFile.mockReset();
     childProcessMocks.spawn.mockReset();
@@ -812,7 +814,7 @@ describe("settings ipc", () => {
     expect(fs.existsSync(configPath)).toBe(false);
   });
 
-  it("includes live lease state in the targeted messaging projection", async () => {
+  it.each([true, false])("replies to a held messaging projection using the admitting owner (still running: %s)", async (stillRunning) => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-settings-ipc-"));
     tempRoots.push(tempRoot);
     const service = new DesktopSettingsService({
@@ -836,23 +838,43 @@ describe("settings ipc", () => {
     const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
     const { SETTINGS_READ_MESSAGING_CHANNEL } = await import("../../shared/ipc");
 
-    registerSettingsIpcHandlers(service);
-
-    await expect(
-      handlers.get(SETTINGS_READ_MESSAGING_CHANNEL)?.({}),
-    ).resolves.toMatchObject({
-      snapshot: {
-        messaging: {
-          enabled: { value: true },
-        },
-        runtime: {
-          disabled: true,
-          overrideActive: true,
-          disabledReasonKind: "lease_held",
-          leaseHolder: { instanceId: "other-instance" },
-        },
-      },
+    let running = true;
+    const release = Promise.withResolvers<void>();
+    const readProjection = service.readMessagingProjection.bind(service);
+    vi.spyOn(service, "readMessagingProjection").mockImplementationOnce(async () => {
+      await release.promise;
+      return await readProjection();
     });
+    registerSettingsIpcHandlers(service, { isOwnerRunning: () => running });
+    const reply = handlers.get(SETTINGS_READ_MESSAGING_CHANNEL)!({});
+    running = stillRunning;
+    runtimeMock.isEnabled.mockReturnValue(true);
+    release.resolve();
+    const { snapshot } = (await reply) as ReadDesktopMessagingSettingsResponse;
+    expect(snapshot.messaging.enabled.value).toBe(true);
+    expect(snapshot.runtime.disabled).toBe(!stillRunning);
+    expect(snapshot.runtime.leaseHolder?.instanceId).toBe(stillRunning ? undefined : "other-instance");
+  });
+
+  it.each(["replace", "clear"])("finishes an admitted secret %s without applying it to a replacement runtime", async (action) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-settings-ipc-"));
+    tempRoots.push(tempRoot);
+    const secretStore = new MemoryDesktopSecretStore();
+    const service = new DesktopSettingsService({ configPath: path.join(tempRoot, "config.toml"), env: {}, secretStore });
+    await service.writeConfigPatchTargeted({
+      general: { messagingAcknowledgment: { acknowledgedAt: "2026-11-22T12:00:00.000Z", providers: [] } },
+    });
+    await service.replaceSecret("discordBotToken", "existing");
+    const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
+    const { SETTINGS_CLEAR_SECRET_CHANNEL, SETTINGS_REPLACE_SECRET_CHANNEL } = await import("../../shared/ipc");
+    let running = true;
+    registerSettingsIpcHandlers(service, { isOwnerRunning: () => running });
+    const channel = action === "clear" ? SETTINGS_CLEAR_SECRET_CHANNEL : SETTINGS_REPLACE_SECRET_CHANNEL;
+    const write = handlers.get(channel)!({}, { secret: "discordBotToken", value: "updated" });
+    running = false;
+    await write;
+    expect(secretStore.getSecretSync("discordBotToken")).toBe(action === "clear" ? undefined : "updated");
+    expect(leaseCoordinatorMock.applyLatestConfig).not.toHaveBeenCalled();
   });
 
   it("uses startup messaging identity as the last credential result when no manual test ran", async () => {
@@ -891,31 +913,33 @@ describe("settings ipc", () => {
   it("awaits launchpad updates when a profile model default is saved", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-model-default-ipc-"));
     tempRoots.push(tempRoot);
+    const db = openInMemoryStateDb();
+    stateDbs.push(db);
+    const store = new SqliteOverlayStore(db);
+    const configPath = path.join(tempRoot, "config.toml");
     const service = new DesktopSettingsService({
-      configPath: path.join(tempRoot, "config.toml"), env: {},
-      secretStore: new MemoryDesktopSecretStore(),
+      configPath, env: {}, secretStore: new MemoryDesktopSecretStore(),
+      configStore: new DesktopConfigStore({
+        configPath,
+        applyProviderModelDefaults: (previous, next) => store.applyProviderModelDefaults(previous, next),
+      }),
     });
     const before = { codex: { model: "gpt-6-sol", reasoningEffortsByModel: { "gpt-6-sol": "high" } } };
     const after = { codex: { model: "gpt-6.1-sol", reasoningEffortsByModel: { "gpt-6.1-sol": "low" } } };
     await service.writeConfigPatchTargeted({ models: { providerDefaults: before } });
-    const db = openInMemoryStateDb();
-    stateDbs.push(db);
-    const store = new SqliteOverlayStore(db);
     await store.setLaunchpadDefaults({ backend: "codex", model: "gpt-6-sol", reasoningEffort: "high" });
     await store.upsertDirectoryLaunchpad({
       directoryKey: "directory:/repo", directoryKind: "directory", directoryLabel: "Repo",
       backend: "codex", executionMode: "default", workMode: "local", prompt: "draft",
       model: "gpt-6-sol", reasoningEffort: "high", createdAt: 1, updatedAt: 1,
     });
-    const onConfigPatchWritten = vi.fn(async (_patch, previous) => {
-      store.applyProviderModelDefaults(previous, service.resolveProviderModelDefaults());
-    });
+    const onConfigPatchWritten = vi.fn();
     const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
     const { SETTINGS_WRITE_CONFIG_CHANNEL } = await import("../../shared/ipc");
     registerSettingsIpcHandlers(service, { onConfigPatchWritten });
     const patch = { models: { providerDefaults: after } };
     await handlers.get(SETTINGS_WRITE_CONFIG_CHANNEL)?.({}, { patch });
-    expect(onConfigPatchWritten).toHaveBeenCalledWith(patch, before);
+    expect(onConfigPatchWritten).toHaveBeenCalledWith(patch);
     expect(await store.getLaunchpadDefaults()).toMatchObject({ model: "gpt-6.1-sol", reasoningEffort: "low" });
     expect(await store.getDirectoryLaunchpad({ directoryKey: "directory:/repo" })).toMatchObject({ model: "gpt-6.1-sol", reasoningEffort: "low", prompt: "draft" });
     expect(disposeDesktopBackendRegistryMock).not.toHaveBeenCalled();
@@ -1711,7 +1735,13 @@ describe("settings ipc", () => {
     })).rejects.toThrow("Review and acknowledge the messaging safety principles in Settings → Messaging");
     expect(runtimeMock.applyConfig).not.toHaveBeenCalled();
 
-    await handlers.get(SETTINGS_WRITE_CONFIG_CHANNEL)?.(
+    // The competing lease can clear while the write applies its messaging config.
+    leaseCoordinatorMock.snapshot.mockReturnValueOnce({
+      ...leaseCoordinatorMock.snapshot(),
+      disabledReasonKind: "lease_held",
+      leaseHolder: { instanceId: "former-owner" },
+    });
+    const reply = await handlers.get(SETTINGS_WRITE_CONFIG_CHANNEL)?.(
       {},
       {
         patch: {
@@ -1727,6 +1757,8 @@ describe("settings ipc", () => {
       },
     );
 
+    expect(reply).toHaveProperty("snapshot.runtime.messaging");
+    expect(reply).not.toHaveProperty("snapshot.runtime.messaging.leaseHolder");
     expect(runtimeMock.applyConfig).toHaveBeenCalledWith(
       expect.objectContaining({
         enabled: true,

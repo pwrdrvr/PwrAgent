@@ -112,9 +112,14 @@ export class DesktopConfigStore {
 
   constructor(private readonly options: {
     configPath: string;
+    /** Retires legacy keys whose release series has passed; see `LEGACY_SETTINGS_RETIREMENTS`. */
     appVersion?: string;
     createFileWatcher?: ConfigFileWatcherFactory;
     storage?: DesktopConfigSnapshotStorage;
+    applyProviderModelDefaults?: (
+      previous: NonNullable<ConfigDomainMap["models"]["providerDefaults"]>,
+      next: NonNullable<ConfigDomainMap["models"]["providerDefaults"]>,
+    ) => void;
     discoverProvider?: ProviderDiscoverer;
     now?: () => number;
     onDiagnostic?: (event: ConfigStoreDiagnosticEvent) => void;
@@ -335,6 +340,14 @@ export class DesktopConfigStore {
         outcome: "success",
         detail: { kind: "config" },
       });
+    }
+    // Finish the launchpad migration in the same synchronous save, before
+    // discovery or a renderer reply can yield to owner shutdown.
+    if (patch.models?.providerDefaults !== undefined) {
+      this.options.applyProviderModelDefaults?.(
+        previous.domains.models.providerDefaults ?? {},
+        next.domains.models.providerDefaults ?? {},
+      );
     }
     const changedDomains = changedConfigDomains(
       previous.domains,
