@@ -21162,7 +21162,17 @@ button.stack-display__thread,
   -webkit-app-region: no-drag;
 }
 
-.settings-switch:hover,
+/* A neutral lift, per UI-THEME's "hover is a neutral wash": a bordered
+   control raises its border to `--border-strong`, and accent stays with
+   focus. This was grouped with `:focus-visible` until #4261 inserted the
+   enterprise host-list divider between the two selectors, which left the
+   switch's hover painting the divider's `--border-subtle` top border, the
+   colour it already had. A switch that cannot be pressed does not answer
+   the pointer, and a focused one keeps its focus border. */
+.settings-switch:hover:not(:disabled):not(.is-locked):not(:focus-visible) {
+  border-color: var(--border-strong);
+}
+
 .settings-enterprise-host-list .settings-field {
   border-top: 1px solid var(--border-subtle);
 }
