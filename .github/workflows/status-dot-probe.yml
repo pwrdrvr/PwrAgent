@@ -22,11 +22,8 @@ jobs:
           sudo apt-get install --no-install-recommends -y openbox x11-utils
       - name: Build Electron app
         run: pnpm --filter @pwragent/desktop build
-      - name: Compare motion restoration with its settled state
+      - name: Repeat the corrected status dot test
         env:
           PWRAGENT_E2E_PREBUILT: "1"
         run: |
-          for variant in original settled; do
-            if [ "$variant" = settled ]; then export DOT_PROBE_SETTLE=1; fi
-            xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24 -noreset" bash .github/scripts/run-linux-desktop-e2e.sh rendering-diagnostics.spec.ts --grep "status dots dip" --workers=1 --retries=0 || echo "$variant failed"
-          done
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24 -noreset" bash .github/scripts/run-linux-desktop-e2e.sh rendering-diagnostics.spec.ts --grep "status dots dip" --workers=1 --retries=0 --repeat-each=3
