@@ -680,4 +680,191 @@ describe("SqliteFactoryWorkItemDagStore transactional MBT, ClaimNext, and scalin
     expect(storeA.getNode(projCyc, "c1-child")?.isBlocked).toBe(false);
     expect(storeA.getNode(projCyc, "c2")?.isBlocked).toBe(true); // now legitimately blocked by c1
   });
+
+  it("MBT counterexamples: deleteNode scrubs external-cycle ghosts, syncTrackerGraph filters dangling edges and clears cross-source cycle peers, and terminal transitions clear non-cascade blockedReason", async () => {
+    const { store } = await openTempDagStore("pwragent-dag-mbt-ce-");
+
+    // Counterexample 1 (seed -1530726065): deleteNode must scrub deleted peer from
+    // surviving nodes' persisted externalCycleBlockersBySource and unblock them.
+    const projDel = "directory:/mbt-ce-delete-cycle";
+    store.syncTrackerGraph({
+      projectKey: projDel,
+      edgeSource: "linear",
+      nodes: [
+        { id: "n1", key: "N-1", title: "Node 1", source: "linear", status: "open" },
+        { id: "n2", key: "N-2", title: "Node 2", source: "linear", status: "open" },
+      ],
+      edges: [
+        { fromId: "n1", toId: "n2", kind: "blocks" },
+        { fromId: "n2", toId: "n1", kind: "blocks" },
+      ],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(store.getNode(projDel, "n1")?.isBlocked).toBe(true);
+    expect(store.getNode(projDel, "n1")?.externalCycleBlockersBySource).toEqual({ linear: ["n2"] });
+    store.deleteNode({ projectKey: projDel, id: "n2" });
+    const n1AfterDelete = store.getNode(projDel, "n1");
+    expect(n1AfterDelete?.isBlocked).toBe(false);
+    expect(n1AfterDelete?.blockerIds).toEqual([]);
+    expect(n1AfterDelete?.externalCycleBlockersBySource).toBeUndefined();
+
+    // Counterexample 2 (seed 1944828056): syncTrackerGraph must ignore dangling edges
+    // referencing nonexistent nodes BEFORE cycle detection (no phantom cycle blockers).
+    const projDangling = "directory:/mbt-ce-dangling";
+    store.syncTrackerGraph({
+      projectKey: projDangling,
+      edgeSource: "linear",
+      nodes: [{ id: "n1", key: "N-1", title: "Node 1", source: "linear", status: "open" }],
+      edges: [
+        { fromId: "n1", toId: "n5-missing", kind: "blocks" },
+        { fromId: "n5-missing", toId: "n1", kind: "blocks" },
+      ],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(store.getNode(projDangling, "n1")?.isBlocked).toBe(false);
+    expect(store.getNode(projDangling, "n1")?.externalCycleBlockersBySource).toBeUndefined();
+
+    // Counterexample 3: cross-source cycle marks non-synced peer (local L) blocked and
+    // clears it automatically when Linear removes its conflicting cyclic edge.
+    const projCross = "directory:/mbt-ce-cross-source";
+    store.upsertNodesBatch(projCross, [
+      { id: "L", key: "LOC-1", title: "Local Task", source: "local_brief", status: "open" },
+      { id: "A", key: "PWR-1", title: "Linear Task", source: "linear", status: "open" },
+    ]);
+    store.addEdge({ projectKey: projCross, fromId: "L", toId: "A", kind: "blocks", source: "local" });
+    store.syncTrackerGraph({
+      projectKey: projCross,
+      edgeSource: "linear",
+      nodes: [{ id: "A", key: "PWR-1", title: "Linear Task", source: "linear", status: "open" }],
+      edges: [{ fromId: "A", toId: "L", kind: "blocks" }],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(store.getNode(projCross, "L")?.isBlocked).toBe(true);
+    expect(store.getNode(projCross, "A")?.isBlocked).toBe(true);
+    store.syncTrackerGraph({
+      projectKey: projCross,
+      edgeSource: "linear",
+      nodes: [{ id: "A", key: "PWR-1", title: "Linear Task", source: "linear", status: "open" }],
+      edges: [],
+      pruneMissingEdgesForSource: true,
+    });
+    expect(store.getNode(projCross, "L")?.isBlocked).toBe(false);
+    expect(store.getNode(projCross, "L")?.externalCycleBlockersBySource).toBeUndefined();
+    expect(store.getNode(projCross, "A")?.isBlocked).toBe(true); // still blocked by local L -> A
+
+    // Counterexample 4 (seeds -1367621282, -1750250795, -1470253387):
+    // Manual terminal transition clears stale "Waiting on ..." reason while preserving
+    // cascade reasons ("Cascaded ...", "Canceled fallback: ...", "Canceled join gate: ...").
+    const projTerm = "directory:/mbt-ce-terminal";
+    store.upsertNodesBatch(projTerm, [
+      { id: "b1", key: "B-1", title: "Blocker", source: "linear", status: "open" },
+      { id: "d1", key: "D-1", title: "Manual Cancel", source: "linear", status: "open" },
+      { id: "d2", key: "D-2", title: "Fallback Cancel", source: "linear", status: "open", failurePolicy: "cascade" },
+      { id: "d3", key: "D-3", title: "Join Gate Cancel", source: "linear", status: "open", failurePolicy: "cascade" },
+    ]);
+    store.addEdge({ projectKey: projTerm, fromId: "b1", toId: "d1", kind: "blocks" });
+    expect(store.getNode(projTerm, "d1")?.blockedReason).toBe("Waiting on B-1");
+    store.transitionNodeStatus({ projectKey: projTerm, id: "d1", nextStatus: "canceled" });
+    expect(store.getNode(projTerm, "d1")?.blockedReason).toBeUndefined();
+
+    store.transitionNodeStatus({ projectKey: projTerm, id: "b1", nextStatus: "done" });
+    store.addEdge({ projectKey: projTerm, fromId: "b1", toId: "d2", kind: "conditional-blocks", failurePolicy: "cascade" });
+    store.addEdge({ projectKey: projTerm, fromId: "b1", toId: "d3", kind: "waits-for", waitGate: "any-children", failurePolicy: "cascade" });
+    expect(store.getNode(projTerm, "d2")?.status).toBe("canceled");
+    expect(store.getNode(projTerm, "d2")?.blockedReason).toBe("Canceled fallback: prerequisite B-1 completed.");
+    expect(store.getNode(projTerm, "d3")?.status).toBe("canceled");
+    expect(store.getNode(projTerm, "d3")?.blockedReason).toBe("Canceled join gate: B-1 completed with no children.");
+  });
+
+  it("scaling audit: createPlan reads are O(1) vs dormant graph size and syncTrackerGraph reverse chains stay linear O(E)", async () => {
+    const countRowsRead = (db: StateDb): { getCount: () => number } => {
+      let rowsRead = 0;
+      const origPrepare = db.raw.prepare.bind(db.raw);
+      (db.raw as unknown as { prepare: typeof db.raw.prepare }).prepare = ((sql: string) => {
+        const stmt = origPrepare(sql);
+        const origGet = stmt.get.bind(stmt);
+        const origAll = stmt.all.bind(stmt);
+        stmt.get = ((...args: unknown[]) => {
+          const r = origGet(...args);
+          if (r !== undefined) rowsRead += 1;
+          return r;
+        }) as typeof stmt.get;
+        stmt.all = ((...args: unknown[]) => {
+          const r = origAll(...args);
+          rowsRead += r.length;
+          return r;
+        }) as typeof stmt.all;
+        return stmt;
+      }) as typeof db.raw.prepare;
+      return { getCount: () => rowsRead };
+    };
+
+    // 1. createPlan must NOT scan dormant unrelated nodes/edges as project size grows 50 -> 100 -> 200.
+    const planReads: number[] = [];
+    for (const dormantSize of [50, 100, 200]) {
+      const { db, store } = await openTempDagStore(`pwragent-dag-scale-plan-${dormantSize}-`);
+      const projectKey = "directory:/scale-plan";
+      store.upsertNodesBatch(
+        projectKey,
+        Array.from({ length: dormantSize }, (_, i) => ({
+          id: `dorm-${i}`,
+          key: `D-${i}`,
+          title: `Dormant ${i}`,
+          source: "linear" as const,
+          status: "done" as const,
+        })),
+      );
+      store.upsertNodesBatch(projectKey, [
+        { id: "epic", key: "EPIC-1", title: "Epic", source: "local_brief", status: "open" },
+      ]);
+      for (let i = 0; i + 1 < dormantSize; i += 2) {
+        store.addEdge({ projectKey, fromId: `dorm-${i}`, toId: `dorm-${i + 1}`, kind: "blocks" });
+      }
+      const counter = countRowsRead(db);
+      store.createPlan({
+        projectKey,
+        idPrefix: "sub",
+        existingParentId: "epic",
+        nodes: [
+          { symbolicKey: "a", title: "Sub A" },
+          { symbolicKey: "b", title: "Sub B", dependsOn: ["a"] },
+        ],
+      });
+      planReads.push(counter.getCount());
+    }
+    expect(planReads[1]).toBe(planReads[0]);
+    expect(planReads[2]).toBe(planReads[0]);
+
+    // 2. syncTrackerGraph reverse-ordered chains 30 -> 60 -> 120 must scale linearly O(E), not quadratically O(E^2).
+    const chainReads: number[] = [];
+    for (const len of [30, 60, 120]) {
+      const { db, store } = await openTempDagStore(`pwragent-dag-scale-chain-${len}-`);
+      const projectKey = "directory:/scale-chain";
+      store.upsertNodesBatch(projectKey, [
+        { id: "other-1", key: "O-1", title: "Other 1", source: "local_brief", status: "open" },
+        { id: "other-2", key: "O-2", title: "Other 2", source: "local_brief", status: "open" },
+      ]);
+      store.addEdge({ projectKey, fromId: "other-1", toId: "other-2", kind: "blocks", source: "local" });
+      const counter = countRowsRead(db);
+      store.syncTrackerGraph({
+        projectKey,
+        edgeSource: "linear",
+        nodes: Array.from({ length: len }, (_, i) => ({
+          id: `c-${i}`,
+          key: `C-${i}`,
+          title: `Chain ${i}`,
+          source: "linear" as const,
+          status: "open" as const,
+        })),
+        edges: Array.from({ length: len - 1 }, (_, i) => {
+          const idx = len - 2 - i;
+          return { fromId: `c-${idx}`, toId: `c-${idx + 1}`, kind: "blocks" as const };
+        }),
+        pruneMissingEdgesForSource: true,
+      });
+      chainReads.push(counter.getCount());
+    }
+    // 4x chain growth must stay near 4x reads (< 6x), catching O(E^2) regressions (~16x).
+    expect(chainReads[2]! / Math.max(1, chainReads[0]!)).toBeLessThan(6);
+  });
 });

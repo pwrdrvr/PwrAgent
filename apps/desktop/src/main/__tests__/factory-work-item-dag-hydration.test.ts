@@ -21,6 +21,7 @@ import {
   hydrateDeliveryLoopGraphToDag,
   syncMutatedDeliveryLoopIssuesToDag,
 } from "../factory/factory-work-item-dag-hydration";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -968,5 +969,312 @@ describe("live tracker DAG hydration (Linear + GitHub) and delivery loop integra
     const snapUnblocked = await runtime.command({ action: "snapshot", projectKey });
     expect(snapUnblocked.issues.find((i) => i.id === "p-2")?.dagBlocked).toBe(false);
     expect(snapUnblocked.lastTick?.actions.find((a) => a.issueId === "p-2")?.action).toBe("dispatch_implement");
+  });
+
+  it("MBT counterexamples: stub refs preserve real/claimed nodes with 0 idle commits, dry-run matches persist across cycles/reversals/leases, and mutated sync batches into 1 commit", async () => {
+    const prevWriteMetricsEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+    process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+    cleanups.push(() => {
+      if (prevWriteMetricsEnv === undefined) {
+        delete process.env[SQLITE_WRITE_METRICS_ENV];
+      } else {
+        process.env[SQLITE_WRITE_METRICS_ENV] = prevWriteMetricsEnv;
+      }
+    });
+
+    const { dagStore } = await openTempStores("pwragent-dag-mbt-hydrate-ce-");
+
+    // Counterexample 1: local stub ref to Linear issue must NOT overwrite Linear metadata or ping-pong commits.
+    const projStub = "directory:/mbt-ce-stub-meta";
+    const linearIssues = [
+      {
+        id: "lin-1",
+        key: "PWR-10",
+        title: "Real Linear Title",
+        url: "https://linear.app/PWR-10",
+        priority: 1,
+        state: "todo" as const,
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [],
+      },
+    ];
+    const localWorkItems = [
+      {
+        id: "loc-1",
+        key: "LOC-1",
+        title: "Local Dependent",
+        source: "local_brief" as const,
+        state: "todo" as const,
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "lin-1", key: "PWR-10", state: "todo" as const }],
+      },
+    ];
+    const mergedStub: FactoryDeliveryLoopIssueInput[] = [
+      {
+        id: "lin-1",
+        key: "PWR-10",
+        title: "Real Linear Title",
+        source: "linear",
+        state: "todo",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+      {
+        id: "loc-1",
+        key: "LOC-1",
+        title: "Local Dependent",
+        source: "local_brief",
+        state: "todo",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "lin-1", key: "PWR-10", state: "todo" }],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+    ];
+    hydrateDeliveryLoopGraphToDag({
+      projectKey: projStub,
+      dagStore,
+      persist: true,
+      linearIssues,
+      linearFullSync: true,
+      localWorkItems,
+      mergedIssues: mergedStub,
+      now: 1000,
+    });
+    const linNode = dagStore.getNode(projStub, "lin-1");
+    expect(linNode?.title).toBe("Real Linear Title");
+    expect(linNode?.source).toBe("linear");
+    expect(linNode?.priority).toBe(0);
+    expect(linNode?.externalUrl).toBe("https://linear.app/PWR-10");
+    const idleStub = await measureSqliteWrites(() =>
+      hydrateDeliveryLoopGraphToDag({
+        projectKey: projStub,
+        dagStore,
+        persist: true,
+        linearIssues,
+        linearFullSync: true,
+        localWorkItems,
+        mergedIssues: mergedStub,
+        now: 2000,
+      }),
+    );
+    expect(idleStub.writes.commits).toBe(0);
+
+    // Counterexample 2 (seed -1963139298): non-terminal stub blocker ref must NOT revert an
+    // actively claimed node back to open/unclaimed, and expired claim leases must match in dry-run & persist.
+    const projClaim = "directory:/mbt-ce-stub-claim";
+    const localWithGhStub = [
+      {
+        id: "loc-1",
+        key: "LOC-1",
+        title: "Local Task",
+        source: "local_brief" as const,
+        state: "backlog" as const,
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "gh-2", key: "GH-2", state: "todo" as const }],
+      },
+    ];
+    const mergedClaim: FactoryDeliveryLoopIssueInput[] = [
+      {
+        id: "loc-1",
+        key: "LOC-1",
+        title: "Local Task",
+        source: "local_brief",
+        state: "backlog",
+        labels: [],
+        updatedAt: 1000,
+        blockedBy: [{ id: "gh-2", key: "GH-2", state: "todo" }],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+    ];
+    hydrateDeliveryLoopGraphToDag({
+      projectKey: projClaim,
+      dagStore,
+      persist: true,
+      localWorkItems: localWithGhStub,
+      mergedIssues: mergedClaim,
+      now: 1000,
+    });
+    const claimedStub = dagStore.claimNext({ projectKey: projClaim, claimantId: "worker-1", leaseMs: 100, now: 1000 });
+    expect(claimedStub?.id).toBe("gh-2");
+
+    const dryActiveLease = hydrateDeliveryLoopGraphToDag({
+      projectKey: projClaim,
+      dagStore,
+      persist: false,
+      localWorkItems: localWithGhStub,
+      mergedIssues: mergedClaim,
+      now: 1050,
+    });
+    const persistActiveLease = hydrateDeliveryLoopGraphToDag({
+      projectKey: projClaim,
+      dagStore,
+      persist: true,
+      localWorkItems: localWithGhStub,
+      mergedIssues: mergedClaim,
+      now: 1050,
+    });
+    expect(dryActiveLease.readyFrontIds).toEqual([]);
+    expect(persistActiveLease.readyFrontIds).toEqual([]);
+    expect(dagStore.getNode(projClaim, "gh-2")?.claimedBy).toBe("worker-1");
+
+    // Once lease expires (now=1200 >= 1100), BOTH dry-run and persist expose gh-2 on readyFrontIds!
+    const dryExpiredLease = hydrateDeliveryLoopGraphToDag({
+      projectKey: projClaim,
+      dagStore,
+      persist: false,
+      localWorkItems: localWithGhStub,
+      mergedIssues: mergedClaim,
+      now: 1200,
+    });
+    expect(dryExpiredLease.readyFrontIds).toEqual(["gh-2"]);
+
+    // Counterexample 3 (seed 1565612188): reversing a cross-tracker dependency in one tick
+    // (GitHub prunes lin-1 -> gh-1 while Linear adds gh-1 -> lin-1) converges in the same tick
+    // with dry-run/persist parity and 0 commits on idle re-hydration.
+    const projReverse = "directory:/mbt-ce-reverse-cross";
+    hydrateDeliveryLoopGraphToDag({
+      projectKey: projReverse,
+      dagStore,
+      persist: true,
+      githubIssues: [
+        {
+          id: "gh-1",
+          key: "#1",
+          number: 1,
+          repository: "org/repo",
+          title: "GH 1",
+          url: "https://github.com/org/repo/issues/1",
+          state: "open",
+          labels: [],
+          updatedAt: 1000,
+          subIssues: [],
+          blockedBy: [{ id: "lin-1", key: "LIN-1", number: 99, repository: "org/repo", state: "open" }],
+        },
+      ],
+      githubFullSync: false,
+      mergedIssues: [],
+      now: 1000,
+    });
+    const reverseInput = {
+      projectKey: projReverse,
+      dagStore,
+      linearIssues: [
+        {
+          id: "lin-1",
+          key: "LIN-1",
+          title: "Linear 1",
+          url: "https://linear.app/LIN-1",
+          priority: 1,
+          state: "todo" as const,
+          labels: [],
+          updatedAt: 2000,
+          blockedBy: [{ id: "gh-1", key: "#1", state: "todo" as const }],
+        },
+      ],
+      linearFullSync: true,
+      githubIssues: [
+        {
+          id: "gh-1",
+          key: "#1",
+          number: 1,
+          repository: "org/repo",
+          title: "GH 1",
+          url: "https://github.com/org/repo/issues/1",
+          state: "open" as const,
+          labels: [],
+          updatedAt: 2000,
+          subIssues: [],
+          blockedBy: [],
+        },
+      ],
+      githubFullSync: true,
+      mergedIssues: [
+        {
+          id: "lin-1",
+          key: "LIN-1",
+          title: "Linear 1",
+          source: "linear" as const,
+          state: "todo" as const,
+          labels: [],
+          updatedAt: 2000,
+          blockedBy: [{ id: "gh-1", key: "#1", state: "todo" as const }],
+          preflightStatus: "skipped" as const,
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+        {
+          id: "gh-1",
+          key: "#1",
+          title: "GH 1",
+          source: "github" as const,
+          state: "todo" as const,
+          labels: [],
+          updatedAt: 2000,
+          blockedBy: [],
+          preflightStatus: "skipped" as const,
+          attempts: createEmptyDeliveryLoopAttempts(),
+        },
+      ],
+      now: 2000,
+    };
+    const dryReverse = hydrateDeliveryLoopGraphToDag({ ...reverseInput, persist: false });
+    const persistReverse = hydrateDeliveryLoopGraphToDag({ ...reverseInput, persist: true });
+    expect(dryReverse.readyFrontIds).toEqual(["gh-1"]);
+    expect(persistReverse.readyFrontIds).toEqual(["gh-1"]);
+    expect(persistReverse.issues.find((i) => i.id === "lin-1")?.dagBlockedReason).toBe("Waiting on #1");
+    expect(dryReverse.issues.find((i) => i.id === "lin-1")?.dagBlockedReason).toBe("Waiting on #1");
+
+    const idleReverse = await measureSqliteWrites(() =>
+      hydrateDeliveryLoopGraphToDag({ ...reverseInput, persist: true }),
+    );
+    expect(idleReverse.writes.commits).toBe(0);
+
+    // Scaling guard: syncMutatedDeliveryLoopIssuesToDag batches K=10 external transitions into 1 SQLite commit!
+    const projBatch = "directory:/mbt-ce-mutated-batch";
+    dagStore.syncTrackerGraph({
+      projectKey: projBatch,
+      edgeSource: "linear",
+      nodes: Array.from({ length: 10 }, (_, i) => ({
+        id: `lin-${i}`,
+        key: `PWR-${i}`,
+        title: `Issue ${i}`,
+        source: "linear" as const,
+        status: "open" as const,
+        priority: 1,
+        externalUrl: `https://linear.app/PWR-${i}`,
+      })),
+      edges: [],
+      pruneMissingEdgesForSource: true,
+    });
+    const batchWrites = await measureSqliteWrites(() =>
+      syncMutatedDeliveryLoopIssuesToDag({
+        projectKey: projBatch,
+        dagStore,
+        issues: Array.from({ length: 10 }, (_, i) => ({
+          id: `lin-${i}`,
+          key: `PWR-${i}`,
+          title: `Issue ${i}`,
+          source: "linear" as const,
+          state: "in_progress" as const,
+          labels: [],
+          updatedAt: 5000,
+          blockedBy: [],
+          preflightStatus: "skipped" as const,
+          attempts: createEmptyDeliveryLoopAttempts(),
+        })),
+        now: 5000,
+      }),
+    );
+    expect(batchWrites.writes.commits).toBe(1);
+    expect(dagStore.getNode(projBatch, "lin-9")?.status).toBe("in_progress");
+    expect(dagStore.getNode(projBatch, "lin-9")?.externalUrl).toBe("https://linear.app/PWR-9");
   });
 });

@@ -1,19 +1,24 @@
 import {
   computeDagFixpoint,
+  detectCycleReachableFromSeeds,
   detectExternalTrackerCycles,
   isEdgeWithinCyclicScc,
+  wouldEdgeCreateCycle,
   type DagEdgeCore,
+  type DagGraphAccessor,
   type DagNodeCore,
   type FactoryWorkItemDagStore,
 } from "@pwragent/owner-core/factory-work-item-dag";
 import type {
   FactoryDeliveryLoopBlockingIssueRef,
   FactoryDeliveryLoopIssueInput,
+  FactoryDeliveryLoopIssueSource,
   FactoryDeliveryLoopState,
 } from "@pwragent/shared/factory-delivery-loop";
 import {
   mapDeliveryLoopStateToDagStatus,
   type FactoryWorkItemDagEdgeInput,
+  type FactoryWorkItemDagEdgeSource,
   type FactoryWorkItemDagNode,
   type FactoryWorkItemDagNodeInput,
   type FactoryWorkItemDagStatus,
@@ -90,6 +95,7 @@ export function buildLinearDagGraph(
       source: "linear",
       status: mapDeliveryLoopStateToDagStatus(ref.state),
       priority: 2,
+      stubOnly: true,
     });
   };
 
@@ -159,6 +165,7 @@ export function buildGithubDagGraph(
       status: mapGithubIssueStateToDagStatus(ref.state, ref.stateReason),
       priority: 2,
       ...(ref.url ? { externalUrl: ref.url } : {}),
+      stubOnly: true,
     });
   };
 
@@ -222,6 +229,7 @@ export function buildLocalDagGraph(
           source: item.source ?? "local_brief",
           status: mapDeliveryLoopStateToDagStatus(blocker.state),
           priority: 2,
+          stubOnly: true,
         });
       }
       edges.push({
@@ -299,10 +307,11 @@ export function projectDagReadinessOntoIssues(input: {
   issues: readonly FactoryDeliveryLoopIssueInput[];
   nodes: readonly Pick<
     FactoryWorkItemDagNode,
-    "id" | "key" | "status" | "isBlocked" | "blockedReason" | "blockerIds" | "claimedBy"
+    "id" | "key" | "status" | "isBlocked" | "blockedReason" | "blockerIds" | "claimedBy" | "claimLeaseUntil"
   >[];
   edges: readonly Pick<DagEdgeCore, "fromId" | "toId" | "kind">[];
   cyclicNodeIds?: ReadonlySet<string>;
+  now?: number;
 }): { issues: FactoryDeliveryLoopIssueInput[]; readyFrontIds: string[] } {
   const nodeById = new Map<string, (typeof input.nodes)[number]>();
   const keyById = new Map<string, string>();
@@ -329,9 +338,20 @@ export function projectDagReadinessOntoIssues(input: {
     const dagBlockerKeys = node.blockerIds.map((id) => keyById.get(id) ?? id);
     const parentId = parentIdByChild.get(issue.id) ?? issue.parentId;
     const parentKey = parentId ? (keyById.get(parentId) ?? issue.parentKey ?? parentId) : issue.parentKey;
-    const claimedBy = node.claimedBy;
+    const leaseExpired = Boolean(
+      node.claimedBy
+      && node.claimLeaseUntil !== undefined
+      && input.now !== undefined
+      && node.claimLeaseUntil <= input.now,
+    );
+    const claimedBy = leaseExpired ? undefined : node.claimedBy;
 
-    if (node.status === "open" && !dagBlocked && !claimedBy) {
+    const ready = !dagBlocked
+      && (
+        (node.status === "open" && !claimedBy)
+        || ((node.status === "open" || node.status === "in_progress") && leaseExpired)
+      );
+    if (ready) {
       readyFrontIds.push(issue.id);
     }
 
@@ -398,11 +418,11 @@ export function hydrateDeliveryLoopGraphToDag(
 
   const syncResults: FactoryWorkItemDagSyncResult[] = [];
   const cycleWarnings: string[] = [];
-  const externalCyclicNodeIds = new Set<string>();
 
   if (input.persist && input.dagStore) {
+    let linearRes: FactoryWorkItemDagSyncResult | undefined;
     if (linearGraph) {
-      const res = input.dagStore.syncTrackerGraph({
+      linearRes = input.dagStore.syncTrackerGraph({
         projectKey: input.projectKey,
         edgeSource: "linear",
         nodes: linearGraph.nodes,
@@ -410,14 +430,10 @@ export function hydrateDeliveryLoopGraphToDag(
         pruneMissingEdgesForSource: input.linearFullSync === true,
         now: input.now,
       });
-      syncResults.push(res);
-      for (const group of res.externalCycleGroups) {
-        cycleWarnings.push(`Linear blocking cycle excluded from DAG: ${group.join(" -> ")}.`);
-        for (const id of group) externalCyclicNodeIds.add(id);
-      }
     }
+    let githubRes: FactoryWorkItemDagSyncResult | undefined;
     if (githubGraph) {
-      const res = input.dagStore.syncTrackerGraph({
+      githubRes = input.dagStore.syncTrackerGraph({
         projectKey: input.projectKey,
         edgeSource: "github",
         nodes: githubGraph.nodes,
@@ -425,10 +441,36 @@ export function hydrateDeliveryLoopGraphToDag(
         pruneMissingEdgesForSource: input.githubFullSync === true,
         now: input.now,
       });
-      syncResults.push(res);
-      for (const group of res.externalCycleGroups) {
+    }
+    // If a cross-tracker dependency reversed in one tick (Linear added A -> B
+    // while GitHub pruned stale B -> A), re-sync Linear once now that GitHub's
+    // stale edge has been pruned so convergence is order-independent.
+    if (
+      linearGraph
+      && linearRes
+      && linearRes.rejectedCyclicEdges.length > 0
+      && githubRes
+      && githubRes.removedEdgeCount > 0
+    ) {
+      linearRes = input.dagStore.syncTrackerGraph({
+        projectKey: input.projectKey,
+        edgeSource: "linear",
+        nodes: linearGraph.nodes,
+        edges: linearGraph.edges,
+        pruneMissingEdgesForSource: input.linearFullSync === true,
+        now: input.now,
+      });
+    }
+    if (linearRes) {
+      syncResults.push(linearRes);
+      for (const group of linearRes.externalCycleGroups) {
+        cycleWarnings.push(`Linear blocking cycle excluded from DAG: ${group.join(" -> ")}.`);
+      }
+    }
+    if (githubRes) {
+      syncResults.push(githubRes);
+      for (const group of githubRes.externalCycleGroups) {
         cycleWarnings.push(`GitHub blocking cycle excluded from DAG: ${group.join(" -> ")}.`);
-        for (const id of group) externalCyclicNodeIds.add(id);
       }
     }
     if (localGraph) {
@@ -443,110 +485,336 @@ export function hydrateDeliveryLoopGraphToDag(
       syncResults.push(res);
       for (const group of res.externalCycleGroups) {
         cycleWarnings.push(`Local blocking cycle excluded from DAG: ${group.join(" -> ")}.`);
-        for (const id of group) externalCyclicNodeIds.add(id);
       }
     }
 
-    const snapshot = input.dagStore.getSnapshot(input.projectKey);
+    const snapshot = input.dagStore.getSnapshot(input.projectKey, { now: input.now });
     const projected = projectDagReadinessOntoIssues({
       issues: input.mergedIssues,
       nodes: snapshot.nodes,
       edges: snapshot.edges,
-      cyclicNodeIds: externalCyclicNodeIds,
+      now: input.now,
     });
-    const readyFrontIds = externalCyclicNodeIds.size === 0
-      ? snapshot.readyFrontIds
-      : snapshot.readyFrontIds.filter((id) => !externalCyclicNodeIds.has(id));
     return {
       issues: projected.issues,
-      readyFrontIds,
+      readyFrontIds: snapshot.readyFrontIds,
       cycleWarnings,
       syncResults,
     };
   }
 
   // Pure in-memory read projection (dry-run or no store): zero SQLite writes!
-  const existingSnapshot = input.dagStore?.getSnapshot(input.projectKey);
-  const nodeById = new Map<string, DagNodeCore & { claimedBy?: string }>();
+  // Mirrors syncTrackerGraph semantics per source (linear -> github -> local)
+  // so dry-run and persist modes have exact parity on stubs, pruning, claims,
+  // edge ownership, and cross-source external cycles.
+  const existingSnapshot = input.dagStore?.getSnapshot(input.projectKey, { now: input.now });
+  type InMemoryProjectedNode = DagNodeCore & {
+    title: string;
+    source: FactoryDeliveryLoopIssueSource;
+    externalUrl?: string;
+    priority: number;
+    createdAt: number;
+    claimedBy?: string;
+    claimLeaseUntil?: number;
+    externalCycleBlockersBySource: Record<string, string[]>;
+  };
+  type InMemoryEdge = DagEdgeCore & { source: FactoryWorkItemDagEdgeSource };
+
+  const nodeById = new Map<string, InMemoryProjectedNode>();
   for (const node of existingSnapshot?.nodes ?? []) {
+    const cycleMap: Record<string, string[]> = {};
+    for (const [src, peers] of Object.entries(node.externalCycleBlockersBySource ?? {})) {
+      if (peers.length > 0) {
+        cycleMap[src] = [...peers];
+      }
+    }
     nodeById.set(node.id, {
       id: node.id,
       key: node.key,
+      title: node.title,
+      source: node.source,
+      ...(node.externalUrl ? { externalUrl: node.externalUrl } : {}),
       status: node.status,
       failurePolicy: node.failurePolicy,
       isBlocked: node.isBlocked,
       ...(node.blockedReason ? { blockedReason: node.blockedReason } : {}),
       blockerIds: [...node.blockerIds],
+      priority: node.priority,
+      createdAt: node.createdAt,
       ...(node.claimedBy ? { claimedBy: node.claimedBy } : {}),
+      ...(node.claimLeaseUntil !== undefined ? { claimLeaseUntil: node.claimLeaseUntil } : {}),
+      externalCycleBlockersBySource: cycleMap,
     });
   }
 
-  const mergeInMemoryNodes = (nodes?: readonly DagHydrationNode[]) => {
-    for (const node of nodes ?? []) {
+  const edgeByKey = new Map<string, InMemoryEdge>();
+  for (const edge of existingSnapshot?.edges ?? []) {
+    edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, {
+      fromId: edge.fromId,
+      toId: edge.toId,
+      kind: edge.kind,
+      ...(edge.waitGate ? { waitGate: edge.waitGate } : {}),
+      ...(edge.failurePolicy ? { failurePolicy: edge.failurePolicy } : {}),
+      source: edge.source,
+    });
+  }
+
+  const buildInMemoryAccessor = (edges: Iterable<DagEdgeCore>): DagGraphAccessor => {
+    const outByFrom = new Map<string, DagEdgeCore[]>();
+    const inByTo = new Map<string, DagEdgeCore[]>();
+    for (const edge of edges) {
+      let out = outByFrom.get(edge.fromId);
+      if (!out) {
+        out = [];
+        outByFrom.set(edge.fromId, out);
+      }
+      out.push(edge);
+      let inc = inByTo.get(edge.toId);
+      if (!inc) {
+        inc = [];
+        inByTo.set(edge.toId, inc);
+      }
+      inc.push(edge);
+    }
+    return {
+      getNode: (id) => nodeById.get(id),
+      getOutgoingEdges: (fromId) => outByFrom.get(fromId) ?? [],
+      getIncomingEdges: (toId) => inByTo.get(toId) ?? [],
+    };
+  };
+
+  const applyInMemorySourceSync = (
+    edgeSource: FactoryWorkItemDagEdgeSource,
+    graph: { nodes: DagHydrationNode[]; edges: DagHydrationEdge[] },
+    pruneMissingEdgesForSource: boolean,
+  ): { rejectedCount: number; removedCount: number; cycleWarnings: string[] } => {
+    const localWarnings: string[] = [];
+    let rejectedCount = 0;
+    let removedCount = 0;
+    const syncedNodeIds = new Set<string>();
+    for (const node of graph.nodes) {
+      syncedNodeIds.add(node.id);
       const prev = nodeById.get(node.id);
+      if (node.stubOnly && prev) {
+        const isSameSourceStub = prev.source === node.source
+          && prev.title === prev.key
+          && !prev.externalUrl;
+        const stubStatus = node.status ?? "open";
+        const isStubTerminal = stubStatus === "done" || stubStatus === "failed" || stubStatus === "canceled";
+        if (isSameSourceStub && (!prev.claimedBy || isStubTerminal)) {
+          nodeById.set(node.id, {
+            ...prev,
+            status: stubStatus,
+            ...(isStubTerminal ? { claimedBy: undefined, claimLeaseUntil: undefined } : {}),
+          });
+        }
+        continue;
+      }
+      const nextStatus = node.status ?? prev?.status ?? "open";
+      const clearClaim = nextStatus === "open"
+        || nextStatus === "backlog"
+        || nextStatus === "done"
+        || nextStatus === "failed"
+        || nextStatus === "canceled";
       nodeById.set(node.id, {
         id: node.id,
         key: node.key,
-        status: node.status ?? prev?.status ?? "open",
+        title: node.title,
+        source: node.source ?? prev?.source ?? "local_brief",
+        ...(node.externalUrl ? { externalUrl: node.externalUrl } : {}),
+        status: nextStatus,
         failurePolicy: node.failurePolicy ?? prev?.failurePolicy ?? "hold",
         isBlocked: prev?.isBlocked ?? false,
         ...(prev?.blockedReason ? { blockedReason: prev.blockedReason } : {}),
         blockerIds: prev?.blockerIds ?? [],
-        ...(prev?.claimedBy ? { claimedBy: prev.claimedBy } : {}),
+        priority: typeof node.priority === "number" && Number.isInteger(node.priority)
+          ? node.priority
+          : (prev?.priority ?? 2),
+        createdAt: prev?.createdAt ?? input.now,
+        ...(!clearClaim && prev?.claimedBy ? { claimedBy: prev.claimedBy } : {}),
+        ...(!clearClaim && prev?.claimLeaseUntil !== undefined ? { claimLeaseUntil: prev.claimLeaseUntil } : {}),
+        externalCycleBlockersBySource: prev?.externalCycleBlockersBySource ?? {},
       });
     }
-  };
-  mergeInMemoryNodes(linearGraph?.nodes);
-  mergeInMemoryNodes(githubGraph?.nodes);
-  mergeInMemoryNodes(localGraph?.nodes);
 
-  const edgeByKey = new Map<string, DagEdgeCore>();
-  for (const edge of existingSnapshot?.edges ?? []) {
-    edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, edge);
+    const cyclePeersByNodeId = new Map<string, Set<string>>();
+    const extraPeersToCheck = new Set<string>();
+    const recordCyclePeer = (nodeId: string, peerId: string) => {
+      let peers = cyclePeersByNodeId.get(nodeId);
+      if (!peers) {
+        peers = new Set<string>();
+        cyclePeersByNodeId.set(nodeId, peers);
+      }
+      peers.add(peerId);
+      if (!syncedNodeIds.has(nodeId)) {
+        extraPeersToCheck.add(nodeId);
+      }
+    };
+
+    const validIncomingEdges: DagHydrationEdge[] = [];
+    for (const edge of graph.edges) {
+      if (edge.fromId === edge.toId) {
+        if (nodeById.has(edge.fromId)) {
+          rejectedCount += 1;
+          localWarnings.push(`Tracker blocking cycle detected: ${edge.fromId} -> ${edge.fromId}.`);
+          recordCyclePeer(edge.fromId, edge.fromId);
+        }
+        continue;
+      }
+      if (!nodeById.has(edge.fromId) || !nodeById.has(edge.toId)) {
+        continue;
+      }
+      validIncomingEdges.push(edge);
+    }
+
+    const { cycleGroups, cyclicComponentByNodeId } = detectExternalTrackerCycles(validIncomingEdges);
+    for (const group of cycleGroups) {
+      localWarnings.push(`Tracker blocking cycle detected: ${group.join(" -> ")}.`);
+    }
+
+    const edgesEligible: DagHydrationEdge[] = [];
+    for (const edge of validIncomingEdges) {
+      if (isEdgeWithinCyclicScc(edge, cyclicComponentByNodeId)) {
+        rejectedCount += 1;
+        recordCyclePeer(edge.fromId, edge.toId);
+        recordCyclePeer(edge.toId, edge.fromId);
+        continue;
+      }
+      edgesEligible.push(edge);
+    }
+
+    const incomingKeys = new Set(edgesEligible.map((e) => `${e.fromId}\0${e.toId}\0${e.kind}`));
+    if (pruneMissingEdgesForSource) {
+      for (const [key, existingEdge] of edgeByKey) {
+        if (existingEdge.source === edgeSource && !incomingKeys.has(key)) {
+          edgeByKey.delete(key);
+          removedCount += 1;
+        }
+      }
+    }
+
+    const newEdgesToCheck: DagHydrationEdge[] = [];
+    for (const edge of edgesEligible) {
+      const key = `${edge.fromId}\0${edge.toId}\0${edge.kind}`;
+      const existingEdge = edgeByKey.get(key);
+      if (existingEdge) {
+        if (existingEdge.source !== edgeSource) {
+          continue;
+        }
+        edgeByKey.set(key, { ...edge, source: edgeSource });
+        continue;
+      }
+      newEdgesToCheck.push(edge);
+    }
+
+    if (newEdgesToCheck.length > 0) {
+      // O(V + E) fast-path: verify the whole batch in one linear DFS;
+      // fall back to per-edge isolation only when a cross-source cycle exists.
+      const candidateEdges = [
+        ...edgeByKey.values(),
+        ...newEdgesToCheck.map((e) => ({ ...e, source: edgeSource })),
+      ];
+      const batchAccessor = buildInMemoryAccessor(candidateEdges);
+      const batchSeeds = new Set<string>();
+      for (const edge of newEdgesToCheck) {
+        batchSeeds.add(edge.fromId);
+        batchSeeds.add(edge.toId);
+      }
+      const batchCycle = detectCycleReachableFromSeeds([...batchSeeds], batchAccessor);
+      if (!batchCycle.hasCycle) {
+        for (const edge of newEdgesToCheck) {
+          edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, { ...edge, source: edgeSource });
+        }
+      } else {
+        for (const edge of newEdgesToCheck) {
+          const accessor = buildInMemoryAccessor(edgeByKey.values());
+          const cycle = wouldEdgeCreateCycle(edge, accessor);
+          if (cycle.hasCycle) {
+            rejectedCount += 1;
+            if (cycle.cyclePath) {
+              localWarnings.push(`Tracker blocking cycle detected: ${cycle.cyclePath.join(" -> ")}.`);
+            }
+            recordCyclePeer(edge.fromId, edge.toId);
+            recordCyclePeer(edge.toId, edge.fromId);
+            continue;
+          }
+          edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, { ...edge, source: edgeSource });
+        }
+      }
+    }
+
+    for (const nodeId of syncedNodeIds) {
+      const node = nodeById.get(nodeId);
+      if (!node) continue;
+      for (const prevPeerId of node.externalCycleBlockersBySource[edgeSource] ?? []) {
+        if (!syncedNodeIds.has(prevPeerId)) {
+          extraPeersToCheck.add(prevPeerId);
+        }
+      }
+      const nextPeers = cyclePeersByNodeId.get(nodeId);
+      if (nextPeers && nextPeers.size > 0) {
+        node.externalCycleBlockersBySource[edgeSource] = [...nextPeers].sort();
+      } else {
+        delete node.externalCycleBlockersBySource[edgeSource];
+      }
+    }
+
+    const peerIdsToReconcile = new Set<string>(extraPeersToCheck);
+    if (pruneMissingEdgesForSource) {
+      for (const [nodeId, node] of nodeById) {
+        if (!syncedNodeIds.has(nodeId) && node.externalCycleBlockersBySource[edgeSource]) {
+          peerIdsToReconcile.add(nodeId);
+        }
+      }
+    }
+    for (const peerId of peerIdsToReconcile) {
+      const node = nodeById.get(peerId);
+      if (!node) continue;
+      const nextPeers = cyclePeersByNodeId.get(peerId);
+      if (nextPeers && nextPeers.size > 0) {
+        node.externalCycleBlockersBySource[edgeSource] = [...nextPeers].sort();
+      } else {
+        delete node.externalCycleBlockersBySource[edgeSource];
+      }
+    }
+
+    return {
+      rejectedCount,
+      removedCount,
+      cycleWarnings: localWarnings,
+    };
+  };
+
+  let linearDryRes = linearGraph
+    ? applyInMemorySourceSync("linear", linearGraph, input.linearFullSync === true)
+    : undefined;
+  const githubDryRes = githubGraph
+    ? applyInMemorySourceSync("github", githubGraph, input.githubFullSync === true)
+    : undefined;
+  if (linearGraph && linearDryRes && linearDryRes.rejectedCount > 0 && githubDryRes && githubDryRes.removedCount > 0) {
+    linearDryRes = applyInMemorySourceSync("linear", linearGraph, input.linearFullSync === true);
   }
-  for (const edge of [
-    ...(linearGraph?.edges ?? []),
-    ...(githubGraph?.edges ?? []),
-    ...(localGraph?.edges ?? []),
-  ]) {
-    edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, edge);
+  const localDryRes = localGraph
+    ? applyInMemorySourceSync("local", localGraph, false)
+    : undefined;
+
+  for (const res of [linearDryRes, githubDryRes, localDryRes]) {
+    if (!res) continue;
+    cycleWarnings.push(...res.cycleWarnings);
   }
 
-  const allEdges = [...edgeByKey.values()];
-  const { cycleGroups, cyclicComponentByNodeId } = detectExternalTrackerCycles(allEdges);
-  for (const group of cycleGroups) {
-    cycleWarnings.push(`Tracker blocking cycle detected: ${group.join(" -> ")}.`);
-    for (const id of group) externalCyclicNodeIds.add(id);
-  }
-  const cyclePeersByNodeId = new Map<string, Set<string>>();
-  const recordCyclePeer = (nodeId: string, peerId: string) => {
-    let peers = cyclePeersByNodeId.get(nodeId);
-    if (!peers) {
-      peers = new Set<string>();
-      cyclePeersByNodeId.set(nodeId, peers);
-    }
-    peers.add(peerId);
-  };
-  const acyclicEdges: DagEdgeCore[] = [];
-  for (const edge of allEdges) {
-    if (edge.fromId === edge.toId) {
-      externalCyclicNodeIds.add(edge.fromId);
-      recordCyclePeer(edge.fromId, edge.fromId);
-      continue;
-    }
-    if (isEdgeWithinCyclicScc(edge, cyclicComponentByNodeId)) {
-      recordCyclePeer(edge.fromId, edge.toId);
-      recordCyclePeer(edge.toId, edge.fromId);
-      continue;
-    }
-    acyclicEdges.push(edge);
-  }
+  const acyclicEdges: DagEdgeCore[] = [...edgeByKey.values()];
   const nodesForFixpoint = [...nodeById.values()].map((node) => {
-    const cyclePeers = cyclePeersByNodeId.get(node.id);
-    if (!cyclePeers || cyclePeers.size === 0) return node;
+    const allCyclePeers = new Set<string>();
+    for (const peers of Object.values(node.externalCycleBlockersBySource)) {
+      for (const peerId of peers) {
+        allCyclePeers.add(peerId);
+      }
+    }
+    if (allCyclePeers.size === 0) return node;
     return {
       ...node,
-      externalCycleBlockerIds: [...cyclePeers].sort(),
+      externalCycleBlockerIds: [...allCyclePeers].sort(),
     };
   });
   const updates = computeDagFixpoint(nodesForFixpoint, acyclicEdges);
@@ -566,12 +834,30 @@ export function hydrateDeliveryLoopGraphToDag(
     issues: input.mergedIssues,
     nodes: projectedNodes,
     edges: acyclicEdges,
-    cyclicNodeIds: externalCyclicNodeIds,
+    now: input.now,
   });
+
+  // Match SqliteFactoryWorkItemDagStore.getSnapshot ready-front ordering and
+  // expired-lease semantics so dry-run and persist modes have exact parity.
+  const readyFrontIds = [...projectedNodes]
+    .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    .filter((node) => (
+      !node.isBlocked
+      && (
+        (node.status === "open" && !node.claimedBy)
+        || (
+          (node.status === "open" || node.status === "in_progress")
+          && Boolean(node.claimedBy)
+          && node.claimLeaseUntil !== undefined
+          && node.claimLeaseUntil <= input.now
+        )
+      )
+    ))
+    .map((node) => node.id);
 
   return {
     issues: projected.issues,
-    readyFrontIds: projected.readyFrontIds,
+    readyFrontIds,
     cycleWarnings,
     syncResults,
   };
@@ -594,6 +880,7 @@ export function syncMutatedDeliveryLoopIssuesToDag(input: {
   const localNodesById = new Map<string, DagHydrationNode>();
   const localEdges: DagHydrationEdge[] = [];
   const localTargetIds: string[] = [];
+  const externalStatusUpdates: DagHydrationNode[] = [];
 
   const externalNewBySource = new Map<"linear" | "github", {
     nodesById: Map<string, DagHydrationNode>;
@@ -636,6 +923,7 @@ export function syncMutatedDeliveryLoopIssuesToDag(input: {
             source: issue.source,
             status: mapDeliveryLoopStateToDagStatus(blocker.state),
             priority: 2,
+            stubOnly: true,
           });
         }
         localEdges.push({
@@ -655,15 +943,21 @@ export function syncMutatedDeliveryLoopIssuesToDag(input: {
     }
 
     // External tracker issue (Linear or GitHub): when already hydrated in the DAG,
-    // transition ONLY its status so tracker priority, externalUrl, metadata, and
-    // linear/github edge ownership are preserved intact.
+    // batch ONLY its status transition into one upsertNodesBatch transaction so
+    // tracker priority, externalUrl, metadata, and linear/github edge ownership
+    // are preserved intact with 1 SQLite commit instead of K commits.
     if (existing) {
       if (existing.status !== nextStatus) {
-        input.dagStore.transitionNodeStatus({
-          projectKey: input.projectKey,
-          id: issue.id,
-          nextStatus,
-          now: input.now,
+        externalStatusUpdates.push({
+          id: existing.id,
+          key: existing.key,
+          title: existing.title,
+          source: existing.source,
+          status: nextStatus,
+          priority: existing.priority,
+          failurePolicy: existing.failurePolicy,
+          ...(existing.externalUrl ? { externalUrl: existing.externalUrl } : {}),
+          ...(existing.metadata ? { metadata: existing.metadata } : {}),
         });
       }
       continue;
@@ -690,6 +984,7 @@ export function syncMutatedDeliveryLoopIssuesToDag(input: {
           source: trackerEdgeSource,
           status: mapDeliveryLoopStateToDagStatus(blocker.state),
           priority: 2,
+          stubOnly: true,
         });
       }
       bucket.edges.push({
@@ -705,6 +1000,10 @@ export function syncMutatedDeliveryLoopIssuesToDag(input: {
         kind: "parent-child",
       });
     }
+  }
+
+  if (externalStatusUpdates.length > 0) {
+    input.dagStore.upsertNodesBatch(input.projectKey, externalStatusUpdates, input.now);
   }
 
   if (localTargetIds.length > 0) {

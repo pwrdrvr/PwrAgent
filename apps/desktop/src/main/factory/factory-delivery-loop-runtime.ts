@@ -1033,7 +1033,7 @@ export function createFactoryDeliveryLoopRuntime(
     if (!dagStore) {
       return { issues };
     }
-    const dagSnapshot = dagStore.getSnapshot(projectKey);
+    const dagSnapshot = dagStore.getSnapshot(projectKey, { now: now() });
     if (dagSnapshot.nodes.length === 0) {
       return { issues };
     }
@@ -1041,6 +1041,7 @@ export function createFactoryDeliveryLoopRuntime(
       issues,
       nodes: dagSnapshot.nodes,
       edges: dagSnapshot.edges,
+      now: now(),
     });
     return {
       issues: projected.issues,

@@ -137,6 +137,12 @@ export interface FactoryWorkItemDagNode {
   isBlocked: boolean;
   blockedReason?: string;
   blockerIds: string[];
+  /**
+   * Persisted external tracker cycle peer node IDs keyed by edge source
+   * (`linear`, `github`, `local`). Present only when a node participates in a
+   * rejected external tracker blocking cycle.
+   */
+  externalCycleBlockersBySource?: Record<string, string[]>;
   claimedBy?: string;
   claimedAt?: number;
   claimLeaseUntil?: number;
@@ -157,6 +163,12 @@ export interface FactoryWorkItemDagNodeInput {
   failurePolicy?: FactoryWorkItemDagFailurePolicy;
   externalUrl?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * When true, inserts the node only if missing; never overwrites an existing
+   * node's title, source, priority, externalUrl, failurePolicy, or metadata,
+   * and updates status only if the existing row is itself a same-source stub.
+   */
+  stubOnly?: boolean;
   now?: number;
 }
 

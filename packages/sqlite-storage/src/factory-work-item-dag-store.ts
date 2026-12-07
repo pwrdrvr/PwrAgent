@@ -1,5 +1,7 @@
 import {
+  collectPlanReferencedExistingNodeIds,
   computeIncrementalDagFixpoint,
+  detectCycleReachableFromSeeds,
   detectExternalTrackerCycles,
   getEffectiveForwardNeighbors,
   isEdgeWithinCyclicScc,
@@ -224,6 +226,8 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
 
 function mapNodeRow(row: DagNodeRow): FactoryWorkItemDagNode {
   const metadata = stripInternalMetadata(parseMetadata(row.metadata_json));
+  const externalCycleBlockersBySource = extractExternalCycleBySource(row.metadata_json);
+  const hasExternalCycleBlockers = Object.keys(externalCycleBlockersBySource).length > 0;
   return {
     projectKey: row.project_key,
     id: row.id,
@@ -236,6 +240,7 @@ function mapNodeRow(row: DagNodeRow): FactoryWorkItemDagNode {
     isBlocked: row.is_blocked === 1,
     ...(row.blocked_reason !== null ? { blockedReason: row.blocked_reason } : {}),
     blockerIds: parseBlockerIds(row.blocker_ids_json),
+    ...(hasExternalCycleBlockers ? { externalCycleBlockersBySource } : {}),
     ...(row.claimed_by !== null ? { claimedBy: row.claimed_by } : {}),
     ...(row.claimed_at !== null ? { claimedAt: row.claimed_at } : {}),
     ...(row.claim_lease_until !== null ? { claimLeaseUntil: row.claim_lease_until } : {}),
@@ -289,6 +294,71 @@ function emptyMutationResult(): FactoryWorkItemDagMutationResult {
 
 function edgeCompositeKey(fromId: string, toId: string, kind: FactoryWorkItemDagEdgeKind): string {
   return `${fromId}\0${toId}\0${kind}`;
+}
+
+function createMutableOverlayAccessor(
+  baseAccessor: DagGraphAccessor,
+  removedCompositeKeys?: ReadonlySet<string>,
+  initialAddedEdges?: readonly DagEdgeCore[],
+): {
+  accessor: DagGraphAccessor;
+  addEdge: (edge: DagEdgeCore) => void;
+} {
+  const addedOut = new Map<string, DagEdgeCore[]>();
+  const addedIn = new Map<string, DagEdgeCore[]>();
+  const addEdge = (edge: DagEdgeCore) => {
+    let outList = addedOut.get(edge.fromId);
+    if (!outList) {
+      outList = [];
+      addedOut.set(edge.fromId, outList);
+    }
+    outList.push(edge);
+    let inList = addedIn.get(edge.toId);
+    if (!inList) {
+      inList = [];
+      addedIn.set(edge.toId, inList);
+    }
+    inList.push(edge);
+  };
+  for (const edge of initialAddedEdges ?? []) {
+    addEdge(edge);
+  }
+  const filterRemoved = (edges: readonly DagEdgeCore[]): readonly DagEdgeCore[] => (
+    !removedCompositeKeys || removedCompositeKeys.size === 0
+      ? edges
+      : edges.filter((e) => !removedCompositeKeys.has(edgeCompositeKey(e.fromId, e.toId, e.kind)))
+  );
+  return {
+    addEdge,
+    accessor: {
+      getNode: (id) => baseAccessor.getNode(id),
+      getOutgoingEdges: (fromId) => {
+        const base = filterRemoved(baseAccessor.getOutgoingEdges(fromId));
+        const extra = addedOut.get(fromId);
+        return extra && extra.length > 0 ? [...base, ...extra] : base;
+      },
+      getIncomingEdges: (toId) => {
+        const base = filterRemoved(baseAccessor.getIncomingEdges(toId));
+        const extra = addedIn.get(toId);
+        return extra && extra.length > 0 ? [...base, ...extra] : base;
+      },
+    },
+  };
+}
+
+function canStubUpdateStatus(
+  row: DagNodeRow,
+  source: FactoryDeliveryLoopIssueSource,
+  nextStatus: FactoryWorkItemDagStatus,
+): boolean {
+  if (row.source !== source || row.title !== row.item_key || row.external_url !== null) {
+    return false;
+  }
+  // Never let a non-terminal stub blocker reference revert an actively claimed node back to open/backlog.
+  if (row.claimed_by !== null && !isDagTerminalStatus(nextStatus)) {
+    return false;
+  }
+  return true;
 }
 
 export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
@@ -445,10 +515,10 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
     return rows.map(mapNodeRow);
   }
 
-  getSnapshot(projectKey: string): FactoryWorkItemDagSnapshot {
+  getSnapshot(projectKey: string, options?: { now?: number }): FactoryWorkItemDagSnapshot {
     const nodes = this.listNodes(projectKey);
     const edges = this.listEdges(projectKey);
-    const now = this.clock();
+    const now = options?.now ?? this.clock();
     const readyFrontIds = nodes
       .filter((node) => (
         !node.isBlocked
@@ -662,6 +732,7 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
         failurePolicy,
         externalUrl: node.externalUrl?.trim() || null,
         metadata: node.metadata,
+        stubOnly: node.stubOnly === true,
       };
     });
 
@@ -679,9 +750,25 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
       entry: (typeof normalized)[number] & { metadataJson: string | null };
       existing?: DagNodeRow;
       statusOrPolicyChanged: boolean;
+      keyRenamed: boolean;
     }> = [];
-    for (const entry of normalized) {
-      const existing = existingById.get(entry.id);
+    for (const rawEntry of normalized) {
+      const existing = existingById.get(rawEntry.id);
+      const entry = rawEntry.stubOnly && existing
+        ? {
+          ...rawEntry,
+          key: existing.item_key,
+          title: existing.title,
+          source: existing.source as FactoryDeliveryLoopIssueSource,
+          status: canStubUpdateStatus(existing, rawEntry.source, rawEntry.status)
+            ? rawEntry.status
+            : (existing.status as FactoryWorkItemDagStatus),
+          priority: existing.priority,
+          failurePolicy: existing.failure_policy as FactoryWorkItemDagFailurePolicy,
+          externalUrl: existing.external_url,
+          metadata: stripInternalMetadata(parseMetadata(existing.metadata_json)),
+        }
+        : rawEntry;
       const preservedCycles = existing ? extractExternalCycleBySource(existing.metadata_json) : {};
       const metadataJson = composeMetadataJson(entry.metadata, preservedCycles);
       const shouldClearClaim = entry.status === "open"
@@ -702,11 +789,12 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
       ) {
         continue;
       }
+      const keyRenamed = !existing || existing.item_key !== entry.key;
       const statusOrPolicyChanged = !existing
         || existing.status !== entry.status
         || existing.failure_policy !== entry.failurePolicy
-        || existing.item_key !== entry.key;
-      toWrite.push({ entry: { ...entry, metadataJson }, existing, statusOrPolicyChanged });
+        || keyRenamed;
+      toWrite.push({ entry: { ...entry, metadataJson }, existing, statusOrPolicyChanged, keyRenamed });
     }
 
     if (toWrite.length === 0) {
@@ -747,7 +835,8 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
           updated_at = excluded.updated_at
       `);
 
-      const fixpointSeeds: string[] = [];
+      const fixpointSeeds = new Set<string>();
+      const renamedIds = new Set<string>();
       for (const item of toWrite) {
         insertStmt.run(
           projectKey,
@@ -764,12 +853,28 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
           now,
         );
         if (item.statusOrPolicyChanged) {
-          fixpointSeeds.push(item.entry.id);
+          fixpointSeeds.add(item.entry.id);
+        }
+        if (item.keyRenamed) {
+          renamedIds.add(item.entry.id);
         }
       }
 
-      if (fixpointSeeds.length > 0) {
-        fixpointResult = this.applyIncrementalFixpointInTx(projectKey, fixpointSeeds, now);
+      if (renamedIds.size > 0) {
+        const cycleRows = db.prepare(`
+          SELECT id, metadata_json FROM factory_work_item_dag_nodes
+          WHERE project_key = ? AND metadata_json LIKE '%"__dagExternalCycleBySource"%'
+        `).all(projectKey) as Array<{ id: string; metadata_json: string | null }>;
+        for (const row of cycleRows) {
+          const peers = extractAllExternalCycleBlockerIds(row.metadata_json);
+          if (peers.some((peerId) => renamedIds.has(peerId))) {
+            fixpointSeeds.add(row.id);
+          }
+        }
+      }
+
+      if (fixpointSeeds.size > 0) {
+        fixpointResult = this.applyIncrementalFixpointInTx(projectKey, [...fixpointSeeds], now);
       }
     });
     write.immediate();
@@ -971,7 +1076,42 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
     let fixpointResult = emptyMutationResult();
     const write = db.transaction(() => {
       const accessor = this.createTxGraphAccessor(projectKey);
-      const downstreamSeeds = getEffectiveForwardNeighbors(id, accessor).filter((neighbor) => neighbor !== id);
+      const downstreamSeeds = new Set<string>(
+        getEffectiveForwardNeighbors(id, accessor).filter((neighbor) => neighbor !== id),
+      );
+
+      // Scrub deleted node from any surviving node's external-cycle metadata so
+      // surviving peers never stay permanently blocked on a deleted node.
+      const cycleRows = db.prepare(`
+        SELECT id, metadata_json FROM factory_work_item_dag_nodes
+        WHERE project_key = ? AND id != ? AND metadata_json LIKE '%"__dagExternalCycleBySource"%'
+      `).all(projectKey, id) as Array<{ id: string; metadata_json: string | null }>;
+      if (cycleRows.length > 0) {
+        const updateMetaStmt = db.prepare(`
+          UPDATE factory_work_item_dag_nodes
+          SET metadata_json = ?, updated_at = ?
+          WHERE project_key = ? AND id = ?
+        `);
+        for (const row of cycleRows) {
+          const cycleMap = extractExternalCycleBySource(row.metadata_json);
+          let changed = false;
+          const nextCycleMap: Record<string, string[]> = {};
+          for (const [src, peers] of Object.entries(cycleMap)) {
+            const filtered = peers.filter((peerId) => peerId !== id);
+            if (filtered.length !== peers.length) {
+              changed = true;
+            }
+            if (filtered.length > 0) {
+              nextCycleMap[src] = filtered;
+            }
+          }
+          if (changed) {
+            const nextMeta = composeMetadataJson(parseMetadata(row.metadata_json), nextCycleMap);
+            updateMetaStmt.run(nextMeta, now, projectKey, row.id);
+            downstreamSeeds.add(row.id);
+          }
+        }
+      }
 
       db.prepare(`
         DELETE FROM factory_work_item_dag_edges
@@ -982,8 +1122,8 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
         WHERE project_key = ? AND id = ?
       `).run(projectKey, id);
 
-      if (downstreamSeeds.length > 0) {
-        fixpointResult = this.applyIncrementalFixpointInTx(projectKey, downstreamSeeds, now);
+      if (downstreamSeeds.size > 0) {
+        fixpointResult = this.applyIncrementalFixpointInTx(projectKey, [...downstreamSeeds], now);
       }
     });
     write.immediate();
@@ -1072,23 +1212,31 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
     let createdEdges: FactoryWorkItemDagEdge[] = [];
     let fixpointResult = emptyMutationResult();
 
+    const referenced = collectPlanReferencedExistingNodeIds(plan);
     const write = db.transaction(() => {
-      const existingNodeRows = db.prepare(`
-        SELECT id FROM factory_work_item_dag_nodes WHERE project_key = ?
-      `).all(projectKey) as Array<{ id: string }>;
+      // Strictly scoped O(|plan|) existence lookup — never scans dormant project rows!
+      const existingNodeRows = referenced.nodeIdsToCheck.length > 0
+        ? db.prepare(`
+          SELECT id FROM factory_work_item_dag_nodes
+          WHERE project_key = ? AND id IN (SELECT value FROM json_each(?))
+        `).all(projectKey, JSON.stringify(referenced.nodeIdsToCheck)) as Array<{ id: string }>
+        : [];
       const existingNodeIds = new Set(existingNodeRows.map((row) => row.id));
 
-      const existingEdgeRows = db.prepare(`
-        SELECT from_id, to_id, kind, wait_gate, failure_policy
-        FROM factory_work_item_dag_edges
-        WHERE project_key = ?
-      `).all(projectKey) as Array<{
-        from_id: string;
-        to_id: string;
-        kind: string;
-        wait_gate: string | null;
-        failure_policy: string | null;
-      }>;
+      // Strictly scoped O(|plan.edges|) lookup for existing-to-existing edge deduplication/conflict check.
+      const existingEdgeRows = referenced.existingEdgeFromIds.length > 0
+        ? db.prepare(`
+          SELECT from_id, to_id, kind, wait_gate, failure_policy
+          FROM factory_work_item_dag_edges
+          WHERE project_key = ? AND from_id IN (SELECT value FROM json_each(?))
+        `).all(projectKey, JSON.stringify(referenced.existingEdgeFromIds)) as Array<{
+          from_id: string;
+          to_id: string;
+          kind: string;
+          wait_gate: string | null;
+          failure_policy: string | null;
+        }>
+        : [];
       const existingEdges: DagEdgeCore[] = existingEdgeRows.map((row) => ({
         fromId: row.from_id,
         toId: row.to_id,
@@ -1159,6 +1307,29 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
           source: edge.source,
           createdAt: now,
         });
+      }
+
+      // Scoped O(|reachable from plan|) cycle verification inside the same IMMEDIATE
+      // transaction: catches any cycle crossing between plan edges and pre-existing
+      // project edges (including implicit waits-for + parent-child cycles) without
+      // scanning unrelated dormant nodes. Throwing rolls back the entire transaction.
+      const cycleSeeds = new Set<string>(createdNodeIds);
+      for (const edge of validated.resolvedEdges) {
+        if (isBlockingDagEdgeKind(edge.kind)) {
+          cycleSeeds.add(edge.fromId);
+          cycleSeeds.add(edge.toId);
+        }
+      }
+      const combinedCycle = detectCycleReachableFromSeeds(
+        [...cycleSeeds],
+        this.createTxGraphAccessor(projectKey),
+      );
+      if (combinedCycle.hasCycle) {
+        throw new FactoryWorkItemDagError(
+          "cycle_detected",
+          `Work-item plan creates a dependency cycle: ${(combinedCycle.cyclePath ?? []).join(" -> ")}.`,
+          { cyclePath: combinedCycle.cyclePath },
+        );
       }
 
       const fixpointSeeds = new Set<string>(createdNodeIds);
@@ -1419,10 +1590,37 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
         failurePolicy: node.failurePolicy !== undefined ? validateFailurePolicy(node.failurePolicy) : "hold",
         externalUrl: node.externalUrl?.trim() || null,
         metadata: node.metadata,
+        stubOnly: node.stubOnly === true,
       };
     });
 
-    // Deduplicate incoming edges and isolate external tracker cycles before persistence.
+    // Load existing rows for synced nodes and edge endpoints FIRST so dangling
+    // edges targeting nonexistent nodes cannot inject phantom external-cycle peers.
+    const db = this.state.raw;
+    const nodeIdsToCheck = new Set<string>(normalizedNodes.map((node) => node.id));
+    for (const rawEdge of input.edges) {
+      const fromId = rawEdge.fromId.trim();
+      const toId = rawEdge.toId.trim();
+      if (fromId) nodeIdsToCheck.add(fromId);
+      if (toId) nodeIdsToCheck.add(toId);
+    }
+    const existingNodeRows = nodeIdsToCheck.size > 0
+      ? db.prepare(`
+        SELECT * FROM factory_work_item_dag_nodes
+        WHERE project_key = ? AND id IN (SELECT value FROM json_each(?))
+      `).all(projectKey, JSON.stringify([...nodeIdsToCheck])) as DagNodeRow[]
+      : [];
+    const existingNodeById = new Map<string, DagNodeRow>();
+    for (const row of existingNodeRows) {
+      existingNodeById.set(row.id, row);
+    }
+
+    const availableNodeIds = new Set<string>([
+      ...existingNodeById.keys(),
+      ...normalizedNodes.map((node) => node.id),
+    ]);
+
+    // Deduplicate incoming edges (restricted to available nodes) and isolate external tracker cycles.
     const validIncomingEdges: Array<{
       fromId: string;
       toId: string;
@@ -1447,6 +1645,7 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
       const fromId = rawEdge.fromId.trim();
       const toId = rawEdge.toId.trim();
       if (!fromId || !toId) continue;
+      if (!availableNodeIds.has(fromId) || !availableNodeIds.has(toId)) continue;
       if (fromId === toId) {
         rejectedCyclicEdges.push({ fromId, toId, kind: rawEdge.kind });
         externalCycleGroups.push([fromId, fromId]);
@@ -1471,7 +1670,7 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
       externalCycleGroups.push(...cycleGroups);
     }
 
-    const candidateEdges: typeof validIncomingEdges = [];
+    const edgesEligible: typeof validIncomingEdges = [];
     for (const edge of validIncomingEdges) {
       if (isEdgeWithinCyclicScc(edge, cyclicComponentByNodeId)) {
         rejectedCyclicEdges.push({ fromId: edge.fromId, toId: edge.toId, kind: edge.kind });
@@ -1479,25 +1678,7 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
         recordCyclePeer(edge.toId, edge.fromId);
         continue;
       }
-      candidateEdges.push(edge);
-    }
-
-    // Read-only diff check before opening any SQLite write transaction (0 commits on unchanged sync!).
-    const db = this.state.raw;
-    const nodeIdsToCheck = new Set<string>(normalizedNodes.map((node) => node.id));
-    for (const edge of candidateEdges) {
-      nodeIdsToCheck.add(edge.fromId);
-      nodeIdsToCheck.add(edge.toId);
-    }
-    const existingNodeRows = nodeIdsToCheck.size > 0
-      ? db.prepare(`
-        SELECT * FROM factory_work_item_dag_nodes
-        WHERE project_key = ? AND id IN (SELECT value FROM json_each(?))
-      `).all(projectKey, JSON.stringify([...nodeIdsToCheck])) as DagNodeRow[]
-      : [];
-    const existingNodeById = new Map<string, DagNodeRow>();
-    for (const row of existingNodeRows) {
-      existingNodeById.set(row.id, row);
+      edgesEligible.push(edge);
     }
 
     const existingSourceEdgeRows = db.prepare(`
@@ -1511,14 +1692,6 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
         row,
       );
     }
-
-    const availableNodeIds = new Set<string>([
-      ...existingNodeById.keys(),
-      ...normalizedNodes.map((node) => node.id),
-    ]);
-    const edgesEligible = candidateEdges.filter(
-      (edge) => availableNodeIds.has(edge.fromId) && availableNodeIds.has(edge.toId),
-    );
 
     const candidateFromIds = [...new Set(edgesEligible.map((edge) => edge.fromId))];
     const existingAnyEdgeRows = candidateFromIds.length > 0
@@ -1572,50 +1745,97 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
       }
     }
 
-    // Read-only cross-source cycle pre-check so persistent cross-source cycles
-    // record cycle blockers cleanly AND stay 0-commit on subsequent idle syncs.
+    // Read-only O(V + E) linear cross-source cycle pre-check:
+    // Fast-path verifies the whole batch in one scoped 3-color DFS (linear time,
+    // never quadratic on deep chains). Only when a cross-source cycle actually
+    // exists does it isolate individual conflicting edges via a shared overlay.
     const removedCompositeKeys = new Set(
       edgesToRemove.map((row) => edgeCompositeKey(row.from_id, row.to_id, row.kind as FactoryWorkItemDagEdgeKind)),
     );
     const edgesToWrite: typeof edgesEligible = [];
     if (precheckedEdgesToWrite.length > 0) {
-      const baseAccessor = this.createTxGraphAccessor(projectKey);
-      const readOnlyAccessor: DagGraphAccessor = removedCompositeKeys.size === 0
-        ? baseAccessor
-        : {
-          getNode: (id) => baseAccessor.getNode(id),
-          getOutgoingEdges: (fromId) => baseAccessor.getOutgoingEdges(fromId).filter(
-            (e) => !removedCompositeKeys.has(edgeCompositeKey(e.fromId, e.toId, e.kind)),
-          ),
-          getIncomingEdges: (toId) => baseAccessor.getIncomingEdges(toId).filter(
-            (e) => !removedCompositeKeys.has(edgeCompositeKey(e.fromId, e.toId, e.kind)),
-          ),
-        };
-      for (const edge of precheckedEdgesToWrite) {
-        const composite = edgeCompositeKey(edge.fromId, edge.toId, edge.kind);
-        if (!existingAnyEdgeByKey.has(composite)) {
-          const cycle = wouldEdgeCreateCycle(edge, readOnlyAccessor);
-          if (cycle.hasCycle) {
-            rejectedCyclicEdges.push({ fromId: edge.fromId, toId: edge.toId, kind: edge.kind });
-            if (cycle.cyclePath) {
-              externalCycleGroups.push(cycle.cyclePath);
-            }
-            recordCyclePeer(edge.fromId, edge.toId);
-            recordCyclePeer(edge.toId, edge.fromId);
-            continue;
+      const newEdgesToCheck = precheckedEdgesToWrite.filter(
+        (edge) => !existingAnyEdgeByKey.has(edgeCompositeKey(edge.fromId, edge.toId, edge.kind)),
+      );
+      if (newEdgesToCheck.length === 0) {
+        edgesToWrite.push(...precheckedEdgesToWrite);
+      } else {
+        const baseAccessor = this.createTxGraphAccessor(projectKey);
+        const batchOverlay = createMutableOverlayAccessor(
+          baseAccessor,
+          removedCompositeKeys,
+          newEdgesToCheck,
+        );
+        const batchSeeds = new Set<string>();
+        for (const edge of newEdgesToCheck) {
+          if (isBlockingDagEdgeKind(edge.kind)) {
+            batchSeeds.add(edge.fromId);
+            batchSeeds.add(edge.toId);
           }
         }
-        edgesToWrite.push(edge);
+        const batchCycle = detectCycleReachableFromSeeds([...batchSeeds], batchOverlay.accessor);
+        if (!batchCycle.hasCycle) {
+          edgesToWrite.push(...precheckedEdgesToWrite);
+        } else {
+          // Rare cross-source cycle: isolate only the specific cyclic edges using one shared overlay.
+          const incrementalOverlay = createMutableOverlayAccessor(baseAccessor, removedCompositeKeys);
+          for (const edge of precheckedEdgesToWrite) {
+            const composite = edgeCompositeKey(edge.fromId, edge.toId, edge.kind);
+            if (!existingAnyEdgeByKey.has(composite)) {
+              const cycle = wouldEdgeCreateCycle(edge, incrementalOverlay.accessor);
+              if (cycle.hasCycle) {
+                rejectedCyclicEdges.push({ fromId: edge.fromId, toId: edge.toId, kind: edge.kind });
+                if (cycle.cyclePath) {
+                  externalCycleGroups.push(cycle.cyclePath);
+                }
+                recordCyclePeer(edge.fromId, edge.toId);
+                recordCyclePeer(edge.toId, edge.fromId);
+                continue;
+              }
+              incrementalOverlay.addEdge(edge);
+            }
+            edgesToWrite.push(edge);
+          }
+        }
       }
     }
 
+    const normalizedNodeIdSet = new Set(normalizedNodes.map((n) => n.id));
     const nodesToWrite: Array<{
       entry: (typeof normalizedNodes)[number] & { metadataJson: string | null };
       statusOrPolicyChanged: boolean;
+      keyRenamed: boolean;
     }> = [];
-    for (const entry of normalizedNodes) {
-      const existing = existingNodeById.get(entry.id);
+    const extraCyclePeerIdsToCheck = new Set<string>();
+    for (const cyclicId of cyclePeersByNodeId.keys()) {
+      if (!normalizedNodeIdSet.has(cyclicId)) {
+        extraCyclePeerIdsToCheck.add(cyclicId);
+      }
+    }
+
+    for (const rawEntry of normalizedNodes) {
+      const existing = existingNodeById.get(rawEntry.id);
+      const entry = rawEntry.stubOnly && existing
+        ? {
+          ...rawEntry,
+          key: existing.item_key,
+          title: existing.title,
+          source: existing.source as FactoryDeliveryLoopIssueSource,
+          status: canStubUpdateStatus(existing, rawEntry.source, rawEntry.status)
+            ? rawEntry.status
+            : (existing.status as FactoryWorkItemDagStatus),
+          priority: existing.priority,
+          failurePolicy: existing.failure_policy as FactoryWorkItemDagFailurePolicy,
+          externalUrl: existing.external_url,
+          metadata: stripInternalMetadata(parseMetadata(existing.metadata_json)),
+        }
+        : rawEntry;
       const prevCycleMap = existing ? extractExternalCycleBySource(existing.metadata_json) : {};
+      for (const prevPeerId of prevCycleMap[edgeSource] ?? []) {
+        if (!normalizedNodeIdSet.has(prevPeerId)) {
+          extraCyclePeerIdsToCheck.add(prevPeerId);
+        }
+      }
       const nextCycleMap: Record<string, string[]> = {};
       for (const [src, peers] of Object.entries(prevCycleMap)) {
         if (src !== edgeSource) {
@@ -1650,15 +1870,70 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
       ) {
         continue;
       }
+      const keyRenamed = !existing || existing.item_key !== entry.key;
       const statusOrPolicyChanged = !existing
         || existing.status !== entry.status
         || existing.failure_policy !== entry.failurePolicy
-        || existing.item_key !== entry.key
+        || keyRenamed
         || cycleBlockersChanged;
-      nodesToWrite.push({ entry: { ...entry, metadataJson }, statusOrPolicyChanged });
+      nodesToWrite.push({ entry: { ...entry, metadataJson }, statusOrPolicyChanged, keyRenamed });
     }
 
-    if (nodesToWrite.length === 0 && edgesToWrite.length === 0 && edgesToRemove.length === 0) {
+    // Update or clear external-cycle metadata on cross-source / non-synced peer nodes
+    // (e.g. a local node in a cross-source cycle with Linear, or a node pruned from a full sync).
+    const cycleOnlyMetaUpdates: Array<{ id: string; metadataJson: string | null }> = [];
+    const extraCandidateRows = new Map<string, DagNodeRow>();
+    if (extraCyclePeerIdsToCheck.size > 0) {
+      const missingIds = [...extraCyclePeerIdsToCheck].filter((id) => !existingNodeById.has(id));
+      if (missingIds.length > 0) {
+        const fetched = db.prepare(`
+          SELECT * FROM factory_work_item_dag_nodes
+          WHERE project_key = ? AND id IN (SELECT value FROM json_each(?))
+        `).all(projectKey, JSON.stringify(missingIds)) as DagNodeRow[];
+        for (const row of fetched) {
+          existingNodeById.set(row.id, row);
+        }
+      }
+      for (const id of extraCyclePeerIdsToCheck) {
+        const row = existingNodeById.get(id);
+        if (row) extraCandidateRows.set(row.id, row);
+      }
+    }
+    if (input.pruneMissingEdgesForSource === true) {
+      const staleCycleRows = db.prepare(`
+        SELECT * FROM factory_work_item_dag_nodes
+        WHERE project_key = ? AND metadata_json LIKE '%"__dagExternalCycleBySource"%'
+      `).all(projectKey) as DagNodeRow[];
+      for (const row of staleCycleRows) {
+        if (!normalizedNodeIdSet.has(row.id)) {
+          extraCandidateRows.set(row.id, row);
+        }
+      }
+    }
+    for (const row of extraCandidateRows.values()) {
+      const prevCycleMap = extractExternalCycleBySource(row.metadata_json);
+      const nextCycleMap: Record<string, string[]> = {};
+      for (const [src, peers] of Object.entries(prevCycleMap)) {
+        if (src !== edgeSource) {
+          nextCycleMap[src] = peers;
+        }
+      }
+      const nextSourcePeers = cyclePeersByNodeId.get(row.id);
+      if (nextSourcePeers && nextSourcePeers.size > 0) {
+        nextCycleMap[edgeSource] = [...nextSourcePeers].sort();
+      }
+      const nextMeta = composeMetadataJson(parseMetadata(row.metadata_json), nextCycleMap);
+      if (nextMeta !== row.metadata_json) {
+        cycleOnlyMetaUpdates.push({ id: row.id, metadataJson: nextMeta });
+      }
+    }
+
+    if (
+      nodesToWrite.length === 0
+      && cycleOnlyMetaUpdates.length === 0
+      && edgesToWrite.length === 0
+      && edgesToRemove.length === 0
+    ) {
       return {
         ...emptyMutationResult(),
         syncedNodeCount: 0,
@@ -1675,6 +1950,7 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
 
     const write = db.transaction(() => {
       const fixpointSeeds = new Set<string>();
+      const renamedIds = new Set<string>();
 
       if (nodesToWrite.length > 0) {
         const upsertNodeStmt = db.prepare(`
@@ -1726,6 +2002,34 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
           if (item.statusOrPolicyChanged) {
             fixpointSeeds.add(item.entry.id);
           }
+          if (item.keyRenamed) {
+            renamedIds.add(item.entry.id);
+          }
+        }
+      }
+
+      if (cycleOnlyMetaUpdates.length > 0) {
+        const updateMetaStmt = db.prepare(`
+          UPDATE factory_work_item_dag_nodes
+          SET metadata_json = ?, updated_at = ?
+          WHERE project_key = ? AND id = ?
+        `);
+        for (const upd of cycleOnlyMetaUpdates) {
+          updateMetaStmt.run(upd.metadataJson, now, projectKey, upd.id);
+          fixpointSeeds.add(upd.id);
+        }
+      }
+
+      if (renamedIds.size > 0) {
+        const cycleRows = db.prepare(`
+          SELECT id, metadata_json FROM factory_work_item_dag_nodes
+          WHERE project_key = ? AND metadata_json LIKE '%"__dagExternalCycleBySource"%'
+        `).all(projectKey) as Array<{ id: string; metadata_json: string | null }>;
+        for (const row of cycleRows) {
+          const peers = extractAllExternalCycleBlockerIds(row.metadata_json);
+          if (peers.some((peerId) => renamedIds.has(peerId))) {
+            fixpointSeeds.add(row.id);
+          }
         }
       }
 
@@ -1769,6 +2073,10 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
             failure_policy = excluded.failure_policy
           WHERE factory_work_item_dag_edges.source = excluded.source
         `);
+        const deleteNewEdgeStmt = db.prepare(`
+          DELETE FROM factory_work_item_dag_edges
+          WHERE project_key = ? AND from_id = ? AND to_id = ? AND kind = ? AND source = ?
+        `);
         const getNodeMetaStmt = db.prepare(`
           SELECT metadata_json FROM factory_work_item_dag_nodes
           WHERE project_key = ? AND id = ?
@@ -1779,35 +2087,14 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
           WHERE project_key = ? AND id = ?
         `);
 
+        const insertedNewEdges: typeof edgesToWrite = [];
+        const writtenBlockingSeeds = new Set<string>();
         for (const edge of edgesToWrite) {
           const existingRow = getEdgeStmt.get(projectKey, edge.fromId, edge.toId, edge.kind) as
             | { source: string }
             | undefined;
           if (existingRow && existingRow.source !== edgeSource) {
             continue;
-          }
-          if (!existingRow) {
-            // Re-check against the live DB graph (including local/other-source edges)
-            // so cross-source cycles can never violate the persisted DAG invariant.
-            const liveAccessor = this.createTxGraphAccessor(projectKey);
-            const cycle = wouldEdgeCreateCycle(edge, liveAccessor);
-            if (cycle.hasCycle) {
-              rejectedCyclicEdges.push({ fromId: edge.fromId, toId: edge.toId, kind: edge.kind });
-              if (cycle.cyclePath) {
-                externalCycleGroups.push(cycle.cyclePath);
-              }
-              for (const [nodeId, peerId] of [[edge.fromId, edge.toId], [edge.toId, edge.fromId]] as const) {
-                const row = getNodeMetaStmt.get(projectKey, nodeId) as { metadata_json: string | null } | undefined;
-                if (!row) continue;
-                const cycleMap = extractExternalCycleBySource(row.metadata_json);
-                const nextPeers = [...new Set([...(cycleMap[edgeSource] ?? []), peerId])].sort();
-                cycleMap[edgeSource] = nextPeers;
-                const nextMeta = composeMetadataJson(parseMetadata(row.metadata_json), cycleMap);
-                updateNodeMetaStmt.run(nextMeta, now, projectKey, nodeId);
-                fixpointSeeds.add(nodeId);
-              }
-              continue;
-            }
           }
           const info = upsertEdgeStmt.run(
             projectKey,
@@ -1821,6 +2108,78 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
           );
           if (info.changes > 0) {
             syncedEdgeCount += 1;
+            if (!existingRow) {
+              insertedNewEdges.push(edge);
+            }
+            if (isBlockingDagEdgeKind(edge.kind)) {
+              writtenBlockingSeeds.add(edge.fromId);
+              writtenBlockingSeeds.add(edge.toId);
+            }
+          }
+        }
+
+        // Single linear O(|reachable|) cycle verification inside the IMMEDIATE transaction.
+        // Only if a concurrent writer raced to introduce a cycle does this roll back the
+        // newly inserted edges and isolate the offending edge(s) individually.
+        if (insertedNewEdges.length > 0 && writtenBlockingSeeds.size > 0) {
+          const liveCycle = detectCycleReachableFromSeeds(
+            [...writtenBlockingSeeds],
+            this.createTxGraphAccessor(projectKey),
+          );
+          if (liveCycle.hasCycle) {
+            for (const edge of insertedNewEdges) {
+              const del = deleteNewEdgeStmt.run(projectKey, edge.fromId, edge.toId, edge.kind, edgeSource);
+              if (del.changes > 0) {
+                syncedEdgeCount -= 1;
+              }
+            }
+            const txOverlay = createMutableOverlayAccessor(this.createTxGraphAccessor(projectKey));
+            for (const edge of insertedNewEdges) {
+              const cycle = wouldEdgeCreateCycle(edge, txOverlay.accessor);
+              if (cycle.hasCycle) {
+                rejectedCyclicEdges.push({ fromId: edge.fromId, toId: edge.toId, kind: edge.kind });
+                if (cycle.cyclePath) {
+                  externalCycleGroups.push(cycle.cyclePath);
+                }
+                for (const [nodeId, peerId] of [[edge.fromId, edge.toId], [edge.toId, edge.fromId]] as const) {
+                  const row = getNodeMetaStmt.get(projectKey, nodeId) as { metadata_json: string | null } | undefined;
+                  if (!row) continue;
+                  const cycleMap = extractExternalCycleBySource(row.metadata_json);
+                  const nextPeers = [...new Set([...(cycleMap[edgeSource] ?? []), peerId])].sort();
+                  cycleMap[edgeSource] = nextPeers;
+                  const nextMeta = composeMetadataJson(parseMetadata(row.metadata_json), cycleMap);
+                  updateNodeMetaStmt.run(nextMeta, now, projectKey, nodeId);
+                  fixpointSeeds.add(nodeId);
+                }
+                continue;
+              }
+              const info = upsertEdgeStmt.run(
+                projectKey,
+                edge.fromId,
+                edge.toId,
+                edge.kind,
+                edge.waitGate ?? null,
+                edge.failurePolicy ?? null,
+                edgeSource,
+                now,
+              );
+              if (info.changes > 0) {
+                syncedEdgeCount += 1;
+                txOverlay.addEdge(edge);
+                if (isBlockingDagEdgeKind(edge.kind)) {
+                  fixpointSeeds.add(edge.toId);
+                }
+              }
+            }
+          } else {
+            for (const edge of edgesToWrite) {
+              if (isBlockingDagEdgeKind(edge.kind)) {
+                fixpointSeeds.add(edge.toId);
+              }
+            }
+          }
+        } else {
+          for (const edge of edgesToWrite) {
             if (isBlockingDagEdgeKind(edge.kind)) {
               fixpointSeeds.add(edge.toId);
             }
@@ -1835,11 +2194,11 @@ export class SqliteFactoryWorkItemDagStore implements FactoryWorkItemDagStore {
     write.immediate();
 
     const result: FactoryWorkItemDagSyncResult = {
-      changedCount: nodesToWrite.length + syncedEdgeCount + removedEdgeCount + fixpointResult.changedCount,
+      changedCount: nodesToWrite.length + cycleOnlyMetaUpdates.length + syncedEdgeCount + removedEdgeCount + fixpointResult.changedCount,
       unblockedNodeIds: fixpointResult.unblockedNodeIds,
       newlyBlockedNodeIds: fixpointResult.newlyBlockedNodeIds,
       cascadedNodes: fixpointResult.cascadedNodes,
-      syncedNodeCount: nodesToWrite.length,
+      syncedNodeCount: nodesToWrite.length + cycleOnlyMetaUpdates.length,
       syncedEdgeCount,
       removedEdgeCount,
       externalCycleGroups,

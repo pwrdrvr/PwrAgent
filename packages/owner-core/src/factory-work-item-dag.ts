@@ -93,7 +93,7 @@ export interface FactoryWorkItemDagStore {
       sources?: readonly FactoryDeliveryLoopIssueSource[];
     },
   ): FactoryWorkItemDagNode[];
-  getSnapshot(projectKey: string): FactoryWorkItemDagSnapshot;
+  getSnapshot(projectKey: string, options?: { now?: number }): FactoryWorkItemDagSnapshot;
   upsertNode(input: FactoryWorkItemDagNodeInput): FactoryWorkItemDagMutationResult;
   upsertNodesBatch(
     projectKey: string,
@@ -502,6 +502,62 @@ export function wouldEdgeCreateCycle(
 }
 
 /**
+ * Strictly O(|reachable subgraph|) iterative 3-color DFS cycle detector
+ * starting ONLY from `seedNodeIds` over the effective dependency graph
+ * (`blocks`, `conditional-blocks`, `parent-child`, `waits-for`, plus implicit
+ * `child ~> waiter` edges). Never touches unrelated dormant nodes.
+ */
+export function detectCycleReachableFromSeeds(
+  seedNodeIds: readonly string[],
+  accessor: DagGraphAccessor,
+): DagCycleCheckResult {
+  if (seedNodeIds.length === 0) return { hasCycle: false };
+
+  // 0 = unvisited, 1 = visiting (on current DFS stack), 2 = finished (acyclic)
+  const color = new Map<string, 1 | 2>();
+  const pathIndex = new Map<string, number>();
+  const activePath: string[] = [];
+
+  for (const seed of seedNodeIds) {
+    if (color.has(seed)) continue;
+    color.set(seed, 1);
+    pathIndex.set(seed, activePath.length);
+    activePath.push(seed);
+    const stack: Array<{ id: string; neighbors: string[]; idx: number }> = [
+      { id: seed, neighbors: getEffectiveForwardNeighbors(seed, accessor), idx: 0 },
+    ];
+
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      if (frame.idx < frame.neighbors.length) {
+        const next = frame.neighbors[frame.idx]!;
+        frame.idx += 1;
+        const nextColor = color.get(next);
+        if (nextColor === 1) {
+          const startIdx = pathIndex.get(next) ?? 0;
+          const cyclePath = [...activePath.slice(startIdx), next];
+          return { hasCycle: true, cyclePath };
+        }
+        if (nextColor === 2) {
+          continue;
+        }
+        color.set(next, 1);
+        pathIndex.set(next, activePath.length);
+        activePath.push(next);
+        stack.push({ id: next, neighbors: getEffectiveForwardNeighbors(next, accessor), idx: 0 });
+      } else {
+        stack.pop();
+        activePath.pop();
+        pathIndex.delete(frame.id);
+        color.set(frame.id, 2);
+      }
+    }
+  }
+
+  return { hasCycle: false };
+}
+
+/**
  * Evaluates a single node's deterministic fixpoint status and blocked state
  * given its already-resolved effective predecessors.
  */
@@ -519,10 +575,17 @@ export function evaluateNodeFixpointState(input: {
 } {
   const { node, getNode, getChildrenOf } = input;
   if (isDagTerminalStatus(node.status)) {
+    const keepCascadeReason = node.status !== "done"
+      && typeof node.blockedReason === "string"
+      && (
+        node.blockedReason.startsWith("Cascaded ")
+        || node.blockedReason.startsWith("Canceled fallback: ")
+        || node.blockedReason.startsWith("Canceled join gate: ")
+      );
     return {
       status: node.status,
       isBlocked: false,
-      ...(node.status !== "done" && node.blockedReason ? { blockedReason: node.blockedReason } : {}),
+      ...(keepCascadeReason ? { blockedReason: node.blockedReason } : {}),
       blockerIds: [],
     };
   }
@@ -1027,6 +1090,46 @@ export interface ValidatedWorkItemDagPlan {
     source: FactoryWorkItemDagEdgeSource;
   }>;
   idBySymbolicKey: Record<string, string>;
+}
+
+export function collectPlanReferencedExistingNodeIds(plan: FactoryWorkItemDagPlanInput): {
+  nodeIdsToCheck: string[];
+  existingEdgeFromIds: string[];
+} {
+  const idPrefix = plan.idPrefix?.trim() || "plan";
+  const nodeIds = new Set<string>();
+  const edgeFromIds = new Set<string>();
+
+  if (plan.existingParentId !== undefined) {
+    nodeIds.add(plan.existingParentId);
+  }
+  if (Array.isArray(plan.nodes)) {
+    for (const node of plan.nodes) {
+      const symbolicKey = typeof node.symbolicKey === "string" ? node.symbolicKey.trim() : "";
+      const resolvedId = node.id?.trim() || (symbolicKey ? `${idPrefix}:${symbolicKey}` : "");
+      if (resolvedId) {
+        nodeIds.add(resolvedId);
+      }
+      for (const blockerId of node.blockedByExistingIds ?? []) {
+        nodeIds.add(blockerId);
+      }
+    }
+  }
+  for (const edge of plan.edges ?? []) {
+    if (edge.fromExistingId !== undefined) {
+      nodeIds.add(edge.fromExistingId);
+      if (edge.toExistingId !== undefined) {
+        edgeFromIds.add(edge.fromExistingId);
+      }
+    }
+    if (edge.toExistingId !== undefined) {
+      nodeIds.add(edge.toExistingId);
+    }
+  }
+  return {
+    nodeIdsToCheck: [...nodeIds],
+    existingEdgeFromIds: [...edgeFromIds],
+  };
 }
 
 /**
