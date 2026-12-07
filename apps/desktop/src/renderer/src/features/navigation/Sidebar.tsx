@@ -1219,6 +1219,23 @@ function useSidebarRowHandlers(
 const MemoSidebarContent = memo(SidebarContent);
 
 /**
+ * Where the machine menu hangs from a project index name's machine button:
+ * from the pair's "+", so it reads as the pair's menu, opening rightward
+ * over the list.
+ */
+function projectIndexMenuPosition(anchor: HTMLElement): ThreadContextMenuPosition {
+  const rect = anchor.getBoundingClientRect();
+  const plus = anchor.parentElement?.querySelector("button")?.getBoundingClientRect() ?? rect;
+  return {
+    x: plus.left,
+    y: rect.bottom + 4,
+    anchorTop: rect.top,
+    anchorLeft: plus.left,
+    anchorRight: rect.right,
+  };
+}
+
+/**
  * The project index's actions, which are its project header's: the hover
  * card, the "+" and the machine chevron. The machine menu is shared, so this
  * also says which opener shows it as open, the index's chevron or the
@@ -1255,17 +1272,7 @@ function useProjectIndexActions(
   });
   const onOpenMachineMenu = useEventCallback((key: string, anchor: HTMLElement): void => {
     const directory = directoryFor(key);
-    if (!directory) return;
-    // Hang the card from the pair's "+", so it reads as the pair's menu.
-    const rect = anchor.getBoundingClientRect();
-    const plus = anchor.parentElement?.querySelector("button")?.getBoundingClientRect() ?? rect;
-    openMachineMenu(directory, {
-      x: plus.left,
-      y: rect.bottom + 4,
-      anchorTop: rect.top,
-      anchorLeft: plus.left,
-      anchorRight: rect.right,
-    }, true);
+    if (directory) openMachineMenu(directory, projectIndexMenuPosition(anchor), true);
   });
   const fromIndex = openMenu?.fromIndex === true;
   return {
@@ -3031,11 +3038,24 @@ function SidebarContent(props: SidebarProps) {
     setSubthreadDraftMenu({ requestedPosition: position, draft });
   });
 
+  // A trigger's second click closes the menu it opened. The trigger stops
+  // the click, so the window listener that closes the menu never sees it.
+  // The card's Other machines… always opens (`reopen`).
   const openDirectoryTargetMenu = useEventCallback((
     directory: NavigationDirectorySummary,
     position: ThreadContextMenuPosition,
     fromIndex?: boolean,
+    reopen?: boolean,
   ): void => {
+    const open = directoryTargetMenu;
+    if (
+      !reopen
+      && open?.directoryKey === directory.key
+      && Boolean(open.fromIndex) === Boolean(fromIndex)
+    ) {
+      setDirectoryTargetMenu(undefined);
+      return;
+    }
     rememberMenuOpener(directoryTargetMenuOpenerRef, directoryTargetMenuRef);
     setContextMenu(undefined);
     setDirectoryContextMenu(undefined);
@@ -3054,7 +3074,19 @@ function SidebarContent(props: SidebarProps) {
   const openProjectCardOtherMachines = useEventCallback((
     directory: NavigationDirectorySummary,
     anchor: HTMLElement,
+    trigger?: HTMLElement,
   ): void => {
+    // A card opened from a project index name hangs the menu from that
+    // name's machine button, as the name's own chevron does.
+    const indexMachines = trigger?.closest(".project-index")
+      ? trigger.closest("li")?.querySelector<HTMLElement>(
+        ":scope > .project-index__launch > [aria-haspopup='menu']",
+      )
+      : undefined;
+    if (indexMachines) {
+      openDirectoryTargetMenu(directory, projectIndexMenuPosition(indexMachines), true, true);
+      return;
+    }
     // The card closes as the menu opens, so the menu hangs from the header's
     // own machine button, which shows it as open. A header scrolled out of
     // the lane is still laid out, so it counts only inside the scroll
@@ -3073,7 +3105,7 @@ function SidebarContent(props: SidebarProps) {
       anchorTop: rect.top,
       anchorLeft: rect.left,
       anchorRight: rect.right,
-    });
+    }, false, true);
   });
   const startProjectCardThreadOnPeer = useEventCallback((
     instanceId: string,

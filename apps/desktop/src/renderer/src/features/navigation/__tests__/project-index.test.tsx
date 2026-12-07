@@ -1088,4 +1088,57 @@ describe("Sidebar project index new thread", () => {
     expect(header).toHaveAttribute("aria-expanded", "true");
     expect(chevron).toHaveAttribute("aria-expanded", "false");
   });
+
+  it("closes the machine menu on a second click of the chevron that opened it", async () => {
+    renderSidebar({
+      browseMode: "directories",
+      newThreadFederationTargets: peers,
+      onCreateThreadOnFederationTarget: async () => undefined,
+    });
+    const menuName = "Start a new thread in relay on another machine";
+    const nav = screen.getByRole("navigation", { name: "Project index" });
+    const chevron = within(nav).getByRole("button", { name: "Pick a machine for a thread in relay" });
+    fireEvent.click(chevron);
+    await screen.findByRole("menu", { name: menuName });
+    fireEvent.click(chevron);
+    await waitFor(() => expect(screen.queryByRole("menu", { name: menuName })).not.toBeInTheDocument());
+    expect(chevron).toHaveAttribute("aria-expanded", "false");
+
+    // The header's chevron toggles its own menu the same way.
+    const header = screen.getByRole("button", { name: menuName });
+    fireEvent.click(header);
+    await screen.findByRole("menu", { name: menuName });
+    fireEvent.click(header);
+    await waitFor(() => expect(screen.queryByRole("menu", { name: menuName })).not.toBeInTheDocument());
+
+    // Each opener's click opens rather than closes the other's menu.
+    fireEvent.click(chevron);
+    await screen.findByRole("menu", { name: menuName });
+    fireEvent.click(header);
+    await waitFor(() => expect(header).toHaveAttribute("aria-expanded", "true"));
+    expect(screen.getByRole("menu", { name: menuName })).toBeInTheDocument();
+    expect(chevron).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("hangs a rail-opened card's Other machines… menu from the name's chevron", async () => {
+    renderSidebar({
+      browseMode: "directories",
+      newThreadFederationTargets: [
+        ...peers,
+        { availability: "available" as const, instanceId: "laptop", label: "Air / default", shortLabel: "Air" },
+        { availability: "available" as const, instanceId: "build", label: "build-box / ci", shortLabel: "build-box" },
+      ],
+      onCreateThreadOnFederationTarget: async () => undefined,
+    });
+    const nav = screen.getByRole("navigation", { name: "Project index" });
+    fireEvent.mouseEnter(within(nav).getByRole("button", { name: /^Jump to relay/ }));
+    const title = await screen.findByText("New thread on");
+    const card = title.closest(".project-card") as HTMLElement;
+    fireEvent.click(within(card).getByText("Other machines…"));
+    await screen.findByRole("menu", { name: "Start a new thread in relay on another machine" });
+    expect(within(nav).getByRole("button", { name: "Pick a machine for a thread in relay" }))
+      .toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Start a new thread in relay on another machine" }))
+      .toHaveAttribute("aria-expanded", "false");
+  });
 });
