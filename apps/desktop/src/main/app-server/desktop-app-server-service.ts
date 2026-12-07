@@ -1,6 +1,7 @@
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
+import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
 import { ThreadPullRequestLookup } from "./thread-pull-request-lookup";
@@ -3184,7 +3185,8 @@ class DesktopAppServerService {
     const storedRepositories = options.inventoryDemand
       ? threads.map((thread) => thread.prs?.length ? readStoredPrimaryThreadRepository(thread) : undefined)
       : undefined;
-    const primaryRepoKeys = await Promise.all(threads.map((thread, index) => {
+    const resolvePrimaryRepo = (thread: NavigationThreadSummary, index: number) => {
+      if (options.isCurrent?.() === false) return undefined;
       if (!thread.prs?.length && (options.inventoryDemand || !options.resolveUnattached)) return undefined;
       const key = buildThreadIdentityKey(thread.source, thread.id);
       const previous = this.attachedPrsByThreadKey.get(key)?.workspace;
@@ -3211,7 +3213,19 @@ class DesktopAppServerService {
               demand, ...(workspaceChanged ? { fresh: true } : { inventoryConfig }),
             }))
         : stored.key;
-    }));
+    };
+    let primaryRepoKeys: Array<string | undefined>;
+    if (options.inventoryDemand) {
+      // Keep a bounded number of checkout reads in the priority queue even
+      // when the owner lists thousands of attached threads at startup.
+      primaryRepoKeys = [];
+      const reads = new IterableMapper(threads.entries(), async ([index, thread]) => ({
+        key: await resolvePrimaryRepo(thread, index),
+      }), { concurrency: 32, maxUnread: 32 });
+      for await (const { key } of reads) primaryRepoKeys.push(key);
+    } else {
+      primaryRepoKeys = await Promise.all(threads.map(resolvePrimaryRepo));
+    }
     const liveThreadKeys = new Set<string>();
     const candidates: Array<{ backend: AppServerBackendKind; threadId: string; prKeys: string[] }> = [];
     for (const [index, thread] of threads.entries()) {

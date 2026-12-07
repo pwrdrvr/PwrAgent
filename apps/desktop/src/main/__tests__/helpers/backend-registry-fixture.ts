@@ -186,6 +186,15 @@ type DynamicToolTestSpec = {
   };
 };
 
+export function createTestDesktopBackendRegistry(options?: Parameters<typeof createDesktopBackendRegistry>[0]) {
+  const git = options?.gitDirectoryService;
+  if (git && typeof git.closeStatusReads !== "function") {
+    // Partial Git fixtures do not own a background status reader.
+    git.closeStatusReads = () => {};
+  }
+  return createDesktopBackendRegistry(options);
+}
+
 export function pwragentDynamicTools(dynamicTools: unknown): DynamicToolTestSpec[] {
   if (!Array.isArray(dynamicTools)) {
     return [];
@@ -3033,7 +3042,7 @@ export function createKimiAcpRegistry(options?: {
       ? { offersThoughtLevel: options.offersThoughtLevel }
       : {}),
   };
-  const registry = createDesktopBackendRegistry({ getThreadArchivePolicy: () => ({ ...DEFAULT_THREAD_ARCHIVE_POLICY, mode: "age" }),
+  const registry = createTestDesktopBackendRegistry({ getThreadArchivePolicy: () => ({ ...DEFAULT_THREAD_ARCHIVE_POLICY, mode: "age" }),
     ownerAdmission: options?.ownerAdmission,
     correspondenceStore: options?.correspondenceStore,
     codexClient: options?.codexClient ?? new MockBackendClient({ threads: [] }),

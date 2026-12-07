@@ -1465,6 +1465,7 @@ export class ForgeToolBridge {
       return await (verifyAttachments ? canonicalizer(prs, demand) : canonicalizer(prs, demand, false));
     } catch (error) {
       demand?.signal?.throwIfAborted();
+      demand?.onInconclusive?.();
       this.logNavigationPrProjectionFailure(error);
       return prs;
     }

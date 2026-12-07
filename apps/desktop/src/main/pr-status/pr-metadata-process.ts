@@ -1,6 +1,7 @@
 import { IterableMapper } from "@shutterstock/p-map-iterable";
-import { runGitCommand } from "../app-server/git-executable";
+import { GIT_METADATA_CAPACITY_CHANGED, runGitCommand } from "../app-server/git-executable";
 import { prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics";
+import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 
 // All PR consumers share these slots, including filesystem probes, Git ref
 // reads, and SSH config expansion. Timeouts start only after admission.
@@ -29,6 +30,7 @@ export type PrMetadataDemand = {
 type ProcessJob = {
   demand?: PrMetadataDemand;
   fileProbe: boolean;
+  gitRead: boolean;
   run: (fileSlot: boolean) => Promise<void>;
 };
 const waiting = new Set<ProcessJob>();
@@ -44,11 +46,22 @@ async function* processJobs(): AsyncGenerator<{ job: ProcessJob; fileSlot: boole
   for (;;) {
     let next: ProcessJob | undefined;
     let priority = Number.NEGATIVE_INFINITY;
+    let wakeIn = Infinity;
+    const backgroundDelay = gitLaunchCircuitBreaker.metadataReadDelayMs();
+    const selectedDelay = gitLaunchCircuitBreaker.metadataReadDelayMs(true);
     const fileSlotAvailable = activeFileProbes < MAX_ACTIVE_FILE_PROBES;
     const fileProbesCanFinish = timedOutFileProbes < activeFileProbes;
     for (const job of waiting) {
       // Priority can change when a selected thread joins a queued lookup.
       const candidate = job.demand?.priority?.() ?? PR_METADATA_PRIORITY.background;
+      if (candidate <= priority) continue;
+      if (job.gitRead) {
+        const delay = candidate >= PR_METADATA_PRIORITY.selected ? selectedDelay : backgroundDelay;
+        if (delay) {
+          wakeIn = Math.min(delay, wakeIn);
+          continue;
+        }
+      }
       // Wait behind healthy file probes without taking a mapper slot. A
       // selected reader or a fully stalled pool can go straight to Git.
       if (job.fileProbe && !fileSlotAvailable && fileProbesCanFinish && candidate < PR_METADATA_PRIORITY.selected) continue;
@@ -59,7 +72,12 @@ async function* processJobs(): AsyncGenerator<{ job: ProcessJob; fileSlot: boole
       if (priority === PR_METADATA_PRIORITY.selected) break;
     }
     if (!next) {
-      await new Promise<void>((resolve) => { wake = resolve; });
+      let timer: NodeJS.Timeout | undefined;
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+        if (Number.isFinite(wakeIn)) timer = setTimeout(wakeProcessJobs, wakeIn);
+      });
+      clearTimeout(timer);
       continue;
     }
     waiting.delete(next);
@@ -81,7 +99,7 @@ void (async () => {
 })();
 
 async function enqueueProcess<T>(
-  run: (fileSlot: boolean) => Promise<T>, demand?: PrMetadataDemand, fileProbe = false,
+  run: (fileSlot: boolean) => Promise<T>, demand?: PrMetadataDemand, fileProbe = false, gitRead = false,
 ): Promise<T> {
   const signal = demand?.signal;
   signal?.throwIfAborted();
@@ -90,10 +108,10 @@ async function enqueueProcess<T>(
   const caller = prGitSubprocessCaller.getStore();
   return await new Promise<T>((resolve, reject) => {
     const onAbort = () => {
-      waiting.delete(job);
+      if (waiting.delete(job)) wakeProcessJobs();
       reject(signal?.reason);
     };
-    const job: ProcessJob = { demand, fileProbe, run: async (fileSlot) => {
+    const job: ProcessJob = { demand, fileProbe, gitRead, run: async (fileSlot) => {
       signal?.removeEventListener("abort", onAbort);
       if (fileSlot && signal?.aborted) {
         activeFileProbes--;
@@ -193,12 +211,20 @@ export async function runPrMetadataFileProbe<T>(
   }, demand, true);
 }
 
-export function runPrMetadataGit(
+export async function runPrMetadataGit(
   cwd: string, args: string[], options: Parameters<typeof runGitCommand>[2],
   demand?: PrMetadataDemand, onAdmitted?: () => void,
 ): ReturnType<typeof runGitCommand> {
+  const sidebar = options?.stackCheckoutSource === "sidebar";
+  const signal = options?.signal && demand?.signal ? AbortSignal.any([options.signal, demand.signal])
+    : options?.signal ?? demand?.signal;
   const launchOptions = {
     ...options,
+    metadataRead: {
+      signal, selected: () => (demand?.priority?.() ?? 0) >= PR_METADATA_PRIORITY.selected,
+      requeue: !sidebar,
+    },
+    onAdmitted,
     beforeSpawn: (executable: string, env: NodeJS.ProcessEnv) => {
       demand?.signal?.throwIfAborted();
       return options?.beforeSpawn?.(executable, env);
@@ -210,16 +236,20 @@ export function runPrMetadataGit(
       options?.checkDemand?.();
     },
   };
-  const schedule = (launch: () => ReturnType<typeof runGitCommand>) => runPrMetadataProcess(() => {
-    onAdmitted?.();
-    return launch();
-  }, demand);
+  const schedule = (launch: () => ReturnType<typeof runGitCommand>) =>
+    enqueueProcess(() => launch(), { ...demand, signal }, false, true);
   // runGitCommand reserves sidebar checkout capacity before taking a pool
   // slot. All commands check their readers after resolving the executable.
-  if (options?.stackCheckoutSource === "sidebar") {
-    return runGitCommand(cwd, args, { ...launchOptions, signal: options.signal ?? demand?.signal }, schedule);
+  if (sidebar) {
+    return await runGitCommand(cwd, args, { ...launchOptions, signal: options.signal ?? demand?.signal }, schedule);
   }
-  return schedule(() => runGitCommand(cwd, args, launchOptions));
+  for (;;) {
+    try {
+      return await schedule(() => runGitCommand(cwd, args, launchOptions));
+    } catch (error) {
+      if (error !== GIT_METADATA_CAPACITY_CHANGED) throw error;
+    }
+  }
 }
 
 /** A queued or running observation stays owned until its last reader leaves. */

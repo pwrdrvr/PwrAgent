@@ -122,11 +122,19 @@ describe("GitLaunchCircuitBreaker property & reference-model oracles", () => {
             // Core safety invariant: admitted count inside the active rolling window never exceeds maxLaunches.
             const liveWindow = admittedTimestamps.filter((ts) => ts > now - windowMs);
             expect(liveWindow.length).toBeLessThanOrEqual(maxLaunches);
+            // Metadata must wait for the launch whose expiry actually frees
+            // its slot. Selected reads can use the reserved capacity.
+            for (const selected of [false, true]) {
+              const limit = selected ? maxLaunches : Math.max(1, Math.floor(maxLaunches * 0.75));
+              const delay = modelOpenUntil > now ? modelOpenUntil - now
+                : liveWindow.length < limit ? 0 : liveWindow[liveWindow.length - limit]! + windowMs - now;
+              expect(breaker.metadataReadDelayMs(selected)).toBe(delay);
+            }
             expect(logs.length).toBe(expectedLogCount);
           }
         },
       ),
-      { numRuns: 60, seed: 20261206 },
+      { numRuns: Number(process.env.MBT_GIT_LAUNCH_RUNS ?? 60), seed: 20261206 },
     );
   });
 

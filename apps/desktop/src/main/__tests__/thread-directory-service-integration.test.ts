@@ -13,8 +13,9 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   createKimiAcpRegistry,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { registryModules } from "../app-server/backend-registry-wiring";
 import { traceUnbornWorkspace } from "./helpers/unborn-workspace-trace";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import * as gitExecutable from "../app-server/git-executable";

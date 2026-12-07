@@ -2762,6 +2762,48 @@ describe("app server ipc", () => {
     expect(listThreads).toHaveBeenCalledTimes(2);
   });
 
+  it.each([64, 128, 256])("bounds outstanding PR repository reads for %i startup rows", async (size) => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const origin = { host: "github.com", owner: "fixture", repo: "project" };
+    const rows = Array.from({ length: size }, (_, index) => {
+      const id = `inventory-budget-${index}`;
+      return {
+        id, source: "codex", title: id, titleSource: "explicit",
+        linkedDirectories: [{ id, kind: "local", label: "Checkout", path: id }],
+        prs: [githubPr({ number: index + 1, org: "fixture", repo: "project", state: "pending",
+          url: `https://github.com/fixture/project/pull/${index + 1}` })],
+      };
+    });
+    overlayStoreFixture.stable = getDesktopOverlayStore();
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    listThreads.mockResolvedValue(rows as never);
+    let outstanding = 0;
+    let peak = 0;
+    resolveGitHubRepoForDirectory.mockImplementation(async () => {
+      peak = Math.max(peak, ++outstanding);
+      entered.resolve();
+      await release.promise;
+      outstanding--;
+      return origin;
+    });
+    registerAppServerIpcHandlers();
+    const started = startAppServerOwnerNavigation();
+    try {
+      await entered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(peak).toBeLessThanOrEqual(32);
+    } finally {
+      release.resolve();
+      await started;
+    }
+    expect(resolveGitHubRepoForDirectory).toHaveBeenCalledTimes(size);
+    expect(peak).toBeLessThanOrEqual(32);
+    expect(rows.every(({ id }) => appServerService.readPrimaryGitRepository("codex", id) === "github.com/fixture/project")).toBe(true);
+  });
+
   it.each(["removed", "settled"] as const)("retires queued owner PR probes when their threads are %s", async (change) => {
     const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
     const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
@@ -16524,7 +16566,7 @@ describe("app server ipc", () => {
         key: "directory:/repo/app",
         path: "/repo/app",
       }),
-    ]);
+    ], { selected: true });
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith(
       expect.objectContaining({
         directoryKey: "directory:/repo/app",

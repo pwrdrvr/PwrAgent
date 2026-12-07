@@ -16,12 +16,12 @@ type QueuedRemoteHead = {
   env: NodeJS.ProcessEnv;
   preference: string | undefined;
   managedGit: string | undefined;
-  pending: SharedPrMetadataRead<string | undefined>;
+  pending: SharedPrMetadataRead<string | null | undefined>;
 };
 const queuedRemoteHeads = new Map<string, Set<QueuedRemoteHead>>();
 
 /** Share a fallback probe only until admission, before it can observe Git state. */
-export async function readGitRemoteHead(cwd: string, remote: string, demand?: PrMetadataDemand): Promise<string | undefined> {
+export async function readGitRemoteHead(cwd: string, remote: string, demand?: PrMetadataDemand): Promise<string | null | undefined> {
   demand?.signal?.throwIfAborted();
   const env = buildPwrAgentChildProcessEnv(process.env);
   const probe = async (currentDemand?: PrMetadataDemand, onAdmitted?: () => void) => {
@@ -29,9 +29,12 @@ export async function readGitRemoteHead(cwd: string, remote: string, demand?: Pr
       const { stdout } = await runPrMetadataGit(cwd, [
         "symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`,
       ], { purpose: "pr-discovery", env, maxBuffer: 64 * 1024, timeout: 2_000 }, currentDemand, onAdmitted);
-      return stdout.trim();
-    } catch {
+      return stdout.trim() || null;
+    } catch (error) {
       currentDemand?.signal?.throwIfAborted();
+      const result = error as { code?: number; stdout?: string; stderr?: string; killed?: boolean };
+      // Quiet symbolic-ref returns 1 for an absent or nonsymbolic ref.
+      if (result?.code === 1 && !result.killed && result.stdout === "" && result.stderr === "") return null;
       return undefined;
     }
   };

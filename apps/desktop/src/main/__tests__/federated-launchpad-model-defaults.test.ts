@@ -1,7 +1,6 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
 import { applyNavigationLaunchpadProviderSettingsPatch, type NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
 import {
   FederationRemoteBackendClient,
@@ -15,7 +14,7 @@ import { StateDb } from "../state/state-db";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createTestDesktopBackendRegistry as createDesktopBackendRegistry, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const stores = vi.hoisted(() => ({ owner: undefined as SqliteOverlayStore | undefined }));
