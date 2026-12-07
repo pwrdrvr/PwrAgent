@@ -35335,6 +35335,16 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   opacity: 1;
 }
 
+.transcript-message__memory-citation {
+  color: var(--text-secondary);
+  font-size: var(--control-text-size);
+  overflow-wrap: anywhere;
+}
+
+.transcript-message__memory-citation > summary {
+  cursor: pointer;
+}
+
 .transcript-message__role--hidden {
   position: absolute;
   width: 1px;
@@ -35506,6 +35516,13 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   height: 20px;
   border-color: transparent;
   background: transparent;
+}
+
+/* Your row ends where the next entry begins, so a ring drawn outside its
+   buttons would run 4px into that entry, under whatever it paints there.
+   The ring sits on the button's own edge instead. */
+.transcript-message__controls > .transcript-copy-button:focus-visible:not([data-focus-origin="pointer"]) {
+  outline-offset: -2px;
 }
 
 /* The time leads the row and shows with the buttons, on hover or focus (and
@@ -35767,12 +35784,22 @@ a.transcript-message__messaging-origin:focus-visible {
   background: var(--accent-soft);
 }
 
-.transcript-rewind-button.is-disabled,
-.transcript-rewind-button.is-disabled:hover {
-  border-color: var(--border-subtle);
-  color: var(--text-muted);
-  background: color-mix(in srgb, var(--bg-panel-elevated) 92%, transparent);
+/* Rewind waits while a turn runs. It keeps whatever frame its row gives it
+   (none in your row, where the buttons are ghosts) with a dimmed icon, and
+   the pointer still finds it, so its title can say why; the accent stays
+   Copy's, for a control that will act. */
+.transcript-rewind-button.is-disabled {
+  color: var(--text-subtle);
   cursor: default;
+}
+
+/* An open confirmation keeps its accent frame: a turn that starts while it
+   is open disables the button but leaves the dialog it belongs to. */
+.transcript-rewind-button.is-disabled:not([aria-expanded="true"]):hover,
+.transcript-rewind-button.is-disabled:not([aria-expanded="true"]):focus-visible {
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  background: transparent;
 }
 
 .transcript-message__text {
@@ -45839,6 +45866,18 @@ div.composer-error-row__toggle {
   z-index: -1;
   background: var(--bg-app);
   pointer-events: none;
+}
+
+/* At rest nothing scrolls under a header, so its surface keeps to its own
+   box. Reaching up, it painted over what the entry above hangs into the
+   gap: the foot of your row's Rewind and Copy, and their focus rings. The
+   4px reach above stays as the fallback where this query does not apply. */
+@container scroll-state(stuck: none) {
+  .transcript-list__items .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__header::before,
+  .transcript-list__items .transcript-activity[data-expanded="true"]:not(.transcript-activity--warning) > :is(.transcript-activity__header, .transcript-thread-tool__header)::before,
+  .transcript-list__items .transcript-activity__detail[data-expanded="true"] > .transcript-activity__detail-row::before {
+    top: 0;
+  }
 }
 
 /* A warning row's tint is translucent over the transcript, so an opaque

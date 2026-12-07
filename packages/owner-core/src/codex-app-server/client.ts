@@ -1,4 +1,5 @@
 import { codexAudioFilePart, codexTurnAudioMime } from "@pwragent/shared/codex-audio";
+import { ReplayConversationMessages } from "./replay-conversation-messages";
 import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
 import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
 import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
@@ -92,7 +93,7 @@ import {
   formatCommandLabel as formatSharedCommandLabel,
   formatExplorationSummary,
   formatSearchCommandActionLabel,
-  formatWebSearchLabel,
+  describeWebSearchAction,
   normalizeCommandText,
   unwrapAutomaticTokenMiserCommand,
 } from "@pwragent/shared/command-action-labels";
@@ -112,11 +113,16 @@ import {
   type HelperModelResolution,
 } from "@pwragent/shared/helper-models";
 import {
+  buildCodexHookPromptEntry,
+  codexFileImagePlaceholder,
+  codexItemTimes,
+  codexMemoryCitation,
   buildCodexImageGenerationDetail,
   buildCodexReasoningEntry,
   buildCodexSleepDetail,
   hasReasoningEntryText,
 } from "@pwragent/shared/codex-protocol-items";
+import { ActivityGroupLifecycle } from "@pwragent/shared/activity-lifecycle";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
 import type {
@@ -1871,10 +1877,11 @@ function tagProviderBlockedError(
   return error && block ? { ...error, block } : undefined;
 }
 
-type LiveAgentMessagePhase = {
+type LiveItemMetadata = {
   threadId: string;
   turnId?: string;
-  phase: AppServerTranscriptPhase;
+  phase?: AppServerTranscriptPhase;
+  startedAtMs?: number;
 };
 
 function decodeThreadGoal(value: unknown, threadId: string): ThreadGoalView {
@@ -1944,7 +1951,8 @@ function normalizeWindowsWorldWritableWarningNotification(
 function normalizeServerNotification(
   method: string,
   params: unknown,
-  liveMessagePhases: Map<string, LiveAgentMessagePhase>,
+  liveMessageMetadata: Map<string, LiveItemMetadata>,
+  liveToolStarts: Map<string, LiveItemMetadata>,
   holdAgentText: boolean,
   guardianDenialLimitMessage?: string,
 ): AppServerNotification {
@@ -1960,13 +1968,18 @@ function normalizeServerNotification(
     metadata.threadId
     && (method === "turn/completed" || method === "turn/failed" || method === "thread/closed")
   ) {
-    for (const [key, value] of liveMessagePhases) {
+    for (const [key, value] of liveMessageMetadata) {
       if (
         value.threadId === metadata.threadId
         && (method === "thread/closed" || value.turnId === metadata.turnId)
       ) {
-        liveMessagePhases.delete(key);
+        liveMessageMetadata.delete(key);
       }
+    }
+  }
+  if (method === "thread/closed" && metadata.threadId) {
+    for (const [key, value] of liveToolStarts) {
+      if (value.threadId === metadata.threadId) liveToolStarts.delete(key);
     }
   }
   // A revert from any client replaces the thread's history. Downstream
@@ -2021,23 +2034,29 @@ function normalizeServerNotification(
       ? normalizeLiveNotificationItem(method === "item/started" && holdAgentText && itemRecord.type === "agentMessage"
         ? withAnswerText(itemRecord, "") : itemRecord)
       : undefined;
-  // Codex deltas omit phase. Carry the item's phase so every live consumer
-  // applies the same interim-answer policy as thread/read replay.
-  const itemId = normalizedItem?.type === "agentMessage"
-    ? pickString(normalizedItem, ["id"])
+  // Some lifecycle envelopes date only their own edge. Deltas omit the
+  // message phase and start time. Keep those fields scoped to this item.
+  const itemId = normalizedItem ? pickString(normalizedItem, ["id"])
     : method === "item/agentMessage/delta" ? pickString(record, ["itemId"]) : undefined;
-  const phaseKey = metadata.threadId && itemId
+  const key = metadata.threadId && itemId
     ? JSON.stringify([metadata.threadId, metadata.turnId, itemId])
     : undefined;
-  const phase = normalizeAgentMessagePhase(
-    pickString(normalizedItem ?? record, ["phase"]),
-  ) ?? (phaseKey ? liveMessagePhases.get(phaseKey)?.phase : undefined);
-  if (phaseKey && metadata.threadId && phase) {
-    rememberBoundedMap(liveMessagePhases, phaseKey, {
-      threadId: metadata.threadId,
-      turnId: metadata.turnId,
-      phase,
-    }, 1_000);
+  // Tool completions can be redelivered or arrive after turn/completed.
+  // Keep their starts bounded separately from turn-scoped message phases.
+  const liveItemMetadata = normalizedItem && normalizedItem.type !== "agentMessage"
+    ? liveToolStarts
+    : liveMessageMetadata;
+  const previous = key ? liveItemMetadata.get(key) : undefined;
+  const phase = normalizeAgentMessagePhase(pickString(normalizedItem ?? record, ["phase"])) ?? previous?.phase;
+  const times = normalizedItem ? codexItemTimes(normalizedItem, record) : undefined;
+  const startedAtMs = times?.startedAtMs ?? previous?.startedAtMs;
+  if (key && metadata.threadId && (phase || startedAtMs !== undefined)
+    && (!previous || previous.phase !== phase || previous.startedAtMs !== startedAtMs)) {
+    rememberBoundedMap(liveItemMetadata, key, { threadId: metadata.threadId, turnId: metadata.turnId, phase, startedAtMs }, 1_000);
+  }
+  if (normalizedItem && times) {
+    Object.assign(normalizedItem, times);
+    if (startedAtMs !== undefined) normalizedItem.startedAtMs = startedAtMs;
   }
 
   const configWarningMetadata =
@@ -2060,6 +2079,7 @@ function normalizeServerNotification(
           : normalizedItem,
       } : {}),
       ...(method === "item/agentMessage/delta" && phase ? { phase } : {}),
+      ...(method === "item/agentMessage/delta" && startedAtMs !== undefined ? { startedAtMs } : {}),
       ...(metadata.threadId ? { threadId: metadata.threadId } : {}),
       ...(metadata.turnId ? { turnId: metadata.turnId } : {}),
       ...(metadata.requestId ? { requestId: metadata.requestId } : {}),
@@ -3325,6 +3345,9 @@ function extractStructuredMessageParts(value: unknown): AppServerThreadMessagePa
     return [imagePart];
   }
 
+  const placeholder = codexFileImagePlaceholder(record);
+  if (placeholder) return [placeholder];
+
   if (normalizedType === "mention") {
     const filePart = codexMentionFilePart(record);
     return filePart ? [filePart] : [];
@@ -3441,128 +3464,11 @@ export function buildMessageContent(item: Record<string, unknown>): {
   return { text };
 }
 
-function hasThreadMessageImages(
-  message: Pick<AppServerThreadMessageEntry, "parts">
-): boolean {
-  return threadMessageImageUrls(message).length > 0;
-}
-
-function threadMessageImageUrls(
-  message: Pick<AppServerThreadMessageEntry, "parts">
-): string[] {
-  return (
-    message.parts
-      ?.filter((part): part is Extract<AppServerThreadMessagePart, { type: "image" }> =>
-        part.type === "image"
-      )
-      .map((part) => part.url) ?? []
-  );
-}
-
-function imageUrlsMatch(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((url, index) => url === right[index]);
-}
-
-function imageUrlsAreRawEventMirror(left: string[], right: string[]): boolean {
-  if (left.length === 0 || left.length !== right.length) {
-    return false;
-  }
-
-  const leftDataUrls = left.every((url) => url.startsWith("data:image/"));
-  const rightDataUrls = right.every((url) => url.startsWith("data:image/"));
-  const leftFileUrls = left.every((url) => url.startsWith("file://"));
-  const rightFileUrls = right.every((url) => url.startsWith("file://"));
-
-  return (leftDataUrls && rightFileUrls) || (leftFileUrls && rightDataUrls);
-}
-
-function messageTimestampsAreWithin(
-  left: AppServerThreadReplay["messages"][number],
-  right: AppServerThreadReplay["messages"][number],
-  windowMs: number
-): boolean {
-  if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-    return false;
-  }
-
-  return Math.abs(left.createdAt - right.createdAt) <= windowMs;
-}
-
-function messagesAreNearDuplicateImagePrompts(
-  left: AppServerThreadReplay["messages"][number],
-  right: AppServerThreadReplay["messages"][number]
-): boolean {
-  if (left.role !== right.role || left.text !== right.text) {
-    return false;
-  }
-
-  const leftImageUrls = threadMessageImageUrls(left);
-  const rightImageUrls = threadMessageImageUrls(right);
-  const leftHasImages = leftImageUrls.length > 0;
-  const rightHasImages = rightImageUrls.length > 0;
-
-  if (!leftHasImages && !rightHasImages) {
-    if (left.role !== "assistant") {
-      return false;
-    }
-
-    if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-      return true;
-    }
-
-    return messageTimestampsAreWithin(left, right, 1_000);
-  }
-
-  if (leftHasImages && rightHasImages) {
-    if (imageUrlsMatch(leftImageUrls, rightImageUrls)) {
-      return (
-        typeof left.createdAt !== "number" ||
-        typeof right.createdAt !== "number" ||
-        messageTimestampsAreWithin(left, right, 1_000)
-      );
-    }
-
-    return (
-      imageUrlsAreRawEventMirror(leftImageUrls, rightImageUrls) &&
-      messageTimestampsAreWithin(left, right, 100)
-    );
-  }
-
-  if (typeof left.createdAt !== "number" || typeof right.createdAt !== "number") {
-    return true;
-  }
-
-  return messageTimestampsAreWithin(left, right, 1_000);
-}
-
-function appendConversationMessage(
-  output: AppServerThreadReplay["messages"],
-  indicesByText: Map<string, number[]>,
-  message: AppServerThreadReplay["messages"][number],
-): void {
-  const indices = indicesByText.get(message.text);
-  const existingIndex = indices?.find((index) =>
-    messagesAreNearDuplicateImagePrompts(output[index], message)
-  );
-  if (existingIndex === undefined) {
-    if (indices) indices.push(output.length);
-    else indicesByText.set(message.text, [output.length]);
-    output.push(message);
-    return;
-  }
-
-  const existing = output[existingIndex];
-  if (existing && !hasThreadMessageImages(existing) && hasThreadMessageImages(message)) {
-    output[existingIndex] = message;
-  }
-}
-
 function extractConversationMessages(value: unknown): AppServerThreadReplay["messages"] {
-  const output: AppServerThreadReplay["messages"] = [];
+  const output = new ReplayConversationMessages();
   const displayedAnswers = new Map<string, Record<string, unknown>>();
   const suppressedAssistantTexts = collectReviewSuppressionTexts(value, displayedAnswers);
   const emittedAnswers = new Set<string>();
-  const indicesByText = new Map<string, number[]>();
   const nativeReviewTurnIds = collectNativeReviewTurnIds(value);
   const timestampKeys = [
     "createdAt",
@@ -3592,7 +3498,8 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
     const answer = role === "assistant" && messageId ? displayedAnswers.get(messageId) : undefined;
     if (answer && messageId && (raw.moderation == null || emittedAnswers.has(messageId))) return;
     const record = answer ?? presentCodexAgentMessage(raw);
-    const recordCreatedAt = normalizeEpochTimestamp(
+    const times = codexItemTimes(record);
+    const recordCreatedAt = times.startedAtMs ?? times.completedAtMs ?? normalizeEpochTimestamp(
       pickNumber(record, timestampKeys)
     );
     const createdAt = recordCreatedAt ?? inheritedCreatedAt;
@@ -3611,26 +3518,31 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
         return candidate && normalizeReviewEventItem(candidate) !== undefined;
       })
       || (recordRootTurnId !== undefined && nativeReviewTurnIds.has(recordRootTurnId));
+    const citation = role === "assistant" ? codexMemoryCitation(record.memoryCitation) : {};
     const content = role ? buildMessageContent(record) : undefined;
     if (
       role && content &&
-      (content.text || content.parts?.length) &&
+      (content.text || content.parts?.length || citation.memoryCitation) &&
       ((answer && readAnswerDisplay(raw.moderation))
         || !shouldSuppressConversationMessage(record, suppressedAssistantTexts, isReviewTurn))
     ) {
       const message: AppServerThreadMessage = {
-        id: messageId ?? `message-${output.length + 1}`,
+        id: messageId ?? `message-${output.messages.length + 1}`,
         role,
         text: content.text,
+        ...times,
+        ...citation,
         ...(role === "assistant" ? asyncQuestionMetadata(record) : {}),
         ...(content.parts ? { parts: content.parts } : {}),
         createdAt,
       };
       if (answer) {
         emittedAnswers.add(message.id);
-        output.push(message);
+        output.messages.push(message);
       } else {
-        appendConversationMessage(output, indicesByText, message);
+        const protocolItem = typeof record.id === "string" && record.id.length > 0
+          && (record.type === "agentMessage" || record.type === "userMessage");
+        output.append(message, protocolItem);
       }
     }
 
@@ -3656,7 +3568,7 @@ function extractConversationMessages(value: unknown): AppServerThreadReplay["mes
   };
 
   visit(value);
-  return output;
+  return output.messages;
 }
 
 function asyncQuestionMetadata(record: Record<string, unknown>): Pick<
@@ -4114,15 +4026,12 @@ function reviewDisplayText(item: Record<string, unknown>): string | undefined {
 function pushActivityDetail(
   details: AppServerThreadActivityDetail[],
   detailsByKey: Map<string, AppServerThreadActivityDetail>,
-  detail: AppServerThreadActivityDetail
+  detail: AppServerThreadActivityDetail,
+  hasWebAction: boolean,
 ): void {
-  const key = JSON.stringify(
-    detail.mcpAppResourceUri ? ["mcpApp", detail.id] : detail.images?.length
-      ? ["image", detail.id]
-      : detail.browserUse
-        ? ["browserUse", detail.id]
-        : ["label", detail.label],
-  );
+  const keepItemId = hasWebAction || detail.startedAtMs !== undefined || detail.completedAtMs !== undefined
+    || Boolean(detail.images?.length || detail.browserUse || detail.mcpAppResourceUri);
+  const key = JSON.stringify(keepItemId ? ["item", detail.id] : ["label", detail.label]);
   const existing = detailsByKey.get(key);
   if (existing) {
     if (!existing.status || existing.status === "completed") {
@@ -4875,10 +4784,10 @@ function readActivityElapsedMs(item: Record<string, unknown>): number | undefine
     return direct;
   }
 
-  const startedAt = normalizeEpochTimestamp(
+  const startedAt = pickFiniteNumber(item, ["startedAtMs"]) ?? normalizeEpochTimestamp(
     pickNumber(item, ["startedAt", "started_at"])
   );
-  const completedAt = normalizeEpochTimestamp(
+  const completedAt = pickFiniteNumber(item, ["completedAtMs"]) ?? normalizeEpochTimestamp(
     pickNumber(item, ["completedAt", "completed_at"])
   );
   return typeof startedAt === "number" &&
@@ -5054,6 +4963,7 @@ function summarizeContextCompactionActivity(
     type: "activity",
     id,
     summary,
+    ...codexItemTimes(item),
     ...(entryCreatedAt !== undefined ? { createdAt: entryCreatedAt } : {}),
     status,
     ...(status === "failed" ? { tone: "warning" as const } : {}),
@@ -5587,6 +5497,7 @@ function summarizeActivityItems(
   const readPaths = new Set<string>();
   let searches = 0;
   let listings = 0;
+  let openedPages = 0;
   let commandsRun = 0;
   let changedFiles = 0;
   let changedFileAdditions = 0;
@@ -5596,17 +5507,21 @@ function summarizeActivityItems(
   let spawnedAgents = 0;
   let waitedAgents = 0;
   let failedCollabCalls = 0;
-  let status: AppServerThreadActivityStatus | undefined;
+  const lifecycle = new ActivityGroupLifecycle();
 
   for (const item of items) {
+    const times = codexItemTimes(item);
+    const hasWebAction = item.type === "webSearch" && Boolean(asRecord(item.action));
+    const pushDetail = (detail: AppServerThreadActivityDetail): void => {
+      Object.assign(detail, times);
+      pushActivityDetail(details, detailsByKey, detail, hasWebAction);
+    };
     // Path-based worker reports. The renderer's live transcript builds the
     // same row from the same shared builder, so the two merge by id.
     const subAgentActivity = readSubAgentActivity(item);
     if (subAgentActivity) {
-      status ??= "completed";
-      pushActivityDetail(
-        details,
-        detailsByKey,
+      lifecycle.include("completed", times);
+      pushDetail(
         buildSubAgentActivityDetail(subAgentActivity),
       );
       continue;
@@ -5614,15 +5529,23 @@ function summarizeActivityItems(
 
     const itemId =
       pickString(item, ["id", "itemId", "item_id"]) ?? `activity-${details.length + 1}`;
-    const itemStatus = normalizeActivityStatus(pickString(item, ["status"]));
-    if (itemStatus === "failed") {
-      status = "failed";
-    } else if (!status) {
-      status = itemStatus;
-    }
-
     const itemType = pickString(item, ["type"]);
     const normalizedItemType = normalizeItemType(itemType);
+    if (normalizedItemType === "imagegeneration" || normalizedItemType === "sleep") {
+      const detail = normalizedItemType === "sleep"
+        ? buildCodexSleepDetail(item)
+        : buildCodexImageGenerationDetail(item, { toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString() });
+      toolCalls += 1;
+      lifecycle.include(detail.status, times);
+      pushDetail(detail);
+      continue;
+    }
+    const itemStatus = normalizeActivityStatus(pickString(item, ["status"]))
+      ?? (item.type === "webSearch" && times.completedAtMs !== undefined ? "completed"
+        : item.type === "webSearch" && times.startedAtMs !== undefined && turn?.status === "in_progress" ? "in_progress"
+        : undefined);
+    lifecycle.include(itemStatus, times);
+
     const elapsedMs = readActivityElapsedMs(item);
     if (normalizedItemType === "commandexecution") {
       const rawCommand = pickString(item, ["command"]);
@@ -5640,7 +5563,7 @@ function summarizeActivityItems(
 
       if (actions.length === 0) {
         commandsRun += 1;
-        pushActivityDetail(details, detailsByKey, {
+        pushDetail({
           id: itemId,
           kind: "command",
           label: appendElapsedLabel(formatCommandLabel(command), elapsedMs),
@@ -5659,7 +5582,7 @@ function summarizeActivityItems(
 
         if (actionType === "read" && actionPath) {
           readPaths.add(actionPath);
-          pushActivityDetail(details, detailsByKey, {
+          pushDetail({
             id: detailId,
             kind: "read",
             label: appendElapsedLabel(
@@ -5674,7 +5597,7 @@ function summarizeActivityItems(
 
         if (actionType === "search") {
           searches += 1;
-          pushActivityDetail(details, detailsByKey, {
+          pushDetail({
             id: detailId,
             kind: "read",
             label: appendElapsedLabel(
@@ -5695,7 +5618,7 @@ function summarizeActivityItems(
           const label = actionPath
             ? `Listed ${path.basename(actionPath) || actionPath}`
             : "Listed files";
-          pushActivityDetail(details, detailsByKey, {
+          pushDetail({
             id: detailId,
             kind: "read",
             label: appendElapsedLabel(label, elapsedMs),
@@ -5707,7 +5630,7 @@ function summarizeActivityItems(
 
         commandsRun += 1;
         const label = fallbackName?.trim() || formatCommandLabel(command);
-        pushActivityDetail(details, detailsByKey, {
+        pushDetail({
           id: detailId,
           kind: "command",
           label: appendElapsedLabel(label, elapsedMs),
@@ -5748,7 +5671,7 @@ function summarizeActivityItems(
         changedFiles += 1;
         changedFileAdditions += diffSummary?.additions ?? 0;
         changedFileRemovals += diffSummary?.removals ?? 0;
-        pushActivityDetail(details, detailsByKey, {
+        pushDetail({
           id: `${itemId}-${index + 1}`,
           kind: "write",
           label: `${changeType[0]?.toUpperCase() ?? "U"}${changeType.slice(1)} ${
@@ -5786,7 +5709,7 @@ function summarizeActivityItems(
       const commandDetail = functionName === "exec_command"
         ? buildCommandDetail({ item, command, elapsedMs })
         : undefined;
-      pushActivityDetail(details, detailsByKey, {
+      pushDetail({
         id: itemId,
         kind: "command",
         label: appendElapsedLabel(
@@ -5820,31 +5743,13 @@ function summarizeActivityItems(
         receiverThreadIds,
         tool,
       });
-      pushActivityDetail(details, detailsByKey, {
+      pushDetail({
         id: itemId,
         kind: "command",
         label: appendElapsedLabel(label, elapsedMs),
         command: commandDetail,
         status: itemStatus
       });
-      continue;
-    }
-
-    if (normalizedItemType === "imagegeneration") {
-      toolCalls += 1;
-      pushActivityDetail(
-        details,
-        detailsByKey,
-        buildCodexImageGenerationDetail(item, {
-          toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString(),
-        }),
-      );
-      continue;
-    }
-
-    if (normalizedItemType === "sleep") {
-      toolCalls += 1;
-      pushActivityDetail(details, detailsByKey, buildCodexSleepDetail(item));
       continue;
     }
 
@@ -5869,10 +5774,16 @@ function summarizeActivityItems(
               toolName,
             )
           : undefined;
+      const args = parseToolArguments(item);
+      const query = pickString(item, ["query"]) ?? pickString(args ?? {}, ["query", "q"]);
+      const webAction = normalizedItemType === "websearch"
+        ? describeWebSearchAction(item.action, query, itemStatus === "in_progress")
+        : undefined;
       // A web search explores, as its live row does: it counts as a search,
       // not a tool, so the header reads the same after the turn is read back.
-      if (normalizedItemType === "websearch") {
-        searches += 1;
+      if (webAction) {
+        if (webAction.pageOpen) openedPages += 1;
+        else searches += 1;
       } else if (!browserUse) {
         if (isCodexBrowserBatchAuxiliaryTool(mcpIdentifier)) {
           browserAuxiliaryToolCalls += 1;
@@ -5880,10 +5791,7 @@ function summarizeActivityItems(
           toolCalls += 1;
         }
       }
-      const args = parseToolArguments(item);
-      const query =
-        pickString(item, ["query"]) ??
-        pickString(args ?? {}, ["query", "q"]);
+      const subject = webAction?.subject ?? query;
       const explicitTitle = pickString(args ?? {}, ["title"]);
       const mcpCommandDetail =
         normalizedItemType === "mcptoolcall" && toolName
@@ -5905,8 +5813,8 @@ function summarizeActivityItems(
             ? [{ type: "image" as const, url: pathToFileURL(item.path).toString(), sourceUrl: pathToFileURL(item.path).toString(), alt: path.basename(item.path) }]
           : [];
       const label =
-        normalizedItemType === "websearch"
-        ? formatWebSearchLabel(itemStatus === "in_progress")
+        webAction
+        ? webAction.label
         : browserUse
           ? formatCodexBrowserUseDetailLabel(browserUse, explicitTitle)
         : (normalizedItemType === "mcptoolcall" || normalizedItemType === "dynamictoolcall")
@@ -5918,12 +5826,12 @@ function summarizeActivityItems(
               toolName,
             )}`
           : toolName ?? "Used tool";
-      pushActivityDetail(details, detailsByKey, {
+      pushDetail({
         id: itemId,
         kind: normalizedItemType === "websearch" ? "read" : "command",
         label: [
           appendElapsedLabel(label, elapsedMs),
-          query ? `: ${query}` : "",
+          subject ? `: ${subject}` : "",
         ].join(""),
         ...(images.length > 0 ? { images } : {}),
         ...(mcpCommandDetail || dynamicCommandDetail
@@ -5941,6 +5849,7 @@ function summarizeActivityItems(
     files: readPaths.size,
     searches,
     lists: listings,
+    items: openedPages,
   });
   if (exploration) {
     summaryParts.push(exploration);
@@ -5998,7 +5907,7 @@ function summarizeActivityItems(
         ? formatActivitySummary(summaryParts)
         : `Recorded ${details.length} activity item${details.length === 1 ? "" : "s"}`,
     createdAt,
-    status,
+    ...lifecycle.summary(),
     details,
     ...(turn ? { turn } : {})
   };
@@ -6216,7 +6125,8 @@ function extractTokenUsageEntries(
       return inheritedPricingContext;
     }
 
-    const recordCreatedAt = normalizeEpochTimestamp(
+    const times = codexItemTimes(record);
+    const recordCreatedAt = times.startedAtMs ?? times.completedAtMs ?? normalizeEpochTimestamp(
       pickNumber(record, ["createdAt", "created_at", "timestamp", "time"])
     );
     const createdAt = recordCreatedAt ?? inheritedCreatedAt;
@@ -6286,7 +6196,8 @@ function sortEntriesByCreatedAt(entries: AppServerThreadEntry[]): AppServerThrea
 }
 
 function timestampFromRecord(record: Record<string, unknown>): number | undefined {
-  return normalizeEpochTimestamp(
+  const times = codexItemTimes(record);
+  return times.startedAtMs ?? times.completedAtMs ?? normalizeEpochTimestamp(
     pickNumber(record, ["createdAt", "created_at", "timestamp", "time"])
   );
 }
@@ -6386,7 +6297,8 @@ function extractThreadEntries(
           continue;
         }
         const content = buildMessageContent(item);
-        if (!content.text && !content.parts?.length) {
+        const citation = role === "assistant" ? codexMemoryCitation(item.memoryCitation) : {};
+        if (!content.text && !content.parts?.length && !citation.memoryCitation) {
           continue;
         }
         flushActivityItems();
@@ -6406,12 +6318,21 @@ function extractThreadEntries(
             `message-${entries.length + 1}`,
           role,
           text: content.text,
+          ...codexItemTimes(item),
+          ...citation,
           ...(role === "assistant" ? asyncQuestionMetadata(item) : {}),
           ...(content.parts ? { parts: content.parts } : {}),
           createdAt: messageCreatedAt,
           ...(turnMetadata ? { turn: turnMetadata } : {}),
           ...(phase ? { phase } : {})
         });
+        continue;
+      }
+
+      const hook = buildCodexHookPromptEntry(item, turnMetadata);
+      if (hook) {
+        flushActivityItems();
+        pushEntry(hook);
         continue;
       }
 
@@ -6431,7 +6352,7 @@ function extractThreadEntries(
       const planEntry = extractPlanEntryFromItem(item, itemCreatedAt, turnMetadata);
       if (planEntry) {
         flushActivityItems();
-        pushEntry(planEntry);
+        pushEntry({ ...planEntry, ...codexItemTimes(item) });
         continue;
       }
 
@@ -6451,14 +6372,11 @@ function extractThreadEntries(
                 })
               )
             : undefined;
-        pushEntry(
-          assistantReviewText
-            ? {
-                ...reviewEntry,
-                review: assistantReviewText,
-              }
-            : reviewEntry
-        );
+        pushEntry({
+          ...reviewEntry,
+          ...codexItemTimes(item),
+          ...(assistantReviewText ? { review: assistantReviewText } : {}),
+        });
         continue;
       }
 
@@ -8792,7 +8710,8 @@ async function listCodexThreadItems(params: {
         }
         if (item.id !== params.itemId) continue;
       }
-      items.push(item as CodexThreadItem);
+      const hydrated = item === record ? item : { ...item, ...codexItemTimes(item, record ?? undefined) };
+      items.push(hydrated as CodexThreadItem);
     }
     const nextCursor = page.nextCursor ?? undefined;
     if (!nextCursor || seenCursors.has(nextCursor)) {
@@ -9305,7 +9224,8 @@ export class CodexAppServerClient {
 
   /** Unknown notification methods already warned about on this connection. */
   private readonly reportedUnknownNotificationMethods = new Set<string>();
-  private readonly liveMessagePhases = new Map<string, LiveAgentMessagePhase>();
+  private readonly liveMessageMetadata = new Map<string, LiveItemMetadata>();
+  private readonly liveToolStarts = new Map<string, LiveItemMetadata>();
   private readonly liveReviewCopies = new Map<string, Map<string, {
     answers: Map<string, Record<string, unknown>>;
     exits: Map<string, Record<string, unknown>>;
@@ -9509,7 +9429,8 @@ export class CodexAppServerClient {
       const normalized = goalEvent ?? modelRouting ?? normalizeServerNotification(
         method,
         review?.params ?? params,
-        this.liveMessagePhases,
+        this.liveMessageMetadata,
+        this.liveToolStarts,
         this.holdProvisionalAgentText,
         this.takeGuardianDenialLimitMessage(method, params),
       );
@@ -10469,7 +10390,7 @@ export class CodexAppServerClient {
     return {
       params: turn ? { ...record, turn: snapshot } : record,
       exits: pending.map((entry, index) => normalizeServerNotification("item/completed",
-        { ...entry, item: items[index] }, this.liveMessagePhases, true)),
+        { ...entry, item: items[index] }, this.liveMessageMetadata, this.liveToolStarts, true)),
     };
   }
 
@@ -10486,7 +10407,8 @@ export class CodexAppServerClient {
     this.silentWatchdog = INITIAL_CODEX_SILENT_WATCHDOG_STATE;
     this.guardianDenialLimitsByThread.clear();
     this.liveUsageSnapshots.clear();
-    this.liveMessagePhases.clear();
+    this.liveMessageMetadata.clear();
+    this.liveToolStarts.clear();
     this.liveReviewCopies.clear();
     this.initializationPromise = null;
     this.initializeResult = null;
@@ -12599,7 +12521,7 @@ export class CodexAppServerClient {
       ) as CodexThreadItemsReadResponse;
       const entry = Array.isArray(response?.data) && response.data.length === 1 ? response.data[0] : undefined;
       if (entry?.turnId === params.turnId && entry.item?.id === params.itemId && entry.item.type === "commandExecution") {
-        items = [entry.item];
+        items = [{ ...entry.item, ...codexItemTimes(entry.item, entry) }];
       }
     } catch (error) {
       if (!isMethodUnavailableError(error, "thread/items/read")) throw error;
@@ -12644,7 +12566,7 @@ export class CodexAppServerClient {
           // Envelopes arrive in canonical stored order, not request order.
           // The viewer retains the original row's timestamps and turn status.
           const replay = extractThreadReplayFromReadResult({ thread: { id: params.threadId,
-            turns: [{ id: params.turnId, items: response.data.map((entry) => entry.item) }],
+            turns: [{ id: params.turnId, items: response.data.map((entry) => ({ ...entry.item, ...codexItemTimes(entry.item, entry) })) }],
           } }, { threadId: params.threadId });
           const entry = replay.entries.find((candidate) => candidate.type === "activity" && candidate.id === params.entryId);
           if (entry?.type === "activity") return entry;

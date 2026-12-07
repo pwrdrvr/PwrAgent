@@ -1927,13 +1927,18 @@ describe("CodexAppServerClient", () => {
     const item = {
       type: "agentMessage", id: "answer", text: body, phase: "final_answer",
       parts: [{ type: "text", text: body }], delivery: "async", questions: [{ title: body, options: null }],
+      startedAtMs: 100, completedAtMs: 200,
+      memoryCitation: { entries: [{ path: "MEMORY.md", lineStart: 1, lineEnd: 1, note: body }], threadIds: [] },
       moderation: { moderated: true, display },
     };
     const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items: [item] }] } });
     expect(JSON.stringify(replay)).not.toContain(body);
     expect(replay.lastAssistantMessage).toMatch(expected);
     expect(replay.messages[0].text).toBe(replay.lastAssistantMessage);
-    expect(replay.entries[0]).toMatchObject({ id: "answer", text: replay.lastAssistantMessage });
+    for (const answer of [replay.messages[0], replay.entries[0]]) {
+      expect(answer).toMatchObject({ id: "answer", text: replay.lastAssistantMessage, startedAtMs: 100, completedAtMs: 200 });
+      expect(answer).not.toHaveProperty("memoryCitation");
+    }
     const projected = projectFederationThreadRead({ backend: "codex", threadId: "t", fetchedAt: 1, replay });
     expect(JSON.stringify(projected)).not.toContain(body);
     expect(materializeFederationThreadRead(projected).replay).toEqual(replay);
@@ -2236,13 +2241,13 @@ describe("CodexAppServerClient", () => {
       const transport = MockTransport.instances.at(-1)!;
       const ids = { threadId: "phase-thread", turnId: "phase-turn" };
       transport.emitInbound({ method: "item/started", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
+        ...ids, startedAtMs: 1234, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "" },
       } });
       transport.emitInbound({ method: "item/agentMessage/delta", params: {
         ...ids, itemId: "partial", delta: "Initial result.",
       } });
       transport.emitInbound({ method: "item/completed", params: {
-        ...ids, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
+        ...ids, completedAtMs: 1280, item: { id: "partial", type: "agentMessage", phase: "partial_answer", text: "Initial result." },
       } });
       transport.emitInbound({ method: "item/started", params: {
         ...ids, item: { id: "final", type: "agentMessage", phase: "final_answer", text: "" },
@@ -2259,12 +2264,48 @@ describe("CodexAppServerClient", () => {
       } });
       await vi.waitFor(() => expect(notifications).toHaveLength(7));
       expect(notifications[0]).toMatchObject({ params: { item: { phase: "partial" } } });
-      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial" } } });
+      expect(notifications[1]).toMatchObject({ params: { startedAtMs: 1234 } });
+      expect(notifications[2]).toMatchObject({ params: { item: { phase: "partial", startedAtMs: 1234, completedAtMs: 1280 } } });
+      expect(notifications[6]?.params).not.toHaveProperty("startedAtMs");
       expect(notifications.filter((event) => event.method === "item/agentMessage/delta")
         .map((event) => (event.params as { phase?: string }).phase))
         .toEqual(["partial", "final", undefined]);
     } finally {
       MockTransport.serverVersion = "1.0.0";
+      await client.close();
+    }
+  });
+
+  it("retains each tool start across redelivery and completion after turn end", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const notifications: AppServerNotification[] = [];
+    client.onNotification((event) => { notifications.push(event); });
+    try {
+      await client.readRateLimits();
+      const transport = MockTransport.instances.at(-1)!;
+      const ids = { threadId: "thread", turnId: "turn" };
+      const search = { id: "s", type: "webSearch", query: "codex" };
+      const command = { id: "c", type: "commandExecution", command: "pwd" };
+      const started = new Map([[search.id, 0], [command.id, 10]]);
+      for (const item of [search, command]) {
+        transport.emitInbound({ method: "item/started", params: { ...ids, item, startedAtMs: started.get(item.id) } });
+      }
+      const complete = (item: typeof search | typeof command, completedAtMs: number) => {
+        transport.emitInbound({ method: "item/completed", params: { ...ids, item, completedAtMs } });
+      };
+      complete(search, 20);
+      complete(search, 20);
+      transport.emitInbound({ method: "turn/completed", params: {
+        ...ids, turn: { id: ids.turnId, status: "completed", items: [] },
+      } });
+      complete(command, 30);
+      await vi.waitFor(() => expect(notifications).toHaveLength(6));
+      const completions = notifications.filter((event) => event.method === "item/completed");
+      expect(completions).toMatchObject(
+        [search, search, command].map((item) => ({ params: { item: { id: item.id, startedAtMs: started.get(item.id) } } })),
+      );
+    } finally {
       await client.close();
     }
   });
@@ -7828,11 +7869,13 @@ describe("CodexAppServerClient", () => {
     const items = ids.map((id) => ({ id, type: "commandExecution", command: id,
       aggregatedOutput: `${id} output`, status: "completed", exitCode: 0,
     }));
-    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items }] } }, { threadId });
-    const first = expected.entries.find((entry) => entry.type === "activity")!;
-    MockTransport.threadItemsReadResult = { data: items.map((item, index) => ({
+    const data = items.map((item, index) => ({
       turnId, item, startedAtMs: 1000 + index, completedAtMs: 2000 + index,
-    })) };
+    }));
+    const inline = data.map(({ item, startedAtMs, completedAtMs }) => ({ ...item, startedAtMs, completedAtMs }));
+    const expected = extractThreadReplayFromReadResult({ thread: { id: threadId, turns: [{ id: turnId, items: inline }] } }, { threadId });
+    const first = expected.entries.find((entry) => entry.type === "activity")!;
+    MockTransport.threadItemsReadResult = { data };
     const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
     try {
       const entry = await client.readThreadActivity({ threadId, turnId, entryId: first.id, itemIds: requestedIds });
@@ -8423,6 +8466,122 @@ describe("CodexAppServerClient", () => {
     expect(replay.lastUserMessage).toBe("Describe this image");
 
     await client.close();
+  });
+
+  it("keeps repeated page opens distinct in old untimed history and shows the active search", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const open = { type: "webSearch", query: "", action: { type: "openPage", url: "https://example.org" } };
+    const items = [{ ...open, id: "one" }, { ...open, id: "two" }, {
+      type: "webSearch", id: "active", query: "legacy query", action: null, startedAtMs: 123,
+    }];
+    const live = items.flatMap((item) => buildLiveToolDetails(item, undefined, item.id === "active" ? "item/started" : "item/completed"));
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", status: "inProgress", items }] } });
+    const activity = replay.entries[0];
+    const rows = (details: typeof live) => details.map(({ id, label }) => ({ id, label }));
+    expect(activity?.type === "activity" && rows(activity.details)).toEqual(rows(live));
+    expect(live.at(-1)?.label).toBe("Searching Web: legacy query");
+  });
+
+  it("preserves separate protocol messages for repeated image prompts and cited replies", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const items = ["first", "second"].flatMap((id) => [
+      { id: `image-${id}`, type: "userMessage", content: [{ type: "image", fileId: "one-file" }] },
+      { id: `reply-${id}`, type: "agentMessage", text: "Done", memoryCitation: { entries: [], threadIds: [id] } },
+    ]);
+    const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "turn", items }] } });
+    expect(replay.messages.map((message) => message.id)).toEqual(items.map((item) => item.id));
+    expect(replay.messages.filter((message) => message.role === "assistant")
+      .map((message) => message.memoryCitation?.threadIds)).toEqual([["first"], ["second"]]);
+  });
+
+  it("does not revisit previous protocol messages when checking for legacy mirrors", async () => {
+    const { ReplayConversationMessages } = await import("@pwragent/owner-core/codex-app-server/replay-conversation-messages");
+    const replay = new ReplayConversationMessages();
+    let textReads = 0;
+    for (let i = 0; i < 32; i++) {
+      replay.append({ id: String(i), role: "assistant", get text() { textReads++; return "Done"; } }, true);
+    }
+    expect(replay.messages).toHaveLength(32);
+    expect(textReads).toBeLessThanOrEqual(32);
+  });
+
+  it("projects the lifecycle of all tools in a replay group independently of item order", async () => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const search = { type: "webSearch", id: "s", query: "codex", startedAtMs: 0, completedAtMs: 30 };
+    const command = { type: "commandExecution", id: "c", command: "pwd", startedAtMs: 10 };
+    for (const commandEnd of [undefined, 20, 40]) {
+      const cmd = { ...command, completedAtMs: commandEnd, status: commandEnd === undefined ? "inProgress" : "completed" };
+      for (const items of [[search, cmd], [cmd, search]]) {
+        const replay = extractThreadReplayFromReadResult({ thread: { turns: [{ id: "t", status: "inProgress", items }] } });
+        const group = replay.entries[0];
+        expect.soft(group?.type === "activity" && [group.status, group.startedAtMs, group.completedAtMs]).toEqual([
+          commandEnd === undefined ? "in_progress" : "completed", 0,
+          commandEnd === undefined ? undefined : Math.max(search.completedAtMs, commandEnd),
+        ]);
+      }
+    }
+  });
+
+  it.each(["inline", "hydrated"])("preserves 0.174 transcript items in %s history", async (source) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "transcript-0174";
+    const turnId = "revision-turn";
+    const memoryCitation = {
+      entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 5, note: "Prior decision" }],
+      threadIds: ["earlier-thread"],
+    };
+    const items = [
+      { type: "userMessage", id: "image", content: [{ type: "image", fileId: "file-A" }] },
+      { type: "agentMessage", id: "draft", text: "First draft" },
+      { type: "hookPrompt", id: "hook", fragments: [
+        { text: "Revise the draft", hookRunId: "run-1" },
+        { text: "Include sources", hookRunId: "run-2" },
+      ] },
+      { type: "webSearch", id: "search", query: "third", action: { type: "search", queries: ["first", "second"], query: "first" } },
+      { type: "webSearch", id: "open", query: "", action: { type: "openPage", url: "https://example.org" } },
+      { type: "webSearch", id: "find", query: "", action: { type: "findInPage", url: "https://example.org", pattern: "needle" } },
+      { type: "agentMessage", id: "revision", text: "Revised answer", memoryCitation },
+    ];
+    const times = (index: number) => ({ startedAtMs: 1000 + index * 10, completedAtMs: 1004 + index * 10 });
+    const turn = { id: turnId, status: "completed", startedAt: 1, completedAt: 2 };
+    if (source === "inline") {
+      MockTransport.readThreadResultByThreadId.set(threadId, {
+        thread: { turns: [{ ...turn, items: items.map((item, i) => ({ ...item, ...times(i) })) }] },
+      });
+    } else {
+      MockTransport.readThreadResultByThreadId.set(threadId, { thread: { turns: [] } });
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, {
+        data: [{ ...turn, itemsView: "notLoaded", items: [] }], nextCursor: null,
+      });
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
+        data: items.map((item, i) => ({ turnId, item, ...times(i) })), nextCursor: null,
+      });
+    }
+    const client = new CodexAppServerClient();
+    try {
+      const replay = await client.readThread({ threadId });
+      expect.soft(replay.messages.map(({ id }) => id)).toEqual(["image", "draft", "revision"]);
+      expect.soft(replay.messages[0]?.parts).toMatchObject([{ type: "image", unavailableReason: expect.stringContaining("file-A") }]);
+      expect.soft(replay.messages.at(-1)).toMatchObject({ createdAt: 1060, memoryCitation });
+      expect.soft(replay.entries.map((entry) => entry.createdAt)).toEqual([1000, 1010, 1020, 1030, 1060]);
+      expect.soft(replay.entries.find((entry) => entry.id === "hook")).toMatchObject({
+        type: "activity", summary: "Hook prompt", details: [
+          { hookRunId: "run-1", markdown: "Revise the draft" }, { hookRunId: "run-2", markdown: "Include sources" },
+        ],
+      });
+      const searchItems = items.slice(3, 6);
+      const activity = replay.entries.find((entry) => entry.type === "activity" && entry.details[0]?.id === "search");
+      const labels = activity?.type === "activity" ? activity.details.map(({ label }) => label) : [];
+      expect.soft(labels).toEqual([
+        "Searched Web (4ms): first, second, third", expect.stringMatching(/Opened page.*example.org/),
+        expect.stringMatching(/Searched page.*needle.*example.org/),
+      ]);
+      const live = searchItems.flatMap((item, i) => buildLiveToolDetails({ ...item, ...times(i + 3) }, undefined, "item/completed"));
+      expect.soft(labels).toEqual(live.map(({ label }) => label));
+      expect.soft(activity?.type === "activity" && activity.summary).toBe(summarizeLiveActivity(live));
+    } finally {
+      await client.close();
+    }
   });
 
   it("projects native imageView history into local image placeholders for safe materialization", async () => {

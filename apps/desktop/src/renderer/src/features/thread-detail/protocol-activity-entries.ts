@@ -165,7 +165,7 @@ export function isAutoReviewActivityEntry(entry: AppServerThreadEntry): boolean 
 }
 
 export function isHookActivityEntry(entry: AppServerThreadEntry): boolean {
-  return entry.type === "activity" && entry.id.startsWith(HOOK_ENTRY_ID_PREFIX);
+  return entry.type === "activity" && (entry.hookPrompt === true || entry.id.startsWith(HOOK_ENTRY_ID_PREFIX));
 }
 
 function isWarningActivityEntry(entry: AppServerThreadActivityEntry): boolean {
