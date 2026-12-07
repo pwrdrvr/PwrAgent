@@ -6593,12 +6593,15 @@ textarea,
   pointer-events: auto;
 }
 
-/* A held name or a moving seam is not a moment to start a thread. */
-.project-index__list > li.is-pointer-dragging > .project-index__launch,
+/* A held name or a moving seam is not a moment to start a thread. The drag
+   has no pointer capture, so `:hover` follows the pointer over the other
+   names: hide every row's pair while any name is held. */
+.project-index__list:has(> li.is-pointer-dragging) .project-index__launch,
 .is-project-index-resizing .project-index__launch {
   opacity: 0;
 }
 
+.project-index__list:has(> li.is-pointer-dragging) .project-index__launch button,
 .is-project-index-resizing .project-index__launch button {
   pointer-events: none;
 }

@@ -1080,5 +1080,12 @@ describe("Sidebar project index new thread", () => {
       expect.objectContaining({ kind: "directory", label: "relay", path: "/fixture/relay" }),
     );
     expect(chevron).toHaveAttribute("aria-expanded", "false");
+
+    // The header's chevron opens the same menu, shown open only there.
+    const header = screen.getByRole("button", { name: "Start a new thread in relay on another machine" });
+    fireEvent.click(header);
+    await screen.findByRole("menu", { name: "Start a new thread in relay on another machine" });
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    expect(chevron).toHaveAttribute("aria-expanded", "false");
   });
 });
