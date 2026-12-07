@@ -12152,6 +12152,112 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("rejects an MCP app from another turn on the older item-list path", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.threadItemsReadError = { code: -32601, message: "Method not found" };
+    MockTransport.threadItemsListResultByRequest.set("thread:turn:", {
+      data: [{ turnId: "different", item: { type: "mcpToolCall", id: "item" } }], nextCursor: null,
+    });
+    const client = new CodexAppServerClient();
+    try {
+      const resume = vi.fn();
+      await expect(client.readMcpApp({ backend: "codex", threadId: "thread", turnId: "turn", itemId: "item" }, resume))
+        .rejects.toThrow("outside the requested turn");
+      expect(resume).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("binds an MCP app to the selected turn when history reuses a call ID", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const client = new CodexAppServerClient();
+    const first = { backend: "codex", threadId: "thread", turnId: "one", itemId: "chart" } as const;
+    const second = { ...first, turnId: "two" };
+    const uri = "ui://charts/plot";
+    const resume = vi.fn();
+    const execute = vi.fn(() => ({ result: { content: [] } }));
+    MockTransport.instances.at(-1)!.respond = (method, params) => {
+      if (method === "thread/items/read") return { result: { data: [{ turnId: params.turnId, item: {
+        type: "mcpToolCall", status: "completed", id: first.itemId, tool: "plot", server: "charts",
+        mcpAppResourceUri: uri, arguments: { period: params.turnId }, result: { content: [] },
+      } }] } };
+      if (method === "mcpServerStatus/list") return { result: { data: [{ name: "charts", tools: { plot: { name: "plot" } } }] } };
+      if (method === "mcpServer/resource/read") return { result: { contents: [{ uri, text: "Chart", mimeType: "text/html;profile=mcp-app" }] } };
+      if (method === "mcpServer/tool/call") return execute();
+    };
+    try {
+      const app = await client.readMcpApp(first, resume);
+      const other = await client.readMcpApp(second, resume);
+      expect(other.binding).not.toEqual(app.binding);
+      await expect(client.callMcpAppTool({ ...second, binding: app.binding, tool: "plot", arguments: {} }, resume))
+        .rejects.toThrow("app changed");
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("reopens an MCP app with its saved registration and rechecks each tool grant", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const { JsonRpcConnection } = await import("@pwrdrvr/agent-transport");
+    const rpc = vi.spyOn(JsonRpcConnection.prototype, "request");
+    const client = new CodexAppServerClient();
+    const transport = MockTransport.instances.at(-1)!;
+    const ref = { backend: "codex", threadId: "thread-1", turnId: "turn-1", itemId: "plot-1" } as const;
+    const item = { type: "mcpToolCall", id: ref.itemId, status: "completed", server: "charts", environmentId: "remote-env",
+      tool: "plot", appContext: null, mcpAppResourceUri: "ui://charts/plot", arguments: {}, result: { content: [] } };
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let loaded = false;
+    let visible = true;
+    transport.respond = (method, params) => {
+      calls.push({ method, params });
+      if (method === "thread/items/read") return { result: { data: [{ turnId: ref.turnId, item }] } };
+      if (method === "thread/resume") { loaded = true; return { result: { thread: { id: ref.threadId } } }; }
+      if (method === "mcpServerStatus/list") return loaded ? { result: { nextCursor: null, data: [
+        { name: "charts", environmentId: "other-env", tools: { plot: {}, update: { name: "update" } } },
+        { name: "charts", environmentId: item.environmentId, tools: {
+          plot: { name: "plot" }, update: { name: "update", _meta: { ui: { visibility: [visible ? "app" : "model"] } } },
+        } },
+      ] } } : { error: { code: -32602, message: "thread not found: thread-1" } };
+      if (method === "mcpServer/resource/read") return { result: { contents: [
+        { uri: "ui://other", text: "other", mimeType: "text/html;profile=mcp-app" },
+        { uri: item.mcpAppResourceUri, blob: Buffer.from("<b>plot</b>").toString("base64"), mimeType: "text/html;profile=mcp-app" },
+      ] } };
+      if (method === "mcpServer/tool/call") return { result: { content: [] } };
+    };
+    try {
+      const resume = vi.fn(async () => ({ config: { mcp_servers: { charts: { enabled: true } } } }));
+      const app = await client.readMcpApp(ref, resume);
+      expect(app).toMatchObject({ html: "<b>plot</b>", tool: "plot" });
+      const call = { ...ref, binding: app.binding, tool: "update", arguments: { value: 1 } };
+      loaded = false;
+      await expect(client.callMcpAppTool(call, resume)).resolves.toEqual({ content: [] });
+      const deadlineFor = (name: string) => rpc.mock.calls.find(([method]) => method === name)?.[2];
+      expect(deadlineFor("mcpServerStatus/list")).toBe(120_000);
+      expect(deadlineFor("mcpServer/resource/read")).toBeGreaterThan(120_000);
+      expect(deadlineFor("mcpServer/tool/call")).toBeGreaterThan(60 * 60_000);
+      visible = false;
+      loaded = false;
+      await expect(client.callMcpAppTool(call, resume)).rejects.toThrow("unavailable to the app");
+      await expect(client.readMcpApp({ ...ref, turnId: "other-turn" }, resume)).rejects.toThrow("no MCP app");
+      expect(resume).toHaveBeenCalledTimes(3);
+      expect(calls.filter(x => x.method === "thread/resume").map(x => x.params)).toMatchObject(
+        Array(3).fill({ threadId: ref.threadId, config: { mcp_servers: { charts: { enabled: true } } } }),
+      );
+      expect(calls.filter(x => x.method === "mcpServer/resource/read").map(x => x.params)).toEqual([{
+        threadId: ref.threadId, environmentId: item.environmentId, server: item.server, uri: item.mcpAppResourceUri,
+      }]);
+      expect(calls.filter(x => x.method === "mcpServer/tool/call").map(x => x.params)).toEqual([{
+        threadId: ref.threadId, environmentId: item.environmentId, server: item.server, tool: "update", arguments: { value: 1 },
+      }]);
+      expect(calls.filter(x => x.method === "mcpServerStatus/list").every(x => x.params.threadId === ref.threadId)).toBe(true);
+    } finally {
+      rpc.mockRestore();
+      await client.close();
+    }
+  });
+
   it("falls back to global MCP inventory when the thread is not loaded", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     MockTransport.mcpServerStatusThreadError = {

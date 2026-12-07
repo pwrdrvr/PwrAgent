@@ -1276,6 +1276,7 @@ export type AppServerThreadActivityDetail = {
   status?: AppServerThreadActivityStatus;
   command?: AppServerThreadCommandDetail;
   fileDiff?: AppServerThreadFileDiff;
+  mcpAppResourceUri?: string;
   browserUse?: AppServerThreadBrowserUseDetail;
   guardianReview?: AppServerThreadGuardianReviewDetail;
   imageGeneration?: AppServerThreadImageGenerationDetail;

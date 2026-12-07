@@ -72070,3 +72070,18 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-activity__artifact-page {
   color: var(--text-secondary);
 }
+
+.transcript-mcp-app iframe {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+}
+
+.transcript-mcp-app iframe[hidden] {
+  display: none;
+}
+
+.transcript-mcp-app pre {
+  max-height: 12rem;
+  overflow: auto;
+}

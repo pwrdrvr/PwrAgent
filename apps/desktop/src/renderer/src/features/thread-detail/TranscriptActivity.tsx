@@ -3,6 +3,7 @@ import {
   useForgetTranscriptDisclosure, useTranscriptDisclosure,
 } from "./transcript-disclosure-state";
 import { Fragment, memo, useId } from "react";
+import { TranscriptMcpApp } from "./TranscriptMcpApp";
 import { useDiffIntent } from "./transcript-diff-reads";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
 import type {
@@ -116,7 +117,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
   const prWatch = directDetail && !entry.detailsRef
     ? describePullRequestWatchTool(directDetail)
     : undefined;
-  if (directDetail && prWatch) {
+  if (directDetail && !directDetail.mcpAppResourceUri && prWatch) {
     return (
       <TranscriptPullRequestWatchActivity
         createdAt={entry.createdAt}
@@ -134,7 +135,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
     );
   }
 
-  if (directDetail && !entry.detailsRef && isThreadReferenceToolDetail(directDetail)) {
+  if (directDetail && !directDetail.mcpAppResourceUri && !entry.detailsRef && isThreadReferenceToolDetail(directDetail)) {
     return (
       <TranscriptThreadToolActivity
         applications={props.applications}
@@ -426,6 +427,7 @@ function renderActivityDetails(params: {
   if (hasDetails && directDetail && isExpanded) {
     return (
       <div id={detailsId} className="transcript-activity__detail-body">
+        {directDetail.mcpAppResourceUri && <TranscriptMcpApp turnId={entry.turn?.id} itemId={directDetail.id} resourceUri={directDetail.mcpAppResourceUri} />}
         {directDetail.fileDiff ? (
           <TranscriptDiff
             hideHeader
@@ -453,6 +455,7 @@ function renderActivityDetails(params: {
         {entry.details.map((detail) => (
           <TranscriptActivityDetailRow
             key={detail.id}
+            turnId={entry.turn?.id}
             applications={props.applications}
             desktopApi={props.desktopApi}
             detail={detail}
@@ -492,6 +495,7 @@ export const TranscriptActivityRun = memo(function TranscriptActivityRun(
             {entry.details.map(detail => (
               <TranscriptActivityDetailRow
                 key={detail.id}
+                turnId={entry.turn?.id}
                 applications={props.applications}
                 desktopApi={props.desktopApi}
                 detail={detail}
@@ -511,6 +515,7 @@ export const TranscriptActivityRun = memo(function TranscriptActivityRun(
 TranscriptActivityRun.displayName = "TranscriptActivityRun";
 
 function TranscriptActivityDetailRow(props: {
+  turnId?: string;
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: TranscriptActivityProps["desktopApi"];
   detail: AppServerThreadActivityDetail;
@@ -626,6 +631,7 @@ function TranscriptActivityDetailRow(props: {
       )}
       {hasNestedDetails && isDetailExpanded ? (
         <div id={nestedId} className="transcript-activity__detail-body">
+          {detail.mcpAppResourceUri && <TranscriptMcpApp turnId={props.turnId} itemId={detail.id} resourceUri={detail.mcpAppResourceUri} />}
           {detail.fileDiff ? (
             <TranscriptDiff
               hideHeader
@@ -850,6 +856,7 @@ function hasOnlyRepeatedLabel(entry: AppServerThreadActivityEntry): boolean {
   const isPathOnlyEdit = detail.kind === "write"
     && (detail.status === undefined || detail.status === "completed");
   return !hasCommandDetails
+    && !detail.mcpAppResourceUri
     && !detail.browserUse
     && !detail.guardianReview
     && !detail.imageGeneration

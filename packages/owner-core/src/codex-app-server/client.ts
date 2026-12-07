@@ -1,3 +1,6 @@
+import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
+import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
+import { codexMcpAppResourceUri } from "@pwragent/shared/codex-mcp-app";
 import { isAgentMemoryContext, stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
 import type {
@@ -290,6 +293,9 @@ const CODEX_APP_SERVER_EXITED_MID_TURN =
 // 30-second startup budgets. Full inventory also lists resources with a
 // 300-second request budget. Leave headroom for auth discovery and processing.
 // These are bounded defaults, not a ceiling on configurable/paginated MCP work.
+// Codex enforces each MCP server's configured tool timeout. The JSON-RPC
+// transport requires a timer, so give execution the longest Node supports.
+const MCP_TOOL_TRANSPORT_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_MCP_INVENTORY_TIMEOUT_MS = 120_000;
 const DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS = 420_000;
 const ARCHIVED_THREAD_METADATA_REFRESH_INTERVAL_MS = 60_000;
@@ -3932,7 +3938,7 @@ function pushActivityDetail(
   detail: AppServerThreadActivityDetail
 ): void {
   const key = JSON.stringify(
-    detail.images?.length
+    detail.mcpAppResourceUri ? ["mcpApp", detail.id] : detail.images?.length
       ? ["image", detail.id]
       : detail.browserUse
         ? ["browserUse", detail.id]
@@ -5669,6 +5675,7 @@ function summarizeActivityItems(
       normalizedItemType === "websearch" ||
       normalizedItemType === "imageview"
     ) {
+      const mcpAppResourceUri = codexMcpAppResourceUri(item);
       const browserUse =
         normalizedItemType === "mcptoolcall"
           ? extractCodexBrowserUseDetail(item)
@@ -5743,6 +5750,7 @@ function summarizeActivityItems(
         ...(mcpCommandDetail || dynamicCommandDetail
           ? { command: mcpCommandDetail ?? dynamicCommandDetail }
           : {}),
+        ...(mcpAppResourceUri ? { mcpAppResourceUri } : {}),
         ...(browserUse ? { browserUse } : {}),
         status: itemStatus
       });
@@ -8549,6 +8557,7 @@ async function listCodexThreadItems(params: {
   threadId: string;
   timeoutMs: number;
   turnId: string;
+  itemId?: string;
 }): Promise<CodexThreadItem[]> {
   const items: CodexThreadItem[] = [];
   const seenCursors = new Set<string>();
@@ -8571,12 +8580,18 @@ async function listCodexThreadItems(params: {
     // the legacy turn-items endpoint (and older servers) return items directly.
     // Unwrap at this protocol boundary so message boundaries still split tool
     // activity groups exactly as they do in thread/turns/list's full view.
-    items.push(...page.data.map((value) => {
+    for (const value of page.data) {
       const record = asRecord(value);
       const item = typeof record?.type === "string" ? record : asRecord(record?.item);
       if (!item || typeof item.type !== "string") throw new Error("Invalid Codex thread item page.");
-      return item as CodexThreadItem;
-    }));
+      if (params.itemId !== undefined) {
+        if (typeof record?.type !== "string" && record?.turnId !== params.turnId) {
+          throw new Error("Codex returned an app item outside the requested turn.");
+        }
+        if (item.id !== params.itemId) continue;
+      }
+      items.push(item as CodexThreadItem);
+    }
     const nextCursor = page.nextCursor ?? undefined;
     if (!nextCursor || seenCursors.has(nextCursor)) {
       break;
@@ -11761,6 +11776,69 @@ export class CodexAppServerClient {
     });
 
     return extractSkillCatalog(result);
+  }
+
+  private async resolveMcpApp(
+    request: ReadMcpAppRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { backend, threadId, turnId, itemId } = request;
+    if (backend !== "codex" || ![threadId, turnId, itemId].every(id => typeof id === "string" && id.trim())) {
+      throw new Error("Missing Codex app invocation.");
+    }
+    await this.ensureInitialized();
+    if (!this.getProtocolCompatibility().supportsThreadScopedMcpServerStatus) {
+      throw new Error("Update Codex to open apps with thread-scoped permissions.");
+    }
+    const timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const rpc = (method: string, params: object) => {
+      let deadline = timeoutMs;
+      if (method === "mcpServerStatus/list") deadline = this.options.mcpInventoryTimeoutMs ?? DEFAULT_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/resource/read") deadline = DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS;
+      if (method === "mcpServer/tool/call") deadline = MCP_TOOL_TRANSPORT_TIMEOUT_MS;
+      return this.connection.request(method, params, deadline);
+    };
+    const preflight = async () => {
+      let item: CodexThreadItem | undefined;
+      try {
+        const response = await rpc("thread/items/read", { threadId, turnId, itemIds: [itemId] } satisfies CodexThreadItemsReadParams) as CodexThreadItemsReadResponse;
+        const entry = response.data.length === 1 ? response.data[0] : undefined;
+        if (entry?.turnId === turnId && entry.item.id === itemId) item = entry.item;
+      } catch (error) {
+        if (!isMethodUnavailableError(error, "thread/items/read")) throw error;
+        const matches = await listCodexThreadItems({ client: this.connection, threadId, turnId, itemId, timeoutMs });
+        if (matches.length === 1) item = matches[0];
+      }
+      const app = resolveMcpAppItem(item);
+      const registration = await readMcpAppRegistration(rpc, threadId, app.item);
+      return { ...app, registration, rpc };
+    };
+    try {
+      return await preflight();
+    } catch (error) {
+      if (!isThreadNotFoundError(error)) throw error;
+      await requestWithFallbacks({
+        client: this.createThreadOperationConnection(), methods: ["thread/resume"],
+        payloads: buildThreadResumePayloads({ ...await resume(), threadId }, this.getProtocolCompatibility()), timeoutMs,
+      });
+      return await preflight();
+    }
+  }
+
+  async readMcpApp(
+    request: ReadMcpAppRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { item, uri, registration, rpc } = await this.resolveMcpApp(request, resume);
+    return await readMcpAppDocument(rpc, request, item, uri, registration);
+  }
+
+  async callMcpAppTool(
+    request: CallMcpAppToolRequest,
+    resume: () => Promise<Omit<Parameters<typeof buildThreadResumePayloads>[0], "threadId">>,
+  ) {
+    const { item, registration, rpc } = await this.resolveMcpApp(request, resume);
+    return await callMcpAppTool(rpc, request, item, registration);
   }
 
   async listMcpServers(params: {

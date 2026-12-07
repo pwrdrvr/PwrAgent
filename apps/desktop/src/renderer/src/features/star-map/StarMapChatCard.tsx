@@ -2295,6 +2295,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             onOpenArtifactsInDetails={showArtifactsInDetails}
             onOpenImage={setExpandedImage}
             pagination={transcriptWindow.visiblePagination}
+            peerCapabilities={thread.federation?.capabilities}
             parentThreadId={thread.id}
             parentThreadBackend={thread.source}
             pendingAssistantMessage={session.pendingAssistantMessage}
