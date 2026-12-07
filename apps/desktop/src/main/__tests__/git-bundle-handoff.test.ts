@@ -318,4 +318,57 @@ describe("Git bundle handoff", () => {
     expect((await git(receiver, "rev-parse", "feature/move")).trim()).toBe(before);
     await expect(git(wt2, "symbolic-ref", "-q", "HEAD")).rejects.toThrow();
   });
+
+  it("prefers main over an alphabetically earlier remote branch when origin/HEAD is unset", async () => {
+    const { root, source, receiver } = await fixture();
+    await git(source, "push", "origin", "main:refs/heads/aa-stale-branch");
+    await git(source, "fetch", "origin");
+    await git(source, "symbolic-ref", "-d", "refs/remotes/origin/HEAD").catch(() => undefined);
+    await git(source, "switch", "-c", "feature/local", "main");
+    await writeFile(path.join(source, "work.txt"), "local work\n");
+    await git(source, "add", "work.txt");
+    await git(source, "commit", "-m", "local work");
+
+    const { bundle, bundlePath } = await exportFrom(source);
+    expect(bundle.fetchRefs).toEqual(["refs/heads/main"]);
+    const worktree = path.join(root, "receiver-prefer-main");
+    await importGitBundleHandoff({ repository: receiver, worktree, bundle, bundlePath });
+    expect(await readFile(path.join(worktree, "work.txt"), "utf8")).toBe("local work\n");
+  });
+
+  it("bounds Git process starts in export and prepare regardless of prerequisite count", async () => {
+    const { root, source, receiver } = await fixture();
+    const branches: string[] = [];
+    for (let index = 0; index < 10; index += 1) {
+      const name = `scale-branch-${index}`;
+      branches.push(name);
+      await git(source, "switch", "-c", name, "main");
+      await writeFile(path.join(source, `s${index}.txt`), `scale ${index}\n`);
+      await git(source, "add", `s${index}.txt`);
+      await git(source, "commit", "-m", `scale ${index}`);
+      await git(source, "push", "origin", name);
+    }
+    await git(source, "switch", "-c", "octopus-scale", branches[0]!);
+    await git(source, "merge", "--no-ff", "-m", "merge all", ...branches.slice(1));
+
+    let exportForEachRef = 0;
+    let prepareCatFile = 0;
+    let prepareRevList = 0;
+    const counted = createGitBundleHandoff(async (cwd, args, options) => {
+      if (args.includes("for-each-ref")) exportForEachRef += 1;
+      if (args.includes("cat-file")) prepareCatFile += 1;
+      if (args.includes("rev-list") && args.includes("--ignore-missing")) prepareRevList += 1;
+      const result = await execute("git", ["-C", cwd, ...args], { encoding: "utf8", ...(options?.env ? { env: options.env } : {}) });
+      return { stdout: result.stdout, stderr: result.stderr };
+    }, handoffRepositoryIdentity);
+
+    const bundlePath = path.join(root, "scale.bundle");
+    const bundle = await counted.exportGitBundleHandoff({
+      repository: source, handoffId: randomUUID(), bundlePath, maxBytes: MAX,
+    });
+    await counted.prepareGitBundleHandoff(receiver, bundle);
+    expect(exportForEachRef).toBeLessThanOrEqual(8);
+    expect(prepareCatFile).toBe(0);
+    expect(prepareRevList).toBeLessThanOrEqual(2);
+  });
 });

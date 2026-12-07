@@ -57,6 +57,7 @@ export function registerThreadEvacuationIpc(): void {
     summarize: async (params) => await getDesktopFederationRuntime().summarizeForHandoff(params),
     send: async (request, options) => await getDesktopFederationRuntime().handoffInstanceThread(request, undefined, options),
     onUpdate: publish,
+    progressThrottleMs: UPDATE_INTERVAL_MS,
   });
   service = active;
   ipcMain.handle(FEDERATION_EVACUATION_START_CHANNEL, (_event, request: StartThreadEvacuationRequest) =>
@@ -78,6 +79,8 @@ export function disposeThreadEvacuationIpc(): void {
   clearTimeout(timer);
   timer = undefined;
   pending = undefined;
+  lastSentAt = 0;
+  service?.dispose();
   service = undefined;
 }
 

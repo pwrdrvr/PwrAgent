@@ -6,6 +6,7 @@ import {
   buildMovedThreadLockNote,
   buildThreadHandoffContinuationPrompt,
   distillThreadTranscript,
+  looksLikeThreadHandoffSummary,
   THREAD_HANDOFF_DIGEST_MAX_LENGTH,
   THREAD_HANDOFF_INSTRUCTIONS_MAX_LENGTH,
   THREAD_HANDOFF_SUMMARY_MAX_LENGTH,
@@ -119,4 +120,11 @@ describe("buildThreadHandoffContinuationPrompt", () => {
 it("names where a moved thread continues", () => {
   expect(buildMovedThreadLockNote("Studio", " Fix flaky test ")).toBe("Moved to Studio. Continue in “Fix flaky test” there.");
   expect(buildMovedThreadLockNote("Studio", undefined)).toBe("Moved to Studio. Continue there.");
+});
+
+it("distinguishes structured handoff summaries from normal turn completions", () => {
+  expect(looksLikeThreadHandoffSummary("## Goal\nMove queue work\n## Next steps\nRun CI")).toBe(true);
+  expect(looksLikeThreadHandoffSummary("### Current state\nAlmost done")).toBe(true);
+  expect(looksLikeThreadHandoffSummary("Tests pass.")).toBe(false);
+  expect(looksLikeThreadHandoffSummary("Finished editing queue.ts.")).toBe(false);
 });

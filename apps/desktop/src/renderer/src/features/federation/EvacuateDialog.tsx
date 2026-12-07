@@ -138,7 +138,9 @@ export function EvacuateDialog(props: {
   const [quitWhenDone, setQuitWhenDone] = useState(props.initialQuitWhenDone === true);
   const [lookups, setLookups] = useState<Record<string, Lookup>>({});
   const [typedPaths, setTypedPaths] = useState<Record<string, string>>({});
-  const [editingPath, setEditingPath] = useState<string>();
+  // Keyed by candidate.key (not shared project key) so multiple rows sharing a
+  // missing project never mount competing autoFocus inputs that blur each other.
+  const [editingRowKey, setEditingRowKey] = useState<string>();
   const [targetBackends, setTargetBackends] = useState<BackendSummary[]>([]);
   const [countdown, setCountdown] = useState<number>();
   const dialogRef = useModalDialog({ onClose: props.onClose });
@@ -152,27 +154,58 @@ export function EvacuateDialog(props: {
     }
     return byKey;
   }, [candidates]);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const projectKeysSignature = [...projects.keys()].sort().join("\0");
+  const startedLookupsRef = useRef<{ fn: FindThreadHandoffRepository | undefined; keys: Set<string> }>({
+    fn: undefined,
+    keys: new Set(),
+  });
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (showingRun || !targetId || !findRepository) return;
-    let cancelled = false;
-    setLookups(Object.fromEntries([...projects.keys()].map((key) => [key, { state: "checking" } as const])));
-    for (const [key, project] of projects) {
+    if (startedLookupsRef.current.fn !== findRepository) {
+      startedLookupsRef.current = { fn: findRepository, keys: new Set() };
+    }
+    const pending: Array<[string, string, ProjectIdentity]> = [];
+    for (const [key, project] of projectsRef.current) {
+      const lookupKey = `${targetId}\n${key}`;
+      if (startedLookupsRef.current.keys.has(lookupKey)) continue;
+      startedLookupsRef.current.keys.add(lookupKey);
+      pending.push([lookupKey, key, project]);
+    }
+    if (!pending.length) return;
+    setLookups((current) => {
+      const next = { ...current };
+      for (const [lookupKey] of pending) next[lookupKey] = { state: "checking" };
+      return next;
+    });
+    for (const [lookupKey, _key, project] of pending) {
       void findRepository(targetId, project)
         .then((match): Lookup => match ? { state: "found", path: match.path } : { state: "missing" })
         .catch((): Lookup => ({ state: "missing" }))
         .then((lookup) => {
-          if (!cancelled) setLookups((current) => ({ ...current, [key]: lookup }));
+          if (mountedRef.current && startedLookupsRef.current.fn === findRepository) {
+            setLookups((current) => ({ ...current, [lookupKey]: lookup }));
+          }
         });
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [findRepository, projects, showingRun, targetId]);
+  }, [findRepository, projectKeysSignature, showingRun, targetId]);
 
   useEffect(() => {
-    if (showingRun || !targetId || !loadTargetBackends) return;
+    if (showingRun || !targetId || !loadTargetBackends) {
+      setTargetBackends([]);
+      return;
+    }
     let cancelled = false;
+    setTargetBackends([]);
     void loadTargetBackends(targetId)
       .then((backends) => {
         if (!cancelled) setTargetBackends(backends.filter((summary) => summary.available));
@@ -187,10 +220,10 @@ export function EvacuateDialog(props: {
 
   const pathFor = (candidate: EvacuationCandidate): string | undefined => {
     if (!candidate.project || !targetId) return undefined;
-    const key = projectKey(candidate.project);
-    const typed = typedPaths[`${targetId}\n${key}`]?.trim();
+    const lookupKey = `${targetId}\n${projectKey(candidate.project)}`;
+    const typed = typedPaths[lookupKey]?.trim();
     if (typed) return typed;
-    const lookup = lookups[key];
+    const lookup = lookups[lookupKey];
     return lookup?.state === "found" ? lookup.path : undefined;
   };
   const movable = (candidate: EvacuationCandidate): boolean =>
@@ -204,9 +237,14 @@ export function EvacuateDialog(props: {
   const target = targets.find((candidate) => candidate.instanceId === targetId);
   const targetLabel = target ? target.shortLabel ?? target.label : "another machine";
   const backendSummary = targetBackends.find((summary) => summary.kind === backend);
+  const effectiveBackend = backend !== "same" && backendSummary ? backend : "same";
   const models = backendSummary?.launchpadOptions?.models ?? [];
-  const modelEntry = models.find((entry) => entry.id === model);
-  const efforts = modelEntry?.reasoningEfforts ?? backendSummary?.launchpadOptions?.reasoningEfforts ?? [];
+  const modelEntry = effectiveBackend !== "same" ? models.find((entry) => entry.id === model) : undefined;
+  const effectiveModel = model !== "same" && modelEntry ? model : "same";
+  const efforts = effectiveBackend !== "same"
+    ? (modelEntry?.reasoningEfforts ?? backendSummary?.launchpadOptions?.reasoningEfforts ?? [])
+    : [];
+  const effectiveEffort = effort !== "same" && efforts.includes(effort) ? effort : "same";
 
   const running = snapshot?.phase === "running";
   const finished = snapshot && snapshot.phase !== "running";
@@ -249,9 +287,9 @@ export function EvacuateDialog(props: {
       quitWhenDone,
       defaults: {
         summaryMode,
-        ...(backend !== "same" ? { backend: backend as AppServerBackendKind } : {}),
-        ...(backend !== "same" && model !== "same" ? { model } : {}),
-        ...(backend !== "same" && effort !== "same" ? { reasoningEffort: effort } : {}),
+        ...(effectiveBackend !== "same" ? { backend: effectiveBackend as AppServerBackendKind } : {}),
+        ...(effectiveBackend !== "same" && effectiveModel !== "same" ? { model: effectiveModel } : {}),
+        ...(effectiveBackend !== "same" && effectiveEffort !== "same" ? { reasoningEffort: effectiveEffort } : {}),
       },
       threads: chosen.map((candidate) => ({
         backend: candidate.backend,
@@ -420,7 +458,14 @@ export function EvacuateDialog(props: {
                   disabled={unavailable}
                   role="radio"
                   type="button"
-                  onClick={() => setTargetId(candidate.instanceId)}
+                  onClick={() => {
+                    if (candidate.instanceId === targetId) return;
+                    setTargetId(candidate.instanceId);
+                    setBackend("same");
+                    setModel("same");
+                    setEffort("same");
+                    setEditingRowKey(undefined);
+                  }}
                 >
                   <span aria-hidden="true" className="thread-handoff-dialog__machine-mark">
                     <TargetMark target={candidate} />
@@ -442,21 +487,21 @@ export function EvacuateDialog(props: {
             <Select
               aria-labelledby="evacuate-continue-label"
               options={backendOptions}
-              value={backend}
+              value={effectiveBackend}
               onChange={(value) => {
                 setBackend(value);
                 setModel("same");
                 setEffort("same");
               }}
             />
-            {backend !== "same" && models.length ? (
-              <Select aria-label="Model" options={modelOptions} value={model} onChange={(value) => {
+            {effectiveBackend !== "same" && models.length ? (
+              <Select aria-label="Model" options={modelOptions} value={effectiveModel} onChange={(value) => {
                 setModel(value);
                 setEffort("same");
               }} />
             ) : null}
-            {backend !== "same" && efforts.length ? (
-              <Select aria-label="Reasoning effort" options={effortOptions} value={effort} onChange={setEffort} />
+            {effectiveBackend !== "same" && efforts.length ? (
+              <Select aria-label="Reasoning effort" options={effortOptions} value={effectiveEffort} onChange={setEffort} />
             ) : null}
           </div>
         </div>
@@ -507,8 +552,8 @@ export function EvacuateDialog(props: {
             <ul className="evacuate-dialog__rows">
               {shown.map((candidate) => {
                 const key = candidate.project ? projectKey(candidate.project) : undefined;
-                const lookup = key ? lookups[key] : undefined;
                 const pathKey = key && targetId ? `${targetId}\n${key}` : undefined;
+                const lookup = pathKey ? lookups[pathKey] : undefined;
                 const typedPath = pathKey ? typedPaths[pathKey]?.trim() || undefined : undefined;
                 const path = pathFor(candidate);
                 const canMove = movable(candidate);
@@ -548,7 +593,7 @@ export function EvacuateDialog(props: {
                             <button
                               className="evacuate-dialog__link"
                               type="button"
-                              onClick={() => setEditingPath(pathKey)}
+                              onClick={() => setEditingRowKey(candidate.key)}
                             >
                               {typedPath ? "Edit path" : "Choose path"}
                             </button>
@@ -557,7 +602,7 @@ export function EvacuateDialog(props: {
                         <span className="evacuate-dialog__agent">{evacuationBackendLabel(candidate.backend)}</span>
                       </>
                     )}
-                    {pathKey && editingPath === pathKey ? (
+                    {pathKey && editingRowKey === candidate.key ? (
                       <input
                         aria-label={`Repository path on ${targetLabel} for ${candidate.project?.label ?? candidate.title}`}
                         autoFocus
@@ -566,7 +611,7 @@ export function EvacuateDialog(props: {
                         spellCheck={false}
                         type="text"
                         value={typedPaths[pathKey] ?? ""}
-                        onBlur={() => setEditingPath(undefined)}
+                        onBlur={() => setEditingRowKey(undefined)}
                         onChange={(event) => {
                           const value = event.target.value;
                           setTypedPaths((current) => ({ ...current, [pathKey]: value }));

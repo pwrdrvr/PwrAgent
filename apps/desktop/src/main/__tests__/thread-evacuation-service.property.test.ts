@@ -240,4 +240,95 @@ describe("ThreadEvacuationService", () => {
     expect(service.snapshot()!.phase).toBe("done");
     expect(service.snapshot()!.threads[0]!.status).toBe("moved");
   });
+
+  it("never settles as done after retryFailed when another thread was cancelled", async () => {
+    // Shrunk MBT counterexample: t1 fails summary, cancel() marks t0 cancelled,
+    // retryFailed() moves t1 -> final statuses ["cancelled", "moved"] must settle
+    // as "cancelled" (not "done"), so auto-quit never fires with unmoved threads.
+    let releaseSummary0!: () => void;
+    let failT1 = true;
+    const service = new ThreadEvacuationService({
+      newId: (() => {
+        let n = 0;
+        return () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+      })(),
+      onUpdate: () => undefined,
+      summarize: async ({ threadId, signal }) => {
+        if (threadId === "t1" && failT1) throw new Error("summary failed");
+        if (threadId === "t0") {
+          await new Promise<void>((resolve) => {
+            releaseSummary0 = resolve;
+          });
+          signal.throwIfAborted();
+        }
+        return { summary: `summary ${threadId}`, source: "agent", warnings: [] };
+      },
+      send: async (request) => ({
+        handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+        backend: "codex", threadId: `moved-${request.sourceThreadId}`, directoryPath: "/w",
+        sourceArchived: false, sourceLocked: true, warnings: [],
+      }),
+    });
+    const started = service.start({
+      targetInstanceId: "pwr_studio", quitWhenDone: true, defaults: { summaryMode: "agent" },
+      threads: [
+        { backend: "codex", threadId: "t0" },
+        { backend: "codex", threadId: "t1" },
+      ],
+    });
+    await ticks(5);
+    expect(service.snapshot()!.threads[1]!.status).toBe("failed");
+    service.cancel(started.evacuationId);
+    releaseSummary0();
+    for (let index = 0; index < 20 && service.snapshot()!.phase === "running"; index += 1) await Promise.resolve();
+    expect(service.snapshot()!.phase).toBe("partial");
+    expect(service.snapshot()!.threads.map((thread) => thread.status)).toEqual(["cancelled", "failed"]);
+
+    failT1 = false;
+    service.retryFailed(started.evacuationId);
+    for (let index = 0; index < 20 && service.snapshot()!.phase === "running"; index += 1) await Promise.resolve();
+    const final = service.snapshot()!;
+    expect(final.threads.map((thread) => thread.status)).toEqual(["cancelled", "moved"]);
+    expect(final.phase).toBe("cancelled");
+  });
+
+  it("throttles in-phase byte progress updates so snapshot cloning does not scale with chunk count", async () => {
+    const measure = async (chunks: number): Promise<number> => {
+      let updates = 0;
+      let id = 0;
+      const service = new ThreadEvacuationService({
+        newId: () => `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+        now: () => 1,
+        progressThrottleMs: 250,
+        onUpdate: () => {
+          updates += 1;
+        },
+        summarize: async ({ threadId }) => ({ summary: `s ${threadId}`, source: "agent", warnings: [] }),
+        send: async (request, options) => {
+          for (let index = 1; index <= chunks; index += 1) {
+            options.onProgress?.({
+              handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId,
+              phase: "send", bytesCommitted: index * 65_536, bytesSent: index * 65_536, bytesTotal: chunks * 65_536,
+              link: "connected", cancelable: true, transport: "resumable",
+            });
+          }
+          return {
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+            backend: "codex", threadId: `moved-${request.sourceThreadId}`, directoryPath: "/w",
+            sourceArchived: false, sourceLocked: true, warnings: [],
+          };
+        },
+      });
+      service.start({
+        targetInstanceId: "pwr_studio", quitWhenDone: false, defaults: { summaryMode: "agent" },
+        threads: Array.from({ length: 10 }, (_, index) => ({ backend: "codex" as const, threadId: `t${index}` })),
+      });
+      for (let index = 0; index < 500 && service.snapshot()!.phase === "running"; index += 1) await Promise.resolve();
+      service.dispose();
+      return updates;
+    };
+    const small = await measure(10);
+    const large = await measure(200);
+    expect(large).toBe(small);
+  });
 });

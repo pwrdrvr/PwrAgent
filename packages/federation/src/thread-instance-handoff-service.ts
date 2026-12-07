@@ -479,9 +479,10 @@ export class ThreadInstanceHandoffService {
             throw new Error(`${targetBackend === "codex" ? "Codex" : targetBackend === "claude" ? "Claude" : targetBackend.replace(/^acp:/, "")} is not set up on ${targetLabel}.`);
           }
           const archive = source.cwd && !git ? await exportWorkspaceArchive(source.cwd, staging, prepared.platform) : undefined;
+          const sourceMachine = (this.options.machineLabel?.()?.trim() || "another machine").slice(0, 256);
           const manifest: ThreadHandoffPackageV3 = {
             version: 3, handoffId, sourceThreadId: request.sourceThreadId, sourceBackend,
-            sourceMachine: this.options.machineLabel?.() ?? "another machine",
+            sourceMachine,
             ...(source.title ? { title: source.title.slice(0, 1000) } : {}),
             continuation: {
               backend: targetBackend,
@@ -490,7 +491,7 @@ export class ThreadInstanceHandoffService {
               ...(choice.executionMode && !request.automatedInitiator ? { executionMode: choice.executionMode } : {}),
               summary, summarySource: summarized.source,
               prompt: buildThreadHandoffContinuationPrompt({
-                sourceMachine: this.options.machineLabel?.() ?? "another machine",
+                sourceMachine,
                 sourceBackendLabel: source.backendLabel,
                 summary, summarySource: summarized.source,
                 ...(git?.sourceBranch ? { branch: git.sourceBranch } : {}),

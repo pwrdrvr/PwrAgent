@@ -35,6 +35,8 @@ export type ThreadEvacuationDependencies = {
   newId?: () => string;
   summaryConcurrency?: number;
   transferConcurrency?: number;
+  /** Coalesces rapid in-phase progress updates before cloning the full snapshot. */
+  progressThrottleMs?: number;
 };
 
 /**
@@ -87,10 +89,21 @@ export class ThreadEvacuationService {
   private run?: Run;
   private readonly now: () => number;
   private readonly newId: () => string;
+  private readonly progressThrottleMs: number;
+  private lastPublishedAt = 0;
+  private progressTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly deps: ThreadEvacuationDependencies) {
     this.now = deps.now ?? Date.now;
     this.newId = deps.newId ?? randomUUID;
+    this.progressThrottleMs = Math.max(0, deps.progressThrottleMs ?? 0);
+  }
+
+  dispose(): void {
+    if (this.progressTimer) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = undefined;
+    }
   }
 
   snapshot(): ThreadEvacuationSnapshot | undefined {
@@ -206,21 +219,26 @@ export class ThreadEvacuationService {
   ): Promise<void> {
     const signal = entry.controller.signal;
     const choice: ThreadHandoffContinuationChoice = { ...run.request.defaults, ...entry.request.continuation };
-    const progress = (update: Partial<ThreadHandoffProgress> & Pick<ThreadHandoffProgress, "phase">): void => {
+    const progress = (update: Partial<ThreadHandoffProgress> & Pick<ThreadHandoffProgress, "phase">, immediate = false): void => {
       if (SETTLED.has(entry.state.status) || run.snapshot.phase !== "running") return;
+      const previousPhase = entry.state.progress?.phase;
       entry.state.progress = {
         handoffId: entry.state.handoffId, sourceThreadId: entry.state.threadId,
         link: "connected", cancelable: true, transport: "resumable",
         ...entry.state.progress, ...update,
       };
-      this.publish(run);
+      if (immediate || previousPhase !== update.phase) {
+        this.publish(run);
+      } else {
+        this.publishProgress(run);
+      }
     };
     if (!entry.summary) {
       signal.throwIfAborted();
       entry.summary = await summaries(async () => {
         signal.throwIfAborted();
         entry.state.status = "summarizing";
-        progress({ phase: "summarize" });
+        progress({ phase: "summarize" }, true);
         return await this.deps.summarize({
           targetInstanceId: run.request.targetInstanceId,
           backend: entry.state.backend, threadId: entry.state.threadId, handoffId: entry.state.handoffId,
@@ -232,7 +250,7 @@ export class ThreadEvacuationService {
     const result = await transfers(async () => {
       signal.throwIfAborted();
       entry.state.status = "transferring";
-      progress({ phase: "package" });
+      progress({ phase: "package" }, true);
       return await this.deps.send({
         handoffId: entry.state.handoffId,
         sourceThreadId: entry.state.threadId, sourceBackend: entry.state.backend,
@@ -255,11 +273,34 @@ export class ThreadEvacuationService {
     if (run.snapshot.phase !== "running" || !run.entries.every((entry) => SETTLED.has(entry.state.status))) return;
     run.snapshot.phase = run.entries.some((entry) => entry.state.status === "failed")
       ? "partial"
-      : run.cancelled ? "cancelled" : "done";
+      : (run.cancelled || run.entries.some((entry) => entry.state.status === "cancelled")) ? "cancelled" : "done";
   }
 
   private publish(run: Run): void {
     if (this.run !== run) return;
+    if (this.progressTimer) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = undefined;
+    }
+    this.lastPublishedAt = this.now();
     this.deps.onUpdate(structuredClone(run.snapshot));
+  }
+
+  private publishProgress(run: Run): void {
+    if (this.run !== run) return;
+    if (this.progressThrottleMs <= 0) {
+      this.publish(run);
+      return;
+    }
+    const remaining = this.lastPublishedAt + this.progressThrottleMs - this.now();
+    if (remaining <= 0) {
+      this.publish(run);
+      return;
+    }
+    if (this.progressTimer) return;
+    this.progressTimer = setTimeout(() => {
+      this.progressTimer = undefined;
+      this.publish(run);
+    }, remaining);
   }
 }

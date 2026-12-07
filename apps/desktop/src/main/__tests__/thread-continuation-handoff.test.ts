@@ -5,8 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { decodeContinuationHandoff, encodeContinuationHandoff } from "@pwragent/federation/thread-continuation-package";
 import type { ContinuationHandoffBackend } from "@pwragent/federation/thread-instance-handoff-service";
-import type { ThreadHandoffProgress } from "@pwragent/shared/contracts/thread-instance-handoff";
+import type { ThreadHandoffPackageV3, ThreadHandoffProgress } from "@pwragent/shared/contracts/thread-instance-handoff";
+import { buildThreadHandoffContinuationPrompt } from "@pwragent/shared/thread-handoff-continuation";
 import { ThreadInstanceHandoffService } from "../federation/thread-instance-handoff-service";
 import type { ImportInstanceThreadRequest } from "../federation/thread-instance-handoff-service";
 
@@ -258,5 +260,37 @@ describe("continuation handoff", () => {
       targetInstanceId: "pwr_receiver", sourceThreadId: "s", sourceBackend: "claude", operation: "move",
     })).rejects.toThrow("Cancel the source thread's scheduled actions before Move, or use Copy.");
     expect(movable.senderSide.backend.summarize).not.toHaveBeenCalled();
+  });
+
+  it("encodes and decodes max-sized summaries with JSON escaping and 10,000 prerequisites", () => {
+    // MBT counterexample: valid 64k summary + prompt + 10k prereqs exceeded the old 512 KiB manifest cap.
+    const summary = `"\\\u0000漢`.repeat(16_000);
+    const prompt = buildThreadHandoffContinuationPrompt({
+      sourceMachine: "Laptop",
+      sourceBackendLabel: "Codex",
+      summary,
+      summarySource: "agent",
+      carriesWorkspace: true,
+    });
+    const oid = "a".repeat(40);
+    const manifest: ThreadHandoffPackageV3 = {
+      version: 3,
+      handoffId: "11111111-1111-4111-8111-111111111111",
+      sourceThreadId: "s",
+      sourceBackend: "codex",
+      sourceMachine: "Laptop",
+      continuation: { backend: "claude", summary, summarySource: "agent", prompt },
+      git: {
+        head: oid, indexCommit: oid, worktreeCommit: oid,
+        bundleRefPrefix: "refs/pwragent/handoff-out/11111111-1111-4111-8111-111111111111",
+        fetchRefs: ["refs/heads/main"],
+        prerequisites: Array.from({ length: 10_000 }, () => oid),
+        stats: { unpushedCommits: 1, stagedFiles: 0, unstagedFiles: 0, untrackedFiles: 0 },
+      },
+    };
+    const encoded = encodeContinuationHandoff(manifest, { bundle: Buffer.from("bundle") });
+    const decoded = decodeContinuationHandoff(encoded);
+    expect(decoded.manifest.continuation.summary).toBe(summary);
+    expect(decoded.manifest.git?.prerequisites).toHaveLength(10_000);
   });
 });

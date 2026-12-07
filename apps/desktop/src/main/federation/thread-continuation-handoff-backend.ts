@@ -9,6 +9,7 @@ import type { SetThreadSettledRequest, SetThreadSettledResponse } from "@pwragen
 import {
   buildMovedThreadLockNote,
   distillThreadTranscript,
+  looksLikeThreadHandoffSummary,
   THREAD_HANDOFF_SUMMARY_PROMPT,
   THREAD_HANDOFF_WRAP_UP_STEER_TEXT,
 } from "@pwragent/shared/thread-handoff-continuation";
@@ -72,7 +73,7 @@ export function createContinuationHandoffBackend(deps: {
   const lastAssistant = (replay: AppServerThreadReplay) =>
     replay.messages.findLast((message) => message.role === "assistant");
 
-  /** True once the thread is idle; false at the deadline. */
+  /** True once the thread is idle; false at the deadline. Reacts immediately to abort. */
   async function waitIdle(thread: { backend: AppServerBackendKind; threadId: string }, deadline: number, signal?: AbortSignal): Promise<boolean> {
     const registry = deps.registry();
     for (;;) {
@@ -80,7 +81,26 @@ export function createContinuationHandoffBackend(deps: {
       if (!registry.isThreadTurnOccupied(thread)) return true;
       const remaining = deadline - now();
       if (remaining <= 0) return false;
-      const waited = await registry.waitForThreadTurnsToEnd(thread, Math.min(remaining, 5_000));
+      const waitPromise = registry.waitForThreadTurnsToEnd(thread, Math.min(remaining, 5_000));
+      let waited: Awaited<typeof waitPromise>;
+      if (signal) {
+        let onAbort: (() => void) | undefined;
+        try {
+          waited = await Promise.race([
+            waitPromise,
+            new Promise<never>((_resolve, reject) => {
+              onAbort = () => reject(abortError());
+              if (signal.aborted) onAbort();
+              else signal.addEventListener("abort", onAbort, { once: true });
+            }),
+          ]);
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+      } else {
+        waited = await waitPromise;
+      }
+      if (signal?.aborted) throw abortError();
       if (waited === "ended" && registry.isThreadTurnOccupied(thread)) await sleep(HANDOFF_IDLE_POLL_MS);
     }
   }
@@ -118,14 +138,16 @@ export function createContinuationHandoffBackend(deps: {
     },
 
     async summarize({ backend, threadId, handoffId, mode, runningPolicy, signal, onState }) {
+      if (signal?.aborted) throw abortError();
       const registry = deps.registry();
       const thread = { backend, threadId };
       const warnings: string[] = [];
       let summary: string | undefined;
       const active = registry.getActiveTurnForThread(thread);
-      if (active) {
+      if (active || registry.isThreadTurnOccupied(thread)) {
         const before = lastAssistant(await readReplay(backend, threadId))?.id;
-        const canSteer = backend === "codex" || backend === "claude";
+        if (signal?.aborted) throw abortError();
+        const canSteer = Boolean(active) && (backend === "codex" || backend === "claude");
         const policy = runningPolicy === "wrap_up" && !canSteer ? "wait" : runningPolicy;
         let steered = false;
         if (policy === "stop") {
@@ -133,7 +155,7 @@ export function createContinuationHandoffBackend(deps: {
           await stop(thread);
         } else {
           onState(policy === "wrap_up" ? "wrap_up" : "wait");
-          if (policy === "wrap_up") {
+          if (policy === "wrap_up" && active) {
             steered = await registry.steerTurn({
               backend, threadId, expectedTurnId: active.turnId,
               requestId: `handoff:${handoffId}:wrap-up`,
@@ -147,7 +169,10 @@ export function createContinuationHandoffBackend(deps: {
             await stop(thread);
             warnings.push("The running turn was stopped after 2 minutes so the thread could move.");
           } else if (steered && mode === "agent") {
-            summary = await newReply(backend, threadId, before);
+            const candidate = await newReply(backend, threadId, before);
+            // A steer can race with the running turn ending normally; only skip the
+            // summary turn when the reply actually wrote the requested summary sections.
+            if (candidate && looksLikeThreadHandoffSummary(candidate)) summary = candidate;
           }
         }
       }
@@ -231,9 +256,13 @@ export function createContinuationHandoffBackend(deps: {
         note: buildMovedThreadLockNote(continuation.instanceLabel ?? "another machine", continuation.title),
         continuation,
       }, { source: "handoff" });
-      const settled = await deps.settle({ backend, threadId, settled: true });
-      if (settled.refusal) {
-        deps.log?.warn?.("moved thread was locked but not settled", { backend, threadId, refusal: settled.refusal });
+      try {
+        const settled = await deps.settle({ backend, threadId, settled: true });
+        if (settled.refusal) {
+          deps.log?.warn?.("moved thread was locked but not settled", { backend, threadId, refusal: settled.refusal });
+        }
+      } catch (error) {
+        deps.log?.warn?.("moved thread was locked but settle failed", { backend, threadId, error: String(error) });
       }
     },
   };

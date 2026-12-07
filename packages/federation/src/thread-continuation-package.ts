@@ -13,8 +13,11 @@ import { THREAD_HANDOFF_MAX_BYTES, validateHandoffRelativePath } from "./thread-
  * nothing is compressed again and nothing is base64-encoded.
  */
 const CONTINUATION_MAGIC = Buffer.from("PWC1");
-/** Summary and prompt dominate the manifest: 64 KiB each plus metadata. */
-const MAX_MANIFEST_BYTES = 512 * 1024;
+/**
+ * Summary and prompt (64 KiB each in UTF-16, up to 6x in JSON-escaped UTF-8)
+ * plus up to 10,000 Git bundle prerequisites (~430 KiB).
+ */
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const isBackend = (value: unknown): boolean =>
   typeof value === "string" && (value === "codex" || value === "claude" || isAcpBackendId(value));
 

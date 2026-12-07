@@ -175,4 +175,39 @@ describe("continuation handoff backend", () => {
     expect(settle).toHaveBeenCalledWith({ backend: "codex", threadId: "t", settled: true });
     expect(registry.setThreadLock.mock.invocationCallOrder[0]).toBeLessThan(settle.mock.invocationCallOrder[0]!);
   });
+
+  it("falls through to a dedicated summary turn when a steered turn ends with a non-summary reply", async () => {
+    const { backend, registry } = harness({
+      running: true,
+      steerRespond: "Tests pass.",
+      respond: "## Goal\nFinish queue refactor",
+    });
+    const { result, states } = summarize(backend);
+    await expect(result).resolves.toMatchObject({ summary: "## Goal\nFinish queue refactor", source: "agent" });
+    expect(registry.steerTurn).toHaveBeenCalledTimes(1);
+    expect(registry.startTurn).toHaveBeenCalledTimes(1);
+    expect(states).toEqual(["wrap_up", "agent"]);
+  });
+
+  it("aborts immediately while waiting for an active turn instead of blocking for the poll interval", async () => {
+    const { backend, registry } = harness({ running: true });
+    registry.waitForThreadTurnsToEnd.mockImplementation(() => new Promise(() => undefined));
+    const controller = new AbortController();
+    const pending = backend.summarize({
+      backend: "codex", threadId: "t", handoffId: "h1", mode: "agent", runningPolicy: "wait",
+      signal: controller.signal, onState: () => undefined,
+    });
+    await Promise.resolve();
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(registry.interruptTurn).not.toHaveBeenCalled();
+  });
+
+  it("still resolves lockMovedThread when locking succeeds and settle throws", async () => {
+    const { backend, registry, settle } = harness();
+    settle.mockRejectedValueOnce(new Error("sqlite busy"));
+    const continuation = { instanceId: "pwr_studio", backend: "claude" as const, threadId: "n", handoffId: "h", instanceLabel: "Studio", title: "Fix", movedAt: 5 };
+    await expect(backend.lockMovedThread({ backend: "codex", threadId: "t", continuation })).resolves.toBeUndefined();
+    expect(registry.setThreadLock).toHaveBeenCalledTimes(1);
+  });
 });

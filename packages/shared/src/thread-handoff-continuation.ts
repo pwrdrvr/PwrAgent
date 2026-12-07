@@ -8,14 +8,29 @@ export const THREAD_HANDOFF_DIGEST_MAX_LENGTH = 24_000;
 /** Longest operator note for the next agent. */
 export const THREAD_HANDOFF_INSTRUCTIONS_MAX_LENGTH = 2_000;
 
-const SUMMARY_SECTIONS = [
+const SUMMARY_HEADINGS = [
   "## Goal",
   "## Current state",
   "## Done so far",
   "## Next steps",
   "## Open questions and risks",
   "## Key files and commands",
-].join("\n");
+] as const;
+
+const SUMMARY_SECTIONS = SUMMARY_HEADINGS.join("\n");
+
+/**
+ * Whether a steered turn's final message actually contains a structured
+ * handoff summary, rather than a normal reply that finished before the steer
+ * took effect.
+ */
+export function looksLikeThreadHandoffSummary(text: string): boolean {
+  for (const heading of SUMMARY_HEADINGS) {
+    const pattern = new RegExp(`^#{1,3}\\s+${heading.slice(3).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "im");
+    if (pattern.test(text)) return true;
+  }
+  return false;
+}
 
 /** The turn PwrAgent sends an idle source thread to get its handoff summary. */
 export const THREAD_HANDOFF_SUMMARY_PROMPT = [
@@ -76,15 +91,36 @@ export function distillThreadTranscript(
   maxLength: number = THREAD_HANDOFF_DIGEST_MAX_LENGTH,
 ): string {
   const limits = THREAD_HANDOFF_DIGEST_LIMITS;
-  const usable = messages
-    .map((message, index) => ({ index, role: message.role, text: message.text.trim() }))
-    .filter((message) => message.text.length > 0);
-  if (!usable.length) return clip("The source thread has no messages.", maxLength);
-  const first = usable.find((message) => message.role === "user");
-  const recentUser = usable.filter((message) => message.role === "user" && message !== first)
-    .slice(-limits.recentUserMessages);
-  const recentAssistant = usable.filter((message) => message.role === "assistant")
-    .slice(-limits.recentAssistantMessages);
+  let first: { index: number; role: "user"; text: string } | undefined;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    if (message.role !== "user") continue;
+    const text = message.text.trim();
+    if (text.length > 0) {
+      first = { index, role: "user", text };
+      break;
+    }
+  }
+  const recentUser: { index: number; role: "user"; text: string }[] = [];
+  const recentAssistant: { index: number; role: "assistant"; text: string }[] = [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (recentUser.length >= limits.recentUserMessages && recentAssistant.length >= limits.recentAssistantMessages) {
+      break;
+    }
+    const message = messages[index]!;
+    if (message.role === "user") {
+      if (recentUser.length >= limits.recentUserMessages || (first && index === first.index)) continue;
+      const text = message.text.trim();
+      if (text.length > 0) recentUser.push({ index, role: "user", text });
+    } else if (message.role === "assistant") {
+      if (recentAssistant.length >= limits.recentAssistantMessages) continue;
+      const text = message.text.trim();
+      if (text.length > 0) recentAssistant.push({ index, role: "assistant", text });
+    }
+  }
+  if (!first && recentUser.length === 0 && recentAssistant.length === 0) {
+    return clip("The source thread has no messages.", maxLength);
+  }
   const recent = [...recentUser, ...recentAssistant].sort((a, b) => a.index - b.index);
   const header = "Transcript digest (PwrAgent condensed the source thread; no agent summary was written).";
   const firstBlock = first

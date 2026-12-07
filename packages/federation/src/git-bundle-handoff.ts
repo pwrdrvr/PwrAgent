@@ -24,6 +24,22 @@ const SNAPSHOT_IDENTITY = {
 };
 
 const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+/** Bounds CLI arg length below Windows' 32 KiB CreateProcess limit. */
+const OID_CHUNK_SIZE = 500;
+const DEFAULT_BRANCH_REFS = [
+  "refs/heads/main",
+  "refs/heads/master",
+  "refs/heads/develop",
+  "refs/heads/trunk",
+] as const;
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    result.push(items.slice(index, index + size));
+  }
+  return result;
+}
 
 export type BundleGitRunner = (
   cwd: string,
@@ -214,25 +230,43 @@ export function createGitBundleHandoff(
       if (remote && origin && prerequisites.length) {
         const remotePrefix = `refs/remotes/${remote}/`;
         const remoteHeadRef = `${remotePrefix}HEAD`;
+        const prioritizedRefs = [...new Set([...preferredFetchRefs, ...DEFAULT_BRANCH_REFS])];
+        const uncoveredBy = async (oids: readonly string[], remoteRef: string): Promise<string[] | undefined> => {
+          const remaining: string[] = [];
+          for (const chunk of chunked(oids, OID_CHUNK_SIZE)) {
+            const out = await git(repository, ["rev-list", "--no-walk", ...chunk, "--not", remoteRef])
+              .then((result) => result.stdout, () => undefined);
+            if (out === undefined) return undefined;
+            remaining.push(...lines(out));
+          }
+          return remaining;
+        };
         const selected = new Set<string>();
-        let allCovered = true;
-        for (const oid of prerequisites) {
+        let uncovered = [...new Set(prerequisites)];
+        for (const ref of preferredFetchRefs) {
+          if (uncovered.length === 0 || selected.size >= 8) break;
+          const remaining = await uncoveredBy(uncovered, `${remotePrefix}${ref.slice("refs/heads/".length)}`);
+          if (remaining !== undefined && remaining.length < uncovered.length) {
+            selected.add(ref);
+            uncovered = remaining;
+          }
+        }
+        while (uncovered.length > 0 && selected.size < 8) {
+          const oid = uncovered[0]!;
           const containing = lines(await optional(repository, [
             "for-each-ref", "--format=%(refname)", `--contains=${oid}`, `refs/remotes/${remote}`,
           ]))
             .filter((ref) => ref !== remoteHeadRef && ref.startsWith(remotePrefix))
             .map((ref) => `refs/heads/${ref.slice(remotePrefix.length)}`)
             .filter((ref) => ref.length <= 1024);
-          if (containing.some((ref) => selected.has(ref))) continue;
-          const chosen = preferredFetchRefs.find((ref) => containing.includes(ref)) ?? containing[0];
-          if (chosen && selected.size < 8) {
-            selected.add(chosen);
-          } else {
-            allCovered = false;
-          }
+          const chosen = prioritizedRefs.find((ref) => containing.includes(ref)) ?? containing[0];
+          if (!chosen || selected.has(chosen)) break;
+          selected.add(chosen);
+          const remaining = await uncoveredBy(uncovered, `${remotePrefix}${chosen.slice("refs/heads/".length)}`);
+          uncovered = remaining ?? uncovered.slice(1);
         }
         fetchRefs = [...selected];
-        if (!allCovered) {
+        if (uncovered.length > 0) {
           // More remote branches than fetchRefs carries (or an unfetchable ref):
           // exclude only the remote-tracking refs the receiver will actually fetch.
           exclusion = fetchRefs.length
@@ -274,8 +308,14 @@ export function createGitBundleHandoff(
     }
   }
 
-  async function hasCommit(repository: string, oid: string): Promise<boolean> {
-    return await git(repository, ["cat-file", "-e", `${oid}^{commit}`]).then(() => true, () => false);
+  async function missingCommits(repository: string, oids: readonly string[]): Promise<string[]> {
+    if (oids.length === 0) return [];
+    const present = new Set<string>();
+    for (const chunk of chunked([...new Set(oids)], OID_CHUNK_SIZE)) {
+      const out = await optional(repository, ["rev-list", "--no-walk", "--ignore-missing", ...chunk]);
+      for (const oid of lines(out)) present.add(oid);
+    }
+    return oids.filter((oid) => !present.has(oid));
   }
 
   async function matchingRemote(repository: string, origin: string): Promise<string | undefined> {
@@ -299,11 +339,7 @@ export function createGitBundleHandoff(
     if (bundle.origin && !remote) {
       throw new Error("The receiving repository has no remote matching the sender. Clone the same repository or fix its remote before handing off.");
     }
-    const missing = async () => {
-      const results = await Promise.all(bundle.prerequisites.map(async (oid) => ({ oid, present: await hasCommit(repository, oid) })));
-      return results.filter((result) => !result.present).map((result) => result.oid);
-    };
-    let absent = await missing();
+    let absent = await missingCommits(repository, bundle.prerequisites);
     if (absent.length && remote && bundle.fetchRefs.length) {
       const scratch = `refs/pwragent/handoffs/${randomUUID()}`;
       try {
@@ -320,7 +356,7 @@ export function createGitBundleHandoff(
           await git(repository, ["update-ref", "-d", `${scratch}/${index}`]).catch(() => undefined);
         }
       }
-      absent = await missing();
+      absent = await missingCommits(repository, absent);
     }
     if (absent.length) {
       const branch = bundle.sourceBranch ? `branch ${bundle.sourceBranch}` : "the source commit";

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread-instance-handoff";
@@ -91,10 +91,14 @@ export function EvacuationHost(props: {
       cancelled = true;
     };
   }, [desktopApi, open]);
+  const candidates = useMemo(
+    () => (open ? buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys) : []),
+    [open, props.projectFor, props.queuedMessageThreadKeys, props.threads],
+  );
   if (!request) return null;
   return (
     <EvacuateDialog
-      candidates={buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys)}
+      candidates={candidates}
       targets={props.targets}
       {...(request.targetInstanceId ? { initialTargetId: request.targetInstanceId } : {})}
       initialQuitWhenDone={request.quitWhenDone === true}

@@ -250,4 +250,128 @@ describe("EvacuationHost", () => {
       ["t3", undefined],
     ]);
   });
+
+  it("does not re-run findRepository lookups on repeated parent renders while open", async () => {
+    let openHandler: ((request: { quitWhenDone?: boolean }) => void) | undefined;
+    const findRepo = vi.fn<FindThreadHandoffRepository>(async (_id, project) => ({
+      path: `/remote/${project.label}`,
+      matchedBy: "origin",
+    }));
+    const desktopApi = {
+      onOpenEvacuation: (listener: (request: { quitWhenDone?: boolean }) => void) => {
+        openHandler = listener;
+        return () => undefined;
+      },
+      onThreadEvacuationUpdated: () => () => undefined,
+      readThreadEvacuation: async () => null,
+      startThreadEvacuation: vi.fn(),
+      cancelThreadEvacuation: vi.fn(),
+      retryFailedThreadEvacuation: vi.fn(),
+      quitApp: vi.fn(),
+    };
+    const makeThreads = (tick: number) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        id: `t-${index}`,
+        source: "codex" as const,
+        title: `Thread ${index} (${tick})`,
+        threadStatus: "active" as const,
+        linkedDirectories: [{ id: `d-${index}`, kind: "directory" as const, label: `repo-${index}`, path: `/local/repo-${index}` }],
+      })) as never[];
+    const projectFor = (thread: { linkedDirectories: Array<{ label: string; path: string }> }) => ({
+      kind: "directory" as const,
+      label: thread.linkedDirectories[0]!.label,
+      path: thread.linkedDirectories[0]!.path,
+      repositoryKey: `github.com/org/${thread.linkedDirectories[0]!.label}`,
+    });
+
+    const { rerender } = render(
+      <EvacuationHost
+        desktopApi={desktopApi}
+        threads={makeThreads(0)}
+        projectFor={projectFor as never}
+        targets={TARGETS}
+        findRepository={findRepo}
+        loadTargetBackends={async () => []}
+        showThread={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      openHandler?.({ quitWhenDone: false });
+    });
+    for (let tick = 1; tick <= 8; tick += 1) {
+      rerender(
+        <EvacuationHost
+          desktopApi={desktopApi}
+          threads={makeThreads(tick)}
+          projectFor={projectFor as never}
+          targets={TARGETS}
+          findRepository={findRepo}
+          loadTargetBackends={async () => []}
+          showThread={vi.fn()}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(findRepo).toHaveBeenCalledTimes(5);
+  });
+
+  it("opens one path input when multiple rows share a missing project and applies it to all", async () => {
+    const shared = { kind: "directory" as const, label: "SharedRepo", repositoryKey: "github.com/org/shared" };
+    const onStart = vi.fn();
+    renderDialog({
+      candidates: [
+        { key: "codex:t1", backend: "codex", threadId: "t1", title: "First", state: "running", project: shared },
+        { key: "codex:t2", backend: "codex", threadId: "t2", title: "Second", state: "running", project: shared },
+      ],
+      findRepository: async () => undefined,
+      onStart,
+    });
+    const chooseButtons = await screen.findAllByRole("button", { name: "Choose path" });
+    fireEvent.click(chooseButtons[0]!);
+    const inputs = screen.getAllByRole("textbox");
+    expect(inputs).toHaveLength(1);
+    fireEvent.change(inputs[0]!, { target: { value: "/remote/shared" } });
+    fireEvent.blur(inputs[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "Move 2 Threads to Studio" }));
+    expect(onStart).toHaveBeenCalledWith(expect.objectContaining({
+      threads: [
+        expect.objectContaining({ threadId: "t1", targetRepositoryPath: "/remote/shared" }),
+        expect.objectContaining({ threadId: "t2", targetRepositoryPath: "/remote/shared" }),
+      ],
+    }));
+  });
+
+  it("resets backend and model picks when switching to a target that does not offer them", async () => {
+    const onStart = vi.fn();
+    const twoTargets: ThreadHandoffTarget[] = [
+      { instanceId: "pwr_a", label: "Machine A", shortLabel: "Machine A", availability: "available" },
+      { instanceId: "pwr_b", label: "Machine B", shortLabel: "Machine B", availability: "available" },
+    ];
+    renderDialog({
+      candidates: [{ key: "codex:t1", backend: "codex", threadId: "t1", title: "Task", state: "running" }],
+      targets: twoTargets,
+      loadTargetBackends: async (instanceId) => (
+        instanceId === "pwr_a"
+          ? [{ kind: "claude", label: "Claude", available: true, executionModes: [], launchpadOptions: { models: [{ id: "opus", label: "Opus", reasoningEfforts: ["high"] }], reasoningEfforts: ["high"] } }]
+          : [{ kind: "codex", label: "Codex", available: true, executionModes: [], launchpadOptions: { models: [{ id: "gpt-5", label: "GPT-5", reasoningEfforts: ["medium"] }], reasoningEfforts: ["medium"] } }]
+      ) as never,
+      onStart,
+    });
+    await waitFor(() => {
+      fireEvent.click(screen.getByRole("combobox", { name: "Continue with" }));
+      expect(screen.getByRole("option", { name: "Claude" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Claude" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Machine B" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Move 1 Thread to Machine B" })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Move 1 Thread to Machine B" }));
+    expect(onStart).toHaveBeenCalledWith(expect.objectContaining({
+      targetInstanceId: "pwr_b",
+      defaults: { summaryMode: "agent" },
+    }));
+  });
 });
