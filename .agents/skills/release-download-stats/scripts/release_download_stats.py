@@ -13,6 +13,7 @@ from typing import Any
 
 
 DEFAULT_REPO = "pwrdrvr/PwrAgent"
+DMG_ALIASES = {"pwragent.dmg", "pwragent-arm64.dmg"}
 STABLE_SETUP_RE = re.compile(
     r"^PwrAgent(?:\.Setup|-windows-(?:x64|arm64|ia32)-setup)\.exe$",
     re.IGNORECASE,
@@ -28,7 +29,7 @@ def run_gh(repo: str) -> list[dict[str, Any]]:
         raise SystemExit("gh CLI is not installed or not on PATH")
 
     result = subprocess.run(
-        ["gh", "api", f"repos/{repo}/releases", "--paginate"],
+        ["gh", "api", f"repos/{repo}/releases?per_page=100", "--paginate", "--slurp"],
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -42,9 +43,9 @@ def run_gh(repo: str) -> list[dict[str, Any]]:
     except json.JSONDecodeError as exc:
         raise SystemExit(f"failed to parse gh api JSON: {exc}") from exc
 
-    if not isinstance(data, list):
-        raise SystemExit("expected GitHub releases API to return a list")
-    return data
+    if not isinstance(data, list) or any(not isinstance(page, list) for page in data):
+        raise SystemExit("expected GitHub releases API to return a list of pages")
+    return [release for page in data for release in page]
 
 
 def normalize_selector(selector: str) -> list[str]:
@@ -117,7 +118,7 @@ def classify_asset(name: str) -> str | None:
     if lowered.endswith(".zip"):
         return "zip"
     if lowered.endswith(".dmg"):
-        return "stable_dmg" if name == "PwrAgent.dmg" else "versioned_dmg"
+        return "stable_dmg" if lowered in DMG_ALIASES else "versioned_dmg"
     if STABLE_SETUP_RE.fullmatch(name):
         return "stable_setup"
     if VERSIONED_SETUP_RE.fullmatch(name):
@@ -140,6 +141,7 @@ def collect_assets(releases: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "tag": release.get("tag_name"),
                     "published": release.get("published_at"),
                     "release_type": "prerelease" if release.get("prerelease") else "release",
+                    "asset_id": asset.get("id"),
                     "asset": name,
                     "kind": kind,
                     "size": size,
@@ -240,7 +242,7 @@ def print_markdown(repo: str, rows: list[dict[str, Any]], selected_count: int) -
             ["Asset group", "Downloads", "Bytes", "GiB"],
             [
                 ["ZIP updater assets", zip_dl, zip_bytes, zip_gib],
-                ["Stable PwrAgent.dmg alias", stable_dl, stable_bytes, stable_gib],
+                ["Unversioned DMG aliases", stable_dl, stable_bytes, stable_gib],
                 ["Versioned DMG assets", versioned_dl, versioned_bytes, versioned_gib],
                 [
                     "All DMG assets",
@@ -281,7 +283,7 @@ def print_markdown(repo: str, rows: list[dict[str, Any]], selected_count: int) -
                 "Type",
                 "ZIP dl",
                 "ZIP GiB",
-                "Stable DMG dl",
+                "DMG alias dl",
                 "Versioned DMG dl",
                 "Total DMG dl",
                 "DMG GiB",
