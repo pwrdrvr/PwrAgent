@@ -997,6 +997,14 @@ export function createThreadTodoRunners(params: {
         ...optional("reasoningEffort", chosen.reasoningEffort),
         ...speedSettings,
       };
+      // Each run needs its own ID because the list retires ended starts.
+      const startId = `thread-todo:${todo.id}:${randomUUID()}`;
+      threadTodoLog.info("start thread workspace", {
+        startId,
+        sourceThreadId,
+        requestedWorkMode: chosenWorkMode ?? null,
+        proposedWorkMode: action.workMode ?? null,
+      });
       const started = await registry.startThread({
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),
@@ -1005,9 +1013,7 @@ export function createThreadTodoRunners(params: {
         // The lists draw the card's thread as starting while its worktree
         // and setup run; the thread's own row takes the slot when it lands.
         pendingStart: {
-          // Each run is its own start: a list retires a start's id once it
-          // ends, so a retried card under the same id would draw no row.
-          startId: `thread-todo:${todo.id}:${randomUUID()}`,
+          startId,
           prompt: action.prompt,
           // Keep the row title bounded when the card only has a prompt.
           title: action.title?.trim() || todo.title?.trim()
@@ -1043,6 +1049,7 @@ export function createThreadTodoRunners(params: {
             }
           : {}),
       });
+      threadTodoLog.info("started thread", { startId, threadId: started.threadId });
       if (action.title) {
         try {
           await registry.renameThread({

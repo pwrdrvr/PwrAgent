@@ -585,7 +585,7 @@ describe("to-do dispatch target", () => {
     await closeModelPanel();
     await choose("Machine for the new thread", "studio");
     fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
-    expect(onRun).toHaveBeenLastCalledWith(card, { modelSettings: thread, environment: "dev" });
+    expect(onRun).toHaveBeenLastCalledWith(card, { modelSettings: thread, workMode: "local", environment: "dev" });
     await choose("Machine for the new thread", "win-lab / dev");
     await settle();
     expect(chip("Model for the new thread").getAttribute("aria-label")).toBe("Model for the new thread: OpenAI, GPT-6.1-Sol, high effort");
