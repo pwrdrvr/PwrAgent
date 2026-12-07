@@ -508,5 +508,11 @@ describe("native voice IPC permission boundary", () => {
     recordOperatorWindowFocus(factoryWindow as unknown as WebContents, "factory");
     await mocks.handlers.get(OPERATOR_FOCUS_PUBLISH_CHANNEL)!({ sender: factoryWindow }, factoryFocus);
     expect(readOperatorFocus()?.focus).toEqual(factoryFocus);
+
+    // Invoking Director Voice from Factory promotes Factory focus over a previously focused main window.
+    recordOperatorWindowFocus(window as unknown as WebContents, "main");
+    expect(readOperatorFocus()?.focus).toEqual(focus);
+    await mocks.handlers.get(NATIVE_VOICE_OPEN_MANAGER_CHANNEL)!({ sender: factoryWindow });
+    expect(readOperatorFocus()?.focus).toEqual(factoryFocus);
   });
 });

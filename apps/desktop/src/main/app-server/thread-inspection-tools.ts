@@ -1378,7 +1378,7 @@ export class ThreadInspectionTools {
       projectPath = args.projectPath.trim();
     }
 
-    for (const field of ["archive", "pinned", "unread", "locked"] as const) {
+    for (const field of ["archive", "pinned", "unread", "locked", "settled"] as const) {
       if (Object.hasOwn(args, field) && typeof args[field] !== "boolean") {
         return threadInspectionFailure(
           "invalid_arguments",
@@ -1391,6 +1391,7 @@ export class ThreadInspectionTools {
     const archive = args.archive;
     const pinned = args.pinned;
     const unread = args.unread;
+    const settled = args.settled;
     const lockNoteProvided = Object.hasOwn(args, "lockNote");
     if (lockNoteProvided && typeof args.lockNote !== "string") {
       return threadInspectionFailure(
@@ -1526,6 +1527,13 @@ export class ThreadInspectionTools {
         to: lockNote,
       });
     }
+    if (settled !== undefined) {
+      changes.push({
+        field: "settled",
+        status: dryRun ? "would_apply" : "applied",
+        to: settled,
+      });
+    }
     if (parentChange) {
       changes.push({
         field: "parent",
@@ -1542,7 +1550,7 @@ export class ThreadInspectionTools {
         error: {
           code: "invalid_arguments",
           message:
-            "At least one mutation field is required: title, model, serviceTier, reasoningEffort, fastMode, executionMode, projectPath, archive, pinned, unread, locked, lockNote, parentThreadId, or detachFromParent.",
+            "At least one mutation field is required: title, model, serviceTier, reasoningEffort, fastMode, executionMode, projectPath, archive, pinned, unread, locked, lockNote, settled, parentThreadId, or detachFromParent.",
         },
       };
     }
@@ -1619,6 +1627,7 @@ export class ThreadInspectionTools {
           ...(unread !== undefined ? { unread } : {}),
           ...(locked !== undefined ? { locked } : {}),
           ...(lockNote !== undefined ? { lockNote } : {}),
+          ...(settled !== undefined ? { settled } : {}),
           ...(parentThreadId !== undefined ? { parentThreadId, parentBackend } : {}),
           ...(detachFromParent ? { detachFromParent: true } : {}),
           dryRun,
@@ -1830,6 +1839,27 @@ export class ThreadInspectionTools {
         locked: true,
         ...(lockNote !== undefined ? { note: lockNote } : {}),
       }, { source: "agent_tool" });
+    }
+
+    if (mutateLocally && settled !== undefined && !dryRun) {
+      const setThreadSettled = this.host().agentThreadActions?.setThreadSettled;
+      if (!setThreadSettled) {
+        return threadInspectionFailure(
+          "unsupported_operation",
+          "Thread settlement is not available in this PwrAgent host.",
+        );
+      }
+      const settleResult = await setThreadSettled({
+        backend: args.backend,
+        threadId,
+        settled,
+      });
+      if (settleResult.refusal) {
+        return threadInspectionFailure(
+          "invalid_arguments",
+          `Could not settle thread ${args.backend}:${threadId} (${settleResult.refusal}).`,
+        );
+      }
     }
 
     return {

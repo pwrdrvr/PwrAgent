@@ -3298,16 +3298,19 @@ class DesktopAppServerService {
     backend: AppServerBackendKind;
     threadId: string;
   }, demand?: PrMetadataDemand, overlay?: ThreadOverlayState, fresh = false) {
-    const summary = getDesktopBackendRegistry().getCachedThreadSummary(params)
+    const registry = getDesktopBackendRegistry();
+    const summary = registry.getCachedNavigationThread?.(params)
+      ?? registry.getCachedThreadSummary?.(params)
       ?? this.attachedPrsByThreadKey.get(buildThreadIdentityKey(params.backend, params.threadId))?.workspace;
-    if (!summary) return undefined;
     overlay ??= await this.getOverlayStore().getThreadOverlayState(params);
+    const linkedDirectories = mergeThreadLinkedDirectories([
+      ...(summary?.linkedDirectories ?? []),
+      ...(overlay?.extraLinkedDirectories ?? []),
+    ]);
+    if (!summary && linkedDirectories.length === 0) return undefined;
     const workspace = {
-      gitOriginUrl: summary.gitOriginUrl,
-      linkedDirectories: mergeThreadLinkedDirectories([
-        ...summary.linkedDirectories,
-        ...(overlay?.extraLinkedDirectories ?? []),
-      ]),
+      gitOriginUrl: summary?.gitOriginUrl,
+      linkedDirectories,
     };
     let sampleOrder: number | undefined;
     const key = await resolvePrimaryThreadRepoKey(workspace, undefined, demand ? {
@@ -4007,7 +4010,7 @@ class DesktopAppServerService {
       this.parkedPrWorkspaceKeys.delete(key);
     }
     if (["navigation/providerThreads/refreshed", "thread/started", "thread/archived", "thread/unarchived",
-      "thread/settled/updated", "thread/pin/added", "thread/snooze/updated",
+      "thread/settled/updated", "thread/lock/updated", "thread/pin/added", "thread/snooze/updated",
       "navigation/threadDirectories/updated", "navigation/directory/removed", "thread/parent/set", "thread/parent/cleared",
       "thread/branch/updated"].includes(event.notification.method)) {
       if (this.ownerNavigationActive) void this.refreshOwnerNavigationMetadata().catch((error) => {
@@ -4843,8 +4846,8 @@ class DesktopAppServerService {
           readOverlays: (backend, threadIds) =>
             this.getOverlayStore().getThreadOverlayStates({ backend, threadIds }),
           cachedThreadMeta: (identity) => {
-            const cached = registry?.getCachedThreadSummary(identity);
-            const info = registry?.getThreadInfo(identity);
+            const cached = registry?.getCachedNavigationThread?.(identity) ?? registry?.getCachedThreadSummary?.(identity);
+            const info = registry?.getThreadInfo?.(identity);
             const rawTitle = (cached?.titleSource !== "fallback" ? cached?.title : undefined)
               ?? (info?.titleSource !== "fallback" ? info?.title : undefined);
             const title = rawTitle?.trim() || undefined;

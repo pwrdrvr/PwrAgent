@@ -85,6 +85,7 @@ export type PwrAgentFederatedThreadMutationRequest = {
 
 /** Local dispatch contract; the V1 mutation shape above remains unchanged. */
 export type PwrAgentFederatedThreadMutationRequestV2 = PwrAgentFederatedThreadMutationRequest & {
+  settled?: boolean;
   parentThreadId?: string;
   parentBackend?: AppServerBackendKind;
   detachFromParent?: boolean;
@@ -239,7 +240,7 @@ function descriptionForOperation(
     case "notify_operator":
       return "Get the operator's attention outside this thread, now or at a time. Use it for a reminder the operator asked for, a long job that finished, or work blocked on the operator. Do not use it for progress updates or anything the operator can read in this thread later. The notice shows in PwrAgent on this machine and on connected machines, and opens this thread. It also posts to this thread's messaging conversations. Action send needs title and body. The body must stand alone: say what happened and what the operator should do. urgency high is for work blocked on the operator. Omit delayMinutes and at to send now. A scheduled notice survives a PwrAgent restart. To wake this thread itself at a time, use schedule_follow_up instead. Optionally pass url or filePath for the notice to open. The operator bounds how many notices a thread and a profile send. Over a bound, send is refused. Then do not retry or work around it. Tell the operator in your reply instead. Action list returns this thread's waiting notices and those delivered in the last day. Action cancel takes the notificationId of a notice not yet delivered.";
     case "mutate_thread":
-      return "Change guarded settings on a PwrAgent thread: title, model, execution mode, project, pin, read state, lock, parent, or archived state. Use rename_current_thread when the user asks to rename this thread. To mark a whole project read, use mark_project_read once instead of looping through threads. Pass instanceId for a known remote thread. Otherwise, PwrAgent resolves the owner. This tool does not rename a messaging topic or thread. For projectPath, use a path from list_instance_projects on the thread's own instance. Confirm an archive with the user first. archive false restores it. Lock a thread whose worktree you hand to another agent, with a lockNote saying why. A locked thread refuses every new turn until it is unlocked. parentThreadId groups threads sharing an owner, locally or on a connected peer. detachFromParent makes it top-level again. Grouping is sidebar-only and shares no transcript.";
+      return "Change guarded settings on a PwrAgent thread: title, model, execution mode, project, pin, read state, lock, settled state, parent, or archived state. Use rename_current_thread when the user asks to rename this thread. To mark a whole project read, use mark_project_read once instead of looping through threads. Pass instanceId for a known remote thread. Otherwise, PwrAgent resolves the owner. This tool does not rename a messaging topic or thread. For projectPath, use a path from list_instance_projects on the thread's own instance. Confirm an archive with the user first. archive false restores it. Lock a thread whose worktree you hand to another agent, with a lockNote saying why. A locked thread refuses every new turn until it is unlocked. Set settled true to settle a superseded or finished idle thread out of active views and Factory PR lists. parentThreadId groups threads sharing an owner, locally or on a connected peer. detachFromParent makes it top-level again. Grouping is sidebar-only and shares no transcript.";
     case "scan_thread_maintenance":
       return "Find idle threads that can be archived and archived checkouts still on disk. Use it when asked to clean up old threads, worktrees, or disk space. The scan changes nothing. checkouts.buildOutputs lists rebuildable Cargo profile folders independently of thread age, including primary checkouts. buildOutputCount and buildOutputSpace cover the complete list when displayed rows are capped. It applies the operator's archive rules from Settings unless you pass rules. Each idle thread reports whether its checkout is clean, has changes, or is over the 100 MB snapshot limit. Kept threads are counted by reason. Show the operator the summary before acting. Pass projectKey to limit it to one project. A large scan can take minutes. It keeps running in PwrAgent, and the call returns maintenanceScanPending with its scanId after about 40 seconds. Then call again with only that scanId to wait for the result. Repeating the same request joins the running scan. hibernate lists idle checkouts of threads not offered for archive. Hibernating saves changes, removes the checkout, and restores it on the next message. checkouts.unreferenced lists PwrAgent checkouts no thread refers to. Only the operator removes those, from the Thread maintenance dialog. The latest run's result is included when one exists.";
     case "apply_thread_maintenance":
@@ -872,6 +873,11 @@ function inputSchemaForOperation(
             type: "string",
             description:
               "Why the thread is locked, shown to the operator on the thread. Locks the thread when locked is omitted, and replaces the note of a locked thread. Not allowed with locked false.",
+          },
+          settled: {
+            type: "boolean",
+            description:
+              "true settles an idle thread (moves it out of active views and active Factory PR thread lists, e.g. when superseded by a replacement thread). false unsettles it.",
           },
           parentThreadId: {
             type: "string",

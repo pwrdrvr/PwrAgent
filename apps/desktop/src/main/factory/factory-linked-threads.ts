@@ -12,6 +12,8 @@ interface LocalThreadAttachmentRow extends ThreadIdentity {
   title?: string;
   snoozedUntil?: number;
   settledAt?: number;
+  lockedAt?: number;
+  updatedAt?: number;
   prs: PrSummary[];
 }
 
@@ -68,8 +70,10 @@ function threadRef(row: ThreadIdentity): FactoryLinkedThreadRef {
 export function createFactoryLinkedThreadReader(ports: {
   readAttachments: () => readonly LocalThreadAttachmentRow[];
   isThreadRunning: (thread: ThreadIdentity) => boolean;
+  isThreadArchived?: (thread: ThreadIdentity) => boolean;
   readThreadActivity?: (thread: ThreadIdentity) => Pick<AppServerThreadSummary, "title" | "updatedAt"> | undefined;
   readPrLifecycle?: (normalizedPrUrl: string) => "open" | "closed" | "merged" | undefined;
+  now?: () => number;
 }) {
   let indexed: { rows: readonly LocalThreadAttachmentRow[]; index: AttachmentIndex } | undefined;
   function readIndex(): AttachmentIndex {
@@ -91,6 +95,10 @@ export function createFactoryLinkedThreadReader(ports: {
 
   function* select(index: AttachmentIndex, keys: Iterable<string>, includeRunning: boolean) {
     const runningByThread = new Map<IndexedAttachment, boolean>();
+    const archivedByThread = new Map<IndexedAttachment, boolean>();
+    const updatedAtByThread = new Map<IndexedAttachment, number>();
+    const now = ports.now?.() ?? Date.now();
+
     function isRunning(attachment: IndexedAttachment): boolean {
       let running = runningByThread.get(attachment);
       if (running === undefined) {
@@ -100,13 +108,54 @@ export function createFactoryLinkedThreadReader(ports: {
       return running;
     }
 
+    function isArchived(attachment: IndexedAttachment): boolean {
+      if (!ports.isThreadArchived) return false;
+      let archived = archivedByThread.get(attachment);
+      if (archived === undefined) {
+        archived = ports.isThreadArchived(attachment.row);
+        archivedByThread.set(attachment, archived);
+      }
+      return archived;
+    }
+
+    function updatedAtOf(attachment: IndexedAttachment): number {
+      let updatedAt = updatedAtByThread.get(attachment);
+      if (updatedAt === undefined) {
+        updatedAt = ports.readThreadActivity?.(attachment.row)?.updatedAt ?? attachment.row.updatedAt ?? 0;
+        updatedAtByThread.set(attachment, updatedAt);
+      }
+      return updatedAt;
+    }
+
+    function tierOf(attachment: IndexedAttachment): number {
+      if (attachment.row.settledAt !== undefined) return 3;
+      if (isRunning(attachment)) return 0;
+      const snoozed = attachment.row.snoozedUntil !== undefined
+        && Number.isFinite(attachment.row.snoozedUntil)
+        && now < attachment.row.snoozedUntil;
+      return snoozed ? 2 : 1;
+    }
+
+    function outranks(candidate: IndexedAttachment, winner: IndexedAttachment): boolean {
+      const candidateTier = tierOf(candidate);
+      const winnerTier = tierOf(winner);
+      if (candidateTier !== winnerTier) return candidateTier < winnerTier;
+      const candidateUpdatedAt = updatedAtOf(candidate);
+      const winnerUpdatedAt = updatedAtOf(winner);
+      if (candidateUpdatedAt !== winnerUpdatedAt) return candidateUpdatedAt > winnerUpdatedAt;
+      if (candidate.row.threadId !== winner.row.threadId) {
+        return candidate.row.threadId > winner.row.threadId;
+      }
+      return candidate.row.backend < winner.row.backend;
+    }
+
     for (const key of keys) {
       let winner: IndexedAttachment | undefined;
       for (const candidate of index.byPr.get(key) ?? []) {
-        const candidateSettled = candidate.row.settledAt !== undefined;
-        const winnerSettled = winner?.row.settledAt !== undefined;
-        if (!winner || (winnerSettled && !candidateSettled)
-          || (winnerSettled === candidateSettled && !isRunning(winner) && isRunning(candidate))) {
+        if (isArchived(candidate)) continue;
+        // A locked idle thread has handed its PR off and must not mask active work.
+        if (candidate.row.lockedAt !== undefined && !isRunning(candidate)) continue;
+        if (!winner || outranks(candidate, winner)) {
           winner = candidate;
         }
       }

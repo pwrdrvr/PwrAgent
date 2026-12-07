@@ -40,11 +40,11 @@ export interface FactoryLiveReviewRef {
 export interface FactoryLocalPrStatePorts {
   /** Thread identity keys (`backend:threadId`) attached to this canonical PR key. */
   linkedThreadKeys: (prKey: string) => ReadonlySet<string> | undefined;
-  /** Batch-read overlay state (snoozedUntil, settledAt, title, model) per backend. */
+  /** Batch-read overlay state (snoozedUntil, settledAt, lock, title, model) per backend. */
   readOverlays: (
     backend: AppServerBackendKind,
     threadIds: string[],
-  ) => Promise<Record<string, Pick<ThreadOverlayState, "snoozedUntil" | "settledAt" | "title" | "titleSource" | "model"> | undefined>>;
+  ) => Promise<Record<string, Pick<ThreadOverlayState, "snoozedUntil" | "settledAt" | "lock" | "title" | "titleSource" | "model"> | undefined>>;
   /** Optional in-memory cached navigation metadata (title, model) with zero extra RPCs or SQLite reads. */
   cachedThreadMeta?: (identity: { backend: AppServerBackendKind; threadId: string }) => {
     title?: string;
@@ -107,7 +107,10 @@ function compareThreadSummaries(left: FactoryLinkedThreadSummary, right: Factory
     const rightUntil = right.snoozedUntil ?? Number.POSITIVE_INFINITY;
     if (leftUntil !== rightUntil) return leftUntil - rightUntil;
   }
-  return left.threadRef < right.threadRef ? -1 : left.threadRef > right.threadRef ? 1 : 0;
+  const leftUpdated = left.updatedAt ?? 0;
+  const rightUpdated = right.updatedAt ?? 0;
+  if (leftUpdated !== rightUpdated) return rightUpdated - leftUpdated;
+  return left.threadRef > right.threadRef ? -1 : left.threadRef < right.threadRef ? 1 : 0;
 }
 
 /**
@@ -178,6 +181,7 @@ function summarizeFederatedPrThread(
     || thread.hasActiveSubAgent === true
     || thread.hasBackgroundTasks === true
   );
+  if (thread.lock !== undefined && !running) return undefined;
   const settled = thread.settledAt !== undefined;
   const snoozedUntil = thread.snoozedUntil;
   const snoozed = !settled
@@ -401,7 +405,7 @@ export async function collectFactoryLocalPrStates(
   // One batched SQLite overlay read per backend across the entire page.
   const overlaysByKey = new Map<
     string,
-    Pick<ThreadOverlayState, "snoozedUntil" | "settledAt" | "title" | "titleSource" | "model"> | undefined
+    Pick<ThreadOverlayState, "snoozedUntil" | "settledAt" | "lock" | "title" | "titleSource" | "model"> | undefined
   >();
   await Promise.all([...idsByBackend.entries()].map(async ([backend, threadIdSet]) => {
     const overlays = await ports.readOverlays(backend, [...threadIdSet]);
@@ -457,25 +461,31 @@ export async function collectFactoryLocalPrStates(
       if (unnamed && (!prHeadLower || unnamed.has("") || unnamed.has(prHeadLower))) {
         liveReviewRunning = true;
       }
+      const locked = overlay?.lock !== undefined;
       const settled = overlay?.settledAt !== undefined;
       const snoozedUntil = overlay?.snoozedUntil;
       const snoozed = !settled
         && snoozedUntil !== undefined
         && Number.isFinite(snoozedUntil)
         && now < snoozedUntil;
+      const meta = getCachedThreadMeta(identity);
       const summary: FactoryLinkedThreadSummary = {
         threadRef: buildThreadUrl({ backend: identity.backend, threadId: identity.threadId }),
+        ...(meta?.updatedAt !== undefined ? { updatedAt: meta.updatedAt } : {}),
         running: identity.running,
         snoozed,
         ...(snoozed ? { snoozedUntil } : {}),
         settled,
       };
-      return { identity, overlay, summary };
+      return { identity, overlay, meta, locked, summary };
     });
-    pairedSummaries.sort((left, right) => compareThreadSummaries(left.summary, right.summary));
+    // Exclude idle locked threads from active Factory display while keeping them in
+    // review scanning so existing managed reviews on the PR head are preserved.
+    const visiblePairedSummaries = pairedSummaries.filter((entry) => !entry.locked || entry.identity.running);
+    visiblePairedSummaries.sort((left, right) => compareThreadSummaries(left.summary, right.summary));
     // Only enrich title/harness for the bounded top MAX_THREADS_PER_PR threads that can survive slicing.
-    for (const entry of pairedSummaries.slice(0, MAX_THREADS_PER_PR)) {
-      const meta = getCachedThreadMeta(entry.identity);
+    for (const entry of visiblePairedSummaries.slice(0, MAX_THREADS_PER_PR)) {
+      const meta = entry.meta;
       const overlayTitle = cleanCachedThreadTitle(
         entry.overlay?.title,
         entry.overlay?.titleSource,
@@ -487,16 +497,20 @@ export async function collectFactoryLocalPrStates(
         : (cachedTitle ?? overlayTitle);
       const model = cleanCachedModel(meta?.model) ?? cleanCachedModel(entry.overlay?.model);
       const harnessLabel = model || meta ? formatFactoryHarnessLabel(entry.identity.backend, model) : undefined;
-      if (meta?.updatedAt) entry.summary.updatedAt = meta.updatedAt;
       if (title) entry.summary.title = title;
       if (harnessLabel) entry.summary.harnessLabel = harnessLabel;
     }
-    const localSummaries = pairedSummaries.map((entry) => entry.summary);
+    const localSummaries = visiblePairedSummaries.map((entry) => entry.summary);
     const seenRefs = new Set(localSummaries.map((entry) => entry.threadRef));
-    const summaries = [
+    const combinedSummaries = [
       ...localSummaries,
       ...federatedSummaries.filter((entry) => !seenRefs.has(entry.threadRef)),
     ];
+    // Once an active (unsettled) thread owns the PR, hide superseded settled threads.
+    const hasUnsettledThread = combinedSummaries.some((entry) => !entry.settled);
+    const summaries = hasUnsettledThread
+      ? combinedSummaries.filter((entry) => !entry.settled)
+      : combinedSummaries;
 
     const reviewState = async (): Promise<LocalReviewState> => {
       if (liveReviewRunning || !pr.headOid || pairedSummaries.length === 0) return {};

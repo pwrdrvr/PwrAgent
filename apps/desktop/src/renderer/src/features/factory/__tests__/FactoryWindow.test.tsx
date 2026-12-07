@@ -3726,3 +3726,116 @@ it("keeps PR chips green on inconclusive selected evidence and applies live pull
   });
   expect(setTranscriptPullRequests).not.toHaveBeenCalled();
 });
+
+it("refreshes PR projections and autopilot linked threads when thread PR attachment, lock, or settle events arrive", async () => {
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const oldRef = "pwragent://thread/01a21005-870e-78f2-b328-445ca33826a3?backend=codex";
+  const newRef = "pwragent://thread/01a25270-b89b-74c1-8ea1-632af81d0433?backend=codex";
+  let replaced = false;
+
+  const readFactoryProject = vi.fn(async (): Promise<FactoryProjectProjection> => ({
+    projectKey,
+    repository: repo,
+    authority: { source: "local_owner_github", observedAt: Date.now() },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: [{
+      number: 4371,
+      title: "feat(agent-core): relay Codex agent tools over private IPC",
+      url: "https://github.com/northwind-labs/Aster/pull/4371",
+      lifecycle: "open",
+      draft: true,
+      firstParty: true,
+      revision: { headOid, baseOid },
+      localState: {
+        threads: replaced
+          ? [{ threadRef: newRef, title: "Replacement thread", running: true, snoozed: false, settled: false, updatedAt: 2_000 }]
+          : [{ threadRef: oldRef, title: "Old thread", running: false, snoozed: false, settled: false, updatedAt: 1_000 }],
+        agentRunning: replaced,
+        snoozed: false,
+        settled: false,
+      },
+    }],
+  }));
+  const factoryAutopilot = vi.fn(async () => ({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/FACTORY.md", found: false },
+      autopilot: { mode: "off", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: false },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" },
+      seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 30,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    runs: [],
+    observeSummary: {
+      windowDays: 9,
+      rows: [],
+      mergedCount: 0,
+      revertedCount: 0,
+      spendUsd: 0,
+      capUsd: 270,
+    },
+    observeEntries: [],
+    observedAt: Date.now(),
+    linkedThreadsByPrUrl: {
+      "https://github.com/northwind-labs/aster/pull/4371": replaced
+        ? { backend: "codex", threadId: "01a25270-b89b-74c1-8ea1-632af81d0433", threadRef: newRef, title: "Replacement thread", running: true, openPrCount: 1, canCloseAndSettle: false }
+        : { backend: "codex", threadId: "01a21005-870e-78f2-b328-445ca33826a3", threadRef: oldRef, title: "Old thread", running: false, openPrCount: 1, canCloseAndSettle: true },
+    },
+  }));
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject,
+    factoryAutopilot,
+    onAgentEvent: (listener: (event: AgentEvent) => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  });
+  window.localStorage.setItem(
+    "pwragent.factory.viewPreferences",
+    JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }),
+  );
+  render(<FactoryWindow />);
+  await load();
+
+  const initialReads = readFactoryProject.mock.calls.length;
+  const initialAutopilotCalls = factoryAutopilot.mock.calls.length;
+
+  // Simulate creating/attaching the replacement thread and locking/settling the old thread.
+  replaced = true;
+  await act(async () => {
+    for (const listener of listeners) {
+      listener({
+        backend: "codex",
+        notification: {
+          method: "thread/pullRequests/updated",
+          params: { threadId: "01a25270-b89b-74c1-8ea1-632af81d0433", prs: [] },
+        },
+      } as AgentEvent);
+      listener({
+        backend: "codex",
+        notification: {
+          method: "thread/lock/updated",
+          params: { threadId: "01a21005-870e-78f2-b328-445ca33826a3", lock: { lockedAt: Date.now(), source: "agent_tool" } },
+        },
+      } as AgentEvent);
+    }
+    await new Promise((resolve) => setTimeout(resolve, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS + 60));
+  });
+
+  await waitFor(() => {
+    expect(readFactoryProject.mock.calls.length).toBeGreaterThan(initialReads);
+    expect(factoryAutopilot.mock.calls.length).toBeGreaterThan(initialAutopilotCalls);
+  });
+});

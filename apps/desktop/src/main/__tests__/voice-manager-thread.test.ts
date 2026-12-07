@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   isVoiceManagerThread,
   openVoiceManagerThread,
+  VOICE_MANAGER_AGENT_INSTRUCTIONS,
+  VOICE_MANAGER_AGENT_NAME,
   VOICE_MANAGER_THREAD_TITLE,
 } from "../native-voice/voice-manager-thread";
 
@@ -26,21 +28,31 @@ function deps(options: {
   threads?: Array<{ id: string; archivedAt?: number }>;
   launchpadBackend?: string;
   tokenMiserEnabled?: boolean;
+  overlayAgent?: { name: string; instructions: string; instructionsDelivery?: "workspace-file" };
+  prepareResult?: { status: "ready" | "needs_rotation" };
 } = {}) {
   const startThread = vi.fn(async (_params: Record<string, unknown>) => ({ backend: "codex", threadId: "sample-made" }));
   const renameThread = vi.fn(async () => ({}));
   const setThreadTokenMiser = vi.fn(async () => ({}));
+  const setThreadAgent = vi.fn(async () => ({}));
+  const prepareVoiceManagerThread = vi.fn(async () => options.prepareResult ?? { status: "ready" as const });
   const setVoiceManagerThread = vi.fn();
   const listThreads = vi.fn(async () => options.threads ?? []);
   return {
-    startThread, renameThread, setThreadTokenMiser, setVoiceManagerThread, listThreads,
+    startThread, renameThread, setThreadTokenMiser, setThreadAgent, prepareVoiceManagerThread, setVoiceManagerThread, listThreads,
     deps: {
       workspaceDir: () => workspace,
-      registry: { startThread, renameThread, listThreads, setThreadTokenMiser } as never,
+      registry: { startThread, renameThread, listThreads, setThreadTokenMiser, prepareVoiceManagerThread } as never,
       overlayStore: {
         getVoiceManagerThread: () => options.remembered,
         getThreadOverlayState: async () =>
-          options.tokenMiserEnabled === undefined ? undefined : { tokenMiserEnabled: options.tokenMiserEnabled },
+          options.tokenMiserEnabled === undefined && options.overlayAgent === undefined
+            ? undefined
+            : {
+                ...(options.tokenMiserEnabled !== undefined ? { tokenMiserEnabled: options.tokenMiserEnabled } : {}),
+                ...(options.overlayAgent !== undefined ? { agent: options.overlayAgent } : {}),
+              },
+        setThreadAgent,
         setVoiceManagerThread,
         getLaunchpadDefaults: async () => ({
           backend: options.launchpadBackend ?? "codex",
@@ -96,6 +108,11 @@ describe("Voice manager thread", () => {
       expect(written).toContain("Never use handoff_task");
       expect(written).not.toMatch(/with handoff_task/);
       expect(written).toContain("backends list_instance_projects returns");
+      // Guardrails against mid-turn intent narration, shell detours, raw SHA branchName, and lock-only handoffs.
+      expect(written).toContain("Do not narrate multi-sentence plans");
+      expect(written).toContain("rather than a raw commit SHA");
+      expect(written).toContain("settle (settled=true) the superseded thread");
+      expect(written).toContain("reading ~/.pwragent/AGENTS.md before calling create_instance_thread");
     }
   });
 
@@ -148,5 +165,49 @@ describe("Voice manager thread", () => {
     const store = { getVoiceManagerThread: () => ({ backend: "codex", threadId: "sample-kept" }) };
     expect(isVoiceManagerThread("sample-kept", store)).toBe(true);
     expect(isVoiceManagerThread("sample-other", store)).toBe(false);
+  });
+
+  it("refreshes stale persisted overlay instructions on a reused manager and avoids writes once current", async () => {
+    const stale = deps({
+      remembered: { backend: "codex", threadId: "sample-kept" },
+      threads: [{ id: "sample-kept" }],
+      tokenMiserEnabled: false,
+      overlayAgent: { name: VOICE_MANAGER_AGENT_NAME, instructions: "Old instructions before Factory", instructionsDelivery: "workspace-file" },
+    });
+    expect(await openVoiceManagerThread(stale.deps)).toEqual({ status: "ready", threadId: "sample-kept", created: false });
+    expect(stale.prepareVoiceManagerThread).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: "sample-kept",
+      instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+      requiredTools: expect.arrayContaining(["read_factory_state", "read_factory_pr_evidence", "focus_factory_item"]),
+    }));
+    expect(stale.setThreadAgent).toHaveBeenCalledWith({
+      backend: "codex",
+      threadId: "sample-kept",
+      agent: {
+        name: VOICE_MANAGER_AGENT_NAME,
+        instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        instructionsDelivery: "workspace-file",
+      },
+    });
+
+    const current = deps({
+      remembered: { backend: "codex", threadId: "sample-kept" },
+      threads: [{ id: "sample-kept" }],
+      tokenMiserEnabled: false,
+      overlayAgent: { name: VOICE_MANAGER_AGENT_NAME, instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS, instructionsDelivery: "workspace-file" },
+    });
+    expect(await openVoiceManagerThread(current.deps)).toEqual({ status: "ready", threadId: "sample-kept", created: false });
+    expect(current.setThreadAgent).not.toHaveBeenCalled();
+  });
+
+  it("rotates to a fresh Voice manager thread when the remembered thread lacks callable Factory tools on a stock runtime", async () => {
+    const f = deps({
+      remembered: { backend: "codex", threadId: "sample-old-no-factory" },
+      threads: [{ id: "sample-old-no-factory" }],
+      prepareResult: { status: "needs_rotation" },
+    });
+    expect(await openVoiceManagerThread(f.deps)).toEqual({ status: "ready", threadId: "sample-made", created: true });
+    expect(f.startThread).toHaveBeenCalledOnce();
+    expect(f.setVoiceManagerThread).toHaveBeenCalledWith({ backend: "codex", threadId: "sample-made" });
   });
 });

@@ -39,7 +39,7 @@ function capabilitiesForMutation(
   ) {
     required.push("turn_control");
   }
-  if (request.pinned !== undefined || request.unread !== undefined) {
+  if (request.pinned !== undefined || request.unread !== undefined || request.settled !== undefined) {
     required.push("thread_navigation");
   }
   if (request.parentThreadId !== undefined || request.detachFromParent) {
@@ -241,6 +241,33 @@ export function createFederatedThreadMutationHandler(
       }
       if (request.locked === true) {
         await setLock(true);
+      }
+      if (request.settled !== undefined) {
+        if (!match.backend.setThreadSettledV1) {
+          throw new PwrAgentFederatedThreadInspectionError(
+            "invalid_arguments",
+            `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
+          );
+        }
+        try {
+          const settleResult = await match.backend.setThreadSettledV1({
+            backend: request.backend,
+            threadId: request.threadId,
+            settled: request.settled,
+          });
+          if (settleResult.refusal) {
+            throw new PwrAgentFederatedThreadInspectionError(
+              "invalid_arguments",
+              `Could not settle thread ${request.backend}:${request.threadId} on ${match.peer.label} (${settleResult.refusal}).`,
+            );
+          }
+        } catch (error) {
+          if (!hasFederationErrorCode(error, "method_not_found")) throw error;
+          throw new PwrAgentFederatedThreadInspectionError(
+            "invalid_arguments",
+            `${match.peer.label} runs a PwrAgent too old to settle a thread for another instance.`,
+          );
+        }
       }
     }
     return {

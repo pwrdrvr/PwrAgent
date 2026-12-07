@@ -779,17 +779,49 @@ function FactoryWorkspace(props: {
   }, [isFleetBusy, readFleetProjects]);
 
   const localRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const threadLifecycleRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
     const onAgentEvent = api?.onAgentEvent;
     if (!onAgentEvent) return undefined;
+    const scheduleThreadProjectionRefresh = () => {
+      if (scopedProjectsRef.current.length === 0) return;
+      coverageGenRef.current += 1;
+      for (const project of scopedProjectsRef.current) {
+        dirtyCoverageKeysRef.current.add(project.key);
+      }
+      if (coverageTimerRef.current !== undefined) clearTimeout(coverageTimerRef.current);
+      coverageTimerRef.current = setTimeout(() => {
+        coverageTimerRef.current = undefined;
+        flushDirtyCoverage();
+      }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+      if (threadLifecycleRefreshTimerRef.current !== undefined) {
+        clearTimeout(threadLifecycleRefreshTimerRef.current);
+      }
+      threadLifecycleRefreshTimerRef.current = setTimeout(() => {
+        threadLifecycleRefreshTimerRef.current = undefined;
+        setAutopilotRefreshNonce((n) => n + 1);
+      }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+    };
     const unsubscribe = onAgentEvent((event: AgentEvent) => {
       const method = event.notification.method;
-      if (
-        method === "turn/completed"
-        || method === "turn/started"
+      const isReplayedThreadStart = method === "thread/started"
+        && (event.notification.params as { navigationChanged?: boolean } | undefined)?.navigationChanged === false;
+      const isThreadLifecycleEvent = !isReplayedThreadStart && (
+        method === "thread/started"
+        || method === "thread/pullRequests/updated"
+        || method === "thread/lock/updated"
+        || method === "thread/settled/updated"
+        || method === "thread/snooze/updated"
         || method === "thread/archived"
+        || method === "thread/unarchived"
         || method === "thread/closed"
+        || method === "thread/name/updated"
+        || method === "turn/started"
+        || method === "turn/completed"
+      );
+      if (
+        isThreadLifecycleEvent
         || method === "thread/gitWorkingState/updated"
         || method === "factory/reviewCoverage/updated"
       ) {
@@ -798,6 +830,9 @@ function FactoryWorkspace(props: {
           localRefreshTimerRef.current = undefined;
           setLocalRefreshNonce((n) => n + 1);
         }, REVIEW_COVERAGE_REFRESH_DEBOUNCE_MS);
+      }
+      if (isThreadLifecycleEvent) {
+        scheduleThreadProjectionRefresh();
       }
       if (event.federationTarget?.scope === "remote") return;
       if (method === "pullRequest/status/updated") {
@@ -827,6 +862,10 @@ function FactoryWorkspace(props: {
       if (localRefreshTimerRef.current !== undefined) {
         clearTimeout(localRefreshTimerRef.current);
         localRefreshTimerRef.current = undefined;
+      }
+      if (threadLifecycleRefreshTimerRef.current !== undefined) {
+        clearTimeout(threadLifecycleRefreshTimerRef.current);
+        threadLifecycleRefreshTimerRef.current = undefined;
       }
       unsubscribe();
     };

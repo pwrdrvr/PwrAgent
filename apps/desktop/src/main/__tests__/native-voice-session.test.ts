@@ -245,6 +245,8 @@ describe("native voice ownership", () => {
     expect(NATIVE_VOICE_PROMPTS.director).toContain("including on follow-ups");
     expect(NATIVE_VOICE_PROMPTS.director).toContain("idle selection stays current");
     expect(NATIVE_VOICE_PROMPTS.director).toContain("no PR or to-do was identified");
+    expect(NATIVE_VOICE_PROMPTS.director).toContain("never paraphrase future-tense plans or intent in the past tense");
+    expect(NATIVE_VOICE_PROMPTS.thread).toContain("never paraphrase future-tense plans or intent in the past tense");
     await director.manager.stopOwner(1);
   });
 

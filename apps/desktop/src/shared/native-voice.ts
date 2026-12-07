@@ -11,6 +11,8 @@ export const NATIVE_VOICE_START_CHANNEL = "native-voice:start";
 export const NATIVE_VOICE_STOP_CHANNEL = "native-voice:stop";
 export const NATIVE_VOICE_TEXT_CHANNEL = "native-voice:text";
 export const NATIVE_VOICE_EVENT_CHANNEL = "native-voice:event";
+/** Agent name for the remembered Voice manager thread. */
+export const VOICE_MANAGER_AGENT_NAME = "Voice manager";
 /** Resolve (creating on first use) the thread director voice talks through. */
 export const NATIVE_VOICE_OPEN_MANAGER_CHANNEL = "native-voice:open-manager";
 /** Main window → main: what the operator is looking at, for `read_operator_focus`. */

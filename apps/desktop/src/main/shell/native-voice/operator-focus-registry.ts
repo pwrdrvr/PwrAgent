@@ -14,8 +14,19 @@ type WindowState = {
 
 const windows = new Map<number, WindowState>();
 const observers = new Set<(entry: Entry) => void>();
+type ActiveOperatorWindowResolver = () => { webContents: WebContents; kind: "main" | "factory" } | undefined;
+let activeWindowResolver: ActiveOperatorWindowResolver | undefined;
 // Native focus events move a window to the front. Destruction unlinks it in constant work.
 let newest: WindowState | undefined;
+
+/**
+ * Optional live OS focused-window lookup installed by the Electron shell.
+ * Catches missed BrowserWindow `focus` events (for example across macOS Spaces
+ * or full-screen transitions) without polling.
+ */
+export function setActiveOperatorWindowResolver(resolver: ActiveOperatorWindowResolver | undefined): void {
+  activeWindowResolver = resolver;
+}
 
 function unlink(window: WindowState): void {
   if (window.newer) window.newer.older = window.older;
@@ -60,8 +71,14 @@ export function publishOperatorFocus(params: {
   focus: OperatorFocusSnapshot;
   webContents: WebContents;
   now?: number;
+  /** True only when the publishing window currently holds OS focus. */
+  focused?: boolean;
+  kind?: "main" | "factory";
 }): void {
   if (params.webContents.isDestroyed()) return;
+  if (params.focused === true && params.kind) {
+    recordOperatorWindowFocus(params.webContents, params.kind);
+  }
   const entry = {
     focus: copyOperatorFocus(params.focus),
     webContents: params.webContents,
@@ -86,7 +103,20 @@ export function currentLocalMainOperatorFocusWebContents(): WebContents | undefi
   return lastFocusedWindow("main")?.webContents;
 }
 
+function syncActiveOperatorWindow(): void {
+  if (!activeWindowResolver) return;
+  let active: { webContents: WebContents; kind: "main" | "factory" } | undefined;
+  try {
+    active = activeWindowResolver();
+  } catch {
+    return;
+  }
+  if (!active || active.webContents.isDestroyed()) return;
+  recordOperatorWindowFocus(active.webContents, active.kind);
+}
+
 function lastFocusedWindow(kind?: "main"): WindowState | undefined {
+  syncActiveOperatorWindow();
   let window = newest;
   while (window) {
     const older = window.older;
@@ -166,6 +196,7 @@ function copyOperatorFocus(focus: OperatorFocusSnapshot): OperatorFocusSnapshot 
 export function resetOperatorFocusRegistry(): void {
   windows.clear();
   newest = undefined;
+  activeWindowResolver = undefined;
 }
 
 const MAX_TEXT = 500;

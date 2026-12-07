@@ -136,7 +136,7 @@ function descriptionForOperation(
     case "list_instance_projects":
       return "List an instance's projects and backends. Get instanceId from list_federation_instances. Use projectKey with create_instance_thread. Projects include label, path, and launchpad status. models lists exact IDs. Match modelOptions.label and pass its id to create_instance_thread or handoff_task. IDs may be aliases. Older responses may omit modelOptions.";
     case "create_instance_thread":
-      return "Create a thread in a project on a selected instance. Get instanceId and projectKey from the list tools. Input becomes the first prompt. Use groupingMode=none (default) for independent work, including similar audits in another project. Use subthread for one coordinated deliverable across repositories or instances. Settings inherit from the launchpad, then the instance. Set backend when the requested provider differs from the launchpad. Set other overrides only when requested. Read ~/.pwragent/AGENTS.md for startup preferences when it exists. Use handoff_task for local workspace or grouping controls. Startup can take minutes. Do not retry pending creation. Check search_federation_threads instead. Return threadLink verbatim. Keep instanceId for remote calls.";
+      return "Create a thread in a project on a selected instance. Get instanceId and projectKey from the list tools. Input becomes the first prompt. Use groupingMode=none (default) for independent work; subthread for one coordinated deliverable. Settings inherit from launchpad then instance; pass overrides only when requested. Honor ~/.pwragent/AGENTS.md preferences if already in context; never run shell commands to read it when workspace commands are disallowed. Use handoff_task for local workspace or grouping controls. Startup can take minutes; do not retry pending creation—check search_federation_threads. Return threadLink verbatim and keep instanceId for remote calls.";
     case "list_attention_threads":
       return "List the threads that need the operator's attention on this instance and every connected peer. It is the Attention queue each machine's sidebar shows. Each row says whether a turn is running, the thread is unread, or it is waiting on the operator's input. Use it to answer what needs attention, what is running, or what is waiting. Pass instanceId for one machine. Follow up with get_thread_status or read_thread for detail. Return threadLink verbatim. Keep instanceId for later remote calls.";
     case "search_federation_threads":
@@ -289,7 +289,7 @@ function inputSchemaForOperation(
           branchName: {
             type: "string",
             description:
-              "Optional existing base branch/ref for workMode=worktree, for example `origin/main`. This is not a new feature branch name.",
+              "Optional existing base branch/ref for workMode=worktree (e.g. `origin/main` or PR head branch `origin/<headBranch>`, not a raw commit SHA or new branch name).",
           },
           worktreeBase: { type: "string", enum: LAUNCHPAD_WORKTREE_BASES },
           requiredWorkMode: { type: "string", enum: LAUNCHPAD_WORK_MODES },
