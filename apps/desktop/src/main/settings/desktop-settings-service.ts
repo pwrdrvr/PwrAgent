@@ -3329,6 +3329,19 @@ export class DesktopSettingsService {
     await this.options.secretStore.deleteSecret("mcpStdioConnectionSecrets");
   }
 
+  /** Remote HTTP connections' secret headers and OAuth client secrets, one encrypted blob. */
+  async resolveMcpRemoteConnectionSecrets(): Promise<string | undefined> {
+    return await this.options.secretStore.getSecret("mcpRemoteConnectionSecrets");
+  }
+
+  async saveMcpRemoteConnectionSecrets(value: string): Promise<void> {
+    await this.options.secretStore.setSecret("mcpRemoteConnectionSecrets", value);
+  }
+
+  async clearMcpRemoteConnectionSecrets(): Promise<void> {
+    await this.options.secretStore.deleteSecret("mcpRemoteConnectionSecrets");
+  }
+
   async savePwrSnapMcpCredential(value: string): Promise<void> {
     await this.options.secretStore.setSecret("pwrsnapMcpCredential", value);
   }
@@ -6801,6 +6814,7 @@ function secretEnvironmentKey(
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "mcpStdioConnectionSecrets":
+    case "mcpRemoteConnectionSecrets":
     case "decisionLocalApiKey":
     case "typesafeJevApiKey":
     case "openaiTranscriptionApiKey":

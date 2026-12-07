@@ -842,4 +842,51 @@ describe("McpConnectionRegistry GitHub connections", () => {
     expect(new McpConnectionRegistry({ configPath: target }).get("gh")?.github)
       .toEqual({ account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: true });
   });
+
+  it("persists remote HTTP headers (plain + secret names only) and custom OAuth client config in config.toml", () => {
+    const target = configPath();
+    const registry = new McpConnectionRegistry({ configPath: target, randomId: () => "remote1" });
+    const created = registry.create({
+      displayName: "Google Workspace",
+      serverUrl: "https://mcp.workspace.example/mcp",
+      authMode: "oauth",
+      headers: [
+        { name: "X-Tenant", secret: false, value: "${TENANT_ID:-default}" },
+        { name: "X-Api-Key", secret: true },
+      ],
+      oauthClient: {
+        clientId: "client-abc",
+        hasClientSecret: true,
+        issuer: "https://accounts.google.com",
+        tokenEndpoint: "https://oauth2.googleapis.com/token",
+      },
+    });
+
+    const reread = new McpConnectionRegistry({ configPath: target }).get(created.id);
+    expect(reread?.headers).toEqual([
+      { name: "X-Tenant", secret: false, value: "${TENANT_ID:-default}" },
+      { name: "X-Api-Key", secret: true },
+    ]);
+    expect(reread?.oauthClient).toEqual({
+      clientId: "client-abc",
+      hasClientSecret: true,
+      issuer: "https://accounts.google.com",
+      tokenEndpoint: "https://oauth2.googleapis.com/token",
+    });
+
+    // Clearing headers and oauthClient removes those TOML keys cleanly.
+    const updated = registry.update({
+      connectionId: created.id,
+      headers: [],
+      oauthClient: null,
+      authMode: "none",
+    });
+    expect(updated.headersChanged).toBe(true);
+    expect(updated.oauthClientChanged).toBe(true);
+    expect(updated.authModeChanged).toBe(true);
+    const afterClear = new McpConnectionRegistry({ configPath: target }).get(created.id);
+    expect(afterClear?.headers).toBeUndefined();
+    expect(afterClear?.oauthClient).toBeUndefined();
+    expect(afterClear?.authMode).toBe("none");
+  });
 });

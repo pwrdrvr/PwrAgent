@@ -421,9 +421,9 @@ describe("agent-mcp-import", () => {
     }
   });
 
-  it("counts only IPC bearer tokens (not discarded HTTP headers) in remote secretCount", async () => {
+  it("counts secret HTTP headers and IPC bearer tokens in remote secretCount", async () => {
     const homeDir = await makeTempDir("pwragent-import-remote-secrets-");
-    const httpBearer = ["sk", "live", "discardedHttpHeader123456"].join("-");
+    const httpBearer = ["sk", "live", "storedHttpHeader123456"].join("-");
     const ipcBearer = "ipc-only-vault-token-999";
     await writeFile(
       path.join(homeDir, ".claude.json"),
@@ -447,7 +447,7 @@ describe("agent-mcp-import", () => {
     expect(JSON.stringify(scan)).not.toContain(ipcBearer);
 
     const byName = new Map(scan.candidates.map((c) => [c.serverName, c]));
-    expect(byName.get("remoteHttps")?.secretCount).toBe(0);
+    expect(byName.get("remoteHttps")?.secretCount).toBe(1);
     expect(byName.get("localIpc")?.secretCount).toBe(1);
   });
 
@@ -492,11 +492,22 @@ describe("agent-mcp-import", () => {
     expect(stdio?.warnings.some((w) => /env_vars.*AWS_PROFILE/.test(w))).toBe(true);
 
     const remote = byName.get("dotted_remote");
-    expect(remote?.secretCount).toBe(0);
+    expect(remote?.secretCount).toBe(1);
     expect(remote?.headers).toEqual([
       { name: "Authorization", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+      { name: "X-Api-Key", secret: false, value: "${MY_API_KEY}", hasValue: true, placeholder: false },
     ]);
-    expect(remote?.warnings.some((w) => /env_http_headers.*X-Api-Key/.test(w))).toBe(true);
+
+    const remoteCopyReq = await resolveAgentMcpCopyRequest(remote!.importId, {
+      homeDir,
+      env: { CODEX_HOME: codexHome },
+      platform: "darwin",
+    });
+    expect(remoteCopyReq.authMode).toBe("none");
+    expect(remoteCopyReq.headers).toEqual([
+      { name: "Authorization", secret: true, value: authVal },
+      { name: "X-Api-Key", secret: false, value: "${MY_API_KEY}" },
+    ]);
 
     const copyReq = await resolveAgentMcpCopyRequest(stdio!.importId, {
       homeDir,
@@ -507,6 +518,102 @@ describe("agent-mcp-import", () => {
       name: "GITHUB_TOKEN",
       secret: true,
       value: secret,
+    });
+  });
+
+  it("discovers and copies Antigravity and Kiro user/project MCP servers with static and env headers", async () => {
+    const homeDir = await makeTempDir("pwragent-import-agy-kiro-");
+    const projectDir = await makeTempDir("pwragent-import-kiro-project-");
+    const agySecret = ["sk", "antigravity", "998877665544332211"].join("_");
+    await mkdir(path.join(homeDir, ".gemini", "antigravity"), { recursive: true });
+    await writeFile(
+      path.join(homeDir, ".gemini", "antigravity", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          acme_api: {
+            serverUrl: "https://mcp.acme.example/mcp",
+            headers: {
+              Authorization: `Bearer ${agySecret}`,
+              "X-Tenant": "${ACME_TENANT:-default}",
+            },
+          },
+        },
+      }),
+      "utf8",
+    );
+    await mkdir(path.join(homeDir, ".kiro", "settings"), { recursive: true });
+    await writeFile(
+      path.join(homeDir, ".kiro", "settings", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          kiro_local: {
+            command: "npx",
+            args: ["-y", "kiro-mcp-demo"],
+          },
+        },
+      }),
+      "utf8",
+    );
+    await mkdir(path.join(projectDir, ".kiro", "settings"), { recursive: true });
+    await writeFile(
+      path.join(projectDir, ".kiro", "settings", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          kiro_proj: {
+            url: "https://mcp.project.example/mcp",
+            disabled: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const scan = await scanAgentMcpConfigs({
+      homeDir,
+      projectDirectories: [projectDir],
+      platform: "darwin",
+    });
+    expect(JSON.stringify(scan)).not.toContain(agySecret);
+
+    const agyCandidate = scan.candidates.find((c) => c.sourceId === "antigravity" && c.serverName === "acme_api");
+    expect(agyCandidate).toMatchObject({
+      sourceLabel: "Antigravity",
+      kind: "remote",
+      secretCount: 1,
+      canDirectImport: true,
+    });
+    expect(agyCandidate?.headers).toEqual([
+      { name: "Authorization", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+      { name: "X-Tenant", secret: false, value: "${ACME_TENANT:-default}", hasValue: true, placeholder: false },
+    ]);
+
+    const agyCopy = await resolveAgentMcpCopyRequest(agyCandidate!.importId, {
+      homeDir,
+      projectDirectories: [projectDir],
+      platform: "darwin",
+    });
+    expect(agyCopy).toMatchObject({
+      serverUrl: "https://mcp.acme.example/mcp",
+      authMode: "none",
+      headers: [
+        { name: "Authorization", secret: true, value: `Bearer ${agySecret}` },
+        { name: "X-Tenant", secret: false, value: "${ACME_TENANT:-default}" },
+      ],
+    });
+
+    const kiroUser = scan.candidates.find((c) => c.sourceId === "kiro" && c.scope === "user");
+    expect(kiroUser).toMatchObject({
+      sourceLabel: "Kiro",
+      serverName: "kiro_local",
+      kind: "stdio",
+      canDirectImport: true,
+    });
+
+    const kiroProj = scan.candidates.find((c) => c.sourceId === "kiro" && c.scope === "project");
+    expect(kiroProj).toMatchObject({
+      sourceLabel: "Kiro",
+      serverName: "kiro_proj",
+      disabled: true,
     });
   });
 

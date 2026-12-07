@@ -48,6 +48,20 @@ import {
   type StdioSpawn,
 } from "./mcp-stdio-launch";
 import { McpStdioSecretVault, type McpStdioSecretSettings } from "./mcp-stdio-secret-vault";
+import { McpRemoteSecretVault, type McpRemoteConnectionSecrets, type McpRemoteSecretSettings } from "./mcp-remote-secret-vault";
+import {
+  createRemoteHeadersFetch,
+  prepareRemoteHttpHeaders,
+  resolveRemoteHttpHeaders,
+} from "./mcp-http-headers";
+import {
+  parsePastedOAuthCallbackUrl,
+  prepareRemoteOAuthClient,
+} from "./mcp-oauth-client-policy";
+import {
+  extractServerInfoIconSrc,
+  McpServerIconCache,
+} from "./mcp-server-icons";
 import {
   ConnectionRpcClient,
   McpToolReauthorized,
@@ -92,6 +106,11 @@ import {
   isBuiltInMcpConnectionId,
   isMcpConnectionToolApproval,
   type CreateMcpConnectionRequest,
+  type McpHttpHeaderInput,
+  type McpOAuthClientInput,
+  type ResolveMcpConnectionIconsRequest,
+  type ResolveMcpConnectionIconsResponse,
+  type SubmitMcpAuthorizationCallbackRequest,
   type ListMcpConnectionToolsRequest,
   type ListMcpConnectionToolsResponse,
   type ProbeMcpConnectionRequest,
@@ -421,6 +440,10 @@ export type McpConnectionGatewayServiceOptions = {
   gatewayEnabled?: () => boolean;
   /** Secret environment values for local command connections. */
   stdioSecrets?: McpStdioSecretVault;
+  /** Secret HTTP headers and OAuth client secrets for remote HTTP connections. */
+  remoteSecrets?: McpRemoteSecretVault;
+  /** Server-side MCP icon cache (`serverInfo.icons` + safe favicon data URLs). */
+  serverIcons?: McpServerIconCache;
   /** Test seam: starts a local command's process. */
   stdioSpawn?: StdioSpawn;
   /**
@@ -521,6 +544,7 @@ export function htmlResponse(
     connectionId?: string;
     displayName?: string;
     liveStatus?: boolean;
+    hasServerIcon?: boolean;
   } = {},
 ): string {
   const safeTitle = escapeHtml(title);
@@ -594,7 +618,9 @@ export function htmlResponse(
       <div class="line" aria-hidden="true"><span class="signal"></span></div>
       <div class="app">${brandedMark
         ? `<span class="app-icon"><img class="app-mark" src="/assets/${brandedMark}.png" alt=""></span>`
-        : `<span class="app-icon" aria-hidden="true">MCP</span>`}<span>${safeDisplayName}</span></div>
+        : options.hasServerIcon
+          ? `<span class="app-icon"><img class="app-mark" src="/assets/server-icon" alt=""></span>`
+          : `<span class="app-icon" aria-hidden="true">MCP</span>`}<span>${safeDisplayName}</span></div>
     </div>
     <div class="status"><span class="status-dot"></span><span id="status">${liveStatus ? "Finishing secure connection…" : "Connection stopped"}</span></div>
     <!-- Names the app that opened this window. The heading names PwrAgent
@@ -752,6 +778,7 @@ export class McpConnectionGatewayService {
   private readonly threadHandovers = new Map<string, number>();
   private readonly browserSignIns = new WeakMap<McpOAuthSessionCoordinator, McpBrowserSignIn>();
   private readonly coordinators = new Map<string, McpOAuthSessionCoordinator>();
+  private readonly loadedOAuthClientSecrets = new Map<string, string>();
   /**
    * The authorization currently out in the browser, per connection.
    *
@@ -767,6 +794,11 @@ export class McpConnectionGatewayService {
   private readonly pendingAuthorizations = new Map<string, {
     abandon: (reason: string) => void;
     automatic: boolean;
+    startedAt: number;
+    authorizationUrl?: string;
+    redirectUrl?: string;
+    submitCallbackUrl?: (rawCallbackUrl: string) => void;
+    completion?: Promise<McpConnectionStatus>;
   }>();
   private readonly discoveryHealth = new Map<string, NonNullable<McpConnectionStatus["discovery"]>>();
   // Removed from lookup immediately on automatic reauthorization. Calls
@@ -841,6 +873,8 @@ export class McpConnectionGatewayService {
   private readonly threadSandboxes: NonNullable<McpConnectionGatewayServiceOptions["threadSandboxes"]>;
   private readonly changeListeners = new Set<(event: McpConnectionsChangedEvent) => void>();
   private readonly stdioSecrets: McpStdioSecretVault;
+  private readonly remoteSecrets: McpRemoteSecretVault;
+  private readonly serverIcons: McpServerIconCache;
   private readonly stdioSpawn?: StdioSpawn;
   private readonly resolveStdioSearchEnv: () => Promise<NodeJS.ProcessEnv>;
   private readonly stdioTestTimeoutMs: number;
@@ -928,6 +962,12 @@ export class McpConnectionGatewayService {
     this.stdioSecrets = options.stdioSecrets ?? new McpStdioSecretVault(
       hasStdioSecretStore(this.settings) ? { settings: this.settings } : {},
     );
+    this.remoteSecrets = options.remoteSecrets ?? new McpRemoteSecretVault(
+      hasRemoteSecretStore(this.settings) ? { settings: this.settings } : {},
+    );
+    this.serverIcons = options.serverIcons ?? new McpServerIconCache({
+      fetchFn: this.fetchFn,
+    });
     this.threadSandboxes = options.threadSandboxes ?? desktopThreadSandboxes;
     this.boat = new BoatConnection({
       secrets: this.stdioSecrets,
@@ -1143,12 +1183,53 @@ export class McpConnectionGatewayService {
     }
     const ipcBearerToken = request.ipcBearerToken === undefined ? undefined : normalizeMcpIpcBearerToken(request.ipcBearerToken);
     if (ipcBearerToken !== undefined && !isMcpIpcUrl(request.serverUrl)) throw new Error("Session bearer tokens require a local IPC URL.");
+    const ipc = isMcpIpcUrl(request.serverUrl);
+    if (ipc && (request.headers?.length || request.oauthClient)) {
+      throw new Error("Local IPC connections do not support HTTP headers or OAuth clients.");
+    }
+    const preparedHeaders = !ipc ? prepareRemoteHttpHeaders(request.headers) : undefined;
+    const preparedOAuth = !ipc && request.oauthClient
+      ? prepareRemoteOAuthClient(request.oauthClient)
+      : undefined;
+    const hasAuthHeader = Boolean(
+      preparedHeaders?.headers.some((entry) =>
+        entry.secret || /^(?:authorization|x-api-key|api-key|apikey|x-auth-token)$/i.test(entry.name)),
+    );
+    const authMode: "oauth" | "none" = ipc
+      ? "none"
+      : request.authMode !== undefined
+        ? request.authMode
+        : preparedOAuth
+          ? "oauth"
+          : hasAuthHeader
+            ? "none"
+            : "oauth";
+    if (authMode !== "oauth" && preparedOAuth) {
+      throw new Error("Custom OAuth client settings apply only to OAuth connections.");
+    }
     const connection = this.registry.create({
       displayName: request.displayName,
       serverUrl: request.serverUrl,
+      authMode,
+      ...(preparedHeaders?.headers.length ? { headers: preparedHeaders.headers } : {}),
+      ...(preparedOAuth ? { oauthClient: preparedOAuth.config } : {}),
     });
     try {
-      if (ipcBearerToken) await this.credentialVault.write(connection.id, { resourceUrl: connection.serverUrl, ipcBearerToken });
+      if (ipcBearerToken) {
+        await this.credentialVault.write(connection.id, { resourceUrl: connection.serverUrl, ipcBearerToken });
+      }
+      const hasRemoteSecrets = Boolean(
+        preparedOAuth?.clientSecret
+        || (preparedHeaders && Object.keys(preparedHeaders.secretValues).length > 0),
+      );
+      if (hasRemoteSecrets) {
+        await this.remoteSecrets.write(connection.id, {
+          ...(preparedHeaders && Object.keys(preparedHeaders.secretValues).length > 0
+            ? { headers: preparedHeaders.secretValues }
+            : {}),
+          ...(preparedOAuth?.clientSecret ? { oauthClientSecret: preparedOAuth.clientSecret } : {}),
+        });
+      }
     } catch (error) {
       this.registry.remove(connection.id);
       throw error;
@@ -1781,13 +1862,16 @@ export class McpConnectionGatewayService {
     return await this.sandboxer.openLink(target);
   }
 
-  async authorizeConnection(connectionId: string): Promise<McpConnectionStatus> {
+  async authorizeConnection(
+    connectionId: string,
+    options: { openBrowser?: boolean } = {},
+  ): Promise<McpConnectionStatus> {
     const ownership = await this.ensureOwnerBroker();
     if (!ownership.owned) {
       return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
         ownership.holder,
         "broker/authorize",
-        { connectionId },
+        { connectionId, ...(options.openBrowser === false ? { openBrowser: false } : {}) },
       ));
     }
     const connection = this.requireConnection(connectionId);
@@ -1796,6 +1880,9 @@ export class McpConnectionGatewayService {
     }
     if (connection.kind === "stdio") {
       throw new Error(`${connection.displayName} is a local command. It has nothing to sign in to.`);
+    }
+    if (connection.kind === "remote" && connection.authMode === "none") {
+      return this.announced(await this.connectionStatus(connection));
     }
     if (connection.kind === "github") {
       // The sign-in lives in gh or in the stored token. Re-reading it is
@@ -1830,7 +1917,31 @@ export class McpConnectionGatewayService {
       }
       return this.announced(await this.connectionStatus(connection));
     }
-    return await this.authorizeRemote(connection);
+    return await this.authorizeRemote(connection, undefined, undefined, undefined, options.openBrowser !== false);
+  }
+
+  /**
+   * Complete an in-flight OAuth sign-in by pasting the browser's final
+   * callback URL (for remote/headless hosts or browsers on another device).
+   */
+  async submitAuthorizationCallback(
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ): Promise<McpConnectionStatus> {
+    const ownership = await this.ensureOwnerBroker();
+    if (!ownership.owned) {
+      return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
+        ownership.holder,
+        "broker/submit-authorize-callback",
+        request,
+      ));
+    }
+    const connection = this.requireConnection(request.connectionId);
+    const pending = this.pendingAuthorizations.get(connection.id);
+    if (!pending?.submitCallbackUrl || !pending.completion) {
+      throw new Error(`No sign-in is waiting for ${connection.displayName}. Start Authorize again.`);
+    }
+    pending.submitCallbackUrl(request.callbackUrl);
+    return await pending.completion;
   }
 
   private async authorizeRemote(
@@ -1838,20 +1949,38 @@ export class McpConnectionGatewayService {
     assertAllowed?: () => void,
     silentWindow?: AbortSignal,
     requireWaiter?: () => Promise<void>,
+    openBrowser = true,
   ): Promise<McpConnectionStatus> {
     const connectionId = connection.id;
     assertAllowed?.();
+    const coordinator = await this.ensureCoordinatorFor(connection);
     // Restore the first attempt's state before its callback rejection runs.
-    this.coordinatorFor(connection).abandonAuthorization();
+    coordinator.abandonAuthorization();
     this.abandonPendingAuthorization(
       connectionId,
       `A newer ${connection.displayName} authorization replaced this one.`,
     );
     const controller = new AbortController();
-    const coordinator = this.coordinatorFor(connection);
     let callback: Awaited<ReturnType<typeof this.createOAuthCallback>> | undefined;
-    const pending = {
+    let resolveCompletion: ((status: McpConnectionStatus) => void) | undefined;
+    let rejectCompletion: ((error: unknown) => void) | undefined;
+    const completion = new Promise<McpConnectionStatus>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    completion.catch(() => {});
+    const pending: {
+      abandon: (reason: string) => void;
+      automatic: boolean;
+      startedAt: number;
+      authorizationUrl?: string;
+      redirectUrl?: string;
+      submitCallbackUrl?: (rawCallbackUrl: string) => void;
+      completion: Promise<McpConnectionStatus>;
+    } = {
       automatic: Boolean(assertAllowed),
+      startedAt: Date.now(),
+      completion,
       abandon: (reason: string) => {
         controller.abort(new Error(reason));
         callback?.abandon(reason);
@@ -1871,7 +2000,14 @@ export class McpConnectionGatewayService {
       await this.closeConnectionSessions(connectionId, Boolean(assertAllowed));
       check();
       const authorizationState = randomBytes(24).toString("base64url");
-      callback = await this.createOAuthCallback(authorizationState, connection.displayName, connectionId);
+      callback = await this.createOAuthCallback(
+        authorizationState,
+        connection.displayName,
+        connectionId,
+        this.serverIcons.peek(connection.serverUrl),
+      );
+      pending.redirectUrl = callback.url.href;
+      pending.submitCallbackUrl = callback.submitCallbackUrl;
       if (controller.signal.aborted) callback.abandon("Sign-in was cancelled.");
       check();
       await coordinator.authorize({
@@ -1884,7 +2020,22 @@ export class McpConnectionGatewayService {
           check();
           silentWindow?.throwIfAborted();
           silentWindow?.removeEventListener("abort", stopBeforeRedirect);
-          await this.openAuthorizationUrl(url);
+          pending.authorizationUrl = url.href;
+          this.announceChanged([connectionId]);
+          if (openBrowser) {
+            try {
+              await this.openAuthorizationUrl(url);
+            } catch (openError) {
+              // On headless/remote hosts where no local browser can open, keep
+              // the pending authorization alive so the operator can copy the
+              // link and paste back the callback URL.
+              if (assertAllowed) throw openError;
+              connectionLog.warn("Could not open local browser for MCP OAuth; paste-back remains available", {
+                connectionId,
+                error: openError instanceof Error ? openError.message : String(openError),
+              });
+            }
+          }
         },
         waitForCode: callback.waitForCode,
       });
@@ -1894,7 +2045,9 @@ export class McpConnectionGatewayService {
         "connected",
         `PwrAgent can now offer ${connection.displayName} to the agents and threads you choose.`,
       );
-      return this.announced(await this.connectionStatus(connection));
+      const result = this.announced(await this.connectionStatus(connection));
+      resolveCompletion?.(result);
+      return result;
     } catch (cause) {
       callback?.complete(
         "failed",
@@ -1905,6 +2058,7 @@ export class McpConnectionGatewayService {
       // Its sessions are already closed and its state moved; other windows
       // must hear it as they would a success.
       this.announceChanged([connectionId]);
+      rejectCompletion?.(cause);
       throw cause;
     } finally {
       silentWindow?.removeEventListener("abort", stopBeforeRedirect);
@@ -2026,18 +2180,147 @@ export class McpConnectionGatewayService {
     if (request.stdio !== undefined) {
       throw new Error("A remote server has no command. Remove it and add a local command instead.");
     }
-    const { connection, serverUrlChanged } = this.registry.update({
+    const targetUrl = request.serverUrl ?? existing.serverUrl;
+    const targetIpc = isMcpIpcUrl(targetUrl);
+    if (targetIpc && (request.headers?.length || request.oauthClient)) {
+      throw new Error("Local IPC connections do not support HTTP headers or OAuth clients.");
+    }
+    // Never carry stored remote secrets (API-key headers or OAuth client secret)
+    // across an origin change.
+    const originChanged = !targetIpc && !hasSameRemoteOrigin(existing.serverUrl, targetUrl);
+    // Only tolerate a vault read failure when old secrets are being discarded
+    // anyway (origin change or switch to IPC); otherwise failing closed prevents
+    // an unrelated edit from silently overwriting stored secrets with `{}`.
+    const previousRemoteSecrets: McpRemoteConnectionSecrets = hasStoredRemoteSecrets(existing)
+      ? (targetIpc || originChanged
+          ? await this.remoteSecrets.read(existing.id).catch((): McpRemoteConnectionSecrets => ({ headers: {} }))
+          : await this.remoteSecrets.read(existing.id))
+      : { headers: {} };
+    const reusableRemoteSecrets: McpRemoteConnectionSecrets = originChanged
+      ? { headers: {} }
+      : previousRemoteSecrets;
+
+    const preparedHeaders = request.headers !== undefined
+      ? prepareRemoteHttpHeaders(request.headers, reusableRemoteSecrets.headers)
+      : undefined;
+    const preparedOAuth = request.oauthClient === null
+      ? null
+      : request.oauthClient !== undefined
+        ? prepareRemoteOAuthClient(request.oauthClient, reusableRemoteSecrets.oauthClientSecret)
+        : undefined;
+
+    const nextAuthMode: "oauth" | "none" = targetIpc
+      ? "none"
+      : request.authMode !== undefined
+        ? request.authMode
+        : existing.authMode === "none" && !isMcpIpcUrl(existing.serverUrl)
+          ? "none"
+          : "oauth";
+    const effectiveOAuthClient = preparedOAuth === null
+      ? undefined
+      : preparedOAuth !== undefined
+        ? preparedOAuth.config
+        : existing.oauthClient;
+    if (nextAuthMode !== "oauth" && effectiveOAuthClient && request.oauthClient !== null) {
+      if (request.oauthClient !== undefined) {
+        throw new Error("Custom OAuth client settings apply only to OAuth connections.");
+      }
+    }
+    const clearOAuthClientForNone = nextAuthMode !== "oauth" && existing.oauthClient !== undefined;
+    const droppedSecretHeadersOnOriginChange = originChanged
+      && preparedHeaders === undefined
+      && Boolean(existing.headers?.some((entry) => entry.secret));
+    const clearedOAuthClientSecretOnOriginChange = originChanged
+      && preparedOAuth === undefined
+      && nextAuthMode === "oauth"
+      && existing.oauthClient?.hasClientSecret === true;
+
+    const nextRemoteSecrets = {
+      headers: targetIpc
+        ? {}
+        : preparedHeaders !== undefined
+          ? preparedHeaders.secretValues
+          : (reusableRemoteSecrets.headers ?? {}),
+      ...(!targetIpc && nextAuthMode === "oauth"
+        ? preparedOAuth === null
+          ? {}
+          : preparedOAuth !== undefined
+            ? (preparedOAuth.clientSecret ? { oauthClientSecret: preparedOAuth.clientSecret } : {})
+            : (reusableRemoteSecrets.oauthClientSecret
+              ? { oauthClientSecret: reusableRemoteSecrets.oauthClientSecret }
+              : {})
+        : {}),
+    };
+    const mustClearOldSecrets = hasStoredRemoteSecrets(existing) && (originChanged || targetIpc);
+    const remoteSecretsChanged = mustClearOldSecrets || !sameRemoteSecrets(previousRemoteSecrets, nextRemoteSecrets);
+
+    const {
+      connection,
+      serverUrlChanged,
+      authModeChanged,
+      headersChanged,
+      oauthClientChanged,
+    } = this.registry.update({
       connectionId: request.connectionId,
       displayName: request.displayName,
       serverUrl: request.serverUrl,
       autoReauthorize: request.autoReauthorize,
+      ...(existing.kind === "remote" && !targetIpc && request.authMode !== undefined
+        ? { authMode: nextAuthMode }
+        : {}),
+      ...(preparedHeaders !== undefined
+        ? { headers: preparedHeaders.headers }
+        : targetIpc && existing.headers?.length
+          ? { headers: [] }
+          : droppedSecretHeadersOnOriginChange
+            ? { headers: (existing.headers ?? []).filter((entry) => !entry.secret) }
+            : {}),
+      ...(preparedOAuth === null || clearOAuthClientForNone || targetIpc
+        ? { oauthClient: null }
+        : preparedOAuth !== undefined
+          ? { oauthClient: preparedOAuth.config }
+          : clearedOAuthClientSecretOnOriginChange && existing.oauthClient
+            ? {
+                oauthClient: {
+                  clientId: existing.oauthClient.clientId,
+                  ...(existing.oauthClient.issuer ? { issuer: existing.oauthClient.issuer } : {}),
+                  ...(existing.oauthClient.tokenEndpoint
+                    ? { tokenEndpoint: existing.oauthClient.tokenEndpoint }
+                    : {}),
+                },
+              }
+            : {}),
     });
-    if (serverUrlChanged || !connection.autoReauthorize) this.cancelAutomaticSignIn(connection.id);
-    if (serverUrlChanged) {
+
+    if (remoteSecretsChanged) {
+      try {
+        await this.remoteSecrets.write(connection.id, nextRemoteSecrets);
+      } catch (error) {
+        this.registry.restore(existing);
+        throw error;
+      }
+    }
+
+    if (serverUrlChanged || authModeChanged || oauthClientChanged || !connection.autoReauthorize) {
+      this.cancelAutomaticSignIn(connection.id);
+    }
+    if (serverUrlChanged || authModeChanged || oauthClientChanged) {
       await this.closeConnectionSessions(request.connectionId);
-      if (existing.authMode === "oauth") await this.coordinatorFor(existing).disconnect();
-      else if (isMcpIpcUrl(existing.serverUrl)) await this.credentialVault.delete(existing.id);
+      if (existing.authMode === "oauth") {
+        await (await this.ensureCoordinatorFor(existing, { allowMissingClientSecret: true })).disconnect();
+      } else if (isMcpIpcUrl(existing.serverUrl)) {
+        await this.credentialVault.delete(existing.id);
+      }
       this.coordinators.delete(request.connectionId);
+      this.loadedOAuthClientSecrets.delete(request.connectionId);
+      this.invalidateConnectionTools(request.connectionId);
+      if (serverUrlChanged) {
+        this.serverIcons.forget(existing.serverUrl);
+      }
+    } else if (headersChanged || remoteSecretsChanged) {
+      await this.closeConnectionSessions(request.connectionId);
+      this.coordinators.delete(request.connectionId);
+      this.loadedOAuthClientSecrets.delete(request.connectionId);
       this.invalidateConnectionTools(request.connectionId);
     }
     if (ipcBearerToken !== undefined) {
@@ -2170,12 +2453,78 @@ export class McpConnectionGatewayService {
         request,
       );
     }
+    let probeHeaders: Record<string, string> | undefined;
+    if (request.headers && request.headers.length > 0) {
+      const existing = request.connectionId
+        ? this.registry.get(request.connectionId)
+        : undefined;
+      const canReuseExistingSecrets = existing?.kind === "remote"
+        && !isMcpIpcUrl(existing.serverUrl)
+        && hasStoredRemoteSecrets(existing)
+        && hasSameRemoteOrigin(existing.serverUrl, request.serverUrl);
+      const existingSecrets = canReuseExistingSecrets
+        ? (await this.remoteSecrets.read(existing.id).catch(() => ({ headers: {} }))).headers ?? {}
+        : {};
+      const prepared = prepareRemoteHttpHeaders(request.headers, existingSecrets);
+      probeHeaders = await resolveRemoteHttpHeaders(prepared.headers, prepared.secretValues);
+    }
     // Probe and authorization share transport rules, including support for
     // configured servers on private networks and custom loopback endpoints.
     return await probeMcpConnectionUrl(
       request.serverUrl,
       createMcpSafeFetch({ fetchFn: this.fetchFn }),
+      probeHeaders ? { headers: probeHeaders } : undefined,
     );
+  }
+
+  /**
+   * Resolve cached or freshly fetched icons for remote HTTP connections.
+   * Invoked on demand by Settings views so background status listing never
+   * makes unsolicited outbound network requests.
+   */
+  async resolveConnectionIcons(
+    request: ResolveMcpConnectionIconsRequest = {},
+  ): Promise<ResolveMcpConnectionIconsResponse> {
+    const ownership = await this.ensureOwnerBroker();
+    if (!ownership.owned) {
+      return await this.requestOwnerBroker<ResolveMcpConnectionIconsResponse>(
+        ownership.holder,
+        "broker/resolve-icons",
+        request,
+      );
+    }
+    const filter = request.connectionIds ? new Set(request.connectionIds) : undefined;
+    const targets = this.registry.list().filter((connection) =>
+      connection.kind === "remote"
+      && !isMcpIpcUrl(connection.serverUrl)
+      && (!filter || filter.has(connection.id)));
+
+    const icons: Record<string, string> = {};
+    const newlyResolvedIds: string[] = [];
+    const concurrency = 4;
+    let cursor = 0;
+
+    const worker = async (): Promise<void> => {
+      while (cursor < targets.length) {
+        const connection = targets[cursor++]!;
+        const before = this.serverIcons.peek(connection.serverUrl);
+        const icon = await this.serverIcons.resolveFavicon(connection.serverUrl);
+        if (icon) {
+          icons[connection.id] = icon;
+          if (icon !== before) {
+            newlyResolvedIds.push(connection.id);
+          }
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()),
+    );
+    if (newlyResolvedIds.length > 0) {
+      this.announceChanged(newlyResolvedIds);
+    }
+    return { icons };
   }
 
   /**
@@ -2297,7 +2646,12 @@ export class McpConnectionGatewayService {
     // copies is all a disconnect can mean. PwrSnap revokes the session its
     // relay held when the relay stops.
     if (runsLocalProcess(connection)) return this.announced(await this.connectionStatus(connection));
-    if (connection.authMode === "oauth") await this.coordinatorFor(connection).disconnect();
+    if (connection.authMode === "oauth") {
+      await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
+      if (connection.oauthClient?.hasClientSecret && !this.loadedOAuthClientSecrets.has(connection.id)) {
+        this.coordinators.delete(connection.id);
+      }
+    }
     this.invalidateConnectionTools(connectionId);
     return this.announced(await this.connectionStatus(connection));
   }
@@ -2648,8 +3002,17 @@ export class McpConnectionGatewayService {
       return removed;
     }
     if (isMcpIpcUrl(connection.serverUrl)) await this.credentialVault.delete(connection.id);
-    if (connection.authMode === "oauth") await this.coordinatorFor(connection).disconnect();
+    if (connection.authMode === "oauth") {
+      await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
+    }
+    if (connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl)) {
+      if (hasStoredRemoteSecrets(connection)) {
+        await this.remoteSecrets.delete(connectionId);
+      }
+      this.serverIcons.forget(connection.serverUrl);
+    }
     this.coordinators.delete(connectionId);
+    this.loadedOAuthClientSecrets.delete(connectionId);
     this.invalidateConnectionTools(connectionId);
     const removed = this.registry.remove(connectionId);
     this.announceChanged([connectionId]);
@@ -2699,7 +3062,7 @@ export class McpConnectionGatewayService {
     signal?.throwIfAborted();
     if (!configured && !connection.autoReauthorize) {
       throw new Error(
-        connection.authMode === "local_cli" || connection.kind === "boat" || runsLocalProcess(connection) ? status.detail
+        connection.authMode !== "oauth" ? status.detail
           : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins.`,
       );
     }
@@ -3152,9 +3515,11 @@ export class McpConnectionGatewayService {
     expectedState: string,
     displayName: string,
     connectionId: string,
+    iconDataUrl?: string,
   ): Promise<{
     url: URL;
     waitForCode: () => Promise<string>;
+    submitCallbackUrl: (rawCallbackUrl: string) => void;
     complete: (state: "connected" | "failed", detail: string) => void;
     abandon: (reason: string) => void;
     close: () => Promise<void>;
@@ -3165,6 +3530,8 @@ export class McpConnectionGatewayService {
       resolveRequest = resolve;
       rejectRequest = reject;
     });
+    const decodedServerIcon = iconDataUrl ? decodeDataUrlImage(iconDataUrl) : undefined;
+    const hasServerIcon = decodedServerIcon !== undefined;
     /*
      * `abandon` can reject this before `waitForCode` is ever awaited -- a
      * cancel during OAuth discovery, or a retry that replaces an attempt
@@ -3192,6 +3559,16 @@ export class McpConnectionGatewayService {
           "content-type": "application/json; charset=utf-8",
         });
         response.end(JSON.stringify(callbackState));
+        return;
+      }
+      if (requestUrl.pathname === "/assets/server-icon" && decodedServerIcon) {
+        response.writeHead(200, {
+          "cache-control": "no-store",
+          "content-security-policy": "default-src 'none'; sandbox",
+          "content-type": decodedServerIcon.mime,
+          "x-content-type-options": "nosniff",
+        });
+        response.end(decodedServerIcon.bytes);
         return;
       }
       const markName = requestUrl.pathname.startsWith("/assets/")
@@ -3229,7 +3606,7 @@ export class McpConnectionGatewayService {
           htmlResponse(
             `${displayName} connection rejected`,
             "The authorization state did not match.",
-            { connectionId, displayName },
+            { connectionId, displayName, hasServerIcon },
           ),
         );
         rejectRequest?.(new Error(`${displayName} authorization state did not match.`));
@@ -3244,6 +3621,7 @@ export class McpConnectionGatewayService {
         response.end(htmlResponse(`${displayName} connection declined`, detail, {
           connectionId,
           displayName,
+          hasServerIcon,
         }));
         rejectRequest?.(new Error(detail));
         return;
@@ -3253,7 +3631,7 @@ export class McpConnectionGatewayService {
         htmlResponse(
           `Connecting PwrAgent to ${displayName}`,
           `${displayName} approved the request. PwrAgent is finishing the secure connection.`,
-          { connectionId, displayName, liveStatus: true },
+          { connectionId, displayName, liveStatus: true, hasServerIcon },
         ),
       );
       resolveRequest?.(requestUrl);
@@ -3270,8 +3648,9 @@ export class McpConnectionGatewayService {
       server.close();
       throw new Error(`Could not start the ${displayName} OAuth callback.`);
     }
+    const callbackUrl = new URL(`http://127.0.0.1:${address.port}/oauth/callback`);
     return {
-      url: new URL(`http://127.0.0.1:${address.port}/oauth/callback`),
+      url: callbackUrl,
       waitForCode: async () => {
         const timeout = setTimeout(() => {
           rejectRequest?.(new Error(`${displayName} authorization timed out.`));
@@ -3286,6 +3665,27 @@ export class McpConnectionGatewayService {
         } finally {
           clearTimeout(timeout);
         }
+      },
+      submitCallbackUrl: (rawCallbackUrl: string) => {
+        const parsed = parsePastedOAuthCallbackUrl(
+          rawCallbackUrl,
+          callbackUrl,
+          expectedState,
+          displayName,
+        );
+        if (!parsed.ok) {
+          // A declined provider response terminates this attempt; a copy-paste
+          // typo throws back to the caller while leaving the attempt alive.
+          if (parsed.declined) {
+            callbackState = { state: "failed", detail: parsed.message };
+            rejectRequest?.(new Error(parsed.message));
+          }
+          throw new Error(parsed.message);
+        }
+        const synthetic = new URL(callbackUrl.href);
+        synthetic.searchParams.set("code", parsed.code);
+        synthetic.searchParams.set("state", expectedState);
+        resolveRequest?.(synthetic);
       },
       complete: (state, detail) => {
         callbackState = { state, detail };
@@ -3399,22 +3799,77 @@ export class McpConnectionGatewayService {
     await this.openExternal(url.href);
   }
 
+  private async ensureCoordinatorFor(
+    connection: McpConnectionRecord,
+    options?: { allowMissingClientSecret?: boolean },
+  ): Promise<McpOAuthSessionCoordinator> {
+    if (connection.authMode !== "oauth") throw new Error("This connection does not use OAuth.");
+    if (
+      !this.coordinators.has(connection.id)
+      && connection.oauthClient?.hasClientSecret
+      && !this.loadedOAuthClientSecrets.has(connection.id)
+    ) {
+      if (options?.allowMissingClientSecret) {
+        const stored = await this.remoteSecrets.read(connection.id).catch(() => undefined);
+        if (stored?.oauthClientSecret) {
+          this.loadedOAuthClientSecrets.set(connection.id, stored.oauthClientSecret);
+        }
+      } else {
+        const stored = await this.remoteSecrets.read(connection.id);
+        if (!stored.oauthClientSecret) {
+          throw new Error(
+            "Stored OAuth client secret is unavailable. Edit the connection and enter it again.",
+          );
+        }
+        this.loadedOAuthClientSecrets.set(connection.id, stored.oauthClientSecret);
+      }
+    }
+    return this.coordinatorFor(connection);
+  }
+
   private coordinatorFor(
     connection: McpConnectionRecord,
   ): McpOAuthSessionCoordinator {
-    if (connection.authMode !== "oauth") throw new Error("This connection uses the local CLI login, not OAuth.");
+    if (connection.authMode !== "oauth") throw new Error("This connection does not use OAuth.");
     let coordinator = this.coordinators.get(connection.id);
     if (!coordinator) {
       const serverUrl = new URL(connection.serverUrl);
+      const oauthClientSecret = this.loadedOAuthClientSecrets.get(connection.id);
+      const innerFetch = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+      // Wrap the per-hop fetch inside createMcpSafeFetch so custom headers are
+      // never copied across cross-origin GET/HEAD redirects.
+      const hopFetch = connection.headers?.length
+        ? createRemoteHeadersFetch(innerFetch, serverUrl.origin, async () => {
+            const stored = hasStoredRemoteSecrets(connection)
+              ? await this.remoteSecrets.read(connection.id)
+              : { headers: {} };
+            return await resolveRemoteHttpHeaders(connection.headers, stored.headers ?? {}, {
+              skipAuthorization: true,
+            });
+          })
+        : innerFetch;
+      const fetchFn = createMcpSafeFetch({
+        fetchFn: hopFetch,
+        connectionId: connection.id,
+      });
       coordinator = new McpOAuthSessionCoordinator({
         connectionId: connection.id,
         serverUrl,
         ...(connection.kind === "sandboxer" ? { scope: "sandboxer" } : {}),
+        ...(connection.oauthClient
+          ? {
+              oauthClient: {
+                clientId: connection.oauthClient.clientId,
+                ...(oauthClientSecret ? { clientSecret: oauthClientSecret } : {}),
+                ...(connection.oauthClient.issuer ? { issuer: connection.oauthClient.issuer } : {}),
+                ...(connection.oauthClient.tokenEndpoint
+                  ? { tokenEndpoint: connection.oauthClient.tokenEndpoint }
+                  : {}),
+              },
+            }
+          : {}),
         vault: this.credentialVault,
-        fetchFn: createMcpSafeFetch({
-          fetchFn: this.fetchFn,
-          connectionId: connection.id,
-        }),
+        fetchFn,
         onStateChange: (state) => {
           connectionLog.info("MCP connection state changed", {
             connectionId: connection.id,
@@ -3509,14 +3964,54 @@ export class McpConnectionGatewayService {
         discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
       };
     }
-    const coordinator = this.coordinatorFor(connection);
+    const iconDataUrl = connection.kind === "remote"
+      ? this.serverIcons.peek(connection.serverUrl)
+      : undefined;
+    if (connection.kind === "remote" && connection.authMode === "none") {
+      const secretHeaders = (connection.headers ?? []).filter((entry) => entry.secret);
+      let detail: string | undefined;
+      if (secretHeaders.length > 0) {
+        try {
+          const stored = await this.remoteSecrets.read(connection.id);
+          const storedHeaders = stored.headers ?? {};
+          const missing = secretHeaders.find((entry) =>
+            !Object.entries(storedHeaders).some(
+              ([key, val]) => key.toLowerCase() === entry.name.toLowerCase() && val.length > 0,
+            ));
+          if (missing) {
+            detail = `PwrAgent could not read the stored value of ${missing.name}. Edit this connection and enter it again.`;
+          }
+        } catch {
+          detail = "PwrAgent could not read this server's stored secrets. Edit this connection and enter them again.";
+        }
+      }
+      return {
+        ...connection,
+        configured: detail === undefined,
+        state: "ready",
+        ...(detail ? { detail } : {}),
+        ...(iconDataUrl ? { iconDataUrl } : {}),
+        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
+      };
+    }
+    const coordinator = await this.ensureCoordinatorFor(connection);
     const configured = await coordinator.configured();
+    const pending = this.pendingAuthorizations.get(connection.id);
+    const pendingAuthorization = pending && !pending.automatic && pending.authorizationUrl && pending.redirectUrl
+      ? {
+          authorizationUrl: pending.authorizationUrl,
+          redirectUrl: pending.redirectUrl,
+          startedAt: pending.startedAt,
+        }
+      : undefined;
     return {
       ...connection,
       configured,
       discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
       state: configured ? coordinator.state : "disconnected",
       ...(coordinator.detail ? { detail: coordinator.detail } : {}),
+      ...(iconDataUrl ? { iconDataUrl } : {}),
+      ...(pendingAuthorization ? { pendingAuthorization } : {}),
     };
   }
 
@@ -3990,8 +4485,27 @@ export class McpConnectionGatewayService {
           connection.github!,
         ),
       });
+    } else if (connection.kind === "remote" && connection.authMode === "none") {
+      const serverUrl = new URL(connection.serverUrl);
+      const innerFetch = this.fetchFn ?? globalThis.fetch.bind(globalThis);
+      // Wrap the per-hop fetch inside createMcpSafeFetch so custom secret
+      // headers are evaluated per hop and never sent after a cross-origin redirect.
+      const hopFetch = connection.headers?.length
+        ? createRemoteHeadersFetch(innerFetch, serverUrl.origin, async () => {
+            const stored = hasStoredRemoteSecrets(connection)
+              ? await this.remoteSecrets.read(connection.id)
+              : { headers: {} };
+            return await resolveRemoteHttpHeaders(connection.headers, stored.headers ?? {});
+          })
+        : innerFetch;
+      const fetchFn = createMcpSafeFetch({
+        fetchFn: hopFetch,
+        connectionId: connection.id,
+      });
+      const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
+      transport = new StreamableHTTPClientTransport(serverUrl, { fetch: fetchFn });
     } else {
-      const coordinator = this.coordinatorFor(connection);
+      const coordinator = await this.ensureCoordinatorFor(connection);
       if (!(await coordinator.configured())) {
         throw new Error(`${connection.displayName} needs to be reauthorized in Settings → Plugins.`);
       }
@@ -4010,7 +4524,18 @@ export class McpConnectionGatewayService {
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
       });
-      if (observed.initialization) this.initializations.set(client, observed.initialization);
+      if (observed.initialization) {
+        this.initializations.set(client, observed.initialization);
+        const advertisedIcon = extractServerInfoIconSrc(observed.initialization.serverInfo);
+        if (advertisedIcon && connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl)) {
+          const previousIcon = this.serverIcons.peek(connection.serverUrl);
+          void this.serverIcons.rememberAdvertisedIcon(connection.serverUrl, advertisedIcon).then((resolved) => {
+            if (resolved && resolved !== previousIcon) {
+              this.announceChanged([connection.id]);
+            }
+          }).catch(() => undefined);
+        }
+      }
       options.discovery.remaining();
     } catch (error) {
       await transport.close().catch(() => undefined);
@@ -4954,6 +5479,11 @@ export class McpConnectionGatewayService {
       return await this.createConnection({
         displayName: values.displayName,
         ...(typeof values.serverUrl === "string" ? { serverUrl: values.serverUrl } : {}),
+        ...(values.authMode === "oauth" || values.authMode === "none" ? { authMode: values.authMode } : {}),
+        ...(Array.isArray(values.headers) ? { headers: values.headers as McpHttpHeaderInput[] } : {}),
+        ...(values.oauthClient && typeof values.oauthClient === "object"
+          ? { oauthClient: values.oauthClient as McpOAuthClientInput }
+          : {}),
         ...(values.ipcBearerToken !== undefined ? { ipcBearerToken: values.ipcBearerToken as string } : {}),
         // Validated field by field in prepareStdioLaunch.
         ...(values.stdio !== undefined ? { stdio: values.stdio as McpStdioLaunchInput } : {}),
@@ -5036,6 +5566,13 @@ export class McpConnectionGatewayService {
         ...(typeof values.serverUrl === "string"
           ? { serverUrl: values.serverUrl }
           : {}),
+        ...(values.authMode === "oauth" || values.authMode === "none" ? { authMode: values.authMode } : {}),
+        ...(Array.isArray(values.headers) ? { headers: values.headers as McpHttpHeaderInput[] } : {}),
+        ...(values.oauthClient === null
+          ? { oauthClient: null }
+          : values.oauthClient && typeof values.oauthClient === "object"
+            ? { oauthClient: values.oauthClient as McpOAuthClientInput }
+            : {}),
         ...(typeof values.autoReauthorize === "boolean" ? { autoReauthorize: values.autoReauthorize } : {}),
         ...(values.ipcBearerToken !== undefined ? { ipcBearerToken: values.ipcBearerToken as string } : {}),
         ...(values.stdio !== undefined ? { stdio: values.stdio as McpStdioLaunchInput } : {}),
@@ -5046,7 +5583,18 @@ export class McpConnectionGatewayService {
       if (typeof values.serverUrl !== "string") {
         throw new Error("Invalid MCP connection probe request.");
       }
-      return await this.probeConnection({ serverUrl: values.serverUrl });
+      return await this.probeConnection({
+        serverUrl: values.serverUrl,
+        ...(Array.isArray(values.headers) ? { headers: values.headers as McpHttpHeaderInput[] } : {}),
+        ...(typeof values.connectionId === "string" ? { connectionId: values.connectionId } : {}),
+      });
+    }
+    if (operation === "broker/resolve-icons") {
+      return await this.resolveConnectionIcons(
+        Array.isArray(values.connectionIds)
+          ? { connectionIds: values.connectionIds.filter((id): id is string => typeof id === "string") }
+          : {},
+      );
     }
     if (operation === "broker/set-select-for-new-threads") {
       if (
@@ -5174,7 +5722,10 @@ export class McpConnectionGatewayService {
         throw new Error("Invalid MCP connection request.");
       }
       if (operation === "broker/authorize") {
-        return await this.authorizeConnection(values.connectionId);
+        return await this.authorizeConnection(
+          values.connectionId,
+          values.openBrowser === false ? { openBrowser: false } : {},
+        );
       }
       // The attempt being abandoned lives in the owner broker's process, which
       // is where this already runs -- the same place the callback listener it
@@ -5187,6 +5738,15 @@ export class McpConnectionGatewayService {
       }
       return await this.removeConnection(values.connectionId);
     }
+    if (operation === "broker/submit-authorize-callback") {
+      if (typeof values.connectionId !== "string" || typeof values.callbackUrl !== "string") {
+        throw new Error("Invalid MCP authorization callback request.");
+      }
+      return await this.submitAuthorizationCallback({
+        connectionId: values.connectionId,
+        callbackUrl: values.callbackUrl,
+      });
+    }
     if (operation === "broker/register") {
       if (typeof values.connectionId !== "string") {
         throw new Error("Invalid MCP bridge registration request.");
@@ -5195,7 +5755,7 @@ export class McpConnectionGatewayService {
       const status = await this.connectionStatus(connection);
       if (!status.configured && !connection.autoReauthorize) {
         throw new Error(
-          connection.authMode === "local_cli" || connection.kind === "stdio" || connection.kind === "github" || connection.kind === "boat"
+          connection.authMode !== "oauth"
             ? status.detail
             : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins.`,
         );
@@ -5507,7 +6067,7 @@ export class McpConnectionGatewayService {
     elicit?: ElicitationRoute,
   ): Promise<void> {
     signal?.throwIfAborted();
-    const coordinator = this.coordinatorFor(connection);
+    const coordinator = await this.ensureCoordinatorFor(connection);
     const assertAllowed = (): void => {
       const current = this.requireAvailableConnection(connection.id);
       if (this.closePromise || !current.autoReauthorize || current.serverUrl !== connection.serverUrl
@@ -5621,7 +6181,7 @@ export class McpConnectionGatewayService {
           ? (wireParams as { uri: string }).uri
           : undefined;
         const connection = this.requireAvailableConnection(grant.connectionId);
-        const maySignIn = !delegated && (grant.threadId || grant.pendingSelection) && connection.autoReauthorize
+        const maySignIn = !delegated && (grant.threadId || grant.pendingSelection) && connection.authMode === "oauth" && connection.autoReauthorize
           && (operation === "tools/list" || operation === "tools/call" || operation === "describe"
             || operation === "gateway/tools/list" || operation === "gateway/tools/call");
         eligibleConnection = maySignIn ? connection : undefined;
@@ -5631,7 +6191,7 @@ export class McpConnectionGatewayService {
             identity: JSON.stringify([token, this.sessionRevisionKey(token, connection.id, previousClient)]),
             generation: this.toolInventoryGenerations.get(connection.id) ?? 0,
           };
-          const coordinator = this.coordinatorFor(connection);
+          const coordinator = await this.ensureCoordinatorFor(connection);
           if (!await coordinator.configured() || coordinator.state === "reauthorization_required" || coordinator.state === "connecting") {
             await recover(connection);
             if (withinCall) {
@@ -5810,7 +6370,7 @@ export class McpConnectionGatewayService {
       // local transport can attest that a dispatched request was denied.
       if (attemptedSignIn || !eligibleConnection || (!grant.threadId && !grant.pendingSelection) || this.grants.get(token) !== grant
         || (toolSent && !(error instanceof McpReauthorizationRequiredError))) throw error;
-      if (this.coordinatorFor(eligibleConnection).state !== "reauthorization_required") throw error;
+      if (this.coordinators.get(eligibleConnection.id)?.state !== "reauthorization_required") throw error;
       if (grant.threadId?.startsWith("[\"gateway\"")) {
         if (this.gatewaySelectionScope(grant).delegation) throw error;
         await this.requireGatewaySelection(grant);
@@ -6075,6 +6635,63 @@ function hasStdioSecretStore(
   return typeof candidate.resolveMcpStdioConnectionSecrets === "function"
     && typeof candidate.saveMcpStdioConnectionSecrets === "function"
     && typeof candidate.clearMcpStdioConnectionSecrets === "function";
+}
+
+function parseRemoteHttpOrigin(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || isMcpIpcUrl(trimmed)) return undefined;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasSameRemoteOrigin(left: string, right: string): boolean {
+  const leftOrigin = parseRemoteHttpOrigin(left);
+  const rightOrigin = parseRemoteHttpOrigin(right);
+  return leftOrigin !== undefined && leftOrigin === rightOrigin;
+}
+
+function hasStoredRemoteSecrets(connection: McpConnectionRecord): boolean {
+  if (connection.kind !== "remote" || isMcpIpcUrl(connection.serverUrl)) return false;
+  return Boolean(
+    connection.oauthClient?.hasClientSecret
+    || connection.headers?.some((entry) => entry.secret),
+  );
+}
+
+function hasRemoteSecretStore(
+  settings: GatewaySettings,
+): settings is GatewaySettings & McpRemoteSecretSettings {
+  const candidate = settings as Partial<Record<string, unknown>>;
+  return typeof candidate.resolveMcpRemoteConnectionSecrets === "function"
+    && typeof candidate.saveMcpRemoteConnectionSecrets === "function"
+    && typeof candidate.clearMcpRemoteConnectionSecrets === "function";
+}
+
+function sameRemoteSecrets(
+  previous: { headers?: Record<string, string>; oauthClientSecret?: string },
+  next: { headers?: Record<string, string>; oauthClientSecret?: string },
+): boolean {
+  const prevSecret = previous.oauthClientSecret ?? "";
+  const nextSecret = next.oauthClientSecret ?? "";
+  if (prevSecret !== nextSecret) return false;
+  return sameSecretValues(previous.headers ?? {}, next.headers ?? {});
+}
+
+function decodeDataUrlImage(dataUrl: string): { mime: string; bytes: Buffer } | undefined {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(dataUrl);
+  if (!match) return undefined;
+  const mime = match[1]!.toLowerCase();
+  const bytes = Buffer.from(match[2]!, "base64");
+  if (bytes.length === 0) return undefined;
+  return { mime, bytes };
 }
 
 function secureTokenEqual(candidate: string, expected: string | undefined): boolean {

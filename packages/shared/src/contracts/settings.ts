@@ -861,6 +861,7 @@ export type DesktopSettingsSecretName =
   | "federationCloudflareAccessClientSecret"
   | "mcpConnectionCredentials"
   | "mcpStdioConnectionSecrets"
+  | "mcpRemoteConnectionSecrets"
   | "pwrsnapMcpCredential"
   | "pwrgitMcpCredential"
   | "decisionLocalApiKey"
@@ -918,6 +919,7 @@ export function isMessagingRuntimeSecret(
     case "federationCloudflareAccessClientSecret":
     case "mcpConnectionCredentials":
     case "mcpStdioConnectionSecrets":
+    case "mcpRemoteConnectionSecrets":
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "decisionLocalApiKey":

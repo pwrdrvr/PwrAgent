@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   formatMcpCommandLine,
+  isMcpHeaderEnvReference,
   type AgentMcpImportCandidate,
   type AgentMcpImportFieldPreview,
   type McpConnectionStatus,
@@ -8,6 +9,7 @@ import {
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { tildifyPath } from "../../lib/tildify-path";
+import { McpServerIconBadge } from "./McpServerIconBadge";
 
 type ImportGroup = {
   key: string;
@@ -40,19 +42,23 @@ function renderEnvPreview(fields: readonly AgentMcpImportFieldPreview[] | undefi
   if (!fields || fields.length === 0) return null;
   return (
     <div className="settings-mcp-import__fields" aria-label="Environment and header fields">
-      {fields.map((field) => (
-        <span
-          key={field.name}
-          className={`settings-mcp-import__field-chip${field.secret ? " settings-mcp-import__field-chip--secret" : ""}${field.placeholder ? " settings-mcp-import__field-chip--warn" : ""}`}
-        >
-          <code>{field.name}</code>
-          <span>
-            {field.secret
-              ? field.maskedHint ?? "••••"
-              : field.value ?? ""}
+      {fields.map((field) => {
+        const isEnvRef = !field.secret && Boolean(field.value && (isMcpHeaderEnvReference(field.value) || field.value.includes("${")));
+        return (
+          <span
+            key={field.name}
+            className={`settings-mcp-import__field-chip${field.secret ? " settings-mcp-import__field-chip--secret" : ""}${isEnvRef ? " settings-mcp-import__field-chip--env" : ""}${field.placeholder ? " settings-mcp-import__field-chip--warn" : ""}`}
+            title={field.secret ? field.maskedHint : field.value}
+          >
+            <code>{field.name}</code>
+            <span>
+              {field.secret
+                ? field.maskedHint ?? "••••"
+                : field.value ?? ""}
+            </span>
           </span>
-        </span>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -349,7 +355,8 @@ export function AgentMcpImportView(props: {
                   const detail = candidateSummaryLine(candidate);
                   return (
                     <div key={candidate.importId} className="settings-mcp-import__row">
-                      <div className="settings-mcp-import__row-top">
+                      <div className="settings-mcp-import__row-top settings-mcp-import__row-top--icon">
+                        <McpServerIconBadge displayName={candidate.serverName} size="lg" />
                         <div className="settings-mcp-import__row-info">
                           <div className="settings-mcp-import__row-title">
                             <strong>{candidate.serverName}</strong>
@@ -366,9 +373,9 @@ export function AgentMcpImportView(props: {
                                 {candidate.secretCount === 1 ? "secret" : "secrets"} · vault
                               </span>
                             ) : null}
-                            {candidate.hasPlaceholders ? (
+                            {candidate.importHint === "missing_secret_value" || candidate.hasPlaceholders ? (
                               <span className="settings-pathrow__chip settings-pathrow__chip--warn">
-                                Placeholder
+                                Needs a value
                               </span>
                             ) : null}
                             {candidate.conflict === "duplicate" ? (
@@ -432,6 +439,15 @@ export function AgentMcpImportView(props: {
                             >
                               Set up GitHub
                             </button>
+                          ) : candidate.importHint === "missing_secret_value" ? (
+                            <button
+                              className="button button--secondary"
+                              disabled={busy}
+                              type="button"
+                              onClick={() => props.onOpenCustom(candidate)}
+                            >
+                              Enter key…
+                            </button>
                           ) : (
                             <>
                               <button
@@ -476,8 +492,8 @@ export function AgentMcpImportView(props: {
               : "No agent CLI MCP config files were found on this machine."}
           </p>
           <p className="settings-mcp-create__constraint">
-            Checked Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, Grok CLI, and VS Code config files.
-            You can scan a project folder for <code>.mcp.json</code> or <code>.vscode/mcp.json</code>, or paste
+            Checked Antigravity, Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI, Grok CLI, Kiro, and VS Code config files.
+            You can scan a project folder for <code>.mcp.json</code>, <code>.kiro/settings/mcp.json</code>, or <code>.vscode/mcp.json</code>, or paste
             any snippet directly.
           </p>
           <div className="settings-mcp-import__empty-actions">
