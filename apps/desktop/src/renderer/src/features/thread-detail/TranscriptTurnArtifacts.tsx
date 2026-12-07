@@ -8,6 +8,7 @@ import {
 import { ArtifactPageIcon, CheckIcon, CopyIcon, PopoutIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { ChangesRevealSection } from "./context-panels/context-tab";
 import { openExternalUrl } from "../../lib/open-external-url";
 
 /** At most three rows render inline at the end of a turn; the rest open in Details. */
@@ -18,7 +19,7 @@ const COPIED_RESET_MS = 1_500;
 export type TranscriptTurnArtifactsProps = {
   artifacts: readonly TurnArtifactItem[];
   desktopApi?: Pick<DesktopApi, "copyText">;
-  onOpenInDetails?: () => void;
+  onOpenInDetails?: (section: ChangesRevealSection) => void;
 };
 
 function openSafeArtifactUrl(url: string): void {
@@ -157,7 +158,7 @@ export const TranscriptTurnArtifacts = memo(function TranscriptTurnArtifacts(
           <button
             type="button"
             className="transcript-artifact-card__more"
-            onClick={props.onOpenInDetails}
+            onClick={() => props.onOpenInDetails?.("artifacts")}
           >
             {`${overflowCount} more in Details`}
           </button>

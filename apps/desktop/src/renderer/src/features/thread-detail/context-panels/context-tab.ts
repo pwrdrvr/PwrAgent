@@ -80,6 +80,15 @@ export type DetailsSectionId =
   | "subagents"
   | "scheduled";
 
+/** A Changes section that a turn card's "more in Details" link opens. */
+export type ChangesRevealSection = "artifacts" | "output-files";
+
+/**
+ * A request to show one Changes section. `key` grows with each click, so a
+ * second click on the same link scrolls there again.
+ */
+export type ChangesReveal = { key: number; section: ChangesRevealSection };
+
 export type ContextRailTarget = {
   tab: ContextRailTabId;
   /** Set exactly when `tab` is `details`. */

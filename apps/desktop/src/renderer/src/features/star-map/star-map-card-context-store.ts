@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { AppServerReadThreadResponse, AppServerThreadOutputFile } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadArtifactRecord } from "@pwragent/shared/thread-artifacts";
+import type { ChangesReveal } from "../thread-detail/context-panels/context-tab";
 import type { EditedFileGroup } from "../thread-detail/edited-file-groups";
 
 /**
@@ -16,7 +17,7 @@ export type StarMapCardContextSnapshot = {
   activeTurnId?: string;
   artifacts?: ThreadArtifactRecord[];
   outputFiles?: AppServerThreadOutputFile[];
-  artifactsRevealKey?: number;
+  changesReveal?: ChangesReveal;
   editedFileGroups?: EditedFileGroup[];
   pricing?: AppServerReadThreadResponse["pricing"];
 };

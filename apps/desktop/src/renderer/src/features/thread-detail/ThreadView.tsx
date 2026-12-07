@@ -181,6 +181,8 @@ import {
   DEFAULT_EDITED_FILES_DOCK,
   DEFAULT_LAUNCHPAD_CONNECTIONS_DOCK,
   type ActionRunsDock,
+  type ChangesReveal,
+  type ChangesRevealSection,
   type ContextTabId,
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
@@ -2515,13 +2517,13 @@ export function ThreadView(props: ThreadViewProps) {
     entries: props.transcriptEntries,
     livePendingEntry: pendingRailActivityEntry,
   }) : undefined, [selectedThread?.source, outputFilesCollector, props.transcriptEntries, pendingRailActivityEntry]);
-  const [artifactsRevealKey, setArtifactsRevealKey] = useState(0);
-  const showArtifactsInDetails = useCallback(() => {
+  const [changesReveal, setChangesReveal] = useState<ChangesReveal>();
+  const showArtifactsInDetails = useCallback((section: ChangesRevealSection) => {
     onActiveContextTabChange("edits");
     if (!contextRailPinned) {
       onContextRailPinnedChange(true);
     }
-    setArtifactsRevealKey((current) => current + 1);
+    setChangesReveal((current) => ({ key: (current?.key ?? 0) + 1, section }));
   }, [contextRailPinned, onActiveContextTabChange, onContextRailPinnedChange]);
 
   // Git commit lifecycle per group, resolved against the live worktree.
@@ -2941,7 +2943,10 @@ export function ThreadView(props: ThreadViewProps) {
       if (event.notification.method === "warning") {
         const notice: ProtocolActivityNotice = {
           method: "warning",
-          params: { message: event.notification.params.message },
+          params: {
+            message: event.notification.params.message,
+            entry: event.notification.params.entry,
+          },
         };
         updatePendingProtocolActivityEntries((current) =>
           applyProtocolActivityNotice(current, notice, { threadId: selectedThread.id })
@@ -3849,7 +3854,7 @@ export function ThreadView(props: ThreadViewProps) {
           activeTurnId: props.activeTurnId,
           artifacts: threadArtifacts,
           outputFiles,
-          artifactsRevealKey,
+          changesReveal,
           editedFileGroups,
           editedFileCommitStates,
           editedFilesWorktreeRoot,

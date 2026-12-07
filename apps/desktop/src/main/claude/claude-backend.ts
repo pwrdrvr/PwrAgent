@@ -4086,27 +4086,38 @@ export class ClaudeBackend {
   private async consumeNotice(message: SDKMessage, live: LiveSession, turn: RunningTurn | undefined, streamMessageId: string): Promise<void> {
     if (message.type !== "system" && message.type !== "assistant" && message.type !== "stream_event" && message.type !== "conversation_reset") return;
     const threadId = live.session.thread.id;
-    const warn = async (text: string) => {
-      await this.emit({ method: "warning", params: { threadId, message: text, presentation: "activity-only" } });
+    // A warning that is also recorded carries its stored row, so the live
+    // transcript shows that row and a later read replaces it in place.
+    const warn = async (text: string, entry?: AppServerThreadActivityEntry) => {
+      await this.emit({ method: "warning", params: {
+        threadId, message: text, presentation: "activity-only", ...(entry ? { entry } : {}),
+      } });
     };
-    const record = async (summary: string, label: string, tone?: "warning", noticeId: string = message.uuid) => {
+    const noticeEntry = (summary: string, label: string, tone?: "warning", noticeId: string = message.uuid) => {
       const id = `notice:${noticeId}`;
       const entry: AppServerThreadActivityEntry = {
         type: "activity", id, summary, status: "completed", ...(tone ? { tone } : {}),
         details: [{ id: `${id}:detail`, kind: "read", label, status: "completed" }],
         createdAt: turn?.entries.get(id)?.createdAt ?? Date.now(), turn: { id: turn?.turnId ?? live.lastTurnId },
       };
+      return entry;
+    };
+    const store = async (entry: AppServerThreadActivityEntry) => {
       if (turn) {
         await this.appendTurnEntries(threadId, turn, [entry]);
-        turn.entries.set(id, entry);
+        turn.entries.set(entry.id, entry);
       } else {
         await this.store.append(threadId, [entry]);
       }
     };
+    const record = async (summary: string, label: string, tone?: "warning", noticeId?: string) => {
+      const entry = noticeEntry(summary, label, tone, noticeId);
+      await store(entry);
+      return entry;
+    };
     if (message.type === "conversation_reset") {
       const text = "Claude reset its conversation. Earlier messages remain in this thread’s history.";
-      await record("Claude reset the conversation", text);
-      await warn(text);
+      await warn(text, await record("Claude reset the conversation", text));
       return;
     }
     if (message.type === "assistant" || message.type === "stream_event") {
@@ -4118,8 +4129,7 @@ export class ClaudeBackend {
       const noticeId = `output-limit:${limitedMessageId}`;
       if (!message.parent_tool_use_id && limitedMessageId && !turn?.entries.has(`notice:${noticeId}`)) {
         const text = "Claude reached the output token limit. Waiting for Claude to continue or report a final result.";
-        await record("Reached output token limit", text, "warning", noticeId);
-        await warn(text);
+        await warn(text, await record("Reached output token limit", text, "warning", noticeId));
       }
       return;
     }
@@ -4152,8 +4162,7 @@ export class ClaudeBackend {
           return `${name}: ${error.message.trim() || error.type}`;
         });
         const text = `Claude reported plugin load errors:\n${errors.join("\n")}`;
-        await record("Claude plugin load errors", text, "warning");
-        await warn(text);
+        await warn(text, await record("Claude plugin load errors", text, "warning"));
         return;
       }
       case "session_writes_lost": {
@@ -4161,8 +4170,10 @@ export class ClaudeBackend {
         const sessions = message.transcript_session_ids?.join(", ");
         const text = `Claude could not save ${what} (${message.error_code}).`
           + (sessions ? ` Resuming these sessions may omit messages: ${sessions}.` : "");
-        await warn(text);
-        await record("Claude could not save session data", text, "warning").catch((error: unknown) => {
+        // Warn before saving: the save can fail for the same reason.
+        const entry = noticeEntry("Claude could not save session data", text, "warning");
+        await warn(text, entry);
+        await store(entry).catch((error: unknown) => {
           claudeBackendLog.warn("Could not persist Claude's write-loss warning", { threadId, error });
         });
         return;
@@ -4170,8 +4181,7 @@ export class ClaudeBackend {
       case "status":
         if (message.compact_result === "failed") {
           const text = `Claude could not compact the conversation.${message.compact_error ? ` ${message.compact_error}` : ""}`;
-          await record("Claude compaction failed", text, "warning");
-          await warn(text);
+          await warn(text, await record("Claude compaction failed", text, "warning"));
           return;
         }
         if (message.status === "compacting") await warn("Claude is compacting the conversation.");
@@ -4195,21 +4205,20 @@ export class ClaudeBackend {
         // Recovery banners can explain an otherwise silent output-limit retry.
         // They are plain text; feature tags are not a stable control protocol.
         const noticeId = message.tool_use_id ? `informational:tool:${message.tool_use_id}` : message.uuid;
-        await record(text, text, message.level === "warning" || message.prevent_continuation ? "warning" : undefined, noticeId);
-        await warn(text);
+        await warn(text, await record(
+          text, text, message.level === "warning" || message.prevent_continuation ? "warning" : undefined, noticeId,
+        ));
         return;
       }
       case "model_refusal_fallback": {
         const text = message.content.trim()
           || `${message.original_model} declined the request; Claude used ${message.fallback_model} instead.`;
-        await record(`Switched to ${message.fallback_model}`, text, "warning");
-        await warn(text);
+        await warn(text, await record(`Switched to ${message.fallback_model}`, text, "warning"));
         return;
       }
       case "model_refusal_no_fallback": {
         const text = message.content.trim() || `${message.original_model} declined the request.`;
-        await record("Model declined the request", text, "warning");
-        await warn(text);
+        await warn(text, await record("Model declined the request", text, "warning"));
         return;
       }
       case "notification":

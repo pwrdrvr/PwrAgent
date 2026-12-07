@@ -88,6 +88,7 @@ describe("TranscriptTurnArtifacts", () => {
     const moreBtn = screen.getByRole("button", { name: "2 more in Details" });
     fireEvent.click(moreBtn);
     expect(onOpenInDetails).toHaveBeenCalledTimes(1);
+    expect(onOpenInDetails).toHaveBeenCalledWith("artifacts");
   });
 });
 

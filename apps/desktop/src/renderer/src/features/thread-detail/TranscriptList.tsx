@@ -102,7 +102,8 @@ import { TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
-import { ThreadOutputFiles } from "./ThreadOutputFiles";
+import { TranscriptTurnOutputFiles } from "./ThreadOutputFiles";
+import type { ChangesRevealSection } from "./context-panels/context-tab";
 import { TranscriptTurnArtifacts } from "./TranscriptTurnArtifacts";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
 import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
@@ -147,7 +148,7 @@ type TranscriptListProps = {
   launchedTodos?: readonly ThreadTodo[];
   /** Child threads launched from this thread via agent tools (`handoff_task`, `create_instance_thread`). */
   launchedThreads?: readonly ThreadLaunchedThread[];
-  onOpenArtifactsInDetails?: () => void;
+  onOpenArtifactsInDetails?: (section: ChangesRevealSection) => void;
   onOpenLaunchedTodoThread?: (todo: ThreadTodo) => void;
   /** Undo for the latest rewind, where its provider kept the removed turns. */
   rewindUndo?: {
@@ -1188,7 +1189,13 @@ export function TranscriptList(props: TranscriptListProps) {
             desktopApi={props.desktopApi}
             onOpenInDetails={props.onOpenArtifactsInDetails}
           />
-          {item.outputFiles?.length ? <ThreadOutputFiles files={item.outputFiles} /> : null}
+          {item.outputFiles?.length ? (
+            <TranscriptTurnOutputFiles
+              files={item.outputFiles}
+              desktopApi={props.desktopApi}
+              onOpenInDetails={props.onOpenArtifactsInDetails}
+            />
+          ) : null}
         </>
       ) : isRewindMarkerEntry(item.entry) && item.entry.type === "activity" ? (
         <TranscriptRewindMarker

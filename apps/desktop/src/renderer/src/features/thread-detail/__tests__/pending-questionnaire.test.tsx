@@ -2,10 +2,11 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQuestionnaireState, type PendingQuestionnaireState } from "../questionnaire";
-import { PendingQuestionnaire } from "../PendingQuestionnaire";
+import { PendingQuestionnaire, PREVIEW_HOVER_SWITCH_MS } from "../PendingQuestionnaire";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
 
 function buildState(): PendingQuestionnaireState {
@@ -106,7 +107,12 @@ describe("PendingQuestionnaire", () => {
     const second = screen.getByRole("button", { name: /Second/ });
     fireEvent.focus(first);
     expect(screen.getByText(/<b>sample/).textContent).toBe("  <b>sample</b>\nline");
+    vi.useFakeTimers();
     fireEvent.mouseEnter(second);
+    act(() => {
+      vi.advanceTimersByTime(PREVIEW_HOVER_SWITCH_MS);
+    });
+    vi.useRealTimers();
     expect(screen.queryByText(/<b>sample/)).toBeNull();
     expect(screen.getByText(/^long long/).textContent!.length).toBeLessThanOrEqual(4096);
     fireEvent.mouseLeave(second);

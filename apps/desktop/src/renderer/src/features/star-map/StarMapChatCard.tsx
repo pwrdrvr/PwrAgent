@@ -28,6 +28,7 @@ import {
   createThreadOutputFilesCollector,
   type ThreadArtifactsCollector,
 } from "../thread-detail/thread-artifacts-collector";
+import type { ChangesReveal, ChangesRevealSection } from "../thread-detail/context-panels/context-tab";
 import { type ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { CelestialIcon, PauseIcon, PencilIcon, TrashIcon } from "../../icons";
 import {
@@ -778,19 +779,19 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
   [contextDemand, thread.source, session.entries, outputFilesCollector]);
   const contextOpen = Boolean(props.contextOpen);
   const onToggleContext = props.onToggleContext;
-  const [artifactsRevealKey, setArtifactsRevealKey] = useState(0);
+  const [changesReveal, setChangesReveal] = useState<ChangesReveal>();
   const prevContextOpenRef = useRef(contextOpen);
   useEffect(() => {
     if (prevContextOpenRef.current && !contextOpen) {
-      setArtifactsRevealKey(0);
+      setChangesReveal(undefined);
     }
     prevContextOpenRef.current = contextOpen;
   }, [contextOpen]);
-  const showArtifactsInDetails = useCallback(() => {
+  const showArtifactsInDetails = useCallback((section: ChangesRevealSection) => {
     if (!contextOpen) {
       onToggleContext(cardKey);
     }
-    setArtifactsRevealKey((current) => current + 1);
+    setChangesReveal((current) => ({ key: (current?.key ?? 0) + 1, section }));
   }, [cardKey, contextOpen, onToggleContext]);
   const pricing = session.response?.pricing;
   useEffect(() => {
@@ -799,14 +800,14 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       activeTurnId: session.activeTurnId,
       artifacts,
       outputFiles,
-      artifactsRevealKey,
+      changesReveal,
       editedFileGroups,
       pricing,
     });
   }, [
     artifacts,
     outputFiles,
-    artifactsRevealKey,
+    changesReveal,
     cardKey,
     contextDemand,
     editedFileGroups,
