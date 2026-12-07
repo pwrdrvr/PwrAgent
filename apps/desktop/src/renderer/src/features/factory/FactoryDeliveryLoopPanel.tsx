@@ -352,7 +352,19 @@ export function useFactoryDeliveryLoop(options: {
     setBusy(true);
     setError(undefined);
     try {
-      const next = await command(cmd);
+      let next = await command(cmd);
+      if (refreshOnSync && cmd.action === "set_trackers" && activeKeyRef.current === requestedKey) {
+        try {
+          next = await command({
+            action: "snapshot",
+            projectKey: requestedKey,
+            ...(linearTeamKey ? { linearTeamKey } : {}),
+            refresh: true,
+          });
+        } catch {
+          // Keep the saved tracker configuration snapshot if read-only refresh fails.
+        }
+      }
       if (activeKeyRef.current === requestedKey) {
         setSnapshot(next);
       }
@@ -368,7 +380,7 @@ export function useFactoryDeliveryLoop(options: {
         setBusy(false);
       }
     }
-  }, [command, projectKey]);
+  }, [command, linearTeamKey, projectKey, refreshOnSync]);
 
   const runCommand = useCallback(async (cmd: FactoryDeliveryLoopCommand): Promise<boolean> => {
     const result = await runCommandResult(cmd);

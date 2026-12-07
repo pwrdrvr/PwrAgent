@@ -1314,4 +1314,37 @@ describe("FactoryAutopilotEngine model properties", () => {
       },
     ), { numRuns: 35 });
   });
+
+  it("counterexample: malformed or oversized FACTORY.md never escalates explicit local autopilotMode=off", () => {
+    for (const raw of [
+      "---\nautopilot:\n  mode: enforce\n\tbroken: true\n---\n",
+      `---\nautopilot:\n  mode: enforce\n---\n${"x".repeat(130 * 1024)}`,
+    ]) {
+      const { policy, warnings } = parseFactoryPolicy(raw, SOURCE, { autopilotMode: "off" });
+      expect(policy.autopilot.mode).toBe("off");
+      expect(warnings.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("counterexample: explicit profile-local preferredBackend, linearTeam, and empty repo trackers[] are respected", () => {
+    const raw = [
+      "---",
+      "autopilot:",
+      "  mode: observe",
+      "  preferred_backend: codex",
+      "intake:",
+      "  linear_team: REPO",
+      "  trackers: []",
+      "---",
+    ].join("\n");
+    const { policy, warnings } = parseFactoryPolicy(raw, SOURCE, {
+      preferredBackend: "claude",
+      linearTeam: "LOC",
+    });
+    expect(warnings).toEqual([]);
+    expect(policy.preferredBackend).toBe("claude");
+    expect(policy.intake.linearTeam).toBe("LOC");
+    expect(policy.intake.trackers).toEqual([]);
+    expect(policy.intake.trackersSource).toBe("repo");
+  });
 });

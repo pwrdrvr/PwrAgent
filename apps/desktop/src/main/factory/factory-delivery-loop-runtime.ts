@@ -118,6 +118,8 @@ export interface FactoryDeliveryLoopSyncResult {
   warnings?: string[];
   /** True when the Linear sync returned the complete active issue set (not truncated or failed). */
   fullLinearSync?: boolean;
+  /** True when the GitHub sync returned the complete active issue set (not truncated or failed). */
+  githubFullSync?: boolean;
   /** Ordered ready-front node IDs hydrated from the work-item DAG. */
   readyFrontIds?: string[];
   /**
@@ -309,7 +311,13 @@ function toStoredDeliveryLoopConfig(
   stored: FactoryDeliveryLoopConfig | undefined,
   explicit: ReadonlySet<PolicyDerivedDeliveryLoopKey>,
 ): FactoryDeliveryLoopConfig {
-  const persisted: FactoryDeliveryLoopConfig = { ...next };
+  const persisted: FactoryDeliveryLoopConfig = {
+    ...next,
+    // Never freeze repo `.pwragent/FACTORY.md` intake.label into stored config
+    // on unrelated commands (enroll, WIP cap, mode, etc.); preserve whatever
+    // releaseLabel was previously stored (or the built-in default "factory").
+    releaseLabel: stored?.releaseLabel ?? defaultFactoryDeliveryLoopConfig(next.projectKey, { now: 0 }).releaseLabel,
+  };
   for (const key of POLICY_DERIVED_DELIVERY_LOOP_KEYS) {
     if (explicit.has(key) || stored?.[key] !== undefined) continue;
     delete persisted[key];
@@ -1616,6 +1624,9 @@ export function createFactoryDeliveryLoopRuntime(
     const config: FactoryDeliveryLoopConfig = stored
       ? {
         ...stored,
+        ...(stored.releaseLabel === "factory" && policy?.intake.label
+          ? { releaseLabel: policy.intake.label }
+          : {}),
         ...(effectiveTeamKey ? { linearTeamKey: effectiveTeamKey } : {}),
         ...(stored.enabledTrackers === undefined && policyTrackers !== undefined
           ? { enabledTrackers: policyTrackers }
@@ -1740,6 +1751,7 @@ export function createFactoryDeliveryLoopRuntime(
     let syncWarnings: string[] = [];
     let hydratedFromSync = false;
     let fullLinearSync = false;
+    let githubFullSync = false;
     let syncedReadyFrontIds: string[] | undefined;
     let commitDagSync: FactoryDeliveryLoopSyncResult["commitDagSync"];
     if (input.issues) {
@@ -1759,6 +1771,7 @@ export function createFactoryDeliveryLoopRuntime(
       syncWarnings = synced.warnings ? [...synced.warnings] : [];
       hydratedFromSync = true;
       fullLinearSync = synced.fullLinearSync === true;
+      githubFullSync = synced.githubFullSync === true;
       syncedReadyFrontIds = synced.readyFrontIds;
       commitDagSync = synced.commitDagSync;
     } else {
@@ -1816,8 +1829,18 @@ export function createFactoryDeliveryLoopRuntime(
       if (hydratedFromSync) {
         lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
       }
+      const dryRunIssues = input.issues
+        ? (() => {
+          const base = lastSyncedIssuesByProject.get(input.projectKey) ?? store.listIssues(input.projectKey);
+          if (base.length === 0) return currentIssues;
+          const mergedById = new Map<string, FactoryDeliveryLoopIssueInput>();
+          for (const existing of base) mergedById.set(existing.id, existing);
+          for (const issue of currentIssues) mergedById.set(issue.id, issue);
+          return [...mergedById.values()];
+        })()
+        : currentIssues;
       return {
-        snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick, syncedReadyFrontIds, trackerMeta),
+        snapshot: buildSnapshot(input.projectKey, config, linearConnected, dryRunIssues, tick, syncedReadyFrontIds, trackerMeta),
         tick,
       };
     }
@@ -2225,7 +2248,7 @@ export function createFactoryDeliveryLoopRuntime(
           });
         }
       }
-      if (portsCompletedCleanly && hydratedFromSync && fullLinearSync && syncWarnings.length === 0) {
+      if (portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
         store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
       }
     }
@@ -2234,7 +2257,22 @@ export function createFactoryDeliveryLoopRuntime(
       throw firstPortError;
     }
 
-    const updatedIssues = currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
+    // For targeted manual ticks (`input.issues`), merge updated issues over all
+    // persisted project issues so sibling pipeline/backlog rows never vanish
+    // from the returned snapshot.
+    const updatedIssues = input.issues
+      ? (() => {
+        const mergedById = new Map<string, FactoryDeliveryLoopIssueInput>();
+        for (const existing of store.listIssues(input.projectKey)) {
+          mergedById.set(existing.id, existing);
+        }
+        for (const issue of currentIssues) {
+          const applied = appliedByIssueId.get(issue.id) ?? issue;
+          mergedById.set(applied.id, applied);
+        }
+        return [...mergedById.values()];
+      })()
+      : currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
     lastTickByProject.set(input.projectKey, tick);
     lastSyncedIssuesByProject.delete(input.projectKey);
 

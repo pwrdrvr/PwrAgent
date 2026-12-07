@@ -57,7 +57,6 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
   const seenTodoIds = new Set<string>();
   const items: HydratedLocalWorkItem[] = [];
   for (const card of input.todos) {
-    seenTodoIds.add(card.id);
     if (card.action?.type === "merge_pull_request") continue;
     if (!todoMatchesProject(card, input.projectKey, input.repositoryKeys)) continue;
 
@@ -65,6 +64,7 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
     const eligibleOpen = (card.status === undefined || card.status === "open")
       && card.action?.type === "start_thread";
     if (!eligibleOpen && !trackedPersisted) continue;
+    seenTodoIds.add(card.id);
 
     let state: FactoryDeliveryLoopState = "backlog";
     let forceStateOverride = false;

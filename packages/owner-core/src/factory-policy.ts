@@ -169,7 +169,9 @@ export function parseFactoryPolicy(
     return { policy: base, warnings };
   }
   if (rawMarkdown.length > MAX_POLICY_MARKDOWN_BYTES) {
-    base.autopilot.mode = "observe";
+    if (AUTOPILOT_MODE_RANK[base.autopilot.mode] > AUTOPILOT_MODE_RANK.observe) {
+      base.autopilot.mode = "observe";
+    }
     warnings.push(`${FACTORY_POLICY_PATH} exceeds 128 KiB; falling back to observe defaults.`);
     return { policy: base, warnings };
   }
@@ -181,7 +183,9 @@ export function parseFactoryPolicy(
     root = split.hasFrontmatter ? parseYamlFrontmatter(split.frontmatter) : newMapping();
     body = split.body;
   } catch (error) {
-    base.autopilot.mode = "observe";
+    if (AUTOPILOT_MODE_RANK[base.autopilot.mode] > AUTOPILOT_MODE_RANK.observe) {
+      base.autopilot.mode = "observe";
+    }
     const detail = error instanceof Error ? error.message : "malformed YAML frontmatter";
     warnings.push(`Could not parse ${FACTORY_POLICY_PATH} (${detail}); falling back to observe defaults.`);
     return { policy: base, warnings };
@@ -200,7 +204,7 @@ export function parseFactoryPolicy(
 
   const autopilot = asMapping(root.autopilot);
   warnForbiddenRepoAuthorityKeys(autopilot, "autopilot", warnings);
-  if (typeof autopilot?.preferred_backend === "string" && autopilot.preferred_backend.trim()) {
+  if (!local?.preferredBackend && typeof autopilot?.preferred_backend === "string" && autopilot.preferred_backend.trim()) {
     base.preferredBackend = autopilot.preferred_backend.trim();
   }
   const routing = asMapping(root.risk_routing);
@@ -258,7 +262,7 @@ export function parseFactoryPolicy(
   const intake = asMapping(root.intake);
   warnForbiddenRepoAuthorityKeys(intake, "intake", warnings);
   if (intake) {
-    if (typeof intake.linear_team === "string" && intake.linear_team.trim()) {
+    if (!local?.linearTeam && typeof intake.linear_team === "string" && intake.linear_team.trim()) {
       base.intake.linearTeam = intake.linear_team.trim();
     }
     if (typeof intake.label === "string" && intake.label.trim()) {
@@ -282,7 +286,7 @@ export function parseFactoryPolicy(
             warnings.push(`intake.trackers entry '${entry}' is not recognized (expected local, github, or linear).`);
           }
         }
-        if (validTrackers.length > 0 && local?.enabledTrackers === undefined) {
+        if ((validTrackers.length > 0 || rawTrackers.length === 0) && local?.enabledTrackers === undefined) {
           base.intake.trackers = validTrackers;
           base.intake.trackersSource = "repo";
         }

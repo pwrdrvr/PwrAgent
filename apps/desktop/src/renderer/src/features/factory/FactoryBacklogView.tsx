@@ -678,13 +678,15 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const handleToggleEnrolled = () => {
     if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
     if (!loopEnrolled) {
-      const normalizedTeam = watchedTrackers.includes("linear")
+      const candidateTeam = watchedTrackers.includes("linear")
         ? (linearTeamOptions.length > 0 ? activeTeamKey : teamInput).trim().toUpperCase()
         : "";
+      const existingTeam = (deliveryLoopSnapshot.config.linearTeamKey ?? "").trim().toUpperCase();
+      const explicitTeam = candidateTeam && candidateTeam !== existingTeam ? candidateTeam : "";
       void onDeliveryLoopCommand({
         action: "enroll",
         projectKey: deliveryLoopSnapshot.projectKey,
-        ...(normalizedTeam ? { linearTeamKey: normalizedTeam } : {}),
+        ...(explicitTeam ? { linearTeamKey: explicitTeam } : {}),
       });
     } else {
       void onDeliveryLoopCommand({

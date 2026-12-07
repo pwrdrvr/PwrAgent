@@ -19,6 +19,7 @@ import {
   FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
   type FactoryAutopilotMode,
 } from "@pwragent/shared/factory-autopilot";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   buildRedMainTrackerItems,
   createGithubFactoryTracker,
@@ -27,7 +28,21 @@ import {
   parseGithubIssueNumber,
 } from "../factory/factory-tracker-github";
 import { mergeHydratedDeliveryLoopIssues } from "../factory/factory-delivery-loop-github";
-import { buildTrackerDagGraph } from "../factory/factory-work-item-dag-hydration";
+import { createFactoryDeliveryLoopLinearClient } from "../factory/factory-delivery-loop-linear";
+import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+import {
+  buildDeliveryLoopEscalationComment,
+  createFactoryDeliveryLoopOwnerWiring,
+} from "../factory/factory-delivery-loop-wiring";
+import {
+  createLocalFactoryTracker,
+  hydrateLocalTodosAsDeliveryLoopItems,
+} from "../factory/factory-tracker-local";
+import {
+  buildTrackerDagGraph,
+  hydrateDeliveryLoopGraphToDag,
+} from "../factory/factory-work-item-dag-hydration";
+import type { FactoryDeliveryLoopStore } from "@pwragent/owner-core/factory-delivery-loop";
 
 const MODE_RANK: Record<FactoryAutopilotMode, number> = {
   off: 0,
@@ -637,5 +652,456 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
     expect(freshItem.attempts.total).toBe(0);
     expect(freshItem.owningThreadId).toBeUndefined();
     expect(freshItem.redMain?.runId).toBe("200");
+  });
+
+  it("counterexample: red-main slug collisions never emit duplicate IDs, resolved runs do not resurrect, and active PR stays attached", () => {
+    const collided = buildRedMainTrackerItems({
+      repository: "pwrdrvr/PwrAgent",
+      runs: [
+        { id: "100", workflowKey: "ci-a", workflowName: "CI / Build", branch: "main", status: "completed", conclusion: "failure", updatedAt: 1000 },
+        { id: "101", workflowKey: "ci-b", workflowName: "CI: Build", branch: "main", status: "completed", conclusion: "failure", updatedAt: 1000 },
+        { id: "102", workflowKey: "ci", workflowName: "CI", branch: "main", status: "completed", conclusion: "failure", updatedAt: 1000 },
+      ],
+      persistedIssues: [],
+      releaseLabel: "factory",
+    });
+    expect(new Set(collided.map((i) => i.id)).size).toBe(collided.length);
+    // Tie-breaking equal timestamps picks higher numeric run ID (101 over 100).
+    const buildItem = collided.find((i) => i.id === githubRedMainNodeId("pwrdrvr/PwrAgent", "CI / Build"));
+    expect(buildItem?.redMain?.runId).toBe("101");
+
+    const doneSameRun: FactoryDeliveryLoopIssueInput = {
+      id: githubRedMainNodeId("pwrdrvr/PwrAgent", "CI"),
+      key: "CI-100",
+      title: "Red main: CI",
+      source: "github",
+      kind: "red_main",
+      state: "done",
+      labels: ["factory", "red-main"],
+      updatedAt: 1000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      attempts: createEmptyDeliveryLoopAttempts(),
+      redMain: { repository: "pwrdrvr/PwrAgent", workflowName: "CI", runId: "100", branch: "main" },
+    };
+    const mergedSame = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [],
+      linearFullSync: false,
+      githubWorkItems: [{
+        id: doneSameRun.id,
+        key: "CI-100",
+        title: "Red main: CI",
+        kind: "red_main",
+        state: "todo",
+        labels: ["factory", "red-main"],
+        updatedAt: 1000,
+        blockedBy: [],
+        redMain: { repository: "pwrdrvr/PwrAgent", workflowName: "CI", runId: "100", branch: "main" },
+      }],
+      githubFullSync: true,
+      pullRequests: [],
+      persistedIssues: [doneSameRun],
+      now: 2000,
+    });
+    expect(mergedSame[0]?.state).toBe("done");
+
+    const openPr = {
+      number: 500,
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/500",
+      title: "fix: red main CI-100",
+      state: "open" as const,
+      headBranch: "fix/ci-100",
+      headOid: "a".repeat(40),
+      mergeableState: "clean" as const,
+      autoMergeArmed: false,
+      checks: [],
+      reviews: [],
+      reviewThreads: [],
+    };
+    const activeRedMain: FactoryDeliveryLoopIssueInput = { ...doneSameRun, state: "pending_ci", pr: openPr };
+    const mergedNewer = mergeHydratedDeliveryLoopIssues({
+      linearIssues: [],
+      linearFullSync: false,
+      githubWorkItems: [{
+        id: activeRedMain.id,
+        key: "CI-101",
+        title: "Red main: CI",
+        kind: "red_main",
+        state: "todo",
+        labels: ["factory", "red-main"],
+        updatedAt: 2500,
+        blockedBy: [],
+        redMain: { repository: "pwrdrvr/PwrAgent", workflowName: "CI", runId: "101", branch: "main" },
+      }],
+      githubFullSync: true,
+      pullRequests: [openPr],
+      persistedIssues: [activeRedMain],
+      now: 3000,
+    });
+    expect(mergedNewer[0]?.pr?.number).toBe(500);
+  });
+
+  it("counterexample: reassigned tracked local_todo transitions to canceled on its old project", () => {
+    const persistedTodo: FactoryDeliveryLoopIssueInput = {
+      id: "local-todo:t-1",
+      key: "TODO-11111111",
+      title: "Fix widget",
+      source: "local_todo",
+      sourceTodoId: "t-1",
+      state: "in_progress",
+      labels: [],
+      updatedAt: 1000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const reassignedCard: ThreadTodo = {
+      id: "t-1",
+      backend: "codex",
+      threadId: "th-1",
+      kind: "handoff",
+      title: "Fix widget",
+      status: "open",
+      action: { type: "start_thread", prompt: "Fix widget" },
+      targetProject: { key: "directory:/tmp/other-project", label: "other", path: "/tmp/other-project" },
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const items = hydrateLocalTodosAsDeliveryLoopItems({
+      projectKey: "directory:/tmp/original-project",
+      todos: [reassignedCard],
+      persistedIssues: [persistedTodo],
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ id: "local-todo:t-1", state: "canceled", forceStateOverride: true });
+  });
+
+  it("counterexample: Linear transient failure preserves Local and GitHub hydration and escalation comments match source", async () => {
+    expect(buildDeliveryLoopEscalationComment({ issueKey: "#42", reason: "cap", source: "github" })).toContain("GitHub issue");
+    expect(buildDeliveryLoopEscalationComment({ issueKey: "#42", reason: "cap", source: "github" })).not.toContain("Linear");
+    expect(buildDeliveryLoopEscalationComment({ issueKey: "TODO-1", reason: "cap", source: "local_todo" })).toContain("local work item");
+    expect(buildDeliveryLoopEscalationComment({ issueKey: "PWR-1", reason: "cap", source: "linear" })).toContain("Linear");
+
+    const projectKey = "directory:/tmp/multi-tracker-resilience";
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      trackers: {
+        local: createLocalFactoryTracker({
+          listTodos: () => [{
+            id: "todo-ok",
+            backend: "codex",
+            threadId: "th-1",
+            kind: "handoff",
+            title: "Local item survives Linear failure",
+            status: "open",
+            action: { type: "start_thread", prompt: "Do work" },
+            sourceProject: { key: projectKey, label: "proj", path: "/tmp/multi-tracker-resilience" },
+            createdAt: 1000,
+            updatedAt: 1000,
+          }],
+        }),
+        github: {
+          kind: "github",
+          async fetchCandidates() {
+            return {
+              items: [{
+                id: "github:issue:pwrdrvr/pwragent#77",
+                key: "#77",
+                title: "GitHub item survives Linear failure",
+                source: "github",
+                kind: "issue",
+                state: "todo",
+                labels: ["factory"],
+                url: "https://github.com/pwrdrvr/PwrAgent/issues/77",
+                updatedAt: 1000,
+                blockedBy: [],
+                preflightStatus: "skipped",
+              }],
+              complete: true,
+              warnings: [],
+            };
+          },
+          async fetchByIds() { return { items: [], complete: true, warnings: [] }; },
+          async transitionState() {},
+          async postComment() {},
+          async applyLabel() {},
+        },
+        linear: {
+          kind: "linear",
+          async fetchCandidates() { throw new Error("Linear MCP transient 503"); },
+          async fetchByIds() { throw new Error("Linear MCP transient 503"); },
+          async transitionState() {},
+          async postComment() {},
+          async applyLabel() {},
+        },
+      },
+      githubClient: {
+        fetchPullRequests: async () => [],
+        armAutoMerge: async () => {},
+        disarmAutoMerge: async () => {},
+      },
+      dispatchThread: async () => ({ threadId: "t-1" }),
+    });
+
+    const synced = await wiring.syncProjectIssues({
+      projectKey,
+      config: defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "PWR" }),
+      persistedIssues: [],
+      signal: new AbortController().signal,
+    });
+    expect(synced.warnings?.some((w) => w.includes("Linear sync failed"))).toBe(true);
+    expect(synced.issues.some((i) => i.id === "local-todo:todo-ok")).toBe(true);
+    expect(synced.issues.some((i) => i.id === "github:issue:pwrdrvr/pwragent#77")).toBe(true);
+  });
+
+  it("counterexample & scaling: GitHub cache avoids label poisoning, invalidates non-canonical IDs, and skips duplicate resolveDefaultBranch", async () => {
+    let closed = false;
+    let resolveDefaultBranchCalls = 0;
+    const requestGithub = vi.fn(async (_repo: unknown, req: { method?: string; graphql?: boolean; body?: { query?: string } }) => {
+      if (req.graphql) {
+        if (req.body?.query?.includes("openIssues:")) {
+          return {
+            data: {
+              repository: {
+                openIssues: {
+                  pageInfo: { hasNextPage: false },
+                  nodes: [{
+                    id: "I_42",
+                    number: 42,
+                    title: "Unlabeled open issue",
+                    url: "https://github.com/pwrdrvr/PwrAgent/issues/42",
+                    state: closed ? "CLOSED" : "OPEN",
+                    updatedAt: "2026-12-07T00:00:00Z",
+                    labels: { nodes: [] },
+                    subIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+                    blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+                  }],
+                },
+                closedIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+              },
+            },
+          };
+        }
+        return {
+          data: {
+            repository: {
+              i0: {
+                id: "I_42",
+                number: 42,
+                title: "Unlabeled open issue",
+                url: "https://github.com/pwrdrvr/PwrAgent/issues/42",
+                state: closed ? "CLOSED" : "OPEN",
+                updatedAt: "2026-12-07T00:00:00Z",
+                labels: { nodes: [] },
+                subIssues: { pageInfo: { hasNextPage: false }, nodes: [] },
+                blockedBy: { pageInfo: { hasNextPage: false }, nodes: [] },
+              },
+            },
+          },
+        };
+      }
+      if (req.method === "PATCH") {
+        closed = true;
+        return {};
+      }
+      return { workflow_runs: [] };
+    });
+
+    const tracker = createGithubFactoryTracker({
+      requestGithub: requestGithub as never,
+      resolveRepository: async () => ({ provider: "github", host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" }),
+      resolveDefaultBranch: async () => {
+        resolveDefaultBranchCalls += 1;
+        return "main";
+      },
+    });
+    const controller = new AbortController();
+    const policy = parseFactoryPolicy("---\nintake:\n  red_main: true\n  github_labels: [factory]\n---\n", {
+      ref: "refs/remotes/origin/main",
+      commitOid: "a".repeat(40),
+      found: true,
+    }).policy;
+
+    const cand = await tracker.fetchCandidates({
+      projectKey: "directory:/tmp/gh-cache",
+      config: defaultFactoryDeliveryLoopConfig("directory:/tmp/gh-cache"),
+      persistedIssues: [],
+      policy,
+      signal: controller.signal,
+    });
+    expect(cand.items.find((i) => i.key === "#42")?.state).toBe("backlog");
+    // Scaling guarantee: policy.source.ref already supplies the default branch, so resolveDefaultBranch is never called.
+    expect(resolveDefaultBranchCalls).toBe(0);
+
+    const beforeClose = await tracker.fetchByIds({
+      projectKey: "directory:/tmp/gh-cache",
+      ids: ["#42"],
+      signal: controller.signal,
+    });
+    expect(beforeClose.items[0]?.state).toBe("todo");
+
+    await tracker.transitionState({
+      projectKey: "directory:/tmp/gh-cache",
+      issueId: "#42",
+      issueKey: "#42",
+      source: "github",
+      previousState: "in_progress",
+      nextState: "done",
+      reason: "merged",
+      signal: controller.signal,
+    });
+    const afterClose = await tracker.fetchByIds({
+      projectKey: "directory:/tmp/gh-cache",
+      ids: ["github:issue:pwrdrvr/pwragent#42"],
+      signal: controller.signal,
+    });
+    expect(afterClose.items[0]?.state).toBe("done");
+  });
+
+  it("scaling: Linear fetchIssuesByIds invokes get_issue at most once per requested issue (no 2x relation re-fetch)", async () => {
+    let getIssueCalls = 0;
+    const fakeSession = {
+      listToolNames: async () => ["get_issue"],
+      callTool: async (name: string, args: Record<string, unknown>) => {
+        if (name === "get_issue") {
+          getIssueCalls += 1;
+          const id = String(args.id);
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                id,
+                identifier: id,
+                title: `Issue ${id}`,
+                state: { name: "Todo", type: "unstarted" },
+                updatedAt: "2026-12-07T00:00:00Z",
+              }),
+            }],
+          };
+        }
+        return { content: [] };
+      },
+      close: async () => {},
+    };
+    const linearClient = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [{ id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp", enabled: true, state: "ready" }],
+      openSession: async () => fakeSession as never,
+    } as never);
+
+    for (const n of [5, 10]) {
+      getIssueCalls = 0;
+      const ids = Array.from({ length: n }, (_, i) => `PWR-${i + 1}`);
+      const res = await linearClient.fetchIssuesByIds!({ ids, signal: new AbortController().signal });
+      expect(res.issues).toHaveLength(n);
+      expect(getIssueCalls).toBe(n);
+    }
+  });
+
+  it("counterexample: targeted single-issue evaluate_tick preserves sibling issues in live and dry-run snapshots", async () => {
+    const projectKey = "directory:/tmp/targeted-tick";
+    const configs = new Map<string, ReturnType<typeof defaultFactoryDeliveryLoopConfig>>();
+    const storedIssues = new Map<string, FactoryDeliveryLoopIssueInput>();
+    const store: FactoryDeliveryLoopStore = {
+      readConfig: (pk) => configs.get(pk),
+      saveConfig: (cfg) => {
+        configs.set(cfg.projectKey, structuredClone(cfg));
+        return true;
+      },
+      listEnrolledConfigs: () => [...configs.values()].filter((c) => c.enrolled),
+      listIssues: () => [...storedIssues.values()].map((i) => structuredClone(i)),
+      saveIssuesBatch: (_pk, list) => {
+        for (const i of list) storedIssues.set(i.id, structuredClone(i));
+        return list.length;
+      },
+      pruneIssuesNotIn: () => 0,
+    };
+    const issue1: FactoryDeliveryLoopIssueInput = {
+      id: "iss-1",
+      key: "PWR-1",
+      title: "Already in progress",
+      source: "linear",
+      state: "in_progress",
+      labels: ["factory"],
+      updatedAt: 1000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    const issue2: FactoryDeliveryLoopIssueInput = {
+      id: "iss-2",
+      key: "PWR-2",
+      title: "Manual dispatch target",
+      source: "linear",
+      state: "todo",
+      labels: ["factory"],
+      updatedAt: 1000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      attempts: createEmptyDeliveryLoopAttempts(),
+    };
+    store.saveIssuesBatch(projectKey, [issue1, issue2]);
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      ports: {
+        dispatchTask: async () => ({ taskId: "thread-2", owningThreadId: "thread-2" }),
+        transitionIssueState: async () => {},
+      },
+      now: () => 2000,
+    });
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+
+    // Dry-run targeted tick keeps sibling iss-1 in the returned snapshot.
+    const drySnap = await runtime.command({ action: "evaluate_tick", projectKey, issues: [issue2] });
+    expect(drySnap.issues.map((i) => i.id).sort()).toEqual(["iss-1", "iss-2"]);
+
+    // Live targeted tick also keeps sibling iss-1 in the returned snapshot.
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    const liveSnap = await runtime.command({ action: "evaluate_tick", projectKey, issues: [issue2] });
+    expect(liveSnap.issues.map((i) => i.id).sort()).toEqual(["iss-1", "iss-2"]);
+    expect(liveSnap.issues.find((i) => i.id === "iss-2")?.state).toBe("in_progress");
+  });
+
+  it("scaling: dry-run DAG cross-source cycle isolation rejects only the cyclic edge and preserves acyclic chain", () => {
+    const linearItems: FactoryTrackerWorkItem[] = [{
+      id: "L-0",
+      key: "L-0",
+      title: "Linear 0",
+      source: "linear",
+      state: "todo",
+      labels: [],
+      updatedAt: 1000,
+      blockedBy: [],
+      blocks: [{ id: "G-0", key: "#0", state: "todo" }],
+    }];
+    const githubItems: FactoryTrackerWorkItem[] = Array.from({ length: 40 }, (_, i) => ({
+      id: `G-${i}`,
+      key: `#${i}`,
+      title: `GH ${i}`,
+      source: "github",
+      kind: "issue",
+      state: "todo",
+      labels: [],
+      updatedAt: 1000,
+      blockedBy: i === 0 ? [] : [{ id: `G-${i - 1}`, key: `#${i - 1}`, state: "todo" }],
+      ...(i === 0 ? { blocks: [{ id: "L-0", key: "L-0", state: "todo" }] } : {}),
+    }));
+    const mergedIssues: FactoryDeliveryLoopIssueInput[] = [
+      ...linearItems.map((i) => ({ ...i, preflightStatus: "skipped" as const, attempts: createEmptyDeliveryLoopAttempts() })),
+      ...githubItems.map((i) => ({ ...i, preflightStatus: "skipped" as const, attempts: createEmptyDeliveryLoopAttempts() })),
+    ];
+    const result = hydrateDeliveryLoopGraphToDag({
+      projectKey: "directory:/tmp/dag-cycle",
+      persist: false,
+      linearTrackerItems: linearItems,
+      linearFullSync: true,
+      githubTrackerItems: githubItems,
+      githubFullSync: true,
+      mergedIssues,
+      now: 2000,
+    });
+    expect(result.cycleWarnings.length).toBeGreaterThan(0);
+    expect(result.issues.find((i) => i.id === "G-0")?.dagBlocked).toBe(true);
+    expect(result.issues.find((i) => i.id === "G-39")?.dagBlocked).toBe(true);
   });
 });

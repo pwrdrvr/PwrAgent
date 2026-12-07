@@ -19,6 +19,7 @@ import type {
   FactoryDeliveryLoopBlockingIssueRef,
   FactoryDeliveryLoopConfig,
   FactoryDeliveryLoopIssueInput,
+  FactoryDeliveryLoopIssueSource,
   FactoryDeliveryLoopPlannedAction,
   FactoryDeliveryLoopPullRequest,
   FactoryDeliveryLoopState,
@@ -159,13 +160,19 @@ export function buildDeliveryLoopDispatchPrompt(input: {
 export function buildDeliveryLoopEscalationComment(input: {
   issueKey: string;
   reason: string;
+  source?: FactoryDeliveryLoopIssueSource;
 }): string {
+  const resumeGuidance = input.source === "github"
+    ? "Resolve the escalation and re-dispatch or reopen this GitHub issue in Factory once ready to resume automated delivery."
+    : input.source === "local_todo" || input.source === "local_brief"
+      ? "Move this local work item back to active delivery in Factory once resolved to resume automated delivery."
+      : "Move this issue back to its active workflow state in Linear once resolved to resume automated delivery (attempt budgets reset automatically on return).";
   return [
     `**Factory Delivery Loop escalated ${input.issueKey} to Requires human**`,
     "",
     `Reason: ${input.reason}`,
     "",
-    "Move this issue back to its active workflow state in Linear once resolved to resume automated delivery (attempt budgets reset automatically on return).",
+    resumeGuidance,
   ].join("\n");
 }
 
@@ -901,9 +908,6 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       && compositeTracker.adapters.linear,
     );
     const linearFailedHard = linearRequested && !fetched.succeededByKind.linear;
-    if (linearFailedHard) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
-    }
 
     const linearIssues = linearTrackerItems.map(trackerItemToHydratedLinearIssue);
     const localWorkItems = localTrackerItems.map(trackerItemToHydratedLocalWorkItem);
@@ -924,14 +928,22 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     const hasPersistedLinear = input.persistedIssues.some(
       (issue) => issue.source === undefined || issue.source === "linear",
     );
-    const hasAnyToHydrate = linearSyncSucceeded
-      || localWorkItems.length > 0
+    // When Linear fails transiently, only short-circuit if no local or GitHub
+    // items exist to hydrate; otherwise keep hydrating Local & GitHub while
+    // preserving persisted Linear items (`fullLinearSync: false`) and keeping
+    // the Linear warning so live ticks still fail closed.
+    const hasNonLinearToHydrate = localWorkItems.length > 0
       || hasPersistedLocal
       || githubTrackerItems.length > 0
-      || hasPersistedGithub
+      || hasPersistedGithub;
+    if (linearFailedHard && !hasNonLinearToHydrate) {
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false };
+    }
+    const hasAnyToHydrate = linearSyncSucceeded
+      || hasNonLinearToHydrate
       || hasPersistedLinear;
     if (!hasAnyToHydrate) {
-      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false };
+      return { issues: [...input.persistedIssues], warnings, fullLinearSync: false, githubFullSync: false };
     }
 
     let pullRequests: FactoryDeliveryLoopPullRequest[];
@@ -1061,6 +1073,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         issues: mergedIssues,
         warnings,
         fullLinearSync,
+        githubFullSync,
       };
     }
 
@@ -1096,6 +1109,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       issues: dagHydrated.issues,
       warnings,
       fullLinearSync,
+      githubFullSync,
       readyFrontIds: dagHydrated.readyFrontIds,
       ...(canDeferCommit
         ? {
@@ -1214,7 +1228,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         issueKey,
         ...(source ? { source } : {}),
         ...(sourceTodoId ? { sourceTodoId } : {}),
-        body: buildDeliveryLoopEscalationComment({ issueKey, reason }),
+        body: buildDeliveryLoopEscalationComment({ issueKey, reason, ...(source ? { source } : {}) }),
         isEscalation: true,
         escalationReason: reason,
         signal: controller.signal,

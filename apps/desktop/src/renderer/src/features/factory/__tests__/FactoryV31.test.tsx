@@ -1076,4 +1076,42 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     );
     expect(within(loopCard).getByText("Saved to this profile")).toBeVisible();
   });
+
+  it("enrolling does not re-send an unchanged repo linearTeamKey as a profile override", async () => {
+    const onCommand = vi.fn(async () => true);
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: true,
+      githubConnected: true,
+      availableTrackers: { local: true, github: true, linear: true },
+      configSources: { trackers: "repo", redMain: "repo" },
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR" }),
+        enrolled: false,
+      },
+      issues: [],
+    };
+    render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={snapshot}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const loopCard = screen.getByTestId("factory-delivery-loop");
+    await act(async () => {
+      fireEvent.click(within(loopCard).getByRole("switch", { name: "Enrolled" }));
+    });
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "enroll",
+      projectKey: pwrAgntProject.key,
+    });
+  });
 });

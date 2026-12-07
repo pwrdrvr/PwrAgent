@@ -784,7 +784,18 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       const prev = persistedById.get(gh.id);
       const prevIsTerminal = prev !== undefined
         && (prev.state === "done" || prev.state === "canceled" || prev.state === "duplicate");
-      knownStateById.set(gh.id, gh.forceStateOverride ? gh.state : (prev && !prevIsTerminal ? prev.state : gh.state));
+      const sameResolvedRedMainRun = prevIsTerminal
+        && gh.kind === "red_main"
+        && !gh.forceStateOverride
+        && Boolean(gh.redMain?.runId && gh.redMain.runId === prev?.redMain?.runId);
+      knownStateById.set(
+        gh.id,
+        gh.forceStateOverride
+          ? gh.state
+          : sameResolvedRedMainRun
+            ? prev.state
+            : (prev && !prevIsTerminal ? prev.state : gh.state),
+      );
     }
   }
   const matchPr = createPullRequestMatcher(input.pullRequests);
@@ -1007,30 +1018,17 @@ export function mergeHydratedDeliveryLoopIssues(input: {
   for (const gh of input.githubWorkItems ?? []) {
     if (emittedIds.has(gh.id)) continue;
     const prev = persistedById.get(gh.id);
-    const matchedPr = matchPr({
-      key: gh.key,
-      branchName: prev?.branchName,
-    });
-    const reconciled = reconcileTaskSnapshot({
-      prev,
-      issueIdentity: {
-        id: gh.id,
-        key: gh.key,
-        title: gh.title,
-        description: gh.description,
-        updatedAt: gh.updatedAt || prev?.updatedAt || input.now,
-      },
-      matchedPr,
-      taskStatuses: input.taskStatuses,
-      now: input.now,
-      defaultPreflightStatus: "skipped",
-    });
-
     const prevIsTerminal = prev !== undefined
       && (prev.state === "done" || prev.state === "canceled" || prev.state === "duplicate");
+    const sameResolvedRedMainRun = prevIsTerminal
+      && gh.kind === "red_main"
+      && !gh.forceStateOverride
+      && Boolean(gh.redMain?.runId && gh.redMain.runId === prev?.redMain?.runId);
     const resolvedState = gh.forceStateOverride
       ? gh.state
-      : (prev && !prevIsTerminal ? prev.state : gh.state);
+      : sameResolvedRedMainRun
+        ? prev.state
+        : (prev && !prevIsTerminal ? prev.state : gh.state);
     const redMainRecurred = prevIsTerminal
       && gh.kind === "red_main"
       && resolvedState !== "done"
@@ -1038,6 +1036,29 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       && resolvedState !== "duplicate"
       && Boolean(gh.redMain?.runId && gh.redMain.runId !== prev?.redMain?.runId);
     const effectivePrev = redMainRecurred ? undefined : prev;
+    const matchedPr = matchPr({
+      key: gh.key,
+      branchName: effectivePrev?.branchName,
+    }) ?? (!redMainRecurred && prev && !prevIsTerminal
+      ? matchPr({
+        key: prev.key,
+        branchName: prev.branchName ?? prev.pr?.headBranch,
+      })
+      : undefined);
+    const reconciled = reconcileTaskSnapshot({
+      prev: effectivePrev,
+      issueIdentity: {
+        id: gh.id,
+        key: gh.key,
+        title: gh.title,
+        description: gh.description,
+        updatedAt: gh.updatedAt || effectivePrev?.updatedAt || input.now,
+      },
+      matchedPr,
+      taskStatuses: input.taskStatuses,
+      now: input.now,
+      defaultPreflightStatus: "skipped",
+    });
     const operatorReply = input.operatorReplies?.get(gh.id);
     const nextOperatorReplyAt = operatorReply
       ? Math.max(operatorReply.at, effectivePrev?.operatorReplyAt ?? 0)

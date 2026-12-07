@@ -926,13 +926,15 @@ export function createFactoryDeliveryLoopLinearClient(
     issues: HydratedLinearIssue[],
     rawListPayload: unknown,
     signal: AbortSignal,
+    options?: { alreadyFetchedDetails?: boolean },
   ): Promise<{ issues: HydratedLinearIssue[]; warnings: string[] }> {
     const warnings: string[] = [];
     if (issues.length === 0) {
       return { issues, warnings };
     }
     const getIssueTool = findMatchingTool(toolNames, ["get_issue"]);
-    const inlineRelationsPresent = hasInlineRelationFields(rawListPayload);
+    const inlineRelationsPresent = options?.alreadyFetchedDetails === true
+      || hasInlineRelationFields(rawListPayload);
 
     const byId = new Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>();
     const byKeyLower = new Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>();
@@ -1390,7 +1392,9 @@ export function createFactoryDeliveryLoopLinearClient(
           }
         }
         const parsed = parseLinearIssuesPayload(rawRecords);
-        const hydrated = await hydrateBlockedByRelations(session, toolNames, parsed, rawRecords, signal);
+        const hydrated = await hydrateBlockedByRelations(session, toolNames, parsed, rawRecords, signal, {
+          alreadyFetchedDetails: true,
+        });
         if (hydrated.warnings.length > 0) {
           warnings.push(...hydrated.warnings);
         }

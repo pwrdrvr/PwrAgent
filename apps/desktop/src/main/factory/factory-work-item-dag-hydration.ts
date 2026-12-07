@@ -822,9 +822,34 @@ export function hydrateDeliveryLoopGraphToDag(
           edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, { ...edge, source: edgeSource });
         }
       } else {
+        // Maintain an incremental adjacency index instead of rebuilding over
+        // edgeByKey on every edge (avoids O(E^2) fallback on large batches).
+        const outByFrom = new Map<string, DagEdgeCore[]>();
+        const inByTo = new Map<string, DagEdgeCore[]>();
+        const addToIndex = (edge: DagEdgeCore) => {
+          let out = outByFrom.get(edge.fromId);
+          if (!out) {
+            out = [];
+            outByFrom.set(edge.fromId, out);
+          }
+          out.push(edge);
+          let inc = inByTo.get(edge.toId);
+          if (!inc) {
+            inc = [];
+            inByTo.set(edge.toId, inc);
+          }
+          inc.push(edge);
+        };
+        for (const existingEdge of edgeByKey.values()) {
+          addToIndex(existingEdge);
+        }
+        const incrementalAccessor: DagGraphAccessor = {
+          getNode: (id) => nodeById.get(id),
+          getOutgoingEdges: (fromId) => outByFrom.get(fromId) ?? [],
+          getIncomingEdges: (toId) => inByTo.get(toId) ?? [],
+        };
         for (const edge of newEdgesToCheck) {
-          const accessor = buildInMemoryAccessor(edgeByKey.values());
-          const cycle = wouldEdgeCreateCycle(edge, accessor);
+          const cycle = wouldEdgeCreateCycle(edge, incrementalAccessor);
           if (cycle.hasCycle) {
             rejectedCount += 1;
             if (cycle.cyclePath) {
@@ -834,7 +859,9 @@ export function hydrateDeliveryLoopGraphToDag(
             recordCyclePeer(edge.toId, edge.fromId);
             continue;
           }
-          edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, { ...edge, source: edgeSource });
+          const acceptedEdge: InMemoryEdge = { ...edge, source: edgeSource };
+          edgeByKey.set(`${edge.fromId}\0${edge.toId}\0${edge.kind}`, acceptedEdge);
+          addToIndex(acceptedEdge);
         }
       }
     }

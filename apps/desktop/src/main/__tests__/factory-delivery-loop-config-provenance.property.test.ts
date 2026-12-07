@@ -195,4 +195,26 @@ describe("Delivery loop config provenance (PWR-242)", () => {
     expect(snapshot.config.enabledTrackers).toEqual(["local", "github"]);
     expect(snapshot.config.redMainEnabled).toBe(false);
   });
+
+  it("counterexample: enroll and update_caps never freeze FACTORY.md intake.label into stored config", async () => {
+    const store = createMemoryStore();
+    let label = "factory-v1";
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      readRepoPolicy: async () =>
+        parseFactoryPolicy(`---\nintake:\n  label: ${label}\n---\n`, {
+          ref: "refs/remotes/origin/main",
+          commitOid: "a".repeat(40),
+          found: true,
+        }),
+      now: () => 1_790_000_000_000,
+    });
+    const enrolled = await runtime.command({ action: "enroll", projectKey: PROJECT_KEY });
+    expect(enrolled.config.releaseLabel).toBe("factory-v1");
+    await runtime.command({ action: "update_caps", projectKey: PROJECT_KEY, caps: { perTick: { implement: 3 } } });
+    label = "factory-v2";
+    const snapshot = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+    expect(snapshot.config.releaseLabel).toBe("factory-v2");
+  });
 });

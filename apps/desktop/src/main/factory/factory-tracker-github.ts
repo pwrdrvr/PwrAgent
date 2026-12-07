@@ -243,36 +243,67 @@ export function parseGithubWorkflowRunsPayload(raw: unknown): GithubWorkflowRunE
  * item; if a newer run for the same workflow succeeded, any persisted red-main
  * item for that workflow transitions to `done` (`forceStateOverride: true`).
  */
+function isNewerWorkflowRun(candidate: GithubWorkflowRunEntry, existing: GithubWorkflowRunEntry): boolean {
+  if (candidate.updatedAt !== existing.updatedAt) {
+    return candidate.updatedAt > existing.updatedAt;
+  }
+  const candNum = /^\d+$/.test(candidate.id) ? BigInt(candidate.id) : undefined;
+  const existNum = /^\d+$/.test(existing.id) ? BigInt(existing.id) : undefined;
+  if (candNum !== undefined && existNum !== undefined && candNum !== existNum) {
+    return candNum > existNum;
+  }
+  return candidate.id > existing.id;
+}
+
 export function buildRedMainTrackerItems(input: {
   repository: string;
   runs: readonly GithubWorkflowRunEntry[];
   persistedIssues: readonly FactoryTrackerFetchCandidatesInput["persistedIssues"][number][];
   releaseLabel: string;
 }): FactoryTrackerWorkItem[] {
-  const latestCompletedByWorkflow = new Map<string, GithubWorkflowRunEntry>();
+  // Key by canonical red-main node ID so workflow names that sanitize to the
+  // same slug (e.g. "CI / Build" vs "CI: Build") never emit duplicate IDs.
+  const latestCompletedByNodeId = new Map<string, GithubWorkflowRunEntry>();
   for (const run of input.runs) {
     if (run.status !== "completed" || !run.conclusion) continue;
-    const key = run.workflowName.trim().toLowerCase();
-    const existing = latestCompletedByWorkflow.get(key);
-    if (!existing || run.updatedAt > existing.updatedAt) {
-      latestCompletedByWorkflow.set(key, run);
+    const nodeId = githubRedMainNodeId(input.repository, run.workflowName);
+    const existing = latestCompletedByNodeId.get(nodeId);
+    if (!existing || isNewerWorkflowRun(run, existing)) {
+      latestCompletedByNodeId.set(nodeId, run);
     }
+  }
+
+  // Pre-index active persisted red-main items once by canonical workflow node ID
+  // so recovery lookup is O(W + P) rather than O(W * P).
+  const activePersistedByNodeId = new Map<string, FactoryTrackerFetchCandidatesInput["persistedIssues"][number][]>();
+  for (const persisted of input.persistedIssues) {
+    if (persisted.source !== "github" || persisted.kind !== "red_main") continue;
+    if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(persisted.state)) continue;
+    const persistedNodeId = persisted.redMain?.workflowName
+      ? githubRedMainNodeId(input.repository, persisted.redMain.workflowName)
+      : persisted.id;
+    let bucket = activePersistedByNodeId.get(persistedNodeId);
+    if (!bucket) {
+      bucket = [];
+      activePersistedByNodeId.set(persistedNodeId, bucket);
+    }
+    bucket.push(persisted);
   }
 
   const items: FactoryTrackerWorkItem[] = [];
   const emittedIds = new Set<string>();
   const labels = [...new Set([input.releaseLabel.trim(), "red-main"].filter(Boolean))];
 
-  const failedWorkflows = new Set<string>();
-  for (const [workflowLower, latest] of latestCompletedByWorkflow) {
+  const failedNodeIds = new Set<string>();
+  for (const [nodeId, latest] of latestCompletedByNodeId) {
     if (RED_MAIN_FAILED_CONCLUSIONS.has(latest.conclusion ?? "")) {
-      failedWorkflows.add(workflowLower);
-      const id = githubRedMainNodeId(input.repository, latest.workflowName);
-      emittedIds.add(id);
+      failedNodeIds.add(nodeId);
+      if (emittedIds.has(nodeId)) continue;
+      emittedIds.add(nodeId);
       const shaText = latest.headSha ? ` at \`${latest.headSha.slice(0, 12)}\`` : "";
       const urlText = latest.url ? `\nRun URL: ${latest.url}` : "";
       items.push({
-        id,
+        id: nodeId,
         key: `CI-${latest.id}`,
         title: `Red main: ${latest.workflowName}`,
         description: `Default-branch workflow "${latest.workflowName}" failed (${latest.conclusion}) on \`${latest.branch}\`${shaText}.${urlText}`,
@@ -296,11 +327,8 @@ export function buildRedMainTrackerItems(input: {
       });
     } else if (RED_MAIN_PASSED_CONCLUSIONS.has(latest.conclusion ?? "")) {
       // Mark any active persisted red-main items for this recovered workflow as done.
-      for (const persisted of input.persistedIssues) {
-        if (persisted.source !== "github" || persisted.kind !== "red_main") continue;
-        if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(persisted.state)) continue;
-        const persistedWorkflow = persisted.redMain?.workflowName.trim().toLowerCase();
-        if (persistedWorkflow !== workflowLower || emittedIds.has(persisted.id)) continue;
+      for (const persisted of activePersistedByNodeId.get(nodeId) ?? []) {
+        if (emittedIds.has(persisted.id)) continue;
         emittedIds.add(persisted.id);
         items.push({
           id: persisted.id,
@@ -334,8 +362,10 @@ export function buildRedMainTrackerItems(input: {
     if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(persisted.state)) continue;
     if (emittedIds.has(persisted.id)) continue;
     emittedIds.add(persisted.id);
-    const persistedWorkflow = persisted.redMain?.workflowName.trim().toLowerCase();
-    const supersededByNewerRun = Boolean(persistedWorkflow && failedWorkflows.has(persistedWorkflow));
+    const persistedNodeId = persisted.redMain?.workflowName
+      ? githubRedMainNodeId(input.repository, persisted.redMain.workflowName)
+      : undefined;
+    const supersededByNewerRun = Boolean(persistedNodeId && failedNodeIds.has(persistedNodeId));
     items.push({
       id: persisted.id,
       key: persisted.key,
@@ -608,11 +638,13 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
 
       const requiredLabels = input.policy?.intake.githubLabels;
       const items = ghSync.issues.map((issue) => {
-        const normalized = hydratedGithubIssueToTrackerWorkItem(issue, {
-          ...(requiredLabels && requiredLabels.length > 0 ? { requiredLabels } : {}),
-        });
-        rememberIssue(normalized);
-        return normalized;
+        // Cache the unfiltered normalized work item so repo intake.github_labels
+        // filtering never poisons subsequent fetchByIds lookups.
+        const unfiltered = hydratedGithubIssueToTrackerWorkItem(issue);
+        rememberIssue(unfiltered);
+        return requiredLabels && requiredLabels.length > 0
+          ? hydratedGithubIssueToTrackerWorkItem(issue, { requiredLabels })
+          : unfiltered;
       });
 
       const redMainEnabled = input.config.redMainEnabled ?? Boolean(input.policy?.intake.redMain);
@@ -621,8 +653,8 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
         const repo = await requireRepo(input.projectKey);
         if (repo) {
           try {
-            const rawBranch = await options.resolveDefaultBranch?.(input.projectKey)
-              ?? input.policy?.source.ref
+            const rawBranch = input.policy?.source.ref
+              ?? await options.resolveDefaultBranch?.(input.projectKey)
               ?? "main";
             const defaultBranch = rawBranch
               .replace(/^refs\/remotes\/origin\//, "")
@@ -833,6 +865,7 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
         input.signal,
       );
       issueCache.delete(input.issueId);
+      issueCache.delete(githubIssueDagNodeId(defaultRepo, issueNumber));
     },
 
     async postComment(input): Promise<void> {
@@ -856,7 +889,8 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
       if (!input.label?.trim()) return;
       const repo = await requireRepo(input.projectKey);
       if (!repo) return;
-      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey, `${repo.owner}/${repo.repo}`);
+      const defaultRepo = `${repo.owner}/${repo.repo}`;
+      const issueNumber = parseGithubIssueNumber(input.issueId, input.issueKey, defaultRepo);
       if (!issueNumber) return;
       await options.requestGithub(
         repo,
@@ -868,6 +902,7 @@ export function createGithubFactoryTracker(options: GithubFactoryTrackerOptions)
         input.signal,
       );
       issueCache.delete(input.issueId);
+      issueCache.delete(githubIssueDagNodeId(defaultRepo, issueNumber));
     },
   };
 }
