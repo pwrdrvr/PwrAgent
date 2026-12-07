@@ -1,3 +1,4 @@
+import { GrokSessionPrompts, isGrokWakePrompt } from "./grok-native-turn.js";
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
@@ -465,6 +466,11 @@ type AcpCompactPromptUsage = {
 };
 
 type AcpActiveTurn = {
+  grokPromptId?: string;
+  grokWakeEvents?: Set<string>;
+  pendingGrokSteers?: number;
+  grokTerminalDeferred?: boolean;
+  deferredGrokUpdates?: Array<Record<string, unknown>>;
   assistantText: string;
   lastAssistantMessageItemId?: string;
   hasAssistantImage?: boolean;
@@ -487,6 +493,7 @@ type AcpActiveTurn = {
 };
 
 type AcpSessionLoadState = {
+  grokReplayEvents?: Set<string>;
   lastTimestampedTranscriptAt?: number;
   /** Updates the agent sent while the load was in flight, for its timing log. */
   replayedUpdates: number;
@@ -572,7 +579,9 @@ export type AcpAgentClientOptions = {
   now?: () => number;
   onUnknownModel?: () => void;
   onSessionStartError?: (error: unknown) => Promise<void>;
-  onTurnStarted?: (event: { sessionId: string; turnId: string }) => void;
+  onGrokWakePending?: (sessionId: string, pending: boolean) => void;
+  onNativeTurnStarted?: (event: { sessionId: string; turnId: string; startedAt: number }) => Promise<void> | void;
+  onTurnStarted?: (event: { sessionId: string; turnId: string; native?: boolean }) => void;
   assertQuotaAvailable?: (sessionId: string) => void;
   observePromptQuota?: (sessionId: string) => AcpPromptQuotaObserver;
   onMcpServerHealth?: (sessionId: string, health: GrokMcpServerHealth) => void;
@@ -651,6 +660,7 @@ type AcpJobMonitorCatalog = {
 export class AcpAgentClient {
   private readonly normalizers = new Map<string, AcpSessionReplayNormalizer>();
   private readonly jobMonitorCatalogs = new Map<string, AcpJobMonitorCatalog>();
+  private readonly grokPrompts = new Map<string, GrokSessionPrompts>();
   private readonly grokBackgroundSessions = new Set<string>();
   private readonly antigravityBackgroundCommands = new Map<string, Set<string>>();
   private readonly activeTurns = new Map<string, AcpActiveTurn>();
@@ -823,6 +833,7 @@ export class AcpAgentClient {
   async initialize(): Promise<void> {
     this.replayKit = await loadAcpReplayKit();
     this.unsubscribeDisconnect = this.options.transport.onDisconnect?.(() => {
+      this.failGrokWakes("Grok disconnected during a native turn");
       this.cancelGrokTrustRequests();
       this.wakeIdleOperationWaiter();
       this.resolveReadyTransfers();
@@ -831,6 +842,7 @@ export class AcpAgentClient {
       void this.mcpBridge?.disposeAll().catch(() => undefined);
     });
     this.unsubscribe = this.options.transport.onNotification((method, params) => {
+      if (this.dialect.id === "grok" && (this.disposed || this.disconnected)) return;
       if (method === "session/update") {
         this.applySessionUpdate(params);
         return;
@@ -859,6 +871,22 @@ export class AcpAgentClient {
       }
       if (this.dialect.id === "grok") {
         const name = method.startsWith("_") ? method.slice(1) : method;
+        if (name === "x.ai/queue/changed") {
+          if (typeof params.runningPromptId === "string") {
+            this.applySessionUpdate({ ...params, update: { kind: "grok_running_prompt", prompt_id: params.runningPromptId } });
+          }
+          return;
+        }
+        if (name === "x.ai/scheduled_task_created" || name === "x.ai/scheduled_task_deleted") {
+          const update = asRecord(params.update);
+          if (asRecord(params._meta)?.isReplay !== true && typeof params.sessionId === "string" && typeof update?.task_id === "string") {
+            const state = this.grokSessionPrompts(this.appSessionIdFor(params.sessionId));
+            if (name === "x.ai/scheduled_task_created") state?.schedules.add(update.task_id);
+            else state?.schedules.delete(update.task_id);
+            this.resolveReadyTransfers();
+          }
+          return;
+        }
         if (name === "x.ai/mcp/server_status") {
           this.receiveGrokMcpServerHealth(params);
           return;
@@ -1783,6 +1811,8 @@ export class AcpAgentClient {
       this.sessionMcpToolGrants.delete(sessionId);
     }
     this.jobMonitorCatalogs.delete(sessionId);
+    if (this.grokPrompts.get(sessionId)?.awaited.size) this.options.onGrokWakePending?.(sessionId, false);
+    this.grokPrompts.delete(sessionId);
     this.grokBackgroundSessions.delete(sessionId);
     this.antigravityBackgroundCommands.delete(sessionId);
   }
@@ -1846,6 +1876,7 @@ export class AcpAgentClient {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.failGrokWakes("Grok closed during a native turn");
     this.cancelGrokTrustRequests();
     this.grokTrustReloads.clear();
     this.grokProjectTrust.clear();
@@ -1888,6 +1919,7 @@ export class AcpAgentClient {
     this.embeddedToolCallBindings.clear();
     await this.clientTerminals.disposeAll().catch(() => undefined);
     await this.mcpBridge?.disposeAll().catch(() => undefined);
+    this.grokPrompts.clear();
     this.grokBackgroundSessions.clear();
     this.antigravityBackgroundCommands.clear();
     this.sessionAgentToolCatalogKeys.clear();
@@ -2010,6 +2042,7 @@ export class AcpAgentClient {
 
   async steerSession(params: {
     sessionId: string;
+    expectedTurnId?: string;
     text: string;
     prompt?: string;
     parts?: AppServerThreadMessagePart[];
@@ -2029,6 +2062,7 @@ export class AcpAgentClient {
         params.sessionId,
       );
     }
+    let wakeTarget: AcpActiveTurn | undefined;
     return await this.withOperation(async () => {
       const reload = this.reloadBeforeRequest(params.sessionId);
       if (reload) await reload;
@@ -2037,6 +2071,14 @@ export class AcpAgentClient {
         (block): block is Extract<AcpPromptContentBlock, { type: "image" }> =>
           block.type === "image",
       );
+      const target = this.activeTurns.get(params.sessionId);
+      if (target?.grokTerminalDeferred || (params.expectedTurnId && params.expectedTurnId !== target?.turnId)) {
+        throw new Error("The Grok turn finished before steering was accepted");
+      }
+      if (target?.grokWakeEvents) {
+        wakeTarget = target;
+        target.pendingGrokSteers = (target.pendingGrokSteers ?? 0) + 1;
+      }
       const response = asRecord(await this.options.transport.request(
         "_x.ai/interject",
         {
@@ -2054,7 +2096,7 @@ export class AcpAgentClient {
       const receivedAt = this.now();
       const activeTurn = this.activeTurns.get(params.sessionId);
       const displayPrompt = params.prompt ?? params.text;
-      if (activeTurn) {
+      if (activeTurn && activeTurn === target) {
         const messageId = `user:${activeTurn.turnId}:steer:${params.interjectionId}`;
         const normalizer = this.normalizerFor(params.sessionId);
         const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
@@ -2123,8 +2165,15 @@ export class AcpAgentClient {
           }
         }
       }
-      return { delivery: "currentTurn" };
-    }, params.sessionId);
+      return { delivery: "currentTurn" as const };
+    }, params.sessionId).finally(() => {
+      if (!wakeTarget?.pendingGrokSteers) return;
+      wakeTarget.pendingGrokSteers--;
+      if (!wakeTarget.pendingGrokSteers && wakeTarget.grokTerminalDeferred) {
+        wakeTarget.grokTerminalDeferred = false;
+        this.drainDeferredGrokUpdates(wakeTarget);
+      }
+    });
   }
 
   /**
@@ -2527,7 +2576,7 @@ export class AcpAgentClient {
     this.options.assertQuotaAvailable?.(params.sessionId);
     const turnId = `pending:${params.sessionId}:${this.now()}`;
     const receivedAt = this.now();
-    this.startTrackedTurn(params.sessionId, turnId);
+    const activeTurn = this.startTrackedTurn(params.sessionId, turnId);
     this.normalizerFor(params.sessionId).recordUserPrompt({
       sessionId: params.sessionId,
       prompt: params.prompt,
@@ -2565,6 +2614,7 @@ export class AcpAgentClient {
       observeQuota?.({ error });
       this.finishTrackedTurn(params.sessionId, this.now());
       this.recordPromptFailure(params.sessionId, turnId, error);
+      this.drainDeferredGrokUpdates(activeTurn);
       throw error;
     }
     const finishedAt = this.now();
@@ -2576,6 +2626,7 @@ export class AcpAgentClient {
       turnId,
       ...(finished.assistantText ? { pwragentHadAssistantOutput: true } : {}),
     });
+    this.drainDeferredGrokUpdates(activeTurn);
     const record = asRecord(result);
     return {
       sessionId: params.sessionId,
@@ -3181,6 +3232,7 @@ export class AcpAgentClient {
             ...(promptUsage ? { usage: promptUsage } : {}),
           },
         });
+        this.drainDeferredGrokUpdates(activeTurn);
       })
       .catch(async (error) => {
         if (params.isDispatched && !params.isDispatched()) {
@@ -3237,10 +3289,22 @@ export class AcpAgentClient {
             ...(errorUsage ? { usage: errorUsage } : {}),
           }),
         );
-      });
+      }).finally(() => this.drainDeferredGrokUpdates(activeTurn));
   }
 
-  async cancelSession(sessionId: string): Promise<void> {
+  private drainDeferredGrokUpdates(turn: AcpActiveTurn): void {
+    const updates = turn.deferredGrokUpdates;
+    if (!updates) return;
+    turn.deferredGrokUpdates = undefined;
+    if (this.disposed || this.disconnected) return;
+    for (const params of updates) this.applySessionUpdate(params);
+  }
+
+  async cancelSession(sessionId: string, expectedTurnId?: string): Promise<void> {
+    const target = this.activeTurns.get(sessionId);
+    if (target?.grokTerminalDeferred || (expectedTurnId && target?.turnId !== expectedTurnId)) {
+      throw new Error("The Grok turn finished before cancellation");
+    }
     await this.withOperation(
       async () => await this.cancelSessionOperation(sessionId),
       sessionId,
@@ -3821,8 +3885,9 @@ export class AcpAgentClient {
     if (loadState) loadState.replayedUpdates += 1;
     const isExplicitSessionReplay = isAcpSessionReplayUpdate(update);
     const fromSessionLoad = loadState !== undefined || isExplicitSessionReplay;
-    const activeTurn = this.activeTurns.get(sessionId);
     const updateKind = readUpdateKind(update);
+    if (this.dialect.id === "grok" && this.routeGrokPromptUpdate(sessionId, params, update, updateKind, fromSessionLoad)) return;
+    const activeTurn = fromSessionLoad && this.dialect.id === "grok" ? undefined : this.activeTurns.get(sessionId);
     if (!fromSessionLoad && (
       updateKind === "agent_message_chunk"
       || updateKind === "agent_thought_chunk"
@@ -4080,6 +4145,150 @@ export class AcpAgentClient {
       }
     }
     void this.notifySessionUpdate(event);
+    if (activeTurn?.grokWakeEvents && !fromSessionLoad && updateKind === "turn_completed"
+      && update.prompt_id === activeTurn.turnId) {
+      this.finishGrokWake(sessionId, activeTurn, update.stop_reason);
+    }
+  }
+
+  private grokSessionPrompts(sessionId: string): GrokSessionPrompts | undefined {
+    if (!this.ownsSession(sessionId) || this.disposed || this.disconnected) return undefined;
+    let state = this.grokPrompts.get(sessionId);
+    if (!state) {
+      state = new GrokSessionPrompts();
+      this.grokPrompts.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private routeGrokPromptUpdate(
+    sessionId: string, params: Record<string, unknown>, update: Record<string, unknown>,
+    kind: string | undefined, replay: boolean,
+  ): boolean {
+    const running = kind === "grok_running_prompt";
+    const meta = asRecord(update._meta);
+    const promptScoped = running || isTranscriptReplayUpdate(update) || kind === "response_completed";
+    const id = promptScoped ? readStringValue(update, "prompt_id") ?? readStringValue(meta, "promptId") : undefined;
+    const state = this.grokSessionPrompts(sessionId);
+    let turn = this.activeTurns.get(sessionId);
+    if (!state) return running;
+    if (replay) {
+      // A real load has its own normalizer. An explicitly replayed late frame
+      // outside that load must never append text to a live turn.
+      const load = this.loadingSessions.get(this.protocolSessionIdFor(sessionId));
+      if (!load && (turn || (id && state.settled.has(id)))) return true;
+      if (load && isGrokWakePrompt(id) && kind === "turn_completed") state.settled.add(id);
+      if (load && typeof meta?.eventId === "string") {
+        const seen = load.grokReplayEvents ??= new Set();
+        if (seen.has(meta.eventId)) return true;
+        seen.add(meta.eventId);
+      }
+      return running;
+    }
+    if (id && state.settled.has(id)) return true;
+    if (turn?.grokWakeEvents && (turn.grokTerminalDeferred
+      || (turn.pendingGrokSteers && kind === "turn_completed" && id === turn.turnId))) {
+      // Keep the accepted interjection on its original turn. A single read
+      // can include its reply, this terminal and the next wake's first chunks.
+      turn.grokTerminalDeferred = true;
+      (turn.deferredGrokUpdates ??= []).push(params);
+      return true;
+    }
+    if (update.will_wake === true) {
+      const awaited = kind === "x.ai/task_completed" ? asRecord(update.task_snapshot)?.task_id : update.subagent_id;
+      if (typeof awaited === "string" || typeof awaited === "number") {
+        const wake = kind === "x.ai/task_completed" ? `task-completed-${awaited}` : `subagent-completed-${awaited}`;
+        if (turn?.turnId !== wake && !state.settled.has(wake)) {
+          const first = state.awaited.size === 0;
+          state.awaited.add(wake);
+          if (first) this.options.onGrokWakePending?.(sessionId, true);
+        }
+      }
+    }
+    if (running && (!turn?.grokWakeEvents || turn.turnId === id)) state.running = id;
+    const wake = id ?? (promptScoped ? state.running : undefined);
+    if (isGrokWakePrompt(wake)) {
+      if (turn && turn.turnId !== wake) {
+        if (!turn.grokWakeEvents) {
+          // A single stdio read can deliver the old reply and the new wake
+          // before the promise continuation has retired the operator turn.
+          (turn.deferredGrokUpdates ??= []).push(params);
+        }
+        return true;
+      }
+      if (!turn) {
+        if (!running && kind !== "agent_message_chunk" && kind !== "agent_thought_chunk") return true;
+        turn = this.startGrokWake(state, sessionId, wake);
+      }
+    }
+    if (turn && !turn.grokWakeEvents && id && !isGrokWakePrompt(id)
+      && (running || kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "turn_completed")) {
+      turn.grokPromptId ??= id;
+      if (turn.grokPromptId !== id) return true;
+    }
+    if (running) return true;
+    if (turn?.grokWakeEvents) {
+      if (id && id !== turn.turnId) return true;
+      if (kind === "turn_completed" && id !== turn.turnId) return true;
+      const eventId = readStringValue(meta, "eventId");
+      if (eventId && turn.grokWakeEvents.has(eventId)) return true;
+      if (eventId) turn.grokWakeEvents.add(eventId);
+    }
+    // Live response_completed has no prompt or event ID. Its signature is
+    // per model call. Identical token counts can belong to distinct calls.
+    if (kind === "response_completed" && typeof update.signature === "string" && update.signature) {
+      const signature = createHash("sha256").update(update.signature).digest("hex");
+      if (state.responseSignatures.has(signature)) return true;
+      state.responseSignatures.add(signature);
+    }
+    return false;
+  }
+
+  private startGrokWake(state: GrokSessionPrompts, sessionId: string, turnId: string): AcpActiveTurn {
+    const turn = this.startTrackedTurn(sessionId, turnId);
+    turn.grokWakeEvents = new Set();
+    state.running = turnId;
+    const wasAwaited = state.awaited.delete(turnId);
+    const startedAt = this.now();
+    const marker = { kind: "turn_started", turnId };
+    this.normalizerFor(sessionId).apply({ sessionId, update: marker, receivedAt: startedAt });
+    this.appendHistoryUpdate(sessionId, startedAt, marker);
+    this.options.onTurnStarted?.({ sessionId, turnId, native: true });
+    if (wasAwaited && state.awaited.size === 0) this.options.onGrokWakePending?.(sessionId, false);
+    void this.enqueueSessionNotification(sessionId, () => this.options.onNativeTurnStarted?.({ sessionId, turnId, startedAt }));
+    return turn;
+  }
+
+  private finishGrokWake(sessionId: string, turn: AcpActiveTurn, reason: unknown, error?: Error): void {
+    const state = this.grokPrompts.get(sessionId);
+    state?.settled.add(turn.turnId);
+    if (state?.running === turn.turnId) state.running = undefined;
+    const cancelled = reason === "cancelled";
+    const completedAt = this.now();
+    const finished = this.finishTrackedTurn(sessionId, completedAt, { status: cancelled ? "interrupted" : "completed" });
+    if (error || reason === "error" || reason === "failed" || reason === "rate_limit") {
+      const failure = error ?? new Error(`Grok native turn ended with ${reason}`);
+      this.recordPromptFailure(sessionId, turn.turnId, failure);
+      void this.enqueueSessionNotification(sessionId, () => this.options.onPromptError?.({
+        ...finished, sessionId, turnId: turn.turnId, error: failure,
+      }));
+      return;
+    }
+    const update = { kind: "turn_finished", turnId: turn.turnId, outputText: finished.assistantText,
+      ...(cancelled ? { stopReason: "cancelled" } : {}) };
+    this.appendHistoryUpdate(sessionId, completedAt, update);
+    void this.notifySessionUpdate({ ...finished, sessionId, update });
+  }
+
+  private failGrokWakes(message: string): void {
+    for (const [sessionId, state] of this.grokPrompts) {
+      if (!state.awaited.size) continue;
+      state.awaited.clear();
+      this.options.onGrokWakePending?.(sessionId, false);
+    }
+    for (const [sessionId, turn] of this.activeTurns) {
+      if (turn.grokWakeEvents) this.finishGrokWake(sessionId, turn, undefined, new Error(message));
+    }
   }
 
   private async handleAcpRequest(
@@ -5818,7 +6027,9 @@ export class AcpAgentClient {
   }
 
   private hasNativeBackgroundWork(sessionId: string): boolean {
-    return this.grokBackgroundSessions.has(sessionId) || this.antigravityBackgroundCommands.has(sessionId);
+    const prompts = this.grokPrompts.get(sessionId);
+    return Boolean(prompts?.awaited.size || prompts?.schedules.size)
+      || this.grokBackgroundSessions.has(sessionId) || this.antigravityBackgroundCommands.has(sessionId);
   }
 
   /** Closing either provider's session stops its native background work. */
@@ -5938,7 +6149,7 @@ export class AcpAgentClient {
   }
 
   private startTrackedTurn(sessionId: string, turnId: string): AcpActiveTurn {
-    if (this.activeTurns.has(sessionId)) {
+    if (this.activeTurns.has(sessionId) || (!isGrokWakePrompt(turnId) && this.grokPrompts.get(sessionId)?.awaited.size)) {
       throw new Error("A turn is already active for this ACP session.");
     }
     const activeTurn: AcpActiveTurn = {
@@ -6070,6 +6281,10 @@ export class AcpAgentClient {
           },
           ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
         );
+        if (activeTurn && this.dialect.id === "grok") {
+          const id = readStringValue(asRecord(asRecord(result)?._meta), "promptId");
+          if (id) activeTurn.grokPromptId = id;
+        }
         // On ACP v2, `session/prompt` returns an immediate acknowledgement and
         // turn completion arrives via `state_update` (`state: "idle"`).
         if (v2Waiter) {
@@ -6121,6 +6336,7 @@ export class AcpAgentClient {
     turnId?: string;
   } {
     const activeTurn = this.activeTurns.get(sessionId);
+    if (activeTurn?.grokPromptId) this.grokPrompts.get(sessionId)?.settled.add(activeTurn.grokPromptId);
     this.activeTurns.delete(sessionId);
     this.resolveReadyTransfers();
     this.retireManagedReviewSession(sessionId);

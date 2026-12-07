@@ -255,6 +255,46 @@ describe("DesktopBackendRegistry", () => {
     ), { numRuns: 12, examples: [["acp:gemini", 1, ["review"]]] });
   });
 
+  it.each(["announced", "running"])("holds an operator send through an %s Grok wake and ignores native queue entries", async (stage) => {
+    const backend = "acp:grok" as const;
+    const agent = { ...createKimiAgentRecord(backend), name: "Grok", registryId: "grok", version: "1.0.104",
+      launchDescriptor: { backendId: backend, registryId: "grok", distributionKind: "local" as const,
+        command: "grok", args: ["agent", "stdio"], env: {} } };
+    const prompt = Promise.withResolvers<unknown>();
+    const transport = new FakeAcpAgentTransport({ "session/prompt": prompt.promise });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([agent]), acpSessionStore: createAcpSessionStoreMock([]),
+      threadTitleGenerationService: null, createAcpTransport: () => transport,
+    });
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const id = "subagent-completed-worker";
+      const wire = { sessionId: "session-1", runningPromptId: id, entries: [{ id: "grok-only", kind: "prompt" }] };
+      transport.emitSessionUpdate("session-1", {
+        sessionUpdate: "subagent_finished", subagent_id: "worker", status: "completed", will_wake: true,
+      });
+      if (stage === "running") transport.emitNotification("_x.ai/queue/changed", wire);
+      const queued = await registry.submitTurn({ backend, threadId, origin: "manual", delivery: "new_turn",
+        queueEntryId: "operator", input: [{ type: "text", text: "Next question" }] });
+      expect(queued.status).toBe("queued");
+      transport.emitNotification("_x.ai/queue/changed", wire);
+      expect(registry.getActiveTurnForThread({ backend, threadId })?.turnId).toBe(id);
+      transport.emitNotification("_x.ai/queue/changed", { sessionId: "session-1", entries: [] });
+      expect(transport.requests.filter(r => r.method === "session/prompt")).toHaveLength(0);
+      transport.emitSessionUpdate("session-1", { sessionUpdate: "turn_completed", prompt_id: id, stop_reason: "end_turn" });
+      await vi.waitFor(() => expect(transport.requests.filter(r => r.method === "session/prompt")).toHaveLength(1));
+      const sent = transport.requests.find(r => r.method === "session/prompt");
+      expect(sent?.params?.prompt).toContainEqual({ type: "text", text: "Next question" });
+      expect(transport.requests.map(r => r.method)).not.toContain("_x.ai/interject");
+      prompt.resolve({ stopReason: "cancelled" });
+      await vi.waitFor(() => expect(registry.getActiveTurnForThread({ backend, threadId })).toBeUndefined());
+    } finally {
+      prompt.resolve({ stopReason: "cancelled" });
+      await registry.close();
+    }
+  });
+
   it.each([false, true])("uses the Antigravity turn owner's steering support (%s) after an installation switch", async (ownerSupportsSteering) => {
     // The initialized process is the capability oracle while its prompt runs.
     const backend = "acp:antigravity" as const;

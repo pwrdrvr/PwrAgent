@@ -9,6 +9,7 @@ import type {
 import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurableTurnStart } from "@pwragent/shared/contracts/durable-turn-requests";
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
+import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
 import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
@@ -15455,6 +15456,8 @@ export class DesktopBackendRegistry {
       if (event.backend === "codex" && isPendingTurnId(notification.params.threadId, turnId)) {
         return event;
       }
+      // An incoming wake cannot acknowledge a staged operator message.
+      if (event.backend === "acp:grok" && isGrokWakePrompt(turnId)) return event;
       const pending = this.findPendingThreadMessageContext({
         backend: event.backend,
         threadId: notification.params.threadId,
@@ -16041,11 +16044,14 @@ export class DesktopBackendRegistry {
     // check. The shared ACP prompt lock prevents the next queued prompt from
     // starting until this cancellation request has been delivered.
     const cancellation = lease
-      ? lease.client.cancelSession(params.threadId)
+      ? lease.client.cancelSession(params.threadId, params.backend === "acp:grok" ? params.turnId : undefined)
       : this.acpBackend.cancelRunningSession(params.backend, params.threadId);
     if (await cancellation === false) {
       throw new Error("The process running this Antigravity turn has disconnected.");
     }
+    // A native wake has no outstanding session/prompt. Its own correlated
+    // terminal acknowledges cancellation and releases queued sends.
+    if (params.backend === "acp:grok" && isGrokWakePrompt(params.turnId)) return params;
     await this.emit({
       backend: params.backend,
       notification: {
@@ -17119,6 +17125,7 @@ export class DesktopBackendRegistry {
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
+            ...(acpBackend === "acp:grok" ? { expectedTurnId: params.expectedTurnId } : {}),
             prompt: promptPayload.prompt,
             ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
@@ -18433,6 +18440,7 @@ export class DesktopBackendRegistry {
     )) {
       return true;
     }
+    if (backend === "acp:grok" && this.acpBackend.isGrokWakePending(threadId)) return true;
     return this.context.turnState.hasRegisteredTurnForThread({ backend, threadId });
   }
 

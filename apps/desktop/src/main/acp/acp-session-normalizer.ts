@@ -1,3 +1,4 @@
+import { isGrokWakePrompt } from "./grok-native-turn.js";
 import { createHash } from "node:crypto";
 import type { AcpSessionNormalizer } from "@pwrdrvr/agent-acp";
 import {
@@ -129,6 +130,7 @@ export function acpReplayPromptTextDigest(text: string): string {
 }
 
 export type AcpSessionReplayNormalizerOptions = ReadAcpFileEditOptions & {
+  grok?: boolean;
   replayKit?: AcpReplayKit;
   surfaceThoughtsAsMessages?: boolean;
   /** Scope provider message IDs after a handoff, keeping the original segment's IDs intact. */
@@ -159,6 +161,7 @@ export function acpSessionReplayNormalizerOptions(
   return {
     wholeFileDiffContent: acpDiffContentIsWholeFile(backendId),
     antigravity: backendId === "acp:antigravity",
+    grok: backendId === "acp:grok",
     ...(cwd ? { cwd } : {}),
   };
 }
@@ -966,6 +969,24 @@ export class AcpSessionReplayNormalizer {
     }
   }
 
+  private beginTurn(turnId: string, createdAt: number): void {
+    this.settleOpenRetry("completed");
+    this.settleOpenCompaction("cancelled");
+    this.removeCurrentAgentWaitingActivity();
+    this.endActiveModelResponse(createdAt);
+    this.currentTurnId = turnId;
+    this.currentTurnStartedAt = createdAt;
+    this.assistantMessageSequence = 0;
+    this.reasoningSequence = 0;
+    this.knownToolCallIds.clear();
+    // A call's identity matters only while its updates arrive. Keeping every
+    // call's for the whole session would grow without bound.
+    this.providerTools.clear();
+    this.fileReads.clear();
+    this.invokeSubAgents.clear();
+    this.status = "active";
+  }
+
   recordUserPrompt(params: {
     sessionId: string;
     prompt: string;
@@ -977,20 +998,7 @@ export class AcpSessionReplayNormalizer {
     const createdAt = params.receivedAt ?? Date.now();
     const id = `user:${params.turnId}`;
     const normalizedPrompt = normalizeUserPrompt(params.prompt, params.parts);
-    this.settleOpenRetry("completed");
-    this.settleOpenCompaction("cancelled");
-    this.removeCurrentAgentWaitingActivity();
-    this.endActiveModelResponse(createdAt);
-    this.currentTurnId = params.turnId;
-    this.currentTurnStartedAt = createdAt;
-    this.assistantMessageSequence = 0;
-    this.reasoningSequence = 0;
-    this.knownToolCallIds.clear();
-    // A call's identity matters only while its updates arrive. Keeping every
-    // call's for the whole session would grow without bound.
-    this.providerTools.clear();
-    this.fileReads.clear();
-    this.invokeSubAgents.clear();
+    this.beginTurn(params.turnId, createdAt);
     this.upsertMessage({
       id,
       role: "user",
@@ -1001,7 +1009,6 @@ export class AcpSessionReplayNormalizer {
     if (params.waitingForAgent) {
       this.upsertAgentWaitingActivity(params.turnId, createdAt);
     }
-    this.status = "active";
     return this.replay();
   }
 
@@ -1186,6 +1193,19 @@ export class AcpSessionReplayNormalizer {
       ?? (kind === "user_message_chunk" ? undefined : this.providerPromptReplay?.localPromptAt)
       ?? update.receivedAt
       ?? Date.now();
+    if (this.options.grok) {
+      const meta = asRecord(update.update._meta);
+      if (kind === "user_message_chunk" && meta?.syntheticPrompt === true && meta.hideFromScrollback === true) {
+        return this.replay();
+      }
+      // Live queue snapshots aren't replayed. Grok retains the same prompt
+      // identity on historical assistant chunks, including folded messages.
+      const id = kind === "turn_started" ? update.update.turnId : meta?.promptId;
+      if (isGrokWakePrompt(id) && id !== this.currentTurnId
+        && (kind === "turn_started" || kind === "agent_message_chunk" || kind === "agent_thought_chunk")) {
+        this.beginTurn(id, createdAt);
+      }
+    }
     if (this.openRetry && isAcpModelProgressUpdate(kind, update.update)) {
       // Any output after a retry means the model answered.
       this.settleOpenRetry("completed");
@@ -1348,7 +1368,7 @@ export class AcpSessionReplayNormalizer {
         this.recordTurnFinished(
           undefined,
           createdAt,
-          update.update.stopReason === "cancelled" ? "interrupted" : "completed",
+          (update.update.stopReason ?? update.update.stop_reason) === "cancelled" ? "interrupted" : "completed",
         );
       }
     } else if (readAcpTopicTitle(update.update)) {

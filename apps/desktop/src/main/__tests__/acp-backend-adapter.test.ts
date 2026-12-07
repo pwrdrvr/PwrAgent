@@ -3414,13 +3414,9 @@ describe("AcpBackendAdapter", () => {
       .resolves.toBe(false);
   });
 
-  it("reports Grok model-call usage while a turn is still running", async () => {
-    // Grok Build reports usage only on `response_completed`, a transient
-    // extension update. It was read by nothing, so a long Grok turn produced
-    // no usage event at all until it finished — the reason a managed review's
-    // sub-agent card sat blank for minutes while Codex's showed live spend.
+  async function grokUsageSession(responses: Record<string, unknown> = {}) {
     const backendId = "acp:grok" as AcpBackendId;
-    const transport = new FakeAcpAgentTransport();
+    const transport = new FakeAcpAgentTransport(responses);
     const events: AgentEvent[] = [];
     const sessions: AcpSessionMetadata[] = [];
     const agent: AcpInstalledAgentRecord = {
@@ -3472,6 +3468,60 @@ describe("AcpBackendAdapter", () => {
       executionMode: "full-access",
       acpRuntime: { currentModelId: "grok-4.5-build" },
     });
+    return { adapter, client, session, transport, events };
+  }
+
+  it.each(["background", "scheduled"])("owns the captured %s wake after the operator reply", async (scenario) => {
+    const reply = Promise.withResolvers<unknown>();
+    const { adapter, client, session, transport, events } = await grokUsageSession({ "session/prompt": reply.promise });
+    const id = scenario === "background" ? "task-completed-work" : "subagent-completed-work";
+    try {
+      await client.startPrompt({ sessionId: session.sessionId, prompt: "Arm the test", turnId: "desktop" });
+      const frames = readFileSync(path.join(fixtureDir, "../grok-native-wakes", scenario + ".jsonl"), "utf8")
+        .trim().split("\n").map((line) => JSON.parse(line) as {
+          method: string; params: Record<string, unknown>; result?: unknown;
+        });
+      for (const frame of frames) {
+        if (frame.method === "session/load") break;
+        if (frame.result) {
+          reply.resolve(frame.result);
+          // Deliberately keep reading the batch before the prompt promise runs.
+          continue;
+        }
+        transport.emitNotification(frame.method, frame.params);
+        if (frame.params.runningPromptId === id || JSON.stringify(frame.params).includes(id)
+          || (frame.params.update as { signature?: string } | undefined)?.signature) {
+          transport.emitNotification(frame.method, frame.params);
+        }
+      }
+      await vi.waitFor(() => expect(events.filter(e => e.notification.method === "turn/completed")).toHaveLength(2));
+      const wakeEvents = events.filter(({ notification }) => {
+        const p = notification.params as { turnId?: string; turn?: { id: string } };
+        return (p.turnId ?? p.turn?.id) === id;
+      }).map(e => e.notification);
+      expect(wakeEvents[0]?.method).toBe("turn/started");
+      expect(wakeEvents.at(-1)?.method).toBe("turn/completed");
+      expect(wakeEvents.filter(n => n.method === "item/agentMessage/delta").map(n => (n.params as { delta: string }).delta).join("")).toBe("DONE");
+      const tokens = scenario === "background" ? 19264 : 20313;
+      expect(wakeEvents.filter(n => n.method === "thread/tokenUsage/updated").map(n => n.params)).toMatchObject([
+        { turnId: id, tokenUsage: { last_token_usage: { total_tokens: tokens }, total_token_usage: { total_tokens: tokens } } },
+        { turnId: id, tokenUsage: { last_token_usage: { total_tokens: tokens } } },
+      ]);
+      expect(events.filter(e => e.notification.method === "turn/started")).toHaveLength(1);
+      expect(client.readReplay(session.sessionId).entries.filter(e => e.type === "message" && e.turn?.id === id))
+        .toMatchObject([{ role: "assistant", text: "DONE", turn: { status: "completed" } }]);
+      expect(transport.requests.filter(r => r.method === "session/prompt")).toHaveLength(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("reports Grok model-call usage while a turn is still running", async () => {
+    // Grok Build reports usage only on `response_completed`, a transient
+    // extension update. It was read by nothing, so a long Grok turn produced
+    // no usage event at all until it finished — the reason a managed review's
+    // sub-agent card sat blank for minutes while Codex's showed live spend.
+    const { adapter, client, session, transport, events } = await grokUsageSession();
     client.startPrompt({
       sessionId: session.sessionId,
       prompt: "Review the current checkout against base branch 'main'.",

@@ -4124,6 +4124,7 @@ function deriveTurnUsageBaseline(params: {
 }
 
 function buildPendingTurnUsage(params: {
+  reportsTurnTotal?: boolean;
   appendLatestUsage?: boolean;
   contextWindow?: ThreadContextWindowState;
   existing?: TurnUsageAccumulator;
@@ -4143,7 +4144,7 @@ function buildPendingTurnUsage(params: {
   if (!turnId || !usageRecords) {
     return {};
   }
-  if (!totalUsage && !params.appendLatestUsage) {
+  if (!totalUsage && !params.appendLatestUsage && !params.reportsTurnTotal) {
     return {};
   }
 
@@ -11229,6 +11230,9 @@ export function useThreadSessionState(params: {
           if (usageEntry && inProgressTurn) {
             const pendingUsage = pendingUsageByTurn?.get(inProgressTurn.id);
             const turnUsage = buildPendingTurnUsage({
+              // Grok's final last_token_usage alone is the authoritative turn
+              // total. Keep its turn-scoped entry through completion.
+              reportsTurnTotal: event.backend === "acp:grok",
               contextWindow: current.contextWindow,
               existing: pendingUsage?.accumulator,
               fastMode,
