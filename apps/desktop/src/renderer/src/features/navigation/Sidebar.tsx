@@ -44,6 +44,7 @@ import {
 } from "./SidebarThreadCard";
 import { defaultOpenPullRequest } from "./ThreadRow";
 import { getDesktopApi } from "../../lib/desktop-api";
+import { openExternalUrl } from "../../lib/open-external-url";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
@@ -2995,6 +2996,8 @@ function SidebarContent(props: SidebarProps) {
   const federationViewer = federationTarget !== undefined;
   const canRevealPath = Boolean(props.onRevealPath) && !federationViewer;
   const canStartOnPeer = Boolean(props.onCreateThreadOnFederationTarget);
+  // A remote window's projects live on the peer; their remotes are not here.
+  const canOpenForgeLinks = !federationViewer && Boolean(getDesktopApi()?.readProjectForgeLinks);
   const projectCard = useMemo(() => ({
     localLabel: federationViewer
       ? federationLabel ?? "This machine"
@@ -3005,6 +3008,7 @@ function SidebarContent(props: SidebarProps) {
       : undefined,
     revealLabel: canRevealPath ? revealInFileManagerLabel(props.platform) : undefined,
     onReveal: canRevealPath ? revealProjectPath : undefined,
+    onOpenForgeLink: canOpenForgeLinks ? openExternalUrl : undefined,
     onStartLocal: startProjectCardThreadHere,
     peers: listedFederationThreadTargets,
     onStartOnPeer: canStartOnPeer ? startProjectCardThreadOnPeer : undefined,
@@ -3012,6 +3016,7 @@ function SidebarContent(props: SidebarProps) {
       ? openProjectCardOtherMachines
       : undefined,
   }), [
+    canOpenForgeLinks,
     canRevealPath,
     canStartOnPeer,
     federationLabel,

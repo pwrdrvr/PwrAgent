@@ -7,7 +7,8 @@ import {
   type ReactElement,
 } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { CopyIcon, FolderIcon, NewThreadIcon } from "../../icons";
+import type { ProjectForgeLink } from "@pwragent/shared/contracts/project-forge-links";
+import { CopyIcon, FolderIcon, GitHubIcon, GitLabIcon, NewThreadIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import {
   type BridgedHoverCard,
@@ -21,7 +22,13 @@ import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels"
 import { tildifyPath } from "../../lib/tildify-path";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { FederationThreadTarget } from "../chrome/federation-thread-targets";
-import { rankProjectCardPeers, splitProjectPath } from "./project-header-card";
+import { useProjectForgeLinks } from "./project-forge-links-store";
+import {
+  projectForgeLinkState,
+  projectForgeLinksTitle,
+  rankProjectCardPeers,
+  splitProjectPath,
+} from "./project-header-card";
 
 /** Everything a project card needs beyond its row. Read when the card shows. */
 export type ProjectHeaderCardOptions = {
@@ -34,6 +41,12 @@ export type ProjectHeaderCardOptions = {
   /** "Show in Finder" and the like; absent where the folder cannot be shown. */
   revealLabel?: string;
   onReveal?: (path: string, label: string) => void;
+  /**
+   * Opens a forge page. Present only where this window can read the
+   * project's own checkout; the card then links its repository and, for a
+   * fork, its upstream.
+   */
+  onOpenForgeLink?: (url: string) => void;
   onStartLocal: (directory: NavigationDirectoryView) => void;
   peers: readonly FederationThreadTarget[];
   threads: readonly NavigationThreadSummary[];
@@ -226,6 +239,9 @@ export function ProjectHeaderCard(props: {
     : { peers: [], more: false };
   const showMore = more && Boolean(options.onOtherMachines);
   const canReveal = Boolean(path && options.revealLabel && options.onReveal);
+  const forgeLinks = useProjectForgeLinks(
+    path && options.onOpenForgeLink ? directory.key : undefined,
+  );
 
   return (
     <>
@@ -293,6 +309,15 @@ export function ProjectHeaderCard(props: {
           </button>
         </div>
       ) : null}
+      {forgeLinks && forgeLinks.length > 0 && options.onOpenForgeLink ? (
+        <ProjectForgeLinks
+          links={forgeLinks}
+          onOpen={(url) => {
+            onDone();
+            options.onOpenForgeLink?.(url);
+          }}
+        />
+      ) : null}
       <div className="project-card__section" aria-hidden="true">
         <span className="pr-status-card__section-title project-card__section-title">
           New thread on
@@ -349,3 +374,35 @@ export function ProjectHeaderCard(props: {
     </>
   );
 }
+
+/** The project's forge pages: its repository, then a fork's upstream. */
+function ProjectForgeLinks(props: {
+  links: readonly ProjectForgeLink[];
+  onOpen: (url: string) => void;
+}): ReactElement {
+  return (
+    <div className="project-card__section" aria-hidden="true">
+      <span className="pr-status-card__section-title project-card__section-title">
+        {projectForgeLinksTitle(props.links)}
+      </span>
+      {props.links.map((link) => {
+        const state = projectForgeLinkState(link);
+        return (
+          <button
+            key={link.url}
+            type="button"
+            tabIndex={-1}
+            className="project-card__target"
+            title={link.url}
+            onClick={() => props.onOpen(link.url)}
+          >
+            {link.provider === "github" ? <GitHubIcon size={14} /> : <GitLabIcon size={14} />}
+            <span className="project-card__target-name">{link.nameWithOwner}</span>
+            {state ? <span className="project-card__target-state">{state}</span> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
