@@ -1324,7 +1324,8 @@ function isGenericCommandLabel(value: string): boolean {
 
 export function mergeActivityDetails(
   current: AppServerThreadActivityDetail[],
-  next: AppServerThreadActivityDetail[]
+  next: AppServerThreadActivityDetail[],
+  options?: { allowStatusRegression?: boolean },
 ): AppServerThreadActivityDetail[] {
   const merged = [...current];
   // Index existing details once when merging batches so multi-file patch updates
@@ -1354,7 +1355,9 @@ export function mergeActivityDetails(
       }
       const existingTerminal = isTerminalActivityStatus(existing?.status);
       const incomingRegressesStatus =
-        existingTerminal && detail.status === "in_progress";
+        !options?.allowStatusRegression
+        && existingTerminal
+        && detail.status === "in_progress";
       const command = mergeCommandDetail(existing?.command, detail.command);
       const artifact = detail.artifact ?? existing?.artifact;
       const browserUse = detail.browserUse ?? existing?.browserUse;
