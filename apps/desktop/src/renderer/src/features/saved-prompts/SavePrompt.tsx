@@ -120,7 +120,8 @@ export function SavePromptDialog(props: {
   const [scope, setScope] = useState<string>(() =>
     editing ? editing.projectPath ?? EVERYWHERE : props.projects[0]?.path ?? EVERYWHERE);
   const [body, setBody] = useState(props.text);
-  const [existing, setExisting] = useState<SavedPrompt[]>([]);
+  // Undefined until listed: saving earlier would skip the same-name check.
+  const [existing, setExisting] = useState<SavedPrompt[]>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const ref = useModalDialog({ onClose: () => { if (!busy) props.onClose(); } });
@@ -129,7 +130,7 @@ export function SavePromptDialog(props: {
   useEffect(() => {
     let current = true;
     void listSavedPrompts({ allProjects: true })
-      .then((result) => { if (current) setExisting(result.prompts); }, () => undefined);
+      .then((result) => { if (current) setExisting(result.prompts); }, () => { if (current) setExisting([]); });
     return () => { current = false; };
   }, [listSavedPrompts]);
 
@@ -142,7 +143,7 @@ export function SavePromptDialog(props: {
   const slug = toSavedPromptName(name);
   const targetProject = scope === EVERYWHERE ? undefined : scope;
   // Saving under a name this scope already has replaces that prompt.
-  const replacing = existing.find((prompt) =>
+  const replacing = existing?.find((prompt) =>
     prompt.source === "personal"
     && prompt.id !== editing?.id
     && prompt.name === slug
@@ -151,7 +152,7 @@ export function SavePromptDialog(props: {
   const blocked = Boolean(editing && replacing && !props.desktopApi.deleteSavedPrompt);
 
   const save = async () => {
-    if (!slug || !body.trim() || blocked) return;
+    if (!slug || !body.trim() || blocked || !existing) return;
     setBusy(true);
     setError(undefined);
     try {
@@ -253,7 +254,7 @@ export function SavePromptDialog(props: {
           {error ? <p className="settings-row__error" role="alert">{error}</p> : null}
           <div className="settings-confirm-dialog__actions">
             <button className="button button--secondary" disabled={busy} type="button" onClick={props.onClose}>Cancel</button>
-            <button className="button button--primary" disabled={busy || blocked || !slug || !body.trim()} type="submit">
+            <button className="button button--primary" disabled={busy || blocked || !existing || !slug || !body.trim()} type="submit">
               {editing ? "Save changes" : replacing ? "Replace prompt" : "Save prompt"}
             </button>
           </div>

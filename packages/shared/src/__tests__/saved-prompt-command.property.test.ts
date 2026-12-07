@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   resolveSavedPromptCommand,
+  savedPromptSummary,
   type SavedPrompt,
   type SavedPromptSource,
 } from "../saved-prompts";
@@ -70,5 +71,13 @@ describe("/p <name> [extra text]", () => {
       // An unknown name still shows what there is.
       if (prompts.length) expect(names.length).toBeGreaterThan(0);
     }));
+  });
+});
+
+describe("a prompt's one-line summary", () => {
+  it("reads a chip's Markdown link as its label", () => {
+    expect(savedPromptSummary({ body: "Use [$scaling-audit](/Users/me/skills/scaling/SKILL.md) on\nthis PR." }))
+      .toBe("Use $scaling-audit on this PR.");
+    expect(savedPromptSummary({ body: "See [#12](https://github.com/o/r/pull/12) and [x]" })).toBe("See #12 and [x]");
   });
 });

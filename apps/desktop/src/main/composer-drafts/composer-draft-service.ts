@@ -50,5 +50,13 @@ export function listComposerDraftLatest(request?: ListComposerDraftLatestRequest
 
 export function listSentComposerDrafts(request?: ListSentComposerDraftsRequest): ListSentComposerDraftsResponse {
   const limit = typeof request?.limit === "number" ? request.limit : undefined;
-  return { drafts: createComposerDraftStorage().listSent(limit) };
+  // The Recent tab needs text, chips, scope and time. Attachments (pasted
+  // images can be data URLs) and the editor document stay in main.
+  const drafts = createComposerDraftStorage().listSent(limit).map((draft) => ({
+    ...draft,
+    imageAttachments: [],
+    fileAttachments: undefined,
+    editorDocument: undefined,
+  }));
+  return { drafts };
 }

@@ -255,9 +255,15 @@ export function savedPromptScope(prompt: Pick<SavedPrompt, "source" | "projectPa
 
 const SCOPE_ORDER: Record<SavedPromptScope, number> = { project: 0, everywhere: 1, repository: 2 };
 
-/** One line for the picker: the description, else the body's start. */
+/**
+ * One line for the picker: the description, else the body's start. A chip's
+ * Markdown link (`[$skill](path)`) reads as its label.
+ */
 export function savedPromptSummary(prompt: Pick<SavedPrompt, "description" | "body">, maxLength = 120): string {
-  const text = (prompt.description || prompt.body).replace(/\s+/g, " ").trim();
+  const text = (prompt.description || prompt.body)
+    .replace(/\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
   return text.length > maxLength ? `${text.slice(0, maxLength - 1).trimEnd()}…` : text;
 }
 
