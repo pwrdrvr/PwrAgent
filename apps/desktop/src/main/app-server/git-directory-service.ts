@@ -137,6 +137,10 @@ function emptyUnlessGitCircuitOpen(error: unknown): string {
   return "";
 }
 
+function gitSyncProbeFallback(error: unknown) {
+  return isGitLaunchCircuitOpenError(error) ? error : "";
+}
+
 const DIRECTORY_GIT_EXECUTABLE_CHANGED = new Error("Git executable changed before the directory status read");
 
 async function readBundledDirectoryHead(cwd: string, env = process.env) {
@@ -155,7 +159,11 @@ async function readBundledDirectoryHead(cwd: string, env = process.env) {
       },
     });
     const [repoRoot, commonGitDir, insideWorktree, branch, ...rest] = stdout.trimEnd().split(/\r?\n/);
-    if (!stderr && path.isAbsolute(repoRoot) && path.isAbsolute(commonGitDir) && rest.length === 0) {
+    const hasWorktreeFlag = insideWorktree === "true" || insideWorktree === "false";
+    // A newline in a path can shift the flag into the missing unborn branch.
+    const branchCouldBeWorktreeFlag = branch === "true" || branch === "false";
+    if (!stderr && path.isAbsolute(repoRoot) && path.isAbsolute(commonGitDir)
+      && hasWorktreeFlag && !branchCouldBeWorktreeFlag && rest.length === 0) {
       // A redirected root may be a different checkout when Git runs there.
       // Unborn HEAD has no revision output and still needs workspace inspection.
       const head = branch && insideWorktree === "true" && path.normalize(repoRoot) === cwd
@@ -1218,16 +1226,6 @@ export class GitDirectoryService {
       ...(originRepository ? { originRepository } : {}),
       ...(remoteRepositories.length ? { remoteRepositories } : {}),
     };
-    const upstreamBranch = await runGit(
-      repoRoot,
-      [
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        "@{upstream}",
-      ],
-      gitEnv,
-    ).catch(emptyUnlessGitCircuitOpen);
     const parsedBranchDetailsAll = parseGitBranchDetails(
       branchInventory.branchesOutput,
     );
@@ -1276,74 +1274,42 @@ export class GitDirectoryService {
         .map((entry) => entry.branch)
         .filter((branch): branch is string => Boolean(branch)),
     );
-    const buildBranchDetails = (): NavigationGitBranchDetail[] =>
-      parsedBranchDetails.map((detail) =>
-        detail.name !== currentBranch && worktreeBranchNames.has(detail.name)
-          ? { ...detail, inUse: true }
-          : { ...detail },
-      );
-    const buildBaseBranchDetails = (): NavigationGitBranchDetail[] =>
-      parsedBaseBranchDetails.map((detail) =>
-        detail.name !== currentBranch && worktreeBranchNames.has(detail.name)
-          ? { ...detail, inUse: true }
-          : { ...detail },
-      );
-    if (!currentBranch) {
-      return {
-        ...origin,
-        ...unbornWorktreeAvailability,
-        defaultBranch,
-        branches,
-        baseBranches,
-        branchDetails: buildBranchDetails(),
-        baseBranchDetails: buildBaseBranchDetails(),
-        recentCommits,
-        handoffBranches: branches,
-        syncState: "untracked",
-      };
-    }
-
-    const handoffBranches = orderHandoffBranches({
-      branches,
-      currentBranch,
-      defaultBranch,
-      worktreeList: branchInventory.worktreeList,
-    });
-
-    if (!upstreamBranch) {
-      return {
-        ...origin,
-        ...unbornWorktreeAvailability,
-        currentBranch,
-        defaultBranch,
-        branches,
-        baseBranches,
-        branchDetails: buildBranchDetails(),
-        baseBranchDetails: buildBaseBranchDetails(),
-        recentCommits,
-        handoffBranches,
-        syncState: "untracked",
-      };
-    }
-
-    const trackedStatus = {
+    const markInUse = (detail: NavigationGitBranchDetail): NavigationGitBranchDetail =>
+      detail.name !== currentBranch && worktreeBranchNames.has(detail.name)
+        ? { ...detail, inUse: true }
+        : { ...detail };
+    const directoryStatus = {
       ...origin,
       ...unbornWorktreeAvailability,
-      currentBranch,
-      upstreamBranch,
+      ...(currentBranch ? { currentBranch } : {}),
       defaultBranch,
       branches,
       baseBranches,
-      branchDetails: buildBranchDetails(),
-      baseBranchDetails: buildBaseBranchDetails(),
+      branchDetails: parsedBranchDetails.map(markInUse),
+      baseBranchDetails: parsedBaseBranchDetails.map(markInUse),
       recentCommits,
-      handoffBranches,
+      handoffBranches: currentBranch
+        ? orderHandoffBranches({ branches, currentBranch, defaultBranch, worktreeList: branchInventory.worktreeList })
+        : branches,
     };
+    if (!currentBranch) return { ...directoryStatus, syncState: "untracked" };
+
+    const upstreamBranch = await runGit(
+      repoRoot,
+      ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+      gitEnv,
+    ).catch(gitSyncProbeFallback);
+    if (typeof upstreamBranch !== "string") {
+      return { ...directoryStatus, syncState: "status-unavailable", statusUnavailableReason: upstreamBranch.message };
+    }
+    if (!upstreamBranch) return { ...directoryStatus, syncState: "untracked" };
+
+    const trackedStatus = { ...directoryStatus, upstreamBranch };
     const counts = await runGit(
       cwd,
       ["rev-list", "--left-right", "--count", `HEAD...${upstreamBranch}`],
       gitEnv,
-    ).catch((error: unknown) => isGitLaunchCircuitOpenError(error) ? error : "");
+    ).catch(gitSyncProbeFallback);
     if (typeof counts !== "string") {
       return { ...trackedStatus, syncState: "status-unavailable", statusUnavailableReason: counts.message };
     }

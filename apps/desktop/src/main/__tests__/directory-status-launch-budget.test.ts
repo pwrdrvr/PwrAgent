@@ -10,13 +10,18 @@ import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnost
 import { GitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
 
-async function trackedWorktree() {
+async function isolatedGitRoot() {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-directory-status-budget-")));
   const restore = isolateProcessGitEnvironment(root);
   onTestFinished(async () => {
     restore();
     await rm(root, { recursive: true, force: true });
   });
+  return root;
+}
+
+async function trackedWorktree() {
+  const root = await isolatedGitRoot();
   const git = (cwd: string, ...args: string[]) => runIsolatedGitSync(cwd, args).trim();
   git(root, "init", "-b", "main");
   git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "base");
@@ -73,7 +78,10 @@ it.skipIf(process.platform === "win32")("retains a selected Git wrapper's checko
   expect(launches.mock.calls.some(([, args]) => args.includes("--path-format=absolute"))).toBe(false);
 });
 
-it.skipIf(process.platform === "win32")("reports unavailable sync and retries when the circuit closes after the upstream read", async () => {
+it.skipIf(process.platform === "win32").each([
+  { probe: "upstream", deniedArg: "@{upstream}", knownUpstream: undefined },
+  { probe: "ahead/behind", deniedArg: "--left-right", knownUpstream: "origin/main" },
+])("keeps directory metadata and retries when the circuit blocks the $probe probe", async ({ deniedArg, knownUpstream }) => {
   const directory = await trackedWorktree();
   let now = performance.now();
   using _clock = vi.spyOn(performance, "now").mockImplementation(() => now);
@@ -82,7 +90,7 @@ it.skipIf(process.platform === "win32")("reports unavailable sync and retries wh
   const launched = vi.fn(runBundledGit);
   const service = new GitDirectoryService({
     runGit: async (cwd, args, env) => {
-      if (args.includes("--left-right") && breaker.status().totalTrips === 0) {
+      if (args.includes(deniedArg) && breaker.status().totalTrips === 0) {
         for (let remaining = maxLaunches - breaker.status().windowLaunches; remaining > 0; remaining--) {
           breaker.admit({ cwd, args: ["status"] });
         }
@@ -94,8 +102,9 @@ it.skipIf(process.platform === "win32")("reports unavailable sync and retries wh
 
   const interrupted = await service.readDirectoryStatus(directory);
   expect(interrupted).toMatchObject({ syncState: "status-unavailable", currentBranch: "topic",
-    upstreamBranch: "origin/main", originRepository: "github.com/fixture/project",
+    originRepository: "github.com/fixture/project",
     branches: expect.arrayContaining(["main", "topic"]) });
+  expect(interrupted?.upstreamBranch).toBe(knownUpstream);
   expect(interrupted?.ahead).toBeUndefined();
   expect(interrupted?.behind).toBeUndefined();
   expect(breaker.status().open).toBe(true);
@@ -107,6 +116,21 @@ it.skipIf(process.platform === "win32")("reports unavailable sync and retries wh
   await expect(service.readDirectoryStatus(directory)).resolves.toMatchObject({ syncState: "ahead", ahead: 1, behind: 0 });
   expect(breaker.status().windowLaunches).toBe(launched.mock.calls.length - coldStarts);
   expect(breaker.status().windowLaunches).toBeGreaterThan(0);
+});
+
+it.skipIf(process.platform === "win32").each([
+  { pathKind: "worktree", checkoutPath: "directory\n/checkout", adminPath: "admin" },
+  { pathKind: "Git directory", checkoutPath: "checkout", adminPath: "admin\ntrue" },
+])("keeps the full root of an unborn checkout with a newline in its $pathKind path", async ({ checkoutPath, adminPath }) => {
+  const root = await isolatedGitRoot();
+  const checkout = path.join(root, checkoutPath);
+  await mkdir(checkout, { recursive: true });
+  runIsolatedGitSync(checkout, ["init", "-b", "main", "--separate-git-dir", path.join(root, adminPath)]);
+
+  const directory = { path: checkout };
+  const oracle = await new GitDirectoryService({ runGit: runBundledGit }).readDirectoryStatus(directory);
+  expect(oracle).toMatchObject({ syncState: "untracked", worktreeCreationAvailable: false });
+  await expect(new GitDirectoryService().readDirectoryStatus(directory)).resolves.toEqual(oracle);
 });
 
 it.skipIf(process.platform === "win32")("does not repeat Git discovery when the bundled directory probe times out", async () => {
