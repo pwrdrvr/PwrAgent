@@ -7,6 +7,10 @@ import {
 const setupProjectKey = z.string().startsWith("directory:").min("directory:".length + 1).max(2048);
 export const setupRead = z.strictObject({ projectKey: setupProjectKey });
 const stepId = z.string().trim().min(1).max(128);
+const optionKinds = {
+  when: "prompt", text: "prompt", snippetId: "prompt", autoCommitIdleMin: "commit",
+  resolveFindings: "review", fixRounds: "review", draft: "open_pr",
+} as const;
 const setupStep = z.strictObject({
   id: stepId,
   kind: z.enum(FACTORY_WORKFLOW_STEP_KINDS),
@@ -22,6 +26,13 @@ const setupStep = z.strictObject({
   fixRounds: z.int().min(1).max(3).optional(),
   draft: z.boolean().optional(),
 }).refine((step) => step.kind === "open_pr" ? step.gate !== "pause" : step.gate !== "ask", "Invalid gate for step kind")
+  .superRefine((step, ctx) => {
+    for (const field of Object.keys(optionKinds) as (keyof typeof optionKinds)[]) {
+      if (step[field] !== undefined && step.kind !== optionKinds[field]) {
+        ctx.addIssue({ code: "custom", path: [field], message: `${field} requires a ${optionKinds[field]} step` });
+      }
+    }
+  })
   .refine((step) => step.text === undefined || step.snippetId === undefined, "Choose inline text or a snippet");
 
 const assignWorkflow = setupRead.extend({

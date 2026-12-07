@@ -1261,6 +1261,22 @@ describe("McpConnectionGatewayService", () => {
       return { connection, registry, service };
     }
 
+    it("requires observed listing capability for intake readiness", async () => {
+      let names: string[] = [];
+      const upstream = fakeUpstream(async () => ({ tools: names.map((name) => ({ name })) }));
+      const { connection, service } = serviceWith({ upstream });
+      const inspect = () => service.peekConnectionDiscovery(
+        (candidate) => candidate.id === connection.id, (tools) => tools.includes("list_issues"),
+      );
+      expect(inspect()).toBe("untested");
+      for (const inventory of [[], ["get_issue"], ["list_issues"]]) {
+        names = inventory;
+        await service.listConnectionTools({ connectionId: connection.id, refresh: true });
+        expect(inspect()).toBe(inventory.includes("list_issues") ? "ready" : "unsupported");
+      }
+      expect(upstream.connect).toHaveBeenCalledTimes(3);
+    });
+
     it("pages through the server's list, closes its session, and keeps the answer", async () => {
       const upstream = fakeUpstream(async (params) =>
         params?.cursor === "page-2"

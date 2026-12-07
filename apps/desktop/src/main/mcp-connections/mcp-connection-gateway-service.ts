@@ -800,6 +800,7 @@ export class McpConnectionGatewayService {
     submitCallbackUrl?: (rawCallbackUrl: string) => void;
     completion?: Promise<McpConnectionStatus>;
   }>();
+  private readonly observedToolNames = new Map<string, readonly string[]>();
   private readonly discoveryHealth = new Map<string, NonNullable<McpConnectionStatus["discovery"]>>();
   // Removed from lookup immediately on automatic reauthorization. Calls
   // already dispatched release the old transport when their replies arrive.
@@ -1107,11 +1108,21 @@ export class McpConnectionGatewayService {
   }
 
   /** Local discovery observations only. Inspection must not acquire the broker lease or probe a provider. */
-  peekConnectionDiscovery(matches: (connection: McpConnectionRecord) => boolean): "missing" | "untested" | "ready" | "failed" {
-    const states = this.registry.list().filter(matches).map(({ id }) => this.discoveryHealth.get(id)?.state ?? "untested");
+  peekConnectionDiscovery(
+    matches: (connection: McpConnectionRecord) => boolean,
+    supports: (toolNames: readonly string[]) => boolean,
+  ): "missing" | "untested" | "unsupported" | "ready" | "failed" {
+    const states = this.registry.list().filter(matches).map(({ id }) => {
+      const state = this.discoveryHealth.get(id)?.state ?? "untested";
+      if (state !== "ready") return state;
+      const inventory = this.observedToolNames.get(id);
+      if (!inventory) return "untested";
+      return supports(inventory) ? "ready" : "unsupported";
+    });
     if (!states.length || !this.gatewayEnabled()) return "missing";
     if (states.includes("ready")) return "ready";
-    return states.includes("untested") ? "untested" : "failed";
+    if (states.includes("untested")) return "untested";
+    return states.includes("unsupported") ? "unsupported" : "failed";
   }
 
   async listConnections(
@@ -2922,6 +2933,7 @@ export class McpConnectionGatewayService {
   private evictConnectionToolInventory(connectionId: string): void {
     const health = this.discoveryHealth.get(connectionId);
     if (health) this.discoveryHealth.set(connectionId, { ...health, state: "untested" });
+    this.observedToolNames.delete(connectionId);
     this.toolInventories.delete(connectionId);
     this.toolInventoryReads.delete(connectionId);
     this.toolInventoryCacheGenerations.set(
@@ -2967,7 +2979,7 @@ export class McpConnectionGatewayService {
       };
       if ((this.toolInventoryCacheGenerations.get(connection.id) ?? 0) === generation) {
         this.toolInventories.set(connection.id, inventory);
-        this.recordDiscoverySuccess(connection.id);
+        this.recordDiscoverySuccess(connection.id, tools);
       }
       return inventory;
     } catch (error) {
@@ -3890,7 +3902,8 @@ export class McpConnectionGatewayService {
     return coordinator;
   }
 
-  private recordDiscoverySuccess(connectionId: string): void {
+  private recordDiscoverySuccess(connectionId: string, names: readonly string[] | undefined): void {
+    if (names) this.observedToolNames.set(connectionId, names);
     this.discoveryHealth.set(connectionId, {
       ...this.discoveryHealth.get(connectionId), state: "ready", lastSuccessAt: Date.now(),
     });
@@ -5973,7 +5986,7 @@ export class McpConnectionGatewayService {
       || !this.isCurrentUpstream(token, client)) {
       throw new Error("The MCP connection changed during discovery. Search again.");
     }
-    if (toolListError === undefined) this.recordDiscoverySuccess(connection.id);
+    if (toolListError === undefined) this.recordDiscoverySuccess(connection.id, [...names]);
     const serverIdentity = {
       serverInfo: client.getServerVersion?.(), metadata: this.initializations.get(client)?._meta,
     };
@@ -6314,8 +6327,11 @@ export class McpConnectionGatewayService {
             };
           }
           case "tools/list": {
+            const generation = this.toolInventoryGenerations.get(grant.connectionId);
             const result = await discovery.phase("tools/list", async () => await client.listTools(values, { signal: discovery.signal, timeout: discovery.remaining() }), 1);
-            if (!result.nextCursor) this.recordDiscoverySuccess(grant.connectionId);
+            if (!result.nextCursor && generation === this.toolInventoryGenerations.get(grant.connectionId)) {
+              this.recordDiscoverySuccess(grant.connectionId, values.cursor ? undefined : result.tools.map((tool) => tool.name));
+            }
             return result;
           }
           case "tools/call": {

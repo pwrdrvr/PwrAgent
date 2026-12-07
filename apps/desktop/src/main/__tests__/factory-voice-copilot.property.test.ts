@@ -1407,6 +1407,21 @@ it("advertises the same setup fields the first-use validators accept", () => {
   expect(schemaFor("configure_factory_project_workflow")).toEqual(z.toJSONSchema(configure));
 });
 
+it("accepts a kind-specific step option exactly when the workflow serializer supports it", () => {
+  const options = [
+    ["prompt", { when: "logic" }], ["prompt", { text: "test" }], ["prompt", { snippetId: "snippet" }],
+    ["review", { resolveFindings: false }], ["review", { fixRounds: 2 }],
+    ["commit", { autoCommitIdleMin: null }], ["open_pr", { draft: false }],
+  ] as const;
+  for (const kind of ["commit", "open_pr", "rebase", "review", "prompt"]) {
+    for (const [owner, option] of options) {
+      const args = { action: "assign_workflow", projectKey: "directory:/test", workflowId: "pr-late",
+        steps: [{ id: kind, kind, label: "Step", gate: "auto", ...option }] };
+      expect(configureFactoryProjectWorkflowSchema.safeParse(args).success, JSON.stringify(args)).toBe(kind === owner);
+    }
+  }
+});
+
 it("accepts project setup only for workflow assignments and dry-run enrollment", async () => {
   const handler = vi.fn(() => ({ ok: true as const, data: {} }));
   const router = buildPwrAgentFactoryToolRouter(handler);

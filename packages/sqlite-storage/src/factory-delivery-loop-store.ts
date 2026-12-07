@@ -57,27 +57,40 @@ export class SqliteFactoryDeliveryLoopStore implements FactoryDeliveryLoopStore 
     if (existing && canonicalConfigWithoutTimestamp(existing) === canonicalConfigWithoutTimestamp(config)) {
       return false;
     }
-    const serialized = JSON.stringify(config);
-    const write = this.state.raw.transaction(() => {
-      this.state.raw.prepare(`
-        INSERT INTO factory_delivery_loop_projects (
-          project_key, enrolled, mode, updated_at, config_json
-        ) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (project_key) DO UPDATE SET
-          enrolled = excluded.enrolled,
-          mode = excluded.mode,
-          updated_at = excluded.updated_at,
-          config_json = excluded.config_json
-      `).run(
-        config.projectKey,
-        Number(config.enrolled),
-        config.mode,
-        config.updatedAt,
-        serialized,
-      );
-    });
-    write.immediate();
+    this.state.raw.transaction(() => this.writeConfig(config)).immediate();
     return true;
+  }
+
+  updateConfig(
+    projectKey: string,
+    update: (current: FactoryDeliveryLoopConfig | undefined) => FactoryDeliveryLoopConfig,
+  ): { config: FactoryDeliveryLoopConfig; changed: boolean } {
+    return this.state.raw.transaction(() => {
+      const current = this.readConfig(projectKey);
+      const config = update(current);
+      if (config === current) return { config, changed: false };
+      this.writeConfig(config);
+      return { config, changed: true };
+    }).immediate();
+  }
+
+  private writeConfig(config: FactoryDeliveryLoopConfig): void {
+    this.state.raw.prepare(`
+      INSERT INTO factory_delivery_loop_projects (
+        project_key, enrolled, mode, updated_at, config_json
+      ) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (project_key) DO UPDATE SET
+        enrolled = excluded.enrolled,
+        mode = excluded.mode,
+        updated_at = excluded.updated_at,
+        config_json = excluded.config_json
+    `).run(
+      config.projectKey,
+      Number(config.enrolled),
+      config.mode,
+      config.updatedAt,
+      JSON.stringify(config),
+    );
   }
 
   listIssues(projectKey: string): FactoryDeliveryLoopIssueInput[] {

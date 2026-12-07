@@ -54,7 +54,7 @@ import {
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
   allFactoryWorkflows, normalizeWorkflowSteps, resolveEffectiveProjectWorkflow, resolvePromptSnippet,
-  type FactoryProjectSkill, type FactoryWorkflowLibrarySnapshot,
+  type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
@@ -100,11 +100,11 @@ export interface FactoryDispatchThreadResult {
 export interface FactoryProjectSetupPorts {
   readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
   readLibrary(): FactoryWorkflowLibrarySnapshot;
-  saveLibrary(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
+  saveAssignment(projectKey: string, assignment: FactoryProjectWorkflowAssignment): Promise<FactoryWorkflowLibrarySnapshot>;
   listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
   readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
   enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
-  linearDiscovery(): "missing" | "untested" | "ready" | "failed";
+  linearDiscovery(): "missing" | "untested" | "unsupported" | "ready" | "failed";
 }
 
 export async function handleFactoryProjectSetup(
@@ -128,6 +128,8 @@ export async function handleFactoryProjectSetup(
         path, ref, commitOid, found, warnings,
         status: /^0+$/.test(commitOid) ? "unresolved" : found ? "present" : "missing",
         autopilot: policy.autopilot,
+        preferredBackend: policy.preferredBackend,
+        triage: policy.triage,
         intake: policy.intake,
         verify: policy.verify,
         review: policy.review,
@@ -157,13 +159,11 @@ export async function handleFactoryProjectSetup(
   if (!parsed.success) return { ok: false, error: { code: "invalid_arguments", message: parsed.error.message } };
   const args = parsed.data;
   if (args.action === "enroll_dry_run") {
-    const current = ports.readLoopConfig(projectKey);
-    if (current?.mode === "live") {
+    const deliveryLoop = await ports.enroll(args);
+    if (deliveryLoop.mode === "live") {
       return { ok: false, error: { code: "policy_blocked", message: "Change live enrollment from the Factory operator controls." } };
     }
-    const alreadyEnrolled = current?.enrolled && (!args.linearTeamKey || args.linearTeamKey === current.linearTeamKey)
-      && (!args.linearProjectId || args.linearProjectId === current.linearProjectId);
-    return { ok: true, data: { projectKey, deliveryLoop: alreadyEnrolled ? current : await ports.enroll(args) } };
+    return { ok: true, data: { projectKey, deliveryLoop } };
   }
 
   const library = ports.readLibrary();
@@ -175,7 +175,7 @@ export async function handleFactoryProjectSetup(
     workflowId: preset.id,
     ...(args.steps ? { override: { basedOnRevision: preset.revision, steps: normalizeWorkflowSteps(args.steps) } } : {}),
   };
-  const saved = await ports.saveLibrary({ ...library, assignments: { ...library.assignments, [projectKey]: assignment } });
+  const saved = await ports.saveAssignment(projectKey, assignment);
   return { ok: true, data: {
     projectKey, profileWorkflow: resolveEffectiveProjectWorkflow(projectKey, saved),
     workflow: resolveEffectiveProjectWorkflow(projectKey, saved, policy.workflow),

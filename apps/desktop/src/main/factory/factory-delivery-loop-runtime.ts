@@ -252,6 +252,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
 }
 
 export interface FactoryDeliveryLoopRuntime {
+  enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
   evaluateTick(input: {
     projectKey: string;
@@ -2122,6 +2123,35 @@ export function createFactoryDeliveryLoopRuntime(
     abortController.abort();
   }
 
+  function enrollmentChanged(projectKey: string, enrolled: boolean): void {
+    lastScheduledAtByProject.delete(projectKey);
+    if (schedulerTimer && enrolled) {
+      void runScheduledSweep().catch((error) => options.onSchedulerError?.(projectKey, error));
+    }
+  }
+
+  async function enrollDryRun({ projectKey, linearTeamKey, linearProjectId }: {
+    projectKey: string; linearTeamKey?: string; linearProjectId?: string;
+  }): Promise<FactoryDeliveryLoopConfig> {
+    requireLease();
+    const policyTeam = linearTeamKey ?? await options.readLinearTeamKey?.(projectKey);
+    requireLease();
+    const result = store.updateConfig(projectKey, (current) => {
+      if (current?.mode === "live" || (current?.enrolled
+        && (!linearTeamKey || linearTeamKey === current.linearTeamKey)
+        && (!linearProjectId || linearProjectId === current.linearProjectId))) return current;
+      const team = linearTeamKey ?? current?.linearTeamKey ?? policyTeam;
+      return {
+        ...(current ?? defaultFactoryDeliveryLoopConfig(projectKey)), enrolled: true, mode: "dry_run",
+        ...(team ? { linearTeamKey: team } : {}),
+        ...(linearProjectId ? { linearProjectId } : {}),
+        updatedAt: now(),
+      };
+    });
+    if (result.changed) enrollmentChanged(projectKey, true);
+    return result.config;
+  }
+
   async function command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot> {
     const cmd = parseCommand(rawRequest);
 
@@ -2401,12 +2431,7 @@ export function createFactoryDeliveryLoopRuntime(
       store.saveConfig(nextConfig);
     }
     if (cmd.action === "enroll" || cmd.action === "set_enrolled" || cmd.action === "set_mode") {
-      lastScheduledAtByProject.delete(cmd.projectKey);
-      if (schedulerTimer && nextConfig.enrolled) {
-        void runScheduledSweep().catch((error) => {
-          options.onSchedulerError?.(cmd.projectKey, error);
-        });
-      }
+      enrollmentChanged(cmd.projectKey, nextConfig.enrolled);
     }
     const storedIssues = store.listIssues(cmd.projectKey);
     const baseIssues = nextConfig.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
@@ -2431,6 +2456,7 @@ export function createFactoryDeliveryLoopRuntime(
 
   return {
     command,
+    enrollDryRun,
     evaluateTick: evaluateTickInternal,
     start,
     stop,

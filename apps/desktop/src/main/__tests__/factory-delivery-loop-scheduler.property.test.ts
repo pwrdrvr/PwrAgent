@@ -18,6 +18,12 @@ function createInstrumentedMemoryStore() {
   const store: FactoryDeliveryLoopStore = {
     readConfig: (projectKey) => configs.get(projectKey),
     listEnrolledConfigs: () => [...configs.values()].filter((cfg) => cfg.enrolled),
+    updateConfig: (key, update) => {
+      const current = configs.get(key);
+      const config = update(current);
+      configs.set(key, config);
+      return { config, changed: current !== config };
+    },
     saveConfig: (config) => {
       configs.set(config.projectKey, config);
       return true;

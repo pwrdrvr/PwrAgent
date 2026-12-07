@@ -734,6 +734,10 @@ function findMatchingTool(
   return undefined;
 }
 
+export function findLinearIssueListingTool(names: readonly string[]): string | undefined {
+  return findMatchingTool(names, ["list_issues", "search_issues", "get_issues"]);
+}
+
 export function createFactoryDeliveryLoopLinearClient(
   provider: FactoryDeliveryLoopLinearSessionProvider,
   options: { now?: () => number } = {},
@@ -1257,11 +1261,7 @@ export function createFactoryDeliveryLoopLinearClient(
 
     async fetchTeamIssues({ teamKey, projectId, signal }): Promise<HydratedLinearIssue[]> {
       return await withLinearSession(signal, async (session, toolNames) => {
-        const listTool = findMatchingTool(toolNames, [
-          "list_issues",
-          "search_issues",
-          "get_issues",
-        ]);
+        const listTool = findLinearIssueListingTool(toolNames);
         if (!listTool) {
           throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
         }
@@ -1287,11 +1287,7 @@ export function createFactoryDeliveryLoopLinearClient(
       warnings?: string[];
     }> {
       return await withLinearSession(signal, async (session, toolNames) => {
-        const listTool = findMatchingTool(toolNames, [
-          "list_issues",
-          "search_issues",
-          "get_issues",
-        ]);
+        const listTool = findLinearIssueListingTool(toolNames);
         if (!listTool) {
           throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
         }

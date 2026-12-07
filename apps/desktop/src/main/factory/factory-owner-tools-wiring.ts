@@ -22,7 +22,7 @@ import { registeredFactoryProject } from "./factory-local-authority";
 import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
-import { isEnabledLinearConnection } from "./factory-delivery-loop-linear";
+import { findLinearIssueListingTool, isEnabledLinearConnection } from "./factory-delivery-loop-linear";
 import type { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
@@ -638,7 +638,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
       readRegisteredPolicy: (projectKey) => factoryAutopilot.readPolicy(projectKey),
       readLibrary: () => getDesktopConfigStore().read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} },
-      saveLibrary: (library) => service.saveFactoryWorkflowLibrary(library),
+      saveAssignment: async (projectKey, assignment) => {
+        const saved = await settings.writeConfigPatchTargeted({ factory: { projectWorkflow: { projectKey, assignment } } });
+        return saved.values.factory.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+      },
       listSkills: async (projectKey) => {
         const directory = await registeredFactoryProject(projectKey);
         if (!directory) throw new Error("Select a tracked local Factory project.");
@@ -648,9 +651,9 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       enroll: async ({ projectKey, linearTeamKey, linearProjectId }) => {
         const deliveryLoop = getDeliveryLoop();
         if (!deliveryLoop) throw new Error("Factory delivery loop is unavailable.");
-        return (await deliveryLoop.command({ action: "enroll", projectKey, linearTeamKey, linearProjectId })).config;
+        return deliveryLoop.enrollDryRun({ projectKey, linearTeamKey, linearProjectId });
       },
-      linearDiscovery: () => mcpGateway.peekConnectionDiscovery(isEnabledLinearConnection),
+      linearDiscovery: () => mcpGateway.peekConnectionDiscovery(isEnabledLinearConnection, (names) => Boolean(findLinearIssueListingTool(names))),
     } : undefined,
     listProjects: async () => {
       const projects = await service.listFactoryProjects();
