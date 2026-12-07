@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createPortal } from "react-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { AppNoticeToast } from "../AppNoticeToast";
@@ -390,6 +391,38 @@ describe("AppNoticeToast", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
     expect(onSuppressSkillQuestionsWarning).not.toHaveBeenCalled();
+  });
+
+  it("holds its countdown while the pointer reads a chip's card, until it leaves the card", () => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+    // A chip's enterable card (the PR chip's) is a portal on the body: outside
+    // the toast in the DOM, inside it in React's tree.
+    const { container } = render(
+      <AppNoticeToast
+        notice={{ ...notice, body: createPortal(<div data-testid="chip-card" />, document.body) }}
+        onDismiss={onDismiss}
+      />,
+    );
+    const card = screen.getByTestId("chip-card");
+    const toast = screen.getByRole("status");
+    const timer = container.querySelector(".app-notice-toast__timer");
+    expect(toast.contains(card)).toBe(false);
+
+    fireEvent.mouseEnter(toast);
+    fireEvent.mouseLeave(toast, { relatedTarget: card });
+    expect(timer).toHaveAttribute("data-paused", "true");
+    act(() => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    fireEvent.mouseLeave(card, { relatedTarget: document.body });
+    expect(timer).not.toHaveAttribute("data-paused");
+    act(() => {
+      vi.advanceTimersByTime(9_000);
+    });
+    expect(onDismiss).toHaveBeenCalledOnce();
   });
 
   it.each([true, false])("resumes a Codex warning countdown after hover (suppress: %s)", async (checked) => {

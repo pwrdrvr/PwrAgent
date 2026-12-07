@@ -120,7 +120,7 @@ export function PullRequestMergeProvider(props: {
         tone: "success",
         autoDismiss: true,
         title: result.summary,
-        message: pr.title ?? `${pr.org}/${pr.repo}`,
+        message: pr.title?.trim() || `${pr.org}/${pr.repo}`,
         ...subjects,
       });
       return true;
