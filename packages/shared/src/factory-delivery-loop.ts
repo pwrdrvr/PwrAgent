@@ -7,6 +7,9 @@ export const FACTORY_DELIVERY_LOOP_STATES = [
   "ready_for_owner_review",
   "external_review_required",
   "approved",
+  "input_required",
+  "deferred",
+  "waiting_on_subtasks",
   "requires_human",
   "done",
   "canceled",
@@ -19,6 +22,12 @@ export const FACTORY_DELIVERY_LOOP_TERMINAL_STATES: ReadonlySet<FactoryDeliveryL
   "done",
   "canceled",
   "duplicate",
+]);
+
+export const FACTORY_DELIVERY_LOOP_PAUSED_STATES: ReadonlySet<FactoryDeliveryLoopState> = new Set([
+  "input_required",
+  "deferred",
+  "waiting_on_subtasks",
 ]);
 
 export const FACTORY_DELIVERY_LOOP_COLUMNS = [
@@ -35,8 +44,10 @@ export type FactoryDeliveryLoopColumnKey = (typeof FACTORY_DELIVERY_LOOP_COLUMNS
 export function mapDeliveryStateToColumn(state: FactoryDeliveryLoopState): FactoryDeliveryLoopColumnKey {
   switch (state) {
     case "backlog":
+    case "deferred":
       return "backlog";
     case "todo":
+    case "waiting_on_subtasks":
       return "todo";
     case "in_progress":
       return "in_progress";
@@ -46,6 +57,7 @@ export function mapDeliveryStateToColumn(state: FactoryDeliveryLoopState): Facto
     case "external_review_required":
     case "approved":
       return "in_review";
+    case "input_required":
     case "requires_human":
       return "requires_human";
     case "done":
@@ -66,6 +78,83 @@ export type FactoryDeliveryLoopAttemptCategory =
   | "reviewer_boot";
 
 export type FactoryDeliveryLoopFailureClass = "infra" | "functional";
+
+export const FACTORY_DELIVERY_LOOP_DISPOSITIONS = [
+  "pr_opened",
+  "no_change_needed",
+  "duplicate",
+  "blocked_needs_input",
+  "deferred",
+  "split_into_subtasks",
+  "escalated",
+] as const;
+
+export type FactoryDeliveryLoopDispositionKind = (typeof FACTORY_DELIVERY_LOOP_DISPOSITIONS)[number];
+
+export interface FactoryDeliveryLoopSubtaskProposal {
+  key?: string;
+  title: string;
+  description?: string;
+  dependsOn?: string[];
+  /** Materialized tracker/local issue ID once created by owner code. */
+  createdIssueId?: string;
+}
+
+export interface FactoryDeliveryLoopRunDisposition {
+  disposition: FactoryDeliveryLoopDispositionKind;
+  summary: string;
+  /** Supporting verification evidence (required for `no_change_needed`). */
+  evidence?: string;
+  /** Canonical issue key/ID or PR ref (required for `duplicate`). */
+  duplicateOf?: string;
+  /** Explicit operator question or missing prerequisite (required for `blocked_needs_input`). */
+  question?: string;
+  /** Resume condition or park reason (required for `deferred`). */
+  resumeCondition?: string;
+  /** Structured child subtask proposals (required for `split_into_subtasks`). */
+  subtasks?: FactoryDeliveryLoopSubtaskProposal[];
+  /** Explicit failure class (`infra` vs `functional`, required for `escalated`). */
+  failureClass?: FactoryDeliveryLoopFailureClass;
+  /** Optional PR metadata when `disposition === "pr_opened"`. */
+  prNumber?: number;
+  prUrl?: string;
+  branch?: string;
+  headSha?: string;
+  /** Unique task/turn classification ID that produced this disposition (idempotency guard). */
+  taskClassificationId?: string;
+  /** Timestamp when owner code validated and recorded this disposition. */
+  recordedAt?: number;
+  /** Issue updatedAt watermark when a blocking/paused disposition was recorded. */
+  issueUpdatedAtWhenRecorded?: number;
+  /** Deterministic content fingerprint of title+description when recorded, so tracker edits unblock `input_required` without self-triggering on comments/status writes. */
+  issueContentFingerprint?: string;
+}
+
+export const FACTORY_DELIVERY_LOOP_INTAKE_TRIAGE_OUTCOMES = [
+  "agent_ready",
+  "answer_only",
+  "duplicate",
+  "spec_needed",
+  "needs_human",
+] as const;
+
+export type FactoryDeliveryLoopIntakeTriageOutcome = (typeof FACTORY_DELIVERY_LOOP_INTAKE_TRIAGE_OUTCOMES)[number];
+
+export interface FactoryDeliveryLoopIntakeTriageRecord {
+  outcome: FactoryDeliveryLoopIntakeTriageOutcome;
+  route: "agent-ready" | "needs-human" | "unclear" | "duplicate";
+  kind: "question" | "bug" | "feature" | "chore";
+  sensitive: "none" | "auth" | "permissions" | "payments" | "pii" | "migration" | "infra" | "secrets";
+  specNeeded: number;
+  answerOnly?: number;
+  duplicateOf?: string;
+  overriddenBySensitive: boolean;
+  labelApplied?: string;
+  reason: string;
+  triagedAt: number;
+  /** Deterministic content fingerprint of title+description at triage time (prevents re-triage on idle ticks). */
+  contentFingerprint?: string;
+}
 
 export type FactoryGitHubAuthorAssociation =
   | "OWNER"
@@ -129,6 +218,10 @@ export interface FactoryDeliveryLoopConfig {
   linearProjectId?: string;
   releaseLabel: string;
   preflightEnabled: boolean;
+  /** When true, runs Jev/System One intake triage before spinning up a builder worktree. */
+  intakeTriageEnabled?: boolean;
+  /** Threshold above which Jev `spec_needed` routes to `input_required` instead of building. Defaults to 0.7. */
+  specNeededThreshold?: number;
   ownerLogins: string[];
   requiredChecks: string[];
   ignoredChecks: string[];
@@ -284,6 +377,12 @@ export interface FactoryDeliveryLoopLiveTask {
   failureReason?: string;
   madeProgress?: boolean;
   output?: unknown;
+  /** Assistant message ID observed at completion (guards reused threads from re-reading prior-turn replies). */
+  assistantMessageId?: string;
+  /** Prior-turn assistant message ID on a reused thread so stale transcripts cannot impersonate the current turn. */
+  previousAssistantMessageId?: string;
+  /** Owner-validated structured finished-run disposition, when present. */
+  disposition?: FactoryDeliveryLoopRunDisposition;
 }
 
 export interface FactoryDeliveryLoopAutoMergeDisarm {
@@ -352,12 +451,21 @@ export interface FactoryDeliveryLoopIssueInput {
   attempts: FactoryDeliveryLoopIssueAttempts;
   previousStateBeforeEscalation?: FactoryDeliveryLoopState;
   untrustedComments?: FactoryDeliveryLoopQuotedComment[];
+  /** Latest owner-validated finished-run disposition recorded durably on this work item. */
+  lastDisposition?: FactoryDeliveryLoopRunDisposition;
+  /** Latest owner-validated Jev/System One intake triage decision recorded on this work item. */
+  intakeTriage?: FactoryDeliveryLoopIntakeTriageRecord;
+  /** Timestamp of latest operator reply that should unblock an `input_required` work item. */
+  operatorReplyAt?: number;
+  /** Optional concise operator reply note captured when unblocking `input_required`. */
+  operatorReplyText?: string;
 }
 
 export type FactoryDeliveryLoopActionKind =
   | "wait"
   | "hold"
   | "cancel_task"
+  | "dispatch_triage"
   | "dispatch_preflight"
   | "dispatch_implement"
   | "dispatch_ci_fix"
@@ -410,6 +518,16 @@ export interface FactoryDeliveryLoopPlannedAction {
   cycleDetected?: string[];
   dispatchCategory?: FactoryDeliveryLoopAttemptCategory | "preflight";
   notifyEscalation?: boolean;
+  /** Owner-validated finished-run disposition to persist durably on this work item. */
+  recordedDisposition?: FactoryDeliveryLoopRunDisposition;
+  /** When true, clears active pause/blocking disposition metadata after an unblock transition. */
+  clearBlockedDisposition?: boolean;
+  /** Canonical duplicate reference to link on tracker/work item (code-owned write). */
+  duplicateOf?: string;
+  /** Code-owned tracker label to apply (never mutated directly by the model). */
+  triageLabelToApply?: string;
+  /** Intake triage routing outcome when settled from triage. */
+  triageOutcome?: FactoryDeliveryLoopIntakeTriageOutcome;
 }
 
 export interface FactoryDeliveryLoopTickControls {
@@ -462,6 +580,18 @@ export type FactoryDeliveryLoopCommand =
     action: "set_preflight";
     projectKey: string;
     enabled: boolean;
+  }
+  | {
+    action: "set_intake_triage";
+    projectKey: string;
+    enabled: boolean;
+    specNeededThreshold?: number;
+  }
+  | {
+    action: "record_operator_reply";
+    projectKey: string;
+    issueId: string;
+    replyText?: string;
   }
   | {
     action: "update_caps";
@@ -816,4 +946,290 @@ export function validateDeliveryStationOutput<K extends FactoryDeliveryStationNa
     ...(typeof raw.cause === "string" ? { cause: raw.cause } : {}),
   };
   return { ok: true, value: value as FactoryDeliveryStationOutputMap[K] };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Owner-validated structured finished-run dispositions (PWR-299)             */
+/* -------------------------------------------------------------------------- */
+
+const VALID_DISPOSITION_SET = new Set<string>(FACTORY_DELIVERY_LOOP_DISPOSITIONS);
+const MAX_DISPOSITION_SUMMARY_LEN = 2000;
+const MAX_DISPOSITION_DETAIL_LEN = 4000;
+const MAX_DISPOSITION_SUBTASKS = 20;
+const MAX_SUBTASK_TITLE_LEN = 512;
+const MAX_SUBTASK_DESC_LEN = 4000;
+
+export const FACTORY_DELIVERY_LOOP_DISPOSITION_OUTPUT_SCHEMA: Readonly<Record<string, unknown>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["disposition", "summary"],
+  properties: {
+    disposition: { type: "string", enum: [...FACTORY_DELIVERY_LOOP_DISPOSITIONS] },
+    summary: { type: "string", minLength: 1, maxLength: MAX_DISPOSITION_SUMMARY_LEN },
+    evidence: { type: "string", minLength: 1, maxLength: MAX_DISPOSITION_DETAIL_LEN },
+    duplicateOf: { type: "string", minLength: 1, maxLength: 256 },
+    question: { type: "string", minLength: 1, maxLength: MAX_DISPOSITION_SUMMARY_LEN },
+    resumeCondition: { type: "string", minLength: 1, maxLength: MAX_DISPOSITION_SUMMARY_LEN },
+    subtasks: {
+      type: "array",
+      minItems: 1,
+      maxItems: MAX_DISPOSITION_SUBTASKS,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title"],
+        properties: {
+          key: { type: "string", minLength: 1, maxLength: 64 },
+          title: { type: "string", minLength: 1, maxLength: MAX_SUBTASK_TITLE_LEN },
+          description: { type: "string", maxLength: MAX_SUBTASK_DESC_LEN },
+          dependsOn: { type: "array", maxItems: MAX_DISPOSITION_SUBTASKS, items: { type: "string", minLength: 1, maxLength: 128 } },
+          createdIssueId: { type: "string", minLength: 1, maxLength: 256 },
+        },
+      },
+    },
+    failureClass: { type: "string", enum: ["infra", "functional"] },
+    prNumber: { type: "integer", minimum: 1 },
+    prUrl: { type: "string", maxLength: 1024 },
+    branch: { type: "string", minLength: 1, maxLength: 256 },
+    headSha: { type: "string", pattern: "^[0-9a-fA-F]{7,40}$" },
+  },
+};
+
+export type FactoryDeliveryLoopDispositionValidationResult =
+  | { ok: true; value: FactoryDeliveryLoopRunDisposition }
+  | { ok: false; errors: string[] };
+
+/**
+ * Deterministic 64-bit-ish (two 32-bit FNV-1a lanes) fingerprint over an issue's
+ * title and description so blocked/triaged items detect real specification edits
+ * without self-triggering when owner code posts comments or updates workflow state.
+ */
+export function computeDeliveryLoopContentFingerprint(
+  title: string,
+  description?: string,
+): string {
+  const normalized = `${title.trim()}\u0000${(description ?? "").trim()}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x84222325;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const code = normalized.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+export function validateDeliveryLoopRunDisposition(
+  raw: unknown,
+  context?: {
+    issueId?: string;
+    issueKey?: string;
+  },
+): FactoryDeliveryLoopDispositionValidationResult {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, errors: ["Run disposition must be a JSON object."] };
+  }
+
+  const errors: string[] = [];
+  const rawKind = typeof raw.disposition === "string" ? raw.disposition.trim() : "";
+  if (!VALID_DISPOSITION_SET.has(rawKind)) {
+    errors.push(
+      `disposition must be one of ${FACTORY_DELIVERY_LOOP_DISPOSITIONS.join(", ")}.`,
+    );
+  }
+  if (!isNonEmptyString(raw.summary)) {
+    errors.push("disposition.summary must be a non-empty string.");
+  }
+
+  const disposition = rawKind as FactoryDeliveryLoopDispositionKind;
+  const summary = typeof raw.summary === "string" ? raw.summary.trim().slice(0, MAX_DISPOSITION_SUMMARY_LEN) : "";
+
+  let evidence: string | undefined;
+  let duplicateOf: string | undefined;
+  let question: string | undefined;
+  let resumeCondition: string | undefined;
+  let subtasks: FactoryDeliveryLoopSubtaskProposal[] | undefined;
+  let failureClass: FactoryDeliveryLoopFailureClass | undefined;
+  let prNumber: number | undefined;
+  let prUrl: string | undefined;
+  let branch: string | undefined;
+  let headSha: string | undefined;
+
+  if (disposition === "no_change_needed") {
+    if (!isNonEmptyString(raw.evidence)) {
+      errors.push("no_change_needed requires non-empty evidence.");
+    } else {
+      evidence = raw.evidence.trim().slice(0, MAX_DISPOSITION_DETAIL_LEN);
+    }
+  } else if (raw.evidence !== undefined) {
+    if (typeof raw.evidence !== "string") {
+      errors.push("disposition.evidence must be a string when provided.");
+    } else if (raw.evidence.trim().length > 0) {
+      evidence = raw.evidence.trim().slice(0, MAX_DISPOSITION_DETAIL_LEN);
+    }
+  }
+
+  if (disposition === "duplicate") {
+    const candidateDup = isNonEmptyString(raw.duplicateOf)
+      ? raw.duplicateOf.trim()
+      : isNonEmptyString(raw.duplicate_of)
+        ? raw.duplicate_of.trim()
+        : undefined;
+    if (!candidateDup) {
+      errors.push("duplicate requires a non-empty duplicateOf canonical issue or PR reference.");
+    } else if (candidateDup.length > 256) {
+      errors.push("duplicate.duplicateOf exceeds 256 characters.");
+    } else if (
+      (context?.issueKey && candidateDup.toLowerCase() === context.issueKey.trim().toLowerCase())
+      || (context?.issueId && candidateDup.toLowerCase() === context.issueId.trim().toLowerCase())
+    ) {
+      errors.push("duplicate.duplicateOf cannot reference the work item itself.");
+    } else {
+      duplicateOf = candidateDup;
+    }
+  }
+
+  if (disposition === "blocked_needs_input") {
+    const candidateQuestion = isNonEmptyString(raw.question)
+      ? raw.question.trim()
+      : undefined;
+    if (!candidateQuestion) {
+      errors.push("blocked_needs_input requires a non-empty operator question or missing prerequisite.");
+    } else {
+      question = candidateQuestion.slice(0, MAX_DISPOSITION_SUMMARY_LEN);
+    }
+  }
+
+  if (disposition === "deferred") {
+    const candidateResume = isNonEmptyString(raw.resumeCondition)
+      ? raw.resumeCondition.trim()
+      : isNonEmptyString(raw.resume_condition)
+        ? raw.resume_condition.trim()
+        : undefined;
+    if (!candidateResume) {
+      errors.push("deferred requires a non-empty resumeCondition or park reason.");
+    } else {
+      resumeCondition = candidateResume.slice(0, MAX_DISPOSITION_SUMMARY_LEN);
+    }
+  }
+
+  if (disposition === "split_into_subtasks") {
+    if (!Array.isArray(raw.subtasks) || raw.subtasks.length === 0) {
+      errors.push("split_into_subtasks requires a non-empty subtasks array.");
+    } else if (raw.subtasks.length > MAX_DISPOSITION_SUBTASKS) {
+      errors.push(`split_into_subtasks accepts at most ${MAX_DISPOSITION_SUBTASKS} subtasks.`);
+    } else {
+      subtasks = [];
+      for (let idx = 0; idx < raw.subtasks.length; idx += 1) {
+        const entry = raw.subtasks[idx];
+        if (!isPlainRecord(entry) || !isNonEmptyString(entry.title)) {
+          errors.push(`split_into_subtasks.subtasks[${idx}] must be an object with a non-empty title.`);
+          break;
+        }
+        if (entry.key !== undefined && !isNonEmptyString(entry.key)) {
+          errors.push(`split_into_subtasks.subtasks[${idx}].key must be a non-empty string when provided.`);
+          break;
+        }
+        if (entry.description !== undefined && typeof entry.description !== "string") {
+          errors.push(`split_into_subtasks.subtasks[${idx}].description must be a string when provided.`);
+          break;
+        }
+        if (entry.dependsOn !== undefined && (!isStringArray(entry.dependsOn, 0) || entry.dependsOn.length > MAX_DISPOSITION_SUBTASKS)) {
+          errors.push(`split_into_subtasks.subtasks[${idx}].dependsOn must be a string array when provided.`);
+          break;
+        }
+        if (entry.createdIssueId !== undefined && !isNonEmptyString(entry.createdIssueId)) {
+          errors.push(`split_into_subtasks.subtasks[${idx}].createdIssueId must be a non-empty string when provided.`);
+          break;
+        }
+        subtasks.push({
+          ...(typeof entry.key === "string" ? { key: entry.key.trim().slice(0, 64) } : {}),
+          title: entry.title.trim().slice(0, MAX_SUBTASK_TITLE_LEN),
+          ...(typeof entry.description === "string" && entry.description.trim().length > 0
+            ? { description: entry.description.trim().slice(0, MAX_SUBTASK_DESC_LEN) }
+            : {}),
+          ...(Array.isArray(entry.dependsOn) && entry.dependsOn.length > 0
+            ? { dependsOn: (entry.dependsOn as string[]).map((d) => d.trim().slice(0, 128)) }
+            : {}),
+          ...(typeof entry.createdIssueId === "string"
+            ? { createdIssueId: entry.createdIssueId.trim().slice(0, 256) }
+            : {}),
+        });
+      }
+    }
+  }
+
+  if (disposition === "escalated") {
+    const rawClass = typeof raw.failureClass === "string"
+      ? raw.failureClass.trim()
+      : typeof raw.failure_class === "string"
+        ? raw.failure_class.trim()
+        : "";
+    if (rawClass !== "infra" && rawClass !== "functional") {
+      errors.push("escalated requires failureClass to be 'infra' or 'functional'.");
+    } else {
+      failureClass = rawClass;
+    }
+  }
+
+  if (disposition === "pr_opened") {
+    if (raw.prNumber !== undefined) {
+      if (typeof raw.prNumber !== "number" || !Number.isSafeInteger(raw.prNumber) || raw.prNumber < 1) {
+        errors.push("pr_opened.prNumber must be a positive integer when provided.");
+      } else {
+        prNumber = raw.prNumber;
+      }
+    }
+    if (raw.prUrl !== undefined) {
+      if (typeof raw.prUrl !== "string" || raw.prUrl.trim().length === 0 || raw.prUrl.length > 1024) {
+        errors.push("pr_opened.prUrl must be a non-empty string when provided.");
+      } else {
+        prUrl = raw.prUrl.trim();
+      }
+    }
+    if (raw.branch !== undefined) {
+      if (!isNonEmptyString(raw.branch) || raw.branch.length > 256) {
+        errors.push("pr_opened.branch must be a non-empty string when provided.");
+      } else {
+        branch = raw.branch.trim();
+      }
+    }
+    if (raw.headSha !== undefined) {
+      if (typeof raw.headSha !== "string" || !HEX_SHA_RE.test(raw.headSha.trim())) {
+        errors.push("pr_opened.headSha must be a 7-40 hex character commit SHA when provided.");
+      } else {
+        headSha = raw.headSha.trim().toLowerCase();
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const value: FactoryDeliveryLoopRunDisposition = {
+    disposition,
+    summary,
+    ...(evidence !== undefined ? { evidence } : {}),
+    ...(duplicateOf !== undefined ? { duplicateOf } : {}),
+    ...(question !== undefined ? { question } : {}),
+    ...(resumeCondition !== undefined ? { resumeCondition } : {}),
+    ...(subtasks !== undefined ? { subtasks } : {}),
+    ...(failureClass !== undefined ? { failureClass } : {}),
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(prUrl !== undefined ? { prUrl } : {}),
+    ...(branch !== undefined ? { branch } : {}),
+    ...(headSha !== undefined ? { headSha } : {}),
+    ...(isNonEmptyString(raw.taskClassificationId) ? { taskClassificationId: raw.taskClassificationId.trim().slice(0, 512) } : {}),
+    ...(typeof raw.recordedAt === "number" && Number.isFinite(raw.recordedAt) ? { recordedAt: raw.recordedAt } : {}),
+    ...(typeof raw.issueUpdatedAtWhenRecorded === "number" && Number.isFinite(raw.issueUpdatedAtWhenRecorded)
+      ? { issueUpdatedAtWhenRecorded: raw.issueUpdatedAtWhenRecorded }
+      : {}),
+    ...(isNonEmptyString(raw.issueContentFingerprint)
+      ? { issueContentFingerprint: raw.issueContentFingerprint.trim().slice(0, 64) }
+      : {}),
+  };
+  return { ok: true, value };
 }

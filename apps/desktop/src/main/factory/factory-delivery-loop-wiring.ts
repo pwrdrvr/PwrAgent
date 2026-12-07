@@ -11,12 +11,15 @@ import type {
   AppServerReadThreadResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  FactoryDeliveryLoopBlockingIssueRef,
   FactoryDeliveryLoopConfig,
   FactoryDeliveryLoopIssueInput,
   FactoryDeliveryLoopPlannedAction,
   FactoryDeliveryLoopPullRequest,
   FactoryDeliveryLoopState,
+  FactoryDeliveryLoopSubtaskProposal,
 } from "@pwragent/shared/factory-delivery-loop";
+import type { DeliveryLoopIntakeTriageResult } from "./factory-autopilot-intake";
 import {
   mergeHydratedDeliveryLoopIssues,
   type FactoryDeliveryLoopGithubClient,
@@ -153,6 +156,15 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
   return items;
 }
 
+const BUILDER_DISPOSITION_FOOTER = [
+  "",
+  "Conclude your final message with a fenced JSON disposition block:",
+  '```json',
+  '{"disposition": "pr_opened" | "no_change_needed" | "duplicate" | "blocked_needs_input" | "deferred" | "split_into_subtasks" | "escalated", "summary": "concise outcome"}',
+  '```',
+  "Include required fields when not opening a PR: `evidence` for `no_change_needed`; `duplicateOf` for `duplicate`; `question` for `blocked_needs_input`; `resumeCondition` for `deferred`; `subtasks` (`[{\"title\": \"...\"}]`) for `split_into_subtasks`; `failureClass` (`\"infra\"` | `\"functional\"`) for `escalated`.",
+].join("\n");
+
 export function buildDeliveryLoopDispatchPrompt(input: {
   action: FactoryDeliveryLoopPlannedAction;
   issue: FactoryDeliveryLoopIssueInput;
@@ -161,8 +173,14 @@ export function buildDeliveryLoopDispatchPrompt(input: {
   const continuationNote = action.reuseOwningThreadId
     ? "\nContinue in this existing thread and worktree without creating a new worktree."
     : "";
+  const operatorReplyBlock = issue.operatorReplyText?.trim()
+    ? `\nOperator reply:\n${issue.operatorReplyText.trim()}`
+    : "";
+  const dispositionNote = isWorktreeBackedDeliveryLoopAction(action.action)
+    ? BUILDER_DISPOSITION_FOOTER
+    : "";
   if (action.sanitizedPromptBrief) {
-    return `${action.sanitizedPromptBrief}${continuationNote}`;
+    return `${action.sanitizedPromptBrief}${continuationNote}${operatorReplyBlock}${dispositionNote}`;
   }
 
   const itemNoun = issue.source === "local_todo"
@@ -191,9 +209,11 @@ export function buildDeliveryLoopDispatchPrompt(input: {
       ].join("").trim();
     case "dispatch_implement":
       return [
-        `Implement ${itemNoun} ${issueHeader}.${branchBlock}${continuationNote}`,
+        `Implement ${itemNoun} ${issueHeader}.${branchBlock}${continuationNote}${operatorReplyBlock}`,
         "Work in your isolated worktree, verify changes with the smallest targeted tests and lint/typecheck, and open or update a pull request whose head branch includes the issue key.",
+        "If no code change is needed, the issue is a duplicate, blocked on missing operator input, should be deferred, needs splitting into subtasks, or must escalate, report that structured disposition instead of opening a PR.",
         descriptionBlock,
+        BUILDER_DISPOSITION_FOOTER,
       ].join("\n").trim();
     case "dispatch_review":
       return [
@@ -203,9 +223,10 @@ export function buildDeliveryLoopDispatchPrompt(input: {
       ].join("\n").trim();
     default:
       return [
-        `Delivery loop action (${action.label}) for ${itemNoun} ${issueHeader}.${prBlock}${continuationNote}`,
+        `Delivery loop action (${action.label}) for ${itemNoun} ${issueHeader}.${prBlock}${continuationNote}${operatorReplyBlock}`,
         `Reason: ${action.reason}`,
         descriptionBlock,
+        dispositionNote,
       ].join("\n").trim();
   }
 }
@@ -223,11 +244,53 @@ export function buildDeliveryLoopEscalationComment(input: {
   ].join("\n");
 }
 
+/**
+ * Strictly O(L) linear-time fenced code block extractor (avoids regex
+ * backtracking on large transcripts containing many unclosed backtick fences).
+ */
+export function extractFencedCodeBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const open = text.indexOf("```", cursor);
+    if (open === -1) break;
+    const afterOpen = open + 3;
+    let bodyStart = afterOpen;
+    // Skip optional language tag on the opening fence line (e.g. "json\n").
+    while (bodyStart < text.length) {
+      const ch = text.charCodeAt(bodyStart);
+      if (ch === 10 || ch === 13) {
+        bodyStart += 1;
+        if (ch === 13 && text.charCodeAt(bodyStart) === 10) bodyStart += 1;
+        break;
+      }
+      if (bodyStart - afterOpen > 32) {
+        bodyStart = afterOpen;
+        break;
+      }
+      // If an inline single-line ```json {"a":1}``` fence has `{` before newline,
+      // start body right after optional "json" token + whitespace.
+      if (ch === 123 || ch === 91) {
+        break;
+      }
+      bodyStart += 1;
+    }
+    const close = text.indexOf("```", bodyStart);
+    if (close === -1) break;
+    const candidate = text.slice(bodyStart, close).trim();
+    if (candidate.length > 0) {
+      blocks.push(candidate);
+    }
+    cursor = close + 3;
+  }
+  return blocks;
+}
+
 export function parseAssistantReviewerVerdict(text: string | undefined): Record<string, unknown> | undefined {
   if (!text) return undefined;
-  const fencedMatches = Array.from(text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi));
-  for (let i = fencedMatches.length - 1; i >= 0; i -= 1) {
-    const candidate = fencedMatches[i]?.[1]?.trim();
+  const fencedBlocks = extractFencedCodeBlocks(text);
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const candidate = fencedBlocks[i];
     if (!candidate) continue;
     try {
       const parsed = JSON.parse(candidate) as unknown;
@@ -239,6 +302,42 @@ export function parseAssistantReviewerVerdict(text: string | undefined): Record<
       }
     } catch {
       // Ignore non-JSON code blocks.
+    }
+  }
+  return undefined;
+}
+
+export function parseAssistantRunDisposition(text: string | undefined): Record<string, unknown> | undefined {
+  if (!text) return undefined;
+  const fencedBlocks = extractFencedCodeBlocks(text);
+  for (let i = fencedBlocks.length - 1; i >= 0; i -= 1) {
+    const candidate = fencedBlocks[i];
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.disposition === "string") {
+          return rec;
+        }
+      }
+    } catch {
+      // Ignore non-JSON code blocks.
+    }
+  }
+
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.disposition === "string") {
+          return rec;
+        }
+      }
+    } catch {
+      // Ignore malformed plain-text JSON.
     }
   }
   return undefined;
@@ -399,6 +498,9 @@ export async function dispatchOrReuseDeliveryLoopThread(
 export function observeThreadAsDeliveryLoopTaskStatus(
   taskId: string,
   response: AppServerReadThreadResponse,
+  options?: {
+    previousAssistantMessageId?: string;
+  },
 ): ObservedDeliveryLoopTaskStatus {
   const status = response.threadStatus ?? response.replay.threadStatus ?? "unknown";
   if (status === "active" || response.pendingRequest) {
@@ -407,19 +509,21 @@ export function observeThreadAsDeliveryLoopTaskStatus(
 
   // On reused owning threads, replay.lastAssistantMessage still holds the prior
   // turn's reply until the current turn produces a new assistant message. Check
-  // the transcript tail so a failed/empty follow-up turn is never misclassified
-  // as a successful completion using a previous turn's output.
+  // the transcript tail (and previousAssistantMessageId when known) so a failed
+  // or stale follow-up turn is never misclassified using a prior turn's output.
   let latestAssistantForCurrentTurn: string | undefined;
+  let assistantMessageId: string | undefined;
   const messages = response.replay.messages;
   if (messages.length > 0) {
     const tailMessage = messages[messages.length - 1]!;
     if (tailMessage.role === "assistant") {
+      assistantMessageId = tailMessage.id;
       latestAssistantForCurrentTurn = tailMessage.text.trim() || response.replay.lastAssistantMessage?.trim();
     } else {
       latestAssistantForCurrentTurn = undefined;
     }
   } else {
-    let tailMessageEntry: { role: "user" | "assistant"; text: string } | undefined;
+    let tailMessageEntry: { id?: string; role: "user" | "assistant"; text: string } | undefined;
     for (let i = response.replay.entries.length - 1; i >= 0; i -= 1) {
       const entry = response.replay.entries[i];
       if (entry?.type === "message") {
@@ -428,12 +532,31 @@ export function observeThreadAsDeliveryLoopTaskStatus(
       }
     }
     if (tailMessageEntry) {
-      latestAssistantForCurrentTurn = tailMessageEntry.role === "assistant"
-        ? (tailMessageEntry.text.trim() || response.replay.lastAssistantMessage?.trim())
-        : undefined;
+      if (tailMessageEntry.role === "assistant") {
+        assistantMessageId = tailMessageEntry.id;
+        latestAssistantForCurrentTurn = tailMessageEntry.text.trim() || response.replay.lastAssistantMessage?.trim();
+      } else {
+        latestAssistantForCurrentTurn = undefined;
+      }
     } else {
       latestAssistantForCurrentTurn = response.replay.lastAssistantMessage?.trim();
     }
+  }
+
+  if (
+    options?.previousAssistantMessageId
+    && assistantMessageId
+    && assistantMessageId === options.previousAssistantMessageId
+  ) {
+    if (status === "unknown") {
+      return { taskId, status: "running" };
+    }
+    return {
+      taskId,
+      status: "failed",
+      failureReason: "Reused agent thread ended without producing a new assistant response for this turn.",
+      madeProgress: false,
+    };
   }
 
   if (!latestAssistantForCurrentTurn) {
@@ -448,10 +571,132 @@ export function observeThreadAsDeliveryLoopTaskStatus(
     };
   }
   const verdict = parseAssistantReviewerVerdict(latestAssistantForCurrentTurn);
+  const rawDisposition = parseAssistantRunDisposition(latestAssistantForCurrentTurn);
   return {
     taskId,
     status: "completed",
-    output: verdict ?? { summary: latestAssistantForCurrentTurn.slice(0, 1000) },
+    output: verdict ?? rawDisposition ?? { summary: latestAssistantForCurrentTurn.slice(0, 1000) },
+    ...(rawDisposition ? { rawDisposition } : {}),
+    ...(assistantMessageId ? { assistantMessageId } : {}),
+  };
+}
+
+export function observeOperatorReplyOnThread(
+  response: AppServerReadThreadResponse,
+  sinceMs: number,
+  options?: { blockedAssistantMessageId?: string },
+): { at: number; text?: string; latestAssistantMessageId?: string } | undefined {
+  const allMessages = response.replay.messages.length > 0
+    ? response.replay.messages
+    : response.replay.entries.filter((entry) => entry.type === "message");
+
+  if (allMessages.length === 0) return undefined;
+
+  let blockedIdx = -1;
+  const blockedId = options?.blockedAssistantMessageId?.trim();
+  if (blockedId) {
+    for (let i = allMessages.length - 1; i >= 0; i -= 1) {
+      const msg = allMessages[i];
+      if (msg?.role === "assistant" && msg.id === blockedId) {
+        blockedIdx = i;
+        break;
+      }
+    }
+  }
+
+  let latestAssistantMessageId: string | undefined;
+  for (let i = allMessages.length - 1; i > blockedIdx; i -= 1) {
+    const msg = allMessages[i];
+    if (!msg) continue;
+    if (msg.role === "assistant") {
+      if (!latestAssistantMessageId && typeof msg.id === "string" && msg.id.length > 0) {
+        latestAssistantMessageId = msg.id;
+      }
+      continue;
+    }
+    if (msg.role !== "user") continue;
+    // Ignore automation-dispatched prompts; only human desktop/messaging replies unblock input_required.
+    if (msg.origin && msg.origin.kind !== "messaging") continue;
+
+    const hasFiniteTimestamp = typeof msg.createdAt === "number" && Number.isFinite(msg.createdAt);
+    if (hasFiniteTimestamp) {
+      if (msg.createdAt! <= sinceMs) continue;
+      const text = msg.text.trim();
+      return {
+        at: msg.createdAt!,
+        ...(text.length > 0 ? { text: text.slice(0, 2000) } : {}),
+        ...(latestAssistantMessageId ? { latestAssistantMessageId } : {}),
+      };
+    }
+
+    // Without a message timestamp, only treat a user message as a post-block reply
+    // when we positively verified it appeared strictly after the blocked assistant turn.
+    if (blockedIdx !== -1) {
+      const replyAt = typeof response.fetchedAt === "number" && Number.isFinite(response.fetchedAt) && response.fetchedAt > sinceMs
+        ? response.fetchedAt
+        : sinceMs + 1;
+      const text = msg.text.trim();
+      return {
+        at: replyAt,
+        ...(text.length > 0 ? { text: text.slice(0, 2000) } : {}),
+        ...(latestAssistantMessageId ? { latestAssistantMessageId } : {}),
+      };
+    }
+  }
+
+  return undefined;
+}
+
+const DEFAULT_OPERATOR_REPLY_CACHE_LIMIT = 500;
+
+/**
+ * Wraps `observeOperatorReplyOnThread` with a bounded per-thread cache of the
+ * last `summary.updatedAt` that produced no human reply, avoiding repeated full
+ * transcript replays on idle `input_required` threads when non-human activity
+ * bumped `summary.updatedAt` past `sinceMs`.
+ */
+export function createCachedOperatorReplyChecker(deps: {
+  getCachedThreadSummary: (ref: { backend: AppServerBackendKind; threadId: string }) => { updatedAt?: number } | undefined;
+  readThread: (ref: { backend: AppServerBackendKind; threadId: string }) => Promise<AppServerReadThreadResponse>;
+  maxEntries?: number;
+}): NonNullable<FactoryDeliveryLoopOwnerWiringDeps["checkOperatorReply"]> {
+  const maxEntries = Math.max(16, deps.maxEntries ?? DEFAULT_OPERATOR_REPLY_CACHE_LIMIT);
+  const lastNoReplyUpdatedAt = new Map<string, number>();
+
+  return async ({ threadId: taskRef, sinceMs, blockedAssistantMessageId }) => {
+    const ref = parseThreadUrl(taskRef);
+    const backend: AppServerBackendKind = ref?.backend ?? "codex";
+    const threadId = ref?.threadId ?? taskRef;
+    const cacheKey = `${backend}:${threadId}`;
+    const summary = deps.getCachedThreadSummary({ backend, threadId });
+    const summaryUpdatedAt = summary && typeof summary.updatedAt === "number" && Number.isFinite(summary.updatedAt)
+      ? summary.updatedAt
+      : undefined;
+    const cachedCheckedAt = lastNoReplyUpdatedAt.get(cacheKey);
+    const effectiveFloor = Math.max(sinceMs, cachedCheckedAt ?? 0);
+    if (summaryUpdatedAt !== undefined && summaryUpdatedAt <= effectiveFloor) {
+      return undefined;
+    }
+
+    const response = await deps.readThread({ backend, threadId });
+    const reply = observeOperatorReplyOnThread(
+      response,
+      sinceMs,
+      blockedAssistantMessageId ? { blockedAssistantMessageId } : undefined,
+    );
+    if (reply) {
+      lastNoReplyUpdatedAt.delete(cacheKey);
+      return reply;
+    }
+
+    if (summaryUpdatedAt !== undefined) {
+      if (lastNoReplyUpdatedAt.size >= maxEntries && !lastNoReplyUpdatedAt.has(cacheKey)) {
+        const oldestKey = lastNoReplyUpdatedAt.keys().next().value;
+        if (oldestKey !== undefined) lastNoReplyUpdatedAt.delete(oldestKey);
+      }
+      lastNoReplyUpdatedAt.set(cacheKey, summaryUpdatedAt);
+    }
+    return undefined;
   };
 }
 
@@ -509,7 +754,46 @@ export interface FactoryDeliveryLoopOwnerWiringDeps {
     sourceTodoId?: string;
     reason: string;
   }) => Promise<void>;
-  readTaskStatus?: (taskId: string) => Promise<ObservedDeliveryLoopTaskStatus | undefined>;
+  onLocalIssueComment?: (input: {
+    projectKey: string;
+    issueId: string;
+    issueKey: string;
+    source: "local_todo" | "local_brief";
+    sourceTodoId?: string;
+    body: string;
+  }) => Promise<void>;
+  onLocalIssueLabel?: (input: {
+    projectKey: string;
+    issueId: string;
+    issueKey: string;
+    source: "local_todo" | "local_brief";
+    sourceTodoId?: string;
+    label?: string;
+    duplicateOf?: string;
+  }) => Promise<void>;
+  /** Jev / System One intake triager invoked before spinning up a builder worktree. */
+  triageIssue?: (input: {
+    projectKey: string;
+    issue: FactoryDeliveryLoopIssueInput;
+    existingIssues: readonly FactoryDeliveryLoopIssueInput[];
+    specNeededThreshold?: number;
+  }) => Promise<DeliveryLoopIntakeTriageResult>;
+  /** Optional hook to materialize proposed subtasks into child work items / DAG blockers. */
+  createSubtasks?: (input: {
+    projectKey: string;
+    parentIssue: FactoryDeliveryLoopIssueInput;
+    subtasks: readonly FactoryDeliveryLoopSubtaskProposal[];
+  }) => Promise<FactoryDeliveryLoopBlockingIssueRef[]>;
+  /** Lightweight check for an operator reply on an `input_required` owning thread. */
+  checkOperatorReply?: (input: {
+    threadId: string;
+    sinceMs: number;
+    blockedAssistantMessageId?: string;
+  }) => Promise<{ at: number; text?: string; latestAssistantMessageId?: string } | undefined>;
+  readTaskStatus?: (
+    taskId: string,
+    options?: { previousAssistantMessageId?: string },
+  ) => Promise<ObservedDeliveryLoopTaskStatus | undefined>;
   now?: () => number;
 }
 
@@ -648,7 +932,11 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
           throw abortError;
         }
         try {
-          const observed = await deps.readTaskStatus(liveTask.taskId);
+          const observed = await deps.readTaskStatus(liveTask.taskId, {
+            ...(liveTask.previousAssistantMessageId
+              ? { previousAssistantMessageId: liveTask.previousAssistantMessageId }
+              : {}),
+          });
           if (observed) taskStatuses.set(liveTask.taskId, observed);
         } catch (error) {
           if (input.signal.aborted) throw error;
@@ -669,12 +957,48 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       }
     }
 
+    const operatorReplies = new Map<string, { at: number; text?: string; latestAssistantMessageId?: string }>();
+    if (deps.checkOperatorReply) {
+      for (const persisted of input.persistedIssues) {
+        if (persisted.state !== "input_required" || !persisted.owningThreadId) continue;
+        const isPersistedLocal = persisted.source === "local_todo" || persisted.source === "local_brief";
+        if (!activeIds.has(persisted.id) && !isPersistedLocal) continue;
+        if (input.signal.aborted) {
+          const abortError = new Error("Factory delivery loop sync aborted.");
+          abortError.name = "AbortError";
+          throw abortError;
+        }
+        const sinceMs = Math.max(
+          persisted.lastDisposition?.recordedAt ?? 0,
+          persisted.operatorReplyAt ?? 0,
+        );
+        try {
+          const reply = await deps.checkOperatorReply({
+            threadId: persisted.owningThreadId,
+            sinceMs,
+            ...(persisted.lastCompletedTask?.assistantMessageId
+              ? { blockedAssistantMessageId: persisted.lastCompletedTask.assistantMessageId }
+              : {}),
+          });
+          if (reply && reply.at > sinceMs) {
+            operatorReplies.set(persisted.id, reply);
+          }
+        } catch (error) {
+          if (input.signal.aborted) throw error;
+          if (!isMissingOrArchivedThreadError(error)) {
+            warnings.push(`Operator reply check failed for ${persisted.owningThreadId}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+    }
+
     const issues = mergeHydratedDeliveryLoopIssues({
       linearIssues,
       localWorkItems,
       pullRequests,
       persistedIssues: input.persistedIssues,
       taskStatuses,
+      ...(operatorReplies.size > 0 ? { operatorReplies } : {}),
       ...(teamStatuses ? { teamStatuses } : {}),
       now: now(),
     });
@@ -800,6 +1124,68 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
         signal: controller.signal,
       });
     },
+    postIssueComment: async ({ projectKey, issueId, issueKey, source, sourceTodoId, body }) => {
+      if (source === "local_todo" || source === "local_brief") {
+        await deps.onLocalIssueComment?.({
+          projectKey,
+          issueId,
+          issueKey,
+          source,
+          ...(sourceTodoId ? { sourceTodoId } : {}),
+          body,
+        });
+        return;
+      }
+      if (!deps.linearClient) return;
+      const controller = new AbortController();
+      await deps.linearClient.postIssueComment({
+        issueId,
+        issueKey,
+        body,
+        signal: controller.signal,
+      });
+    },
+    applyIssueLabel: async ({ projectKey, issueId, issueKey, source, sourceTodoId, label, duplicateOf }) => {
+      if (!label && !duplicateOf) return;
+      if (source === "local_todo" || source === "local_brief") {
+        await deps.onLocalIssueLabel?.({
+          projectKey,
+          issueId,
+          issueKey,
+          source,
+          ...(sourceTodoId ? { sourceTodoId } : {}),
+          ...(label ? { label } : {}),
+          ...(duplicateOf ? { duplicateOf } : {}),
+        });
+        return;
+      }
+      if (!deps.linearClient?.applyIssueLabel) return;
+      const controller = new AbortController();
+      await deps.linearClient.applyIssueLabel({
+        issueId,
+        issueKey,
+        ...(label ? { label } : {}),
+        ...(duplicateOf ? { duplicateOf } : {}),
+        signal: controller.signal,
+      });
+    },
+    ...(deps.triageIssue ? {
+      triageIssue: async ({ projectKey, issue, existingIssues, specNeededThreshold }) =>
+        await deps.triageIssue!({
+          projectKey,
+          issue,
+          existingIssues,
+          specNeededThreshold,
+        }),
+    } : {}),
+    ...(deps.createSubtasks ? {
+      createSubtasks: async ({ projectKey, parentIssue, subtasks }) =>
+        await deps.createSubtasks!({
+          projectKey,
+          parentIssue,
+          subtasks,
+        }),
+    } : {}),
     dispatchTask: async ({ projectKey, action, issue }) => {
       const projectDir = projectDirFromKey(projectKey);
       if (!projectDir) {

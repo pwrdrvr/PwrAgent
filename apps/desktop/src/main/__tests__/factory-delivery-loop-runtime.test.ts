@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FactoryDeliveryLoopStore } from "@pwragent/owner-core/factory-delivery-loop";
 import {
+  computeDeliveryLoopContentFingerprint,
   createEmptyDeliveryLoopAttempts,
   type FactoryDeliveryLoopConfig,
   type FactoryDeliveryLoopIssueInput,
@@ -807,5 +808,471 @@ describe("factory-delivery-loop-runtime", () => {
       .filter((i) => i.source === "local_brief")
       .map((i) => i.key);
     expect(new Set(localKeys).size).toBe(2);
+  });
+
+  it("handles split_into_subtasks creation + parent resume, deferred worktree preservation, and record_operator_reply unblocking", async () => {
+    const store = createMemoryStore();
+    const projectKey = "directory:/example/dispositions-runtime";
+    let clock = 1_790_100_000_000;
+    const createdSubtasksLog: string[] = [];
+    const cleanedWorktrees: string[] = [];
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      ports: {
+        dispatchTask: async ({ issue }) => ({ taskId: `wt-${issue.id}`, owningThreadId: `wt-${issue.id}` }),
+        transitionIssueState: async () => undefined,
+        cleanupWorktree: async ({ threadId }) => { cleanedWorktrees.push(threadId); },
+        postIssueComment: async () => undefined,
+        createSubtasks: async ({ subtasks }) => subtasks.map((sub, idx) => {
+          const id = `child-sub-${idx + 1}`;
+          createdSubtasksLog.push(sub.title);
+          return { id, key: `SUB-${idx + 1}`, state: "todo" as const };
+        }),
+      },
+      now: () => ++clock,
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+    await runtime.command({ action: "set_intake_triage", projectKey, enabled: true, specNeededThreshold: 0.65 });
+    const cfgSnap = await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    expect(cfgSnap.config.intakeTriageEnabled).toBe(true);
+    expect(cfgSnap.config.specNeededThreshold).toBe(0.65);
+
+    // 1. Seed parent in_progress with split_into_subtasks, plus deferred and input_required items.
+    store.saveIssuesBatch(projectKey, [
+      {
+        id: "parent-1",
+        key: "AST-601",
+        title: "Large refactor",
+        source: "local_brief",
+        state: "in_progress",
+        labels: [],
+        updatedAt: clock,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        owningThreadId: "wt-parent-1",
+        owningWorktreePath: "/tmp/wt/parent-1",
+        attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+        lastCompletedTask: {
+          taskId: "wt-parent-1",
+          runId: "wt-parent-1@1#1",
+          role: "builder",
+          category: "implement",
+          startedAt: clock - 30_000,
+          lastUpdatedAt: clock - 1_000,
+          status: "completed",
+          output: {
+            disposition: "split_into_subtasks",
+            summary: "Split into two focused PRs",
+            subtasks: [{ title: "Extract parser" }, { title: "Wire runtime" }],
+          },
+        },
+      },
+      {
+        id: "def-1",
+        key: "AST-602",
+        title: "Deferred task",
+        source: "local_brief",
+        state: "in_progress",
+        labels: [],
+        updatedAt: clock,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        owningThreadId: "wt-def-1",
+        owningWorktreePath: "/tmp/wt/def-1",
+        attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+        lastCompletedTask: {
+          taskId: "wt-def-1",
+          runId: "wt-def-1@1#1",
+          role: "builder",
+          category: "implement",
+          startedAt: clock - 30_000,
+          lastUpdatedAt: clock - 1_000,
+          status: "completed",
+          output: {
+            disposition: "deferred",
+            summary: "Blocked on upstream v3",
+            resumeCondition: "After upstream v3 ships",
+          },
+        },
+      },
+      {
+        id: "inp-1",
+        key: "AST-603",
+        title: "Blocked task",
+        source: "local_brief",
+        state: "in_progress",
+        labels: [],
+        updatedAt: clock,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        owningThreadId: "wt-inp-1",
+        attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+        lastCompletedTask: {
+          taskId: "wt-inp-1",
+          runId: "wt-inp-1@1#1",
+          role: "builder",
+          category: "implement",
+          startedAt: clock - 30_000,
+          lastUpdatedAt: clock - 1_000,
+          status: "completed",
+          output: {
+            disposition: "blocked_needs_input",
+            summary: "Need choice",
+            question: "Keep backwards compat?",
+          },
+        },
+      },
+    ]);
+
+    // Tick 1: All three settle cleanly with zero worktree cleanup and zero retries.
+    const t1 = await runtime.evaluateTick({ projectKey });
+    expect(createdSubtasksLog).toEqual(["Extract parser", "Wire runtime"]);
+    expect(cleanedWorktrees).toEqual([]);
+    const p1 = t1.snapshot.issues.find((i) => i.id === "parent-1")!;
+    expect(p1.state).toBe("waiting_on_subtasks");
+    expect(p1.blockedBy.map((b) => b.id)).toEqual(["child-sub-1", "child-sub-2"]);
+    expect(p1.lastDisposition?.subtasks?.map((s) => s.createdIssueId)).toEqual(["child-sub-1", "child-sub-2"]);
+
+    const d1 = t1.snapshot.issues.find((i) => i.id === "def-1")!;
+    expect(d1.state).toBe("deferred");
+    expect(d1.owningThreadId).toBe("wt-def-1");
+    expect(d1.owningWorktreePath).toBe("/tmp/wt/def-1");
+
+    const i1 = t1.snapshot.issues.find((i) => i.id === "inp-1")!;
+    expect(i1.state).toBe("input_required");
+
+    // Seed child subtasks as done -> parent auto-resumes to todo!
+    store.saveIssuesBatch(projectKey, [
+      {
+        id: "child-sub-1",
+        key: "SUB-1",
+        title: "Extract parser",
+        source: "local_brief",
+        state: "done",
+        labels: [],
+        updatedAt: clock,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+      {
+        id: "child-sub-2",
+        key: "SUB-2",
+        title: "Wire runtime",
+        source: "local_brief",
+        state: "done",
+        labels: [],
+        updatedAt: clock,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+    ]);
+    // Record operator reply on inp-1 -> unblocks input_required to todo!
+    await runtime.command({
+      action: "record_operator_reply",
+      projectKey,
+      issueId: "inp-1",
+      replyText: "Yes, preserve backwards compatibility.",
+    });
+
+    const t2 = await runtime.evaluateTick({ projectKey });
+    expect(t2.snapshot.issues.find((i) => i.id === "parent-1")?.state).toBe("todo");
+    expect(t2.snapshot.issues.find((i) => i.id === "inp-1")?.state).toBe("todo");
+    expect(t2.snapshot.issues.find((i) => i.id === "def-1")?.state).toBe("deferred");
+  });
+
+  it("persists crash-safe partial progress on downstream port errors after createSubtasks, dispatch_triage, and cleanupWorktree", async () => {
+    let clock = 1_790_070_000_000;
+    const projectKey = "directory:/example/partial-err";
+    const store = createMemoryStore();
+
+    let createSubtasksCalls = 0;
+    const triageCallsByKey = new Map<string, number>();
+    const labelCallsByKey = new Map<string, number>();
+    let cleanupCalls = 0;
+    let failNextComment = true;
+    const failNextTransitionKeys = new Set<string>(["PWR-CLEAN", "PWR-TRIAGE-TRANS"]);
+    const transitionLog: Array<{ issueKey: string; nextState: string }> = [];
+    const dispatchCalls: string[] = [];
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      now: () => clock,
+      ports: {
+        createSubtasks: async ({ subtasks }) => {
+          createSubtasksCalls += 1;
+          return subtasks.map((s, idx) => ({
+            id: `sub-created-${createSubtasksCalls}-${idx + 1}`,
+            key: `SUB-${idx + 1}`,
+            state: "todo",
+            title: s.title,
+          }));
+        },
+        triageIssue: async ({ issue }) => {
+          triageCallsByKey.set(issue.key, (triageCallsByKey.get(issue.key) ?? 0) + 1);
+          return {
+            decision: {
+              outcome: "spec_needed",
+              label: "spec-needed",
+              targetDeliveryState: "input_required",
+              dispatchBuilder: false,
+              reason: "Missing acceptance criteria.",
+              triage: {
+                route: "unclear",
+                rawRoute: "unclear",
+                kind: "feature",
+                sensitive: "none",
+                specNeeded: 0.9,
+                duplicateOf: "none",
+                candidates: [],
+                overriddenBySensitive: false,
+                source: "jev",
+                probabilities: {},
+                triagedAt: clock,
+              },
+            },
+            record: {
+              outcome: "spec_needed",
+              route: "unclear",
+              kind: "feature",
+              sensitive: "none",
+              specNeeded: 0.9,
+              overriddenBySensitive: false,
+              source: "jev",
+              reason: "Missing acceptance criteria.",
+              triagedAt: clock,
+              contentFingerprint: computeDeliveryLoopContentFingerprint(issue.title, issue.description),
+            },
+          };
+        },
+        applyIssueLabel: async ({ issueKey }) => {
+          labelCallsByKey.set(issueKey, (labelCallsByKey.get(issueKey) ?? 0) + 1);
+        },
+        transitionIssueState: async ({ issueKey, nextState }) => {
+          if (failNextTransitionKeys.has(issueKey)) {
+            failNextTransitionKeys.delete(issueKey);
+            throw new Error(`Transient Linear transition failure for ${issueKey}`);
+          }
+          transitionLog.push({ issueKey, nextState });
+        },
+        postIssueComment: async () => {
+          if (failNextComment) {
+            throw new Error("Transient Linear comment failure");
+          }
+        },
+        cleanupWorktree: async () => {
+          cleanupCalls += 1;
+        },
+        dispatchTask: async ({ issue }) => {
+          dispatchCalls.push(issue.key);
+          return { taskId: `wt-${issue.id}` };
+        },
+      },
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_intake_triage", projectKey, enabled: true });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    store.saveIssuesBatch(projectKey, [
+      {
+        id: "iss-split",
+        key: "PWR-SPLIT",
+        title: "Split work item",
+        state: "in_progress",
+        labels: [],
+        updatedAt: clock - 10_000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        owningThreadId: "wt-split",
+        attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+        lastCompletedTask: {
+          taskId: "wt-split",
+          runId: `wt-split@${clock - 20_000}#1`,
+          role: "builder",
+          category: "implement",
+          startedAt: clock - 20_000,
+          lastUpdatedAt: clock - 1_000,
+          status: "completed",
+          output: {
+            disposition: "split_into_subtasks",
+            summary: "Break into two tasks",
+            subtasks: [{ title: "Part A" }, { title: "Part B" }],
+          },
+        },
+      },
+      {
+        id: "iss-triage",
+        key: "PWR-TRIAGE",
+        title: "Vague request",
+        description: "Fix stuff",
+        state: "todo",
+        labels: [],
+        updatedAt: clock - 10_000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+      {
+        id: "iss-triage-trans",
+        key: "PWR-TRIAGE-TRANS",
+        title: "Another vague request",
+        description: "More unclear stuff",
+        state: "todo",
+        labels: [],
+        updatedAt: clock - 10_000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        attempts: createEmptyDeliveryLoopAttempts(),
+      },
+      {
+        id: "iss-clean",
+        key: "PWR-CLEAN",
+        title: "Already fixed bug",
+        state: "in_progress",
+        labels: [],
+        updatedAt: clock - 10_000,
+        blockedBy: [],
+        preflightStatus: "skipped",
+        owningThreadId: "wt-clean",
+        attempts: { ...createEmptyDeliveryLoopAttempts(), implement: 1, total: 1 },
+        lastCompletedTask: {
+          taskId: "wt-clean",
+          runId: `wt-clean@${clock - 20_000}#1`,
+          role: "builder",
+          category: "implement",
+          startedAt: clock - 20_000,
+          lastUpdatedAt: clock - 1_000,
+          status: "completed",
+          output: {
+            disposition: "no_change_needed",
+            summary: "Already fixed",
+            evidence: "Verified on main",
+          },
+        },
+      },
+    ]);
+
+    // Tick 1: postIssueComment fails for PWR-SPLIT & PWR-TRIAGE; transitionIssueState fails for PWR-TRIAGE-TRANS & PWR-CLEAN.
+    await expect(runtime.evaluateTick({ projectKey })).rejects.toThrow("Transient Linear");
+
+    const afterTick1 = store.listIssues(projectKey);
+    const split1 = afterTick1.find((i) => i.id === "iss-split")!;
+    expect(split1.state).toBe("waiting_on_subtasks");
+    expect(split1.blockedBy.map((b) => b.id)).toEqual(["sub-created-1-1", "sub-created-1-2"]);
+    expect(split1.lastDisposition?.subtasks?.map((s) => s.createdIssueId)).toEqual(["sub-created-1-1", "sub-created-1-2"]);
+    expect(split1.attempts.lastClassifiedTaskId).toBeDefined();
+
+    const triage1 = afterTick1.find((i) => i.id === "iss-triage")!;
+    expect(triage1.state).toBe("input_required");
+    expect(triage1.intakeTriage?.labelApplied).toBe("spec-needed");
+    expect(triage1.lastDisposition?.issueContentFingerprint).toBe(
+      computeDeliveryLoopContentFingerprint("Vague request", "Fix stuff"),
+    );
+
+    const triageTrans1 = afterTick1.find((i) => i.id === "iss-triage-trans")!;
+    expect(triageTrans1.state).toBe("todo");
+    expect(triageTrans1.intakeTriage?.outcome).toBe("spec_needed");
+    expect(triageTrans1.intakeTriage?.labelApplied).toBe("spec-needed");
+
+    const clean1 = afterTick1.find((i) => i.id === "iss-clean")!;
+    expect(clean1.state).toBe("in_progress");
+    expect(clean1.worktreeCleanedUpAt).toBeDefined();
+    expect(clean1.owningThreadId).toBeUndefined();
+
+    // Tick 2: ports recover -> zero duplicate createSubtasks, zero duplicate triage/labels,
+    // zero duplicate cleanupWorktree, PWR-TRIAGE-TRANS finishes transition to input_required,
+    // and PWR-CLEAN completes transition to done without re-dispatch!
+    clock += 60_000;
+    failNextComment = false;
+    const t2 = await runtime.evaluateTick({ projectKey });
+    expect(createSubtasksCalls).toBe(1);
+    expect(triageCallsByKey.get("PWR-TRIAGE")).toBe(1);
+    expect(triageCallsByKey.get("PWR-TRIAGE-TRANS")).toBe(1);
+    expect(labelCallsByKey.get("PWR-TRIAGE")).toBe(1);
+    expect(labelCallsByKey.get("PWR-TRIAGE-TRANS")).toBe(1);
+    expect(cleanupCalls).toBe(1);
+    expect(dispatchCalls).toEqual([]);
+    expect(t2.snapshot.issues.find((i) => i.id === "iss-triage-trans")?.state).toBe("input_required");
+    expect(t2.snapshot.issues.find((i) => i.id === "iss-clean")?.state).toBe("done");
+    expect(transitionLog.some((entry) => entry.issueKey === "PWR-CLEAN" && entry.nextState === "done")).toBe(true);
+
+    // Edit PWR-TRIAGE description -> persisted issueContentFingerprint auto-resumes to todo!
+    store.saveIssuesBatch(projectKey, [
+      {
+        ...t2.snapshot.issues.find((i) => i.id === "iss-triage")!,
+        description: "Updated specification with clear acceptance criteria.",
+        updatedAt: clock + 1_000,
+      },
+    ]);
+    clock += 60_000;
+    const t3 = await runtime.evaluateTick({ projectKey });
+    expect(t3.snapshot.issues.find((i) => i.id === "iss-triage")?.state).toBe("todo");
+  });
+
+  it("avoids per-issue JSON.stringify overhead on unchanged idle issues during live ticks", async () => {
+    const projectKey = "directory:/example/scale-idle";
+    const now = 1_790_080_000_000;
+    const store = createMemoryStore();
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      now: () => now + 120_000,
+      ports: { dispatchTask: async () => ({}) },
+    });
+
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    const idleIssues: FactoryDeliveryLoopIssueInput[] = Array.from({ length: 200 }, (_, i) => ({
+      id: `idle-${i}`,
+      key: `PWR-${i}`,
+      title: `Idle issue ${i}`,
+      description: "Detailed body",
+      state: i % 3 === 0 ? "input_required" : i % 3 === 1 ? "deferred" : "done",
+      labels: [],
+      updatedAt: now - 10_000,
+      blockedBy: [],
+      preflightStatus: "skipped",
+      attempts: {
+        ...createEmptyDeliveryLoopAttempts(),
+        failureLog: [{
+          at: now - 50_000,
+          taskId: "t-1",
+          category: "implement",
+          classification: "functional",
+          reason: "prior failure",
+          durationMs: 1_000,
+        }],
+      },
+      lastDisposition: {
+        disposition: "blocked_needs_input",
+        summary: "Need decision",
+        question: "A or B?",
+        recordedAt: now - 10_000,
+        issueContentFingerprint: computeDeliveryLoopContentFingerprint(`Idle issue ${i}`, "Detailed body"),
+      },
+    }));
+    store.saveIssuesBatch(projectKey, idleIssues);
+
+    const origStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+    try {
+      await runtime.evaluateTick({ projectKey });
+    } finally {
+      JSON.stringify = origStringify;
+    }
+
+    // Previously called JSON.stringify 12x per idle issue (2,400 calls for 200 issues); now 0!
+    expect(stringifyCalls).toBe(0);
   });
 });
