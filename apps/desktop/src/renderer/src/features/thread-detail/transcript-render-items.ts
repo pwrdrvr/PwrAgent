@@ -275,6 +275,7 @@ function isMergeableToolActivity(
     && !entry.tone
     && !entry.browserUse
     && !entry.id.startsWith("live-diff-")
+    && !entry.id.startsWith("live-file-change-")
     && !entry.id.startsWith("context-compaction-")
     && !entry.id.startsWith("acp-compaction:")
     && !entry.id.startsWith("acp-compact:")

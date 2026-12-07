@@ -104,11 +104,13 @@ import {
   buildTokenUsageActivityEntry,
   formatChangedFileSummary,
   getNotificationItem,
+  isTerminalActivityStatus,
   mergeActivityDetails,
   mergeCoalescedActivityDetails,
   mergeDetailOutputFiles,
   parseFileChangeOutput,
   readRendererSequence,
+  stripActivityActionIndexSuffix,
   summarizeActivityStatus,
   hasTranscriptFileDiff,
   summarizeLiveActivity,
@@ -592,6 +594,61 @@ function preserveReviewMetadata(
   return typeof sequence === "number" ? withRendererSequence(next, sequence) : next;
 }
 
+function mergeReplayActivityOverride(
+  existingEntry: AppServerThreadEntry,
+  optimisticEntry: AppServerThreadEntry,
+): AppServerThreadEntry {
+  if (existingEntry.type !== "activity" || optimisticEntry.type !== "activity") {
+    return preserveReviewMetadata(existingEntry, optimisticEntry);
+  }
+  const isMonitorUsage: boolean = isMonitorUsageActivityEntry(existingEntry);
+  if (
+    existingEntry.tone
+    || optimisticEntry.tone
+    || optimisticEntry.id.startsWith("live-")
+    || optimisticEntry.id.startsWith("context-compaction-")
+    || optimisticEntry.id.startsWith("acp-compaction:")
+    || optimisticEntry.id.startsWith("acp-compact:")
+    || optimisticEntry.id.startsWith("acp-notice:")
+    || optimisticEntry.id.startsWith("notice:")
+    || optimisticEntry.id.startsWith("turn-failed:")
+    || isTokenUsageActivityEntry(existingEntry)
+    || isMonitorUsage
+  ) {
+    return preserveReviewMetadata(existingEntry, optimisticEntry);
+  }
+  const mergedDetails = mergeCoalescedActivityDetails(
+    existingEntry.details,
+    optimisticEntry.details,
+  );
+  const sameDetailShapes =
+    mergedDetails.length === existingEntry.details.length
+    && mergedDetails.every((detail, index) => {
+      const previous = existingEntry.details[index];
+      return (
+        previous !== undefined
+        && detail.id === previous.id
+        && detail.kind === previous.kind
+        && detail.label === previous.label
+      );
+    });
+  const sequence =
+    readRendererSequence(optimisticEntry) ?? readRendererSequence(existingEntry);
+  const createdAt = existingEntry.createdAt ?? optimisticEntry.createdAt;
+  const turn = existingEntry.turn ?? optimisticEntry.turn;
+  const next: AppServerThreadActivityEntry = {
+    ...existingEntry,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(turn ? { turn } : {}),
+    summary: sameDetailShapes
+      ? existingEntry.summary
+      : summarizeLiveActivity(mergedDetails),
+    status: summarizeActivityStatus(mergedDetails),
+    details: mergedDetails,
+  };
+  return typeof sequence === "number" ? withRendererSequence(next, sequence) : next;
+}
+
 function mergeTranscriptEntries(
   responseEntries: AppServerThreadEntry[],
   optimisticEntries: AppServerThreadEntry[]
@@ -748,7 +805,7 @@ function mergeTranscriptEntries(
       ensureIndexMaps();
       const existingIndex = mergedEntryIndexById.get(optimisticId) ?? -1;
       if (existingIndex !== -1) {
-        const replaced = preserveReviewMetadata(
+        const replaced = mergeReplayActivityOverride(
           merged[existingIndex]!,
           optimisticEntry,
         );
@@ -2196,21 +2253,61 @@ const replayActivityExactMatches = new WeakMap<
   WeakMap<AppServerThreadActivityEntry, boolean>
 >();
 
+type ActivityDetailIndex = {
+  detailById: Map<string, AppServerThreadActivityDetail>;
+  inProgressIds: Set<string>;
+  terminalIds: Set<string>;
+};
+
+const activityDetailIndexes = new WeakMap<
+  AppServerThreadActivityEntry,
+  ActivityDetailIndex
+>();
+
+function getActivityDetailIndex(
+  entry: AppServerThreadActivityEntry,
+): ActivityDetailIndex {
+  const cached = activityDetailIndexes.get(entry);
+  if (cached) {
+    return cached;
+  }
+  const detailById = new Map<string, AppServerThreadActivityDetail>();
+  const inProgressIds = new Set<string>();
+  const terminalIds = new Set<string>();
+  for (const detail of entry.details) {
+    detailById.set(detail.id, detail);
+    if (detail.status === "in_progress") {
+      inProgressIds.add(detail.id);
+    } else if (isTerminalActivityStatus(detail.status)) {
+      terminalIds.add(detail.id);
+    }
+  }
+  const index: ActivityDetailIndex = { detailById, inProgressIds, terminalIds };
+  activityDetailIndexes.set(entry, index);
+  return index;
+}
+
 function replayCandidateHasUnsettledTerminalDetail(
   candidate: AppServerThreadActivityEntry,
   optimistic: AppServerThreadActivityEntry,
 ): boolean {
-  return optimistic.details.some((detail) =>
-    isTerminalActivityStatus(detail.status)
-    && candidate.details.some((replayed) =>
-      (
-        replayed.id === detail.id
-        || replayed.id === `${detail.id}-1`
-        || detail.id === `${replayed.id}-1`
-      )
-      && replayed.status === "in_progress",
-    ),
-  );
+  const { inProgressIds } = getActivityDetailIndex(candidate);
+  if (inProgressIds.size === 0) {
+    return false;
+  }
+  for (const detail of optimistic.details) {
+    if (!isTerminalActivityStatus(detail.status)) {
+      continue;
+    }
+    if (
+      inProgressIds.has(detail.id)
+      || inProgressIds.has(`${detail.id}-1`)
+      || (detail.id.endsWith("-1") && inProgressIds.has(detail.id.slice(0, -2)))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function replayDetailMatchesOptimisticDetail(
@@ -2218,21 +2315,21 @@ function replayDetailMatchesOptimisticDetail(
   detail: AppServerThreadActivityDetail,
 ): boolean {
   const expandedId = `${detail.id}-1`;
-  const candidates = [
-    ...(index.byDetailId.get(detail.id) ?? []),
-    ...(index.byDetailId.get(expandedId) ?? []),
-  ];
-  if (candidates.length === 0) {
+  const exactCandidates = index.byDetailId.get(detail.id);
+  const expandedCandidates = index.byDetailId.get(expandedId);
+  if (!exactCandidates?.length && !expandedCandidates?.length) {
     return false;
   }
   if (!isTerminalActivityStatus(detail.status)) {
     return true;
   }
-  return candidates.some((candidate) =>
-    candidate.details.some((replayed) =>
-      (replayed.id === detail.id || replayed.id === expandedId)
-      && isTerminalActivityStatus(replayed.status),
-    ),
+  const matchesTerminal = (candidate: AppServerThreadActivityEntry): boolean => {
+    const { terminalIds } = getActivityDetailIndex(candidate);
+    return terminalIds.has(detail.id) || terminalIds.has(expandedId);
+  };
+  return Boolean(
+    exactCandidates?.some(matchesTerminal)
+    || expandedCandidates?.some(matchesTerminal),
   );
 }
 
@@ -2371,7 +2468,10 @@ function pruneOptimisticEntries(
     if (entry.type !== "activity") continue;
     for (const detail of entry.details) {
       if (!detail.outputFiles?.length || detail.status !== "completed") continue;
-      const match = replayIndex.byDetailId.get(detail.id)?.find((row) => row.turn?.id === entry.turn?.id);
+      const match = (
+        replayIndex.byDetailId.get(detail.id)
+        ?? replayIndex.byDetailId.get(`${detail.id}-1`)
+      )?.find((row) => row.turn?.id === entry.turn?.id);
       if (!match) continue;
       const row = fileRevisions.get(match.id) ?? match;
       const revised = mergeDetailOutputFiles(row, detail);
@@ -2394,8 +2494,7 @@ function pruneOptimisticEntries(
       return entry;
     }
     const details = entry.details.filter((detail) =>
-      !isTerminalActivityStatus(detail.status)
-      || (!hasAcknowledgedDetailId(acknowledged, detail.id) && !mergedFileDetails.has(detail))
+      !hasAcknowledgedDetailId(acknowledged, detail.id) && !mergedFileDetails.has(detail)
     );
     return details.length === entry.details.length ? entry : {
       ...entry,
@@ -2511,12 +2610,6 @@ function pruneOptimisticEntries(
 }
 
 const completedReplayToolDetailCache = new WeakMap<AppServerThreadEntry[], Map<string, Set<string>>>();
-
-function isTerminalActivityStatus(
-  status: AppServerThreadActivityDetail["status"],
-): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
-}
 
 function hasAcknowledgedDetailId(
   acknowledged: ReadonlySet<string> | undefined,
@@ -3389,18 +3482,33 @@ function retainUnreplayedLiveToolDetails(
 ): AppServerThreadActivityEntry | undefined {
   const details = source.details.filter((detail) => {
     const expandedId = `${detail.id}-1`;
-    const candidateOwners = [
-      ...(readDetailOwners.get(detail.id) ?? []),
-      ...(readDetailOwners.get(expandedId) ?? []),
-    ];
-    for (const owner of candidateOwners) {
-      if (owner.type === "activity" && owner.turn?.id === source.turn?.id
-        && owner.details.some((replayed) =>
-          (replayed.id === detail.id || replayed.id === expandedId)
-          && (hasTranscriptFileDiff(detail)
-            ? hasTranscriptFileDiff(replayed)
-            : isTerminalActivityStatus(replayed.status)))) {
+    const isAcknowledgedByOwner = (owner: AppServerThreadEntry): boolean => {
+      if (owner.type !== "activity" || owner.turn?.id !== source.turn?.id) {
         return false;
+      }
+      const { detailById } = getActivityDetailIndex(owner);
+      const replayed = detailById.get(detail.id) ?? detailById.get(expandedId);
+      if (!replayed) {
+        return false;
+      }
+      return hasTranscriptFileDiff(detail)
+        ? hasTranscriptFileDiff(replayed)
+        : isTerminalActivityStatus(replayed.status);
+    };
+    const exactOwners = readDetailOwners.get(detail.id);
+    if (exactOwners) {
+      for (const owner of exactOwners) {
+        if (isAcknowledgedByOwner(owner)) {
+          return false;
+        }
+      }
+    }
+    const expandedOwners = readDetailOwners.get(expandedId);
+    if (expandedOwners) {
+      for (const owner of expandedOwners) {
+        if (isAcknowledgedByOwner(owner)) {
+          return false;
+        }
       }
     }
     return true;
@@ -4516,6 +4624,7 @@ function settleTurnActivity(
   entry: AppServerThreadEntry,
   turn: AppServerThreadTurnMetadata,
   liveToolItemIds?: ReadonlySet<string>,
+  terminalLiveDetailsById?: ReadonlyMap<string, AppServerThreadActivityDetail>,
 ): AppServerThreadEntry {
   const nextTurn =
     typeof turn.rootTurnId !== "string" && typeof entry.turn?.rootTurnId === "string"
@@ -4534,12 +4643,43 @@ function settleTurnActivity(
   // A completed Codex turn can leave a command session running. Keep
   // only items with a live start notification pending their completion; other
   // unfinished items have no evidence of work after the turn boundary.
-  const details = entry.details.map((detail) =>
-    detail.status === "in_progress"
-      && !(nextTurn.status === "completed" && liveToolItemIds?.has(detail.id))
-      ? { ...detail, status: "cancelled" as const }
-      : detail,
-  );
+  // First apply any live terminal detail already recorded in optimisticEntries
+  // (e.g. a mid-turn read saw the item in_progress before live item/completed
+  // arrived) so turn completion never overwrites a completed tool as cancelled.
+  let matchedLiveUpdates: AppServerThreadActivityDetail[] | undefined;
+  if (terminalLiveDetailsById?.size) {
+    for (const detail of entry.details) {
+      if (detail.status !== "in_progress") {
+        continue;
+      }
+      const parentId = stripActivityActionIndexSuffix(detail.id);
+      const settled =
+        terminalLiveDetailsById.get(detail.id)
+        ?? (parentId !== detail.id ? terminalLiveDetailsById.get(parentId) : undefined);
+      if (settled) {
+        matchedLiveUpdates ??= [];
+        matchedLiveUpdates.push(settled);
+      }
+    }
+  }
+  const baseDetails = matchedLiveUpdates
+    ? mergeCoalescedActivityDetails(entry.details, matchedLiveUpdates)
+    : entry.details;
+  const details = baseDetails.map((detail) => {
+    if (detail.status !== "in_progress") {
+      return detail;
+    }
+    const parentId = stripActivityActionIndexSuffix(detail.id);
+    const stillRunningLive =
+      nextTurn.status === "completed"
+      && Boolean(
+        liveToolItemIds?.has(detail.id)
+        || (parentId !== detail.id && liveToolItemIds?.has(parentId)),
+      );
+    return stillRunningLive
+      ? detail
+      : { ...detail, status: "cancelled" as const };
+  });
   return {
     ...entry,
     turn: nextTurn,
@@ -4550,16 +4690,44 @@ function settleTurnActivity(
   };
 }
 
+function collectTerminalLiveActivityDetails(
+  optimisticEntries: readonly AppServerThreadEntry[] | undefined,
+  turnId: string,
+): Map<string, AppServerThreadActivityDetail> | undefined {
+  if (!optimisticEntries?.length) {
+    return undefined;
+  }
+  let byId: Map<string, AppServerThreadActivityDetail> | undefined;
+  for (const entry of optimisticEntries) {
+    if (entry.type !== "activity" || entry.turn?.id !== turnId) {
+      continue;
+    }
+    for (const detail of entry.details) {
+      if (!isTerminalActivityStatus(detail.status)) {
+        continue;
+      }
+      byId ??= new Map();
+      byId.set(detail.id, detail);
+    }
+  }
+  return byId;
+}
+
 function withCompletedResponseTurnMetadata(
   response: AppServerReadThreadResponse | undefined,
   turn: AppServerThreadTurnMetadata | undefined,
   unphasedAssistantPhase?: AppServerThreadMessageEntry["phase"],
   liveToolItemIds?: ReadonlySet<string>,
   promotedFinalMessageId?: string,
+  optimisticEntries?: readonly AppServerThreadEntry[],
 ): AppServerReadThreadResponse | undefined {
   if (!response || !turn) {
     return response;
   }
+  const terminalLiveDetailsById = collectTerminalLiveActivityDetails(
+    optimisticEntries,
+    turn.id,
+  );
 
   return {
     ...response,
@@ -4571,7 +4739,7 @@ function withCompletedResponseTurnMetadata(
             ? promotedFinalMessageId && entry.id === promotedFinalMessageId
               ? { ...withTurnMetadata(entry, turn), phase: "final" as const }
               : withTurnMetadataAndPhase(entry, turn, unphasedAssistantPhase)
-            : settleTurnActivity(entry, turn, liveToolItemIds)
+            : settleTurnActivity(entry, turn, liveToolItemIds, terminalLiveDetailsById)
           : entry
       ),
     },
@@ -4756,6 +4924,65 @@ function isOpenLiveToolRow(
   return !merged.some(followsRow);
 }
 
+function insertReplayActivityOverride(
+  entries: AppServerThreadEntry[],
+  updated: AppServerThreadActivityEntry,
+): AppServerThreadEntry[] {
+  // Place replay-ID overrides before any trailing `live-tools-*` tail so
+  // updating an earlier replayed command never displaces the active tail row
+  // and splits subsequent live tools into adjacent groups.
+  let insertIndex = entries.length;
+  while (
+    insertIndex > 0
+    && entries[insertIndex - 1]?.type === "activity"
+    && entries[insertIndex - 1]!.id.startsWith("live-tools-")
+  ) {
+    insertIndex -= 1;
+  }
+  return [
+    ...entries.slice(0, insertIndex),
+    updated,
+    ...entries.slice(insertIndex),
+  ];
+}
+
+function findInProgressReplayActivityForCommand(
+  responseEntries: AppServerThreadEntry[],
+  itemId: string,
+): AppServerThreadActivityEntry | undefined {
+  if (responseEntries.length === 0) {
+    return undefined;
+  }
+  const replayIndex = getReplayActivityIndex(responseEntries);
+  const expandedId = `${itemId}-1`;
+  const checkBucket = (
+    bucket: AppServerThreadActivityEntry[] | undefined,
+    requireCommand: boolean,
+  ): AppServerThreadActivityEntry | undefined => {
+    if (!bucket) {
+      return undefined;
+    }
+    for (let index = bucket.length - 1; index >= 0; index -= 1) {
+      const candidate = bucket[index]!;
+      const detail = getActivityDetailIndex(candidate).detailById.get(
+        requireCommand ? expandedId : itemId,
+      );
+      if (
+        detail
+        && detail.status === "in_progress"
+        && (!requireCommand || detail.command !== undefined)
+      ) {
+        return candidate;
+      }
+    }
+    return undefined;
+  };
+  return (
+    checkBucket(replayIndex.byDetailId.get(itemId), false)
+    ?? checkBucket(replayIndex.byDetailId.get(expandedId), true)
+  );
+}
+
 function upsertLiveActivityEntry(
   current: ThreadSessionEntry,
   params: {
@@ -4770,15 +4997,18 @@ function upsertLiveActivityEntry(
   }
 
   const flushed = flushPendingAssistantToOptimistic(current);
-  const incomingIds = new Set(params.details.map((detail) => detail.id));
   let matchingIndex = -1;
   for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
     const entry = flushed.optimisticEntries[index];
+    if (entry?.type !== "activity") {
+      continue;
+    }
+    const { detailById } = getActivityDetailIndex(entry);
+    const isLiveTools = entry.id.startsWith("live-tools-");
     if (
-      entry?.type === "activity"
-      && entry.details.some((detail) =>
-        incomingIds.has(detail.id)
-        || (!entry.id.startsWith("live-tools-") && incomingIds.has(detail.id.replace(/-\d+$/, ""))),
+      params.details.some((detail) =>
+        detailById.has(detail.id)
+        || (!isLiveTools && detailById.has(`${detail.id}-1`)),
       )
     ) {
       matchingIndex = index;
@@ -4815,54 +5045,43 @@ function upsertLiveActivityEntry(
     const isGuardianUpdate = params.details.some((detail) => detail.guardianReview !== undefined);
     const replayIndex = getReplayActivityIndex(responseEntries);
     let replayedMatch: AppServerThreadActivityEntry | undefined;
-    for (const incomingDetail of params.details) {
-      const expandedId = `${incomingDetail.id}-1`;
-      const candidates =
-        replayIndex.byDetailId.get(incomingDetail.id)
-        ?? replayIndex.byDetailId.get(expandedId);
+    const matchCandidateBucket = (
+      candidates: AppServerThreadActivityEntry[] | undefined,
+      detailId: string,
+    ): AppServerThreadActivityEntry | undefined => {
       if (!candidates) {
-        continue;
+        return undefined;
       }
       for (let index = candidates.length - 1; index >= 0; index -= 1) {
         const candidate = candidates[index]!;
         if (isGuardianUpdate) {
-          replayedMatch = candidate;
-          break;
+          return candidate;
         }
         if (
           params.turn?.id
           && candidate.turn?.id === params.turn.id
-          && candidate.details.some((detail) =>
-            (detail.id === incomingDetail.id || detail.id === expandedId)
-            && detail.status === "in_progress",
-          )
+          && getActivityDetailIndex(candidate).inProgressIds.has(detailId)
         ) {
-          replayedMatch = candidate;
-          break;
+          return candidate;
         }
       }
+      return undefined;
+    };
+    for (const incomingDetail of params.details) {
+      const expandedId = `${incomingDetail.id}-1`;
+      replayedMatch =
+        matchCandidateBucket(replayIndex.byDetailId.get(incomingDetail.id), incomingDetail.id)
+        ?? matchCandidateBucket(replayIndex.byDetailId.get(expandedId), expandedId);
       if (replayedMatch) {
         break;
       }
     }
     if (replayedMatch) {
       const updated = updateActivityEntry(replayedMatch, params.details, params.turn);
-      // Place replay-ID overrides before any trailing `live-tools-*` tail so
-      // finishing an earlier background command never displaces the active
-      // tail row and splits subsequent live tools into adjacent groups.
-      let insertIndex = flushed.optimisticEntries.length;
-      while (
-        insertIndex > 0
-        && flushed.optimisticEntries[insertIndex - 1]?.type === "activity"
-        && flushed.optimisticEntries[insertIndex - 1]!.id.startsWith("live-tools-")
-      ) {
-        insertIndex -= 1;
-      }
-      const optimisticEntries = [
-        ...flushed.optimisticEntries.slice(0, insertIndex),
+      const optimisticEntries = insertReplayActivityOverride(
+        flushed.optimisticEntries,
         updated,
-        ...flushed.optimisticEntries.slice(insertIndex),
-      ];
+      );
       return {
         ...flushed,
         expectOwnUpdate: true,
@@ -5225,16 +5444,41 @@ function appendLiveCommandOutputDelta(
   let matchingIndex = -1;
   for (let index = current.optimisticEntries.length - 1; index >= 0; index -= 1) {
     const entry = current.optimisticEntries[index];
+    if (entry?.type !== "activity") {
+      continue;
+    }
+    const { detailById } = getActivityDetailIndex(entry);
+    const expanded = detailById.get(`${params.itemId}-1`);
     if (
-      entry?.type === "activity"
-      && entry.details.some((detail) => detail.id === params.itemId)
+      detailById.has(params.itemId)
+      || (expanded !== undefined && expanded.command !== undefined)
     ) {
       matchingIndex = index;
       break;
     }
   }
   if (matchingIndex === -1) {
-    return current;
+    const replayedMatch = findInProgressReplayActivityForCommand(
+      current.response?.replay.entries ?? NO_RESPONSE_ENTRIES,
+      params.itemId,
+    );
+    if (!replayedMatch) {
+      return current;
+    }
+    const updated = appendCommandOutputDelta(replayedMatch, {
+      delta: params.delta,
+      itemId: params.itemId,
+    });
+    return {
+      ...current,
+      expectOwnUpdate: true,
+      interacted: true,
+      lastTouchedAt: params.now,
+      optimisticEntries: insertReplayActivityOverride(
+        current.optimisticEntries,
+        updated,
+      ),
+    };
   }
 
   const optimisticEntries = [...current.optimisticEntries];
@@ -5413,11 +5657,23 @@ function foldPendingStreamingToOptimistic(
       }
       let matchedDeltas: Map<string, string> | undefined;
       for (const detail of entry.details) {
-        const delta = remainingOutputs.get(detail.id);
-        if (delta !== undefined) {
+        const directDelta = remainingOutputs.get(detail.id);
+        if (directDelta !== undefined) {
           matchedDeltas ??= new Map();
-          matchedDeltas.set(detail.id, delta);
+          matchedDeltas.set(detail.id, directDelta);
           remainingOutputs.delete(detail.id);
+          continue;
+        }
+        if (detail.command !== undefined) {
+          const parentId = stripActivityActionIndexSuffix(detail.id);
+          if (parentId !== detail.id) {
+            const parentDelta = remainingOutputs.get(parentId);
+            if (parentDelta !== undefined) {
+              matchedDeltas ??= new Map();
+              matchedDeltas.set(parentId, parentDelta);
+              remainingOutputs.delete(parentId);
+            }
+          }
         }
       }
       if (matchedDeltas) {
@@ -5425,6 +5681,36 @@ function foldPendingStreamingToOptimistic(
           entry,
           matchedDeltas
         );
+      }
+    }
+    if (remainingOutputs.size > 0 && current.response?.replay.entries.length) {
+      const deltasByReplayId = new Map<
+        string,
+        { entry: AppServerThreadActivityEntry; deltas: Map<string, string> }
+      >();
+      for (const [itemId, delta] of remainingOutputs) {
+        const match = findInProgressReplayActivityForCommand(
+          current.response.replay.entries,
+          itemId,
+        );
+        if (!match) {
+          continue;
+        }
+        const bucket = deltasByReplayId.get(match.id) ?? {
+          entry: match,
+          deltas: new Map<string, string>(),
+        };
+        bucket.deltas.set(itemId, delta);
+        deltasByReplayId.set(match.id, bucket);
+      }
+      for (const { entry, deltas } of deltasByReplayId.values()) {
+        const updated = appendCommandOutputDeltas(entry, deltas);
+        if (updated !== entry) {
+          optimisticEntries = insertReplayActivityOverride(
+            optimisticEntries ?? current.optimisticEntries,
+            updated,
+          );
+        }
       }
     }
   }
@@ -5495,13 +5781,27 @@ function applyBufferedStreamingDeltas(
       let found = false;
       for (let index = next.optimisticEntries.length - 1; index >= 0; index -= 1) {
         const entry = next.optimisticEntries[index];
+        if (entry?.type !== "activity") {
+          continue;
+        }
+        const { detailById } = getActivityDetailIndex(entry);
+        const expanded = detailById.get(`${itemId}-1`);
         if (
-          entry?.type === "activity"
-          && entry.details.some((detail) => detail.id === itemId)
+          detailById.has(itemId)
+          || (expanded !== undefined && expanded.command !== undefined)
         ) {
           found = true;
           break;
         }
+      }
+      if (
+        !found
+        && findInProgressReplayActivityForCommand(
+          next.response?.replay.entries ?? NO_RESPONSE_ENTRIES,
+          itemId,
+        )
+      ) {
+        found = true;
       }
       if (!found) {
         continue;
@@ -10470,6 +10770,7 @@ export function useThreadSessionState(params: {
             unphasedAssistantCompletionPhase,
             liveToolItemIds,
             promotedFinalMessageId,
+            current.optimisticEntries,
           );
           const nextResponse =
             settledNextEntries.length > 0
@@ -10495,6 +10796,12 @@ export function useThreadSessionState(params: {
             });
           const retainedLiveEntryStore =
             retainedLiveEntriesRef.current[targetThreadKey];
+          const settledReplayDetailsById = completedTurn
+            ? collectTerminalLiveActivityDetails(
+                responseWithCompletedTurn?.replay.entries,
+                completedTurn.id,
+              )
+            : undefined;
           const remainingOptimisticEntries = current.optimisticEntries
             .filter((entry) => entry.type !== "message")
             .map((entry) =>
@@ -10503,6 +10810,7 @@ export function useThreadSessionState(params: {
                     entry,
                     completedTurn,
                     liveToolItemIds,
+                    settledReplayDetailsById,
                   )
                 : entry
             );
@@ -11905,41 +12213,55 @@ export function useThreadSessionState(params: {
   // only the active tail row(s) before `combineTranscriptEntries`, keeping
   // `loadedHistory` lazy (unmaterialized) and preserving `displaySegments`.
   const liveOverlayIndex = useMemo(() => {
-    if (visibleOptimisticEntries.length === 0 || tailDisplayEntries.length === 0) {
+    if (tailDisplayEntries.length === 0) {
       return undefined;
     }
     const optimisticRefs = new Set<AppServerThreadEntry>(visibleOptimisticEntries);
-    let targetCount = 0;
+    let hasOverlayTarget = false;
     for (const entry of visibleOptimisticEntries) {
       if (entry.type === "activity" || entry.type === "reasoning") {
-        targetCount += 1;
+        hasOverlayTarget = true;
+        break;
       }
-    }
-    if (targetCount === 0) {
-      return undefined;
     }
     const entryIndexById = new Map<string, number>();
     const activityIndexByDetailId = new Map<string, number>();
-    let remaining = targetCount;
-    for (let index = tailDisplayEntries.length - 1; index >= 0 && remaining > 0; index -= 1) {
-      const entry = tailDisplayEntries[index]!;
-      if (!optimisticRefs.has(entry)) {
-        continue;
-      }
-      if (entry.type === "activity") {
-        if (!entryIndexById.has(entry.id)) {
-          entryIndexById.set(entry.id, index);
-          remaining -= 1;
-        }
-        for (const detail of entry.details) {
+    const indexActivityDetails = (
+      entry: AppServerThreadActivityEntry,
+      index: number,
+    ): void => {
+      for (const detail of entry.details) {
+        if (!activityIndexByDetailId.has(detail.id)) {
           activityIndexByDetailId.set(detail.id, index);
         }
-      } else if (entry.type === "reasoning") {
-        if (!entryIndexById.has(entry.id)) {
-          entryIndexById.set(entry.id, index);
-          remaining -= 1;
+        if (detail.command !== undefined) {
+          const parentId = stripActivityActionIndexSuffix(detail.id);
+          if (parentId !== detail.id && !activityIndexByDetailId.has(parentId)) {
+            activityIndexByDetailId.set(parentId, index);
+          }
         }
       }
+    };
+    for (let index = tailDisplayEntries.length - 1; index >= 0; index -= 1) {
+      const entry = tailDisplayEntries[index]!;
+      const isOptimistic = hasOverlayTarget && optimisticRefs.has(entry);
+      if (entry.type === "activity") {
+        if (isOptimistic) {
+          if (!entryIndexById.has(entry.id)) {
+            entryIndexById.set(entry.id, index);
+          }
+          indexActivityDetails(entry, index);
+        } else if (entry.status === "in_progress") {
+          indexActivityDetails(entry, index);
+        }
+      } else if (isOptimistic && entry.type === "reasoning") {
+        if (!entryIndexById.has(entry.id)) {
+          entryIndexById.set(entry.id, index);
+        }
+      }
+    }
+    if (entryIndexById.size === 0 && activityIndexByDetailId.size === 0) {
+      return undefined;
     }
     return { entryIndexById, activityIndexByDetailId };
   }, [tailDisplayEntries, visibleOptimisticEntries]);

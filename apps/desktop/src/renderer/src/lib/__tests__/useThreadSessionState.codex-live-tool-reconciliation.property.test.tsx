@@ -47,11 +47,15 @@ type StoredTool = {
   path?: string;
   query?: string;
   toolName?: string;
+  output?: string;
+  exitCode?: number;
+  durationMs?: number;
 };
 
 type StoredEntry =
   | { kind: "user"; id: string; text: string; createdAt: number }
   | { kind: "commentary"; id: string; text: string }
+  | { kind: "final"; id: string; text: string }
   | { kind: "compaction"; id: string; createdAt: number }
   | StoredTool;
 
@@ -83,6 +87,8 @@ function buildThread(updatedAt: number, id = "thread-1"): NavigationThreadSummar
 class CodexThreadSimulation {
   private readonly items: StoredEntry[] = [];
   private readonly toolsById = new Map<string, StoredTool>();
+  private turnStatus: "in_progress" | "completed" = "in_progress";
+  private turnCompletedAt: number | undefined;
   readonly startedAt = 1_793_150_000_000;
   now = 1_793_150_000_000;
   emit: (event: AgentEvent) => void = () => undefined;
@@ -92,7 +98,14 @@ class CodexThreadSimulation {
   }
 
   private turnMeta(): AppServerThreadTurnMetadata {
-    return { id: ACTIVE_TURN, status: "in_progress", startedAt: this.startedAt };
+    return {
+      id: ACTIVE_TURN,
+      status: this.turnStatus,
+      startedAt: this.startedAt,
+      ...(this.turnCompletedAt !== undefined
+        ? { completedAt: this.turnCompletedAt, durationMs: this.turnCompletedAt - this.startedAt }
+        : {}),
+    };
   }
 
   startTurn(): void {
@@ -108,8 +121,11 @@ class CodexThreadSimulation {
     });
   }
 
-  private wireItem(tool: StoredTool): Record<string, unknown> {
-    const wireStatus = tool.status === "in_progress" ? "inProgress" : tool.status;
+  private wireItem(
+    tool: StoredTool,
+    useStatus: "in_progress" | TerminalStatus = tool.status,
+  ): Record<string, unknown> {
+    const wireStatus = useStatus === "in_progress" ? "inProgress" : useStatus;
     if (tool.toolKind === "mcp_tool") {
       return {
         type: "mcpToolCall",
@@ -118,8 +134,8 @@ class CodexThreadSimulation {
         tool: tool.toolName ?? "resource_checkout_status",
         status: wireStatus,
         arguments: {},
-        ...(tool.status === "completed" ? { result: { content: [{ type: "text", text: "ok" }] } } : {}),
-        ...(tool.status === "failed" ? { error: { message: "boom" } } : {}),
+        ...(useStatus === "completed" ? { result: { content: [{ type: "text", text: "ok" }] } } : {}),
+        ...(useStatus === "failed" ? { error: { message: "boom" } } : {}),
       };
     }
     if (tool.toolKind === "unwrapped_read") {
@@ -147,7 +163,13 @@ class CodexThreadSimulation {
         command: `/bin/zsh -c "${tool.command}"`,
         commandActions: [{ type: "unknown", command: tool.command }],
         status: wireStatus,
-        ...(tool.status === "failed" ? { exitCode: 1 } : tool.status === "completed" ? { exitCode: 0 } : {}),
+        ...(useStatus !== "in_progress"
+          ? {
+              ...(tool.output ? { aggregatedOutput: tool.output } : {}),
+              ...(tool.exitCode !== undefined ? { exitCode: tool.exitCode } : {}),
+              ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
+            }
+          : {}),
       };
     }
     return {
@@ -155,7 +177,13 @@ class CodexThreadSimulation {
       id: tool.id,
       command: tool.command,
       status: wireStatus,
-      ...(tool.status === "failed" ? { exitCode: 1 } : tool.status === "completed" ? { exitCode: 0 } : {}),
+      ...(useStatus !== "in_progress"
+        ? {
+            ...(tool.output ? { aggregatedOutput: tool.output } : {}),
+            ...(tool.exitCode !== undefined ? { exitCode: tool.exitCode } : {}),
+            ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
+          }
+        : {}),
     };
   }
 
@@ -182,15 +210,53 @@ class CodexThreadSimulation {
     });
   }
 
-  finishTool(id: string, status: TerminalStatus): void {
+  finishTool(id: string, status: TerminalStatus, deliverLive = true): void {
     const tool = this.toolsById.get(id);
     if (!tool || tool.status !== "in_progress") return;
     this.now += 500;
     tool.status = status;
+    tool.output = tool.output ?? `out-${id}`;
+    tool.exitCode = status === "failed" ? 1 : 0;
+    tool.durationMs = 250;
+    if (deliverLive) {
+      this.send("item/completed", {
+        threadId: "thread-1",
+        turnId: ACTIVE_TURN,
+        item: this.wireItem(tool, status),
+      });
+    }
+  }
+
+  redeliverStart(id: string): void {
+    const tool = this.toolsById.get(id);
+    if (!tool) return;
+    this.send("item/started", {
+      threadId: "thread-1",
+      turnId: ACTIVE_TURN,
+      item: this.wireItem(tool, "in_progress"),
+    });
+  }
+
+  completeTurn(): void {
+    this.now += 1_000;
+    const finalId = `final-${ACTIVE_TURN}`;
+    const text = "Turn complete";
+    this.items.push({ kind: "final", id: finalId, text });
+    this.turnStatus = "completed";
+    this.turnCompletedAt = this.now;
     this.send("item/completed", {
       threadId: "thread-1",
       turnId: ACTIVE_TURN,
-      item: this.wireItem(tool),
+      item: { id: finalId, type: "agentMessage", phase: "final", text },
+    });
+    this.send("turn/completed", {
+      threadId: "thread-1",
+      turn: {
+        id: ACTIVE_TURN,
+        status: "completed",
+        startedAt: this.startedAt,
+        completedAt: this.now,
+      },
     });
   }
 
@@ -264,6 +330,13 @@ class CodexThreadSimulation {
             command: {
               displayCommand: `/bin/zsh -c "${tool.command!.replace(/\s+/g, " ")}"`,
               rawCommand: `/bin/zsh -c "${tool.command}"`,
+              ...(tool.status !== "in_progress"
+                ? {
+                    ...(tool.output ? { output: tool.output } : {}),
+                    ...(tool.exitCode !== undefined ? { exitCode: tool.exitCode } : {}),
+                    ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
+                  }
+                : {}),
             },
             status: tool.status,
           });
@@ -289,6 +362,13 @@ class CodexThreadSimulation {
             command: {
               displayCommand: tool.command!,
               rawCommand: tool.command!,
+              ...(tool.status !== "in_progress"
+                ? {
+                    ...(tool.output ? { output: tool.output } : {}),
+                    ...(tool.exitCode !== undefined ? { exitCode: tool.exitCode } : {}),
+                    ...(tool.durationMs !== undefined ? { durationMs: tool.durationMs } : {}),
+                  }
+                : {}),
             },
             status: tool.status,
           });
@@ -345,6 +425,15 @@ class CodexThreadSimulation {
           text: item.text,
           turn,
         });
+      } else if (item.kind === "final") {
+        entries.push({
+          type: "message",
+          id: item.id,
+          role: "assistant",
+          phase: "final",
+          text: item.text,
+          turn,
+        });
       } else if (item.kind === "compaction") {
         entries.push({
           type: "activity",
@@ -366,7 +455,7 @@ class CodexThreadSimulation {
       backend: "codex",
       fetchedAt: this.now,
       threadId: "thread-1",
-      threadStatus: "active",
+      threadStatus: this.turnStatus === "in_progress" ? "active" : "idle",
       replay: {
         entries,
         messages,
@@ -378,7 +467,9 @@ class CodexThreadSimulation {
 
 type Command =
   | { kind: "runTool"; toolKind: ToolKind; finish?: TerminalStatus }
-  | { kind: "finishOpen"; pick: number; status: TerminalStatus }
+  | { kind: "finishOpen"; pick: number; status: TerminalStatus; deliverLive?: boolean }
+  | { kind: "redeliverStart"; pick: number }
+  | { kind: "completeTurn" }
   | { kind: "commentary" }
   | { kind: "compaction" }
   | { kind: "read" }
@@ -450,8 +541,17 @@ async function replay(commands: Command[]): Promise<void> {
   let holding = false;
   const held: Array<{
     snapshot: AppServerReadThreadResponse;
+    snapshotStatuses: Map<string, "in_progress" | TerminalStatus>;
     resolve: (value: AppServerReadThreadResponse) => void;
   }> = [];
+  const serverStatuses = new Map<string, "in_progress" | TerminalStatus>();
+  const expectedTools = new Map<string, { kind: ToolKind; status: "in_progress" | TerminalStatus; segment: number }>();
+  const recordObservedStatus = (id: string, status: "in_progress" | TerminalStatus) => {
+    const prev = expectedTools.get(id);
+    if (prev && prev.status === "in_progress" && status !== "in_progress") {
+      expectedTools.set(id, { ...prev, status });
+    }
+  };
   const readThread = vi.fn(async (params: { threadId: string }) => {
     if (params.threadId !== "thread-1") {
       return {
@@ -467,11 +567,15 @@ async function replay(commands: Command[]): Promise<void> {
       };
     }
     const snapshot = sim.read();
+    const snapshotStatuses = new Map(serverStatuses);
     if (!holding) {
+      for (const [id, status] of snapshotStatuses) {
+        recordObservedStatus(id, status);
+      }
       return snapshot;
     }
     return await new Promise<AppServerReadThreadResponse>((resolve) => {
-      held.push({ snapshot, resolve });
+      held.push({ snapshot, snapshotStatuses, resolve });
     });
   });
   const desktopApi: DesktopApi = {
@@ -517,7 +621,10 @@ async function replay(commands: Command[]): Promise<void> {
     expect(callsAfter).toBeGreaterThan(callsBefore);
   };
   const deliver = async () => {
-    for (const { snapshot, resolve } of held.splice(0)) {
+    for (const { snapshot, snapshotStatuses, resolve } of held.splice(0)) {
+      for (const [id, status] of snapshotStatuses) {
+        recordObservedStatus(id, status);
+      }
       await act(async () => {
         resolve(snapshot);
       });
@@ -525,8 +632,9 @@ async function replay(commands: Command[]): Promise<void> {
     await settle();
   };
 
-  const expectedTools = new Map<string, { kind: ToolKind; status: "in_progress" | TerminalStatus; segment: number }>();
   const openIds: string[] = [];
+  const startedIds: string[] = [];
+  let turnCompleted = false;
   let segment = 0;
   let nextId = 0;
   const trace: string[] = [];
@@ -536,8 +644,7 @@ async function replay(commands: Command[]): Promise<void> {
     const renderItems = buildTranscriptRenderItems({
       entries: result.current.entries,
       backend: "codex",
-      activeTurnId: ACTIVE_TURN,
-      activeTurnStartedAt: sim.startedAt,
+      ...(turnCompleted ? {} : { activeTurnId: ACTIVE_TURN, activeTurnStartedAt: sim.startedAt }),
       now: sim.now + 120_000,
     });
     const renderedEntries = renderItems.flatMap((item) =>
@@ -629,10 +736,13 @@ async function replay(commands: Command[]): Promise<void> {
           const id = `exec-${nextId++}`;
           trace.push(`${index}: runTool ${id} ${cmd.toolKind} ${cmd.finish ?? "open"}`);
           expectedTools.set(id, { kind: cmd.toolKind, status: "in_progress", segment });
+          serverStatuses.set(id, "in_progress");
+          startedIds.push(id);
           await step(() => sim.startTool(id, cmd.toolKind, nextId));
           if (cmd.finish) {
             expectedTools.set(id, { kind: cmd.toolKind, status: cmd.finish, segment });
-            await step(() => sim.finishTool(id, cmd.finish!));
+            serverStatuses.set(id, cmd.finish);
+            await step(() => sim.finishTool(id, cmd.finish!, true));
           } else {
             openIds.push(id);
           }
@@ -641,10 +751,27 @@ async function replay(commands: Command[]): Promise<void> {
         case "finishOpen": {
           if (openIds.length === 0) continue;
           const [id] = openIds.splice(cmd.pick % openIds.length, 1);
-          const prev = expectedTools.get(id!)!;
-          trace.push(`${index}: finishOpen ${id} ${cmd.status}`);
-          expectedTools.set(id!, { ...prev, status: cmd.status });
-          await step(() => sim.finishTool(id!, cmd.status));
+          const deliverLive = cmd.deliverLive ?? true;
+          trace.push(`${index}: finishOpen ${id} ${cmd.status} live=${deliverLive}`);
+          serverStatuses.set(id!, cmd.status);
+          if (deliverLive) {
+            recordObservedStatus(id!, cmd.status);
+          }
+          await step(() => sim.finishTool(id!, cmd.status, deliverLive));
+          break;
+        }
+        case "redeliverStart": {
+          if (startedIds.length === 0) continue;
+          const id = startedIds[cmd.pick % startedIds.length]!;
+          trace.push(`${index}: redeliverStart ${id}`);
+          await step(() => sim.redeliverStart(id));
+          break;
+        }
+        case "completeTurn": {
+          if (turnCompleted) continue;
+          trace.push(`${index}: completeTurn`);
+          turnCompleted = true;
+          await step(() => sim.completeTurn());
           break;
         }
         case "commentary": {
@@ -776,6 +903,295 @@ it("keeps subsequent live tools in one group when an earlier replayed command fi
     { kind: "finishOpen", pick: 0, status: "completed" },
     { kind: "runTool", toolKind: "wrapped_cmd", finish: "completed" },
   ]));
+
+// Shrunk MBT counterexample: a stale replay-ID override cloned from read1 must
+// merge with read2 rather than wiping newly replayed siblings (cmd-2) from the
+// same activity group.
+it("preserves newly replayed siblings when a stale replay-ID override merges with a newer read", () =>
+  replay([
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "read" },
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: "completed" },
+    { kind: "holdReads" },
+    { kind: "read" },
+    { kind: "finishOpen", pick: 0, status: "completed", deliverLive: true },
+    { kind: "deliverReads" },
+  ]));
+
+// Shrunk MBT counterexample: a stale replay-ID override cloned from read1 must
+// not regress a sibling that read2 already shows completed back to in_progress.
+it("does not regress a sibling already completed in read2 when a stale replay-ID override resolves", () =>
+  replay([
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "read" },
+    { kind: "finishOpen", pick: 0, status: "completed", deliverLive: false },
+    { kind: "holdReads" },
+    { kind: "read" },
+    { kind: "finishOpen", pick: 0, status: "completed", deliverLive: true },
+    { kind: "deliverReads" },
+  ]));
+
+// Shrunk MBT counterexample: when a read already settles an earlier tool while
+// live-tools-* holds it in_progress alongside a newer tool, pruning drops the
+// stale in_progress copy instead of regressing the replayed completed detail.
+it("prunes a stale in_progress detail from live-tools when replay already settled it", () =>
+  replay([
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "finishOpen", pick: 0, status: "completed", deliverLive: false },
+    { kind: "holdReads" },
+    { kind: "read" },
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "deliverReads" },
+  ]));
+
+// Shrunk MBT counterexample: a redelivered item/started after item/completed
+// must not regress the tool back to in_progress.
+it("keeps terminal status when item/started is redelivered after item/completed", () =>
+  replay([
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: "completed" },
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "redeliverStart", pick: 0 },
+  ]));
+
+// Shrunk MBT counterexample: turn/completed after a mid-turn read captured an
+// in_progress command that later completed live must not rewrite it to cancelled.
+it("does not rewrite a mid-turn replayed command that completed live to cancelled on turn/completed", () =>
+  replay([
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "read" },
+    { kind: "runTool", toolKind: "wrapped_cmd", finish: undefined },
+    { kind: "commentary" },
+    { kind: "finishOpen", pick: 0, status: "completed", deliverLive: true },
+    { kind: "finishOpen", pick: 0, status: "completed", deliverLive: true },
+    { kind: "completeTurn" },
+  ]));
+
+// Regression for live command output streaming after a mid-turn read captures
+// an in_progress commandActions command as `${id}-1`.
+it("delivers item/commandExecution/outputDelta to an in_progress replayed commandActions item without touching read actions", async () => {
+  let emit: (event: AgentEvent) => void = () => undefined;
+  const turn: AppServerThreadTurnMetadata = {
+    id: ACTIVE_TURN,
+    status: "in_progress",
+    startedAt: 1_000,
+  };
+  let replayEntries: AppServerThreadEntry[] = [];
+  const readThread = vi.fn(async (): Promise<AppServerReadThreadResponse> => ({
+    backend: "codex",
+    fetchedAt: 2_000,
+    threadId: "thread-1",
+    threadStatus: "active",
+    replay: {
+      entries: replayEntries,
+      messages: [],
+      pagination: { supportsPagination: false, hasPreviousPage: false },
+    },
+  }));
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => {
+      emit = listener;
+      return () => undefined;
+    },
+    readThread,
+  };
+  const { result, unmount } = renderHook(
+    ({ thread }) => useThreadSessionState({ desktopApi, thread }),
+    { initialProps: { thread: buildThread(1_000) } },
+  );
+  try {
+    await waitFor(() => expect(result.current.response?.threadId).toBe("thread-1"));
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: {
+            threadId: "thread-1",
+            turn: { id: ACTIVE_TURN, status: "inProgress", startedAt: 1_000 },
+          },
+        },
+      } as AgentEvent);
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/started",
+          params: {
+            threadId: "thread-1",
+            turnId: ACTIVE_TURN,
+            item: {
+              type: "commandExecution",
+              id: "cmd-unk",
+              command: "/bin/zsh -c \"npm test\"",
+              commandActions: [{ type: "unknown", command: "npm test" }],
+              status: "inProgress",
+            },
+          },
+        },
+      } as AgentEvent);
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/started",
+          params: {
+            threadId: "thread-1",
+            turnId: ACTIVE_TURN,
+            item: {
+              type: "commandExecution",
+              id: "cmd-read",
+              command: "/bin/zsh -c \"cat a.ts\"",
+              commandActions: [{ type: "read", path: "a.ts" }],
+              status: "inProgress",
+            },
+          },
+        },
+      } as AgentEvent);
+    });
+    replayEntries = [{
+      type: "activity",
+      id: "activity-cmd-unk",
+      summary: "Explored 1 file · Ran 1 command",
+      status: "in_progress",
+      turn,
+      details: [
+        {
+          id: "cmd-unk-1",
+          kind: "command",
+          label: "npm test",
+          command: { displayCommand: "npm test", rawCommand: "/bin/zsh -c \"npm test\"" },
+          status: "in_progress",
+        },
+        {
+          id: "cmd-read-1",
+          kind: "read",
+          label: "Read a.ts",
+          path: "a.ts",
+          status: "in_progress",
+        },
+      ],
+    }];
+    await act(async () => {
+      await result.current.reload();
+    });
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/commandExecution/outputDelta",
+          params: {
+            threadId: "thread-1",
+            turnId: ACTIVE_TURN,
+            itemId: "cmd-unk",
+            delta: "PASS suite 1\n",
+          },
+        },
+      } as AgentEvent);
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/commandExecution/outputDelta",
+          params: {
+            threadId: "thread-1",
+            turnId: ACTIVE_TURN,
+            itemId: "cmd-read",
+            delta: "file body\n",
+          },
+        },
+      } as AgentEvent);
+    });
+    await waitFor(() => {
+      const activity = result.current.entries.find(
+        (entry): entry is AppServerThreadActivityEntry => entry.type === "activity",
+      );
+      expect(activity?.details.find((d) => d.id === "cmd-unk-1")?.command?.output).toContain("PASS suite 1");
+      expect(activity?.details.find((d) => d.id === "cmd-read-1")?.command).toBeUndefined();
+    });
+  } finally {
+    unmount();
+  }
+});
+
+// Deterministic scaling check: streaming updates on a coalesced active live tail
+// must keep every historical render item's object identity unchanged.
+it("preserves historical render-item identities while coalescing updates on the active live tool tail", () => {
+  const historicalEntries: AppServerThreadEntry[] = [];
+  for (let turnIndex = 0; turnIndex < 60; turnIndex += 1) {
+    const turn: AppServerThreadTurnMetadata = {
+      id: `turn-${turnIndex}`,
+      status: "completed",
+      startedAt: turnIndex * 10_000,
+      completedAt: turnIndex * 10_000 + 5_000,
+      durationMs: 5_000,
+    };
+    historicalEntries.push(
+      { type: "message", id: `u-${turnIndex}`, role: "user", text: `q ${turnIndex}`, createdAt: turnIndex * 10_000, turn },
+      {
+        type: "activity",
+        id: `act-${turnIndex}`,
+        summary: "Ran 2 commands",
+        status: "completed",
+        details: [
+          { id: `d-${turnIndex}-1`, kind: "command", label: "a", command: { displayCommand: "a" }, status: "completed" },
+          { id: `d-${turnIndex}-2`, kind: "command", label: "b", command: { displayCommand: "b" }, status: "completed" },
+        ],
+        turn,
+      },
+      { type: "message", id: `a-${turnIndex}`, role: "assistant", phase: "final", text: `ans ${turnIndex}`, createdAt: turnIndex * 10_000 + 5_000, turn },
+    );
+  }
+  const activeStartedAt = 600_000;
+  const activeTurn: AppServerThreadTurnMetadata = {
+    id: "turn-active",
+    status: "in_progress",
+    startedAt: activeStartedAt,
+  };
+  const replayActive: AppServerThreadActivityEntry = {
+    type: "activity",
+    id: "activity-active-0",
+    summary: "Ran 1 command",
+    status: "completed",
+    details: [{ id: "active-0", kind: "command", label: "echo 0", command: { displayCommand: "echo 0" }, status: "completed" }],
+    turn: activeTurn,
+  };
+  const liveChunk1: AppServerThreadActivityEntry = {
+    type: "activity",
+    id: "live-tools-turn-active-1",
+    summary: "echo 1",
+    status: "in_progress",
+    details: [{ id: "active-1", kind: "command", label: "echo 1", command: { displayCommand: "echo 1", output: "a" }, status: "in_progress" }],
+    turn: activeTurn,
+  };
+  const liveChunk2: AppServerThreadActivityEntry = {
+    ...liveChunk1,
+    details: [{ id: "active-1", kind: "command", label: "echo 1", command: { displayCommand: "echo 1", output: "ab" }, status: "in_progress" }],
+  };
+
+  const first = buildTranscriptRenderItems({
+    entries: [...historicalEntries, replayActive, liveChunk1],
+    backend: "codex",
+    activeTurnId: "turn-active",
+    activeTurnStartedAt: activeStartedAt,
+    now: activeStartedAt + 120_000,
+  });
+  const second = buildTranscriptRenderItems({
+    entries: [...historicalEntries, replayActive, liveChunk2],
+    backend: "codex",
+    activeTurnId: "turn-active",
+    activeTurnStartedAt: activeStartedAt,
+    now: activeStartedAt + 120_000,
+  });
+
+  expect(first.length).toBe(second.length);
+  for (let index = 0; index < first.length - 1; index += 1) {
+    const left = first[index]!;
+    const right = second[index]!;
+    if (left.type === "workPhaseGroup" && right.type === "workPhaseGroup") {
+      expect(right.entries).toBe(left.entries);
+    } else if (left.type === "entry" && right.type === "entry") {
+      expect(right.entry).toBe(left.entry);
+    }
+  }
+});
 
 it("keeps active Codex tool groups deduplicated and unsplit across mid-turn reads", async () => {
   await fc.assert(fc.asyncProperty(scenarioArb, replay), {

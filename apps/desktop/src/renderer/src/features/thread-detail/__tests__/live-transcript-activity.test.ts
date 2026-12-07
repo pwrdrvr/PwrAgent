@@ -1474,3 +1474,47 @@ it("preserves command output, exitCode, durationMs, and outputFiles when coalesc
   });
   expect(merged[1]?.command).toBeUndefined();
 });
+
+it("mergeActivityDetails does not regress a terminal detail back to in_progress on a redelivered item/started", () => {
+  const completed: AppServerThreadActivityDetail[] = [
+    {
+      id: "cmd-1",
+      kind: "command",
+      label: "Used MCP pwragent/check",
+      status: "completed",
+      command: {
+        displayCommand: "pwragent/check()",
+        rawCommand: "pwragent/check",
+        source: "tool",
+        output: "all green",
+        exitCode: 0,
+        durationMs: 120,
+      },
+      outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "report.md" }],
+    },
+  ];
+  const staleStart: AppServerThreadActivityDetail[] = [
+    {
+      id: "cmd-1",
+      kind: "command",
+      label: "Using MCP pwragent/check",
+      status: "in_progress",
+      command: {
+        displayCommand: "pwragent/check()",
+        rawCommand: "pwragent/check",
+        source: "tool",
+      },
+    },
+  ];
+
+  const merged = mergeActivityDetails(completed, staleStart);
+  expect(merged).toHaveLength(1);
+  expect(merged[0]?.status).toBe("completed");
+  expect(merged[0]?.label).toBe("Used MCP pwragent/check");
+  expect(merged[0]?.command?.output).toBe("all green");
+  expect(merged[0]?.command?.exitCode).toBe(0);
+  expect(merged[0]?.command?.durationMs).toBe(120);
+  expect(merged[0]?.outputFiles).toEqual([
+    { kind: "projectDocument", documentId: "doc-1", name: "report.md" },
+  ]);
+});

@@ -913,7 +913,9 @@ export function buildMcpProgressDetail(
 export function mergeDetailOutputFiles(
   row: AppServerThreadActivityEntry,
   detail: AppServerThreadActivityDetail,
-  index = row.details.findIndex((item) => item.id === detail.id),
+  index = row.details.findIndex(
+    (item) => item.id === detail.id || item.id === `${detail.id}-1`,
+  ),
 ) {
   if (!detail.outputFiles?.length || detail.status !== "completed") return row;
   if (index < 0) return row;
@@ -933,6 +935,12 @@ export function mergeDetailOutputFiles(
   details[index] = { ...previous, status: detail.status, outputFiles: [...files.values()],
     ...(command ? { command } : {}), ...(detail.images?.length ? { images: detail.images } : {}) };
   return { ...row, details, status: summarizeActivityStatus(details) };
+}
+
+export function isTerminalActivityStatus(
+  status: AppServerThreadActivityDetail["status"],
+): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
 }
 
 export function summarizeActivityStatus(
@@ -1344,27 +1352,42 @@ export function mergeActivityDetails(
         merged[existingIndex] = detail;
         continue;
       }
+      const existingTerminal = isTerminalActivityStatus(existing?.status);
+      const incomingRegressesStatus =
+        existingTerminal && detail.status === "in_progress";
       const command = mergeCommandDetail(existing?.command, detail.command);
       const artifact = detail.artifact ?? existing?.artifact;
       const browserUse = detail.browserUse ?? existing?.browserUse;
       const guardianReview = detail.guardianReview ?? existing?.guardianReview;
       const imageGeneration = detail.imageGeneration ?? existing?.imageGeneration;
       const fileDiff = detail.fileDiff ?? existing?.fileDiff;
+      const outputFiles = detail.outputFiles ?? existing?.outputFiles;
+      const images = detail.images ?? existing?.images;
+      const label = incomingRegressesStatus
+        ? (existing?.label && !isGenericActivityDetailLabel(existing.label)
+            ? existing.label
+            : preferSpecificActivityDetailLabel(existing?.label, detail.label))
+        : preferSpecificActivityDetailLabel(existing?.label, detail.label);
+      const kind = incomingRegressesStatus
+        ? existing?.kind ?? detail.kind
+        : isGenericActivityDetailLabel(detail.label) &&
+            !isGenericActivityDetailLabel(existing?.label ?? "")
+          ? existing?.kind ?? detail.kind
+          : detail.kind;
       merged[existingIndex] = {
         ...existing,
         ...detail,
-        kind:
-          isGenericActivityDetailLabel(detail.label) &&
-          !isGenericActivityDetailLabel(existing?.label ?? "")
-            ? existing?.kind ?? detail.kind
-            : detail.kind,
-        label: preferSpecificActivityDetailLabel(existing?.label, detail.label),
+        kind,
+        label,
+        status: incomingRegressesStatus ? existing!.status : detail.status,
         ...(command ? { command } : {}),
         ...(artifact ? { artifact } : {}),
         ...(browserUse ? { browserUse } : {}),
         ...(guardianReview ? { guardianReview } : {}),
         ...(imageGeneration ? { imageGeneration } : {}),
         ...(fileDiff ? { fileDiff } : {}),
+        ...(outputFiles ? { outputFiles } : {}),
+        ...(images ? { images } : {}),
       };
     } else {
       if (indexById) {
@@ -1396,12 +1419,39 @@ function isGenericActivityDetailLabel(value: string): boolean {
   );
 }
 
+export function stripActivityActionIndexSuffix(detailId: string): string {
+  const dashIndex = detailId.lastIndexOf("-");
+  if (dashIndex <= 0 || dashIndex === detailId.length - 1) {
+    return detailId;
+  }
+  for (let index = dashIndex + 1; index < detailId.length; index += 1) {
+    const code = detailId.charCodeAt(index);
+    if (code < 48 || code > 57) {
+      return detailId;
+    }
+  }
+  return detailId.slice(0, dashIndex);
+}
+
+export function activityDetailMatchesCommandItemId(
+  detail: AppServerThreadActivityDetail,
+  itemId: string,
+): boolean {
+  if (detail.id === itemId) {
+    return true;
+  }
+  return (
+    detail.command !== undefined
+    && stripActivityActionIndexSuffix(detail.id) === itemId
+  );
+}
+
 export function appendCommandOutputDelta(
   entry: AppServerThreadActivityEntry,
   params: { delta: string; itemId: string }
 ): AppServerThreadActivityEntry {
   const details = entry.details.map((detail) => {
-    if (detail.id !== params.itemId) {
+    if (!activityDetailMatchesCommandItemId(detail, params.itemId)) {
       return detail;
     }
 
@@ -1433,7 +1483,11 @@ export function appendCommandOutputDeltas(
 
   let changed = false;
   const details = entry.details.map((detail) => {
-    const delta = deltasByItemId.get(detail.id);
+    const delta =
+      deltasByItemId.get(detail.id)
+      ?? (detail.command !== undefined
+        ? deltasByItemId.get(stripActivityActionIndexSuffix(detail.id))
+        : undefined);
     if (!delta) {
       return detail;
     }
