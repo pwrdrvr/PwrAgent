@@ -71,3 +71,32 @@ it("reads nothing where the window cannot open forge links", async () => {
   expect(read).not.toHaveBeenCalled();
   expect(screen.queryByText("On GitHub")).not.toBeInTheDocument();
 });
+
+it("reports its new height once when links arrive after it is shown", async () => {
+  let answer: (value: ReadProjectForgeLinksResponse) => void = () => undefined;
+  (window as Window & { pwragent?: unknown }).pwragent = {
+    readProjectForgeLinks: () => new Promise<ReadProjectForgeLinksResponse>((resolve) => { answer = resolve; }),
+  };
+  const onContentResize = vi.fn();
+  const view = render(
+    <ProjectHeaderCard
+      directory={{ ...directory, key: "directory:/resized" } as NavigationDirectoryView}
+      options={options({ onOpenForgeLink: vi.fn() })}
+      onDone={vi.fn()}
+      onContentResize={onContentResize}
+    />,
+  );
+  expect(onContentResize).not.toHaveBeenCalled();
+  await act(async () => answer(response));
+  expect(screen.getByText("On GitHub")).toBeInTheDocument();
+  expect(onContentResize).toHaveBeenCalledTimes(1);
+  view.rerender(
+    <ProjectHeaderCard
+      directory={{ ...directory, key: "directory:/resized" } as NavigationDirectoryView}
+      options={options({ onOpenForgeLink: vi.fn() })}
+      onDone={vi.fn()}
+      onContentResize={onContentResize}
+    />,
+  );
+  expect(onContentResize).toHaveBeenCalledTimes(1);
+});

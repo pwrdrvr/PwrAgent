@@ -482,8 +482,12 @@ export async function readNamedForgeRemotesForDirectory(
 ): Promise<NamedForgeRemote[]> {
   const registry = getForgeHostRegistry();
   const observation = await readParsedGitRemotes(cwd, options);
-  return observation.value.flatMap(({ name, repo }) => {
-    if (!repo) return [];
+  return observation.value.flatMap(({ name, url, repo: parsed }) => {
+    if (!parsed) return [];
+    // GitHub's SSH-over-443 endpoint names the same repositories as github.com.
+    const repo = parsed.host === "ssh.github.com" && readSshHost(url)
+      ? { ...parsed, host: "github.com" }
+      : parsed;
     const provider = registry.resolveHostKind(repo.host);
     if (!provider || !registry.isHostEnabled(provider, repo.host)) return [];
     if (!FORGE_PRODUCTS[provider].nestedNamespaces && repo.owner.includes("/")) return [];

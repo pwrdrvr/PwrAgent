@@ -1,7 +1,9 @@
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactElement,
@@ -113,10 +115,22 @@ export const ProjectHeaderCardHost = forwardRef<
   // The same trigger, read by the bridge: another header is a swap (`showsFor`).
   const triggerRef = useRef<HTMLElement | null>(null);
   bridgeCardRef.current.showsFor = (candidate) => triggerRef.current === candidate;
-  const aboutTrigger = (target: HTMLElement): void => {
+  // What the visible card renders, so a card that grows can be shown again.
+  const contentRef = useRef<(() => ReactElement) | null>(null);
+  const aboutTrigger = (target: HTMLElement, content: () => ReactElement): void => {
     triggerRef.current = target;
+    contentRef.current = content;
     setTrigger(target);
   };
+  // The tooltip measures and clamps the card when it is shown, not when its
+  // own content changes. Forge links arrive after the card opens, so the card
+  // is shown again with the same content to fit it back in the window.
+  const relayout = useCallback((): void => {
+    const target = triggerRef.current;
+    const content = contentRef.current;
+    if (!visibleRef.current || !target?.isConnected || !content) return;
+    show(target, content());
+  }, [show]);
   useEffect(() => {
     if (!visible || !trigger) return;
     trigger.setAttribute("aria-describedby", tooltipId);
@@ -155,12 +169,13 @@ export const ProjectHeaderCardHost = forwardRef<
           directory={directory}
           options={optionsRef.current}
           onDone={hide}
+          onContentResize={relayout}
         />
       );
       const card = bridgeCardRef.current;
       const wait = sidebarPrCardBridge.enterTrigger(card, target, PROJECT_CARD_HOVER_DELAY_MS);
       if (wait === 0) {
-        aboutTrigger(target);
+        aboutTrigger(target, content);
         show(target, content());
         return;
       }
@@ -170,7 +185,7 @@ export const ProjectHeaderCardHost = forwardRef<
           swapTimerRef.current = undefined;
           // Render state lags a card that took over this frame; the bridge does not.
           if (!target.isConnected || !visibleRef.current || !sidebarPrCardBridge.isShowing(card)) return;
-          aboutTrigger(target);
+          aboutTrigger(target, content);
           show(target, content());
           sidebarPrCardBridge.keep(card);
         }, wait);
@@ -178,7 +193,7 @@ export const ProjectHeaderCardHost = forwardRef<
       }
       showAfterDelay(target, () => {
         sidebarPrCardBridge.takeOver(card);
-        aboutTrigger(target);
+        aboutTrigger(target, content);
         return content();
       }, wait);
     },
@@ -195,7 +210,7 @@ export const ProjectHeaderCardHost = forwardRef<
       hide();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [getElement, hide, show, showAfterDelay]);
+  }), [getElement, hide, relayout, show, showAfterDelay]);
 
   return <>{tooltip.tooltipNode}</>;
 });
@@ -219,6 +234,8 @@ export function ProjectHeaderCard(props: {
   directory: NavigationDirectoryView;
   options: ProjectHeaderCardOptions;
   onDone: () => void;
+  /** The card's height changed after it was shown. */
+  onContentResize?: () => void;
 }): ReactElement {
   const { directory, options, onDone } = props;
   const [copied, setCopied] = useState(false);
@@ -242,6 +259,15 @@ export function ProjectHeaderCard(props: {
   const forgeLinks = useProjectForgeLinks(
     path && options.onOpenForgeLink ? directory.key : undefined,
   );
+  // Links that arrive or change after the card is up change its height.
+  const shownForgeLinks = useRef(forgeLinks);
+  const onContentResizeRef = useRef(props.onContentResize);
+  onContentResizeRef.current = props.onContentResize;
+  useLayoutEffect(() => {
+    if (shownForgeLinks.current === forgeLinks) return;
+    shownForgeLinks.current = forgeLinks;
+    onContentResizeRef.current?.();
+  }, [forgeLinks]);
 
   return (
     <>

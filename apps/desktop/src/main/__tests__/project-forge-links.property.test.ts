@@ -1,5 +1,6 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { ForgeCiClient, PROJECT_CARD_TOKEN_BUCKET_CAPACITY } from "../pr-status/forge-ci-client";
 import type { NamedForgeRemote } from "../pr-status/git-remote";
 import {
   createProjectForgeLinksReader,
@@ -202,6 +203,14 @@ describe("repository metadata", () => {
       permissions: { project_access: { access_level: 20 }, group_access: null },
     })).toEqual({ nameWithOwner: "acme/app", isFork: undefined, parent: undefined, canPush: false });
   });
+
+  it("does not call inherited or administrator GitLab access read-only", () => {
+    // GitLab reports neither level for a parent-group member or an admin.
+    expect(parseGitLabRepositoryMetadata({
+      path_with_namespace: "acme/group/app",
+      permissions: { project_access: null, group_access: null },
+    })?.canPush).toBeUndefined();
+  });
 });
 
 describe("createProjectForgeLinksReader", () => {
@@ -257,6 +266,32 @@ describe("createProjectForgeLinksReader", () => {
     expect(await read("/p")).toEqual(first);
   });
 
+  it("retries a failed refresh after the short window while keeping the last answer", async () => {
+    let now = 0;
+    let fail = false;
+    let reads = 0;
+    const read = createProjectForgeLinksReader({
+      now: () => now,
+      readRemotes: async () => remotes,
+      readRepository: async () => {
+        reads++;
+        if (fail) throw new Error("rate limited");
+        return answer;
+      },
+    });
+    await read("/p");
+    fail = true;
+    now += 5 * 60_000;
+    const kept = await read("/p");
+    expect(kept.map(({ role }) => role)).toEqual(["fork", "upstream"]);
+    expect(reads).toBe(2);
+    fail = false;
+    // 60 s later, not another five minutes, the forge is asked again.
+    now += 60_000;
+    await read("/p");
+    expect(reads).toBe(3);
+  });
+
   it("asks the forge about a bounded number of remotes, origin and upstream first", async () => {
     const many = ["fork", "a", "b", "c", "upstream", "origin"].map((name, index) => remote(name, `owner${index}/app`));
     const asked: string[] = [];
@@ -270,5 +305,27 @@ describe("createProjectForgeLinksReader", () => {
     await read("/p");
     expect(asked).toHaveLength(MAX_REPOSITORY_METADATA_READS);
     expect(asked.slice(0, 2).sort()).toEqual(["owner4", "owner5"]);
+  });
+});
+
+describe("ForgeCiClient.readRepository", () => {
+  it("spends its own budget, never the shared PR polling bucket", async () => {
+    const takeToken = vi.fn(() => true);
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ full_name: "acme/app", fork: false }));
+    const client = new ForgeCiClient({
+      gitlab: { readApi: vi.fn() },
+      enabled: () => true,
+      takeToken,
+      githubToken: async () => "test-token",
+      fetch: fetcher,
+    });
+    const repository = { provider: "github" as const, host: "github.com", owner: "acme", repo: "app" };
+    for (let index = 0; index < PROJECT_CARD_TOKEN_BUCKET_CAPACITY; index++) {
+      await client.readRepository(repository);
+    }
+    // The card budget is spent: the next read is refused, not charged to PR polling.
+    await expect(client.readRepository(repository)).rejects.toMatchObject({ code: "rate_limited" });
+    expect(takeToken).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(PROJECT_CARD_TOKEN_BUCKET_CAPACITY);
   });
 });

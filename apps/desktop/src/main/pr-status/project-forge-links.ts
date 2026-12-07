@@ -79,16 +79,19 @@ export function parseGitLabRepositoryMetadata(payload: unknown): RepositoryMetad
   if (!project) return undefined;
   const forkedFrom = record(project.forked_from_project);
   const permissions = record(project.permissions);
+  // Both levels are null for access GitLab does not report here: membership
+  // inherited from a parent group, or an instance administrator. Only a
+  // reported level says whether the viewer can push.
   const levels = permissions
     ? [record(permissions.project_access)?.access_level, record(permissions.group_access)?.access_level]
       .filter((level): level is number => typeof level === "number")
-    : undefined;
+    : [];
   return {
     nameWithOwner: nameOf(project.path_with_namespace, GITLAB_NAME),
     // GitLab omits the parent it hides, but a fork still carries the key.
     isFork: forkedFrom ? true : "forked_from_project" in project ? false : undefined,
     parent: nameOf(forkedFrom?.path_with_namespace, GITLAB_NAME),
-    canPush: levels ? levels.some((level) => level >= GITLAB_DEVELOPER_ACCESS) : undefined,
+    canPush: levels.length > 0 ? levels.some((level) => level >= GITLAB_DEVELOPER_ACCESS) : undefined,
   };
 }
 
@@ -202,7 +205,13 @@ export type ProjectForgeLinksPorts = {
 export type ProjectForgeLinksReader = (cwd: string) => Promise<ProjectForgeLink[]>;
 
 type ProjectEntry = { links?: ProjectForgeLink[]; checkedAt: number; pending?: Promise<ProjectForgeLink[]> };
-type MetadataEntry = { value: RepositoryMetadata | undefined; fetchedAt: number; pending?: Promise<RepositoryMetadata | undefined> };
+type MetadataEntry = {
+  value: RepositoryMetadata | undefined;
+  fetchedAt: number;
+  /** The last read failed; `value` is an older answer kept for display. */
+  failed?: true;
+  pending?: Promise<RepositoryMetadata | undefined>;
+};
 
 function remember<V>(map: Map<string, V>, key: string, value: V, limit: number): void {
   map.delete(key);
@@ -220,7 +229,7 @@ export function createProjectForgeLinksReader(ports: ProjectForgeLinksPorts): Pr
     const cached = repositories.get(key);
     if (cached?.pending) return cached.pending;
     if (cached) {
-      const ttl = cached.value ? REPOSITORY_METADATA_TTL_MS : REPOSITORY_METADATA_RETRY_MS;
+      const ttl = cached.value && !cached.failed ? REPOSITORY_METADATA_TTL_MS : REPOSITORY_METADATA_RETRY_MS;
       if (now() - cached.fetchedAt < ttl) return Promise.resolve(cached.value);
     }
     const pending = ports.readRepository(
@@ -230,12 +239,17 @@ export function createProjectForgeLinksReader(ports: ProjectForgeLinksPorts): Pr
       (payload) => parseRepositoryMetadata(remote.provider, payload),
       () => undefined,
     ).then((value) => {
-      // A failed refresh keeps the last good answer until the retry window.
+      // A failed refresh keeps the last good answer, and retries after the
+      // shorter window rather than trusting it for a full TTL.
       const kept = value ?? cached?.value;
-      remember(repositories, key, { value: kept, fetchedAt: now() }, MAX_CACHED_REPOSITORIES);
+      remember(repositories, key, {
+        value: kept, fetchedAt: now(), ...(value ? {} : { failed: true as const }),
+      }, MAX_CACHED_REPOSITORIES);
       return kept;
     });
-    remember(repositories, key, { value: cached?.value, fetchedAt: cached?.fetchedAt ?? 0, pending }, MAX_CACHED_REPOSITORIES);
+    remember(repositories, key, {
+      value: cached?.value, fetchedAt: cached?.fetchedAt ?? 0, ...(cached?.failed ? { failed: true as const } : {}), pending,
+    }, MAX_CACHED_REPOSITORIES);
     return pending;
   };
 
