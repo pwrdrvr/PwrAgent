@@ -1,8 +1,8 @@
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ThreadLinkProvider, useThreadLinks, type ThreadLinkContextValue } from "../thread-links";
+import { ThreadLinkProvider, useLiveThreadLink, useThreadLinks, type ResolvedThreadLink, type ThreadLinkContextValue } from "../thread-links";
 
 const noop = () => {};
 
@@ -177,4 +177,87 @@ describe("thread-link membership projection", () => {
       } finally { view.unmount(); }
     }), { numRuns: 25 });
   });
+});
+
+it("reads the current first matching summary without visiting unrelated rows", () => {
+  let visits = 0;
+  const first = thread(3);
+  const rows = [thread(0), thread(1), thread(2), first, { ...first, title: "duplicate" }];
+  const counted = new Proxy(rows, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) visits++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const view = mount(counted);
+  const ref = { backend: first.source, instanceId: "peer", threadId: first.id };
+  function check() {
+    visits = 0;
+    expect(view.read().readSummary!(ref)).toBe(rows.find((row) => row.id === first.id));
+    expect(view.read().readSummary!({ ...ref, instanceId: "another-peer" })).toBeUndefined();
+    expect(visits).toBeLessThanOrEqual(1);
+  }
+  check();
+  rows.reverse();
+  view.update(counted);
+  check();
+  rows[0] = { ...rows[0]!, updatedAt: 5 };
+  view.update(counted);
+  check();
+});
+
+it("resolves off-page links without inspecting other mounted identities", () => {
+  const context = mount([]).read();
+  let unrelatedReads = 0;
+  context.subscribe({ backend: "codex", get threadId() { unrelatedReads++; return "other"; }, title: "Other" }, noop);
+  const first = { backend: "claude", threadId: "same", title: "First" } as const;
+  const second = { backend: "codex", threadId: "same", title: "Second" } as const;
+  const releaseFirst = context.subscribe(first, noop);
+  const releaseOtherFirst = context.subscribe(first, () => {});
+  const releaseSecond = context.subscribe(second, noop);
+  const releasePeer = context.subscribe({ ...first, instanceId: "peer", title: "Peer" }, noop);
+  unrelatedReads = 0;
+  expect(context.resolve({ threadId: "same" })).toBe(first);
+  expect(context.resolve(second)).toBe(second);
+  releaseFirst();
+  expect(context.resolve({ threadId: "same" })).toBe(first);
+  releaseOtherFirst();
+  expect(context.resolve({ threadId: "same" })).toBe(second);
+  releaseSecond();
+  expect(context.resolve({ threadId: "same" })).toBeUndefined();
+  expect(context.resolve({ ...first, instanceId: "peer" })?.title).toBe("Peer");
+  releasePeer();
+  expect(unrelatedReads).toBe(0);
+});
+
+function Encounter({ link }: { link: ResolvedThreadLink }) {
+  useLiveThreadLink(link);
+  return null;
+}
+
+it("only repeats the encounter read when the linked thread itself leaves navigation", async () => {
+  const read = vi.fn(async () => ({ entries: [], complete: true, coverage: { state: "complete" } }));
+  vi.stubGlobal("pwragent", { getNavigationQueryPage: read });
+  const row = thread(0);
+  const link = { backend: row.source, threadId: row.id, instanceId: "peer", title: row.title };
+  const children = <Encounter link={link} />;
+  const provider = (rows: NavigationThreadSummary[]) =>
+    <ThreadLinkProvider threads={rows} onShowThread={noop}>{children}</ThreadLinkProvider>;
+  try {
+    const view = render(provider([]));
+    await act(async () => {});
+    expect(read).toHaveBeenCalledTimes(1);
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+    view.rerender(provider([thread(1)]));
+    await act(async () => {});
+    expect(read).toHaveBeenCalledTimes(1);
+    view.rerender(provider([row]));
+    vi.mocked(Date.now).mockReturnValue(now + 120_000);
+    view.rerender(provider([]));
+    await act(async () => {});
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
