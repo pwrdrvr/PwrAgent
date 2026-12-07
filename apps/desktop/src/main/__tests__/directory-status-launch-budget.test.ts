@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { GitDirectoryService } from "../app-server/git-directory-service";
+import * as gitExecutable from "../app-server/git-executable";
 import { bundledGitExecutable } from "../bundled-git";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { GitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
@@ -74,24 +75,51 @@ it.skipIf(process.platform === "win32")("retains a selected Git wrapper's checko
 
 it.skipIf(process.platform === "win32")("reports unavailable sync and retries when the circuit closes after the upstream read", async () => {
   const directory = await trackedWorktree();
-  let now = 1;
-  let interrupt = true;
-  const breaker = new GitLaunchCircuitBreaker({ now: () => now, maxLaunches: 1, onLog: () => {} });
+  let now = performance.now();
+  using _clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const maxLaunches = 400;
+  const breaker = new GitLaunchCircuitBreaker({ now: () => now, maxLaunches, onLog: () => {} });
+  const launched = vi.fn(runBundledGit);
   const service = new GitDirectoryService({
-    cacheTtlMs: 0,
     runGit: async (cwd, args, env) => {
-      if (interrupt && args.includes("--left-right")) {
-        breaker.admit({ cwd, args });
-        breaker.admit({ cwd, args });
+      if (args.includes("--left-right") && breaker.status().totalTrips === 0) {
+        for (let remaining = maxLaunches - breaker.status().windowLaunches; remaining > 0; remaining--) {
+          breaker.admit({ cwd, args: ["status"] });
+        }
       }
-      return await runBundledGit(cwd, args, env);
+      breaker.admit({ cwd, args });
+      return await launched(cwd, args, env);
     },
   });
 
-  await expect(service.readDirectoryStatus(directory)).resolves.toMatchObject({ syncState: "status-unavailable" });
+  const interrupted = await service.readDirectoryStatus(directory);
+  expect(interrupted).toMatchObject({ syncState: "status-unavailable", currentBranch: "topic",
+    upstreamBranch: "origin/main", originRepository: "github.com/fixture/project",
+    branches: expect.arrayContaining(["main", "topic"]) });
+  expect(interrupted?.ahead).toBeUndefined();
+  expect(interrupted?.behind).toBeUndefined();
   expect(breaker.status().open).toBe(true);
+  const coldStarts = launched.mock.calls.length;
+  await expect(service.readDirectoryStatus(directory)).resolves.toEqual(interrupted);
+  expect(launched.mock.calls).toHaveLength(coldStarts);
   now += 5_001;
   expect(breaker.status().open).toBe(false);
-  interrupt = false;
   await expect(service.readDirectoryStatus(directory)).resolves.toMatchObject({ syncState: "ahead", ahead: 1, behind: 0 });
+  expect(breaker.status().windowLaunches).toBe(launched.mock.calls.length - coldStarts);
+  expect(breaker.status().windowLaunches).toBeGreaterThan(0);
+});
+
+it.skipIf(process.platform === "win32")("does not repeat Git discovery when the bundled directory probe times out", async () => {
+  const directory = await trackedWorktree();
+  const run = gitExecutable.runGitCommand;
+  using commands = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (...args) => {
+    if (args[1].includes("--path-format=absolute")) {
+      throw Object.assign(new Error("fixture mount timed out"), { code: "ETIMEDOUT", killed: true });
+    }
+    return await run(...args);
+  });
+  await expect(new GitDirectoryService().readDirectoryStatus(directory)).resolves.toMatchObject({
+    syncState: "status-unavailable", statusUnavailableReason: "fixture mount timed out",
+  });
+  expect(commands).toHaveBeenCalledOnce();
 });

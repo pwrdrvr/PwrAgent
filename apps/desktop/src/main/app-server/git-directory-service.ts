@@ -137,32 +137,35 @@ function emptyUnlessGitCircuitOpen(error: unknown): string {
   return "";
 }
 
+const DIRECTORY_GIT_EXECUTABLE_CHANGED = new Error("Git executable changed before the directory status read");
+
 async function readBundledDirectoryHead(cwd: string, env = process.env) {
   const preference = gitCommandPreference(env);
   if (preference ? !isPackagedBundledGit(preference) : getSelectedManagedGit()) return undefined;
   const bundled = bundledGitExecutable();
   try {
     const { stdout, stderr } = await runGitCommand(cwd, [
-      "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--is-inside-work-tree", "--abbrev-ref", "HEAD",
+      "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--is-inside-work-tree",
+      "--abbrev-ref", "--revs-only", "HEAD",
     ], {
       env,
       purpose: "directory-status",
       beforeSpawn(executable) {
-        if (executable !== bundled) throw new Error("Git executable changed before the directory status read");
+        if (executable !== bundled) throw DIRECTORY_GIT_EXECUTABLE_CHANGED;
       },
     });
     const [repoRoot, commonGitDir, insideWorktree, branch, ...rest] = stdout.trimEnd().split(/\r?\n/);
-    if (!stderr && path.isAbsolute(repoRoot) && path.isAbsolute(commonGitDir) && branch && rest.length === 0) {
+    if (!stderr && path.isAbsolute(repoRoot) && path.isAbsolute(commonGitDir) && rest.length === 0) {
       // A redirected root may be a different checkout when Git runs there.
-      // Keep the original lookup sequence for paths other than the root.
-      const head = insideWorktree === "true" && path.normalize(repoRoot) === cwd
+      // Unborn HEAD has no revision output and still needs workspace inspection.
+      const head = branch && insideWorktree === "true" && path.normalize(repoRoot) === cwd
         ? { commonGitDir: path.normalize(commonGitDir), branch } : undefined;
       return { repoRoot, head };
     }
   } catch (error) {
-    if (isGitLaunchCircuitOpenError(error)) throw error;
+    if (error === DIRECTORY_GIT_EXECUTABLE_CHANGED) return undefined;
     if (isNotGitRepositoryError(error)) return null;
-    // Unborn or unusual HEADs still use the workspace inspection below.
+    throw error;
   }
   return undefined;
 }
@@ -1323,11 +1326,27 @@ export class GitDirectoryService {
       };
     }
 
+    const trackedStatus = {
+      ...origin,
+      ...unbornWorktreeAvailability,
+      currentBranch,
+      upstreamBranch,
+      defaultBranch,
+      branches,
+      baseBranches,
+      branchDetails: buildBranchDetails(),
+      baseBranchDetails: buildBaseBranchDetails(),
+      recentCommits,
+      handoffBranches,
+    };
     const counts = await runGit(
       cwd,
       ["rev-list", "--left-right", "--count", `HEAD...${upstreamBranch}`],
       gitEnv,
-    ).catch(emptyUnlessGitCircuitOpen);
+    ).catch((error: unknown) => isGitLaunchCircuitOpenError(error) ? error : "");
+    if (typeof counts !== "string") {
+      return { ...trackedStatus, syncState: "status-unavailable", statusUnavailableReason: counts.message };
+    }
     const [aheadValue, behindValue] = counts
       .split(/\s+/)
       .map((value) => Number.parseInt(value, 10));
@@ -1343,19 +1362,9 @@ export class GitDirectoryService {
             : "in-sync";
 
     return {
-      ...origin,
-      ...unbornWorktreeAvailability,
-      currentBranch,
-      upstreamBranch,
+      ...trackedStatus,
       ahead,
       behind,
-      defaultBranch,
-      branches,
-      baseBranches,
-      branchDetails: buildBranchDetails(),
-      baseBranchDetails: buildBaseBranchDetails(),
-      recentCommits,
-      handoffBranches,
       syncState,
     };
   }
