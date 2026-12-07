@@ -20,6 +20,7 @@ import { buildThreadIncidentSummary } from "@pwragent/shared/thread-incident-sum
 import {
   type AppServerReadThreadRequest,
   type AppServerReadThreadResponse,
+  type AppServerThreadActivityDetail,
   type AppServerThreadMessageEntry,
   type ThreadDisplayRead,
   THREAD_DISPLAY_MAX_ACCOUNTING_TURNS,
@@ -31,6 +32,33 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { type TokenMiserGateAccountingTotals } from "@pwragent/shared/token-miser-savings-summary";
+
+// Preserve the end of the diagnostic, where a build usually reports the error.
+const FAILURE_PREVIEW_BYTES = 1_024;
+function failurePreview(value: string | undefined): string | undefined {
+  if (!value || (value.length <= FAILURE_PREVIEW_BYTES && Buffer.byteLength(value) <= FAILURE_PREVIEW_BYTES)) return value;
+  const suffix = Buffer.from(value.slice(-FAILURE_PREVIEW_BYTES));
+  let start = suffix.length - FAILURE_PREVIEW_BYTES + Buffer.byteLength("…");
+  while ((suffix[start] & 0xc0) === 0x80) start++;
+  return "…" + suffix.toString("utf8", start);
+}
+
+function collapseActivityDetail(detail: AppServerThreadActivityDetail): AppServerThreadActivityDetail {
+  const command = detail.command;
+  if (!detail.markdown && !command?.displayCommand && !command?.rawCommand && !command?.output) return detail;
+  const failed = detail.status === "failed";
+  const markdown = failed ? failurePreview(detail.markdown) : undefined;
+  const displayCommand = failed ? failurePreview(command?.displayCommand) : "";
+  const rawCommand = failed ? failurePreview(command?.rawCommand) : undefined;
+  const output = failed ? failurePreview(command?.output) : undefined;
+  if (markdown === detail.markdown && (!command || (command.displayCommand === displayCommand
+    && command.rawCommand === rawCommand && command.output === output))) return detail;
+  return { ...detail, markdown,
+    command: command ? { ...command, displayCommand: displayCommand ?? "", rawCommand, output,
+      ...(failed && output !== command.output ? { outputDeferred: true } : {}),
+    } : undefined,
+  };
+}
 
 /** One page of the sub-agents panel, read from the card table by `readThreadSubAgentPanel`. */
 export type ThreadSubAgentPanel = {
@@ -286,6 +314,10 @@ export function projectThreadDisplay(
             && /(?:^|[/.])(?:read_thread|send_message_to_thread)$/i.test(detail.command?.rawCommand ?? "")))
         && Buffer.byteLength(JSON.stringify(entry.details.map((detail) => [detail.markdown,
           detail.command?.displayCommand, detail.command?.rawCommand, detail.command?.output]))) > 2_048) {
+        // File diffs stay available to Edits. A small failure can likewise
+        // remain complete even when the group crosses the collapse threshold.
+        const details = entry.details.map(collapseActivityDetail);
+        if (details.every((detail, index) => detail === entry.details[index])) return projected;
         const collapsedArtifacts = entry.artifacts?.length
           ? entry.artifacts
           : entry.details.flatMap((detail) =>
@@ -298,17 +330,12 @@ export function projectThreadDisplay(
             );
         return { ...projected,
           ...(collapsedArtifacts.length > 0 ? { artifacts: collapsedArtifacts } : {}),
-          detailsRef: { backend: response.backend, threadId: response.threadId,
+          detailsRef: entry.detailsRef ?? { backend: response.backend, threadId: response.threadId,
             turnId: entry.turn.id, entryId: entry.id,
             revision: createHash("sha256").update(JSON.stringify(entry.details)).digest("hex"),
             ...(entry.itemIds ? { itemIds: entry.itemIds } : {}),
           },
-          // Keep fileDiff metadata/bodies for the independent Edits panel.
-          // Only the activity's expandable command/Markdown bodies are deferred.
-          details: entry.details.map((detail) => ({
-            ...detail, markdown: undefined,
-            command: detail.command ? { ...detail.command, displayCommand: "", rawCommand: undefined, output: undefined } : undefined,
-          })),
+          details,
         };
       }
       return projected;

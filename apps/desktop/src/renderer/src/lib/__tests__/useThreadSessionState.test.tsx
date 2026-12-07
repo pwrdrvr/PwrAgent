@@ -816,7 +816,7 @@ describe("useThreadSessionState", () => {
 
     await waitForThreadHydration(result);
     expect(readThread).toHaveBeenCalledWith({
-      display: { resource: "transcript", deferReasoningBodies: true },
+      display: { resource: "transcript", deferReasoningBodies: true, deferCommandOutput: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -936,7 +936,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript", deferReasoningBodies: true },
+      display: { resource: "transcript", deferReasoningBodies: true, deferCommandOutput: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -3681,7 +3681,7 @@ describe("useThreadSessionState", () => {
       expect(readThread).toHaveBeenCalledTimes(2);
     });
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript", deferReasoningBodies: true },
+      display: { resource: "transcript", deferReasoningBodies: true, deferCommandOutput: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",

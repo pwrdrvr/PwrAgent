@@ -32,6 +32,14 @@ export function useTranscriptActivityDetails(params: {
       });
       const full = response.replay.entries.find((item) => item.type === "activity" && item.id === entry.id);
       if (full?.type !== "activity" || full.detailsRef) throw new Error("Activity details are no longer available. Reload the thread.");
+      const expected = entry.details.filter((detail) => detail.command?.outputDeferred);
+      if (expected.length) {
+        const resolved = new Set(full.details.filter((detail) => detail.command?.output && !detail.command.outputDeferred)
+          .map((detail) => detail.id));
+        if (expected.some((detail) => !resolved.has(detail.id))) {
+          throw new Error("Saved command output is unavailable. Reload the thread.");
+        }
+      }
       return full.details;
     });
     // The serialized ref includes the complete payload identity.
@@ -65,6 +73,8 @@ export function useTranscriptActivityDetails(params: {
     entry: details ? { ...entry, details, detailsRef: undefined } : entry,
     error: !details && state?.key === key ? state.error : undefined,
     load,
-    prefetch: read,
+    // Native references can point to megabytes of command output. Focus alone
+    // should not resolve them while the activity stays collapsed.
+    prefetch: ref && entry.details.some((detail) => detail.command?.outputDeferred) ? undefined : read,
   };
 }
