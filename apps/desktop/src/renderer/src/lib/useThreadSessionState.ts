@@ -8184,6 +8184,7 @@ export function useThreadSessionState(params: {
           display: {
             resource: "transcript",
             deferReasoningBodies: true,
+            ...(targetThread.source === "codex" && initialHistoryLimit !== undefined ? { deferCommandOutput: true } : {}),
             ...(federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
           },
           backend: targetThread.source,

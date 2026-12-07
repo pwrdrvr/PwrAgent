@@ -1129,6 +1129,8 @@ export type AppServerThreadFileDiff = {
 export type AppServerThreadCommandDetail = {
   displayCommand: string;
   rawCommand?: string;
+  /** The provider retained a nonempty command result. Resolve the activity before displaying it. */
+  outputDeferred?: true;
   source?: "shell" | "tool" | "agent";
   cwd?: string;
   output?: string;
@@ -1966,6 +1968,8 @@ export type ThreadDisplayRead = {
   resource: "transcript" | "activity" | "reasoning" | "accounting" | "pricing" | "native-usage" | "tools" | "incident" | "subagents" | "subagent";
   /** Opt in only when the viewer supports resolving collapsed activity details. */
   deferActivityDetails?: boolean;
+  /** Accept native command-output references on bounded transcript reads. */
+  deferCommandOutput?: boolean;
   /** Opt in only when the viewer supports resolving collapsed reasoning bodies on expand. */
   deferReasoningBodies?: boolean;
   /** New viewers load folded Pricing gate cards only on expansion. */

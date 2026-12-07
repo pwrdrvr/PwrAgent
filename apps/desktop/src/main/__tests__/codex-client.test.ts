@@ -990,6 +990,7 @@ class MockTransport implements JsonRpcTransport {
           jsonrpc: "2.0",
           id: payload.id,
           result:
+            MockTransport.threadTurnsListResultByRequest.get(`${threadId}:${cursor}:${payload.params?.itemsView}`) ??
             MockTransport.threadTurnsListResultByRequest.get(
               `${threadId}:${cursor}`,
             ) ?? { data: [], nextCursor: null, backwardsCursor: null },
@@ -7797,6 +7798,156 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("round-trips omitted output while retaining a failed sibling and a genuinely empty command", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "history";
+    const turnId = "settled";
+    const items = [
+      { id: "large", type: "commandExecution", command: "cat log", commandActions: [{ type: "read", path: "log" }], status: "completed", exitCode: 0, aggregatedOutput: "log".repeat(20_000) },
+      { id: "failed", type: "commandExecution", command: "cat log", commandActions: [{ type: "read", path: "log" }], status: "failed", exitCode: 3, aggregatedOutput: "failure-marker" },
+      { id: "empty", type: "commandExecution", command: "true", status: "completed", exitCode: 0, aggregatedOutput: "" },
+    ];
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, {
+      data: [{ id: turnId, items: [], itemsView: "notLoaded", status: "completed" }], nextCursor: null,
+    });
+    const data = items.map((item, index) => ({ turnId, item, startedAtMs: 1000 + index, completedAtMs: 2000 + index }));
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
+      data: data.map((entry) => entry.item.id === "large"
+        ? { ...entry, item: { ...entry.item, aggregatedOutput: null }, outputDeferred: true }
+        : entry), nextCursor: null,
+    });
+    MockTransport.threadItemsReadResult = { data };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+      const entry = replay.entries.find((row) => row.type === "activity")!;
+      expect(entry.detailsRef).toMatchObject({ threadId, turnId, entryId: entry.id, itemIds: items.map((item) => item.id) });
+      expect(entry.details.map((d) => [d.command?.outputDeferred, d.command?.output, d.command?.exitCode]))
+        .toEqual([[true, undefined, 0], [undefined, "failure-marker", 3], [undefined, undefined, 0]]);
+      const times = data.map((item) => [item.startedAtMs, item.completedAtMs]);
+      expect(entry.details.map((detail) => [detail.startedAtMs, detail.completedAtMs])).toEqual(times);
+      const transport = MockTransport.instances.at(-1)!;
+      expect(transport.itemResponseBytes.reduce((sum, bytes) => sum + bytes, 0)).toBeLessThan(2_048);
+      const requests = transport.sentMessages.map((message) => JSON.parse(message));
+      expect(requests.find((r) => r.method === "thread/turns/list").params.itemsView).toBe("notLoaded");
+      expect(requests.find((r) => r.method === "thread/items/list").params.deferOutput).toEqual({ commandExecution: true });
+      expect(requests.some((r) => r.method === "thread/items/read")).toBe(false);
+      const full = await client.readThreadActivity({ threadId, turnId, entryId: entry.id, itemIds: entry.detailsRef?.itemIds });
+      expect(full.details.map((d) => d.command?.output)).toEqual([items[0].aggregatedOutput, "failure-marker", undefined]);
+      expect(full.details.map((detail) => [detail.startedAtMs, detail.completedAtMs])).toEqual(times);
+      expect(full.detailsRef).toBeUndefined();
+      expect(JSON.parse(transport.sentMessages.at(-1)!).method).toBe("thread/items/read");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("reopens a deferred group after its running sibling finishes", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "history";
+    const turnId = "settled";
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+    MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, { data: [
+      { id: turnId, status: "completed", completedAt: 100, itemsView: "notLoaded", items: [] },
+    ] });
+    const cache = new Map<string, (string | undefined)[]>();
+    async function reopen(siblingStatus: "inProgress" | "completed") {
+      const full = [
+        { id: "first", command: "first", status: "completed", aggregatedOutput: "first result" },
+        { id: "second", command: "second", status: siblingStatus, aggregatedOutput: siblingStatus === "completed" ? "final result" : null },
+      ].map((item) => ({ ...item, type: "commandExecution" }));
+      MockTransport.threadItemsReadResult = { data: full.map((item) => ({ turnId, item })) };
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: full.map((item) =>
+        ({ turnId, item: { ...item, aggregatedOutput: null }, outputDeferred: item.status === "completed" })) });
+      const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+      const ref = replay.entries.find((entry) => entry.type === "activity")!.detailsRef!;
+      const key = JSON.stringify(ref);
+      if (!cache.has(key)) {
+        const expanded = await client.readThreadActivity(ref);
+        cache.set(key, expanded.details.map((detail) => detail.command?.output));
+      }
+      return cache.get(key);
+    }
+    try {
+      expect(await reopen("inProgress")).toEqual(["first result", undefined]);
+      expect(await reopen("completed")).toEqual(["first result", "final result"]);
+      expect(await reopen("completed")).toEqual(["first result", "final result"]);
+      expect(cache.size).toBe(2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each(["completed", "failed"])("carries one aggregate body across compound %s command actions", async (status) => {
+    const { extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
+    const output = "0123456789".repeat(8_000);
+    const commandActions = Array.from({ length: 8 }, (_, i) => ({ type: "unknown", name: `action ${i}` }));
+    const item = { id: "compound", type: "commandExecution", status, command: "compound",
+      aggregatedOutput: output, commandActions };
+    const replay = extractThreadReplayFromReadResult({ thread: { id: "history", turns: [
+      { id: "turn", items: [item] },
+    ] } }, { resolvingOutput: status === "completed" });
+    const entry = replay.entries.find((row) => row.type === "activity")!;
+    expect(entry.details.map((detail) => detail.label)).toEqual(commandActions.map((action) => action.name));
+    expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThan(output.length + 4_096);
+    expect(entry.details.flatMap((detail) => detail.command?.output ?? [])).toEqual([output]);
+  });
+
+  it.each(["old CLI", "multiple turns", "inProgress", "failed", "interrupted", "unsupported field", "legacy method"] as const)(
+    "keeps complete history for %s when the viewer accepts output references", async (scenario) => {
+      const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+      const threadId = "history";
+      const turnId = "turn";
+      const command = { id: "cmd", type: "commandExecution", command: "check", status: "failed", exitCode: 1, aggregatedOutput: "diagnostic" };
+      const ineligible = ["inProgress", "failed", "interrupted"].includes(scenario);
+      const items = ineligible ? Array.from({ length: 101 }, (_, i) => ({ ...command, id: `cmd-${i}` })) : [command];
+      const turn = { id: turnId, status: ineligible ? scenario : "completed", itemsView: "full", items };
+      MockTransport.readThreadResultByThreadId.set(threadId, { thread: { id: threadId, turns: [] } });
+      const turns = scenario === "multiple turns" ? [turn, { ...turn, id: "other", items: [] }] : [turn];
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}:`, { data: turns, nextCursor: null });
+      MockTransport.threadTurnsListResultByRequest.set(`${threadId}::notLoaded`, {
+        data: turns.map((row) => ({ ...row, itemsView: "notLoaded", items: [] })), nextCursor: null,
+      });
+      if (ineligible) {
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: items.slice(0, 100), nextCursor: "more" });
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:more`, { data: items.slice(100), nextCursor: null });
+      }
+      if (scenario === "old CLI") MockTransport.serverVersion = "0.173.0";
+      if (scenario === "unsupported field" || scenario === "legacy method") {
+        MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:`, [scenario === "legacy method"
+          ? { code: -32601, message: "Method not found" } : { code: -32602, message: "unknown field `deferOutput`" }]);
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, { data: [command], nextCursor: "more" });
+        MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:more`, { data: [{ type: "agentMessage", id: "answer", text: "done" }], nextCursor: null });
+      }
+      const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+      try {
+        const replay = await client.readThread({ threadId, limit: 5, deferCommandOutput: true });
+        const entry = replay.entries.find((row) => row.type === "activity")!;
+        expect(entry.detailsRef).toBeUndefined();
+        expect(entry.details[0].command).toMatchObject({ exitCode: 1, output: "diagnostic" });
+        const requests = MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message));
+        const views = requests.filter((r) => r.method === "thread/turns/list").map((r) => r.params.itemsView);
+        const itemReads = requests.filter((r) => /items\/list$/.test(r.method));
+        if (scenario === "old CLI" || scenario === "multiple turns" || ineligible) {
+          expect(views).toEqual(scenario === "old CLI" ? ["full"] : ["notLoaded", "full"]);
+          expect(itemReads).toHaveLength(0);
+        } else {
+          expect(views).toEqual(["notLoaded"]);
+          const supportedMethod = scenario === "legacy method" ? "thread/turns/items/list" : "thread/items/list";
+          expect(itemReads.map((r) => r.method)).toEqual(["thread/items/list", supportedMethod, supportedMethod]);
+          expect(itemReads[2].params).toMatchObject({ cursor: "more" });
+          expect(itemReads[2].params).not.toHaveProperty("deferOutput");
+          expect(replay.messages.at(-1)?.text).toBe("done");
+          expect(itemReads[1].params).not.toHaveProperty("deferOutput");
+        }
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   it("loads one activity from wrapped item pages without reading base history", async () => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     const threadId = "activity-thread";
@@ -7822,6 +7973,70 @@ describe("CodexAppServerClient", () => {
       expect(methods).not.toContain("thread/read");
       expect(methods).not.toContain("thread/turns/list");
       await expect(client.readThreadActivity({ threadId, turnId, entryId: "missing" })).rejects.toThrow(/no longer available/);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each([2, 4, 8])("walks each turn once for %i overlapping oversized activity reads", async (groups) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "shared-history";
+    const turnId = "large-turn";
+    const commands = Array.from({ length: groups }, (_, group) =>
+      Array.from({ length: 101 }, (_, index) => ({
+        type: "commandExecution", id: `cmd-${group}-${index}`, command: `command ${group} ${index}`,
+        aggregatedOutput: `result ${group} ${index}`, status: "completed", exitCode: 0,
+      })),
+    );
+    const items = commands.flatMap((group, index) => [
+      ...group, { type: "agentMessage", id: `boundary-${index}`, text: "Next group", phase: "commentary" },
+    ]);
+    const pages = Math.ceil(items.length / 100);
+    for (let offset = 0; offset < items.length; offset += 100) {
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:${offset || ""}`, {
+        data: items.slice(offset, offset + 100).map((item) => ({ turnId, item })),
+        nextCursor: offset + 100 < items.length ? String(offset + 100) : null, backwardsCursor: null,
+      });
+    }
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      const requests = commands.map((group) => ({ threadId, turnId,
+        entryId: `activity-${group[0].id}`, itemIds: group.map((command) => command.id),
+      }));
+      const results = await Promise.all(requests.map((request) => client.readThreadActivity(request)));
+      for (const [index, entry] of results.entries()) {
+        expect(entry.details.map((detail) => detail.command?.output)).toEqual(commands[index].map((command) => command.aggregatedOutput));
+      }
+      const transport = MockTransport.instances.at(-1)!;
+      expect(transport.itemResponseBytes).toHaveLength(pages);
+      await client.readThreadActivity(requests[0]);
+      expect(transport.itemResponseBytes).toHaveLength(pages * 2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("rejects a partial activity on a repeated cursor and retries the full walk on reopen", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "partial-thread";
+    const turnId = "partial-turn";
+    const page = (id: string, nextCursor: string | null) => ({
+      data: [{ turnId, item: { id, type: "commandExecution", command: id, status: "completed", aggregatedOutput: id } }],
+      nextCursor, backwardsCursor: null,
+    });
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, page("first", "next"));
+    MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:next`, page("second", "next"));
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    const request = { threadId, turnId, entryId: "activity-first" };
+    try {
+      await Promise.all([
+        expect(client.readThreadActivity(request)).rejects.toThrow(/repeated a thread item cursor/),
+        expect(client.readThreadActivity(request)).rejects.toThrow(/repeated a thread item cursor/),
+      ]);
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:next`, page("second", "last"));
+      MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:last`, page("third", null));
+      const complete = await client.readThreadActivity(request);
+      expect(complete.details.map((detail) => detail.command?.output)).toEqual(["first", "second", "third"]);
     } finally {
       await client.close();
     }
@@ -7858,7 +8073,7 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it.each(["unavailable", "missing", "wrong-turn", "duplicate", "unexpected-item", "non-command", "malformed"])(
+  it.each(["unavailable", "missing", "wrong-turn", "duplicate", "unexpected-item", "non-command", "still-deferred", "malformed"])(
     "falls back to complete turn items for %s bounded responses", async (scenario) => {
       const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
       const threadId = "fallback-thread";
@@ -7874,6 +8089,7 @@ describe("CodexAppServerClient", () => {
       if (scenario === "duplicate") data[1] = data[0];
       if (scenario === "unexpected-item") data[1].item.id = "unrequested";
       if (scenario === "non-command") data[1].item.type = "agentMessage";
+      if (scenario === "still-deferred") Object.assign(data[1], { outputDeferred: true });
       MockTransport.threadItemsReadResult = scenario === "malformed" ? { data: null } : { data };
       MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
         data: items.map((item) => ({ turnId, item })), nextCursor: null, backwardsCursor: null,
@@ -7966,9 +8182,7 @@ describe("CodexAppServerClient", () => {
       if (scenario === "malformed") MockTransport.threadItemsReadResult = { data: null };
       if (scenario === "duplicate") MockTransport.threadItemsReadResult = { data: [exact, exact] };
       if (scenario === "legacy") {
-        for (const cursor of ["", "more"]) {
-          MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:${cursor}`, [{ code: -32601, message: "Method not found" }]);
-        }
+        MockTransport.threadItemsListTransientErrorsByRequest.set(`${threadId}:${turnId}:`, [{ code: -32601, message: "Method not found" }]);
       }
       MockTransport.threadItemsListResultByRequest.set(`${threadId}:${turnId}:`, {
         data: items.slice(0, 2).map((item) => ({ turnId, item })), nextCursor: "more", backwardsCursor: null,
@@ -7986,7 +8200,7 @@ describe("CodexAppServerClient", () => {
         expect(requests.filter((request) => request.method === "thread/items/read").map((request) => request.params))
           .toEqual([{ threadId, turnId, itemIds: ["target"] }]);
         expect(requests.some((request) => ["thread/read", "thread/turns/list"].includes(request.method))).toBe(false);
-        expect(requests.filter((request) => request.method === "thread/items/list")).toHaveLength(scenario === "exact" ? 0 : 2);
+        expect(requests.filter((request) => request.method === "thread/items/list")).toHaveLength(scenario === "exact" ? 0 : scenario === "legacy" ? 1 : 2);
         expect(requests.filter((request) => request.method === "thread/turns/items/list")).toHaveLength(scenario === "legacy" ? 2 : 0);
       } finally { await client.close(); }
     },

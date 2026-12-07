@@ -553,7 +553,7 @@ describe("TranscriptCommandOutput", () => {
     expect(screen.getByText("No output captured.")).toBeInTheDocument();
   });
 
-  it("treats escape-only ANSI output as empty and hides the Copy output button", () => {
+  it("identifies escape-only ANSI output and hides the Copy output button", () => {
     render(
       <TranscriptCommandOutput
         detail={{
@@ -569,7 +569,8 @@ describe("TranscriptCommandOutput", () => {
       />,
     );
 
-    expect(screen.getByText("No output captured.")).toBeInTheDocument();
+    expect(screen.getByText("Output contains only terminal control characters.")).toBeInTheDocument();
+    expect(screen.queryByText("No output captured.")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy output" })).not.toBeInTheDocument();
   });
 
