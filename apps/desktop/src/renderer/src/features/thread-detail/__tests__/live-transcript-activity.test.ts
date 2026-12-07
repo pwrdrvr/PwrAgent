@@ -9,6 +9,7 @@ import {
   buildTokenUsageActivityEntry,
   buildTurnUsageActivityEntryFromLine,
   mergeActivityDetails,
+  mergeCoalescedActivityDetails,
   mergeCommandDetail,
   summarizeLiveActivity,
 } from "../live-transcript-activity";
@@ -1361,4 +1362,159 @@ it("merges multi-file patch details in linear time without quadratic id scans", 
   // Pre-fix nested findIndex performed ~count*(count+1)/2 (~12,880) id reads;
   // indexed merge reads each existing id once while building the lookup table.
   expect(idReads).toBeLessThanOrEqual(count * 3);
+});
+
+it("summarizes live shell commands as Ran N commands instead of Used N tools, matching replay", () => {
+  const cmd1 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-1",
+    command: "git status",
+    status: "completed",
+  });
+  const cmd2 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-2",
+    command: "git status",
+    status: "completed",
+  });
+  const cmd3 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "cmd-3",
+    command: "pnpm test",
+    status: "failed",
+    exitCode: 1,
+  });
+  const read1 = buildLiveToolDetails({
+    type: "commandExecution",
+    id: "read-1",
+    command: "/bin/zsh -c \"sed -n '1,40p' src/app.ts\"",
+    commandActions: [{ type: "read", path: "src/app.ts" }],
+    status: "completed",
+  });
+  const mcp1 = buildLiveToolDetails({
+    type: "mcpToolCall",
+    id: "mcp-1",
+    server: "pwragent",
+    tool: "resource_checkout_status",
+    status: "completed",
+  });
+
+  // Two identical shell commands still count both runs, never collapsing to one label or "Used 2 tools".
+  expect(summarizeLiveActivity([...cmd1, ...cmd2])).toBe("Ran 2 commands");
+  expect(summarizeLiveActivity([...cmd1, ...cmd2, ...cmd3])).toBe("Ran 3 commands");
+  expect(summarizeLiveActivity([...read1, ...cmd1, ...cmd3, ...mcp1])).toBe(
+    "Explored 1 file · Ran 2 commands · Used 1 tool",
+  );
+});
+
+it("preserves command output, exitCode, durationMs, and outputFiles when coalescing into replayed commandActions details", () => {
+  const replayedDetails: AppServerThreadActivityDetail[] = [
+    {
+      id: "exec-cmd-1",
+      kind: "command",
+      label: "rg 'FAIL' .local/run.log",
+      status: "in_progress",
+      command: {
+        displayCommand: "rg 'FAIL' .local/run.log",
+        rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+      },
+    },
+    {
+      id: "exec-read-1",
+      kind: "read",
+      label: "Read app.ts",
+      path: "src/app.ts",
+      status: "in_progress",
+    },
+  ];
+  const liveDetails: AppServerThreadActivityDetail[] = [
+    {
+      id: "exec-cmd",
+      kind: "command",
+      label: "rg 'FAIL' .local/run.log",
+      status: "failed",
+      command: {
+        displayCommand: "rg 'FAIL' .local/run.log",
+        rawCommand: "/bin/zsh -c \"rg 'FAIL' .local/run.log\"",
+        output: "FAIL src/app.test.ts",
+        exitCode: 1,
+        durationMs: 420,
+      },
+      outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "out.txt" }],
+    },
+    {
+      id: "exec-read",
+      kind: "read",
+      label: "Read app.ts",
+      path: "src/app.ts",
+      status: "completed",
+      command: {
+        displayCommand: "sed -n '1,40p' src/app.ts",
+        output: "export const ok = true;",
+      },
+    },
+  ];
+
+  const merged = mergeCoalescedActivityDetails(replayedDetails, liveDetails);
+  expect(merged).toHaveLength(2);
+  expect(merged[0]).toMatchObject({
+    id: "exec-cmd-1",
+    status: "failed",
+    command: {
+      displayCommand: "rg 'FAIL' .local/run.log",
+      output: "FAIL src/app.test.ts",
+      exitCode: 1,
+      durationMs: 420,
+    },
+    outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "out.txt" }],
+  });
+  expect(merged[1]).toMatchObject({
+    id: "exec-read-1",
+    status: "completed",
+  });
+  expect(merged[1]?.command).toBeUndefined();
+});
+
+it("mergeActivityDetails does not regress a terminal detail back to in_progress on a redelivered item/started", () => {
+  const completed: AppServerThreadActivityDetail[] = [
+    {
+      id: "cmd-1",
+      kind: "command",
+      label: "Used MCP pwragent/check",
+      status: "completed",
+      command: {
+        displayCommand: "pwragent/check()",
+        rawCommand: "pwragent/check",
+        source: "tool",
+        output: "all green",
+        exitCode: 0,
+        durationMs: 120,
+      },
+      outputFiles: [{ kind: "projectDocument", documentId: "doc-1", name: "report.md" }],
+    },
+  ];
+  const staleStart: AppServerThreadActivityDetail[] = [
+    {
+      id: "cmd-1",
+      kind: "command",
+      label: "Using MCP pwragent/check",
+      status: "in_progress",
+      command: {
+        displayCommand: "pwragent/check()",
+        rawCommand: "pwragent/check",
+        source: "tool",
+      },
+    },
+  ];
+
+  const merged = mergeActivityDetails(completed, staleStart);
+  expect(merged).toHaveLength(1);
+  expect(merged[0]?.status).toBe("completed");
+  expect(merged[0]?.label).toBe("Used MCP pwragent/check");
+  expect(merged[0]?.command?.output).toBe("all green");
+  expect(merged[0]?.command?.exitCode).toBe(0);
+  expect(merged[0]?.command?.durationMs).toBe(120);
+  expect(merged[0]?.outputFiles).toEqual([
+    { kind: "projectDocument", documentId: "doc-1", name: "report.md" },
+  ]);
 });

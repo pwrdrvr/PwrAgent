@@ -247,7 +247,7 @@ function mergeMcpProtocolActivityEntry(
   }
 
   return buildMcpProtocolActivityEntry(
-    mergeActivityDetails(current.details, next.details),
+    mergeActivityDetails(current.details, next.details, { allowStatusRegression: true }),
     current.createdAt ?? next.createdAt ?? Date.now(),
   );
 }
