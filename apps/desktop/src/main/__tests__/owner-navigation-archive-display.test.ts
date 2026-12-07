@@ -1,7 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import type { NavigationQueryRequest, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { flushAsync } from "./helpers/backend-registry-fixture";
 import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
@@ -296,12 +295,14 @@ it("a display that triggers live revalidation can refresh the archive while its 
     await flushAsync();
     expect(f.cursors()).toEqual([undefined, "50", undefined, "50"]);
     expect(f.schedules.mock.lastCall?.[1]?.callerReason).toBe("federation-navigation-query");
-    const finished = Promise.withResolvers<void>();
-    const off = f.registry.onEvent(({ notification }) => {
-      if (notification.method === "navigation/invalidated" && notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) finished.resolve();
-    });
+    expect(page.observation).toBeDefined();
     f.transport.releaseListings(false);
-    try { await finished.promise; } finally { off(); }
+    // An unchanged reconciliation advances the owner observation without
+    // invalidating sidebar pages. Observe it without starting another display.
+    await vi.waitFor(async () => {
+      const current = await loadSidebarNavigationQueryIndex({ callerReason: "navigation-query" });
+      expect(current.observedAt).toBeGreaterThan(page.observation!);
+    });
   } finally {
     clock.mockRestore();
     await f.close();
