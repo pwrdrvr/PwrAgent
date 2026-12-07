@@ -176,6 +176,41 @@ it("yields an unsent operator prompt when the native wake arrives during client 
   }
 });
 
+it("admits an operator prompt past older notifications and delivers its text after its start", async () => {
+  const db = openInMemoryStateDb();
+  const t = await wakeSession(db);
+  const metadata = Promise.withResolvers<void>();
+  const publication = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<unknown>();
+  const delivered: string[] = [];
+  try {
+    t.updates.mockImplementationOnce(() => metadata.promise);
+    t.transport.emitSessionUpdate(t.sessionId, { sessionUpdate: "available_commands_update", availableCommands: [] });
+    t.updates.mockImplementation(({ update }) => { delivered.push(update.sessionUpdate); });
+    vi.spyOn(t.transport, "request").mockReturnValueOnce(reply.promise);
+    const admission = t.client.startPrompt({ sessionId: t.sessionId, prompt: "continue", publishStarted: async () => {
+      delivered.push("start");
+      await publication.promise;
+    } });
+    t.transport.emitSessionUpdate(t.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(delivered).toEqual(["start"]);
+    metadata.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(delivered).toEqual(["start"]);
+    publication.resolve();
+    await admission;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(delivered).toEqual(["start", "agent_message_chunk"]);
+  } finally {
+    metadata.resolve();
+    publication.resolve();
+    reply.resolve({ stopReason: "end_turn" });
+    await t.client.dispose();
+    db.close();
+  }
+});
+
 it("keeps the buffered prefix while the operator failure notification is pending", async () => {
   const db = openInMemoryStateDb();
   const t = await wakeSession(db);

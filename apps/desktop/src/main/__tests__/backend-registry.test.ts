@@ -12522,6 +12522,7 @@ command = "pnpm dev"
     });
     expect(steerSession).toHaveBeenCalledWith({
       sessionId: "grok-session-1",
+      expectedTurnId: pendingTurnId,
       text: "Add blueberries",
       prompt: "Add blueberries",
       parts: [{ type: "text", text: "Add blueberries" }],

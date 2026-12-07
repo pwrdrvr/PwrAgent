@@ -3109,9 +3109,17 @@ export class AcpAgentClient {
         dispatched = true;
         activeTurn.promptDispatched = true;
         const accepted = { sessionId: params.sessionId, turnId };
-        acceptance.resolve(params.publishStarted
-          ? this.enqueueSessionNotification(params.sessionId, params.publishStarted).then(() => accepted)
-          : accepted);
+        if (params.publishStarted) {
+          // An older usage or metadata listener can be waiting for this start.
+          // Publish independently, and order subsequent frames behind it.
+          const started = Promise.resolve().then(params.publishStarted).catch((error: unknown) => {
+            acpClientLog.warn("Could not publish dispatched ACP turn start", { turnId, error: String(error) });
+          });
+          void this.enqueueSessionNotification(params.sessionId, () => started);
+          acceptance.resolve(started.then(() => accepted));
+        } else {
+          acceptance.resolve(accepted);
+        }
       },
     });
     this.observeActiveTurnPrompt({

@@ -8313,6 +8313,8 @@ export class DesktopBackendRegistry {
       });
       throw error;
     }
+    // Runtime clients that acknowledge dispatch directly also need an owner start.
+    if (grok && !startPublication) await publishStarted();
     this.invalidateThreadListCache(params.backend);
     // ACP agents report no user item for the prompt itself. Publish the copy
     // the owner just recorded, under the replay's id, so a window that holds
@@ -16059,10 +16061,10 @@ export class DesktopBackendRegistry {
     // Invoke cancel without an intervening await after the final active-turn
     // check. The shared ACP prompt lock prevents the next queued prompt from
     // starting until this cancellation request has been delivered.
-    const cancellation = lease
-      ? lease.client.cancelSession(params.threadId, params.backend === "acp:grok" ? params.turnId : undefined)
-      : this.acpBackend.cancelRunningSession(params.backend, params.threadId);
-    if (await cancellation === false) {
+    if (lease) {
+      if (params.backend === "acp:grok") await lease.client.cancelSession(params.threadId, params.turnId);
+      else await lease.client.cancelSession(params.threadId);
+    } else if (await this.acpBackend.cancelRunningSession(params.backend, params.threadId) === false) {
       throw new Error("The process running this Antigravity turn has disconnected.");
     }
     // A native wake has no outstanding session/prompt. Its own correlated
