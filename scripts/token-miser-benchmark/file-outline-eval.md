@@ -1,6 +1,6 @@
 # One-shot file outline evaluation
 
-Claude Sonnet 5.5 used the optional outline in **0 of 3** one-shot code questions. When instructed to use it, Claude made 23 successful outline calls across six runs. Against six paired baselines, guided runs returned 17.6% fewer tool-result bytes and used 11.1% less at list prices, with 21 more model turns. Both arms met 15 of 18 criteria according to the blinded decision model.
+Claude Sonnet 5.5 used the optional outline in **0 of 3** one-shot code questions. When instructed to use it, Claude made 23 successful outline calls across six runs. Against six paired baselines, guided runs returned 17.6% fewer tool-result bytes and used 11.1% less at list prices, with 21 more tool calls and six more distinct assistant messages. Both arms met 15 of 18 criteria according to the blinded decision model.
 
 ## Cases and controls
 
@@ -20,17 +20,21 @@ The first baseline/optional pair ran baseline first for tooltips and Settled, op
 
 ## Measurements
 
-| Arm | Runs | Outline calls | All tool calls | Model turns | Tool-result text bytes | Sum of session seconds | List-price USD | Judge criteria |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline | 6 | 0 | 74 | 80 | 476,715 | 158.88 | 1.19483 | 15/18 |
-| Optional | 3 | 0 | 31 | 34 | 215,917 | 73.13 | 0.55876 | 8/9 |
-| Guided | 6 | 23 | 95 | 101 | 392,643 | 163.52 | 1.06209 | 15/18 |
+| Arm | Runs | Outline calls | All tool calls | CLI `num_turns` | Assistant messages | Tool-result text bytes | Sum of session seconds | List-price USD | Judge criteria |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 6 | 0 | 74 | 80 | 32 | 476,715 | 158.88 | 1.19483 | 15/18 |
+| Optional | 3 | 0 | 31 | 34 | 17 | 215,917 | 73.13 | 0.55876 | 8/9 |
+| Guided | 6 | 23 | 95 | 101 | 38 | 392,643 | 163.52 | 1.06209 | 15/18 |
 
 | Paired case (two runs per arm) | Baseline USD | Guided USD | Change |
 | --- | ---: | ---: | ---: |
 | Tooltips | 0.4889 | 0.4083 | −16.5% |
 | Timeout | 0.3801 | 0.3734 | −1.8% |
 | Settled | 0.3259 | 0.2803 | −14.0% |
+
+Across these traces, CLI `num_turns` equaled tool calls plus one final answer per session. Grouping streamed assistant events by `message.id` captures batching. The 23 outline calls appeared in nine assistant messages. Each guided session also made one successful ToolSearch for the exact outline tool, batched with Grep. Guided sessions used five fewer Greps (35 vs 40) and three fewer Reads (31 vs 34). These changes account for all 21 additional tool calls.
+
+Every outline call returned symbols. None failed validation or retried the same arguments within its session. Three results offered a next page and Claude requested none. On both tooltip runs Claude requested an unfiltered outline of `ThreadMarkdown.tsx`. Replaying it at the pinned revision returned 4,062 bytes on page one, before the relevant helper. Passing `query: "tooltip"` returned only `2092-2103 function localFileLinkTooltip` in 92 bytes including the header.
 
 The timeout repeat cost slightly more with guidance ($0.1868 vs $0.1803). Guided runs created fewer cache tokens (191,916 vs 229,237) and read more cached tokens (609,737 vs 489,835). Output was similar (23,330 vs 22,877 tokens). Prices come from the CLI's per-model usage with `costBasis: list`. Byte counts sum UTF-8 tool-result text from the CLI stream and exclude prompts, tool schemas and protocol framing. Model usage includes those costs. The optional runs demonstrate that costs vary even when the agent never calls the extra tool.
 
