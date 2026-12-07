@@ -681,9 +681,12 @@ describe("Tangerine Terminal theme contract", () => {
     );
     // Keyboard focus scrolled to the bottom edge must clear the stuck
     // divider: a headless Tab walk through 60 pins left 4 focused rows
-    // partly behind it without this.
+    // partly behind it without this. The selected thread's bottom dock adds
+    // its lift: the dividers rise by it and the card fills the strip below.
     const dividerHeight = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
-    expect(list).toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${dividerHeight}px;`));
+    expect(list).toMatch(new RegExp(
+      `\\bscroll-padding-bottom:\\s*calc\\(${dividerHeight}px \\+ var\\(--selected-thread-dock-lift, 0px\\)\\);`,
+    ));
   });
 
   it("keys every sibling combinator to a class, id, or attribute", () => {
@@ -783,9 +786,11 @@ describe("Tangerine Terminal theme contract", () => {
       expect({ settledBottom, unpinnedBottom }, `lift ${lift}`)
         .toEqual({ settledBottom: lift, unpinnedBottom: settledBottom + height });
     }
-    // Focus scrolling clears the pair, not one band.
+    // Focus scrolling clears the pair, not one band, and the dock's lift.
     expect(extractRuleBody(css, ".directory-list:has(.directory-row__threads--settled)"))
-      .toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${height * 2}px;`));
+      .toMatch(new RegExp(
+        `\\bscroll-padding-bottom:\\s*calc\\(${height * 2}px \\+ var\\(--selected-thread-dock-lift, 0px\\)\\);`,
+      ));
   });
 
   it("does not leave unresolved theme token references in app.css", () => {

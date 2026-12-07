@@ -12101,8 +12101,11 @@ button.stack-display__thread,
   padding-bottom: var(--directory-list-end-pad);
   /* Tab into a pinned row at the bottom edge and the browser scrolls it
      only as far as the edge, behind that stuck divider (its 24px
-     min-height), focus ring and all. Native focus scrolling honours this. */
-  scroll-padding-bottom: 24px;
+     min-height), focus ring and all. Native focus scrolling honours this.
+     While the selected thread docks at the bottom, the dividers rise by
+     its reserve and the card fills the strip below, so focus clears that
+     too, as `--directory-focus-stuck-dock` does at the top. */
+  scroll-padding-bottom: calc(24px + var(--selected-thread-dock-lift, 0px));
 }
 
 .directory-row {
@@ -13062,11 +13065,11 @@ button.stack-display__thread,
 /* Focus scrolling must clear every stacked bottom band. */
 .directory-list:has(.directory-row__threads--snoozed),
 .directory-list:has(.directory-row__threads--settled) {
-  scroll-padding-bottom: 48px;
+  scroll-padding-bottom: calc(48px + var(--selected-thread-dock-lift, 0px));
 }
 
 .directory-list:has(.directory-row__threads--snoozed.directory-row__threads--settled) {
-  scroll-padding-bottom: 72px;
+  scroll-padding-bottom: calc(72px + var(--selected-thread-dock-lift, 0px));
 }
 
 :root:not([data-native-drag-active]) .directory-row__thread-divider:hover:not(:disabled) {
