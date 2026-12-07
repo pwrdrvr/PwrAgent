@@ -1,51 +1,16 @@
 import { useEffect, useState } from "react";
-import type { ComposerDraftSnapshotRecord } from "@pwragent/shared/contracts/composer-drafts";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useThreadLinks } from "../../lib/thread-links";
-import type { ComposerSkillToken } from "./ComposerInputTypes";
-import { serializeDraftWithSkillTokens } from "./composer-mention-tokens";
 import {
-  recentSentMessages,
+  recentFromSentDrafts,
+  recentSentDraftsRequest,
+  threadKey,
+  type LoadedThreadProject,
   type RecentSentMessage,
-  type SentMessageEntry,
 } from "./recent-sent-messages";
 
 const NO_MESSAGES: RecentSentMessage[] = [];
-/** Journal rows read per opening; the tab keeps at most 50 after filtering. */
-const SENT_READ_LIMIT = 200;
-
-/** Canonical Markdown for a journaled message, chips included. */
-function sentDraftBody(record: ComposerDraftSnapshotRecord): string {
-  return record.textFormat === "canonical-markdown"
-    ? record.text
-    : serializeDraftWithSkillTokens(record.text, record.skillTokens as ComposerSkillToken[]);
-}
-
-export function threadKey(backend: string | undefined, threadId: string | undefined): string | undefined {
-  return backend && threadId ? `${backend}\u0000${threadId}` : undefined;
-}
-
-/**
- * Where a journaled message was sent: the project of its thread's loaded
- * navigation row, or of the launchpad directory it started from. `null`
- * means unknown (a thread that is not loaded), which drops the message, so
- * another project's text never shows here by accident.
- */
-export function sentDraftProjectPath(
-  record: Pick<ComposerDraftSnapshotRecord, "backend" | "threadId" | "directoryKey" | "scopeKind">,
-  /** Each known thread's project checkout, by `threadKey`; `""` for none. */
-  threads: ReadonlyMap<string, string>,
-): string | undefined | null {
-  if (record.scopeKind === "launchpad") {
-    return record.directoryKey?.startsWith("directory:")
-      ? record.directoryKey.slice("directory:".length) || null
-      : null;
-  }
-  const key = threadKey(record.backend, record.threadId);
-  const project = key ? threads.get(key) : undefined;
-  return project === undefined ? null : project || undefined;
-}
 
 /**
  * The Recent tab's messages, read again every time `enabled` turns on (the
@@ -64,37 +29,40 @@ export function useRecentSentMessages(params: {
   const [loaded, setLoaded] = useState<{ key: string; messages: RecentSentMessage[] }>();
   const key = params.projectPath ?? "";
   const { enabled, projectPath } = params;
-  const ownKey = threadKey(params.thread?.source, params.thread?.id);
+  const ownBackend = params.thread?.source;
+  const ownThreadId = params.thread?.id;
+  const ownKey = threadKey(ownBackend, ownThreadId);
 
   useEffect(() => {
     if (!enabled || !list) return;
     let current = true;
-    void list({ limit: SENT_READ_LIMIT }).then((response) => {
+    const loadedThreads: LoadedThreadProject[] = (readLoadedThreads?.() ?? []).map((row) => ({
+      backend: row.source,
+      threadId: row.id,
+      projectPath: row.linkedDirectories[0]?.path,
+    }));
+    void list(recentSentDraftsRequest({
+      threads: loadedThreads,
+      ...(ownBackend && ownThreadId ? { ownThread: { backend: ownBackend, threadId: ownThreadId } } : {}),
+      projectPath,
+    })).then((response) => {
       if (!current) return;
       const threads = new Map<string, string>();
-      for (const row of readLoadedThreads?.() ?? []) {
-        const rowKey = threadKey(row.source, row.id);
-        if (rowKey) threads.set(rowKey, row.linkedDirectories[0]?.path ?? "");
+      for (const row of loadedThreads) {
+        const rowKey = threadKey(row.backend, row.threadId);
+        if (rowKey) threads.set(rowKey, row.projectPath ?? "");
       }
-      if (ownKey) threads.set(ownKey, projectPath ?? "");
-      const entries: SentMessageEntry[] = [];
-      for (const record of response.drafts) {
-        const project = sentDraftProjectPath(record, threads);
-        if (project === null) continue;
-        entries.push({
-          body: sentDraftBody(record),
-          sentAt: record.updatedAt,
-          ...(project ? { projectPath: project } : {}),
-        });
-      }
-      setLoaded({ key, messages: recentSentMessages(entries, projectPath) });
+      setLoaded({
+        key,
+        messages: recentFromSentDrafts({ drafts: response.drafts, threads, ownThreadKey: ownKey, projectPath }),
+      });
     }, () => {
       if (current) setLoaded({ key, messages: NO_MESSAGES });
     });
     return () => {
       current = false;
     };
-  }, [enabled, key, list, ownKey, projectPath, readLoadedThreads]);
+  }, [enabled, key, list, ownBackend, ownKey, ownThreadId, projectPath, readLoadedThreads]);
 
   return loaded?.key === key ? loaded.messages : NO_MESSAGES;
 }

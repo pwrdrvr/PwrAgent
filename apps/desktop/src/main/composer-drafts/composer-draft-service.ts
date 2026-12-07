@@ -50,9 +50,13 @@ export function listComposerDraftLatest(request?: ListComposerDraftLatestRequest
 
 export function listSentComposerDrafts(request?: ListSentComposerDraftsRequest): ListSentComposerDraftsResponse {
   const limit = typeof request?.limit === "number" ? request.limit : undefined;
+  const scope = parseSentScope(request?.scope);
   // The Recent tab needs text, chips, scope and time. Attachments (pasted
   // images can be data URLs) and the editor document stay in main.
-  const drafts = createComposerDraftStorage().listSent(limit).map((draft) => ({
+  const drafts = createComposerDraftStorage().listSent({
+    ...(limit !== undefined ? { limit } : {}),
+    ...(scope ? { scope } : {}),
+  }).map((draft) => ({
     ...draft,
     imageAttachments: [],
     fileAttachments: undefined,
@@ -60,3 +64,23 @@ export function listSentComposerDrafts(request?: ListSentComposerDraftsRequest):
   }));
   return { drafts };
 }
+
+/** The renderer's project scope, checked: strings only, and a bounded list. */
+function parseSentScope(value: unknown): NonNullable<ListSentComposerDraftsRequest["scope"]> | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { threads, directoryKeys } = value as { threads?: unknown; directoryKeys?: unknown };
+  if (!Array.isArray(threads) || !Array.isArray(directoryKeys)) return undefined;
+  return {
+    threads: threads
+      .filter((thread): thread is { backend: string; threadId: string } =>
+        Boolean(thread) && typeof thread.backend === "string" && typeof thread.threadId === "string")
+      .slice(0, SENT_SCOPE_MAX_ENTRIES)
+      .map(({ backend, threadId }) => ({ backend, threadId })),
+    directoryKeys: directoryKeys
+      .filter((key): key is string => typeof key === "string")
+      .slice(0, SENT_SCOPE_MAX_ENTRIES),
+  };
+}
+
+/** More threads than any sidebar loads; bounds a malformed request. */
+const SENT_SCOPE_MAX_ENTRIES = 5_000;

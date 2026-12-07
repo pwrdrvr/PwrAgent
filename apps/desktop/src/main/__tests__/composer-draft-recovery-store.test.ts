@@ -194,7 +194,7 @@ describe("ComposerDraftRecoveryStore", () => {
     const listed = await measureSqliteWrites(() => store.listSent());
     expect(listed.writes.commits).toBe(0);
     expect(listed.result.map((draft) => draft.text)).toEqual(["Newer send", "Older send"]);
-    expect(store.listSent(1).map((draft) => draft.text)).toEqual(["Newer send"]);
+    expect(store.listSent({ limit: 1 }).map((draft) => draft.text)).toEqual(["Newer send"]);
   });
 
   it("does not return same-id thread drafts from a different backend", () => {
