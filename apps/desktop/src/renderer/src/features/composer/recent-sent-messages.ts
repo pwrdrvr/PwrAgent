@@ -58,13 +58,13 @@ export function filterRecentSentMessages(
   return needle ? messages.filter((message) => message.body.toLowerCase().includes(needle)) : [...messages];
 }
 
-/** "now", "5m", "3h", "2d", "6w": the age column of a Recent row. */
+/** "just now", "5m ago", "3h ago", "2d ago", "6w ago": a Recent row's age. */
 export function formatSentAge(sentAt: number, now: number): string {
   const minutes = Math.floor(Math.max(0, now - sentAt) / 60_000);
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h`;
+  if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
-  return days < 14 ? `${days}d` : `${Math.floor(days / 7)}w`;
+  return days < 14 ? `${days}d ago` : `${Math.floor(days / 7)}w ago`;
 }

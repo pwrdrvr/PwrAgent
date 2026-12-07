@@ -61308,6 +61308,16 @@ button.stepped-bar__tick:focus-visible {
   color: var(--text-primary);
 }
 
+/* A Recent row's age is a time, not a source: plain and as written, so
+   "4m ago" never reads as "4M". */
+.composer__autocomplete-source--recent {
+  border-color: transparent;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  text-transform: none;
+}
+
 /* Provider badges take the base treatment — outline-only, no fill. They
    used to carry `background: var(--bg-panel)`, which is darker than the
    accent tint behind it and read as a hole punched in the highlighted

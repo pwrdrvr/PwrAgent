@@ -62,12 +62,12 @@ describe("the / picker's Recent tab", () => {
 
 describe("a Recent row's age", () => {
   it.each([
-    [0, "now"],
-    [59_000, "now"],
-    [5 * 60_000, "5m"],
-    [3 * 3_600_000, "3h"],
-    [2 * 86_400_000, "2d"],
-    [42 * 86_400_000, "6w"],
+    [0, "just now"],
+    [59_000, "just now"],
+    [5 * 60_000, "5m ago"],
+    [3 * 3_600_000, "3h ago"],
+    [2 * 86_400_000, "2d ago"],
+    [42 * 86_400_000, "6w ago"],
   ])("reads %i ms as %s", (age, label) => {
     expect(formatSentAge(1_000_000_000_000 - age, 1_000_000_000_000)).toBe(label);
   });
