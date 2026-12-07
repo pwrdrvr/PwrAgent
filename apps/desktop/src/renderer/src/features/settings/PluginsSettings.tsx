@@ -72,6 +72,22 @@ import {
   type QuickPasteBatchResult,
 } from "./McpQuickPasteZone";
 import { AgentMcpImportView } from "./AgentMcpImportView";
+import { McpServerIconBadge } from "./McpServerIconBadge";
+import { McpSignInPanel } from "./McpSignInPanel";
+import {
+  RemoteConnectionFields,
+  appendOrFindRemoteHeader,
+  emptyRemoteConnectionDraft,
+  hasConfiguredOAuthClient,
+  hasFlaggedRemoteHeaders,
+  hasUnfilledSecretHeaders,
+  remoteConnectionDraftFromImportPreview,
+  remoteConnectionDraftFromParsedRemote,
+  remoteConnectionDraftFromRecord,
+  remoteHeadersInput,
+  remoteOAuthClientInput,
+  type RemoteConnectionDraft,
+} from "./RemoteConnectionFields";
 import {
   countMcpServerHealth,
   describeManagedMcpConnectionTools,
@@ -237,11 +253,45 @@ type ConnectionEditDraft = {
     /** Threads running it now; saving a changed launch restarts them. */
     runningIn: number;
   };
+  /** Present for a remote HTTP server (headers and optional custom OAuth client). */
+  remote?: {
+    draft: RemoteConnectionDraft;
+    hadOAuthClient: boolean;
+    authMode: "oauth" | "none";
+  };
 };
 
 function editDraftRepointsServer(draft: ConnectionEditDraft): boolean {
   if (draft.local || draft.github) return false;
   return draft.serverUrl.trim() !== draft.originalServerUrl.trim();
+}
+
+function remoteProbeNeedsIssuerPin(
+  probe: ProbeMcpConnectionResponse | undefined,
+  draft: RemoteConnectionDraft,
+): string | undefined {
+  if (!probe?.ok || probe.authMode !== "oauth" || !probe.issuer) return undefined;
+  const hasSecret = Boolean(draft.oauthClient.clientSecret.trim() || draft.oauthClient.storedSecret);
+  if (!hasSecret || draft.oauthClient.issuer.trim()) return undefined;
+  try {
+    const serverOrigin = new URL(probe.serverUrl).origin;
+    const issuerOrigin = new URL(probe.issuer).origin;
+    if (issuerOrigin !== serverOrigin) {
+      return new URL(probe.issuer).host;
+    }
+  } catch {
+    // Ignore malformed URLs.
+  }
+  return undefined;
+}
+
+function probeIssuerHost(issuer: string | undefined): string | undefined {
+  if (!issuer) return undefined;
+  try {
+    return new URL(issuer).host;
+  } catch {
+    return issuer;
+  }
 }
 
 /** Take one from `key`'s count, dropping the key at zero. Returns the count before. */
@@ -385,6 +435,14 @@ export function PluginsSettings(props: {
   const [connectionName, setConnectionName] = useState("");
   const [connectionUrl, setConnectionUrl] = useState("");
   const [ipcBearerToken, setIpcBearerToken] = useState("");
+  const [remoteDraft, setRemoteDraft] = useState<RemoteConnectionDraft>(
+    emptyRemoteConnectionDraft,
+  );
+  const [remoteOAuthExpanded, setRemoteOAuthExpanded] = useState(false);
+  const [remoteOAuthRevealed, setRemoteOAuthRevealed] = useState(false);
+  const [remoteFocusHeaderKey, setRemoteFocusHeaderKey] = useState<string>();
+  const remoteClientIdRef = useRef<HTMLInputElement>(null);
+  const [connectionEditOAuthExpanded, setConnectionEditOAuthExpanded] = useState(false);
   const [probe, setProbe] = useState<ProbeMcpConnectionResponse>();
   const [connectionAddKind, setConnectionAddKind] =
     useState<ConnectionAddKind>("remote");
@@ -709,6 +767,38 @@ export function PluginsSettings(props: {
     void loadServers();
     void loadConnections();
   }, [loadConnections, loadServers]);
+
+  // Resolve favicons for remote HTTP connections on demand (never during
+  // headless status listing), once per server URL in this session.
+  const iconRequestedUrlsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const resolveIcons = props.desktopApi?.resolveMcpConnectionIcons;
+    if (!resolveIcons) return;
+    const pendingIds: string[] = [];
+    for (const connection of connections) {
+      if (
+        connection.kind === "remote"
+        && !isMcpIpcUrl(connection.serverUrl)
+        && !connection.iconDataUrl
+        && !iconRequestedUrlsRef.current.has(connection.serverUrl)
+      ) {
+        iconRequestedUrlsRef.current.add(connection.serverUrl);
+        pendingIds.push(connection.id);
+      }
+    }
+    if (pendingIds.length === 0) return;
+    let active = true;
+    void resolveIcons({ connectionIds: pendingIds }).then((result) => {
+      if (!active || !result?.icons) return;
+      const icons = result.icons;
+      if (Object.keys(icons).length === 0) return;
+      setConnections((current) => current.map((item) =>
+        icons[item.id] && !item.iconDataUrl
+          ? { ...item, iconDataUrl: icons[item.id] }
+          : item));
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [connections, props.desktopApi]);
 
   // A connection an agent added, or a Sandboxer answer that changed, shows
   // without a manual refresh. This pane's own actions reload already; the
@@ -1150,17 +1240,30 @@ export function PluginsSettings(props: {
    * raw OAuth error. Probing first means nothing is written until the screen
    * can say what it found.
    */
-  const checkConnection = async () => {
+  const checkConnection = async (overrideDraft?: RemoteConnectionDraft) => {
     if (connectionPending || !props.desktopApi?.probeMcpConnection) return;
+    const activeDraft = overrideDraft ?? remoteDraft;
     setConnectionPending({ kind: "probe" });
     setConnectionNotice(undefined);
     try {
+      const headers = !isMcpIpcUrl(connectionUrl)
+        ? remoteHeadersInput(activeDraft.headers)
+        : [];
       const result = await props.desktopApi.probeMcpConnection({
         serverUrl: connectionUrl,
+        ...(headers.length > 0 ? { headers } : {}),
       });
       setProbe(result);
       if (result.ok && !connectionName.trim() && result.serverName) {
         setConnectionName(result.serverName);
+      }
+      if (result.ok && result.requiresCustomOAuthClient) {
+        setRemoteOAuthExpanded(true);
+        setRemoteOAuthRevealed(true);
+        window.requestAnimationFrame(() => {
+          remoteClientIdRef.current?.scrollIntoView?.({ block: "nearest" });
+          remoteClientIdRef.current?.focus();
+        });
       }
     } catch (error) {
       setConnectionNotice({
@@ -1174,7 +1277,7 @@ export function PluginsSettings(props: {
 
   const createConnection = async () => {
     if (connectionPending || !props.desktopApi?.createMcpConnection) return;
-    if (!probe?.ok) {
+    if (!probe?.ok || probe.requiresHeaders || Boolean(remoteProbeNeedsIssuerPin(probe, remoteDraft))) {
       await checkConnection();
       return;
     }
@@ -1184,16 +1287,28 @@ export function PluginsSettings(props: {
       text: `Adding ${connectionName.trim() || "MCP connection"}...`,
     });
     try {
+      const ipc = isMcpIpcUrl(probe.serverUrl);
+      const headers = !ipc ? remoteHeadersInput(remoteDraft.headers) : [];
+      const oauthClient = !ipc && probe.authMode === "oauth"
+        ? remoteOAuthClientInput(remoteDraft.oauthClient, false) ?? undefined
+        : undefined;
       const response = await props.desktopApi.createMcpConnection({
         displayName: connectionName,
         // The probe resolves discovery redirects, so store what it reached
         // rather than what was typed.
         serverUrl: probe.serverUrl,
-        ...(isMcpIpcUrl(probe.serverUrl) && ipcBearerToken ? { ipcBearerToken } : {}),
+        ...(!ipc && probe.authMode === "none" ? { authMode: "none" as const } : {}),
+        ...(headers.length > 0 ? { headers } : {}),
+        ...(oauthClient ? { oauthClient } : {}),
+        ...(ipc && ipcBearerToken ? { ipcBearerToken } : {}),
       });
       setConnectionName("");
       setConnectionUrl("");
       setIpcBearerToken("");
+      setRemoteDraft(emptyRemoteConnectionDraft());
+      setRemoteOAuthExpanded(false);
+      setRemoteOAuthRevealed(false);
+      setRemoteFocusHeaderKey(undefined);
       setProbe(undefined);
       await loadConnections();
       // The sign-in that follows is carried by the new row, so the store
@@ -1583,6 +1698,20 @@ export function PluginsSettings(props: {
             displayName: draft.displayName,
             serverUrl: draft.serverUrl,
             ...(draft.autoReauthorize !== draft.originalAutoReauthorize ? { autoReauthorize: draft.autoReauthorize } : {}),
+            ...(draft.remote && !isMcpIpcUrl(draft.serverUrl)
+              ? {
+                  headers: remoteHeadersInput(draft.remote.draft.headers),
+                  ...(draft.remote.authMode === "oauth"
+                    ? (() => {
+                        const oauthClient = remoteOAuthClientInput(
+                          draft.remote.draft.oauthClient,
+                          draft.remote.hadOAuthClient,
+                        );
+                        return oauthClient !== undefined ? { oauthClient } : {};
+                      })()
+                    : {}),
+                }
+              : {}),
             // Blank keeps the stored token, as the line under the box says;
             // only an explicit Remove ("") or a real token changes it. Main
             // trims, so spaces alone would otherwise delete it.
@@ -1942,7 +2071,12 @@ export function PluginsSettings(props: {
       }
       onChanged={loadConnections}
       onDisconnect={() => void disconnectConnection(connection)}
-      onEdit={() =>
+      onEdit={() => {
+        const isRemoteHttp = connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl);
+        const initialRemoteDraft = isRemoteHttp
+          ? remoteConnectionDraftFromRecord(connection)
+          : undefined;
+        setConnectionEditOAuthExpanded(Boolean(connection.oauthClient));
         setConnectionEdit({
           connectionId: connection.id,
           displayName: connection.displayName,
@@ -1952,6 +2086,15 @@ export function PluginsSettings(props: {
             autoReauthorize: connection.autoReauthorize === true,
             originalAutoReauthorize: connection.autoReauthorize === true,
           } : {}),
+          ...(initialRemoteDraft
+            ? {
+                remote: {
+                  draft: initialRemoteDraft,
+                  hadOAuthClient: Boolean(connection.oauthClient),
+                  authMode: connection.authMode === "none" ? "none" : "oauth",
+                },
+              }
+            : {}),
           ...(connection.stdio
             ? {
                 local: {
@@ -1968,8 +2111,8 @@ export function PluginsSettings(props: {
                 },
               }
             : {}),
-        })
-      }
+        });
+      }}
       onNotice={setConnectionNotice}
       onRemove={() => setConnectionRemoveCandidate(connection)}
     />
@@ -1982,6 +2125,11 @@ export function PluginsSettings(props: {
       setConnectionAddKind("remote");
       setConnectionUrl(draft.serverUrl);
       setIpcBearerToken(draft.ipcBearerToken ?? "");
+      const nextRemote = remoteConnectionDraftFromParsedRemote(draft);
+      setRemoteDraft(nextRemote);
+      setRemoteOAuthExpanded(hasConfiguredOAuthClient(nextRemote.oauthClient));
+      setRemoteOAuthRevealed(false);
+      setRemoteFocusHeaderKey(undefined);
       setProbe(undefined);
     } else {
       setConnectionAddKind("local");
@@ -2015,9 +2163,18 @@ export function PluginsSettings(props: {
       for (const { index, draft } of items) {
         try {
           if (draft.kind === "remote") {
+            const headers = !isMcpIpcUrl(draft.serverUrl) && draft.headers.length > 0
+              ? draft.headers.map((entry) => ({
+                  name: entry.name,
+                  secret: entry.secret,
+                  value: entry.value,
+                }))
+              : undefined;
             await createApi({
               displayName: draft.suggestedName,
               serverUrl: draft.serverUrl,
+              ...(headers ? { headers } : {}),
+              ...(draft.oauthClient ? { oauthClient: draft.oauthClient } : {}),
               ...(draft.ipcBearerToken ? { ipcBearerToken: draft.ipcBearerToken } : {}),
             });
           } else {
@@ -2067,7 +2224,19 @@ export function PluginsSettings(props: {
       setConnectionAddKind("remote");
       setConnectionUrl(candidate.serverUrl ?? "");
       setIpcBearerToken("");
+      const nextRemote = remoteConnectionDraftFromImportPreview(candidate);
+      setRemoteDraft(nextRemote);
+      setRemoteOAuthExpanded(false);
+      setRemoteOAuthRevealed(false);
+      const firstEmptySecret = nextRemote.headers.find((entry) => entry.secret && !entry.value);
+      setRemoteFocusHeaderKey(firstEmptySecret?.key);
       setProbe(undefined);
+      if (firstEmptySecret) {
+        setConnectionNotice({
+          kind: "working",
+          text: `Filled in from ${candidate.sourceLabel}. Paste the ${firstEmptySecret.name} value to finish.`,
+        });
+      }
     } else {
       setConnectionAddKind("local");
       setLocalDraft(localCommandDraftFromImportPreview(candidate));
@@ -2704,98 +2873,226 @@ export function PluginsSettings(props: {
                       * so first is cheaper than a discovery failure afterwards.
                       */}
                     <p className="settings-mcp-create__constraint">
-                      Network servers sign in with OAuth. For local unix:// and pipe://
+                      Network servers sign in with OAuth or take an API key in a header. For local unix:// and pipe://
                       HTTP servers, approve access in the server app and paste its session token if required.
                     </p>
-                    <div className="settings-mcp-create__fields">
-                      <label>
-                        <span>Name</span>
-                        <input
-                          className="settings-input"
-                          disabled={Boolean(connectionPending)}
-                          placeholder="Datadog"
-                          value={connectionName}
-                          onChange={(event) => setConnectionName(event.target.value)}
-                        />
-                      </label>
-                      <label>
-                        <span>MCP server URL</span>
-                        <input
-                          className="settings-input"
-                          disabled={Boolean(connectionPending)}
-                          inputMode="url"
-                          placeholder="https://mcp.example.com/mcp"
-                          value={connectionUrl}
-                          onChange={(event) => {
-                            setConnectionUrl(event.target.value);
-                            setIpcBearerToken("");
-                            // A probe describes one URL. Keeping a stale verdict
-                            // beside an edited field would offer to save
-                            // something that was never checked.
-                            setProbe(undefined);
-                          }}
-                        />
-                      </label>
-                      <button
-                        className="button button--secondary"
-                        disabled={
-                          Boolean(connectionPending)
-                          || !connectionUrl.trim()
-                          || (probe?.ok === true && !connectionName.trim())
-                          || (probe?.ok === true && probe.needsIpcBearer === true && !ipcBearerToken.trim())
-                        }
-                        type="submit"
-                      >
-                        {connectionPending?.kind === "probe"
-                          ? "Checking..."
-                          : connectionPending?.kind === "create"
-                            ? "Adding..."
-                            : probe?.ok
-                              ? probe.authMode === "none" ? "Add connection" : "Add and authorize"
-                              : "Check"}
-                      </button>
-                    </div>
-                    {isMcpIpcUrl(connectionUrl) ? (
-                      <label>
-                        <span>Session bearer token (optional)</span>
-                        <FormSecretInput
-                          disabled={Boolean(connectionPending)}
-                          label="Session bearer token (optional)"
-                          value={ipcBearerToken}
-                          view={describeFormSecret(
-                            // A connection being added has nothing stored yet.
-                            secretStoreState(false),
-                            { dirty: ipcBearerToken.trim().length > 0 },
-                            "add the connection",
+                    {(() => {
+                      const ipcUrl = isMcpIpcUrl(connectionUrl);
+                      const headersFlagged = !ipcUrl && hasFlaggedRemoteHeaders(remoteDraft.headers);
+                      const headersMissingSecret = !ipcUrl && hasUnfilledSecretHeaders(remoteDraft.headers);
+                      const needsClientId = Boolean(
+                        probe?.ok
+                        && probe.requiresCustomOAuthClient
+                        && !remoteDraft.oauthClient.clientId.trim(),
+                      );
+                      const pinHost = remoteProbeNeedsIssuerPin(probe, remoteDraft);
+                      const probeNeedsRecheck = Boolean(
+                        probe?.ok && (probe.requiresHeaders || pinHost),
+                      );
+                      const submitDisabled =
+                        Boolean(connectionPending)
+                        || !connectionUrl.trim()
+                        || headersFlagged
+                        || headersMissingSecret
+                        || (probe?.ok === true && !probeNeedsRecheck && !connectionName.trim())
+                        || (probe?.ok === true && probe.needsIpcBearer === true && !ipcBearerToken.trim())
+                        || needsClientId;
+                      const submitLabel = connectionPending?.kind === "probe"
+                        ? "Checking..."
+                        : connectionPending?.kind === "create"
+                          ? "Adding..."
+                          : probe?.ok
+                            ? probeNeedsRecheck
+                              ? "Check again"
+                              : probe.authMode === "none"
+                                ? "Add connection"
+                                : "Add and authorize"
+                            : "Check";
+                      const probeTone = !probe
+                        ? undefined
+                        : !probe.ok
+                          ? "err"
+                          : probe.requiresCustomOAuthClient || probe.requiresHeaders || pinHost
+                            ? "warn"
+                            : probe.authMode === "none" && !probe.headersAccepted && !probe.needsIpcBearer && !isMcpIpcUrl(probe.serverUrl)
+                              ? "info"
+                              : "ok";
+                      const probeKindTag = !probe?.ok
+                        ? undefined
+                        : probe.requiresHeaders || probe.headersAccepted
+                          ? "API key"
+                          : pinHost
+                            ? "OAuth \u00b7 pin needed"
+                            : probe.requiresCustomOAuthClient
+                              ? "OAuth \u00b7 client needed"
+                              : probe.authMode === "oauth"
+                                ? "OAuth"
+                                : isMcpIpcUrl(probe.serverUrl)
+                                  ? "Local IPC"
+                                  : "Open";
+                      const issuerHost = probe?.ok ? probeIssuerHost(probe.issuer) : undefined;
+                      const addQuickHeader = (headerName: string, initialValue: string) => {
+                        const result = appendOrFindRemoteHeader(remoteDraft, headerName, initialValue, true);
+                        setRemoteDraft(result.draft);
+                        setRemoteFocusHeaderKey(result.key);
+                        setProbe(undefined);
+                      };
+                      return (
+                        <>
+                          <div className="settings-mcp-create__fields">
+                            <label>
+                              <span>Name</span>
+                              <input
+                                className="settings-input"
+                                disabled={Boolean(connectionPending)}
+                                placeholder="Datadog"
+                                value={connectionName}
+                                onChange={(event) => setConnectionName(event.target.value)}
+                              />
+                            </label>
+                            <label>
+                              <span>MCP server URL</span>
+                              <input
+                                className="settings-input"
+                                disabled={Boolean(connectionPending)}
+                                inputMode="url"
+                                placeholder="https://mcp.example.com/mcp"
+                                value={connectionUrl}
+                                onChange={(event) => {
+                                  setConnectionUrl(event.target.value);
+                                  setIpcBearerToken("");
+                                  setRemoteOAuthRevealed(false);
+                                  // A probe describes one URL. Keeping a stale verdict
+                                  // beside an edited field would offer to save
+                                  // something that was never checked.
+                                  setProbe(undefined);
+                                }}
+                              />
+                            </label>
+                            <button
+                              className="button button--secondary"
+                              disabled={submitDisabled}
+                              type="submit"
+                            >
+                              {submitLabel}
+                            </button>
+                          </div>
+                          {ipcUrl ? (
+                            <label>
+                              <span>Session bearer token (optional)</span>
+                              <FormSecretInput
+                                disabled={Boolean(connectionPending)}
+                                label="Session bearer token (optional)"
+                                value={ipcBearerToken}
+                                view={describeFormSecret(
+                                  // A connection being added has nothing stored yet.
+                                  secretStoreState(false),
+                                  { dirty: ipcBearerToken.trim().length > 0 },
+                                  "add the connection",
+                                )}
+                                onChange={setIpcBearerToken}
+                              />
+                            </label>
+                          ) : (
+                            <RemoteConnectionFields
+                              clientIdInputRef={remoteClientIdRef}
+                              commit="add the connection"
+                              desktopApi={props.desktopApi}
+                              disabled={Boolean(connectionPending)}
+                              draft={remoteDraft}
+                              focusHeaderKey={remoteFocusHeaderKey}
+                              oauthExpanded={remoteOAuthExpanded}
+                              oauthRequired={Boolean(probe?.ok && probe.requiresCustomOAuthClient)}
+                              oauthRevealed={remoteOAuthRevealed}
+                              onFocusHeaderHandled={() => setRemoteFocusHeaderKey(undefined)}
+                              onChange={(next) => {
+                                setRemoteDraft(next);
+                                setRemoteFocusHeaderKey(undefined);
+                                if (next.headers !== remoteDraft.headers) {
+                                  setProbe(undefined);
+                                }
+                              }}
+                              onToggleOAuthExpanded={() => {
+                                setRemoteOAuthExpanded((open) => !open);
+                                setRemoteOAuthRevealed(false);
+                              }}
+                            />
                           )}
-                          onChange={setIpcBearerToken}
-                        />
-                      </label>
-                    ) : null}
-                    {probe ? (
-                      <p
-                        className={`settings-mcp-probe settings-mcp-probe--${
-                          probe.ok ? "ok" : "err"
-                        }`}
-                        role={probe.ok ? "status" : "alert"}
-                      >
-                        {probe.ok
-                          ? probe.needsIpcBearer
-                            ? "The same-user HTTP endpoint requires a bearer token. Approve a session in the server app and paste its token above. No authenticated session has been opened."
-                            : `Found ${probe.serverName ?? "an MCP server"} at ${probe.serverUrl}. ${probe.authMode === "none" ? "Access is approved in the local server app" : "It signs in with OAuth"}${
-                              probe.toolCount === undefined
-                                ? ""
-                                : ` and offers ${probe.toolCount} tools`
-                            }. Nothing is saved yet.`
-                          // The probe's own sentence is written for an agent and
-                          // points it here; this screen offers the conversion.
-                          : probe.problem === "looks_like_stdio"
-                            ? "That looks like a command, not a URL. PwrAgent can run it as a local command."
-                            : probe.problem === "github_server"
-                              ? "This is GitHub's MCP server. PwrAgent has it built in: set it up with your GitHub sign-in."
-                              : probe.message}
-                      </p>
-                    ) : null}
+                          {probe ? (
+                            <p
+                              className={`settings-mcp-probe settings-mcp-probe--${probeTone}`}
+                              role={probe.ok ? "status" : "alert"}
+                            >
+                              {probeKindTag ? (
+                                <span className="settings-mcp-probe__kind">{probeKindTag}</span>
+                              ) : null}
+                              {probe.ok
+                                ? probe.needsIpcBearer
+                                  ? "The same-user HTTP endpoint requires a bearer token. Approve a session in the server app and paste its token above. No authenticated session has been opened."
+                                  : probe.requiresHeaders
+                                    ? `${probe.serverName ?? probe.serverUrl} answered ${probe.httpStatus ?? 401} Unauthorized and offers no OAuth sign-in, so it most likely wants an API key in a header. Add the header its docs name, then check again.`
+                                    : pinHost
+                                      ? `${probe.serverName ?? probe.serverUrl} signs in at ${pinHost}, a different site. Pin it as the authorization server to send your client secret there.`
+                                      : probe.requiresCustomOAuthClient
+                                        ? `Found ${probe.serverName ?? "an MCP server"}${issuerHost ? `. Its sign-in server, ${issuerHost},` : " — its sign-in server"} doesn\u2019t let apps register themselves. Enter the OAuth client your admin issued under Custom OAuth client, which is now open above.`
+                                        : probe.headersAccepted
+                                          ? `Connected to ${probe.serverName ?? probe.serverUrl} with your headers${probe.toolCount === undefined ? "" : ` and read ${probe.toolCount} tools`}. Nothing is saved yet.`
+                                          : probe.authMode === "none" && !isMcpIpcUrl(probe.serverUrl)
+                                            ? `Found ${probe.serverName ?? "an MCP server"} at ${probe.serverUrl}. It needs no sign-in${probe.toolCount === undefined ? "" : ` and offers ${probe.toolCount} tools`}. Anyone with this address can use it. Nothing is saved yet.`
+                                            : `Found ${probe.serverName ?? "an MCP server"} at ${probe.serverUrl}. ${probe.authMode === "none" ? "Access is approved in the local server app" : "It signs in with OAuth and registers PwrAgent by itself"}${probe.toolCount === undefined ? "" : ` and offers ${probe.toolCount} tools`}. Nothing is saved yet.`
+                                : probe.problem === "looks_like_stdio"
+                                  ? "That looks like a command, not a URL. PwrAgent can run it as a local command."
+                                  : probe.problem === "github_server"
+                                    ? "This is GitHub's MCP server. PwrAgent has it built in: set it up with your GitHub sign-in."
+                                    : probe.message}
+                            </p>
+                          ) : null}
+                          {probe?.ok && probe.requiresHeaders ? (
+                            <div className="settings-mcp-create__convert">
+                              <button
+                                className="button button--secondary"
+                                disabled={Boolean(connectionPending)}
+                                type="button"
+                                onClick={() => addQuickHeader("Authorization", "Bearer ")}
+                              >
+                                Add Authorization header
+                              </button>
+                              <button
+                                className="button button--ghost"
+                                disabled={Boolean(connectionPending)}
+                                type="button"
+                                onClick={() => addQuickHeader("X-Api-Key", "")}
+                              >
+                                Add X-Api-Key header
+                              </button>
+                            </div>
+                          ) : null}
+                          {probe?.ok && pinHost && probe.issuer ? (
+                            <div className="settings-mcp-create__convert">
+                              <button
+                                className="button button--secondary"
+                                disabled={Boolean(connectionPending)}
+                                type="button"
+                                onClick={() => {
+                                  const nextDraft: RemoteConnectionDraft = {
+                                    ...remoteDraft,
+                                    oauthClient: {
+                                      ...remoteDraft.oauthClient,
+                                      issuer: probe.issuer!,
+                                    },
+                                  };
+                                  setRemoteDraft(nextDraft);
+                                  setRemoteOAuthExpanded(true);
+                                  void checkConnection(nextDraft);
+                                }}
+                              >
+                                Pin {pinHost}
+                              </button>
+                            </div>
+                          ) : null}
+                        </>
+                      );
+                    })()}
                     {probe && !probe.ok && probe.problem === "looks_like_stdio" ? (
                       <div className="settings-mcp-create__convert">
                         <button
@@ -3048,7 +3345,7 @@ export function PluginsSettings(props: {
             aria-labelledby="edit-managed-mcp-heading"
             aria-modal="true"
             className={`settings-confirm-dialog${
-              connectionEdit.local || connectionEdit.github ? " settings-confirm-dialog--local-command" : ""
+              connectionEdit.local || connectionEdit.github || connectionEdit.remote ? " settings-confirm-dialog--local-command" : ""
             }`}
             role="dialog"
             onSubmit={(event) => {
@@ -3201,6 +3498,21 @@ export function PluginsSettings(props: {
                 ) : null}
               </>
             ) : null}
+            {connectionEdit.remote && !isMcpIpcUrl(connectionEdit.serverUrl) ? (
+              <RemoteConnectionFields
+                allowRemoveClientSecret
+                desktopApi={props.desktopApi}
+                disabled={Boolean(connectionPending)}
+                draft={connectionEdit.remote.draft}
+                oauthExpanded={connectionEditOAuthExpanded}
+                showOAuthClient={connectionEdit.remote.authMode === "oauth"}
+                onChange={(next) => setConnectionEdit({
+                  ...connectionEdit,
+                  remote: { ...connectionEdit.remote!, draft: next },
+                })}
+                onToggleOAuthExpanded={() => setConnectionEditOAuthExpanded((open) => !open)}
+              />
+            ) : null}
             {editDraftRepointsServer(connectionEdit) ? (
               <p>
                 Changing the address discards the credentials the old server
@@ -3251,7 +3563,15 @@ export function PluginsSettings(props: {
                     ? !githubConnectionDraftReady(connectionEdit.github.draft)
                     : connectionEdit.local
                     ? !localCommandDraftReady(connectionEdit.local.draft)
-                    : !connectionEdit.serverUrl.trim())
+                    : !connectionEdit.serverUrl.trim()
+                      || Boolean(
+                        connectionEdit.remote
+                        && !isMcpIpcUrl(connectionEdit.serverUrl)
+                        && (
+                          hasFlaggedRemoteHeaders(connectionEdit.remote.draft.headers)
+                          || hasUnfilledSecretHeaders(connectionEdit.remote.draft.headers)
+                        ),
+                      ))
                 }
                 type="submit"
               >
@@ -3659,9 +3979,18 @@ function ManagedMcpConnectionRow(props: {
     );
   }
   const toolsMeta = describeManagedMcpConnectionTools(setup, inventory);
+  const builtinBadgeIcon = connection.kind === "github"
+    ? <GitHubIcon aria-hidden="true" size={16} />
+    : connection.kind === "sandboxer"
+      ? <img alt="" aria-hidden="true" src={sandboxerMark} />
+      : connection.kind === "pwrsnap"
+        ? <img alt="" aria-hidden="true" src={pwrSnapIcon} />
+        : connection.kind === "pwrgit"
+          ? <img alt="" aria-hidden="true" src={pwrGitIcon} />
+          : undefined;
   return (
     <article
-      className={`settings-mcp-row settings-mcp-row--managed${props.highlighted ? " settings-mcp-row--revealed" : ""}`}
+      className={`settings-mcp-row settings-mcp-row--managed settings-mcp-row--icons${props.highlighted ? " settings-mcp-row--revealed" : ""}`}
       data-connection-id={connection.id}
       data-health={health}
     >
@@ -3673,7 +4002,12 @@ function ManagedMcpConnectionRow(props: {
           type="button"
           onClick={() => setExpanded((current) => !current)}
         >
-          <span aria-hidden="true" className="settings-mcp-row__health" />
+          <McpServerIconBadge
+            builtinIcon={builtinBadgeIcon}
+            displayName={connection.displayName}
+            iconDataUrl={connection.iconDataUrl}
+            showPip
+          />
           <span aria-hidden="true" className="settings-mcp-row__chevron" />
           <span className="settings-mcp-row__name">
             {connection.displayName}
@@ -3779,7 +4113,7 @@ function ManagedMcpConnectionRow(props: {
                   onChanged={refreshStatus}
                   onNotice={props.onNotice}
                 />
-              ) : stdio || ipc || github || boat ? null : (
+              ) : stdio || ipc || github || boat || connection.authMode === "none" ? null : (
                 <button
                   className="button button--secondary"
                   disabled={props.disabled}
@@ -3859,6 +4193,17 @@ function ManagedMcpConnectionRow(props: {
           )}
         </div>
       </div>
+      {props.authorizing && !localSandboxer ? (
+        <McpSignInPanel
+          connectionId={connection.id}
+          desktopApi={props.desktopApi}
+          displayName={connection.displayName}
+          pendingAuthorization={connection.pendingAuthorization}
+          onSubmitted={async () => {
+            await props.onChanged?.();
+          }}
+        />
+      ) : null}
       <div className="settings-mcp-row__detail">
         {/*
           * The endpoint is the one thing in this row an operator has to hand

@@ -34,9 +34,9 @@ function draftSecretCount(draft: ParsedMcpConnectionDraft): number {
   if (draft.kind === "stdio") {
     return draft.env.filter((entry) => entry.secret).length;
   }
-  // Only unix:// / pipe:// IPC bearer tokens route to PwrAgent's credential vault;
-  // static HTTP headers on network URLs are not stored or forwarded.
-  return draft.ipcBearerToken ? 1 : 0;
+  const secretHeaders = draft.headers.filter((entry) => entry.secret).length;
+  const oauthSecret = draft.oauthClient?.clientSecret ? 1 : 0;
+  return secretHeaders + oauthSecret + (draft.ipcBearerToken ? 1 : 0);
 }
 
 function draftHasPlaceholders(draft: ParsedMcpConnectionDraft): boolean {
@@ -97,13 +97,16 @@ export function McpQuickPasteZone(props: {
       const draft = result.drafts[0]!;
       const secrets = draftSecretCount(draft);
       const formatLabel = FORMAT_LABELS[result.format];
+      const headerNote = draft.kind === "remote" && draft.headers.length > 0
+        ? ` · ${draft.headers.length} ${draft.headers.length === 1 ? "header" : "headers"}`
+        : "";
       const secretNote = secrets > 0
         ? ` · ${secrets} ${secrets === 1 ? "secret field" : "secret fields"} routed to encrypted vault`
         : "";
       setMultiDrafts(undefined);
       setStatus({
         format: result.format,
-        summary: `Filled from ${formatLabel}${secretNote}.`,
+        summary: `Filled from ${formatLabel}${headerNote}${secretNote}.`,
         warnings: [...result.warnings, ...draft.warnings],
         ...(draft.kind === "remote" && isGithubMcpServerUrl(draft.serverUrl)
           ? { githubName: draft.suggestedName }
@@ -120,6 +123,7 @@ export function McpQuickPasteZone(props: {
         draftHasPlaceholders(draft)
         || draft.warnings.length > 0
         || (draft.kind === "remote" && isGithubMcpServerUrl(draft.serverUrl))
+        || (draft.kind === "remote" && draft.headers.some((h) => h.secret && !h.value.trim()))
         || (draft.kind === "stdio" && draft.env.some((e) => e.secret && !e.value.trim()));
       if (!blocked) defaultSelected.add(index);
     });

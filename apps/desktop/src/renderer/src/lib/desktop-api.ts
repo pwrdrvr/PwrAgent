@@ -385,6 +385,10 @@ import type {
   AuthorizeMcpConnectionRequest,
   CancelMcpConnectionAuthorizationRequest,
   AuthorizeMcpConnectionResponse,
+  SubmitMcpAuthorizationCallbackRequest,
+  SubmitMcpAuthorizationCallbackResponse,
+  ResolveMcpConnectionIconsRequest,
+  ResolveMcpConnectionIconsResponse,
   CreateMcpConnectionRequest,
   CreateMcpConnectionResponse,
   UpdateMcpConnectionRequest,
@@ -946,6 +950,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   authorizeMcpConnection?: (
     request: AuthorizeMcpConnectionRequest,
   ) => Promise<AuthorizeMcpConnectionResponse>;
+  submitMcpAuthorizationCallback?: (
+    request: SubmitMcpAuthorizationCallbackRequest,
+  ) => Promise<SubmitMcpAuthorizationCallbackResponse>;
   cancelMcpConnectionAuthorization?: (
     request: CancelMcpConnectionAuthorizationRequest,
   ) => Promise<MutateMcpConnectionResponse>;
@@ -961,6 +968,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   probeMcpConnection?: (
     request: ProbeMcpConnectionRequest,
   ) => Promise<ProbeMcpConnectionResponse>;
+  resolveMcpConnectionIcons?: (
+    request?: ResolveMcpConnectionIconsRequest,
+  ) => Promise<ResolveMcpConnectionIconsResponse>;
   /** Start a local command once, read its tools, and stop it. Saves nothing. */
   testMcpStdioConnection?: (
     request: TestMcpStdioConnectionRequest,

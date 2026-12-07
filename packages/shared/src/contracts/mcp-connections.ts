@@ -600,6 +600,106 @@ export const MCP_STDIO_LIMITS = {
   commandLength: 4_096,
 } as const;
 
+/** RFC 9110 HTTP token header name. Rejects prototype keys and control characters. */
+export const MCP_HTTP_HEADER_NAME_PATTERN = /^(?!__proto__$)(?!constructor$)(?!prototype$)[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+
+export const MCP_HTTP_HEADER_LIMITS = {
+  headers: 64,
+  nameLength: 128,
+  valueLength: 16_384,
+} as const;
+
+/**
+ * Hop-by-hop and MCP transport headers that a user-configured static header
+ * must never override.
+ */
+export const MCP_FORBIDDEN_HTTP_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "content-length",
+  "mcp-session-id",
+  "mcp-protocol-version",
+]);
+
+export function isValidMcpHttpHeaderName(name: string): boolean {
+  const trimmed = name.trim();
+  return MCP_HTTP_HEADER_NAME_PATTERN.test(trimmed)
+    && !MCP_FORBIDDEN_HTTP_HEADER_NAMES.has(trimmed.toLowerCase());
+}
+
+/**
+ * One HTTP header on a remote MCP server, as stored in config and returned
+ * over IPC. Secret values stay in encrypted storage and are never included
+ * here; `value` is present only when `secret` is false.
+ */
+export type McpHttpHeaderEntry = {
+  name: string;
+  secret: boolean;
+  value?: string;
+};
+
+/** One HTTP header submitted from Settings or Agent Import. */
+export type McpHttpHeaderInput = {
+  name: string;
+  secret: boolean;
+  /**
+   * For a secret that already has a stored value, omitting this keeps the
+   * stored one so edits never read secret values back to the renderer.
+   */
+  value?: string;
+};
+
+/**
+ * A pre-registered OAuth client for remote MCP servers that do not support
+ * Dynamic Client Registration (such as Google MCP endpoints or enterprise IdPs).
+ * The client secret itself lives in encrypted storage and never crosses IPC.
+ */
+export type McpOAuthClientConfig = {
+  clientId: string;
+  /** True when a client secret is stored in encrypted storage. */
+  hasClientSecret?: boolean;
+  /** Optional pinned authorization server issuer URL. */
+  issuer?: string;
+  /** Optional pinned token endpoint URL. */
+  tokenEndpoint?: string;
+};
+
+/** Pre-registered OAuth client submitted from Settings. */
+export type McpOAuthClientInput = {
+  clientId: string;
+  /** Omit on edit to keep the stored secret; empty string clears it. */
+  clientSecret?: string;
+  issuer?: string;
+  tokenEndpoint?: string;
+};
+
+/**
+ * An in-flight OAuth browser authorization attempt. Lets Settings offer
+ * "Open sign-in page", "Copy link", and manual paste-back callback completion
+ * when the browser runs on a different machine than the broker (Outpost / SSH).
+ */
+export type McpPendingAuthorization = {
+  authorizationUrl: string;
+  redirectUrl: string;
+  startedAt: number;
+};
+
+/**
+ * True when an HTTP header value is a pure `${NAME}`, `${NAME:-default}`, or
+ * `${env:NAME}` reference (optionally preceded by an auth scheme such as
+ * `Bearer `). Such values carry no literal secret and are expanded on the
+ * owning host from process / login-shell environment variables.
+ */
+export function isMcpHeaderEnvReference(value: string): boolean {
+  return /^(?:(?:Bearer|Token|Basic|ApiKey)\s+)?\$\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}$/i.test(value.trim());
+}
+
 export type McpConnectionRecord = {
   /** Explicit operator consent to open browser OAuth for this remote endpoint. */
   autoReauthorize?: boolean;
@@ -621,6 +721,17 @@ export type McpConnectionRecord = {
    * every other kind. A federation peer's copy has no local `command`.
    */
   github?: GithubMcpSettings;
+  /**
+   * Custom HTTP headers sent by PwrAgent's gateway to a remote HTTP server.
+   * Secret values stay in encrypted storage and are never returned here;
+   * stripped from federation peers.
+   */
+  headers?: McpHttpHeaderEntry[];
+  /**
+   * Optional pre-registered OAuth client for remote OAuth servers that do not
+   * support Dynamic Client Registration. Stripped from federation peers.
+   */
+  oauthClient?: McpOAuthClientConfig;
   enabled: boolean;
   /**
    * Whether a new thread starts with this connection already selected.
@@ -836,6 +947,17 @@ export type McpConnectionStatus = McpConnectionRecord & {
    * and are excluded; this count says nothing about a particular thread.
    */
   localProcesses?: number;
+  /**
+   * Server-advertised icon (`serverInfo.icons`) or safe same-origin/domain
+   * favicon, encoded server-side as a capped `data:image/...` URL so renderers
+   * never fetch arbitrary hosts.
+   */
+  iconDataUrl?: string;
+  /**
+   * In-flight OAuth sign-in URL and redirect target so Settings can offer
+   * Copy link and manual paste-back callback completion. Stripped from peers.
+   */
+  pendingAuthorization?: McpPendingAuthorization;
   /** In-memory live catalog health, independent of stored authorization. */
   discovery?: {
     state: "untested" | "ready" | "failed";
@@ -866,6 +988,9 @@ export function mcpConnectionsForPeer(connections: McpConnectionStatus[]): McpCo
     boatSignIn: _boatSignIn,
     githubAccount: _githubAccount,
     stdio: _stdio,
+    headers: _headers,
+    oauthClient: _oauthClient,
+    pendingAuthorization: _pendingAuthorization,
     ...connection
   }) => {
     if (connection.github?.command) {
@@ -921,6 +1046,12 @@ export type McpConnectionsChangedEvent = {
 export type CreateMcpConnectionRequest = {
   displayName: string;
   serverUrl?: string;
+  /** Remote HTTP auth mode: `"oauth"` (default) or `"none"` (static headers / open). */
+  authMode?: "oauth" | "none";
+  /** Optional static / secret / `${ENV_VAR}` HTTP headers for remote HTTP connections. */
+  headers?: McpHttpHeaderInput[];
+  /** Optional pre-registered OAuth client for non-DCR remote OAuth servers. */
+  oauthClient?: McpOAuthClientInput;
   /** IPC only; encrypted on the owning instance and never returned. */
   ipcBearerToken?: string;
   stdio?: McpStdioLaunchInput;
@@ -933,10 +1064,43 @@ export type CreateMcpConnectionResponse = {
 
 export type AuthorizeMcpConnectionRequest = {
   connectionId: McpConnectionId;
+  /**
+   * When false, prepares the OAuth attempt and returns `pendingAuthorization`
+   * without trying to open a local browser (useful for remote/headless hosts).
+   */
+  openBrowser?: boolean;
 };
 
 export type AuthorizeMcpConnectionResponse = {
   connection: McpConnectionStatus;
+};
+
+/**
+ * Complete an in-flight OAuth authorization by pasting the final browser
+ * callback URL (e.g. `http://127.0.0.1:<port>/oauth/callback?code=...&state=...`).
+ * Works alongside the automatic loopback listener for headless / remote hosts.
+ */
+export type SubmitMcpAuthorizationCallbackRequest = {
+  connectionId: McpConnectionId;
+  callbackUrl: string;
+};
+
+export type SubmitMcpAuthorizationCallbackResponse = {
+  connection: McpConnectionStatus;
+};
+
+/**
+ * Resolve cached or fetched favicons for remote HTTP MCP connections.
+ * Called on demand by Settings views so background listing never initiates
+ * unsolicited outbound icon requests.
+ */
+export type ResolveMcpConnectionIconsRequest = {
+  connectionIds?: McpConnectionId[];
+};
+
+export type ResolveMcpConnectionIconsResponse = {
+  /** Map of connectionId to safe `data:image/...` URL. */
+  icons: Record<string, string>;
 };
 
 /**
@@ -1645,6 +1809,12 @@ export type UpdateMcpConnectionRequest = {
   connectionId: McpConnectionId;
   displayName?: string;
   serverUrl?: string;
+  /** Remote HTTP auth mode update (`"oauth"` or `"none"`). */
+  authMode?: "oauth" | "none";
+  /** Replaces a remote HTTP connection's configured headers. */
+  headers?: McpHttpHeaderInput[];
+  /** Replaces a remote OAuth connection's custom client; `null` clears it. */
+  oauthClient?: McpOAuthClientInput | null;
   /** Replaces a local command's launch. Restarts its running copies. */
   stdio?: McpStdioLaunchInput;
   /** Replaces a GitHub connection's settings. Restarts its sessions. */
@@ -1789,6 +1959,10 @@ export type McpConnectionProbeProblem =
  */
 export type ProbeMcpConnectionRequest = {
   serverUrl: string;
+  /** Optional HTTP headers to send when probing a remote endpoint before saving. */
+  headers?: McpHttpHeaderInput[];
+  /** Optional existing connection ID so blank secret headers reuse stored secrets. */
+  connectionId?: McpConnectionId;
 };
 
 export type ProbeMcpConnectionResponse =
@@ -1803,6 +1977,16 @@ export type ProbeMcpConnectionResponse =
       toolCount?: number;
       /** Same-user HTTP answered 401; no authenticated session was opened. */
       needsIpcBearer?: boolean;
+      /** OAuth server advertises no dynamic client registration endpoint. */
+      requiresCustomOAuthClient?: boolean;
+      /** Discovered OAuth authorization server issuer URL when OAuth is detected. */
+      issuer?: string;
+      /** Remote HTTP endpoint answered 401/403 without OAuth discovery; needs HTTP headers. */
+      requiresHeaders?: boolean;
+      /** HTTP status observed on an auth challenge (e.g. 401 or 403). */
+      httpStatus?: number;
+      /** True when the probe authenticated using the supplied HTTP headers. */
+      headersAccepted?: boolean;
     }
   | {
       ok: false;
@@ -1875,7 +2059,9 @@ export type AgentMcpImportSourceId =
   | "cursor"
   | "gemini"
   | "grok"
-  | "vscode";
+  | "vscode"
+  | "antigravity"
+  | "kiro";
 
 export type AgentMcpImportScope = "user" | "project";
 

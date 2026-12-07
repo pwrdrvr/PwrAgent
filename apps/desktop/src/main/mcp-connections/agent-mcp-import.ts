@@ -197,6 +197,20 @@ export function buildAgentMcpConfigSources(options: {
       format: "json_mcp_servers",
     },
     {
+      sourceId: "antigravity",
+      sourceLabel: "Antigravity",
+      scope: "user",
+      configPath: path.join(homeDir, ".gemini", "antigravity", "mcp_config.json"),
+      format: "json_mcp_servers",
+    },
+    {
+      sourceId: "kiro",
+      sourceLabel: "Kiro",
+      scope: "user",
+      configPath: path.join(homeDir, ".kiro", "settings", "mcp.json"),
+      format: "json_mcp_servers",
+    },
+    {
       sourceId: "grok",
       sourceLabel: "Grok CLI",
       scope: "user",
@@ -274,6 +288,14 @@ export function buildAgentMcpConfigSources(options: {
         scope: "project",
         configPath: path.join(projectDir, ".vscode", "mcp.json"),
         format: "json_vscode_servers",
+        projectDirectory: projectDir,
+      },
+      {
+        sourceId: "kiro",
+        sourceLabel: "Kiro",
+        scope: "project",
+        configPath: path.join(projectDir, ".kiro", "settings", "mcp.json"),
+        format: "json_mcp_servers",
         projectDirectory: projectDir,
       },
     );
@@ -633,18 +655,23 @@ function toRedactedCandidate(
 
   if (draft.kind === "remote") {
     const headers = draft.headers.map(redactFieldPreview);
-    // Only IPC bearer tokens are stored in PwrAgent's credential vault; static
-    // network HTTP headers are not persisted or sent on HTTPS connections.
-    const secretCount = draft.ipcBearerToken ? 1 : 0;
+    const isIpc = isMcpIpcUrl(draft.serverUrl);
+    const secretCount = isIpc
+      ? (draft.ipcBearerToken ? 1 : 0)
+      : draft.headers.filter((h) => h.secret).length
+        + (draft.oauthClient?.clientSecret ? 1 : 0);
     const hasPlaceholders = headers.some((h) => h.placeholder);
+    const missingSecretValue = !isIpc && draft.headers.some((h) => h.secret && h.value.trim() === "");
     const isGithub = isGithubMcpServerUrl(draft.serverUrl);
     const supportedUrl = isSupportedPwrAgentRemoteUrl(draft.serverUrl, platform);
     const importHint: AgentMcpImportHint | undefined = isGithub
       ? "github_builtin"
       : !supportedUrl
         ? "unsupported_url"
-        : undefined;
-    const canDirectImport = !isGithub && supportedUrl && conflictInfo.conflict !== "duplicate";
+        : missingSecretValue
+          ? "missing_secret_value"
+          : undefined;
+    const canDirectImport = !isGithub && supportedUrl && !missingSecretValue && conflictInfo.conflict !== "duplicate";
 
     return {
       importId: entry.importId,
@@ -825,9 +852,39 @@ function buildCopyCreateRequestForEntry(
     if (!isSupportedPwrAgentRemoteUrl(match.draft.serverUrl, platform)) {
       throw new Error("Remote MCP servers must use HTTPS (or loopback HTTP / supported local IPC).");
     }
+    const isIpc = isMcpIpcUrl(match.draft.serverUrl);
+    if (!isIpc) {
+      const missingSecret = match.draft.headers.find((entry) => entry.secret && entry.value.trim() === "");
+      if (missingSecret) {
+        throw new Error(
+          `${missingSecret.name} has no value in ${match.sourceLabel}'s config. Open this server in the custom form to enter it.`,
+        );
+      }
+    }
+    const headers = !isIpc && match.draft.headers.length > 0
+      ? match.draft.headers.map((entry) => ({
+          name: entry.name,
+          secret: entry.secret,
+          value: entry.value,
+        }))
+      : undefined;
+    const hasAuthHeader = Boolean(
+      headers?.some((entry) =>
+        entry.secret || /^(?:authorization|x-api-key|api-key|apikey|x-auth-token)$/i.test(entry.name)),
+    );
+    const authMode = isIpc
+      ? undefined
+      : match.draft.oauthClient
+        ? "oauth"
+        : hasAuthHeader
+          ? "none"
+          : undefined;
     return {
       displayName,
       serverUrl: match.draft.serverUrl,
+      ...(authMode ? { authMode } : {}),
+      ...(headers ? { headers } : {}),
+      ...(match.draft.oauthClient ? { oauthClient: match.draft.oauthClient } : {}),
       ...(match.draft.ipcBearerToken ? { ipcBearerToken: match.draft.ipcBearerToken } : {}),
     };
   }

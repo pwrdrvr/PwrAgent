@@ -65,7 +65,7 @@ describe("mcp-paste-parser", () => {
           placeholder: false,
         },
       ]);
-      expect(draft.warnings.some((w) => /OAuth/i.test(w))).toBe(true);
+      expect(draft.warnings).toEqual([]);
     });
 
     it("extracts ipcBearerToken for local unix:// IPC URLs with Authorization header", () => {
@@ -531,7 +531,7 @@ describe("mcp-paste-parser", () => {
       }
     });
 
-    it("warns when JSON/TOML records declare Codex env_vars or env_http_headers", () => {
+    it("warns on Codex stdio env_vars and maps Codex env_http_headers and bearer_token_env_var to ${VAR} headers", () => {
       const stdioRes = parseMcpPaste(JSON.stringify({
         command: "npx",
         args: ["-y", "demo"],
@@ -544,11 +544,46 @@ describe("mcp-paste-parser", () => {
 
       const remoteRes = parseMcpPaste(JSON.stringify({
         url: "https://mcp.example.com/mcp",
+        bearer_token_env_var: "MCP_API_TOKEN",
         env_http_headers: { "X-Api-Key": "EXAMPLE_KEY" },
       }));
       expect(remoteRes.ok).toBe(true);
-      if (remoteRes.ok) {
-        expect(remoteRes.drafts[0]?.warnings.some((w) => /env_http_headers.*X-Api-Key/.test(w))).toBe(true);
+      if (remoteRes.ok && remoteRes.drafts[0]?.kind === "remote") {
+        expect(remoteRes.drafts[0].headers).toEqual([
+          {
+            name: "Authorization",
+            value: "Bearer ${MCP_API_TOKEN}",
+            secret: false,
+            placeholder: false,
+          },
+          {
+            name: "X-Api-Key",
+            value: "${EXAMPLE_KEY}",
+            secret: false,
+            placeholder: false,
+          },
+        ]);
+      }
+    });
+
+    it("parses custom oauthClient configuration on remote JSON server entries", () => {
+      const parsed = parseMcpPaste(JSON.stringify({
+        url: "https://mcp.google.example/mcp",
+        oauth: {
+          clientId: "google-client-123",
+          clientSecret: "google-secret-456",
+          issuer: "https://accounts.google.com",
+          tokenEndpoint: "https://oauth2.googleapis.com/token",
+        },
+      }));
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok && parsed.drafts[0]?.kind === "remote") {
+        expect(parsed.drafts[0].oauthClient).toEqual({
+          clientId: "google-client-123",
+          clientSecret: "google-secret-456",
+          issuer: "https://accounts.google.com",
+          tokenEndpoint: "https://oauth2.googleapis.com/token",
+        });
       }
     });
 

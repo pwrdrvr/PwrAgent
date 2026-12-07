@@ -4,8 +4,10 @@ import {
   type CodexTomlTable,
 } from "./codex-config-toml";
 import {
+  isMcpHeaderEnvReference,
   MCP_STDIO_ENV_NAME_PATTERN,
   splitMcpCommandLine,
+  type McpOAuthClientInput,
 } from "./contracts/mcp-connections";
 import { isGithubMcpServerUrl } from "./github-mcp";
 import { isMcpIpcUrl, parseMcpIpcUrl } from "./mcp-ipc-url";
@@ -45,6 +47,8 @@ export type ParsedMcpRemoteDraft = {
   serverUrl: string;
   transport?: "http" | "sse" | "ipc";
   headers: ParsedMcpHeaderEntry[];
+  /** Optional pre-registered OAuth client from a pasted config. */
+  oauthClient?: McpOAuthClientInput;
   /** Extracted from Authorization: Bearer on unix:// or pipe:// local IPC URLs. */
   ipcBearerToken?: string;
   disabled?: boolean;
@@ -281,6 +285,16 @@ export function classifyMcpEnvEntry(name: string, value: string): ParsedMcpEnvEn
 /** Classify an HTTP header for secret routing and placeholder warnings. */
 export function classifyMcpHeaderEntry(name: string, value: string): ParsedMcpHeaderEntry {
   const trimmedName = name.trim();
+  // Pure `${ENV_VAR}` / `${env:ENV_VAR}` header references are expanded at
+  // request time on the owning host and carry no literal secret value.
+  if (isMcpHeaderEnvReference(value)) {
+    return {
+      name: trimmedName,
+      value: value.trim(),
+      secret: false,
+      placeholder: false,
+    };
+  }
   const placeholder = isPlaceholderSecretValue(value);
   if (looksLikeSecretHeaderName(trimmedName)) {
     return {
@@ -677,6 +691,7 @@ function buildRemoteDraft(input: {
   serverUrl: string;
   transport?: "http" | "sse" | "ipc";
   headers: ParsedMcpHeaderEntry[];
+  oauthClient?: McpOAuthClientInput;
   disabled?: boolean;
   extraWarnings?: string[];
 }): ParsedMcpRemoteDraft {
@@ -733,21 +748,13 @@ function buildRemoteDraft(input: {
     );
   }
 
-  if (transport !== "ipc" && input.headers.length > 0 && !isGithubMcpServerUrl(cleanUrl)) {
-    const hasSecretHeader = input.headers.some((header) => header.secret);
-    warnings.push(
-      hasSecretHeader
-        ? "Static auth headers were detected. PwrAgent network MCP connections sign in with OAuth and do not send static HTTP headers."
-        : "Custom HTTP headers were detected. PwrAgent network MCP connections sign in with OAuth and do not send custom static headers.",
-    );
-  }
-
   return {
     kind: "remote",
     suggestedName: clampSuggestedName(input.name?.trim() || suggestMcpConnectionNameFromUrl(cleanUrl)),
     serverUrl: cleanUrl,
     transport,
     headers: input.headers,
+    ...(input.oauthClient ? { oauthClient: input.oauthClient } : {}),
     ...(ipcBearerToken ? { ipcBearerToken } : {}),
     ...(input.disabled ? { disabled: true } : {}),
     warnings,
@@ -991,6 +998,35 @@ export function parseMcpServerRecord(
       ...parseHeadersObject(raw.headers),
       ...parseHeadersObject(raw.http_headers),
     ];
+    const seenHeaderNames = new Set(headers.map((header) => header.name.toLowerCase()));
+    if (typeof raw.bearer_token_env_var === "string" && raw.bearer_token_env_var.trim()) {
+      const envName = raw.bearer_token_env_var.trim();
+      if (MCP_STDIO_ENV_NAME_PATTERN.test(envName) && !seenHeaderNames.has("authorization")) {
+        seenHeaderNames.add("authorization");
+        headers.push({
+          name: "Authorization",
+          value: `Bearer \${${envName}}`,
+          secret: false,
+          placeholder: false,
+        });
+      }
+    }
+    if (isPlainRecord(raw.env_http_headers)) {
+      for (const [headerName, envVar] of Object.entries(raw.env_http_headers)) {
+        const trimmedHeader = headerName.trim();
+        const trimmedVar = typeof envVar === "string" ? envVar.trim() : "";
+        if (!trimmedHeader || !MCP_STDIO_ENV_NAME_PATTERN.test(trimmedVar)) continue;
+        if (seenHeaderNames.has(trimmedHeader.toLowerCase())) continue;
+        seenHeaderNames.add(trimmedHeader.toLowerCase());
+        headers.push({
+          name: trimmedHeader,
+          value: `\${${trimmedVar}}`,
+          secret: false,
+          placeholder: false,
+        });
+      }
+    }
+    const oauthClient = parseOAuthClientObject(raw.oauth);
     const explicitType = typeof raw.type === "string"
       ? raw.type.toLowerCase()
       : typeof raw.transport === "string"
@@ -1004,30 +1040,46 @@ export function parseMcpServerRecord(
           : explicitType === "http" || explicitType === "streamable-http" || explicitType === "streamablehttp"
             ? "http"
             : normalized.transport;
-    if (typeof raw.bearer_token_env_var === "string" && raw.bearer_token_env_var.trim()) {
-      warnings.push(
-        `Source uses bearer_token_env_var (${raw.bearer_token_env_var.trim()}). PwrAgent network MCP connections sign in with OAuth instead.`,
-      );
-    }
-    if (isPlainRecord(raw.env_http_headers)) {
-      const envHeaderNames = Object.keys(raw.env_http_headers).filter((key) => key.trim().length > 0);
-      if (envHeaderNames.length > 0) {
-        warnings.push(
-          `Source uses env_http_headers (${envHeaderNames.join(", ")}). PwrAgent network MCP connections sign in with OAuth and do not send static or environment-derived HTTP headers.`,
-        );
-      }
-    }
     return buildRemoteDraft({
       name,
       serverUrl: normalized.url,
       transport,
       headers,
+      ...(oauthClient ? { oauthClient } : {}),
       disabled,
       extraWarnings: warnings,
     });
   }
 
   return undefined;
+}
+
+function parseOAuthClientObject(raw: unknown): McpOAuthClientInput | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const clientId = typeof raw.clientId === "string"
+    ? raw.clientId.trim()
+    : typeof raw.client_id === "string"
+      ? raw.client_id.trim()
+      : "";
+  if (!clientId) return undefined;
+  const rawSecret = typeof raw.clientSecret === "string"
+    ? raw.clientSecret.trim()
+    : typeof raw.client_secret === "string"
+      ? raw.client_secret.trim()
+      : undefined;
+  const clientSecret = rawSecret && !isPlaceholderSecretValue(rawSecret) ? rawSecret : undefined;
+  const issuer = typeof raw.issuer === "string" && raw.issuer.trim() ? raw.issuer.trim() : undefined;
+  const tokenEndpoint = typeof raw.tokenEndpoint === "string" && raw.tokenEndpoint.trim()
+    ? raw.tokenEndpoint.trim()
+    : typeof raw.token_endpoint === "string" && raw.token_endpoint.trim()
+      ? raw.token_endpoint.trim()
+      : undefined;
+  return {
+    clientId,
+    ...(clientSecret ? { clientSecret } : {}),
+    ...(issuer ? { issuer } : {}),
+    ...(tokenEndpoint ? { tokenEndpoint } : {}),
+  };
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
