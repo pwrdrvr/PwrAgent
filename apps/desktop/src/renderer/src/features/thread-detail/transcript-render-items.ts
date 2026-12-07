@@ -475,10 +475,10 @@ function buildActiveWorkGroups(
   };
 
   for (const entry of entries) {
-    // Live auto-review notices, hooks, denied guardian reviews, and launched
+    // Live auto-review notices, hook notifications, denied reviews, and launched
     // to-do cards stay in view at top level without joining or splitting the
     // active turn's work group.
-    if (isStandaloneOverlayActivity(entry)) {
+    if (isTransparentToWorkGrouping(entry)) {
       continue;
     }
     const canJoin =
@@ -646,7 +646,7 @@ function buildCompletedGroups(
     // Auto-review notices and launched to-do cards stay in view at top level:
     // they neither join a turn's work group nor split it, so each renders
     // after the group it arrived among.
-    if (isStandaloneOverlayActivity(entry)) {
+    if (isTransparentToWorkGrouping(entry)) {
       continue;
     }
     const turnId = entry.turn?.id;
@@ -967,7 +967,7 @@ function buildCommentaryOnlyGroups(
   }
 
   for (const entry of entries) {
-    if (isStandaloneOverlayActivity(entry)) {
+    if (isTransparentToWorkGrouping(entry)) {
       continue;
     }
     if (
@@ -1227,6 +1227,12 @@ function isStandaloneOverlayActivity(entry: AppServerThreadEntry): boolean {
     || isDeniedGuardianReviewActivity(entry)
     || isLaunchedTodoEntry(entry)
   );
+}
+
+// A Codex hook prompt requests a revision. Work after it must stay below the
+// prompt even when the surrounding activities are folded into work groups.
+function isTransparentToWorkGrouping(entry: AppServerThreadEntry): boolean {
+  return !(entry.type === "activity" && entry.hookPrompt) && isStandaloneOverlayActivity(entry);
 }
 
 function isWorkPhaseEntry(

@@ -1745,6 +1745,19 @@ describe("buildTranscriptRenderItems", () => {
     ]);
   });
 
+  it("groups adjacent commentary on each side of a protocol hook without turn metadata", () => {
+    const before = [commentary("a", "First draft."), commentary("b", "Checking.")];
+    const after = [commentary("c", "Revising."), commentary("d", "Verified.")];
+    const hook: AppServerThreadActivityEntry = {
+      id: "revision", type: "activity", hookPrompt: true, summary: "Hook prompt", details: [],
+    };
+    expect(buildTranscriptRenderItems({ entries: [...before, hook, ...after] })).toMatchObject([
+      { type: "workPhaseGroup", entries: before },
+      { type: "entry", entry: hook },
+      { type: "workPhaseGroup", entries: after },
+    ]);
+  });
+
   it("only collapses consecutive commentary in the fallback path", () => {
     const first = commentary("c1", "First scan.");
     const answer = final("f1", "Interim answer.");
