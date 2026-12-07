@@ -164,7 +164,9 @@ export function ThreadChip(props: ThreadChipProps) {
           onPointerUp={() => { pointerFocusRef.current = false; }}
         >
           <ThreadIcon className="thread-chip__icon" size={12} />
-          <span className="thread-chip__label">#{label.replace(/^#/, "")}</span>
+          {/* The title's first strong character sets the direction, so a
+              cut Hebrew or Arabic title keeps its start and loses its end. */}
+          <span className="thread-chip__label" dir="auto">#{label.replace(/^#/, "")}</span>
         </span>
         {link.instanceId && remoteViewerTooltip ? (
           <span

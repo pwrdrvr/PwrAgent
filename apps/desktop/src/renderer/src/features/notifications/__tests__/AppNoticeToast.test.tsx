@@ -308,6 +308,27 @@ describe("AppNoticeToast", () => {
     }
   });
 
+  // Found by a headless-Chromium layout search over merge toasts (Hebrew,
+  // Arabic, CJK, Thai, emoji and unbroken titles at 360-1600px): a cut
+  // Hebrew or Arabic title in a left-to-right label showed its last words
+  // and lost its first ones. jsdom cannot lay text out, so this pins the
+  // mechanism: the label's direction comes from the title itself.
+  it("lets a right-to-left thread title set its chip's direction, so a cut keeps its start", () => {
+    const title = "תקן את רשימת השחרור לפני הפריסה של הגרסה הבאה";
+    render(
+      <AppNoticeToast
+        notice={{ ...notice, threadLink: { backend: "codex", threadId: "thread-1", title } }}
+        onDismiss={vi.fn()}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    const label = screen.getByRole("button", { name: `Open thread ${title}` })
+      .querySelector(".thread-chip__label");
+    expect(label).toHaveTextContent(`#${title}`);
+    expect(label).toHaveAttribute("dir", "auto");
+  });
+
   it("marks warning notices for high-contrast styling", () => {
     render(
       <AppNoticeToast
