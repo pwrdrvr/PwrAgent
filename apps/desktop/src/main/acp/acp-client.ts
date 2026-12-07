@@ -648,10 +648,12 @@ export class AcpAgentClient {
   private grokSessionStarts = 0;
   private readonly grokStartupAdvertisements = new Map<string, Record<string, unknown>>();
   private readonly grokTrustRequests = new Map<JsonRpcId, {
-    protocolId: string;
     ready: PromiseWithResolvers<void>;
     controller: AbortController;
   }>();
+  private readonly grokTrustIdsBySession = new Map<string, Set<JsonRpcId>>();
+  private readonly unboundGrokTrust = new Set<PromiseWithResolvers<void>>();
+  private readonly grokProjectTrust = new Map<string, boolean>();
   private readonly grokTrustReloads = new Set<string>();
   private readonly grokSkillScans = new Map<string, { issued: number; applied: number; pending: number }>();
   private readonly loadedSessionCwds = new Map<string, string | undefined>();
@@ -851,8 +853,7 @@ export class AcpAgentClient {
       // normalizer treats the inner update as thread metadata rather than
       // a transcript entry (see acp-session-normalizer.ts:118).
       if (method === "_x.ai/session_notification" || method === "x.ai/session_notification") {
-        const update = (params as { update?: { sessionUpdate?: string } })
-          .update;
+        const update = asRecord(params.update);
         acpClientLog.debug("grok vendor notification", {
           backendId: this.options.backendId,
           sessionUpdate: update?.sessionUpdate,
@@ -866,10 +867,9 @@ export class AcpAgentClient {
         this.applySessionUpdate(params);
         // Grok reloads plugins after persisting the operator's grant. A skills
         // list now asks Grok to rebuild and advertise its native session skills.
-        if (update?.sessionUpdate === "plugins_changed" && typeof params.sessionId === "string"
-          && this.grokTrustReloads.delete(params.sessionId)) {
+        if (typeof params.sessionId === "string" && this.grokCatalogNeedsReload(params.sessionId, update)) {
           const session = this.options.store.getSession(this.options.backendId, this.appSessionIdFor(params.sessionId));
-          if (session?.cwd) void this.listGrokSkills(session.cwd, params.sessionId).catch((error: unknown) => {
+          if (session?.cwd) void this.reloadGrokTrustCatalog(session.sessionId, session.cwd).catch((error: unknown) => {
             acpClientLog.warn("Could not reload Grok skills after folder trust", { error: String(error) });
           });
         }
@@ -1202,7 +1202,7 @@ export class AcpAgentClient {
       this.appSessionIdsByAgentSessionId.delete(protocolSessionId);
       this.retainableSessionIds.delete(sessionId);
       this.sessionAdditionalDirectories.delete(sessionId);
-      this.forgetSessionActivity(sessionId, false);
+      this.forgetSessionActivity(sessionId, protocolSessionId, false);
       return true;
     });
   }
@@ -1270,7 +1270,9 @@ export class AcpAgentClient {
     const sequence = ++scans.issued;
     scans.pending++;
     try {
-      const skills = await this.listGrokSkills(cwd, protocolSessionId);
+      const listed = await this.listGrokSkills(cwd, protocolSessionId);
+      const skills = this.grokProjectTrust.get(protocolSessionId) === false
+        ? listed.filter((skill) => skill.scope !== "repo") : listed;
       const session = this.options.store.getSession(this.options.backendId, sessionId);
       if (!session || protocolSessionIdForMetadata(session) !== protocolSessionId || session.cwd !== cwd) return false;
       // A newer successful scan or any command advertisement supersedes this reply.
@@ -1400,7 +1402,7 @@ export class AcpAgentClient {
       this.retainableSessionIds.delete(sessionId);
       this.sessionAdditionalDirectories.delete(sessionId);
       this.sessionNotificationQueues.delete(sessionId);
-      this.forgetSessionActivity(sessionId, retainMcpGrants);
+      this.forgetSessionActivity(sessionId, protocolSessionId, retainMcpGrants);
       return true;
     });
   }
@@ -1668,8 +1670,9 @@ export class AcpAgentClient {
     this.sessionLastActivityAt.set(sessionId, this.now());
   }
 
-  private forgetSessionActivity(sessionId: string, retainMcpGrants: boolean): void {
-    const protocolId = this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
+  private forgetSessionActivity(sessionId: string, protocolId: string, retainMcpGrants: boolean): void {
+    this.grokProjectTrust.delete(protocolId);
+    this.grokSkillScans.delete(sessionId);
     this.cancelGrokTrustRequests(protocolId);
     this.grokTrustReloads.delete(protocolId);
     this.sessionCloseGenerations.set(sessionId, (this.sessionCloseGenerations.get(sessionId) ?? 0) + 1);
@@ -1743,6 +1746,7 @@ export class AcpAgentClient {
     this.disposed = true;
     this.cancelGrokTrustRequests();
     this.grokTrustReloads.clear();
+    this.grokProjectTrust.clear();
     for (const servers of this.sessionMcpServers.values()) servers.release?.();
     this.wakeIdleOperationWaiter();
     this.options.rolloutStore?.flushAll?.();
@@ -2220,7 +2224,8 @@ export class AcpAgentClient {
       } finally {
         if (--this.grokSessionStarts === 0) {
           this.grokStartupAdvertisements.clear();
-          for (const request of this.grokTrustRequests.values()) request.ready.resolve();
+          for (const waiting of this.unboundGrokTrust) waiting.resolve();
+          this.unboundGrokTrust.clear();
         }
       }
     });
@@ -2366,8 +2371,8 @@ export class AcpAgentClient {
     };
     this.options.store.upsertSession(metadata);
     this.rememberSessionIds(metadata);
-    for (const request of this.grokTrustRequests.values()) {
-      if (request.protocolId === sessionId) request.ready.resolve();
+    for (const id of this.grokTrustIdsBySession.get(sessionId) ?? []) {
+      this.grokTrustRequests.get(id)?.ready.resolve();
     }
     if (advertisement) {
       void this.notifySessionUpdate({ sessionId: appSessionId, update: advertisement, replay: this.readReplay(appSessionId) });
@@ -4532,9 +4537,31 @@ export class AcpAgentClient {
     return {};
   }
 
+  private async reloadGrokTrustCatalog(sessionId: string, cwd: string): Promise<void> {
+    if (await this.refreshGrokSkills(cwd, sessionId)) {
+      await this.notifySessionUpdate({
+        sessionId, update: { sessionUpdate: "available_commands_update" }, replay: this.readReplay(sessionId),
+      });
+    }
+  }
+
+  private grokCatalogNeedsReload(protocolId: string, update?: Record<string, unknown>): boolean {
+    if (update?.sessionUpdate === "plugins_changed") return this.grokTrustReloads.delete(protocolId);
+    const trusted = update?.project_trusted;
+    if (update?.sessionUpdate !== "hooks_changed" || typeof trusted !== "boolean") return false;
+    const threadId = this.appSessionIdsByAgentSessionId.get(protocolId);
+    if (!threadId || this.grokProjectTrust.get(protocolId) === trusted) return false;
+    this.grokProjectTrust.set(protocolId, trusted);
+    this.grokSkillScans.delete(threadId);
+    if (!trusted) this.grokTrustReloads.delete(protocolId);
+    // An approved prompt gets its scan when Grok finishes reloading plugins.
+    return !this.grokTrustReloads.has(protocolId);
+  }
+
   private cancelGrokTrustRequests(protocolId?: string): void {
-    for (const request of this.grokTrustRequests.values()) {
-      if (protocolId !== undefined && request.protocolId !== protocolId) continue;
+    const ids = protocolId === undefined ? this.grokTrustRequests.keys() : this.grokTrustIdsBySession.get(protocolId) ?? [];
+    for (const id of ids) {
+      const request = this.grokTrustRequests.get(id)!;
       request.controller.abort();
       request.ready.resolve();
     }
@@ -4550,11 +4577,18 @@ export class AcpAgentClient {
 
     const ready = Promise.withResolvers<void>();
     const controller = new AbortController();
-    this.grokTrustRequests.set(id, { protocolId, ready, controller });
+    const ids = this.grokTrustIdsBySession.get(protocolId) ?? new Set<JsonRpcId>();
+    ids.add(id);
+    this.grokTrustIdsBySession.set(protocolId, ids);
+    this.grokTrustRequests.set(id, { ready, controller });
     try {
       // The reverse request can precede session/new's reply. Wait for that
       // protocol ID to acquire its app thread and hidden/approval policy.
-      if (!this.appSessionIdsByAgentSessionId.has(protocolId) && this.grokSessionStarts > 0) await ready.promise;
+      if (!this.appSessionIdsByAgentSessionId.has(protocolId) && this.grokSessionStarts > 0) {
+        this.unboundGrokTrust.add(ready);
+        await ready.promise;
+        this.unboundGrokTrust.delete(ready);
+      }
       const threadId = this.appSessionIdsByAgentSessionId.get(protocolId);
       const session = threadId ? this.options.store.getSession(this.options.backendId, threadId) : undefined;
       if (!threadId || !session || session.hidden || session.approvalPolicy === "deny-all" || controller.signal.aborted) return reject;
@@ -4579,6 +4613,8 @@ export class AcpAgentClient {
       return { outcome: "trust" };
     } finally {
       this.grokTrustRequests.delete(id);
+      ids.delete(id);
+      if (!ids.size) this.grokTrustIdsBySession.delete(protocolId);
     }
   }
 
@@ -5122,12 +5158,15 @@ export class AcpAgentClient {
     if (!metadata) {
       return;
     }
+    const catalog = normalizeAvailableCommandsUpdate(
+      update, this.options.backendId, this.grokProjectTrust.get(protocolSessionIdForMetadata(metadata)),
+    );
+    if (this.options.backendId === "acp:grok" && options.touchActivity === false
+      && isDeepStrictEqual(catalog.availableCommands, metadata.availableCommands)
+      && isDeepStrictEqual(catalog.availableSkills, metadata.availableSkills)) return;
     this.options.store.upsertSession({
       ...metadata,
-      ...normalizeAvailableCommandsUpdate(
-        update,
-        this.options.backendId,
-      ),
+      ...catalog,
       updatedAt:
         options.touchActivity === false
           ? metadata.updatedAt
@@ -6356,6 +6395,7 @@ function readUpdateText(update: Record<string, unknown>): string | undefined {
 function normalizeAvailableCommandsUpdate(
   update: Record<string, unknown>,
   backend: AcpBackendId,
+  projectTrusted?: boolean,
 ): Pick<AcpSessionMetadata, "availableCommands" | "availableSkills"> {
   const rawCommands = Array.isArray(update.availableCommands)
     ? update.availableCommands
@@ -6378,6 +6418,7 @@ function normalizeAvailableCommandsUpdate(
     const argumentHint = readNonEmptyString(asRecord(command?.input), "hint");
     if (skills && command) {
       const skill = grokAdvertisedSkill(command);
+      if (projectTrusted === false && skill?.scope === "repo") continue;
       if (skill?.path) skills.set(skill.path, skill);
     }
     commands.set(name, {

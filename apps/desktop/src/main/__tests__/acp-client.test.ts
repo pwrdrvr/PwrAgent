@@ -3980,6 +3980,59 @@ describe("AcpAgentClient", () => {
     ]);
   });
 
+  it("withdraws Grok folder trust when deleting a thread with a different wire ID", async () => {
+    const transport = new FakeAcpAgentTransport({ "session/new": { sessionId: "wire" }, "_x.ai/session/delete": {} });
+    const onRequest = vi.fn((_request: AppServerPendingRequestNotification, signal?: AbortSignal) =>
+      new Promise((resolve) => signal?.addEventListener("abort", () => resolve({ action: "cancel" }), { once: true })));
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport, onRequest });
+    try {
+      await client.initialize();
+      const cwd = path.resolve("/repo");
+      await client.startSession({ cwd, executionMode: "default", sessionId: "app" });
+      const pending = transport.emitRequest("_x.ai/folder_trust/request", { sessionId: "wire", cwd, workspace: cwd, configKinds: ["skills"] }, 7);
+      expect(onRequest).toHaveBeenCalledTimes(1);
+      await client.deleteSession("app");
+      expect(onRequest.mock.calls[0]?.[1]?.aborted).toBe(true);
+      await expect(pending).resolves.toEqual({ outcome: "reject" });
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("refreshes Grok skills once per trust change and filters a late pre-revocation advertisement", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const cwd = path.resolve("/repo");
+      const { sessionId } = await client.startSession({ cwd, executionMode: "default" });
+      const list = vi.spyOn(client, "listGrokSkills").mockResolvedValue([]);
+      const notifyTrust = (trusted: boolean) => transport.emitNotification("_x.ai/session_notification", {
+        sessionId, update: { sessionUpdate: "hooks_changed", project_trusted: trusted },
+      });
+      const advertise = () => transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [
+        { name: "compact" },
+        ...["local", "user"].map((scope) => ({ name: scope + ":count", _meta: { bareName: "count", scope, path: "/" + scope + "/SKILL.md" } })),
+      ] });
+      notifyTrust(true);
+      advertise();
+      list.mockClear();
+      notifyTrust(false);
+      notifyTrust(false);
+      advertise();
+      expect(list).toHaveBeenCalledExactlyOnceWith(cwd, sessionId);
+      const catalog = store.getSession("acp:grok", sessionId);
+      expect(catalog?.availableSkills?.map((skill) => skill.path)).toEqual(["/user/SKILL.md"]);
+      expect(catalog?.availableCommands?.map((command) => command.name)).toEqual(["compact", "user:count"]);
+      notifyTrust(true);
+      advertise();
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(store.getSession("acp:grok", sessionId)?.availableSkills).toHaveLength(2);
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("asks for Grok folder trust on the owning thread even when the request precedes session/new", async () => {
     const transport = new FakeAcpAgentTransport();
     const onRequest = vi.fn((_request: AppServerPendingRequestNotification) => ({ action: "accept" }));
@@ -4122,6 +4175,15 @@ describe("AcpAgentClient", () => {
       transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{
         name: skill.name, _meta: { path: skill.path, bareName: skill.name },
       }] });
+      const repeated = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 4; i++) {
+          transport.emitSessionUpdate(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{
+            name: skill.name, _meta: { path: skill.path, bareName: skill.name },
+          }] });
+        }
+      });
+      expectSqliteWriteBudget({ budgetFile, scenario: "repeated-grok-skill-advertisements", writes: repeated.writes,
+        note: "Redelivering an unchanged native catalog costs zero commits." });
       const late = Promise.withResolvers<unknown>();
       vi.spyOn(transport, "request").mockResolvedValue({ result: { skills: [] } }).mockReturnValueOnce(late.promise);
       const older = client.refreshGrokSkills(cwd, sessionId);
