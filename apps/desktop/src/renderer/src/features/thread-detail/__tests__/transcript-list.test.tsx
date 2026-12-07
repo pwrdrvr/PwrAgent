@@ -20,6 +20,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { withRendererSequence } from "../live-transcript-activity";
+import { buildPreviewSnapshot } from "../../resources/preview/resource-checkouts-preview";
+import type { DesktopApi } from "../../../lib/desktop-api";
 import { TranscriptList } from "../TranscriptList";
 
 const compactMarkdownTable = `| Key | Value |
@@ -1152,6 +1154,40 @@ describe("TranscriptList", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText(/Do not poll this dependency/)).toBeInTheDocument();
+  });
+
+  it("opens the exact checkout from a replayed continuation without expanding the prompt or rereading the catalog for each click", async () => {
+    const snapshot = buildPreviewSnapshot(1);
+    const resource = snapshot.resources[1]!;
+    const prompt = [
+      "PwrAgent resumed this thread because its prerequisites were met (all of 1).",
+      '- "Resource checkout" is granted: Allocation a1, generation 2, authority epoch 1.',
+      "Do not poll this dependency or start a Job Monitor for it.",
+      `Before using the resource, verify the current grant with resource_checkout_status for resource ${JSON.stringify(resource.resourceId)} and request key "bench-2".`,
+      "Dependency abc (mode all, outcome success); prerequisites: codex: (resource_checkout).",
+    ].join("\n");
+    const api = {
+      readResourceCheckouts: vi.fn(async () => snapshot),
+      openResourceCheckoutsWindow: vi.fn(async () => undefined),
+    };
+    render(<TranscriptList
+      entries={[{ type: "message", id: "checkout", role: "user", text: prompt, origin: { kind: "pwragent", dependencyId: "abc" } }]}
+      desktopApi={api as unknown as DesktopApi} loading={false} loadingMore={false} onLoadOlder={async () => undefined}
+    />);
+    const chip = await screen.findByRole("button", { name: new RegExp(resource.displayName) });
+    expect(api.readResourceCheckouts).toHaveBeenCalledTimes(1);
+    fireEvent.click(chip);
+    const details = screen.getByRole("dialog");
+    expect(within(details).getByText("bench-2")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Checkout granted" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.keyDown(details, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(chip).toHaveFocus();
+    fireEvent.click(chip);
+    const open = await screen.findByRole("button", { name: "Open in Resources" });
+    await act(async () => { fireEvent.click(open); });
+    expect(api.openResourceCheckoutsWindow).toHaveBeenCalledExactlyOnceWith({ resourceId: resource.resourceId });
+    expect(api.readResourceCheckouts).toHaveBeenCalledTimes(1);
   });
 
   it("renders PR automation prompts as compact expandable PwrAgent cards", () => {

@@ -133,8 +133,7 @@ export function ResourcesScreen(props: {
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const focus = props.focus;
-  // A focus request selects its resource once it is in a snapshot, and only
-  // once, so the operator can move away from it afterwards.
+  // Apply each focus request once, even if the checkout has since disappeared.
   const [appliedFocus, setAppliedFocus] = useState<ResourceFocusRequest>();
   const listPaneRef = useRef<HTMLDivElement>(null);
 
@@ -171,7 +170,7 @@ export function ResourcesScreen(props: {
   // Compared by value: a parent may pass an equal request as a new object.
   const focusPending = Boolean(focus
     && (focus.nonce !== appliedFocus?.nonce || focus.resourceId !== appliedFocus.resourceId)
-    && presented.some((item) => item.resource.resourceId === focus.resourceId));
+    && snapshot);
   useEffect(() => {
     if (!focus || !focusPending) return;
     setAppliedFocus(focus);
@@ -188,7 +187,9 @@ export function ResourcesScreen(props: {
   }, [appliedFocus]);
   // Only a visible row can be inspected: once a filter, scope or search hides
   // the selection, the inspector follows the first row still shown.
-  const selected = ordered.find((item) => item.resource.resourceId === selectedId)
+  const missingFocus = selectedId && appliedFocus?.resourceId === selectedId
+    && !presented.some((item) => item.resource.resourceId === selectedId) ? selectedId : undefined;
+  const selected = missingFocus ? undefined : ordered.find((item) => item.resource.resourceId === selectedId)
     ?? ordered[0];
 
   // Dialogs show their own failures, so only success reaches the screen.
@@ -372,6 +373,7 @@ export function ResourcesScreen(props: {
             <ResourceInspector
               busyKind={pending.find(({ request }) => "resourceId" in request && request.resourceId === selected?.resource.resourceId)?.request.kind}
               item={selected}
+              missingResourceId={missingFocus}
               now={now}
               snapshotNow={chartNow}
               onIntent={onIntent}

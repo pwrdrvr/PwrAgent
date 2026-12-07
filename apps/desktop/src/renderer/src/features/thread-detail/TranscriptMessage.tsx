@@ -1,3 +1,4 @@
+import { TranscriptResourceChip } from "../resources/TranscriptResourceChip";
 import { assistantTextStream, type AssistantTextStream } from "../../lib/assistant-text-stream";
 import { PendingMessageBody, pendingMessagePosition } from "./usePendingMarkdownPreview";
 import { useTranscriptDisclosure } from "./transcript-disclosure-state";
@@ -85,6 +86,8 @@ type TranscriptMessageProps = {
     DesktopApi,
     | "copyText"
     | "copyRichText"
+    | "openResourceCheckoutsWindow"
+    | "readResourceCheckouts"
     | "openApplication"
     | "openMarkdownFileViewer"
     | "openPath"
@@ -184,7 +187,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   const dependencyPrompt = useMemo(
     () => origin?.kind === "pwragent" && origin.dependencyId
       ? summarizeThreadDependencyPrompt(props.message.text ?? "")
-        ?? { summary: firstPreviewLine(props.message.text ?? "") ?? "Continue after" }
+        ?? { summary: firstPreviewLine(props.message.text ?? "") ?? "Continue after", resourceCheckout: undefined }
       : undefined,
     [origin?.dependencyId, origin?.kind, props.message.text],
   );
@@ -419,6 +422,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     sourceThreadLink?: ResolvedThreadLink;
     summary: string;
     summaryIsQuote?: boolean;
+    resourceChip?: ReactNode;
     threadTitle?: string;
   }) => (
     <article
@@ -450,6 +454,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           />
           <span className="transcript-monitor-result__label">{params.summary}</span>
         </button>
+        {params.resourceChip}
         {params.chip ? (
           <RailStatusChip alert={params.chip.alert} tone={params.chip.tone}>
             {params.chip.label}
@@ -499,7 +504,16 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
         ? { label: failed ? "Not started:" : "Next:", text: dependencyPrompt.plan }
         : undefined,
       sourceThreadLink,
-      summary: dependencyPrompt.summary,
+      summary: dependencyPrompt.resourceCheckout ? failed ? "Checkout lost" : "Checkout granted" : dependencyPrompt.summary,
+      resourceChip: dependencyPrompt.resourceCheckout ? <TranscriptResourceChip
+        threadId={props.parentThreadId}
+        backend={props.parentThreadBackend}
+        ownerLabel={props.threadLinkSource?.instanceLabel ?? props.threadLinkSource?.instanceId ?? readRendererFederationTarget()?.instanceId}
+        failed={failed}
+        recordedAt={props.message.createdAt}
+        checkout={dependencyPrompt.resourceCheckout}
+        api={props.threadLinkSource || readRendererFederationTarget() ? undefined : props.desktopApi}
+      /> : undefined,
     });
   }
 

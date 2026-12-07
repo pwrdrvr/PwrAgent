@@ -457,6 +457,14 @@ describe("createDesktopResourceCheckoutsSource", () => {
 });
 
 describe("ResourcesScreen focus", () => {
+  it("names a missing resource instead of showing an unrelated checkout", async () => {
+    const { source } = liveSource(buildPreviewSnapshot(NOW));
+    render(<ResourcesScreen source={source} focus={{ resourceId: "retired-bench", nonce: 1 }} onOpenThread={() => undefined} />);
+    expect(await screen.findByText("retired-bench")).toBeVisible();
+    selectRow("bench serial rig");
+    expect(within(inspector()).getByRole("heading", { name: "bench serial rig" })).toBeVisible();
+  });
+
   it("selects a focused resource, clearing a search that hid it, and again on each new request", async () => {
     const { source } = liveSource(buildPreviewSnapshot(NOW));
     const view = render(<ResourcesScreen source={source} onOpenThread={() => undefined} />);

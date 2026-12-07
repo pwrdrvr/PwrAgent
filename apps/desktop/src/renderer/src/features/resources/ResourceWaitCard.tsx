@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import type { ResourceCheckoutsSnapshot } from "@pwragent/shared/contracts/resource-checkouts";
 import type { ThreadDependencyCondition } from "@pwragent/shared/contracts/thread-dependencies";
 import { formatDeadline, formatDuration } from "./resource-view-model";
@@ -25,26 +25,38 @@ export type ResourceSnapshotState =
  * This profile's checkout snapshot while `enabled`, re-read on a slow tick.
  * A failed re-read keeps the last snapshot rather than blanking the card.
  */
-export function useResourceCheckoutsSnapshot(read: ResourceCheckoutsRead | undefined, enabled: boolean): ResourceSnapshotState {
+export function useResourceCheckoutsSnapshot(read: ResourceCheckoutsRead | undefined, enabled: boolean, poll = true): ResourceSnapshotState {
   const [state, setState] = useState<ResourceSnapshotState>({ status: "idle" });
+  const refresh = useRef<(() => void) | undefined>(undefined);
+  const lastRead = useRef(0);
   const active = Boolean(read) && enabled;
   useEffect(() => {
     if (!active || !read) return;
     let cancelled = false;
+    let pending = false;
     const load = (): void => {
-      read().then(
+      if (pending) return;
+      pending = true;
+      lastRead.current = performance.now();
+      void read().then(
         (snapshot) => { if (!cancelled) setState({ status: "ready", snapshot }); },
         () => { if (!cancelled) setState((current) => current.status === "ready" ? current : { status: "error" }); },
-      );
+      ).finally(() => { pending = false; });
     };
-    setState((current) => current.status === "ready" ? current : { status: "loading" });
+    refresh.current = load;
+    setState({ status: "loading" });
     load();
-    const timer = window.setInterval(load, RESOURCE_WAIT_REFRESH_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      refresh.current = undefined;
     };
   }, [active, read]);
+  useEffect(() => {
+    if (!active || !poll) return;
+    if (performance.now() - lastRead.current >= RESOURCE_WAIT_REFRESH_MS) refresh.current?.();
+    const timer = window.setInterval(() => refresh.current?.(), RESOURCE_WAIT_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [active, poll]);
   return active ? state : { status: "idle" };
 }
 
