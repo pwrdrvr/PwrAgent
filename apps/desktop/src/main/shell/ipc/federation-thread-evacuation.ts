@@ -88,5 +88,5 @@ export function disposeThreadEvacuationIpc(): void {
 
 /** Whether a move is running, so quitting can say so. */
 export function isThreadEvacuationRunning(): boolean {
-  return service?.snapshot()?.phase === "running";
+  return service?.isRunning() ?? false;
 }

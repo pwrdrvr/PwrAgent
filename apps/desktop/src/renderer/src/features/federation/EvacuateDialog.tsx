@@ -151,12 +151,17 @@ export function EvacuateDialog(props: {
       ? props.initialTargetId
       : targets.find((target) => target.availability === "available")?.instanceId);
   const [filter, setFilter] = useState<Filter>("all");
-  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(props.initialSelectedKeys
-    ? candidates.filter((candidate) => !candidate.unavailableReason && props.initialSelectedKeys!.includes(candidate.key))
-      .map((candidate) => candidate.key)
-    : candidates
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => {
+    if (props.initialSelectedKeys) {
+      const requested = new Set(props.initialSelectedKeys);
+      return new Set(candidates
+        .filter((candidate) => !candidate.unavailableReason && requested.has(candidate.key))
+        .map((candidate) => candidate.key));
+    }
+    return new Set(candidates
       .filter((candidate) => !candidate.unavailableReason && candidate.state !== "idle")
-      .map((candidate) => candidate.key)));
+      .map((candidate) => candidate.key));
+  });
   const [summaryMode, setSummaryMode] = useState<ThreadHandoffSummaryMode>("agent");
   const [backend, setBackend] = useState<string>("same");
   const [model, setModel] = useState<string>("same");
@@ -410,6 +415,7 @@ export function EvacuateDialog(props: {
           {countdown !== undefined ? (
             <p className="workspace-handoff-dialog__note" role="status">Quitting in {Math.max(0, countdown)} s</p>
           ) : null}
+          {props.error ? <p className="workspace-handoff-dialog__error" role="alert">{props.error}</p> : null}
           <div className="workspace-handoff-dialog__actions">
             {running ? (
               <>

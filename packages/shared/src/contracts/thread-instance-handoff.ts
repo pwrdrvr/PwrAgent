@@ -274,6 +274,8 @@ export type ThreadEvacuationPhase = "running" | "done" | "partial" | "cancelled"
 
 export type ThreadEvacuationSnapshot = {
   evacuationId: string;
+  /** Monotonic snapshot counter for one run, so late IPC replies never regress live updates. */
+  revision?: number;
   targetInstanceId: string;
   targetLabel?: string;
   phase: ThreadEvacuationPhase;

@@ -202,6 +202,24 @@ describe("Stop Now for a send waiting on a running turn", () => {
     expect(threadHandoffStopWaitDue(moved, Number.MAX_SAFE_INTEGER)).toBe(false);
     expect(threadHandoffMeter(moved, { monotonic: 0, wall: 0 })).toBe("Bundling 2 commits and 6 changed files");
   });
+
+  it("resets Stop Now button state when rendering a different handoffId", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000 + 180_000);
+      const first = continuationTransfer([{ phase: "summarize", summarize: "wait", waitingSince: 1_000_000 }]);
+      const second: ThreadHandoffTransfer = { ...first, handoffId: "1f0e0d0c-0b0a-4908-8706-050403020100" };
+      const onStopWait = vi.fn();
+      const { rerender } = render(<ThreadHandoffSteps transfer={first} onStopWait={onStopWait} />);
+      fireEvent.click(screen.getByRole("button", { name: "Stop Now" }));
+      expect(screen.getByRole("button", { name: "Stopping…" })).toBeDisabled();
+
+      rerender(<ThreadHandoffSteps transfer={second} onStopWait={onStopWait} />);
+      expect(screen.getByRole("button", { name: "Stop Now" })).not.toBeDisabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("threadHandoffBundleMeter", () => {

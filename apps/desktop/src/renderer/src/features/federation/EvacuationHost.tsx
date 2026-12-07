@@ -13,6 +13,7 @@ import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageI
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { EvacuateDialog, evacuationAggregate, type EvacuationCandidate } from "./EvacuateDialog";
 import {
+  mergeEvacuationSnapshot,
   openEvacuation,
   readEvacuationUi,
   updateEvacuationUi,
@@ -94,12 +95,15 @@ export function EvacuationHost(props: {
   }, [desktopApi, isFederationViewer]);
   useEffect(() => {
     if (isFederationViewer || !desktopApi?.onThreadEvacuationUpdated) return;
-    return desktopApi.onThreadEvacuationUpdated((next) => updateEvacuationUi((current) => ({
-      ...current,
-      snapshot: next,
-      // A minimised run that will quit comes back up for its countdown.
-      ...(current.view === "toast" && next.phase !== "running" && next.quitWhenDone ? { view: "dialog" as const } : {}),
-    })));
+    return desktopApi.onThreadEvacuationUpdated((next) => updateEvacuationUi((current) => {
+      const merged = mergeEvacuationSnapshot(current.snapshot, next, "broadcast");
+      return {
+        ...current,
+        snapshot: merged,
+        // A minimised run that will quit comes back up for its countdown.
+        ...(current.view === "toast" && merged.phase !== "running" && merged.quitWhenDone ? { view: "dialog" as const } : {}),
+      };
+    }));
   }, [desktopApi, isFederationViewer]);
   // The shortcut opens the dialog anywhere in a main window, as the menu item does.
   useEffect(() => {
@@ -127,7 +131,10 @@ export function EvacuationHost(props: {
     void desktopApi.readThreadEvacuation().then((current) => {
       // Only a live run replaces the picker; a finished run stays dismissed after Close.
       if (!cancelled && current?.phase === "running") {
-        updateEvacuationUi((state) => (state.snapshot ? state : { ...state, snapshot: current }));
+        updateEvacuationUi((state) => {
+          const merged = mergeEvacuationSnapshot(state.snapshot, current, "read");
+          return merged === state.snapshot ? state : { ...state, snapshot: merged };
+        });
       }
     }).catch(() => undefined);
     return () => {
@@ -135,13 +142,16 @@ export function EvacuationHost(props: {
     };
   }, [desktopApi, open]);
   const candidates = useMemo(
-    () => (open ? buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys, request?.threadKeys) : []),
-    [open, props.projectFor, props.queuedMessageThreadKeys, props.threads, request?.threadKeys],
+    () => (open && !snapshot
+      ? buildEvacuationCandidates(props.threads, props.projectFor, props.queuedMessageThreadKeys, request?.threadKeys)
+      : []),
+    [open, props.projectFor, props.queuedMessageThreadKeys, props.threads, request?.threadKeys, snapshot],
   );
-  if (!open || !request) return null;
+  if (!open || (!request && !snapshot)) return null;
   const close = (): void => {
     setStart({});
     updateEvacuationUi((current) => ({
+      openId: current.openId,
       view: current.snapshot?.phase === "running" ? "toast" : "closed",
       // A finished run is done with; a running one stays as its toast.
       ...(current.snapshot?.phase === "running" ? { snapshot: current.snapshot, request: current.request } : {}),
@@ -149,11 +159,12 @@ export function EvacuationHost(props: {
   };
   return (
     <EvacuateDialog
+      key={ui.openId}
       candidates={candidates}
       targets={props.targets}
-      {...(request.targetInstanceId ? { initialTargetId: request.targetInstanceId } : {})}
-      initialQuitWhenDone={request.quitWhenDone === true}
-      {...(request.threadKeys ? { initialSelectedKeys: request.threadKeys } : {})}
+      {...(request?.targetInstanceId ? { initialTargetId: request.targetInstanceId } : {})}
+      initialQuitWhenDone={request?.quitWhenDone === true}
+      {...(request?.threadKeys ? { initialSelectedKeys: request.threadKeys } : {})}
       findRepository={props.findRepository}
       loadTargetBackends={props.loadTargetBackends}
       {...(snapshot ? { snapshot } : {})}
@@ -165,7 +176,13 @@ export function EvacuationHost(props: {
         setStart({ starting: true });
         void desktopApi.startThreadEvacuation(next).then(
           (started) => {
-            updateEvacuationUi((current) => ({ ...current, snapshot: started }));
+            updateEvacuationUi((current) => {
+              const merged = mergeEvacuationSnapshot(current.snapshot, started, "start");
+              const nextView = current.view === "closed"
+                ? (merged.phase !== "running" && merged.quitWhenDone ? "dialog" : "toast")
+                : current.view;
+              return { ...current, view: nextView, snapshot: merged };
+            });
             setStart({});
           },
           (error: unknown) => setStart({ error: error instanceof Error ? error.message : String(error) }),
@@ -175,8 +192,15 @@ export function EvacuationHost(props: {
         void desktopApi?.cancelThreadEvacuation?.({ evacuationId });
       }}
       onRetryFailed={(evacuationId) => {
-        void desktopApi?.retryFailedThreadEvacuation?.({ evacuationId })
-          .then((next) => updateEvacuationUi((current) => ({ ...current, snapshot: next })));
+        if (!desktopApi?.retryFailedThreadEvacuation) return;
+        setStart({});
+        void desktopApi.retryFailedThreadEvacuation({ evacuationId }).then(
+          (next) => updateEvacuationUi((current) => ({
+            ...current,
+            snapshot: mergeEvacuationSnapshot(current.snapshot, next, "retry"),
+          })),
+          (error: unknown) => setStart({ error: error instanceof Error ? error.message : String(error) }),
+        );
       }}
       onOpenResult={(result) => {
         close();
@@ -272,7 +296,7 @@ export function EvacuationToast(props: { desktopApi: Pick<DesktopApi, "cancelThr
             type="button"
             onClick={() => {
               if (running) void props.desktopApi?.cancelThreadEvacuation?.({ evacuationId: snapshot.evacuationId });
-              else updateEvacuationUi(() => ({ view: "closed" }));
+              else updateEvacuationUi((current) => ({ view: "closed", openId: current.openId }));
             }}
           >
             <CloseIcon size={13} />

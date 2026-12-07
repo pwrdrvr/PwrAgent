@@ -472,4 +472,88 @@ describe("ThreadEvacuationService", () => {
     expect(heldAtSend).toEqual([true, true]);
     expect(sentSummaries).toEqual(["summary-v1", "summary-v2"]);
   });
+
+  it("coalesces in-run thread transitions so snapshot clones stay O(N) per throttle window", async () => {
+    // Scaling regression: immediate publish() on every phase/settlement cloned all N rows
+    // ~6*N times (240,200 cloned rows at N=200), even when progressThrottleMs was set.
+    const measure = async (n: number) => {
+      let updates = 0;
+      let clonedRows = 0;
+      let id = 0;
+      const service = new ThreadEvacuationService({
+        newId: () => `00000000-0000-4000-8000-${String(++id).padStart(12, "0")}`,
+        now: () => 1,
+        progressThrottleMs: 250,
+        onUpdate: (snapshot) => {
+          updates += 1;
+          clonedRows += snapshot.threads.length;
+        },
+        summarize: async ({ threadId, onState }) => {
+          onState("wrap_up");
+          onState("agent");
+          return { summary: `s ${threadId}`, source: "agent", warnings: [] };
+        },
+        send: async (request, options) => {
+          options.onProgress?.({
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId,
+            phase: "send", bytesCommitted: 1024, bytesSent: 1024, bytesTotal: 2048,
+            link: "connected", cancelable: true, transport: "resumable",
+          });
+          options.onProgress?.({
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId,
+            phase: "import", link: "connected", cancelable: false, transport: "resumable",
+          });
+          return {
+            handoffId: request.handoffId!, sourceThreadId: request.sourceThreadId, instanceId: "pwr_studio",
+            backend: "codex", threadId: `moved-${request.sourceThreadId}`, directoryPath: "/w",
+            sourceArchived: false, sourceLocked: true, warnings: [],
+          };
+        },
+      });
+      service.start({
+        targetInstanceId: "pwr_studio", quitWhenDone: false, defaults: { summaryMode: "agent" },
+        threads: Array.from({ length: n }, (_, index) => ({ backend: "codex" as const, threadId: `t${index}` })),
+      });
+      for (let index = 0; index < 1_000 && service.isRunning(); index += 1) await Promise.resolve();
+      service.dispose();
+      return { updates, clonedRows };
+    };
+    const large = await measure(100);
+    expect(large.updates).toBeLessThanOrEqual(4);
+    expect(large.clonedRows).toBeLessThanOrEqual(400);
+  });
+
+  it("aborts active work and releases move holds on dispose()", async () => {
+    const held = new Set<string>();
+    let capturedSignal: AbortSignal | undefined;
+    const service = new ThreadEvacuationService({
+      newId: (() => {
+        let n = 0;
+        return () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+      })(),
+      onUpdate: () => {},
+      hold: ({ threadId }) => {
+        held.add(threadId);
+        return () => {
+          held.delete(threadId);
+        };
+      },
+      summarize: async () => ({ summary: "brief", source: "agent", warnings: [] }),
+      send: async (_request, options) => {
+        capturedSignal = options.signal;
+        return await new Promise(() => undefined);
+      },
+    });
+    service.start({
+      targetInstanceId: "pwr_studio", targetLabel: "Studio", quitWhenDone: false,
+      defaults: { summaryMode: "agent" },
+      threads: [{ backend: "codex", threadId: "t0" }],
+    });
+    await ticks(5);
+    expect([...held]).toEqual(["t0"]);
+    expect(capturedSignal?.aborted).toBe(false);
+    service.dispose();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect([...held]).toEqual([]);
+  });
 });

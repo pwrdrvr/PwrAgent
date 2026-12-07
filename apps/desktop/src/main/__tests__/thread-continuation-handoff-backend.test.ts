@@ -269,4 +269,65 @@ describe("continuation handoff backend", () => {
     // 5s initial wait + at most 15s HANDOFF_STOP_GRACE_MS (never an unbounded loop).
     expect(waitedMs).toBeLessThanOrEqual(25_000);
   });
+
+  it("rejects with AbortError immediately when cancelled during stop() grace wait", async () => {
+    // Shrunk MBT counterexample (seed 1049814762): aborting while stop() waits for an
+    // uninterruptible summary turn must reject immediately instead of burning 15s and returning a digest.
+    const { backend, registry } = harness({ respond: undefined });
+    const controller = new AbortController();
+    let stopWaitMs = 0;
+    let interrupted = false;
+    const defaultWait = registry.waitForThreadTurnsToEnd.getMockImplementation()!;
+    registry.interruptTurn.mockImplementationOnce(async () => {
+      interrupted = true;
+      return {};
+    });
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (thread: unknown, timeoutMs: number) => {
+      if (interrupted) {
+        stopWaitMs += timeoutMs;
+        controller.abort();
+        return await new Promise(() => undefined);
+      }
+      return await defaultWait(thread, timeoutMs);
+    });
+    const { result } = summarize(backend, { signal: controller.signal });
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    expect(stopWaitMs).toBeLessThanOrEqual(5_000);
+  });
+
+  it("keeps ACP wrap_up bounded at 2 minutes even when Stop Now is wired", async () => {
+    // Shrunk MBT counterexample (seed 1223697532): downgrading wrap_up to wait for an
+    // unsteerable ACP backend must not inherit Wait's infinite deadline.
+    const { backend, registry } = harness({ running: true, respond: "## Goal\nAfter" });
+    const stopNow = new EventTarget();
+    let waitedMs = 0;
+    const defaultWait = registry.waitForThreadTurnsToEnd.getMockImplementation()!;
+    registry.waitForThreadTurnsToEnd.mockImplementation(async (thread: unknown, timeoutMs: number) => {
+      waitedMs += timeoutMs;
+      if (waitedMs > 300_000) throw new Error("unbounded wait");
+      return await defaultWait(thread, timeoutMs);
+    });
+    const { result, states } = summarize(backend, { backend: "acp:antigravity", runningPolicy: "wrap_up", stopNow });
+    const value = await result;
+    expect(registry.steerTurn).not.toHaveBeenCalled();
+    expect(registry.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(value.warnings[0]).toBe("The running turn was stopped after 2 minutes so the thread could move.");
+    expect(states).toEqual(["wait", "agent"]);
+  });
+
+  it("never returns source agent when Stop Now arrives during post-steer reply read", async () => {
+    const { backend, registry } = harness({ running: true, steerRespond: "## Goal\nSteered" });
+    const stopNow = new EventTarget();
+    let reads = 0;
+    const defaultRead = registry.readThread.getMockImplementation()!;
+    registry.readThread.mockImplementation(async () => {
+      reads += 1;
+      if (reads === 2) stopNow.dispatchEvent(new Event("stop-now"));
+      return await defaultRead();
+    });
+    const { result } = summarize(backend, { runningPolicy: "wrap_up", stopNow });
+    const value = await result;
+    expect(value.source).toBe("digest");
+    expect(value.warnings).toContain("Stopped the running turn and sent a transcript digest.");
+  });
 });

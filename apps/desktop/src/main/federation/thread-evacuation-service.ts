@@ -100,6 +100,7 @@ export class ThreadEvacuationService {
   private readonly progressThrottleMs: number;
   private lastPublishedAt = 0;
   private progressTimer?: ReturnType<typeof setTimeout>;
+  private revision = 0;
 
   constructor(private readonly deps: ThreadEvacuationDependencies) {
     this.now = deps.now ?? Date.now;
@@ -112,6 +113,16 @@ export class ThreadEvacuationService {
       clearTimeout(this.progressTimer);
       this.progressTimer = undefined;
     }
+    if (this.run) {
+      for (const entry of this.run.entries) {
+        if (!SETTLED.has(entry.state.status)) entry.controller.abort();
+        this.releaseHold(entry);
+      }
+    }
+  }
+
+  isRunning(): boolean {
+    return this.run?.snapshot.phase === "running";
   }
 
   snapshot(): ThreadEvacuationSnapshot | undefined {
@@ -143,7 +154,7 @@ export class ThreadEvacuationService {
     const run: Run = {
       request, entries, cancelled: false,
       snapshot: {
-        evacuationId: this.newId(), targetInstanceId: request.targetInstanceId,
+        evacuationId: this.newId(), revision: ++this.revision, targetInstanceId: request.targetInstanceId,
         ...(request.targetLabel ? { targetLabel: request.targetLabel } : {}),
         phase: "running", quitWhenDone: request.quitWhenDone === true, startedAt: this.now(),
         threads: entries.map((entry) => entry.state),
@@ -173,6 +184,7 @@ export class ThreadEvacuationService {
       }
     }
     this.finishIfSettled(run);
+    run.snapshot.revision = ++this.revision;
     this.publish(run);
   }
 
@@ -194,6 +206,7 @@ export class ThreadEvacuationService {
       delete entry.state.error;
       delete entry.state.progress;
     }
+    run.snapshot.revision = ++this.revision;
     void this.drive(run, failed);
     this.publish(run);
     return structuredClone(run.snapshot);
@@ -223,7 +236,9 @@ export class ThreadEvacuationService {
         delete entry.state.progress;
       }
       this.finishIfSettled(run);
-      this.publish(run);
+      run.snapshot.revision = ++this.revision;
+      if (run.snapshot.phase === "running") this.publishProgress(run);
+      else this.publish(run);
     }));
   }
 
@@ -235,26 +250,22 @@ export class ThreadEvacuationService {
   ): Promise<void> {
     const signal = entry.controller.signal;
     const choice: ThreadHandoffContinuationChoice = { ...run.request.defaults, ...entry.request.continuation };
-    const progress = (update: Partial<ThreadHandoffProgress> & Pick<ThreadHandoffProgress, "phase">, immediate = false): void => {
+    const progress = (update: Partial<ThreadHandoffProgress> & Pick<ThreadHandoffProgress, "phase">): void => {
       if (SETTLED.has(entry.state.status) || run.snapshot.phase !== "running") return;
-      const previousPhase = entry.state.progress?.phase;
       entry.state.progress = {
         handoffId: entry.state.handoffId, sourceThreadId: entry.state.threadId,
         link: "connected", cancelable: true, transport: "resumable",
         ...entry.state.progress, ...update,
       };
-      if (immediate || previousPhase !== update.phase) {
-        this.publish(run);
-      } else {
-        this.publishProgress(run);
-      }
+      run.snapshot.revision = ++this.revision;
+      this.publishProgress(run);
     };
     if (!entry.summary) {
       signal.throwIfAborted();
       entry.summary = await summaries(async () => {
         signal.throwIfAborted();
         entry.state.status = "summarizing";
-        progress({ phase: "summarize" }, true);
+        progress({ phase: "summarize" });
         return await this.deps.summarize({
           targetInstanceId: run.request.targetInstanceId,
           backend: entry.state.backend, threadId: entry.state.threadId, handoffId: entry.state.handoffId,
@@ -273,7 +284,7 @@ export class ThreadEvacuationService {
     const result = await transfers(async () => {
       signal.throwIfAborted();
       entry.state.status = "transferring";
-      progress({ phase: "package" }, true);
+      progress({ phase: "package" });
       return await this.deps.send({
         handoffId: entry.state.handoffId,
         sourceThreadId: entry.state.threadId, sourceBackend: entry.state.backend,

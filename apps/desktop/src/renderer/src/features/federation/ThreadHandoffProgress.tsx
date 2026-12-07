@@ -76,7 +76,8 @@ export function ThreadHandoffSteps(props: { transfer: ThreadHandoffTransfer; onS
   const clock = useClock(transfer.status === "running"
     && (transfer.phase === "send" || (transfer.phase === "summarize" && transfer.waitingSince !== undefined)));
   const stopDue = props.onStopWait !== undefined && threadHandoffStopWaitDue(transfer, clock.wall);
-  const [stopRequested, setStopRequested] = useState(false);
+  const [stopRequestedFor, setStopRequestedFor] = useState<string>();
+  const stopRequested = stopRequestedFor === transfer.handoffId;
   return (
     <>
       <ol className="thread-handoff-steps" aria-label={`${threadHandoffVerb(transfer)} steps`}>
@@ -112,7 +113,7 @@ export function ThreadHandoffSteps(props: { transfer: ThreadHandoffTransfer; onS
             disabled={stopRequested}
             type="button"
             onClick={() => {
-              setStopRequested(true);
+              setStopRequestedFor(transfer.handoffId);
               props.onStopWait?.();
             }}
           >
