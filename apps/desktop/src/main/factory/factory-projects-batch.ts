@@ -48,7 +48,11 @@ export async function readFactoryProjectsBatch(
       const projectKey = typeof project?.projectKey === "string" ? project.projectKey : "";
       try {
         if (!isFactoryProjectKey(projectKey)) throw new Error("Invalid project key.");
-        const projection = await withProjectSlot(() => read(project, request.waitForReviewCoverage !== false, request.refresh === true));
+        const projection = await withProjectSlot(() => read(
+          project,
+          request.waitForReviewCoverage !== false,
+          request.refresh === true,
+        ));
         results[index] = { ok: true, projectKey, projection };
       } catch (error) {
         results[index] = { ok: false, projectKey, message: error instanceof Error ? error.message : String(error) };

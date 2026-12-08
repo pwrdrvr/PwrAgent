@@ -445,6 +445,52 @@ export class ThreadTodoService {
   }
 
   /**
+   * Withdraws open `factory-notice:*` cards created for over-broad Autopilot
+   * runs or untracked projects. Never touches user-authored, agent-authored,
+   * PR review/merge offer, or thread-owned cards outside the named `runIds`.
+   */
+  withdrawFactoryNotices(params: {
+    projectKey?: string;
+    runIds?: readonly string[];
+    result: string;
+  }): ThreadTodo[] {
+    const runIdSet = new Set((params.runIds ?? []).filter((id) => id.length > 0));
+    const projectKey = params.projectKey;
+    if (runIdSet.size === 0 && !projectKey) return [];
+    const open = this.store.list({ status: "open" });
+    const matching = open.filter((todo) => {
+      const dep = todo.dependencyId;
+      if (!dep || !dep.startsWith("factory-notice:")) return false;
+      for (const runId of runIdSet) {
+        if (dep === `factory-notice:factory-merged-${runId}` || dep.startsWith(`factory-notice:factory-revert-${runId}-`)) {
+          return true;
+        }
+      }
+      if (projectKey && todo.sourceProject?.key === projectKey && todo.threadId === projectKey) {
+        return true;
+      }
+      return false;
+    });
+    if (matching.length === 0) return [];
+    const now = this.now();
+    const withdrawn = this.store.transaction(() => {
+      const updated: ThreadTodo[] = [];
+      for (const todo of matching) {
+        const next = this.store.setStatus({
+          id: todo.id,
+          status: "dismissed",
+          now,
+          result: { result: params.result },
+        });
+        if (next) updated.push(next);
+      }
+      return updated;
+    });
+    for (const todo of withdrawn) this.publish(todo);
+    return withdrawn;
+  }
+
+  /**
    * The card a thread dependency raises for the operator. Synchronous so it
    * can share the dependency's claim transaction, and silent until
    * `publish`, after that transaction commits.

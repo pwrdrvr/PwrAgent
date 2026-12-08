@@ -784,6 +784,7 @@ it.each(["unchanged", "merged", "blocked"] as const)("budgets a headless invento
   policy.autopilot.mode = "semi_auto";
   const runtime = createOwnerFactoryAutopilot({
     store: new SqliteFactoryAutopilotStore(db), leaseHeld: () => true, resolveProjectDir: async () => dir,
+    readLocalPolicy: () => ({ prImport: "all" }),
     policyReader: { readDefaultBranchPolicy: async () => ({ policy, warnings: [] }) },
     onClientMergeCandidate: (run, state) => coordinator.evaluateRun(run, state),
   });

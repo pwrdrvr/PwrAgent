@@ -1216,4 +1216,145 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     });
     expect(onCommand).not.toHaveBeenCalledWith(expect.objectContaining({ action: "enroll" }));
   });
+
+  it("asks for an explicit project, imports only thread-linked PRs, and imports remote PRs on request", async () => {
+    const remote = (number: number, title: string, author: string, category: "viewer_authored" | "bot" | "other_author") => ({
+      number,
+      title,
+      url: `https://github.com/pwrdrvr/PwrAgnt/pull/${number}`,
+      author,
+      draft: false,
+      category,
+      ...(category === "bot" ? { isBot: true } : {}),
+      updatedAt: NOW - 5 * 60_000,
+    });
+    const federatedPr = makePr({
+      number: 6004,
+      title: "feat: teammate PR owned by federated thread",
+      activity: { author: "teammate", isBot: false, checks: "failed", updatedAt: NOW - 2 * 60_000 },
+      localState: {
+        threads: [{
+          threadRef: "pwragent://thread/peer-6004?backend=codex&instanceId=peer-mac",
+          running: false,
+          snoozed: false,
+          settled: false,
+          instanceId: "peer-mac",
+          instanceLabel: "Mac Studio",
+          peerStatus: "connected",
+        }],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+      },
+    });
+    const ownPr = makePr({
+      number: 6001,
+      title: "feat: operator PR",
+      activity: { author: "huntharo", isBot: false, checks: "failed", updatedAt: NOW - 3 * 60_000 },
+    });
+    let imported = false;
+    const read = vi.fn(async (_req: { projectKey: string }) => ({
+      ...makeProjection(pwrAgntProject.key, imported ? [ownPr, federatedPr] : [federatedPr]),
+      repository: { host: "github.com" as const, id: "R_pwragnt", owner: "pwrdrvr", name: "PwrAgnt" },
+      viewerLogin: "huntharo",
+      prImport: "linked" as const,
+      remotePullRequests: [
+        ...(imported ? [] : [remote(6001, "feat: operator PR", "huntharo", "viewer_authored")]),
+        remote(6002, "chore(deps): bump eslint", "dependabot[bot]", "bot"),
+        remote(6003, "feat: teammate unrelated PR", "teammate", "other_author"),
+      ],
+    }));
+
+    let projects: FactoryProjectOption[] = [{ ...pwrAgntProject, tracked: false }];
+    const autopilot = vi.fn(async (req: { action: string; projectKey?: string; tracked?: boolean; prNumber?: number }) => {
+      if (req.action === "set_project_tracking" && req.projectKey) {
+        projects = projects.map((p) => (p.key === req.projectKey ? { ...p, tracked: Boolean(req.tracked) } : p));
+        return { tracked: Boolean(req.tracked) };
+      }
+      if (req.action === "attach_pr") {
+        imported = true;
+        return { id: `run-${req.prNumber}` };
+      }
+      return makeSnapshot(req.projectKey ?? pwrAgntProject.key, "off");
+    });
+    const search = vi.fn(async () => ({
+      projectKey: pwrAgntProject.key,
+      repository: { id: "R_pwragnt", owner: "pwrdrvr", name: "PwrAgnt", repositoryKey: "github.com/pwrdrvr/pwragnt" },
+      viewerLogin: "huntharo",
+      pullRequests: [{ ...remote(4000, "feat: old contributor PR", "contributor", "other_author") }],
+      truncated: false,
+    }));
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => projects),
+      readFactoryProject: read,
+      searchFactoryRemotePullRequests: search,
+      openFactoryThread: vi.fn(async () => undefined),
+      factoryAutopilot: autopilot,
+    });
+
+    render(<FactoryWindow />);
+
+    // 1. An untracked sidebar repository is offered, never read.
+    expect(await screen.findByText("Choose a project for Factory to track")).toBeVisible();
+    expect(read).not.toHaveBeenCalled();
+
+    // 2. Track reads it; only the thread-linked PR is a Factory item.
+    await act(async () => {
+      fireEvent.click(within(screen.getByTestId("factory-track-list")).getByRole("button", { name: "Track PwrAgnt" }));
+    });
+    const rail = await screen.findByTestId("factory-queue-rail");
+    await waitFor(() => expect(within(rail).getByText(/teammate PR owned by federated thread/)).toBeVisible());
+    expect(within(rail).queryByText(/feat: operator PR/)).toBeNull();
+    expect(within(rail).queryByText(/bump eslint/)).toBeNull();
+    expect(within(rail).queryByRole("checkbox")).toBeNull();
+    const browse = screen.getByTestId("factory-remote-prs-open");
+    expect(browse).toHaveTextContent("3open PRs aren't in FactoryBrowse…");
+
+    // 3. The remote list opens on the operator's own PRs; Import marks it explicitly.
+    await act(async () => { fireEvent.click(browse); });
+    const sheet = await screen.findByTestId("factory-remote-prs");
+    expect(within(sheet).getAllByTestId("factory-remote-pr").map((row) => row.textContent)).toEqual([
+      expect.stringContaining("#6001"),
+    ]);
+    await act(async () => {
+      fireEvent.click(within(sheet).getByRole("button", { name: "Import #6001 feat: operator PR" }));
+    });
+    await waitFor(() => expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
+      action: "attach_pr",
+      projectKey: pwrAgntProject.key,
+      repository: "pwrdrvr/PwrAgnt",
+      prNumber: 6001,
+      url: "https://github.com/pwrdrvr/PwrAgnt/pull/6001",
+      imported: true,
+    })));
+    await waitFor(() => expect(within(rail).getByText(/feat: operator PR/)).toBeVisible());
+
+    // 4. Lookup by number goes through the explicit search, never a passive read.
+    fireEvent.change(within(sheet).getByTestId("factory-remote-prs-query"), { target: { value: "#4000" } });
+    await act(async () => { fireEvent.click(within(sheet).getByRole("button", { name: "Find" })); });
+    await waitFor(() => expect(within(sheet).getByText("feat: old contributor PR")).toBeVisible());
+    expect(search).toHaveBeenCalledWith(expect.objectContaining({ projectKey: pwrAgntProject.key, query: "#4000" }));
+
+    // 5. The per-project import policy is one choice in the same place.
+    const policy = within(sheet).getByRole("radiogroup", { name: "Import pull requests" });
+    expect(within(policy).getByRole("radio", { name: "Thread-linked" })).toHaveAttribute("aria-checked", "true");
+    await act(async () => { fireEvent.click(within(policy).getByRole("radio", { name: "Mine" })); });
+    expect(autopilot).toHaveBeenCalledWith({
+      action: "update_local_policy",
+      projectKey: pwrAgntProject.key,
+      patch: { prImport: "mine" },
+    });
+    await act(async () => { fireEvent.click(within(sheet).getByRole("button", { name: "Close" })); });
+
+    // 6. The scope menu can stop tracking the project.
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    const scopeDialog = await screen.findByTestId("factory-scope-menu");
+    await act(async () => {
+      fireEvent.click(within(scopeDialog).getByRole("button", { name: "Stop tracking PwrAgnt" }));
+    });
+    await waitFor(() => {
+      expect(autopilot).toHaveBeenCalledWith({ action: "set_project_tracking", projectKey: pwrAgntProject.key, tracked: false });
+    });
+  });
 });

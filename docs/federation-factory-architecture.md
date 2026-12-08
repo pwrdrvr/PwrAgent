@@ -162,3 +162,22 @@ Long-running audit threads produce multiple sequential PRs on the same thread (e
 3. **Viewer Aggregation & Remote Dispatch:** Update `readFactoryLocalItems`, `collectFactoryLocalPrStates`, `advanceFactoryLocalStep`, and `openFactoryLocalPullRequest` on the viewer to fan out `O(peers)` reads, remap project keys, merge PR review coverage fail-closed, and dispatch remote actions to the owning peer with graceful fallback for offline/older peers.
 4. **Live Refresh & UI Attribution:** Unblock remote refresh events in `FactoryWindow.tsx`, wire peer connect/disconnect + review/workflow invalidations, generalize `Pre-PR · local` labeling when remote items are present, and verify host badges and action feedback in `FactoryQueueView.tsx` and `FactoryLocalDrawer.tsx`.
 5. **Property, Parity, & Integration Verification:** Add property/oracle tests for fail-closed PR review merging and cross-machine path-to-repo remapping, differential local-vs-federated parity tests, capability/containment policy tests, and run `pnpm lint:oxlint`, `pnpm lint:oxlint:typed`, `pnpm lint:boundaries`, `pnpm typecheck`, and targeted Vitest suites.
+
+## 10. Pull Request Import Scope
+
+Factory shows an open pull request as an item only when it is **imported**. One pure rule decides this for the owner's projection, the remote lookup, and Autopilot's `sync_inventory`: `factoryPrImportDecision` in `packages/shared/src/factory-projection.ts`.
+
+| Pull request | `linked` (default) | `mine` | `all` |
+| --- | --- | --- | --- |
+| Attached to a local or federated PwrAgent thread | imported | imported | imported |
+| Imported explicitly by the operator | imported | imported | imported |
+| Opened by the authenticated GitHub viewer | remote | imported | imported |
+| Opened by a teammate, or author not comparable with a known viewer | remote | remote | imported |
+| Opened by a bot | remote | remote | imported |
+
+* **Policy.** `prImport` is a profile-local, per-project setting (`pr_import` in `[[factory.projects]]`). A repository's `.pwragent/FACTORY.md` never sets it. `mine` suits a busy public repository where the operator still wants every PR they opened; `all` suits a solo or operator-owned repository.
+* **Remote PRs.** Open PRs that are not imported are listed in the projection's bounded `remotePullRequests` and in the Remote pull requests sheet. Nothing persists them: no `FactoryRun`, no To-do card.
+* **Explicit import.** The sheet's Import runs `attach_pr` with `imported: true`, which stamps `source.importedAt` on the `manual_pr` run. Imported runs are never pruned by scope, even when a stale inventory still reports the PR as remote. The owner refuses an import whose URL does not name the project's repository.
+* **Lookup.** `searchFactoryRemotePullRequests` reads a PR by number or URL, or runs a GitHub search fixed to `repo:<owner>/<name> is:pr is:open`. Typed qualifiers are stripped so text cannot widen that scope. It never writes.
+* **Busy repositories.** The project read adds the viewer's own open PRs (`author:@me` search) and up to `FACTORY_PINNED_PR_LIMIT` imported or thread-linked PRs read by number, in the same GraphQL request as the newest-open page. A pinned PR that no longer exists is a tolerated `NOT_FOUND`; one that has merged or closed is reported as terminal, never imported.
+* **Cleanup.** Autopilot prunes zero-spend, thread-free, non-imported `manual_pr` runs for remote PRs and withdraws their Factory notices; paused, taken-over, spending, queued, and gated runs stay.

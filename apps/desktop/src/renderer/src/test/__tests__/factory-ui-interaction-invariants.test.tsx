@@ -11,6 +11,7 @@ import { FactoryBacklogView } from "../../features/factory/FactoryBacklogView";
 import { FactoryDecisionCard } from "../../features/factory/FactoryDecisionCard";
 import { FactoryMergeAllSheet } from "../../features/factory/FactoryMergeAllSheet";
 import { FactoryQueueRail } from "../../features/factory/FactoryQueueView";
+import { FactoryRemotePrsSheet } from "../../features/factory/FactoryRemotePrs";
 import { FactoryReviewTriageSection } from "../../features/factory/FactoryReviewTriageSection";
 import { FactorySkillPromptComposer } from "../../features/factory/FactorySkillPromptComposer";
 import { FactoryViewBar } from "../../features/factory/FactoryViewBar";
@@ -705,5 +706,96 @@ describe("Factory dropdown, popover, menu, and surface interaction invariants (j
 
     expect(checkLabelContentNameMatch(container)).toEqual([]);
     expect(checkNoNestedInteractive(container)).toEqual([]);
+  });
+
+  it("FactoryRemotePrsSheet, untracked Queue empty state, and ViewBar untrack controls satisfy WCAG 2.5.3 and non-nesting laws (including busy Importing state)", () => {
+    let resolveImport!: () => void;
+    const pendingImport = vi.fn(() => new Promise<void>((resolve) => {
+      resolveImport = resolve;
+    }));
+    const { container, rerender } = render(
+      <div>
+        <FactoryRemotePrsSheet
+          projects={[{
+            key: TRACKED_PROJECTS[0]!.key,
+            label: TRACKED_PROJECTS[0]!.label,
+            repository: "pwrdrvr/PwrAgnt",
+            repositoryId: "R_pwragnt",
+            prImport: "linked",
+            remote: [{
+              number: 42,
+              title: "Fix PR import scope",
+              url: "https://github.com/pwrdrvr/PwrAgnt/pull/42",
+              draft: false,
+              author: "huntharo",
+              category: "viewer_authored",
+              updatedAt: NOW - 60_000,
+            }],
+          }]}
+          search={vi.fn()}
+          onImport={pendingImport}
+          onChangePrImport={vi.fn()}
+          onClose={vi.fn()}
+        />
+        <FactoryQueueRail
+          partition={partitionFactoryQueue([], {}, [], NOW)}
+          showRepo={false}
+          selectedId={undefined}
+          runtime={{}}
+          remotePrCount={3}
+          onBrowseRemotePrs={vi.fn()}
+          untrackedProjects={[{ key: UNTRACKED_PROJECT.key, label: UNTRACKED_PROJECT.label, slug: "pwrdrvr/pwragent-site" }]}
+          onTrackUntrackedProject={vi.fn()}
+          onAddProject={vi.fn()}
+          needsGroups={groupFactoryRailNeeds([], {}, false, NOW, NOW)}
+          showQuiet={false}
+          onToggleQuiet={vi.fn()}
+          onSelect={vi.fn()}
+          onMergeAll={vi.fn()}
+          onJumpBoard={vi.fn()}
+          rowRefs={{ current: {} }}
+        />
+      </div>,
+    );
+
+    expect(checkLabelContentNameMatch(container)).toEqual([]);
+    expect(checkNoNestedInteractive(container)).toEqual([]);
+
+    // Trigger busy Importing… state on the remote PR import button and re-check WCAG 2.5.3!
+    fireEvent.click(screen.getByTestId("factory-remote-pr-import"));
+    expect(checkLabelContentNameMatch(container)).toEqual([]);
+    expect(checkNoNestedInteractive(container)).toEqual([]);
+
+    resolveImport();
+    rerender(
+      <FactoryViewBar
+        scope="all"
+        projects={ALL_PROJECTS}
+        projectItemCounts={new Map([[TRACKED_PROJECTS[0]!.key, 7], [TRACKED_PROJECTS[1]!.key, 1]])}
+        totalItemCount={8}
+        scopeOpen={true}
+        onToggleScopeMenu={vi.fn()}
+        onSelectScope={vi.fn()}
+        onCycleScopeProject={vi.fn()}
+        onTrackProject={vi.fn()}
+        onUntrackProject={vi.fn()}
+        onAddProject={vi.fn()}
+        homeView="queue"
+        onSelectHomeView={vi.fn()}
+        queueCount={6}
+        backlogCount={2}
+        boardViewMode="kanban"
+        onSelectBoardViewMode={vi.fn()}
+        onOpenBrief={vi.fn()}
+        observedAt={NOW}
+        busy={false}
+        online
+        onRefresh={vi.fn()}
+        onOpenShortcuts={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByTestId("factory-scope-untrack").length).toBeGreaterThan(0);
+    expect(checkLabelContentNameMatch(document.body)).toEqual([]);
+    expect(checkNoNestedInteractive(document.body)).toEqual([]);
   });
 });

@@ -173,6 +173,29 @@ export class SqliteFactoryAutopilotStore implements FactoryAutopilotStore {
     write.immediate();
   }
 
+  deleteRuns(projectKey: string, runIds: readonly string[]): number {
+    const unique = [...new Set(runIds.filter((id) => typeof id === "string" && id.length > 0))];
+    if (unique.length === 0) return 0;
+    const db = this.state.raw;
+    const deleteObserve = db.prepare(`
+      DELETE FROM factory_autopilot_observe_ledger
+      WHERE project_key = ? AND run_id = ?
+    `);
+    const deleteRun = db.prepare(`
+      DELETE FROM factory_autopilot_runs
+      WHERE project_key = ? AND run_id = ?
+    `);
+    const remove = db.transaction(() => {
+      let deleted = 0;
+      for (const runId of unique) {
+        deleteObserve.run(projectKey, runId);
+        deleted += deleteRun.run(projectKey, runId).changes;
+      }
+      return deleted;
+    });
+    return remove.immediate();
+  }
+
   listObserveEntries(projectKey: string, sinceMs: number, limit = 200): FactoryObserveEntry[] {
     const rows = this.state.raw.prepare(`
       SELECT entry_json FROM factory_autopilot_observe_ledger

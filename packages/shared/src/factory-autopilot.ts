@@ -98,8 +98,18 @@ export interface FactoryRepoWorkflowDocument {
   instructionsMarkdown?: string;
 }
 
+/**
+ * Which open pull requests become Factory items without an explicit import.
+ * - `linked` (default): only PRs attached to a local or federated PwrAgent thread.
+ * - `mine`: also the authenticated GitHub viewer's own PRs.
+ * - `all`: every open PR, bots included (solo or operator-owned repositories).
+ */
+export type FactoryPrImportPolicy = "linked" | "mine" | "all";
+
 export interface FactoryLocalProjectPolicy {
   autopilotMode?: "off" | "observe" | "semi_auto";
+  /** Profile-local PR import scope; repo .pwragent/FACTORY.md never sets it. */
+  prImport?: FactoryPrImportPolicy;
   /** Profile-local daily spend ceiling in USD; repo .pwragent/FACTORY.md can never raise this. */
   dailySpendUsd?: number;
   /** Profile-local max concurrent runs ceiling; repo .pwragent/FACTORY.md can never raise this. */
@@ -218,6 +228,8 @@ export type FactoryRunSource =
     repositoryId: string;
     prNumber: number;
     url: string;
+    /** Epoch ms the operator imported this PR explicitly. Imported runs are never pruned by scope. */
+    importedAt?: number;
   }
   | {
     kind: "issue";
@@ -565,6 +577,8 @@ export interface FactoryAutopilotProjectSnapshot {
   activeRunCount: number;
   maxConcurrentRuns: number;
   runs: FactoryRun[];
+  /** The project's profile-local PR import policy. Absent from older owners (treat as `linked`). */
+  prImport?: FactoryPrImportPolicy;
   /** Live linked threads for the project repository and its runs, keyed by normalized PR URL. */
   linkedThreadsByPrUrl?: Record<string, FactoryLinkedThreadInfo>;
   observeSummary: FactoryObserveSummary;
@@ -587,6 +601,9 @@ export interface FactoryAutopilotSyncPrInput {
   changedFiles?: string[];
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
+  author?: string;
+  isBot?: boolean;
+  hasLinkedThread?: boolean;
 }
 
 export type FactoryAutopilotCommandResult<C extends FactoryAutopilotCommand> =
@@ -604,6 +621,9 @@ export type FactoryAutopilotCommand =
     repository: string;
     repositoryId: string;
     pullRequests: FactoryAutopilotSyncPrInput[];
+    viewerLogin?: string;
+    /** Open remote PR numbers (not Factory items) so stale unowned manual runs can be pruned. */
+    outOfScopePrNumbers?: number[];
   }
   | {
     action: "attach_pr";
@@ -622,6 +642,8 @@ export type FactoryAutopilotCommand =
     changedFiles?: string[];
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
+    /** True when the operator explicitly imports a remote PR as a Factory item. */
+    imported?: boolean;
   }
   | { action: "pause"; projectKey: string; runId: string; reason?: string }
   | { action: "resume"; projectKey: string; runId: string }

@@ -27,6 +27,7 @@ import {
   type FactoryReviewTier1ProviderPreference,
 } from "@pwragent/shared/factory-review-triage";
 import { Select, type SelectOption } from "../../components/Select";
+import { FactoryPrImportControl } from "./FactoryRemotePrs";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
@@ -444,6 +445,12 @@ export function FactoryLocalAutopilotPanel(props: {
           Remote-only repository — no local checkout on this machine. Toggle Semi-auto per connected peer and assign its Singleton Refinery below.
         </p>
       ) : null}
+
+      <FactoryPrImportControl
+        value={snapshot?.prImport ?? "linked"}
+        disabled={Boolean(busy) || !snapshot}
+        onChange={(prImport) => applyPatch({ prImport })}
+      />
 
       {isRepoOverride ? (
         <p className="factory-ap-override-note" role="status">

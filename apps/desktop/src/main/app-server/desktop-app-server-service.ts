@@ -44,7 +44,11 @@ import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-p
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
-import { trackedFactoryPath } from "../factory/factory-local-authority";
+import {
+  isFactoryProjectTracked,
+  trackedFactoryPath,
+} from "../factory/factory-local-authority";
+import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import type {
   FactoryMergeRequest,
@@ -56,7 +60,12 @@ import type {
 import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
 import { mergeFactoryGithubHead, performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
-import { collectFactoryProject, FactoryForgeCache, rethrowFactoryGitThrottleError } from "../factory/factory-evidence-collector";
+import {
+  collectFactoryProject,
+  FactoryForgeCache,
+  rethrowFactoryGitThrottleError,
+  searchFactoryRemotePullRequests,
+} from "../factory/factory-evidence-collector";
 import {
   collectFactoryLocalPrStates,
   createFactoryActivitySnapshot,
@@ -74,6 +83,7 @@ import {
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import {
+  createFactoryAutopilotStorage,
   createFactoryQueueSnoozeStorage,
   createFactoryReviewCoverageStorage,
   createFactoryThreadContinuationStorage,
@@ -5759,10 +5769,78 @@ class DesktopAppServerService {
     }
   }
 
+  async resolveFactoryProjectOrigin(projectKey: string): Promise<string | undefined> {
+    const project = await this.resolveFactoryProject(projectKey, undefined, {
+      fallbackToCachedOriginOnThrottle: true,
+    });
+    const origin = project?.origin;
+    return origin?.host === "github.com" && !origin.owner.includes("/")
+      ? `${origin.owner}/${origin.repo}`
+      : undefined;
+  }
+
   readFactoryProjectsBatch(request: FactoryProjectsBatchRequest) {
     const activity = createFactoryActivitySnapshot();
     const resolveSsh = createScopedSshResolver();
     const refreshedRepos = new Set<string>();
+    const batchProjectKeys = [...new Set(
+      (Array.isArray(request?.projects) ? request.projects : [])
+        .map((item) => item?.projectKey)
+        .filter((key): key is string => typeof key === "string" && isFactoryProjectKey(key)),
+    )];
+    // Memoize federated thread discovery once across the entire batch so both
+    // `linkedPullRequestNumbers` and `collectFactoryLocalPrStates` stay O(1).
+    let sharedFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = () => (sharedFederatedThreads ??= this.readFactoryFederatedThreads());
+    // Pre-index explicitly imported PRs once across all batch projects (<= P SQLite reads,
+    // O(1) lookup per project instead of 2P reads + O(P^2 * R) inner scans).
+    let batchImportIndex: {
+      byProjectAndRepo: Map<string, Map<string, number[]>>;
+      byRepo: Map<string, number[]>;
+    } | undefined;
+    const ensureBatchImportIndex = () => {
+      if (batchImportIndex) return batchImportIndex;
+      const byProjectAndRepo = new Map<string, Map<string, number[]>>();
+      const byRepo = new Map<string, number[]>();
+      try {
+        const store = createFactoryAutopilotStorage();
+        for (const key of batchProjectKeys) {
+          const perRepo = new Map<string, number[]>();
+          byProjectAndRepo.set(key, perRepo);
+          for (const run of store.listRuns(key, 200)) {
+            if (run.source.kind !== "manual_pr" || run.source.importedAt === undefined) continue;
+            if (run.status === "completed" || run.status === "cancelled") continue;
+            const repoLower = run.source.repository.toLowerCase();
+            let list = perRepo.get(repoLower);
+            if (!list) {
+              list = [];
+              perRepo.set(repoLower, list);
+            }
+            list.push(run.source.prNumber);
+            let shared = byRepo.get(repoLower);
+            if (!shared) {
+              shared = [];
+              byRepo.set(repoLower, shared);
+            }
+            shared.push(run.source.prNumber);
+          }
+        }
+      } catch {
+        // No profile state yet: nothing explicitly imported.
+      }
+      batchImportIndex = { byProjectAndRepo, byRepo };
+      return batchImportIndex;
+    };
+    const sharedImportPorts = this.factoryImportPorts({
+      readFederatedThreads: readFederatedThreadsOnce,
+      importedPullRequestNumbers: (projectKey, repository) =>
+        ensureBatchImportIndex().byProjectAndRepo.get(projectKey)?.get(repository.toLowerCase()) ?? [],
+      batchIndexLinked: true,
+    });
+    const extraPinnedNumbers = (repository: string): number[] => {
+      if (batchProjectKeys.length <= 1) return [];
+      return ensureBatchImportIndex().byRepo.get(repository.toLowerCase()) ?? [];
+    };
     return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
       let project: Awaited<ReturnType<DesktopAppServerService["resolveFactoryProject"]>>;
       try {
@@ -5778,8 +5856,19 @@ class DesktopAppServerService {
       const repoKey = `${project.origin.host}/${project.origin.owner}/${project.origin.repo}`.toLowerCase();
       const shouldRefresh = refresh && !refreshedRepos.has(repoKey);
       const projection = await this.readFactoryProject(
-        { projectKey: item.projectKey, repository, waitForReviewCoverage, ...(shouldRefresh ? { refresh: true } : {}) },
-        { ...project, activity },
+        {
+          projectKey: item.projectKey,
+          repository,
+          waitForReviewCoverage,
+          ...(shouldRefresh ? { refresh: true } : {}),
+        },
+        {
+          ...project,
+          activity,
+          extraPinnedNumbers,
+          readFederatedThreads: readFederatedThreadsOnce,
+          importPorts: sharedImportPorts,
+        },
       );
       if (shouldRefresh && projection.inventory === "observed") refreshedRepos.add(repoKey);
       return projection;
@@ -5810,19 +5899,277 @@ class DesktopAppServerService {
     return undefined;
   }
 
+  /**
+   * What decides which open PRs are Factory items: the profile-local import
+   * policy, the operator's explicit imports (marked manual-PR runs), and the
+   * PRs this owner's threads have attached. All local reads; no writes.
+   */
+  private factoryImportPorts(options?: {
+    readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
+    importedPullRequestNumbers?: (projectKey: string, repository: string) => number[];
+    batchIndexLinked?: boolean;
+  }) {
+    let autopilotStore: ReturnType<typeof createFactoryAutopilotStorage> | undefined;
+    const readFederated = options?.readFederatedThreads ?? (() => this.readFactoryFederatedThreads());
+    let linkedIndexPromise: Promise<Map<string, number[]>> | undefined;
+    const buildLinkedIndex = async (): Promise<Map<string, number[]>> => {
+      const byRepo = new Map<string, Set<number>>();
+      const addNumber = (repoKey: string, number: number) => {
+        if (!Number.isSafeInteger(number) || number <= 0) return;
+        const canonical = this.prRepositoryAliases.canonicalizeRepositoryKey(repoKey).toLowerCase();
+        let set = byRepo.get(canonical);
+        if (!set) {
+          set = new Set<number>();
+          byRepo.set(canonical, set);
+        }
+        set.add(number);
+      };
+      for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
+        const hash = prKey.lastIndexOf("#");
+        if (hash <= 0) continue;
+        addNumber(prKey.slice(0, hash), Number(prKey.slice(hash + 1)));
+      }
+      try {
+        const registry = getDesktopBackendRegistry();
+        for (const record of registry.reviewsInProgress()) {
+          const prs = record.context?.pullRequests?.length
+            ? record.context.pullRequests
+            : record.context?.pullRequest ? [record.context.pullRequest] : [];
+          for (const pr of prs) {
+            addNumber(`${pr.provider}/${pr.org}/${pr.repo}`, pr.number);
+          }
+        }
+      } catch {
+        // Backend registry may be uninitialized in isolated tests.
+      }
+      for (const thread of await readFederated()) {
+        if (thread.archivedAt !== undefined || !thread.prs?.length) continue;
+        const running = thread.threadStatus === "active"
+          || thread.hasActiveSubAgent === true
+          || thread.hasBackgroundTasks === true;
+        if (thread.lock !== undefined && !running) continue;
+        for (const pr of thread.prs) {
+          if (pr.lifecycleState === "merged" || pr.lifecycleState === "closed") continue;
+          addNumber(`${pr.provider}/${pr.org}/${pr.repo}`, pr.number);
+        }
+      }
+      const sorted = new Map<string, number[]>();
+      for (const [repo, set] of byRepo) {
+        // Newest first: older attachments are the likeliest to be merged already.
+        sorted.set(repo, [...set].sort((a, b) => b - a));
+      }
+      return sorted;
+    };
+    return {
+      prImportPolicy: (projectKey: string) =>
+        getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[projectKey]?.prImport,
+      importedPullRequestNumbers: options?.importedPullRequestNumbers ?? ((projectKey: string, repository: string) => {
+        let runs: FactoryRun[];
+        try {
+          runs = (autopilotStore ??= createFactoryAutopilotStorage()).listRuns(projectKey, 200);
+        } catch {
+          // No profile state (a read before the owner opened it): nothing is imported yet.
+          return [];
+        }
+        const numbers: number[] = [];
+        for (const run of runs) {
+          if (run.source.kind !== "manual_pr" || run.source.importedAt === undefined) continue;
+          if (run.status === "completed" || run.status === "cancelled") continue;
+          if (run.source.repository.toLowerCase() !== repository.toLowerCase()) continue;
+          numbers.push(run.source.prNumber);
+        }
+        return numbers;
+      }),
+      linkedPullRequestNumbers: async (repositoryKey: string) => {
+        if (options?.batchIndexLinked) {
+          const index = await (linkedIndexPromise ??= buildLinkedIndex());
+          const canonicalTarget = this.prRepositoryAliases.canonicalizeRepositoryKey(repositoryKey).toLowerCase();
+          return index.get(canonicalTarget) ?? [];
+        }
+        const canonicalTarget = this.prRepositoryAliases.canonicalizeRepositoryKey(repositoryKey).toLowerCase();
+        const matchesRepo = (candidateRepoKey: string) =>
+          this.prRepositoryAliases.canonicalizeRepositoryKey(candidateRepoKey).toLowerCase() === canonicalTarget;
+        const numbers = new Set<number>();
+        for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
+          const hash = prKey.lastIndexOf("#");
+          if (hash <= 0) continue;
+          const repoPart = prKey.slice(0, hash);
+          if (!matchesRepo(repoPart)) continue;
+          const number = Number(prKey.slice(hash + 1));
+          if (Number.isSafeInteger(number) && number > 0) numbers.add(number);
+        }
+        try {
+          const registry = getDesktopBackendRegistry();
+          for (const record of registry.reviewsInProgress()) {
+            const prs = record.context?.pullRequests?.length
+              ? record.context.pullRequests
+              : record.context?.pullRequest ? [record.context.pullRequest] : [];
+            for (const pr of prs) {
+              if (!matchesRepo(`${pr.provider}/${pr.org}/${pr.repo}`)) continue;
+              if (Number.isSafeInteger(pr.number) && pr.number > 0) numbers.add(pr.number);
+            }
+          }
+        } catch {
+          // Backend registry may be uninitialized in isolated tests.
+        }
+        for (const thread of await readFederated()) {
+          if (thread.archivedAt !== undefined || !thread.prs?.length) continue;
+          const running = thread.threadStatus === "active"
+            || thread.hasActiveSubAgent === true
+            || thread.hasBackgroundTasks === true;
+          if (thread.lock !== undefined && !running) continue;
+          for (const pr of thread.prs) {
+            if (pr.lifecycleState === "merged" || pr.lifecycleState === "closed") continue;
+            if (!matchesRepo(`${pr.provider}/${pr.org}/${pr.repo}`)) continue;
+            if (Number.isSafeInteger(pr.number) && pr.number > 0) numbers.add(pr.number);
+          }
+        }
+        // Newest first: older attachments are the likeliest to be merged already.
+        return [...numbers].sort((a, b) => b - a);
+      },
+    };
+  }
+
+  private async readFactoryLocalAndPeerPrStates(params: {
+    repository: { host: "github.com"; owner: string; name: string };
+    pullRequests: readonly { number: number; headOid?: string; baseOid?: string }[];
+    now: number;
+    projectPath?: string;
+    projectKey?: string;
+    coverageWaitUntil: number;
+    readOnly: boolean;
+    peerTimeoutMs: number;
+    reviewsRef: { get: () => ReturnType<typeof createThreadReviewStorage> };
+    fleetActivity?: ReturnType<typeof createFactoryActivitySnapshot>;
+    readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
+  }): Promise<Map<number, FactoryLocalPullRequestState>> {
+    const localPromise = this.collectOwnedFactoryPrStates({
+      repository: params.repository,
+      pullRequests: params.pullRequests,
+      now: params.now,
+      projectPath: params.projectPath,
+      projectKey: params.projectKey,
+      coverageWaitUntil: params.coverageWaitUntil,
+      readOnly: params.readOnly,
+      includeFederatedThreads: true,
+      reviewsRef: params.reviewsRef,
+      fleetActivity: params.fleetActivity,
+      readFederatedThreads: params.readFederatedThreads,
+    });
+
+    const federation = getExistingDesktopFederationRuntime();
+    const factoryPeers = (federation?.connectedPeerTargets() ?? []).filter(
+      (peer) =>
+        peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)
+        && peer.capabilities.includes("thread_navigation"),
+    );
+    const peerPromises = federation && params.pullRequests.length > 0 && factoryPeers.length > 0
+      ? Promise.all(
+        factoryPeers.map(async (peer) => {
+          try {
+            const backend = federation.remoteBackend(peer.target);
+            if (!backend.readFactoryPeerPrStates) return undefined;
+            const response = await backend.readFactoryPeerPrStates(
+              {
+                repository: params.repository,
+                pullRequests: params.pullRequests.map((pr) => ({
+                  number: pr.number,
+                  ...(pr.headOid ? { headOid: pr.headOid } : {}),
+                  ...(pr.baseOid ? { baseOid: pr.baseOid } : {}),
+                })),
+              },
+              { deadlineAt: Date.now() + params.peerTimeoutMs },
+            );
+            return {
+              peer: {
+                instanceId: peer.target.instanceId,
+                instanceLabel: peer.shortLabel ?? peer.label,
+                peerStatus: "connected" as const,
+              },
+              states: response.states ?? {},
+            };
+          } catch {
+            return undefined;
+          }
+        }),
+      )
+      : Promise.resolve([]);
+
+    const [localMap, peerResults] = await Promise.all([localPromise, peerPromises]);
+    const validPeers = peerResults.filter(
+      (entry): entry is NonNullable<typeof entry> => entry !== undefined,
+    );
+    if (validPeers.length === 0) return localMap;
+
+    const stampedPeerMaps = validPeers.map(({ peer, states }) => {
+      const map = new Map<number, FactoryLocalPullRequestState>();
+      for (const [key, raw] of Object.entries(states)) {
+        const num = Number(key);
+        if (!Number.isSafeInteger(num) || num <= 0 || !raw) continue;
+        map.set(num, stampPeerPrStateForViewer(raw, peer));
+      }
+      return { instanceId: peer.instanceId, states: map };
+    });
+    return mergeViewerAndPeerPrStates(localMap, stampedPeerMaps);
+  }
+
+  /** The explicit remote PR lookup: reads GitHub, never persists. */
+  async searchFactoryRemotePullRequests(request: unknown) {
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    let sharedFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = () => (sharedFederatedThreads ??= this.readFactoryFederatedThreads());
+    return await searchFactoryRemotePullRequests(request, {
+      resolveProject: async (key) => await this.resolveFactoryProject(key, undefined, {
+        fallbackToCachedOriginOnThrottle: true,
+      }),
+      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+      readLocalPrStates: (repository, pullRequests, now, resolved) =>
+        this.readFactoryLocalAndPeerPrStates({
+          repository,
+          pullRequests,
+          now,
+          projectPath: resolved.path,
+          projectKey: resolved.projectKey,
+          coverageWaitUntil: 0,
+          readOnly: true,
+          peerTimeoutMs: 2_500,
+          reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
+          readFederatedThreads: readFederatedThreadsOnce,
+        }),
+      ...this.factoryImportPorts({ readFederatedThreads: readFederatedThreadsOnce }),
+    });
+  }
+
   factoryAllowsBackgroundPolling(projectKey: string): boolean {
     return this.backgroundPrPollingEnabled && projectAllowsForgePolling(getProjectForgeAutomationIndex().get(projectKey));
   }
 
-  /** Background observation reads forge facts only. */
+  /** Background observation reads forge facts and local/federated/peer thread ownership only. */
   async readFactoryInventory(projectKey: string, active = () => true) {
     const project = await this.resolveFactoryProject(projectKey);
     if (project?.origin?.host !== "github.com" || project.origin.owner.includes("/")) return undefined;
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    let sharedFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = () => (sharedFederatedThreads ??= this.readFactoryFederatedThreads());
     return collectFactoryProject({ projectKey, repository: project.origin.repo, refresh: true }, {
       forgeCache: this.factoryForgeCache,
       resolveProject: async () => project,
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      readLocalPrStates: (repository, pullRequests, now, resolved) =>
+        this.readFactoryLocalAndPeerPrStates({
+          repository,
+          pullRequests,
+          now,
+          projectPath: resolved.path,
+          projectKey: resolved.projectKey,
+          coverageWaitUntil: 0,
+          readOnly: true,
+          peerTimeoutMs: 3_000,
+          reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
+          readFederatedThreads: readFederatedThreadsOnce,
+        }),
       readReview: () => undefined,
+      ...this.factoryImportPorts({ readFederatedThreads: readFederatedThreadsOnce }),
       github: (...args) => {
         if (!active()) throw new Error("Factory background polling paused.");
         return this.getForgeCiClient().requestGithub(...args);
@@ -5830,87 +6177,46 @@ class DesktopAppServerService {
     });
   }
 
-  readFactoryProject(request: unknown, fleetProject?: { path: string; origin?: GitHubRepoRef; activity: ReturnType<typeof createFactoryActivitySnapshot> }) {
+  readFactoryProject(
+    request: unknown,
+    fleetProject?: {
+      path: string;
+      origin?: GitHubRepoRef;
+      remoteOnly?: boolean;
+      activity: ReturnType<typeof createFactoryActivitySnapshot>;
+      extraPinnedNumbers?: (repository: string) => Iterable<number>;
+      readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
+      importPorts?: ReturnType<DesktopAppServerService["factoryImportPorts"]>;
+    },
+  ) {
     let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    let localFederatedThreads: ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]> | undefined;
+    const readFederatedThreadsOnce = fleetProject?.readFederatedThreads
+      ?? (() => (localFederatedThreads ??= this.readFactoryFederatedThreads()));
     return collectFactoryProject(request, {
+      ...(fleetProject?.importPorts ?? this.factoryImportPorts({ readFederatedThreads: readFederatedThreadsOnce })),
+      ...(fleetProject?.extraPinnedNumbers ? { extraPinnedNumbers: fleetProject.extraPinnedNumbers } : {}),
       forgeCache: this.factoryForgeCache,
       resolveProject: async (key) => fleetProject ?? await this.resolveFactoryProject(key, undefined, {
         fallbackToCachedOriginOnThrottle: true,
       }),
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
-      readLocalPrStates: async (repository, pullRequests, now, project) => {
-        // One wait budget for Decision Model answers across the whole page;
-        // coverage-update re-reads return immediately without stalling on other pending PRs.
-        const coverageWaitUntil = project.waitForReviewCoverage ? Date.now() + 6_000 : 0;
-        const localPromise = this.collectOwnedFactoryPrStates({
+      readLocalPrStates: (repository, pullRequests, now, project) =>
+        this.readFactoryLocalAndPeerPrStates({
           repository,
           pullRequests,
           now,
           projectPath: project.path,
           projectKey: project.projectKey,
-          coverageWaitUntil,
+          // One wait budget for Decision Model answers across the whole page;
+          // coverage-update re-reads return immediately without stalling on other pending PRs.
+          coverageWaitUntil: project.waitForReviewCoverage ? Date.now() + 6_000 : 0,
           readOnly: !!fleetProject,
-          includeFederatedThreads: true,
+          peerTimeoutMs: fleetProject ? 3_000 : 4_000,
           reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
           fleetActivity: fleetProject?.activity,
-        });
-
-        const federation = getExistingDesktopFederationRuntime();
-        const factoryPeers = (federation?.connectedPeerTargets() ?? []).filter(
-          (peer) =>
-            peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY)
-            && peer.capabilities.includes("thread_navigation"),
-        );
-        const peerTimeoutMs = fleetProject ? 3_000 : 4_000;
-        const peerPromises = federation && pullRequests.length > 0 && factoryPeers.length > 0
-          ? Promise.all(
-            factoryPeers.map(async (peer) => {
-              try {
-                const backend = federation.remoteBackend(peer.target);
-                if (!backend.readFactoryPeerPrStates) return undefined;
-                const response = await backend.readFactoryPeerPrStates(
-                  {
-                    repository,
-                    pullRequests: pullRequests.map((pr) => ({
-                      number: pr.number,
-                      ...(pr.headOid ? { headOid: pr.headOid } : {}),
-                      ...(pr.baseOid ? { baseOid: pr.baseOid } : {}),
-                    })),
-                  },
-                  { deadlineAt: Date.now() + peerTimeoutMs },
-                );
-                return {
-                  peer: {
-                    instanceId: peer.target.instanceId,
-                    instanceLabel: peer.shortLabel ?? peer.label,
-                    peerStatus: "connected" as const,
-                  },
-                  states: response.states ?? {},
-                };
-              } catch {
-                return undefined;
-              }
-            }),
-          )
-          : Promise.resolve([]);
-
-        const [localMap, peerResults] = await Promise.all([localPromise, peerPromises]);
-        const validPeers = peerResults.filter(
-          (entry): entry is NonNullable<typeof entry> => entry !== undefined,
-        );
-        if (validPeers.length === 0) return localMap;
-
-        const stampedPeerMaps = validPeers.map(({ peer, states }) => {
-          const map = new Map<number, FactoryLocalPullRequestState>();
-          for (const [key, raw] of Object.entries(states)) {
-            const num = Number(key);
-            if (!Number.isSafeInteger(num) || num <= 0 || !raw) continue;
-            map.set(num, stampPeerPrStateForViewer(raw, peer));
-          }
-          return { instanceId: peer.instanceId, states: map };
-        });
-        return mergeViewerAndPeerPrStates(localMap, stampedPeerMaps);
-      },
+          readFederatedThreads: readFederatedThreadsOnce,
+        }),
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => {
         const client = this.getForgeCiClient();
@@ -5932,6 +6238,7 @@ class DesktopAppServerService {
     includeFederatedThreads: boolean;
     reviewsRef: { get: () => ReturnType<typeof createThreadReviewStorage> };
     fleetActivity?: ReturnType<typeof createFactoryActivitySnapshot>;
+    readFederatedThreads?: () => ReturnType<DesktopAppServerService["readFactoryFederatedThreads"]>;
   }): Promise<Map<number, FactoryLocalPullRequestState>> {
     let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
     try {
@@ -5980,7 +6287,9 @@ class DesktopAppServerService {
           return [];
         }
       },
-      ...(params.includeFederatedThreads ? { federatedThreads: () => this.readFactoryFederatedThreads() } : {}),
+      ...(params.includeFederatedThreads
+        ? { federatedThreads: () => (params.readFederatedThreads ? params.readFederatedThreads() : this.readFactoryFederatedThreads()) }
+        : {}),
       ...(params.projectPath
         ? {
           evaluateReviewCoverage: (request) => this.factoryReviewCoverage().evaluate({
@@ -6283,7 +6592,8 @@ class DesktopAppServerService {
 
   async setFactoryProjectTracking(projectKey: string, tracked: boolean): Promise<void> {
     const config = getExistingDesktopConfigStore();
-    const tracking = config?.read("factory").tracking;
+    const factoryConfig = config?.read("factory");
+    const tracking = factoryConfig?.tracking;
     const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
     if (remoteRepo) {
       const normalizedKey = `repo:${remoteRepo.repositoryKey}`;
@@ -6299,7 +6609,6 @@ class DesktopAppServerService {
     const launchpad = await store.getDirectoryLaunchpad({ directoryKey: projectKey });
 
     let candidatePath: string | undefined;
-    let registered = false;
     let fromPinnedOnly = false;
 
     if (launchpad) {
@@ -6310,7 +6619,6 @@ class DesktopAppServerService {
         && launchpad.federationTarget?.scope !== "remote"
       ) {
         candidatePath = launchpad.directoryPath;
-        registered = launchpad.registeredAt !== undefined;
       }
     }
 
@@ -6331,7 +6639,7 @@ class DesktopAppServerService {
       }
     }
 
-    if (!candidatePath && tracking?.[projectKey] === true) {
+    if (!candidatePath && isFactoryProjectTracked(projectKey, factoryConfig)) {
       candidatePath = trackedFactoryPath(projectKey, true);
     }
 
@@ -6357,7 +6665,7 @@ class DesktopAppServerService {
 
     if (!candidatePath) throw new Error("Select a local GitHub project.");
 
-    const currentTracked = fromPinnedOnly ? false : (tracking?.[projectKey] ?? registered);
+    const currentTracked = fromPinnedOnly ? false : isFactoryProjectTracked(projectKey, factoryConfig);
     const requiresRegistration = !currentTracked;
     if (requiresRegistration) {
       const origin = await this.readCachedFactoryOrigin(candidatePath);
@@ -6381,7 +6689,8 @@ class DesktopAppServerService {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const config = getExistingDesktopConfigStore();
-    const tracking = config?.read("factory").tracking;
+    const factoryConfig = config?.read("factory");
+    const tracking = factoryConfig?.tracking;
     const sidebarRows = [
       ...(config ? await readLocalNavigationDirectoryIndex() : this.lastDirectoriesByKey.values()),
     ];
@@ -6456,9 +6765,15 @@ class DesktopAppServerService {
         ...activityFor(row.key),
       });
     }
-    for (const [key, enabled] of Object.entries(tracking ?? {})) {
+    const configKeys = new Set([
+      ...Object.keys(tracking ?? {}),
+      ...Object.keys(factoryConfig?.projectPolicies ?? {}),
+    ]);
+    for (const key of configKeys) {
+      const enabled = isFactoryProjectTracked(key, factoryConfig);
       const folder = enabled && !seen.has(key) ? trackedFactoryPath(key, true) : undefined;
       if (folder) {
+        seen.add(key);
         projects.push({
           key,
           label: path.basename(folder),
@@ -6509,10 +6824,11 @@ class DesktopAppServerService {
         ...(cachedRepo?.repositoryKeys ?? []),
       ])];
       const linkedPrCount = repositoryKey ? linkedPrCountsByRepo.get(repositoryKey) : undefined;
-      const tracked = tracking?.[project.key] ?? project.registered;
+      const tracked = isFactoryProjectTracked(project.key, factoryConfig);
+      const requiresRegistration = !project.registered && !tracked;
       return {
         key: project.key, label: project.label, path: project.path, tracked,
-        ...(!tracked ? { requiresRegistration: true as const } : {}),
+        ...(requiresRegistration ? { requiresRegistration: true as const } : {}),
         ...(githubOrigin ? { origin: githubOrigin } : {}),
         ...(repositoryKey ? { repositoryKey } : {}),
         ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),

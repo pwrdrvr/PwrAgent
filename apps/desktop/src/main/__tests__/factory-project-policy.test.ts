@@ -170,6 +170,7 @@ it("evaluates syncInventory guards in one batch call across M pull requests", as
   const readGuards = vi.fn(async () => { throw new Error("should use readGuardsBatch"); });
   const runtime = createOwnerFactoryAutopilot({
     leaseHeld: () => true,
+    readLocalPolicy: () => ({ prImport: "all" }),
     resolveProjectDir: async () => "/repo",
     store: {
       listRuns: () => [], listObserveEntries: () => [], readRun: () => undefined, readRunBySource: () => undefined,
@@ -203,4 +204,24 @@ it("evaluates syncInventory guards in one batch call across M pull requests", as
   expect(readGuardsBatch).toHaveBeenCalledTimes(1);
   expect(readGuardsBatch.mock.calls[0]?.[0]).toHaveLength(40);
   expect(readGuards).not.toHaveBeenCalled();
+});
+
+it("round-trips the per-project PR import policy through config.toml and rejects unknown values", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "factory-pr-import-"));
+  const config = path.join(directory, "config.toml");
+  const projectKey = "directory:/projects/solo";
+  try {
+    writeFileSync(config, "# operator note\n[factory]\n");
+    applyDesktopSettingsPatch(config, { factory: { projectPolicy: { projectKey, patch: { prImport: "mine" } } } });
+    expect(readDesktopSettingsConfig(config).factory?.projectPolicies?.[projectKey]).toEqual({ prImport: "mine" });
+    applyDesktopSettingsPatch(config, { factory: { projectPolicy: { projectKey, patch: { prImport: "all" } } } });
+    expect(readDesktopSettingsConfig(config).factory?.projectPolicies?.[projectKey]?.prImport).toBe("all");
+    expect(() => parseFactoryProjectPolicy({ prImport: "everything" })).toThrow("Invalid Factory project policy.");
+
+    // A hand-edited unknown value fails closed for that project only.
+    writeFileSync(config, `[[factory.projects]]\nproject_key = "${projectKey}"\npr_import = "everything"\n`);
+    expect(readDesktopSettingsConfig(config).factory?.projectPolicies?.[projectKey]).toEqual({ autopilotMode: "off" });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

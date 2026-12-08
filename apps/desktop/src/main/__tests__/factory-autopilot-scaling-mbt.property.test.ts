@@ -161,7 +161,7 @@ describe("Factory Autopilot scaling audit probes", () => {
         store,
         leaseHeld: () => true,
         resolveProjectDir: async () => dir,
-        readLocalPolicy: () => ({ autopilotMode: "semi_auto" }),
+        readLocalPolicy: () => ({ autopilotMode: "semi_auto", prImport: "all" }),
         onClientMergeCandidate: candidate,
         now: () => ++clock,
       });
@@ -626,6 +626,8 @@ describe("Factory Autopilot semi-auto model-based bug hunt", () => {
             lifecycle: "open",
             mergeableState: "clean",
             checksState: "pending",
+            // Every PR here belongs to the shared thread, so it imports by default.
+            hasLinkedThread: true,
           })),
         });
 

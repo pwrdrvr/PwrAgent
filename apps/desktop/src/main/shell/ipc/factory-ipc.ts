@@ -11,7 +11,11 @@ import type {
   FactoryControlThreadContinuationRequest,
   FactoryControlThreadContinuationResult,
 } from "@pwragent/shared/factory-continuation";
-import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+  FactoryRemotePrSearchResult,
+} from "@pwragent/shared/factory-projection";
 import type {
   FactoryReadFederationPoliciesRequest,
   FactoryReadFederationPoliciesResponse,
@@ -38,6 +42,7 @@ import {
   FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
+  FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
@@ -73,6 +78,7 @@ const channels = [
   FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
+  FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
@@ -131,6 +137,7 @@ export function registerFactoryIpcHandlers(
     mergeFactoryPullRequest?(request: FactoryMergeRequest): Promise<FactoryMergeResult>;
     markFactoryPullRequestReady?(request: FactoryPullRequestAction): Promise<FactoryReadyResult>;
     readFactoryProjectsBatch?(request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult>;
+    searchFactoryRemotePullRequests?(request: unknown): Promise<FactoryRemotePrSearchResult>;
     listFactoryQueueSnoozes?(): Promise<FactoryQueueSnoozeRecord[]>;
     snoozeFactoryPullRequest?(request: FactoryQueueSnoozeRequest): Promise<FactoryQueueSnoozeRecord>;
     unsnoozeFactoryPullRequest?(request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }>;
@@ -197,6 +204,7 @@ export function registerFactoryIpcHandlers(
     [FACTORY_MERGE_PR_CHANNEL, "mergeFactoryPullRequest"],
     [FACTORY_READY_PR_CHANNEL, "markFactoryPullRequestReady"],
     [FACTORY_PROJECTS_BATCH_CHANNEL, "readFactoryProjectsBatch"],
+    [FACTORY_REMOTE_PR_SEARCH_CHANNEL, "searchFactoryRemotePullRequests"],
     [FACTORY_SNOOZE_PR_CHANNEL, "snoozeFactoryPullRequest"],
     [FACTORY_UNSNOOZE_PR_CHANNEL, "unsnoozeFactoryPullRequest"],
     [FACTORY_READ_LOCAL_ITEMS_CHANNEL, "readFactoryLocalItems"],

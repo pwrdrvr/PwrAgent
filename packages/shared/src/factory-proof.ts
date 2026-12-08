@@ -1,6 +1,10 @@
 import type { FactoryRiskRouting, FactoryPrMergeableState, FactoryRun } from "./factory-autopilot";
 import { sensitiveKind } from "./factory-landing-risk";
-import type { FactoryProjectProjection, FactoryProjectPullRequest } from "./factory-projection";
+import {
+  isFactoryBotAuthor,
+  type FactoryProjectProjection,
+  type FactoryProjectPullRequest,
+} from "./factory-projection";
 import {
   classifyReviewCoveragePath,
   createReviewCoveragePolicyMatcher,
@@ -334,11 +338,7 @@ export function factoryRunFilesAtHead(run: FactoryRun | undefined, head?: string
   return head && run?.headOid === head && run.prFilesHeadOid === head && !run.prFilesIncomplete ? run.changedFiles : undefined;
 }
 
-export function isFactoryBotAuthor(author?: string, explicitIsBot?: boolean): boolean {
-  if (explicitIsBot === true) return true;
-  if (!author) return false;
-  return /\[bot\]$/i.test(author) || /^(?:dependabot|renovate|github-actions)$/i.test(author.trim());
-}
+export { isFactoryBotAuthor };
 
 export function factoryUpdateOverlapInput(
   pr: FactoryProjectPullRequest,

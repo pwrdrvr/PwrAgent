@@ -28,6 +28,7 @@ import {
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
+  FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
   FACTORY_SET_REFINERY_HOST_CHANNEL,
@@ -491,7 +492,7 @@ describe("Factory linked-thread read scoping matrix (#5109)", () => {
   });
 });
 
-describe("Factory IPC 24-channel x 9-sender authorization matrix", () => {
+describe("Factory IPC 25-channel x 9-sender authorization matrix", () => {
   type SenderRole =
     | "localMain"
     | "localFactory"
@@ -564,6 +565,7 @@ describe("Factory IPC 24-channel x 9-sender authorization matrix", () => {
     mergeFactoryPullRequest: vi.fn(async () => ({ ok: "merge" })),
     markFactoryPullRequestReady: vi.fn(async () => ({ ok: "ready" })),
     readFactoryProjectsBatch: vi.fn(async () => ({ ok: "batch" })),
+    searchFactoryRemotePullRequests: vi.fn(async () => ({ ok: "remoteSearch" })),
     listFactoryQueueSnoozes: vi.fn(async () => [{ prNumber: 1 }]),
     snoozeFactoryPullRequest: vi.fn(async () => ({ ok: "snooze" })),
     unsnoozeFactoryPullRequest: vi.fn(async () => ({ removed: true })),
@@ -605,6 +607,12 @@ describe("Factory IPC 24-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_MERGE_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.mergeFactoryPullRequest },
     { channel: FACTORY_READY_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.markFactoryPullRequestReady },
     { channel: FACTORY_PROJECTS_BATCH_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.readFactoryProjectsBatch },
+    {
+      channel: FACTORY_REMOTE_PR_SEARCH_CHANNEL,
+      policy: "local_main_or_factory",
+      payload: {},
+      spy: () => ownerMocks.searchFactoryRemotePullRequests,
+    },
     { channel: FACTORY_SNOOZE_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.snoozeFactoryPullRequest },
     { channel: FACTORY_UNSNOOZE_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.unsnoozeFactoryPullRequest },
     { channel: FACTORY_READ_LOCAL_ITEMS_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.readFactoryLocalItems },
@@ -641,7 +649,7 @@ describe("Factory IPC 24-channel x 9-sender authorization matrix", () => {
   });
 
   it("covers every registered Factory IPC handler with exact allow/deny enforcement across all 9 sender roles", async () => {
-    // Completeness check: all 24 registered channels are audited (23 throwing + 1 silent UI command result).
+    // Completeness check: all 25 registered channels are audited (24 throwing + 1 silent UI command result).
     expect(ipcMocks.handlers.size).toBe(CHANNEL_SPECS.length + 1);
     expect(ipcMocks.handlers.has(FACTORY_UI_COMMAND_RESULT_CHANNEL)).toBe(true);
 
@@ -671,7 +679,7 @@ describe("Factory IPC 24-channel x 9-sender authorization matrix", () => {
     // Verify FACTORY_PROJECTS_CHANNEL passes includePinned=true.
     expect(ownerMocks.listFactoryProjects).toHaveBeenCalledWith(true);
 
-    // Channel 21: FACTORY_UI_COMMAND_RESULT_CHANNEL ignores every sender except top-level localFactory.
+    // Channel 22: FACTORY_UI_COMMAND_RESULT_CHANNEL ignores every sender except top-level localFactory.
     const uiResultHandler = ipcMocks.handlers.get(FACTORY_UI_COMMAND_RESULT_CHANNEL)!;
     const factoryWc = senders.localFactory.sender;
     const validResult = {
@@ -705,7 +713,7 @@ describe("Factory IPC 24-channel x 9-sender authorization matrix", () => {
     uiResultHandler(senders.localFactory, validResult);
     await expect(pending).resolves.toEqual(validResult.response);
 
-    // disposeFactoryIpcHandlers removes all 21 channels.
+    // disposeFactoryIpcHandlers removes all 22 channels.
     disposeFactoryIpcHandlers();
     expect(ipcMocks.handlers.size).toBe(0);
   });

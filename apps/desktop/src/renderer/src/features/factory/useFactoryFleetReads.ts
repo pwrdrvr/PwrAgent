@@ -185,7 +185,10 @@ export function useFactoryFleetReads(params: {
 
   const readProjects = useCallback(async (
     projects: readonly FactoryProjectOption[],
-    options?: { refresh?: boolean; waitForReviewCoverage?: boolean },
+    options?: {
+      refresh?: boolean;
+      waitForReviewCoverage?: boolean;
+    },
   ): Promise<boolean> => {
     const eligible = projects.filter((project) => !project.requiresRegistration && project.origin);
     if (eligible.length === 0) return false;

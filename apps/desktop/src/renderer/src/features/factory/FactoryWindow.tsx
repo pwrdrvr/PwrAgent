@@ -32,8 +32,15 @@ import type {
   FactoryAutopilotMode,
   FactoryAutopilotProjectSnapshot,
   FactoryLocalProjectPolicy,
+  FactoryPrImportPolicy,
 } from "@pwragent/shared/factory-autopilot";
-import { factoryInventorySyncInputs } from "@pwragent/shared/factory-projection";
+import {
+  factoryInventorySyncInputs,
+  type FactoryRemotePullRequest,
+  type FactoryRemotePrSearchRequest,
+  type FactoryRemotePrSearchResult,
+  type FactoryRemotePrSearchRow,
+} from "@pwragent/shared/factory-projection";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
   DEFAULT_FACTORY_QUEUE_SNOOZE_MS,
@@ -105,7 +112,13 @@ import {
   factoryRows,
   localItemToFactoryRow,
 } from "./factory-board";
-import { formatBacklogBriefDraft } from "./factory-federation-todos";
+import {
+  filterProjectDecisionTodos,
+  formatBacklogBriefDraft,
+} from "./factory-federation-todos";
+import { collectCanonicalRepositoryKeys } from "@pwragent/shared/factory-federation";
+import { partitionFactoryScopeProjects } from "./factory-scope-projects";
+import { FactoryRemotePrsSheet, type FactoryRemotePrProject } from "./FactoryRemotePrs";
 import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoffs";
 import { factoryPrKey, factoryPrSummaries } from "./factory-pr-summary";
 import {
@@ -156,7 +169,7 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   enforce: "Enforce",
 };
 
-type FactoryOverlay = "policy" | "brief" | "mergeAll" | "keys" | "prepare" | null;
+type FactoryOverlay = "policy" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
 
 const AUTOPILOT_IPC_CONCURRENCY = 2;
 
@@ -390,6 +403,14 @@ export function FactoryWindow() {
     )));
   }, []);
 
+  const markProjectUntracked = useCallback((projectKey: string) => {
+    setProjects((prev) => prev?.map((row) => (
+      row.key === projectKey
+        ? { ...row, tracked: false }
+        : row
+    )));
+  }, []);
+
   return unsaved.provide(
     <main className="document-window factory-window" aria-label="Factory" data-testid="factory-window">
       <header className="activity-titlebar">
@@ -446,6 +467,7 @@ export function FactoryWindow() {
           openPolicyOverlay={openPolicyOverlay}
           onRefreshProjects={refreshProjects}
           onMarkProjectTracked={markProjectTracked}
+          onMarkProjectUntracked={markProjectUntracked}
           onAutopilotSnapshot={(snapshot, anyOn) => {
             setTitlebarSnapshot(snapshot);
             setAnyAutopilotActive(anyOn);
@@ -492,8 +514,16 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
         const picked = folder ? { canceled: false as const, path: folder } : await pick();
         if (picked.canceled) return;
         const result = await register({ path: picked.path });
-        if (result.ok) onAdded(result.directoryKey);
-        else setError(result.message);
+        if (result.ok) {
+          if (track) {
+            try {
+              await track({ action: "set_project_tracking", projectKey: result.directoryKey, tracked: true });
+            } catch {
+              // Fall back to registered directory if tracking write fails transiently.
+            }
+          }
+          onAdded(result.directoryKey);
+        } else setError(result.message);
       } catch {
         setError("Could not add that folder.");
       } finally {
@@ -554,6 +584,7 @@ function FactoryWorkspace(props: {
   openPolicyOverlay: (targetProjectKey?: string) => void;
   onRefreshProjects: () => void;
   onMarkProjectTracked: (projectKey: string) => void;
+  onMarkProjectUntracked: (projectKey: string) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined, anyAutopilotActive: boolean) => void;
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
@@ -1137,12 +1168,15 @@ function FactoryWorkspace(props: {
             }
           }
           dispatchedKeys.add(project.key);
+          const outOfScopePrNumbers = inventory.remotePullRequests?.map((pr) => pr.number);
           const result = await autopilot({
             action: "sync_inventory",
             projectKey: project.key,
             repository: `${inventory.repository.owner}/${inventory.repository.name}`,
             repositoryId: inventory.repository.id!,
             pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
+            ...(inventory.viewerLogin ? { viewerLogin: inventory.viewerLogin } : {}),
+            ...(outOfScopePrNumbers && outOfScopePrNumbers.length > 0 ? { outOfScopePrNumbers } : {}),
           });
           if (autopilotSessionRef.current !== session || syncedInventoryRef.current[project.key] !== syncKey) {
             return;
@@ -1335,6 +1369,16 @@ function FactoryWorkspace(props: {
       ? allQueueItems
       : allQueueItems.filter((item) => item.projectKey === activeScope);
   }, [activeScope, activeSelectedKeys, allQueueItems]);
+
+  // Open PRs that are not Factory items. The owner already filtered them out of
+  // the queue; here they are only counted and offered for an explicit import.
+  const remotePrCount = useMemo(() => {
+    let total = 0;
+    for (const project of scopedProjects) {
+      total += fleet.entriesByProject.get(project.key)?.inventory?.remotePullRequests?.length ?? 0;
+    }
+    return total;
+  }, [fleet.entriesByProject, scopedProjects]);
 
   const snoozeRepoKeyForItem = useCallback((item: FactoryQueueItem): string | undefined => {
     const fromUrl = item.row.pr?.url ? canonicalRepositoryKeyFromPrUrl(item.row.pr.url) : undefined;
@@ -1541,11 +1585,37 @@ function FactoryWorkspace(props: {
   }, [allQueueItems]);
 
   const backlogTodos = useMemo(() => {
-    const source = activeScope === "all"
-      ? (federationTodos.sharedTodos.todos ?? [])
-      : federationTodos.projectTodos;
+    let source: readonly ThreadTodo[];
+    if (activeScope !== "all") {
+      source = federationTodos.projectTodos;
+    } else if (scopedProjects.length === 0) {
+      source = [];
+    } else {
+      const allOpen = federationTodos.sharedTodos.todos ?? [];
+      const seen = new Set<string>();
+      const matched: ThreadTodo[] = [];
+      for (const project of scopedProjects) {
+        const entry = fleet.entriesByProject.get(project.key);
+        const repoKeys = collectCanonicalRepositoryKeys({
+          repositoryKey: project.repositoryKey ?? entry?.repository?.repositoryKey,
+          repositoryKeys: project.repositoryKeys,
+          origin: project.origin,
+        });
+        for (const card of filterProjectDecisionTodos(allOpen, {
+          projectKey: project.key,
+          projectRepositoryKeys: repoKeys,
+          recent: handoffs,
+          rows: scopedRows,
+        }) ?? []) {
+          if (seen.has(card.id)) continue;
+          seen.add(card.id);
+          matched.push(card);
+        }
+      }
+      source = matched;
+    }
     return source.filter((todo) => (!todo.status || todo.status === "open") && todo.action?.type !== "merge_pull_request");
-  }, [activeScope, federationTodos.projectTodos, federationTodos.sharedTodos.todos]);
+  }, [activeScope, federationTodos.projectTodos, federationTodos.sharedTodos.todos, fleet.entriesByProject, handoffs, scopedProjects, scopedRows]);
   const backlogStaleness = useMemo(
     () => partitionThreadTodosByStaleness(backlogTodos, factoryThreadStalenessByKey, {
       now: Date.now(),
@@ -2011,6 +2081,41 @@ function FactoryWorkspace(props: {
     });
   }, [fleet, online, projectKeys, props, showToast, trackingProjectKey]);
 
+  const handleUntrackSidebarProject = useCallback((project: FactoryProjectOption) => {
+    if (trackingProjectKey || !props.autopilot) return;
+    setTrackingProjectKey(project.key);
+    setAutopilotError(undefined);
+    void props.autopilot({
+      action: "set_project_tracking",
+      projectKey: project.key,
+      tracked: false,
+    }).then(
+      () => {
+        delete syncedInventoryRef.current[project.key];
+        props.onMarkProjectUntracked(project.key);
+        setScopeFilter((prev) => {
+          if (!prev) return prev;
+          const nextInclude = prev.include.filter((key) => key !== project.key);
+          const nextExclude = prev.exclude.filter((key) => key !== project.key);
+          const nextFilter = nextInclude.length > 0 || nextExclude.length > 0
+            ? { include: nextInclude, exclude: nextExclude }
+            : undefined;
+          const remainingKeys = projectKeys.filter((key) => key !== project.key);
+          const nextScope = factoryScopeView(nextFilter, remainingKeys).scope;
+          writeFactoryViewPreferences({ scope: nextScope, scopeFilter: nextFilter });
+          return nextFilter;
+        });
+        props.onRefreshProjects();
+        showToast(`Stopped tracking ${project.label}`);
+      },
+      (cause) => {
+        setAutopilotError(cause instanceof Error ? cause.message : `Could not stop tracking ${project.label}.`);
+      },
+    ).finally(() => {
+      setTrackingProjectKey(undefined);
+    });
+  }, [projectKeys, props, showToast, trackingProjectKey]);
+
   const handleUpdateLocalPolicy = useCallback(async (projectKey: string, patch: FactoryLocalProjectPolicy) => {
     if (!props.autopilot) return;
     setAutopilotBusy(true);
@@ -2024,6 +2129,10 @@ function FactoryWorkspace(props: {
       if (result && typeof result.projectKey === "string") {
         storeAutopilotSnapshot(projectKey, result);
       }
+      // The owner filters the queue by the import policy; read it again so the
+      // queue and the remote list move together (the forge cache answers it).
+      const changedProject = patch.prImport !== undefined ? projectByKey.get(projectKey) : undefined;
+      if (changedProject && online) void fleet.readProjects([changedProject]);
       const label = projectByKey.get(projectKey)?.label ?? "profile";
       setAutopilotSavedLabel(`✓ Saved to profile · ${label}`);
     } catch (cause) {
@@ -2031,7 +2140,90 @@ function FactoryWorkspace(props: {
     } finally {
       setAutopilotBusy(false);
     }
-  }, [projectByKey, props.autopilot, storeAutopilotSnapshot]);
+  }, [fleet, online, projectByKey, props.autopilot, storeAutopilotSnapshot]);
+
+  const remotePrProjects = useMemo<FactoryRemotePrProject[]>(() => scopedProjects.flatMap((project) => {
+    const inventory = fleet.entriesByProject.get(project.key)?.inventory;
+    const repository = inventory
+      ? `${inventory.repository.owner}/${inventory.repository.name}`
+      : project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
+    if (!repository) return [];
+    return [{
+      key: project.key,
+      label: project.label,
+      repository,
+      ...(inventory?.repository.id ? { repositoryId: inventory.repository.id } : {}),
+      remote: inventory?.remotePullRequests ?? [],
+      prImport: autopilotSnapshots[project.key]?.prImport ?? inventory?.prImport ?? "linked",
+    }];
+  }), [autopilotSnapshots, fleet.entriesByProject, scopedProjects]);
+
+  const handleImportRemotePrs = useCallback(async (
+    projectKey: string,
+    rows: readonly (FactoryRemotePullRequest | FactoryRemotePrSearchRow)[],
+    repositoryId?: string,
+  ) => {
+    const autopilot = props.autopilot;
+    const project = projectByKey.get(projectKey);
+    const target = remotePrProjects.find((entry) => entry.key === projectKey);
+    if (!autopilot || !project || !target) throw new Error("Importing needs this profile's Factory owner.");
+    const id = repositoryId ?? target.repositoryId;
+    if (!id) throw new Error("Refresh the project before importing.");
+    const importedNumbers: number[] = [];
+    let firstError: unknown;
+    try {
+      for (const row of rows) {
+        try {
+          await autopilot({
+            action: "attach_pr",
+            projectKey,
+            repository: target.repository,
+            repositoryId: id,
+            prNumber: row.number,
+            title: row.title,
+            url: row.url,
+            draft: row.draft,
+            lifecycle: "open",
+            imported: true,
+          });
+          importedNumbers.push(row.number);
+        } catch (cause) {
+          firstError = cause;
+          break;
+        }
+      }
+    } finally {
+      if (importedNumbers.length > 0) {
+        setAutopilotRefreshNonce((n) => n + 1);
+        if (online) void fleet.readProjects([project], { refresh: true });
+      }
+    }
+    if (firstError !== undefined) {
+      const message = firstError instanceof Error ? firstError.message : "Could not import that pull request.";
+      if (importedNumbers.length > 0) {
+        showToast(
+          importedNumbers.length === 1
+            ? `Imported #${importedNumbers[0]!}; stopped on error`
+            : `Imported ${importedNumbers.length} pull requests; stopped on error`,
+        );
+        return { importedNumbers, error: `Imported ${importedNumbers.length} of ${rows.length}: ${message}` };
+      }
+      throw firstError;
+    }
+    showToast(rows.length === 1 ? `Imported #${rows[0]!.number}` : `Imported ${rows.length} pull requests`);
+    return { importedNumbers };
+  }, [fleet, online, projectByKey, props.autopilot, remotePrProjects, showToast]);
+
+  const searchRemotePrs = useMemo(() => {
+    const search = api?.searchFactoryRemotePullRequests;
+    return search
+      ? (request: FactoryRemotePrSearchRequest): Promise<FactoryRemotePrSearchResult> => search(request)
+      : undefined;
+  }, [api]);
+
+  const handleSetPrImport = useCallback(async (projectKey: string, prImport: FactoryPrImportPolicy) => {
+    await handleUpdateLocalPolicy(projectKey, { prImport });
+  }, [handleUpdateLocalPolicy]);
 
   const handleCloseBotPr = useCallback((item: FactoryQueueItem) => {
     const pr = item.row.pr;
@@ -2695,6 +2887,14 @@ function FactoryWorkspace(props: {
   };
 
   const briefProject = projectByKey.get(briefProjectKey ?? "") ?? primaryProject;
+  const untrackedSidebarProjects = useMemo(() => {
+    if (props.projects.length > 0) return undefined;
+    return partitionFactoryScopeProjects(props.pickerProjects).untrackedRepositories.map(({ project }) => ({
+      key: project.key,
+      label: project.label,
+      ...(project.origin ? { slug: `${project.origin.owner}/${project.origin.repository}` } : {}),
+    }));
+  }, [props.pickerProjects, props.projects.length]);
 
   const [federationPoliciesByRepo, setFederationPoliciesByRepo] = useState<
     Record<string, FactoryFederationRepositoryPolicySummary>
@@ -2787,6 +2987,7 @@ function FactoryWorkspace(props: {
           onSelectScope={handleSelectScope}
           onCycleScopeProject={handleCycleScopeProject}
           onTrackProject={handleTrackSidebarProject}
+          onUntrackProject={props.autopilot ? handleUntrackSidebarProject : undefined}
           trackingProjectKey={trackingProjectKey}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
@@ -2824,6 +3025,15 @@ function FactoryWorkspace(props: {
                 runtime={mergedRuntimeById}
                 hideBots={hideBots}
                 onToggleHideBots={handleToggleHideBots}
+                remotePrCount={remotePrCount}
+                onBrowseRemotePrs={remotePrProjects.length > 0 ? () => props.setOverlay("remotePrs") : undefined}
+                untrackedProjects={untrackedSidebarProjects}
+                trackingProjectKey={trackingProjectKey}
+                onTrackUntrackedProject={(key) => {
+                  const target = props.pickerProjects.find((p) => p.key === key);
+                  if (target) handleTrackSidebarProject(target);
+                }}
+                onAddProject={props.adding?.add}
                 needsGroups={needsGroups}
                 showQuiet={showQuiet}
                 onToggleQuiet={() => setShowQuiet((open) => !open)}
@@ -2971,9 +3181,9 @@ function FactoryWorkspace(props: {
             <FactoryBacklogView
               scope={activeScope}
               selectedProjectKeys={activeSelectedKeys ?? undefined}
-              preFiltered={activeScope !== "all"}
+              preFiltered={true}
               projects={props.projects}
-              todos={activeScope === "all" ? (federationTodos.sharedTodos.todos ?? []) : federationTodos.projectTodos}
+              todos={backlogTodos}
               peerLabels={federationTodos.sharedTodos.peerLabels}
               disconnectedInstanceIds={federationTodos.sharedTodos.disconnectedInstanceIds}
               localInstanceId={federationTodos.localInstanceId}
@@ -3168,6 +3378,18 @@ function FactoryWorkspace(props: {
         ) : null}
 
         {props.overlay === "keys" ? <FactoryShortcutsSheet onClose={props.closeOverlay} /> : null}
+
+        {props.overlay === "remotePrs" ? (
+          <FactoryRemotePrsSheet
+            projects={remotePrProjects}
+            initialProjectKey={activeScope === "all" ? remotePrProjects.find((p) => p.remote.length > 0)?.key : activeScope}
+            search={searchRemotePrs}
+            onImport={props.autopilot ? handleImportRemotePrs : undefined}
+            onChangePrImport={props.autopilot ? handleSetPrImport : undefined}
+            policyBusy={autopilotBusy}
+            onClose={props.closeOverlay}
+          />
+        ) : null}
 
         {revertModalTarget ? (
           <FactoryRevertPrModal

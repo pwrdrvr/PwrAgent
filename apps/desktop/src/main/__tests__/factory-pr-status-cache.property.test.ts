@@ -152,7 +152,7 @@ async function replayCollector(spec: Scenario) {
     resolveProject: async () => ({ path: "/example/aster", origin: { host: "github.com", owner: "example", repo: "Aster" } }),
     github,
     cachedStatuses: (keys: readonly string[]) => new Map(keys.includes(PR_KEY) ? [[PR_KEY, cachedEntry]] : []),
-    readReview: () => undefined,
+    readReview: () => undefined, prImportPolicy: () => "all" as const,
     now: () => now,
   };
 

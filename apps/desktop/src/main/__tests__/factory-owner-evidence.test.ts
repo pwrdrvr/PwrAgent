@@ -5,6 +5,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { FactoryPrImportPolicy } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
@@ -139,7 +140,8 @@ it("lists a cold GitHub sidebar directory and tracks it with one operator comman
       directoryKey: projectKey, directoryKind: "directory", directoryLabel: "Sidebar", directoryPath: root,
       registeredAt: 1, backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
     });
-    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false }]);
+    expect((await appServerService.listFactoryProjects())[0]?.requiresRegistration).toBeUndefined();
     await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true)).rejects.toThrow(/local GitHub project/);
   } finally {
     db.close();
@@ -452,7 +454,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
-          tracked: true,
+          tracked: false,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -469,7 +471,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
-          tracked: true,
+          tracked: false,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -627,6 +629,9 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
     ]);
     resetAppServerServiceForTests();
     vi.spyOn(appServerService, "getForgeCiClient").mockReturnValue(client);
+    // An operator-owned repository set to import every open PR, so unattached PRs list.
+    vi.spyOn(desktopSettings, "getExistingDesktopConfigStore")
+      .mockReturnValue({ read: () => ({ projectPolicies: { [key]: { prImport: "all" } } }) } as never);
     const services = { service: appServerService } as Parameters<typeof handleOutpostCommand>[0];
     const durable = vi.spyOn(store, "readPrStatusCache");
     const { writes } = await measureSqliteWrites(async () => {
@@ -766,6 +771,8 @@ function collector(fixture = forgeFixture()) {
     github: vi.fn(async () => fixture),
     cachedStatuses: vi.fn(() => new Map()),
     readReview: vi.fn(() => undefined),
+    // These tests read evidence, not scope: the repository imports every open PR.
+    prImportPolicy: (): FactoryPrImportPolicy | undefined => "all",
     now: () => 100_000,
   };
 }
@@ -790,7 +797,16 @@ it("reads each listed PR's author, size, review decision and the rollup of its o
     listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
   ] as never;
   const ports = collector(fixture);
+  ports.prImportPolicy = () => "linked";
+  const defaultResult = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  // No thread owns these PRs, so the default policy lists all four as remote.
+  expect(defaultResult.pullRequests).toEqual([]);
+  expect(defaultResult.remotePullRequests?.map((pr) => [pr.number, pr.category])).toEqual([
+    [1, "bot"], [2, "unattributed"], [3, "unattributed"], [4, "unattributed"],
+  ]);
+  ports.prImportPolicy = () => "all";
   const result = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  // Changing the import policy re-filters the warm Forge cache without a second GitHub query.
   expect(ports.github).toHaveBeenCalledTimes(1);
   expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
     body: expect.objectContaining({ query: expect.stringMatching(/author \{ __typename login \} mergeable mergeStateStatus/) }),
