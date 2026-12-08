@@ -1,0 +1,148 @@
+# Federated Factory Architecture
+
+This document specifies how PwrAgent **Factory** observes and drives pre-PR threads, local managed reviews, and workflow steps across connected Federation peers without introducing a single-machine bottleneck or split-brain Autopilot.
+
+## 1. Current Single-Machine Gaps
+
+Today, Factory mixes a few Federation-aware surfaces (to-do cards, linked-thread pills on open PRs, and PR follow-up replies) with strictly single-machine pre-PR and review machinery:
+
+1. **Pre-PR remote threads are dropped by path matching:** `collectFactoryLocalItems` (`apps/desktop/src/main/factory/factory-local-threads.ts`) and `isFactoryLocalThread` (`packages/shared/src/factory-workflow.ts`) filter threads by exact `directory:/abs/path` equality against local tracked keys instead of canonical `repositoryKey` (`github.com/owner/repo`). Any checkout-path difference on a peer drops its threads.
+2. **Viewer-side guessing replaces real peer state:** Even when a remote thread matches, `collectFactoryLocalItems` skips `HEAD` OID lookup for remote paths, hardcodes `isLiveReviewRunning` to `false`, and reads `thread_reviews` and `factory_workflow_runs` only from the viewer's local SQLite database.
+3. **Remote events never refresh pre-PR items:** `FactoryWindow.tsx` gates every `scheduleLocalRefresh()` behind `!isRemote`, and `federation-runtime.ts` suppresses `factory/*` event broadcasts.
+4. **Remote pre-PR actions throw unconditionally:** Both `advanceFactoryLocalStep` and `openFactoryLocalPullRequest` reject any item with `item.peer` set (*"Advance or open its workflow on that host"*).
+5. **Open-PR managed reviews are local-only:** `collectFactoryLocalPrStates` (`apps/desktop/src/main/factory/factory-local-pr-state.ts`) computes `managedReview` and `reviewCoverage` only over local `pairedSummaries`, ignoring `federatedSummaries`. A `/review` completed on a peer never unlocks `Ready to land` or surfaces open findings in `Needs you` on another viewer.
+
+## 2. Architecture Principles
+
+These rules reconcile PwrAgent's Federation ownership model with multi-worker lessons learned in systems like Gas Town (`polecat-self-managed-completion`, `factory-worker-api`, and singleton `Refinery` separation):
+
+1. **Owner-authoritative, viewer-aggregated:** Each owning instance (e.g., M2 Max, laptop, Outpost) owns its threads, worktrees, Git objects, `thread_reviews`, and `factory_workflow_runs`. It computes structured Factory projections locally and executes every thread-scoped workflow step locally. Viewers aggregate `local + connected peers` per canonical `repositoryKey` and forward explicit user actions to the owning peer.
+2. **Self-managed owner settlement (no central completion bottleneck):** `settleFactoryWorkflowRun` runs locally on the owning peer when a turn or managed review finishes. Viewers never sit in the completion critical path.
+3. **Structured projections, fail-closed:** Viewers never infer a peer's `HEAD` OID, review status, or workflow progress from cached sidebar summaries. If a peer is offline or lacks the Factory federation capability, the viewer degrades safely without fabricating clearance.
+4. **Single workflow source of truth per thread:** Every thread's pre-PR plan is resolved by its **owning peer** (`.pwragent/factory.toml` on the repo's default branch first, then the owner's profile workflow assignment). Viewers display the owner's resolved plan so viewer and owner never split-brain on step IDs or settlement.
+5. **Bounded `O(peers)` reads, zero read-path SQLite writes:** Peer queries are batched once per connected peer per Factory refresh — never per thread or per PR. Read RPCs perform zero SQLite writes.
+6. **No multi-master autonomous merging:** Thread-scoped execution has a unique owner (`instanceId`) per thread, so manual actions from any viewer (and future per-host pre-PR Semi-auto) cannot race across machines. Repo-level autonomous merging / unowned-PR Autopilot remains strictly single-host until a dedicated singleton Refinery/controller design exists.
+
+```mermaid
+flowchart LR
+  subgraph Viewer["Viewer Mac (FactoryWindow)"]
+    UI["Queue & Board UI"]
+    Agg["Viewer Factory Aggregator\n(merge local + O(peers) RPCs)"]
+    UI --> Agg
+  end
+
+  subgraph Local["Local Owner"]
+    LItems["collectFactoryLocalItems"]
+    LPr["collectFactoryLocalPrStates"]
+  end
+
+  subgraph Peer["Owning Peer (e.g. M2 Max)"]
+    PItems["collectFactoryLocalItems\n(local git HEAD, reviews, runs)"]
+    PPr["collectFactoryLocalPrStates\n(local reviews & coverage)"]
+    PExec["advanceFactoryLocalStep /\nopenFactoryLocalPullRequest"]
+    PSettle["settleFactoryWorkflowRun\n(local turn/review hooks)"]
+  end
+
+  Agg --> LItems
+  Agg --> LPr
+  Agg -- "factory.readPeerLocalItems\n(batched by repoKeys)" --> PItems
+  Agg -- "factory.readPeerPrStates\n(batched by repo + PR heads)" --> PPr
+  UI -- "factory.advanceLocalStep /\nfactory.openLocalPullRequest" --> PExec
+  PExec --> PSettle
+  PSettle -. "existing thread/review/git\nFederation events" .-> UI
+```
+
+## 3. Scope Boundaries
+
+### In scope (this architecture)
+* Aggregating connected peers' pre-PR threads and open-PR managed reviews into **locally tracked Factory projects** matched by canonical `repositoryKey` (`github.com/owner/repo`, via `packages/shared/src/factory-federation.ts`).
+* Including all eligible peer threads for a matched repo using the same rule as local threads (`isFactoryLocalThread`: non-archived, non-settled, no open PR, and either actively running or having uncommitted/unpushed git changes — whether or not mounted in the viewer's Sidebar).
+* Executing all pre-PR step actions remotely on the owning peer (`commit`, `commit_only`, `review`, `prompt`, `rebase`, `abort_rebase`, `open_pr`, `open_pr_now`, `skip`, `continue_gate`, `continue_without_fixing`, `hold`, `release_hold`).
+* Live refresh on remote thread/git/review/PR events and clear peer host attribution (`M2 Max`) in Queue, Board, and `FactoryLocalDrawer`.
+* Resetting/scoping stale pre-PR workflow run state cleanly across successive PRs on the same long-lived thread so multi-PR audit threads re-enter Pre-PR cleanly after a PR merges.
+
+### Explicitly deferred (follow-ups)
+* **Multi-PR post-merge continuation (child thread):** Detecting when a merged PR's owning thread has remaining plan/to-do waves and surfacing or dispatching the next chunk (built on top of the owner-side RPCs and clean wave-reset seam defined here).
+* **Remote-only Factory projects:** Tracking a repository that exists only on a peer with no local checkout on the viewer.
+* **Cross-machine Semi-auto / Autopilot policy management & singleton Refinery:** Toggling peer Autopilot modes remotely and electing a single per-repo Refinery host for autonomous merges and unowned-PR triage.
+
+## 4. Federation Protocol & Capabilities
+
+### Capability Advertisement
+Add an additive capability `factory_federation_v1` to `FEDERATION_CAPABILITIES` in `packages/shared/src/contracts/federation.ts`.
+
+* Existing pairings advertise `factory_federation_v1` automatically on reconnect (no re-enrollment required).
+* Viewers query only connected peers advertising `factory_federation_v1` (plus the required read/write capability below).
+* Older peers without `factory_federation_v1` fall back cleanly to today's behavior (cached federated thread pills on open PRs; targeted remote step execution returns an update-required error).
+
+### Peer RPC Contract
+
+All methods follow the `FEDERATION_BACKEND_METHODS` / `federation-backend-bridge.ts` conventions: wire payloads strip any viewer routing field (`instanceId` / `federationTarget`), owner handlers reject recursive remote targeting, and contained/read-only peers are denied mutations.
+
+| Method | Required Capabilities | Contained Policy | Owner Behavior |
+| --- | --- | --- | --- |
+| `backend.readFactoryPeerLocalItems` | `thread_navigation`, `factory_federation_v1` | `allow` (scoped read) or `deny` per peer policy | Resolves owner project directories whose canonical `repositoryKey` matches `repositoryKeys[]`, runs `collectFactoryLocalItems` locally (real `HEAD` OID, local `ThreadReview`s, local `FactoryWorkflowRun`s), and returns bounded `FactoryPeerLocalItemsResponse`. |
+| `backend.readFactoryPeerPrStates` | `thread_navigation`, `factory_federation_v1` | `allow` (scoped read) or `deny` per peer policy | Accepts `{ repository: { host, owner, name }, pullRequests: [{ number, headOid, baseOid }] }` (capped at `FACTORY_PROJECT_PAGE_LIMIT = 25`). Runs `collectFactoryLocalPrStates` locally over the owner's linked threads, live reviews, `thread_reviews`, and review-coverage evaluator (zero GitHub API calls). |
+| `backend.advanceFactoryLocalStep` | `turn_control`, `thread_git_actions_v1`, `factory_federation_v1` | `deny` | Runs `advanceFactoryLocalStep` on the owner's local thread and worktree using the owner's resolved `ownerProjectKey` (never trusts a viewer filesystem path). |
+| `backend.openFactoryLocalPullRequest` | `turn_control`, `thread_git_actions_v1`, `factory_federation_v1` | `deny` | Runs `openFactoryLocalPullRequest` on the owner's local worktree, pushing and creating the PR via the owner's Git/GitHub auth, and attaches the PR to the owner's thread. |
+
+### Project Key Remapping (Viewer ↔ Owner)
+Filesystem paths differ across machines (`directory:/Users/alice/PwrAgnt` vs `directory:/Users/m2max/PwrAgnt`), so:
+
+1. **Read direction (Owner → Viewer):**
+   * Each peer matches requested canonical `repositoryKeys` against its own local projects (launchpads + known directories with confirmed GitHub origin).
+   * The peer returns each `FactoryLocalItem` tagged with `repositoryKey` and `ownerProjectKey` (its own `directory:...` key).
+   * The viewer stamps `peer: { instanceId, instanceLabel, status: "connected" }`, rewrites `threadRef` to include `instanceId`, rewrites `key` to `thread:${instanceId}:${backend}:${threadId}`, and maps `projectKey` / `projectLabel` to the **viewer's** matching tracked project so `FactoryWindow` buckets it into the right project automatically.
+2. **Write direction (Viewer → Owner):**
+   * `FactoryAdvanceLocalStepRequestPayload` and `FactoryOpenLocalPrRequestPayload` carry optional `instanceId` and `ownerProjectKey` (or the owner resolves the thread's own project directly from `(backend, threadId)` and verifies canonical `repositoryKey` match).
+   * **Security invariant:** The owner never executes Git operations on an arbitrary path supplied by a viewer; it resolves the thread's checkout exclusively from its own trusted thread registry.
+
+## 5. Merging Local & Peer Open-PR Review State
+
+When the viewer calls `collectFactoryLocalPrStates` for a tracked project's open PR page:
+
+1. Compute local PR states as today.
+2. In parallel, fan out **one** `backend.readFactoryPeerPrStates` RPC per connected peer that advertises `factory_federation_v1` (bounded by a short peer timeout, e.g., 4s, so a slow or disconnecting peer never stalls Factory).
+3. Merge local + peer `FactoryLocalPullRequestState` per PR number with a pure, deterministic, **fail-closed** combiner (`mergeFactoryPullRequestStates` in `packages/owner-core` or `apps/desktop/src/main/factory/factory-local-pr-state.ts`):
+   * `threads`: deduplicate by `threadRef`, sort by `compareThreadSummaries`, hide superseded settled threads when an unsettled thread exists, cap at `MAX_THREADS_PER_PR`.
+   * `agentRunning`: logical OR across sources (`any thread.running || managedReview === "running"`).
+   * `managedReview` & `openReviewFindings` (fail-closed precedence):
+     1. `"running"` if any source reports a live review running.
+     2. `"open_findings"` if any source reports open findings at current head (summing/preserving open count so blockers are never masked by another host's clean review).
+     3. `"settled"` if any source reports a settled/covered review at current head (`reviewCoverage.verdict === "covered"` or `managedReview === "settled"`).
+     4. Otherwise `undefined`, retaining the most informative `needs_review` coverage verdict if present.
+   * `snoozed` / `settled`: derived from the merged `threads` list using `summarizeFactoryLocalPrState` so mutual-exclusion invariants with `agentRunning` hold identically across local and federated inputs.
+
+## 6. Event-Driven Refresh & Invalidations
+
+To keep Factory fresh without polling storms:
+
+* **Existing remote events:** Remove the `!isRemote` suppression in `FactoryWindow.tsx` for `thread/pullRequests/updated`, `thread/lock/updated`, `thread/settled/updated`, `thread/snooze/updated`, `thread/archived`, `thread/unarchived`, `thread/closed`, `turn/started`, `turn/completed`, `thread/name/updated`, `thread/started`, and `thread/gitWorkingState/updated` (debounced through the existing coalesced refresh timer).
+* **Review & workflow invalidations:** When a peer updates a managed review (`thread/reviews/updated` or existing `thread/todos/changed` markers) or settles a `FactoryWorkflowRun`, emit a lightweight navigation-class invalidation marker (carrying only `repositoryKey` / `backend` / `threadId`, no content) so subscribed viewers debounce-refresh their Factory view.
+* **Peer connect / disconnect:** Refresh Factory pre-PR items and PR state when a peer's connection status changes so newly connected peers appear promptly and offline peers fail closed cleanly.
+
+## 7. Multi-PR / Long-Running Thread Seam
+
+Long-running audit threads produce multiple sequential PRs on the same thread (e.g., Wave 1 → merge → Wave 2 → merge → Wave 3).
+
+* `threadHasOpenPr` already treats `merged` and `closed` PRs as non-open, so a thread automatically re-enters Factory Pre-PR once its previous PR merges and new local work starts.
+* To avoid Wave 1's completed workflow badges (`Reviewed`, `Rebased`) and log entries bleeding into Wave 2 as stale warnings, `openFactoryLocalPullRequest` (and `reconcileSettledWorkflowRun` when a thread begins a new branch after a prior PR) should cleanly reset/archive the previous branch's `FactoryWorkflowRun` once a PR is opened.
+* Keeping `FactoryWorkflowRun` scoped strictly to the *current* pre-PR branch preserves a clean separation for the child thread's **Multi-PR Continuation** feature (which will watch PR merges and surface/trigger the next chunk on the thread's plan/to-do list).
+
+## 8. Scaling, SQLite, & Security Budgets
+
+* **RPC Fanout Budget:** At most `1` `readFactoryPeerLocalItems` RPC per connected peer per pre-PR refresh and `1` `readFactoryPeerPrStates` RPC per connected peer per PR-page read (`O(P)` where `P` = connected peers). Zero per-thread or per-PR RPCs.
+* **Payload Ceilings:** Respect `FEDERATION_COLLECTION_PAGE_BYTES` (256 KiB); cap returned items per peer (e.g., 100 items, bounded finding titles & log tails) and reject oversized payloads cleanly.
+* **SQLite Write Budget:** Zero SQLite writes on any read RPC (`readFactoryPeerLocalItems`, `readFactoryPeerPrStates`). Mutations write only on the owning peer through the existing `FactoryWorkflowRunStorage` and `ThreadReviewStorage` paths.
+* **Boundary & Parity Discipline:**
+  * Exhaustive policy mapping for all new Federation methods in `federation-backend-methods.ts` and `federation-backend-bridge.ts`.
+  * Strict validation of incoming wire payloads on the owner (reject invalid backend/threadId/repo/override values and strip/reject recursive targets).
+  * Differential parity tests verifying that local vs. federated execution produces identical `FactoryLocalItem` dispositions, PR review-coverage verdicts, and fail-closed merge outcomes.
+
+## 9. Implementation Plan
+
+1. **Shared Contracts & Capability:** Add `factory_federation_v1` capability, peer RPC request/response types, `repositoryKey`/`ownerProjectKey`/`instanceId` routing fields, and pure `mergeFactoryPullRequestStates` combiner in `packages/shared` + `packages/federation`.
+2. **Owner-Side Peer Handlers:** Implement canonical `repositoryKey` project resolution, `readFactoryPeerLocalItems`, `readFactoryPeerPrStates`, and remote-callable `advanceFactoryLocalStep` / `openFactoryLocalPullRequest` in `apps/desktop/src/main/factory/` + `federation-backend-bridge.ts` + `desktop-app-server-service.ts` (including clean `FactoryWorkflowRun` reset on PR open for multi-PR waves).
+3. **Viewer Aggregation & Remote Dispatch:** Update `readFactoryLocalItems`, `collectFactoryLocalPrStates`, `advanceFactoryLocalStep`, and `openFactoryLocalPullRequest` on the viewer to fan out `O(peers)` reads, remap project keys, merge PR review coverage fail-closed, and dispatch remote actions to the owning peer with graceful fallback for offline/older peers.
+4. **Live Refresh & UI Attribution:** Unblock remote refresh events in `FactoryWindow.tsx`, wire peer connect/disconnect + review/workflow invalidations, generalize `Pre-PR · local` labeling when remote items are present, and verify host badges and action feedback in `FactoryQueueView.tsx` and `FactoryLocalDrawer.tsx`.
+5. **Property, Parity, & Integration Verification:** Add property/oracle tests for fail-closed PR review merging and cross-machine path-to-repo remapping, differential local-vs-federated parity tests, capability/containment policy tests, and run `pnpm lint:oxlint`, `pnpm lint:oxlint:typed`, `pnpm lint:boundaries`, `pnpm typecheck`, and targeted Vitest suites.
