@@ -889,12 +889,13 @@ registerSharedAudit({
     }, HANDOFF_AUDIT_PEER));
     await app.window.reload();
     await app.window.emulateMedia({ reducedMotion: "reduce" });
-    const smokeThread = app.window.locator('.sidebar .thread-row-shell[data-thread-key="codex:thread-smoke"]');
-    const smokeTitle = smokeThread.getByText("Replay smoke thread", { exact: true });
-    await expect(smokeTitle).toBeVisible();
+    const threadId = "thread-smoke";
+    const smokeThread = app.window.locator(`.sidebar .thread-row-shell[data-thread-key="codex:${threadId}"]`);
+    const openSmokeThread = smokeThread.getByRole("button", { name: "Replay smoke thread", exact: true });
+    await expect(openSmokeThread).toBeVisible();
 
     await test.step("send dialog setup", async () => {
-      await smokeTitle.click({ button: "right" });
+      await openSmokeThread.click({ button: "right" });
       await app.window.getByRole("menuitem", { name: "Send to Another Machine…", exact: true }).click();
       const dialog = app.window.getByRole("dialog", { name: "Send to Another Machine" });
       await expect(dialog).toBeVisible();
@@ -930,7 +931,7 @@ registerSharedAudit({
       try {
         await new SqliteOverlayStore(stateDb).setThreadLock({
           backend: "codex",
-          threadId: "thread-smoke",
+          threadId,
           lock: {
             note: "Moved to Studio Mac. Continue in “Replay smoke thread” there.",
             lockedAt: Date.now(),
@@ -947,10 +948,10 @@ registerSharedAudit({
       }
       // The renderer does not re-poll after a direct database write.
       await app.window.reload();
-      // The moved glyph has its own hover target above the open button.
-      await smokeTitle.click();
-      await expect(app.window.getByRole("heading", { name: "Moved to Studio Mac" })).toBeVisible();
-      await expect(app.window.getByRole("img", { name: "Moved to Studio Mac" }).first()).toBeVisible();
+      // The moved glyph owns this hit and the row forwards it to thread selection.
+      await smokeThread.getByRole("img", { name: "Moved to Studio Mac", exact: true }).click();
+      const lockCard = app.window.getByRole("region", { name: "Moved to Studio Mac", exact: true });
+      await expect(lockCard.getByRole("heading", { name: "Moved to Studio Mac", exact: true })).toBeVisible();
       await settleSidebarPointer(app.window);
       await scan(app.window, "moved-thread lock card");
     });
