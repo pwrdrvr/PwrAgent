@@ -17494,8 +17494,8 @@ button.stack-display__thread,
   justify-content: flex-start;
   appearance: none;
   cursor: pointer;
-  /* 4px, not 5px: Settings lists 24 sections, two to three times what
-     the other PwrSuite apps list, so it runs one notch denser (26px rows
+  /* 4px, not 5px: Settings lists 22 sections, about twice what the
+     other PwrSuite apps list, so it runs one notch denser (26px rows
      on a 28px pitch). The floor is the caret, not taste: it is a 24px
      target flush against this button and takes the row's height, so a row
      under 24px fails WCAG 2.5.8 (`a11y.spec.ts`,
@@ -17641,10 +17641,8 @@ button.stack-display__thread,
   text-transform: uppercase;
 }
 
-/* 0, not 2px: the clip's first-child margin now carries the 2px off the
-   row, so the first heading sits where it always did. */
 .settings-nav__subgroup:first-child .settings-nav__subgroup-label {
-  padding-top: 0;
+  padding-top: 2px;
 }
 
 .settings-nav__subbutton:hover:not(.is-active):not(:focus-visible) {

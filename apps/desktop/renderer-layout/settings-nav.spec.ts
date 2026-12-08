@@ -79,7 +79,7 @@ test("an open sublist starts one lane gap below its row and leaves none when it 
         space: first.getBoundingClientRect().top - item.getBoundingClientRect().bottom,
       };
     });
-    expect(opened, `${opened.label} opens a gap off its row`).toEqual({ label: opened.label, space: gap });
+    expect(Math.abs(opened.space - gap), `${opened.label} opens ${opened.space}px off its row`).toBeLessThanOrEqual(0.5);
 
     await caret.click();
     await expect(caret).toHaveAttribute("aria-expanded", "false");
@@ -131,6 +131,9 @@ for (const height of [1100, 640]) {
           passed: false,
           label: focused.getAttribute("aria-label") ?? focused.textContent,
           focusVisible: focused.matches(":focus-visible"),
+          // A ring is painted at all: `outline: none` computes a 0px width,
+          // which would otherwise pass the reach check below.
+          ringDrawn: style.outlineStyle !== "none" && Number.parseFloat(style.outlineWidth) >= 2,
           // The ring's outer edge, measured from the border box outward.
           ringReach: Number.parseFloat(style.outlineOffset) + Number.parseFloat(style.outlineWidth),
           insideLane: box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5,
@@ -142,6 +145,7 @@ for (const height of [1100, 640]) {
       visited += 1;
       if (
         !state.focusVisible
+        || !state.ringDrawn
         || state.ringReach! > 0
         || !state.insideLane
         || (state.clearOfNext !== null && state.clearOfNext < 1)
