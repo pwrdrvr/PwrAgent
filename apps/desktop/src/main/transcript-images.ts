@@ -1134,7 +1134,7 @@ export async function materializeTranscriptImageEventForRenderer(
       normalizeDynamicImageUrl: normalizeRenderableDynamicToolImageUrl,
     }),
     ...imageGenerationImages,
-    ...(isMessage ? [] : readCompletedItemImageParts(record.images)),
+    ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeRenderableDynamicToolImageUrl)),
   ];
   const dedupedToolImages = dedupeImagePartsByUrl(toolImages);
   if (!isMessage && !isImageView && !isImageGeneration && dedupedToolImages.length === 0) return event;
@@ -1992,7 +1992,10 @@ function resolveMarkdownLinkedImage(
   return resolution;
 }
 
-function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[] {
+function readCompletedItemImageParts(
+  value: unknown,
+  normalizeUrl?: (url: string) => string | undefined,
+): AppServerThreadImagePart[] {
   if (!Array.isArray(value)) {
     return [];
   }
@@ -2005,6 +2008,10 @@ function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[]
     if (part.type !== "image" || typeof part.url !== "string" || !part.url.trim()) {
       continue;
     }
+    const url = normalizeUrl ? normalizeUrl(part.url) : part.url;
+    if (!url) {
+      continue;
+    }
     const width = typeof part.width === "number" && Number.isFinite(part.width) && part.width > 0
       ? part.width
       : undefined;
@@ -2013,7 +2020,7 @@ function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[]
       : undefined;
     images.push({
       type: "image",
-      url: part.url,
+      url,
       ...(typeof part.alt === "string" && part.alt ? { alt: part.alt } : {}),
       ...(typeof part.sourceUrl === "string" && part.sourceUrl ? { sourceUrl: part.sourceUrl } : {}),
       ...(width !== undefined ? { width } : {}),

@@ -75,9 +75,9 @@ function imagePartFromAcpBlock(
       ...(alt ? { alt } : {}),
     };
   }
-  const rawUri = typeof block.uri === "string"
+  const rawUri = typeof block.uri === "string" && block.uri.trim().length > 0
     ? block.uri
-    : typeof block.url === "string"
+    : typeof block.url === "string" && block.url.trim().length > 0
       ? block.url
       : undefined;
   const uri = normalizeSafeToolImageUrl(rawUri);

@@ -10,6 +10,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   buildValidatedBase64ImageDataUrl,
+  extractDynamicToolCallImageParts,
   isSafeRasterImageDataUrl,
   MCP_RESOURCE_IMAGE_MIME_TYPES,
   normalizeLiveFallbackDynamicToolImageUrl,
@@ -75,6 +76,146 @@ describe("Wave 5 Claude and ACP tool image parity and sanitization", () => {
     expect(extractAcpToolImageParts({
       rawOutput: [{ type: "image", uri: "https://example.test/\r\nshot.png" }],
     })).toEqual([]);
+
+    // Empty or whitespace-only block.uri must still fall back to block.url.
+    expect(extractAcpContentImageParts([
+      { type: "image", uri: "", url: "https://example.test/fallback.png", alt: "fallback" },
+      { type: "image", uri: "   ", url: "https://example.test/ws-fallback.png", alt: "ws-fallback" },
+    ])).toEqual([
+      { type: "image", url: "https://example.test/fallback.png", alt: "fallback" },
+      { type: "image", url: "https://example.test/ws-fallback.png", alt: "ws-fallback" },
+    ]);
+  });
+
+  it("canonicalizes uppercase file:// URLs, rejects non-authority file: URLs, and rejects control-obfuscated dynamicToolCall URLs", async () => {
+    const cacheDir = await makeCacheDir("pwragent-file-canon-");
+    expect(normalizeRenderableDynamicToolImageUrl("FILE:///tmp/shot.png")).toBe("file:///tmp/shot.png");
+    expect(normalizeRenderableDynamicToolImageUrl("file:/etc/passwd")).toBeUndefined();
+    expect(normalizeRenderableDynamicToolImageUrl("FILE:/etc/passwd")).toBeUndefined();
+
+    // extractDynamicToolCallImageParts must not strip leading/trailing control chars before validation,
+    // and its default normalizer must accept uppercase DATA: raster URLs.
+    const uppercaseDataUrl = `DATA:image/png;base64,${TINY_PNG_BASE64}`;
+    expect(extractDynamicToolCallImageParts({
+      type: "dynamicToolCall",
+      tool: "capture",
+      contentItems: [
+        { type: "inputImage", imageUrl: `\t${TINY_PNG_DATA_URL}` },
+        { type: "inputImage", image_url: `\r\n${TINY_PNG_DATA_URL}` },
+        { type: "inputImage", imageUrl: uppercaseDataUrl, alt: "upper" },
+      ],
+    })).toEqual([
+      { type: "image", url: uppercaseDataUrl, alt: "upper" },
+    ]);
+    expect(extractDynamicToolCallImageParts(
+      {
+        type: "dynamicToolCall",
+        tool: "capture",
+        contentItems: [
+          { type: "inputImage", imageUrl: "\thttps://example.test/tab.png" },
+          { type: "inputImage", imageUrl: "\r\nfile:///tmp/x.png" },
+          { type: "inputImage", imageUrl: "file:/etc/passwd" },
+          { type: "inputImage", imageUrl: "FILE:///tmp/shot.png", alt: "upper-file" },
+        ],
+      },
+      "capture",
+      { normalizeImageUrl: normalizeRenderableDynamicToolImageUrl },
+    )).toEqual([
+      { type: "image", url: "file:///tmp/shot.png", alt: "upper-file" },
+    ]);
+
+    // End-to-end live materialization must rewrite FILE:///... to pwragent-image://file/... and drop file:/...
+    const event: AgentEvent = {
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-file-canon",
+          turnId: "turn-1",
+          item: {
+            id: "dyn-file-1",
+            type: "dynamicToolCall",
+            tool: "capture",
+            contentItems: [
+              { type: "inputImage", imageUrl: "FILE:///tmp/shot.png", alt: "upper-file" },
+              { type: "inputImage", imageUrl: "file:/etc/passwd", alt: "no-authority" },
+            ],
+          },
+        },
+      } as AgentEvent["notification"],
+    };
+    const materialized = await materializeTranscriptImageEventForRenderer(event, {
+      resolveRoot: () => cacheDir,
+      retainLocalImage: async () => undefined,
+    });
+    expect(materialized.rendererImageParts).toHaveLength(1);
+    expect(materialized.rendererImageParts![0]!.url).toBe(
+      toTranscriptImageProtocolUrl("file:///tmp/shot.png"),
+    );
+  });
+
+  it("drops unsafe URLs from completed tool item.images during live materialization and merges legacy partial PwrSnap retention on commandExecution", async () => {
+    const cacheDir = await makeCacheDir("pwragent-cmd-sanitize-");
+    const victimPeerUrl = toFederatedTranscriptImageProtocolUrl(
+      "victim_peer",
+      toTranscriptImageProtocolUrl("file:///tmp/secret.png"),
+    );
+    const event: AgentEvent = {
+      backend: "acp:antigravity",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-cmd-sanitize",
+          turnId: "turn-1",
+          item: {
+            id: "cmd-sanitize-1",
+            type: "commandExecution",
+            command: "capture",
+            status: "completed",
+            images: [
+              { type: "image", url: `data:image/svg+xml;base64,${SVG_BASE64}`, alt: "svg" },
+              { type: "image", url: "javascript:alert(1)", alt: "js" },
+              { type: "image", url: "https://example.test/\tshot.png", alt: "tab" },
+              { type: "image", url: victimPeerUrl, alt: "cross-peer" },
+              { type: "image", url: TINY_PNG_DATA_URL, alt: "good" },
+            ],
+          },
+        },
+      } as AgentEvent["notification"],
+    };
+    const materialized = await materializeTranscriptImageEventForRenderer(event, {
+      resolveRoot: () => cacheDir,
+    });
+    expect(materialized.rendererImageParts).toHaveLength(1);
+    expect(materialized.rendererImageParts![0]!.url.startsWith("pwragent-image://file/")).toBe(true);
+    expect(materialized.rendererImageParts![0]!.alt).toBe("good");
+
+    // Legacy older-peer partial-retention fallback on commandExecution:
+    // only the PwrSnap link is in retainedImages, so buildLiveToolDetails must keep
+    // the non-PwrSnap image beside the retained PwrSnap preview.
+    const pwrSnapUri = "pwrsnap://capture/cap_cmd_legacy/composite";
+    const retainedPreview: AppServerThreadImagePart = {
+      type: "image",
+      url: toTranscriptImageProtocolUrl("file:///tmp/pwrsnap-legacy.png"),
+      alt: "snap.png",
+    };
+    const merged = buildLiveToolDetails(
+      {
+        id: "cmd-legacy-1",
+        type: "commandExecution",
+        command: "capture",
+        status: "completed",
+        images: [
+          { type: "image", url: pwrSnapUri, alt: "snap.png" },
+          { type: "image", url: TINY_PNG_DATA_URL, alt: "inline.png" },
+        ],
+      },
+      [retainedPreview],
+    )[0]?.images ?? [];
+    expect(merged).toEqual([
+      retainedPreview,
+      { type: "image", url: TINY_PNG_DATA_URL, alt: "inline.png" },
+    ]);
   });
 
   it("rejects malformed base64, HTTP, and control-obfuscated URLs in Claude tool result image blocks", () => {

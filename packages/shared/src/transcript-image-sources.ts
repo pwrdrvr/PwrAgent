@@ -4,6 +4,7 @@ import { formatToolIdentifier } from "./tool-activity";
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
 type ParsedUrl = {
+  href: string;
   protocol: string;
   host: string;
   hostname: string;
@@ -347,6 +348,20 @@ function asImageSourceRecord(value: unknown): Record<string, unknown> | undefine
     : undefined;
 }
 
+function readRawNonEmptyStringField(
+  record: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): string | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 function readTrimmedStringField(
   record: Record<string, unknown> | undefined,
   keys: readonly string[],
@@ -489,8 +504,17 @@ export function normalizeSafeToolImageUrl(
       return options.allowProtocol ? trimmed : undefined;
     case "federated":
       return options.allowProtocol === "all" ? trimmed : undefined;
-    case "file":
-      return options.allowFile ? trimmed : undefined;
+    case "file": {
+      if (!options.allowFile || !trimmed.toLowerCase().startsWith("file://")) {
+        return undefined;
+      }
+      try {
+        const parsedFileUrl = new URL(trimmed);
+        return parsedFileUrl.protocol === "file:" ? parsedFileUrl.href : undefined;
+      } catch {
+        return undefined;
+      }
+    }
     case "blob":
     case "malformed-protocol":
     case "other":
@@ -665,10 +689,12 @@ export function extractDynamicToolCallImageParts(
     : Array.isArray(item.content_items)
       ? item.content_items
       : [];
-  const normalizeUrl = options?.normalizeImageUrl ?? ((value: string) =>
-    normalizeSafeToolImageUrl(value, { allowInsecureHttp: false })?.startsWith("data:")
-      ? value.trim()
-      : undefined);
+  const normalizeUrl = options?.normalizeImageUrl ?? ((value: string) => {
+    const normalized = normalizeSafeToolImageUrl(value, { allowInsecureHttp: false });
+    return normalized && normalized.toLowerCase().startsWith("data:")
+      ? normalized
+      : undefined;
+  });
   return dedupeToolImageParts([
     ...pwrSnapToolImageParts(item),
     ...contentItems.flatMap((value): AppServerThreadImagePart[] => {
@@ -676,7 +702,7 @@ export function extractDynamicToolCallImageParts(
       if (normalizeProtocolItemType(readTrimmedStringField(contentItem, ["type"])) !== "inputimage") {
         return [];
       }
-      const rawUrl = readTrimmedStringField(contentItem, ["imageUrl", "image_url"]);
+      const rawUrl = readRawNonEmptyStringField(contentItem, ["imageUrl", "image_url"]);
       const url = rawUrl ? normalizeUrl(rawUrl) : undefined;
       const alt = readTrimmedStringField(contentItem, ["alt"]) ?? `${resolvedToolName} result`;
       return url ? [{ type: "image", url, alt }] : [];
