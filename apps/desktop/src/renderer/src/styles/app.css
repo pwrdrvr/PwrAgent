@@ -17494,13 +17494,22 @@ button.stack-display__thread,
   justify-content: flex-start;
   appearance: none;
   cursor: pointer;
-  padding: 5px 8px;
+  /* 4px, not 5px: Settings lists 24 sections, two to three times what
+     the other PwrSuite apps list, so it runs one notch denser (26px rows
+     on a 28px pitch). The floor is the caret, not taste: it is a 24px
+     target flush against this button and takes the row's height, so a row
+     under 24px fails WCAG 2.5.8 (`a11y.spec.ts`,
+     `renderer-layout/settings-nav.spec.ts`). 3px lands on exactly 24px,
+     with no room left for a font whose line box runs a pixel short.
+     Weight 500 is a real Geist face; the faces are static (fonts.css), so
+     the old 650 drew in 700 and every row read as a heading. */
+  padding: 4px 8px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 500;
   text-align: left;
 }
 
@@ -17570,6 +17579,13 @@ button.stack-display__thread,
   overflow: hidden;
 }
 
+/* The open sublist's 2px off its row (see `.settings-nav__item`). A margin
+   inside the clip, which is its own formatting context, so it stays in the
+   clip and collapses to nothing with it. */
+.settings-nav__sublist-clip > :first-child {
+  margin-top: 2px;
+}
+
 /* Indent = the row's 24px caret gutter + the label button's 4px left
    padding, so the sublist's left rule lands under the section label's
    first character. The explicit width is load-bearing and must track the
@@ -17590,7 +17606,9 @@ button.stack-display__thread,
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 600;
+  /* One face with its parent row's: heavier than the row it hangs from,
+     a child reads as the more important of the two. */
+  font-weight: 500;
   text-align: left;
 }
 
@@ -17623,8 +17641,10 @@ button.stack-display__thread,
   text-transform: uppercase;
 }
 
+/* 0, not 2px: the clip's first-child margin now carries the 2px off the
+   row, so the first heading sits where it always did. */
 .settings-nav__subgroup:first-child .settings-nav__subgroup-label {
-  padding-top: 2px;
+  padding-top: 0;
 }
 
 .settings-nav__subbutton:hover:not(.is-active):not(:focus-visible) {
@@ -17707,6 +17727,17 @@ button.stack-display__thread,
 
 .settings-nav__category + .settings-nav__category {
   margin-top: 4px;
+}
+
+/* One section: its row, plus its sublist when it has one. The lane gap runs
+   between these, not between a row and its own sublist: a collapsed sublist
+   is zero height, but as a lane item of its own it still took a 2px gap, so
+   every row with a caret sat 2px further from the next row than a plain row
+   did. An open sublist's 2px off its row lives inside the clip
+   (`.settings-nav__sublist-clip > :first-child`), so it collapses with it. */
+.settings-nav__item {
+  display: flex;
+  flex-direction: column;
 }
 
 .settings-content {
