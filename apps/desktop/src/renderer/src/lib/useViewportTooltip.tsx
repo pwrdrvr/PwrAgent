@@ -877,7 +877,7 @@ export function useViewportTooltip(options: {
         // other side or beside the target, out from under the pointer, and
         // the pointer leaving the card closes it.
         position = {
-          left: state.left,
+          left: Math.max(bounds.left, Math.min(state.left, bounds.right - rect.width)),
           top: Math.max(bounds.top, Math.min(keptTop, bounds.bottom - rect.height)),
         };
       } else if (placement === "below") {
