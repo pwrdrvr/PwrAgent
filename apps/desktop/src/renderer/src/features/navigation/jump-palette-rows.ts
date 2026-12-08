@@ -24,13 +24,16 @@ export function jumpResultKey(row: JumpResult): string {
  * order is a promise about what Enter does:
  *
  * - A project the whole query names leads, then the threads.
- * - Projects matched by part of the query, then Settings, follow them. Both
- *   wait while the thread search may still add a thread and none has
- *   arrived: until it answers they would be the first rows.
+ * - Projects matched by part of the query follow them, then other
+ *   instances' threads.
+ * - Settings come last, after every thread, so a setting never takes Enter
+ *   from a thread the query also finds. A peer's threads arrive after the
+ *   Settings rows can, and go above them, as the owner's threads do.
+ * - Partial projects and Settings wait while the owner's thread search may
+ *   still add a thread and none has arrived: until it answers they would be
+ *   the first rows.
  * - Settings show the first few matches, then one row that opens Settings
  *   search with every match.
- * - Other instances' threads arrive last and append below everything, so
- *   they never move a row under the pointer.
  */
 export function assembleJumpPaletteRows(input: {
   leadProjects: readonly NavigationDirectoryView[];
@@ -60,8 +63,8 @@ export function assembleJumpPaletteRows(input: {
       ...input.leadProjects.map((directory): JumpResult => ({ kind: "project", directory })),
       ...input.threads.map((thread): JumpResult => ({ kind: "thread", thread })),
       ...trailingProjects.map((directory): JumpResult => ({ kind: "project", directory })),
-      ...settingRows,
       ...input.remoteThreads.map((thread): JumpResult => ({ kind: "thread", thread })),
+      ...settingRows,
     ],
     trailingProjects,
     settingRows,

@@ -18,15 +18,21 @@ order of results, loads and time.
 
 ## In the jump palette
 
-⌘K lists Settings matches for a typed query, as their own group after the
-threads and projects and before other instances' threads, which arrive last
-and append below. The palette searches the same corpus with the same scoring
+⌘K lists Settings matches for a typed query as their own group, last: after
+the threads (this instance's and other instances'), and after the projects.
+A setting therefore never takes ↵ from a thread the query also finds. The
+palette searches the same corpus with the same scoring
 (`buildSettingsSearchCorpus` in `settings-search-corpus.ts`), so a result that
-waits on a state shows the same reason. It shows the first five and a "Show
-all N Settings matches" row, which opens Settings searching for the query.
-Nothing is listed for an empty query or one narrowed with `@project`, and the
-group waits for the thread search to answer, as trailing projects do, so it
-never becomes the row Enter opens before a thread could.
+waits on a state shows the same reason, but it lists only the results the
+query names: every word in the label, keywords or page path
+(`settingsSearchNamesItem`). A description is long prose, so a common word
+finds some setting there almost every time, and that match would take plain ↵
+from the search of message content. It shows the first five and a "Show all N
+Settings matches" row, which opens Settings searching for the query, where the
+description matches are too. Nothing is listed for an empty query or one
+narrowed with `@project`, and the group waits for the thread search to answer,
+as trailing projects do, so it never becomes the row ↵ opens before a thread
+could. `jump-palette-rows.property.test.ts` states these rules.
 
 Choosing a result opens Settings at its route with a `SettingsOpenRequest`
 (`useSettingsRouteRequests`), and `SettingsScreen` issues the reveal once the

@@ -62,19 +62,14 @@ function assemble(input: Input) {
 }
 
 const isSetting = (row: JumpResult) => row.kind === "setting" || row.kind === "settings-all";
-const isRemote = (row: JumpResult) => row.kind === "thread" && row.thread.federation !== undefined;
-const isLocal = (row: JumpResult) => !isSetting(row) && !isRemote(row);
 
 describe("assembleJumpPaletteRows", () => {
-  it("puts Settings after every local thread and project, and peers after Settings", () => {
+  it("puts Settings after every thread, this instance's or a peer's, and every project", () => {
     fc.assert(fc.property(inputArbitrary, (input) => {
       const { rows } = assemble(input);
-      const lastLocal = rows.findLastIndex(isLocal);
+      const lastOther = rows.findLastIndex((row) => !isSetting(row));
       const firstSetting = rows.findIndex(isSetting);
-      const lastSetting = rows.findLastIndex(isSetting);
-      const firstRemote = rows.findIndex(isRemote);
-      if (firstSetting >= 0) expect(firstSetting).toBeGreaterThan(lastLocal);
-      if (firstRemote >= 0 && lastSetting >= 0) expect(firstRemote).toBeGreaterThan(lastSetting);
+      if (firstSetting >= 0) expect(firstSetting).toBeGreaterThan(lastOther);
     }));
   });
 
@@ -85,10 +80,11 @@ describe("assembleJumpPaletteRows", () => {
         expect(settingRows).toEqual([]);
         expect(trailingProjects).toEqual([]);
       }
+      // Enter opens a setting only when no thread or project was found.
       const first = rows[0];
       if (first && isSetting(first)) {
         expect(input.threadSearchPending && input.threads.length === 0).toBe(false);
-        expect(input.leadProjects.length + input.threads.length).toBe(0);
+        expect(input.leadProjects.length + input.threads.length + input.remoteThreads.length).toBe(0);
       }
     }));
   });

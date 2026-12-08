@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useCallback, useMemo, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { NavigationQueryPage, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SidebarSearchPopup } from "../SidebarSearchPopup";
@@ -37,6 +38,18 @@ function thread(id: string, title: string, updatedAt: number): NavigationThreadS
   } as NavigationThreadSummary;
 }
 
+function peerThread(id: string, title: string): NavigationThreadSummary {
+  return {
+    ...thread(id, title, 1_000),
+    federation: {
+      ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer-laptop", threadId: id }),
+      instanceLabel: "Laptop",
+      peerStatus: "connected",
+      capabilities: [],
+    },
+  } as NavigationThreadSummary;
+}
+
 function settingsState(): DesktopSettingsState {
   const snapshot = createSettingsSnapshot();
   return {
@@ -57,6 +70,8 @@ function PaletteOverSettings(props: {
   threads: NavigationThreadSummary[];
   settings: DesktopSettingsState;
   onJumpToThread?: (thread: NavigationThreadSummary) => void;
+  onJumpToRemoteThread?: (thread: NavigationThreadSummary) => void;
+  onSearchAllThreads?: (query: string) => void;
   paletteClosed?: boolean;
 }) {
   const [paletteOpen, setPaletteOpen] = useState(!props.paletteClosed);
@@ -76,6 +91,8 @@ function PaletteOverSettings(props: {
           threads={props.threads}
           settings={source}
           onJumpToThread={props.onJumpToThread ?? (() => undefined)}
+          onJumpToRemoteThread={props.onJumpToRemoteThread}
+          onSearchAllThreads={props.onSearchAllThreads}
           onClose={() => setPaletteOpen(false)}
         />
       ) : null}
@@ -125,6 +142,7 @@ async function type(query: string): Promise<void> {
 
 beforeEach(() => {
   listMcpConnections.mockClear();
+  desktopApi.jumpSearchRemoteThreads.mockResolvedValue({ results: [] });
 });
 
 afterEach(() => {
@@ -223,5 +241,46 @@ describe("the jump palette's Settings results", () => {
     await type("@pwragent theme");
     expect(settingRows()).toEqual([]);
     expect(screen.queryByText(/^Show all/)).not.toBeInTheDocument();
+  });
+
+  it("leaves a match found only in a description to the search of message content", async () => {
+    const searchAll = vi.fn();
+    render(<PaletteOverSettings threads={[]} settings={settingsState()} onSearchAllThreads={searchAll} />);
+    // The corpus is loaded: a query that names a setting lists it.
+    await type("confirm quit");
+    await screen.findByText(QUIT);
+
+    // "countdown" is only in that setting's description. Settings search finds
+    // it; the palette lists nothing, and ↵ searches message content as before.
+    await type("countdown");
+    expect(await screen.findByText("No threads or settings match")).toBeInTheDocument();
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
+    fireEvent.keyDown(paletteField(), { key: "Enter" });
+    expect(searchAll).toHaveBeenCalledWith("countdown");
+  });
+
+  it("keeps a peer's thread ahead of the Settings it shares a query with", async () => {
+    const peer = peerThread("p1", "Quit flow on the laptop");
+    desktopApi.jumpSearchRemoteThreads.mockResolvedValue({ results: [peer] });
+    const jumpedRemote = vi.fn();
+    render(<PaletteOverSettings threads={[]} settings={settingsState()} onJumpToRemoteThread={jumpedRemote} />);
+    await type("quit");
+    await screen.findByText("Quit flow on the laptop");
+    await screen.findByText(QUIT);
+
+    const titles = rowTitles();
+    expect(titles[0]).toBe("Quit flow on the laptop");
+    expect(titles.indexOf(QUIT)).toBeGreaterThan(0);
+    // Each group sits under its own divider, in row order.
+    const dividers = [...document.querySelectorAll(".jump-palette__section-divider")];
+    expect(dividers.map((node) => node.textContent)).toEqual(["Other instances", "Settings"]);
+    const peerRow = screen.getByText("Quit flow on the laptop").closest('[role="row"]')!;
+    const settingRow = screen.getByText(QUIT).closest('[role="row"]')!;
+    const follows = (earlier: Node, later: Node) =>
+      Boolean(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(follows(dividers[0]!, peerRow) && follows(peerRow, dividers[1]!) && follows(dividers[1]!, settingRow)).toBe(true);
+
+    fireEvent.keyDown(paletteField(), { key: "Enter" });
+    expect(jumpedRemote).toHaveBeenCalledWith(peer);
   });
 });

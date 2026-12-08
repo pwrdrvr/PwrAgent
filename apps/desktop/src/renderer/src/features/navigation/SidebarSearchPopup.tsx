@@ -211,10 +211,10 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   );
   const holdTrailingProjects = results.length === 0 && ownerSearch.loading;
 
-  // Settings answer a typed query that is not narrowing to a project. They
-  // follow the threads and projects, so like the trailing projects they wait
-  // for the thread search rather than become the row Enter opens before it
-  // answers. Peer threads, which arrive last, append below them.
+  // Settings answer a typed query that is not narrowing to a project, and
+  // only with what the query names. They come after every thread and
+  // project, and like the trailing projects they wait for the thread search
+  // rather than become the row Enter opens before it answers.
   const settingsQuery = props.settings && !mention && parsedQuery.projects.length === 0 ? trimmed : "";
   const settingsSearch = useJumpPaletteSettings({
     source: props.settings,
@@ -474,11 +474,11 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   // a harmless one.
   const listVisible = projectCount > 0 || results.length > 0 || settingRows.length > 0 || showRemoteSection;
   // Trailing projects sit under their own divider once anything precedes them,
-  // as peer threads do under "Other instances", and so do Settings.
+  // as peer threads do under "Other instances", and so do Settings, last.
   const showProjectSection = trailingProjects.length > 0 && leadProjects.length + results.length > 0;
-  const showSettingsSection = settingRows.length > 0 && projectCount + results.length > 0;
-  const settingsStart = projectCount + results.length;
-  const remoteStart = settingsStart + settingRows.length;
+  const remoteStart = projectCount + results.length;
+  const settingsStart = remoteStart + remoteRows.length;
+  const showSettingsSection = settingRows.length > 0 && settingsStart > 0;
   const renderSettingRow = (row: JumpResult, offset: number): ReactElement | null => {
     const index = settingsStart + offset;
     const id = rowId(index);
@@ -686,6 +686,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
                 Other instances
               </li>
             ) : null}
+            {remoteRows.map((thread, index) => renderRow(thread, remoteStart + index))}
             {showSettingsSection ? (
               <li
                 aria-hidden="true"
@@ -696,7 +697,6 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
               </li>
             ) : null}
             {settingRows.map(renderSettingRow)}
-            {remoteRows.map((thread, index) => renderRow(thread, remoteStart + index))}
           </ul>
         ) : showEmpty ? (
           <div className="jump-palette__empty">

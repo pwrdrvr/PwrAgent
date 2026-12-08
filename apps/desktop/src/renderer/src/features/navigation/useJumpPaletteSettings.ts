@@ -3,7 +3,10 @@ import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connect
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
+  SETTINGS_SEARCH_QUERY_LIMIT,
   searchSettings,
+  settingsSearchNamesItem,
+  settingsSearchTokens,
   type SettingsSearchItem,
   type SettingsSearchTarget,
 } from "../settings/settings-search";
@@ -105,6 +108,12 @@ export function useJumpPaletteSettings(params: {
   );
   return useMemo(() => {
     if (!searching) return { results: [], total: 0 };
-    return searchSettings(corpus, params.query, JUMP_MAX_SETTINGS_RESULTS);
+    // Settings search's own order and count, of which the palette shows only
+    // the results the query names (see `settingsSearchNamesItem`). The count
+    // stays Settings search's, since "Show all" opens it.
+    const all = searchSettings(corpus, params.query, Number.POSITIVE_INFINITY);
+    const tokens = settingsSearchTokens(params.query.slice(0, SETTINGS_SEARCH_QUERY_LIMIT));
+    const named = all.results.filter((item) => settingsSearchNamesItem(item, tokens));
+    return { results: named.slice(0, JUMP_MAX_SETTINGS_RESULTS), total: all.total };
   }, [corpus, params.query, searching]);
 }

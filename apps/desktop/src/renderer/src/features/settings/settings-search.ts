@@ -258,6 +258,24 @@ export function scoreSettingsSearchItem(
   return score;
 }
 
+/**
+ * Whether the query names the item: every token occurs in its label,
+ * keywords or path, not only in its description. The ⌘K palette lists only
+ * these. A description is long prose, so a common word ("terminal", "error")
+ * finds some setting there almost every time, and that match would take the
+ * place of the palette's search of message content.
+ */
+export function settingsSearchNamesItem(
+  item: SettingsSearchItem,
+  tokens: readonly string[],
+): boolean {
+  if (tokens.length === 0) return false;
+  const named = normalizeSettingsSearchText(
+    [item.label, ...(item.keywords ?? []), ...item.path].join(" "),
+  );
+  return tokens.every((token) => named.includes(token));
+}
+
 export type SettingsSearchResults = {
   results: SettingsSearchItem[];
   /** Matches in all, including any past the limit. */
