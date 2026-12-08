@@ -3440,6 +3440,7 @@ export function ThreadView(props: ThreadViewProps) {
             ? props.launchpadConfigurationReady === false
               || !launchpadBackend?.available
               || launchpadMachineOffline !== undefined
+              || Boolean(props.remotePeerOffline)
             : props.composerDisabled
         }
         threadConfigurationReady={composerLaunchpad ? undefined : props.threadConfigurationReady}

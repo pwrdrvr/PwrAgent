@@ -56,7 +56,7 @@ describe("federation-peer-offline properties", () => {
     );
   });
 
-  it("treats either health.enabled === false or the runtime-stopped peer reason as stopped", () => {
+  it("lets an explicit healthEnabled reading take precedence and falls back to the runtime-stopped reason only while health is unknown", () => {
     fc.assert(
       fc.property(
         fc.option(fc.boolean(), { nil: undefined }),
@@ -75,8 +75,9 @@ describe("federation-peer-offline properties", () => {
             peerUnavailableReason,
           });
           expect(stopped).toBe(
-            healthEnabled === false
-              || peerUnavailableReason === "Federation runtime stopped.",
+            healthEnabled !== undefined
+              ? healthEnabled === false
+              : peerUnavailableReason === "Federation runtime stopped.",
           );
         },
       ),

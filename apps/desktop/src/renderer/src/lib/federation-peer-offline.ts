@@ -19,10 +19,10 @@ export function isFederationRuntimeStopped(params: {
   healthEnabled?: boolean;
   peerUnavailableReason?: string;
 }): boolean {
-  return (
-    params.healthEnabled === false
-    || params.peerUnavailableReason === "Federation runtime stopped."
-  );
+  if (params.healthEnabled !== undefined) {
+    return params.healthEnabled === false;
+  }
+  return params.peerUnavailableReason === "Federation runtime stopped.";
 }
 
 /**

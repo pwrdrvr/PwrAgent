@@ -1,9 +1,10 @@
 import fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopFederationMode } from "@pwragent/shared/contracts/settings";
-import type {
-  FederationActiveConnection,
-  FederationPeerSummary,
+import {
+  FEDERATION_HEALTH_CHANGED_METHOD,
+  type FederationActiveConnection,
+  type FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import type { FederationRuntimeConfig } from "../federation/federation-runtime-config";
@@ -349,6 +350,21 @@ describe("DesktopFederationRuntime session toggle", () => {
     await Promise.all([restarting, stopping]);
     await runtime.restart();
     expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it("publishes federation health changes on session stop and re-enable even when no peers are connected", async () => {
+    const runtime = new DesktopFederationRuntime();
+    vi.spyOn(runtime as unknown as StartupHarness, "startAfterLeaseAcquired").mockResolvedValue(undefined);
+    const events: string[] = [];
+    runtime.setAgentEventPublisher((event) => {
+      events.push(event.notification.method);
+    });
+
+    await runtime.setEnabledForSession(false);
+    expect(events.filter((method) => method === FEDERATION_HEALTH_CHANGED_METHOD)).toHaveLength(1);
+
+    await runtime.setEnabledForSession(true);
+    expect(events.filter((method) => method === FEDERATION_HEALTH_CHANGED_METHOD)).toHaveLength(2);
   });
 });
 
