@@ -15,6 +15,7 @@ import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import { buildTokenUsageActivityEntry } from "@pwragent/shared/thread-usage-display";
 import {
   codexToolResultImageParts,
+  normalizeLiveFallbackDynamicToolImageUrl,
   pwrSnapToolImageParts,
 } from "@pwragent/shared/transcript-image-sources";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
@@ -140,7 +141,10 @@ function readToolResultImages(
   if (itemType !== "dynamictoolcall" && itemType !== "mcptoolcall") {
     return [];
   }
-  return codexToolResultImageParts(item, { toolName });
+  return codexToolResultImageParts(item, {
+    toolName,
+    normalizeDynamicImageUrl: normalizeLiveFallbackDynamicToolImageUrl,
+  });
 }
 
 function summarizeDynamicToolResult(item: Record<string, unknown>): string | undefined {

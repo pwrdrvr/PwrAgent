@@ -5,6 +5,7 @@ import {
   isLegacyPwrSnapMediaUrl,
   isPwrSnapResourceUri,
   MAX_TRANSCRIPT_IMAGE_BYTES,
+  normalizeRenderableDynamicToolImageUrl,
   parseTranscriptImageUrl,
   TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
 } from "@pwragent/shared/transcript-image-sources";
@@ -22,6 +23,7 @@ import type {
   AppServerThreadMessage,
   AppServerThreadMessageEntry,
   AppServerThreadMessagePart,
+  AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import { createHash, randomUUID } from "node:crypto";
@@ -514,10 +516,10 @@ export function rewriteFederatedTranscriptImageUrlForRenderer(
  * return `undefined` so every federated ingress path drops them uniformly.
  */
 export function sanitizeFederatedTranscriptImageUrlForRenderer(
-  url: string,
+  url: unknown,
   sourceInstanceId: FederationInstanceId,
 ): string | undefined {
-  if (!url.trim()) {
+  if (typeof url !== "string" || !url.trim()) {
     return undefined;
   }
   const parsed = parseTranscriptImageUrl(url);
@@ -539,6 +541,48 @@ export function sanitizeFederatedTranscriptImageUrlForRenderer(
     default:
       return assertNever(parsed, "sanitizeFederatedTranscriptImageUrlForRenderer");
   }
+}
+
+/**
+ * Sanitizes peer-supplied queued turn `input` items (`readQueuedTurn`), scoping
+ * `type: "image"` URLs to `sourceInstanceId` and dropping unsafe/cross-peer/
+ * obfuscated/non-string image URLs (and `localImage` paths disguised as protocol
+ * or `file:` URLs).
+ */
+export function sanitizeFederatedTurnInputItems(
+  input: readonly AppServerTurnInputItem[],
+  sourceInstanceId: FederationInstanceId,
+): AppServerTurnInputItem[] {
+  const sanitized: AppServerTurnInputItem[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    if (item.type === "image") {
+      const safeUrl = sanitizeFederatedTranscriptImageUrlForRenderer(item.url, sourceInstanceId);
+      if (!safeUrl) {
+        continue;
+      }
+      sanitized.push(safeUrl === item.url ? item : { ...item, url: safeUrl });
+      continue;
+    }
+    if (item.type === "localImage") {
+      if (typeof item.path !== "string" || !item.path.trim()) {
+        continue;
+      }
+      const parsedPath = parseTranscriptImageUrl(item.path);
+      if (
+        parsedPath.kind === "local-file"
+        || parsedPath.kind === "federated"
+        || parsedPath.kind === "malformed-protocol"
+        || parsedPath.kind === "file"
+      ) {
+        continue;
+      }
+    }
+    sanitized.push(item);
+  }
+  return sanitized;
 }
 
 export type AppServerThreadImagePartSanitizePolicy =
@@ -814,29 +858,23 @@ export function rewriteFederatedTranscriptImageUrlsForRenderer(
   instanceId: FederationInstanceId,
 ): AppServerReadThreadResponse {
   const sanitizeMessage = <T extends AppServerThreadMessage>(message: T): T => {
-    if (!message.parts?.some((part) => part.type === "image")) {
+    if (!message.parts?.some((part) => part?.type === "image")) {
       return message;
     }
-    let changed = false;
     const parts: AppServerThreadMessagePart[] = [];
     for (const part of message.parts) {
-      if (part.type !== "image") {
-        parts.push(part);
+      if (!part || part.type !== "image") {
+        if (part) {
+          parts.push(part);
+        }
         continue;
       }
-      const sanitizedUrl = sanitizeFederatedTranscriptImageUrlForRenderer(part.url, instanceId);
-      if (!sanitizedUrl) {
-        changed = true;
-        continue;
-      }
-      if (sanitizedUrl !== part.url) {
-        changed = true;
-        parts.push({ ...part, url: sanitizedUrl });
-      } else {
-        parts.push(part);
+      const sanitizedPart = sanitizeFederatedImagePart(part, instanceId);
+      if (sanitizedPart) {
+        parts.push(sanitizedPart);
       }
     }
-    return changed ? { ...message, parts } : message;
+    return { ...message, parts };
   };
 
   return {
@@ -850,26 +888,12 @@ export function rewriteFederatedTranscriptImageUrlsForRenderer(
             if (!detail.images?.length) {
               return detail;
             }
-            let detailChanged = false;
             const images: AppServerThreadImagePart[] = [];
             for (const image of detail.images) {
-              const sanitizedUrl = sanitizeFederatedTranscriptImageUrlForRenderer(
-                image.url,
-                instanceId,
-              );
-              if (!sanitizedUrl) {
-                detailChanged = true;
-                continue;
+              const sanitizedPart = sanitizeFederatedImagePart(image, instanceId);
+              if (sanitizedPart) {
+                images.push(sanitizedPart);
               }
-              if (sanitizedUrl !== image.url) {
-                detailChanged = true;
-                images.push({ ...image, url: sanitizedUrl });
-              } else {
-                images.push(image);
-              }
-            }
-            if (!detailChanged) {
-              return detail;
             }
             entryChanged = true;
             return { ...detail, images };
@@ -1020,12 +1044,15 @@ export function shouldMaterializeLiveTranscriptImageEvent(event: AgentEvent): bo
   const item = event.notification.params.item;
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
   const record = item as Record<string, unknown>;
-  return record.type === "agentMessage"
-    || record.type === "imageView"
-    || record.type === "imageGeneration"
-    || record.type === "mcpToolCall"
-    || record.type === "dynamicToolCall"
-    || (record.type === "commandExecution" && Array.isArray(record.images) && record.images.length > 0);
+  const normalizedType = typeof record.type === "string"
+    ? record.type.replace(/[-_\s]/g, "").toLowerCase()
+    : undefined;
+  return normalizedType === "agentmessage"
+    || normalizedType === "imageview"
+    || normalizedType === "imagegeneration"
+    || normalizedType === "mcptoolcall"
+    || normalizedType === "dynamictoolcall"
+    || (normalizedType === "commandexecution" && Array.isArray(record.images) && record.images.length > 0);
 }
 
 /** Live items use the same cache identities and trust checks as history reads. */
@@ -1051,7 +1078,9 @@ export async function materializeTranscriptImageEventForRenderer(
       }).images ?? []
     : [];
   const toolImages = [
-    ...codexToolResultImageParts(record),
+    ...codexToolResultImageParts(record, {
+      normalizeDynamicImageUrl: normalizeRenderableDynamicToolImageUrl,
+    }),
     ...imageGenerationImages,
     ...(isMessage ? [] : readCompletedItemImageParts(record.images)),
   ];

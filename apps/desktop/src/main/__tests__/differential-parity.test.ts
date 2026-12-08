@@ -533,6 +533,7 @@ describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread
     turnId: string;
     makeRawItem: (fixture: { imagePath: string; imageFileUrl: string }) => Record<string, unknown>;
     kind: "assistantMessage" | "toolActivity";
+    expectDimensions?: boolean;
   };
 
   const cases: LiveVsHydratedCase[] = [
@@ -678,6 +679,44 @@ describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread
         ],
       }),
     },
+    {
+      name: "Codex dynamic_tool_call item with snake_case input_image file URL",
+      threadId: "t-live-9",
+      turnId: "turn-9",
+      kind: "toolActivity",
+      expectDimensions: false,
+      makeRawItem: ({ imageFileUrl }) => ({
+        id: "dyn-img-file-1",
+        type: "dynamic_tool_call",
+        tool_name: "render_chart",
+        status: "completed",
+        content_items: [
+          {
+            type: "input_image",
+            image_url: imageFileUrl,
+          },
+        ],
+      }),
+    },
+    {
+      name: "Codex dynamicToolCall item with absolute path inputImage",
+      threadId: "t-live-10",
+      turnId: "turn-10",
+      kind: "toolActivity",
+      expectDimensions: false,
+      makeRawItem: ({ imagePath }) => ({
+        id: "dyn-img-path-1",
+        type: "dynamicToolCall",
+        tool: "render_chart",
+        status: "completed",
+        contentItems: [
+          {
+            type: "inputImage",
+            imageUrl: imagePath,
+          },
+        ],
+      }),
+    },
   ];
 
   function projectLiveEntry(
@@ -767,7 +806,7 @@ describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread
       expect(liveSummary.present).toBe(true);
       expect(liveSummary.images).toHaveLength(1);
       expect(liveSummary.images[0]!.isLocalProtocol).toBe(true);
-      expect(liveSummary.images[0]!.hasDimensions).toBe(true);
+      expect(liveSummary.images[0]!.hasDimensions).toBe(testCase.expectDimensions ?? true);
 
       // Guardrail: skipping live materialization must produce a non-empty diff.
       const unmaterializedLive = summarizeEntryImages(projectLiveEntry(testCase, rawEvent));

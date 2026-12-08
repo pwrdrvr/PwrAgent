@@ -374,11 +374,62 @@ function dedupeToolImageParts(
   return deduped;
 }
 
+function normalizeProtocolItemType(value: string | undefined): string | undefined {
+  return value ? value.replace(/[-_\s]/g, "").toLowerCase() : undefined;
+}
+
+/**
+ * Normalizes renderable `dynamicToolCall` `inputImage` URLs for main-process
+ * materialization and hydrated replay (accepts `http://`, `https://`,
+ * `file://`, `data:image/`, and POSIX absolute paths converted to `file://`).
+ */
+export function normalizeRenderableDynamicToolImageUrl(
+  value: string | undefined,
+): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (
+    trimmed.startsWith("http://")
+    || trimmed.startsWith("https://")
+    || trimmed.startsWith("file://")
+    || trimmed.startsWith("data:image/")
+  ) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/")) {
+    return `file://${trimmed}`;
+  }
+  return undefined;
+}
+
+/**
+ * Renderer-safe fallback URL filter for unmaterialized live `dynamicToolCall`
+ * `inputImage` blocks (accepts `data:image/` and `http(s)://`, never raw `file://`).
+ */
+export function normalizeLiveFallbackDynamicToolImageUrl(
+  value: string | undefined,
+): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (
+    trimmed.startsWith("data:image/")
+    || trimmed.startsWith("http://")
+    || trimmed.startsWith("https://")
+  ) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 function buildMcpContentImagePart(
   block: Record<string, unknown> | undefined,
   identifier: string,
 ): AppServerThreadImagePart | undefined {
-  const type = readTrimmedStringField(block, ["type"])?.toLowerCase();
+  const type = normalizeProtocolItemType(readTrimmedStringField(block, ["type"]));
   const mimeType = readTrimmedStringField(block, ["mimeType", "mime_type"])?.toLowerCase();
   const data = readTrimmedStringField(block, ["data"]);
   if (
@@ -473,7 +524,7 @@ export function extractDynamicToolCallImageParts(
     ...pwrSnapToolImageParts(item),
     ...contentItems.flatMap((value): AppServerThreadImagePart[] => {
       const contentItem = asImageSourceRecord(value);
-      if (readTrimmedStringField(contentItem, ["type"])?.toLowerCase() !== "inputimage") {
+      if (normalizeProtocolItemType(readTrimmedStringField(contentItem, ["type"])) !== "inputimage") {
         return [];
       }
       const rawUrl = readTrimmedStringField(contentItem, ["imageUrl", "image_url"]);
@@ -495,7 +546,7 @@ export function codexToolResultImageParts(
     normalizeDynamicImageUrl?: (value: string) => string | undefined;
   },
 ): AppServerThreadImagePart[] {
-  const itemType = readTrimmedStringField(item, ["type"])?.toLowerCase();
+  const itemType = normalizeProtocolItemType(readTrimmedStringField(item, ["type"]));
   if (itemType === "mcptoolcall") {
     return dedupeToolImageParts([
       ...extractMcpToolResultContentImageParts(item, options?.toolName),
@@ -553,14 +604,17 @@ export function pwrSnapResourceLinkImageParts(result: unknown): AppServerThreadI
 
 /** Native MCP and PwrAgent's actual dynamic call_mcp_tool text envelope. */
 export function pwrSnapToolImageParts(item: Record<string, unknown>): AppServerThreadImagePart[] {
-  if (item.type === "mcpToolCall") return pwrSnapResourceLinkImageParts(item.result);
-  if (item.type !== "dynamicToolCall") return [];
+  const itemType = normalizeProtocolItemType(readTrimmedStringField(item, ["type"]));
+  if (itemType === "mcptoolcall") return pwrSnapResourceLinkImageParts(item.result);
+  if (itemType !== "dynamictoolcall") return [];
   const content = item.contentItems ?? item.content_items;
   if (!Array.isArray(content)) return [];
   return pwrSnapResourceLinkImageParts({ content: content.flatMap((value) => {
     if (!value || typeof value !== "object") return [];
     const block = value as Record<string, unknown>;
-    return block.type === "inputText" ? [{ type: "text", text: block.text }] : [];
+    return normalizeProtocolItemType(readTrimmedStringField(block, ["type"])) === "inputtext"
+      ? [{ type: "text", text: block.text }]
+      : [];
   }) });
 }
 

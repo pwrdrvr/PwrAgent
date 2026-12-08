@@ -81,6 +81,7 @@ import {
   isLegacyPwrSnapMediaUrl,
   MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS,
   MCP_RESOURCE_IMAGE_MIME_TYPES,
+  normalizeRenderableDynamicToolImageUrl,
   pwrSnapResourceLinkImageParts,
 } from "@pwragent/shared/transcript-image-sources";
 import {
@@ -3151,25 +3152,7 @@ function shouldSuppressConversationMessage(
 }
 
 function normalizeRenderableImageUrl(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  if (
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("file://") ||
-    trimmed.startsWith("data:image/")
-  ) {
-    return trimmed;
-  }
-
-  if (trimmed.startsWith("/")) {
-    return `file://${trimmed}`;
-  }
-
-  return undefined;
+  return normalizeRenderableDynamicToolImageUrl(value);
 }
 
 function buildImagePartFromUrl(value: string | undefined): AppServerThreadImagePart | undefined {

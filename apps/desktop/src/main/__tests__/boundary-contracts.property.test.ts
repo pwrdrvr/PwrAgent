@@ -302,6 +302,15 @@ describe("AgentEvent Federation boundary contracts", () => {
     ).toEqual(expectedValidUrls);
 
     // 2. Hydrated `readThread` & `readTurnAssistantReply` entries, activity details, and messages
+    //    (including non-string/null URLs and unexpected extra fields from a hostile peer).
+    const malformedParts = [
+      { type: "image", url: null } as unknown as AppServerThreadImagePart,
+      { type: "image", url: 123 } as unknown as AppServerThreadImagePart,
+    ];
+    const validPartsWithExtraField = validParts.map((part) => ({
+      ...part,
+      spoofedExtra: "drop-me",
+    })) as unknown as AppServerThreadImagePart[];
     const rewrittenRead = rewriteFederatedTranscriptImageUrlsForRenderer(
       {
         backend: "codex",
@@ -314,7 +323,12 @@ describe("AgentEvent Federation boundary contracts", () => {
               id: "msg-1",
               role: "assistant",
               text: "Shown",
-              parts: [{ type: "text", text: "Shown" }, ...unsafeParts, ...validParts],
+              parts: [
+                { type: "text", text: "Shown" },
+                ...malformedParts,
+                ...unsafeParts,
+                ...validPartsWithExtraField,
+              ],
             },
             {
               type: "activity",
@@ -326,7 +340,7 @@ describe("AgentEvent Federation boundary contracts", () => {
                   id: "det-1",
                   kind: "command",
                   label: "Tool",
-                  images: [...unsafeParts, ...validParts],
+                  images: [...malformedParts, ...unsafeParts, ...validPartsWithExtraField],
                 },
               ],
             },
@@ -336,7 +350,12 @@ describe("AgentEvent Federation boundary contracts", () => {
               id: "msg-1",
               role: "assistant",
               text: "Shown",
-              parts: [{ type: "text", text: "Shown" }, ...unsafeParts, ...validParts],
+              parts: [
+                { type: "text", text: "Shown" },
+                ...malformedParts,
+                ...unsafeParts,
+                ...validPartsWithExtraField,
+              ],
             },
           ],
           pagination: { supportsPagination: false, hasPreviousPage: false },
@@ -345,11 +364,15 @@ describe("AgentEvent Federation boundary contracts", () => {
       OWNER_ID,
     );
     const entryMsg = rewrittenRead.replay.entries[0]!;
-    expect(entryMsg.type === "message" ? entryMsg.parts?.filter((p) => p.type === "image").map((p) => p.url) : [])
-      .toEqual(expectedValidUrls);
+    const entryMsgImages = entryMsg.type === "message"
+      ? entryMsg.parts?.filter((p): p is AppServerThreadImagePart => p.type === "image") ?? []
+      : [];
+    expect(entryMsgImages.map((p) => p.url)).toEqual(expectedValidUrls);
+    expect(entryMsgImages.every((p) => !("spoofedExtra" in p))).toBe(true);
     const entryAct = rewrittenRead.replay.entries[1]!;
-    expect(entryAct.type === "activity" ? entryAct.details[0]?.images?.map((p) => p.url) : [])
-      .toEqual(expectedValidUrls);
+    const entryActImages = entryAct.type === "activity" ? entryAct.details[0]?.images ?? [] : [];
+    expect(entryActImages.map((p) => p.url)).toEqual(expectedValidUrls);
+    expect(entryActImages.every((p) => !("spoofedExtra" in p))).toBe(true);
     expect(rewrittenRead.replay.messages[0]?.parts?.filter((p) => p.type === "image").map((p) => p.url))
       .toEqual(expectedValidUrls);
 
