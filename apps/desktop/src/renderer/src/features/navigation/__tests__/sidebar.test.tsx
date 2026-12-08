@@ -6457,7 +6457,41 @@ describe("Sidebar", () => {
     expect(onArchiveThread).toHaveBeenCalledWith(sharedThread);
   });
 
-  it("asks for composer focus only after a real mouse press on the row", () => {
+  it("requests composer focus on Escape from the open thread row", () => {
+    const onRequestComposerFocus = vi.fn();
+    const onSelectThread = vi.fn();
+    const otherThread = { ...sharedThread, id: "thread-2", title: "Other thread" };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={[sharedThread, otherThread]}
+        loading={false}
+        selectedItemKey="codex:thread-1"
+        threads={[sharedThread, otherThread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onRequestComposerFocus={onRequestComposerFocus}
+        onSelectThread={onSelectThread}
+      />,
+    );
+    const otherRow = screen.getByRole("button", { name: otherThread.title });
+    otherRow.focus();
+    fireEvent.keyDown(otherRow, { key: "Escape" });
+
+    const openRow = screen.getByRole("button", { name: sharedThread.title });
+    openRow.focus();
+    fireEvent.keyDown(openRow, { key: "Escape", shiftKey: true });
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    expect(fireEvent.keyDown(openRow, { key: "Escape" })).toBe(false);
+    expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(openRow);
+    expect(onSelectThread).not.toHaveBeenCalled();
+  });
+
+  it("asks for composer focus on selection only after a real mouse press on the row", () => {
     const onSelectThread = vi.fn();
     render(
       <Sidebar

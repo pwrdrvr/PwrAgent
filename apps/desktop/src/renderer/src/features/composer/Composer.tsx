@@ -5182,8 +5182,7 @@ function useComposerController(props: ComposerProps) {
     // submitReplyText is recreated each render; the id guard sends once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.replySubmission, props.disabled, props.thread?.id, props.thread?.source, composerRequestOwner]);
-  // A mouse click on a sidebar row. The request can arrive before this
-  // composer shows the clicked thread, or while it is still disabled, so it
+  // A request can arrive before the selected thread's editor is ready, so it
   // waits for readiness and the editor's scope transition to commit. It yields
   // when focus has moved on from the row, so a slow load never pulls the
   // operator out of a field they went to since.
