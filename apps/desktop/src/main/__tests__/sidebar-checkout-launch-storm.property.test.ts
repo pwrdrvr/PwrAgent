@@ -17,18 +17,16 @@ import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isol
 const git = (cwd: string, ...args: string[]) => runIsolatedGitSync(cwd, args).trim();
 const gitConfigPath = (filePath: string) => filePath.split(path.sep).join("/");
 
-function initRepo(cwd: string): string {
+function initRepo(cwd: string) {
   git(cwd, "init", "-q", "-b", "main");
-  git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-q", "-m", "trunk");
-  git(cwd, "checkout", "-q", "-b", "topic");
-  git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-q", "-m", "topic");
-  git(cwd, "checkout", "-q", "main");
-  return git(cwd, "rev-parse", "main");
+  const identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+  git(cwd, ...identity, "commit", "--allow-empty", "-q", "-m", "trunk");
+  const [trunk, tree] = git(cwd, "rev-parse", "HEAD", "HEAD^{tree}").split(/\r?\n/);
+  const head = git(cwd, ...identity, "commit-tree", tree!, "-p", trunk!, "-m", "topic");
+  return { trunk: trunk!, head };
 }
 
-async function writeCatalog(primary: string, name: string): Promise<void> {
-  const trunk = git(primary, "rev-parse", "main");
-  const head = git(primary, "rev-parse", "topic");
+async function writeCatalog(primary: string, name: string, { trunk, head }: ReturnType<typeof initRepo>): Promise<void> {
   await writeFile(path.join(primary, ".git", "gh-stack"), JSON.stringify({
     schemaVersion: 1,
     repository: `github.com:fixture/${name}`,
@@ -117,13 +115,15 @@ async function createMultiRepoFleet(repoCount: number, worktreesPerRepo: number)
     const name = `repo-${r}`;
     const primary = path.join(sandbox, `${name}-primary`);
     await mkdir(primary);
-    initRepo(primary);
-    await writeCatalog(primary, name);
+    const catalog = initRepo(primary);
+    await writeCatalog(primary, name, catalog);
     const worktrees: string[] = [];
     for (let w = 0; w < worktreesPerRepo; w++) {
       const wtPath = path.join(sandbox, `${name}-wt-${String(w).padStart(2, "0")}`);
-      if (w === 0) git(primary, "worktree", "add", "-q", wtPath, "topic");
-      else git(primary, "worktree", "add", "-q", "-b", `wt-${w}`, wtPath);
+      const branch = w === 0 ? "topic" : `wt-${w}`;
+      // The trees are empty. Exercise real linked checkouts without running
+      // the checkout/reset machinery for each fixture worktree.
+      git(primary, "worktree", "add", "-q", "--no-checkout", "-b", branch, wtPath, w === 0 ? catalog.head : catalog.trunk);
       worktrees.push(wtPath);
     }
     const rows = [
