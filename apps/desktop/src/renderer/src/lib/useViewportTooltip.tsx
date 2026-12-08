@@ -221,6 +221,24 @@ function anchorOnScreen(target: HTMLElement, rect: DOMRect): boolean {
   return true;
 }
 
+/**
+ * For an enterable surface that places itself (the sidebar's `+N PRs` list):
+ * where its trigger sits now, when the operator is still reading from it
+ * (focus on it, or the pointer resting on it, as `loseAnchor` decides for
+ * the cards this hook draws) and it is still on screen. Undefined when the
+ * surface has nothing to follow. Call `trackPointerForEnterableSurfaces`
+ * once it mounts, so the pointer is known before it is needed.
+ */
+export function readHeldTriggerRect(target: HTMLElement): DOMRect | undefined {
+  const rect = target.contains(document.activeElement)
+    ? target.getBoundingClientRect()
+    : readPointerRestingRect(target);
+  return rect && anchorOnScreen(target, rect) ? rect : undefined;
+}
+
+/** Starts the document-level pointer record `readHeldTriggerRect` reads. */
+export const trackPointerForEnterableSurfaces = installPointerTracking;
+
 type TooltipState = {
   content: ReactNode;
   horizontalBounds?: {

@@ -148,6 +148,17 @@ export class HoverCardBridge {
   }
 
   /**
+   * Whether the pointer is heading for a visible card other than `card` (the
+   * safe triangle). A trigger it crosses on the way is not a destination: a
+   * card that waited out its delay asks again before it takes over, so a slow
+   * hand crossing the row to a card beside it does not lose that card.
+   */
+  headsForOther(card: BridgedHoverCard): boolean {
+    const current = this.visible;
+    return Boolean(current && current !== card && !current.isPinned?.() && this.aimsAt(current));
+  }
+
+  /**
    * `card` is about to show from its hover delay: close the visible card now,
    * in the same update, so the two never paint together. `shown` would close
    * it too, but only from an effect that runs after the new card's first

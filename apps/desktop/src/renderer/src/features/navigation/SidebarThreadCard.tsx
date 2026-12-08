@@ -173,7 +173,11 @@ export const SidebarThreadCardHost = forwardRef<
     },
   });
   const { getElement, hide, show, showAfterDelay, tooltipId, update, visible } = tooltip;
-  bridgeCardRef.current.hide = hide;
+  // Another card taking over also ends a wait on the host's own timer.
+  bridgeCardRef.current.hide = () => {
+    cancelSwap();
+    hide();
+  };
   bridgeCardRef.current.getRect = () => elementRect(getElement());
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -301,6 +305,32 @@ export const SidebarThreadCardHost = forwardRef<
           show(target, next);
           sidebarPrCardBridge.keep(card);
         }, wait);
+        return;
+      }
+      if (sidebarPrCardBridge.headsForOther(card)) {
+        // On the way to another card beside the sidebar (a chip's card or
+        // PR list, across the rest of this row): wait on the host's timer,
+        // which leaving, a press or Escape cancels, and ask again when it
+        // ends. The row takes the card only once the pointer stops or turns
+        // away, however slowly it crosses.
+        aboutRow();
+        sidebarPrCardBridge.delaying(card);
+        pendingRef.current = true;
+        const approach = (ms: number): void => {
+          swapTimerRef.current = window.setTimeout(() => {
+            swapTimerRef.current = undefined;
+            if (sidebarPrCardBridge.headsForOther(card)) {
+              approach(POINTER_AIM_SETTLE_MS);
+              return;
+            }
+            pendingRef.current = false;
+            const next = target.isConnected ? content(threadKey, target) : null;
+            if (!next) return;
+            sidebarPrCardBridge.takeOver(card);
+            show(target, next);
+          }, ms);
+        };
+        approach(wait);
         return;
       }
       aboutRow();

@@ -2004,6 +2004,61 @@ describe("sidebar hover cards with a PR list, modeled", () => {
     ]);
   });
 
+  /*
+   * A pointer still heading for the list keeps it, however slowly it crosses
+   * the rest of its own row: the row's card takes over only once the pointer
+   * stops or turns away. Found on the pre-fix code: the row's card waited
+   * its 600ms delay, then took over while the pointer was still on its way.
+   * Property: for any glide speed toward the list, nothing replaces it while
+   * the pointer moves; once it rests on the row, the row's card does.
+   */
+  it("keeps the list for a pointer crossing its row toward it, at any speed", () => {
+    // jsdom stamps events with the fake clock; the bridge reads staleness
+    // from `performance.now()`, which fake timers leave alone.
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      // The list where it opens: past the sidebar's edge, level with the chip.
+      if (this.classList.contains("pr-rollup-popover")) return new DOMRect(450, 120, 340, 200);
+      return layout.call(this);
+    });
+    const cross = (from: Element, to: Element, x: number, y: number): void => {
+      fireEvent.mouseOut(from, { relatedTarget: to, clientX: x, clientY: y });
+      fireEvent.mouseOver(to, { relatedTarget: from, clientX: x, clientY: y });
+      fireEvent.mouseMove(to, { clientX: x, clientY: y });
+    };
+    fc.assert(fc.property(
+      // Pixels per 16ms frame: 1px crosses the row in about two seconds.
+      fc.integer({ min: 1, max: 6 }),
+      (pxPerFrame) => {
+        const view = renderSidebar({ threads: [thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) })] });
+        try {
+          cross(document.querySelector(".sidebar")!, moreChip(), 280, 140);
+          act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+          expect(list()).not.toBeNull();
+          for (const x of [282, 284]) fireEvent.mouseMove(moreChip(), { clientX: x, clientY: 140 });
+          cross(moreChip(), rowTitle("a"), 286, 140);
+          for (let x = 286 + pxPerFrame; x < 440; x += pxPerFrame) {
+            fireEvent.mouseMove(rowTitle("a"), { clientX: x, clientY: 140 });
+            act(() => vi.advanceTimersByTime(16));
+            expect({ x, list: Boolean(list()), threadCard: Boolean(card()) })
+              .toEqual({ x, list: true, threadCard: false });
+          }
+          // At rest on the row, it asks about the row.
+          advance(SETTLE_MS);
+          expect({ list: Boolean(list()), threadCard: card()?.textContent?.includes("Thread a") })
+            .toEqual({ list: false, threadCard: true });
+        } finally {
+          view.unmount();
+        }
+      },
+    ), {
+      numRuns: 5,
+      // The slowest hand, which took longest to fail on the pre-fix code.
+      examples: [[1]],
+    });
+  });
+
   it("shows the card for wherever the pointer rests", () => {
     fc.assert(fc.property(steps, (plan) => replay(plan)), {
       // A mounted sidebar keeps five generated runs (see

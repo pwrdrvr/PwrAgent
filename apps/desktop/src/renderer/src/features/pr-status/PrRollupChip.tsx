@@ -15,7 +15,13 @@ import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary
 import { CloseIcon, EyeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { TOOLTIP_GAP, tooltipBridgeRect } from "../../lib/tooltip-placement";
-import { portalViewportTop, TOOLTIP_HOVER_DELAY_MS } from "../../lib/useViewportTooltip";
+import {
+  portalViewportTop,
+  readHeldTriggerRect,
+  TOOLTIP_HOVER_DELAY_MS,
+  trackPointerForEnterableSurfaces,
+} from "../../lib/useViewportTooltip";
+import { HOVER_TRANSITION_GRACE_MS } from "../../lib/useHoverTransitionGrace";
 import { statusPulseRef } from "../../lib/status-pulse";
 import { useThreadPullRequestAttachments, type PullRequestAttachmentThread } from "../../lib/useThreadPullRequestAttachments";
 import {
@@ -252,6 +258,22 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     sidebarPrCardBridge.hidden(card);
     card.hide();
   }, []);
+  // The list holds the operator while the pointer is in it or its row card,
+  // for the hover grace after the pointer leaves, or while focus is inside.
+  // A held list ignores the layout under it: a scroll of the sidebar (a row
+  // above gaining a chip, scroll anchoring) leaves it in place, and it closes
+  // only once the operator lets go of it, pinned or not.
+  const pointerInListRef = useRef(false);
+  const listLeaveGraceRef = useRef<number | null>(null);
+  const anchorLostWhileHeldRef = useRef(false);
+  // Bumped when the chip moves under a pointer still resting on it: the list
+  // follows the chip.
+  const [anchorMoves, setAnchorMoves] = useState(0);
+  const clearListLeaveGrace = (): void => {
+    if (listLeaveGraceRef.current === null) return;
+    window.clearTimeout(listLeaveGraceRef.current);
+    listLeaveGraceRef.current = null;
+  };
   // The row a PR menu opened from, outlined until focus comes back.
   const [menuTargetUrl, setMenuTargetUrl] = useState<string>();
   const openingMenuRef = useRef(false);
@@ -288,10 +310,8 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     popoverRef,
     livePrs: ordered,
     renderCard,
-    onCardEnter: cancelHoverDismiss,
-    onCardLeave: () => {
-      if (openMode === "hover") dismissAfterGrace();
-    },
+    onCardEnter: () => enterList(),
+    onCardLeave: () => leaveList(),
   });
   const { reset: resetRowCard, forgetCrossedRow, hide: hideRowCard, getElement: getCardElement } = rowCard;
 
@@ -303,6 +323,12 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   };
   const close = useCallback((): void => {
     resetRowCard();
+    pointerInListRef.current = false;
+    if (listLeaveGraceRef.current !== null) {
+      window.clearTimeout(listLeaveGraceRef.current);
+      listLeaveGraceRef.current = null;
+    }
+    anchorLostWhileHeldRef.current = false;
     focusedRow.current = undefined;
     setOpenMode(null);
     setPosition(undefined);
@@ -311,6 +337,34 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   bridgeCardRef.current.hide = close;
 
   useEffect(() => () => clearHoverTimer(), []);
+  useEffect(() => trackPointerForEnterableSurfaces(), []);
+  useEffect(() => () => {
+    if (listLeaveGraceRef.current !== null) window.clearTimeout(listLeaveGraceRef.current);
+  }, []);
+
+  const listHoldsOperator = useCallback((): boolean => {
+    const active = document.activeElement;
+    return pointerInListRef.current
+      || listLeaveGraceRef.current !== null
+      || Boolean(active && (popoverRef.current?.contains(active) || getCardElement()?.contains(active)));
+  }, [getCardElement]);
+  const enterList = (): void => {
+    pointerInListRef.current = true;
+    clearListLeaveGrace();
+    cancelHoverDismiss();
+  };
+  // Leaving is never instant: the hover grace after it still holds the list.
+  // Then a list whose chip moved meanwhile closes, pinned or not: it points
+  // at nothing now. A hovered list's own grace closes it either way.
+  const leaveList = (): void => {
+    pointerInListRef.current = false;
+    clearListLeaveGrace();
+    listLeaveGraceRef.current = window.setTimeout(() => {
+      listLeaveGraceRef.current = null;
+      if (anchorLostWhileHeldRef.current && !listHoldsOperator()) dismissImmediately();
+    }, HOVER_TRANSITION_GRACE_MS);
+    if (openMode === "hover") dismissAfterGrace();
+  };
 
   useEffect(() => {
     const card = bridgeCardRef.current;
@@ -389,11 +443,13 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       && current.bridge?.height === next.bridge?.height
         ? current
         : next);
-  }, [open, groupCount, ordered.length, incomplete]);
+  }, [open, groupCount, ordered.length, incomplete, anchorMoves]);
 
-  // An outside press or a scroll of the chip's ancestors closes it: the
-  // popover is fixed to where the chip was. Sibling panes (including the
-  // auto-scrolling transcript) cannot move that anchor.
+  // An outside press closes it. A scroll of the chip's ancestors moves the
+  // chip the popover is fixed beside: a held list stays put, a list whose
+  // chip the pointer still rests on (or focus is on) follows it, and any
+  // other closes. Sibling panes (including the auto-scrolling transcript)
+  // cannot move that anchor.
   useEffect(() => {
     if (!open) return;
     // A PR menu opened from a row sits outside the list: choosing from it
@@ -411,11 +467,20 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     };
     const onScroll = (event: Event): void => {
       const target = event.target;
+      const trigger = triggerRef.current;
       if (
-        target === window
+        !(target === window
         || target === document
-        || (target instanceof Node && target.contains(triggerRef.current))
+        || (target instanceof Node && target.contains(trigger)))
+        || anchorLostWhileHeldRef.current
       ) {
+        return;
+      }
+      if (listHoldsOperator()) {
+        anchorLostWhileHeldRef.current = true;
+      } else if (trigger && readHeldTriggerRect(trigger)) {
+        setAnchorMoves((moves) => moves + 1);
+      } else {
         close();
       }
     };
@@ -427,7 +492,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", close);
     };
-  }, [open, close, getCardElement]);
+  }, [open, close, getCardElement, listHoldsOperator]);
 
   // Loading the stack can reparent the focused row into its group.
   useLayoutEffect(() => {
@@ -804,11 +869,11 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             style={position
               ? { top: position.top, left: position.left, maxHeight: position.maxHeight }
               : { top: 0, left: 0, visibility: "hidden" }}
-            onMouseEnter={cancelHoverDismiss}
+            onMouseEnter={enterList}
             onMouseMove={(event) => rowCard.trackPointer({ x: event.clientX, y: event.clientY })}
             onMouseLeave={() => {
               rowCard.leaveList();
-              if (openMode === "hover") dismissAfterGrace();
+              leaveList();
             }}
             // The heading and footer have no menu, and the thread row's
             // must not open from inside the list.
@@ -818,6 +883,20 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             }}
             onFocus={() => {
               if (!openingMenuRef.current) setMenuTargetUrl(undefined);
+            }}
+            // Focus leaving a list whose chip moved lets go of it. A running
+            // leave grace decides when the pointer lets go.
+            onBlur={(event) => {
+              const next = event.relatedTarget as Node | null;
+              if (
+                anchorLostWhileHeldRef.current
+                && !pointerInListRef.current
+                && listLeaveGraceRef.current === null
+                && !event.currentTarget.contains(next)
+                && !getCardElement()?.contains(next)
+              ) {
+                dismissImmediately();
+              }
             }}
             onPointerDown={(event) => {
               if (event.button === 0) setMenuTargetUrl(undefined);

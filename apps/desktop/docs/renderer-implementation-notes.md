@@ -71,7 +71,9 @@ says when to read this document. Relative links were updated for this location.
     itself; the card that shows next does. While the pointer heads for the
     open card (the safe triangle, `pointerAimsAtRect`), a trigger it crosses
     (a stack tag, a ✕, another thread row) waits its full hover delay, so a
-    pass never swaps. Otherwise it swaps after `HOVER_CARD_SWAP_REST_MS` of
+    pass never swaps. The thread card asks again when that delay ends
+    (`HoverCardBridge.headsForOther`), so a slow crossing of its own row to a
+    card beside the sidebar does not swap either. Otherwise it swaps after `HOVER_CARD_SWAP_REST_MS` of
     rest, so a sweep down the chips stays quick without letting a slide
     across one steal the card. A card shared by many triggers (every thread
     row, every project header) passes `showsFor`, so another of its triggers
@@ -113,7 +115,8 @@ says when to read this document. Relative links were updated for this location.
     it, and one scrolled out of its lane or the viewport has nothing to
     follow. Any other card closes on a move, as a plain tooltip does; plain
     tooltips never follow. `PrChip.held-card.model.test.tsx` states both
-    rules.
+    rules. The `+N PRs` list places itself rather than through this hook,
+    and keeps both rules with `readHeldTriggerRect`.
   - **A card with content worth hearing needs `aria-describedby`.** Point the
     trigger at the hook's `tooltipId` while `visible`; nothing else references
     the portal, so an unwired card is sighted-only. Do not solve this by
