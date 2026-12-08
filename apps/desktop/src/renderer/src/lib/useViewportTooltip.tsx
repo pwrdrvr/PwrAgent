@@ -561,10 +561,11 @@ export function useViewportTooltip(options: {
    * while hidden). Keeps the current position until the re-measure pass
    * settles, so live data updates don't blink the tooltip.
    *
-   * With `keep`, a beside card is placed so that element stays where it
-   * was on screen: a button the pointer is on stays under the pointer as
-   * the card grows or shrinks around it. The card keeps that hold until it
-   * hides or its anchor moves.
+   * With `keep`, the card is placed so that element stays where it was on
+   * screen: a button the pointer is on stays under the pointer as the card
+   * grows or shrinks around it. A card above or below its target keeps its
+   * left edge and may cover the target rather than jump away. The card
+   * keeps that hold until it hides or its anchor moves.
    */
   update: (content: ReactNode, options?: { keep?: TooltipKeep }) => void;
   hide: () => void;
@@ -856,20 +857,29 @@ export function useViewportTooltip(options: {
         top: portalViewportTop(),
         bottom: window.innerHeight - VIEWPORT_PADDING,
       };
+      const keep = state.keep;
+      // The card's top that puts the kept element back where it was; the
+      // viewport clamp still wins.
+      const keptTop = keep && keep.targetTop === state.targetTop && tooltipElement.contains(keep.element)
+        ? keep.top - (keep.element.getBoundingClientRect().top - rect.top)
+        : undefined;
       if (besideTarget) {
-        const keep = state.keep;
-        // The card's top that puts the kept element back where it was; the
-        // viewport clamp below still wins.
-        const targetTop = keep && keep.targetTop === state.targetTop && tooltipElement.contains(keep.element)
-          ? keep.top - (keep.element.getBoundingClientRect().top - rect.top)
-          : state.targetTop;
         position = besideTooltipPosition({
           anchor: separateAnchor ?? besideTarget.getBoundingClientRect(),
-          targetTop,
+          targetTop: keptTop ?? state.targetTop,
           width: rect.width,
           height: rect.height,
           bounds,
         });
+      } else if (keptTop !== undefined && state.left !== undefined) {
+        // A card above or below its target stays in its column and slides
+        // around the kept element. Placing it afresh could flip it to the
+        // other side or beside the target, out from under the pointer, and
+        // the pointer leaving the card closes it.
+        position = {
+          left: state.left,
+          top: Math.max(bounds.top, Math.min(keptTop, bounds.bottom - rect.height)),
+        };
       } else if (placement === "below") {
         position = belowTooltipPosition({ target, width: rect.width, height: rect.height, bounds });
       } else {
