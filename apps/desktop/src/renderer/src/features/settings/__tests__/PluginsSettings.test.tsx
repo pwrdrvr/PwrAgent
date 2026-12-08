@@ -142,7 +142,7 @@ function createDesktopApi(
   } as unknown as DesktopApi;
 }
 
-/** The PwrGit row in Settings → Plugins. It has no URL to find it by. */
+/** The PwrGit row in Settings → Plugins & MCPs. It has no URL to find it by. */
 
 /** Open Plugin store → Custom server, where the URL and local-command form lives. */
 async function openCustomServerForm(): Promise<void> {
@@ -1755,11 +1755,23 @@ describe("PluginsSettings", () => {
       expect(api.setMcpConnectionSelectForNewThreads).not.toHaveBeenCalled();
     });
 
-    it("offers attaching pasted Linear images once, with no Linear connection", async () => {
-      const api = managedApi([managed()]);
+    const linearConnection = (overrides: Partial<McpConnectionStatus> = {}) =>
+      managed({
+        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
+        linearPasteImages: true,
+        ...overrides,
+      });
+
+    async function findLinearRow() {
+      const endpoint = await screen.findByText("https://mcp.linear.app/mcp");
+      return endpoint.closest("article")!;
+    }
+
+    it("offers attaching pasted Linear images on the Linear connection's row only", async () => {
       let enabled = true;
+      const api = managedApi([managed(), linearConnection()]);
       api.listMcpConnections = vi.fn(async () => ({
-        connections: [managed()],
+        connections: [managed(), linearConnection({ linearPasteImages: enabled })],
         linearPasteImages: enabled,
       }));
       api.setLinearPasteImages = vi.fn(async (request: { enabled: boolean }) => {
@@ -1767,12 +1779,15 @@ describe("PluginsSettings", () => {
       });
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      const toggle = await screen.findByRole("switch", {
+      const row = await findLinearRow();
+      const toggle = within(row).getByRole("switch", {
         name: "Attach images in text pasted from Linear",
       });
       expect(toggle).toBeChecked();
-      expect(screen.getByText(/attached while their links are fresh/)).toBeInTheDocument();
-      // One control: the connection rows carry none of their own.
+      // One control, on Linear's row: not page-wide, not on another row.
+      expect(screen.getAllByRole("switch", {
+        name: "Attach images in text pasted from Linear",
+      })).toHaveLength(1);
       expect(within(await findRow("Datadog")).queryByRole("switch", {
         name: "Attach images in text pasted from Linear",
       })).toBeNull();
@@ -1784,54 +1799,74 @@ describe("PluginsSettings", () => {
       expect(
         await screen.findByText("Text pasted from Linear is left as it is."),
       ).toBeInTheDocument();
-      expect(toggle).not.toBeChecked();
+      await waitFor(() => {
+        expect(within(row).getByRole("switch", {
+          name: "Attach images in text pasted from Linear",
+        })).not.toBeChecked();
+      });
     });
 
-    it("says older Linear links come through an offered Linear connection", async () => {
-      const linear = managed({
-        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
-        linearPasteImages: true,
-      });
-      const api = managedApi([linear]);
-      api.listMcpConnections = vi.fn(async () => ({
-        connections: [linear],
-        linearPasteImages: true,
-      }));
+    it("says older Linear links download through an offered Linear connection", async () => {
+      const api = managedApi([linearConnection()]);
       api.setLinearPasteImages = vi.fn(async () => undefined);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
       expect(
-        await screen.findByText(/downloaded through your Linear connection/),
+        within(await findLinearRow()).getByText(/download through this connection/),
       ).toBeInTheDocument();
-      expect(screen.getAllByRole("switch", {
+    });
+
+    it("does not promise older Linear links through a connection no thread is offered", async () => {
+      const api = managedApi([linearConnection({ enabled: false })]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+      const row = await findLinearRow();
+      expect(within(row).getByText(/Offer this connection to threads/)).toBeInTheDocument();
+      expect(within(row).queryByText(/download through this connection/)).toBeNull();
+    });
+
+    it("keeps the Linear setting on a signed-out Linear row, which says to sign in", async () => {
+      // The row withholds Offer and the rest of its policy until it is
+      // signed in, but a fresh paste still attaches images, so the switch
+      // that turns that off stays.
+      const api = managedApi([
+        linearConnection({ configured: false, state: "disconnected", enabled: false }),
+      ]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+      const row = await findLinearRow();
+      expect(within(row).getByRole("switch", {
         name: "Attach images in text pasted from Linear",
-      })).toHaveLength(1);
+      })).toBeChecked();
+      expect(within(row).queryByRole("switch", { name: "Offer Linear to threads" })).toBeNull();
+      expect(within(row).getByText(/Sign in to Linear to attach older ones/)).toBeInTheDocument();
     });
 
-    it("does not promise older Linear links through a signed-out connection", async () => {
-      const linear = managed({
-        id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
-        linearPasteImages: true, configured: false, state: "disconnected",
-      });
-      const api = managedApi([linear]);
+    it("says to turn on the gateway, not to offer the connection, when the gateway is off", async () => {
+      const api = managedApi([linearConnection()]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      const snapshot = createSnapshot();
+      snapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as never;
+      render(<PluginsSettings desktopApi={api} snapshot={snapshot} />);
+
+      const row = await findLinearRow();
+      expect(within(row).getByText(/Turn on the managed MCP gateway/)).toBeInTheDocument();
+      expect(within(row).queryByText(/Offer this connection to threads/)).toBeNull();
+    });
+
+    it("offers no Linear setting without a Linear connection that reports it", async () => {
+      // A peer's list, or an older owner's, leaves the field off the row.
+      const api = managedApi([managed(), linearConnection({ linearPasteImages: undefined })]);
       api.listMcpConnections = vi.fn(async () => ({
-        connections: [linear],
+        connections: [managed(), linearConnection({ linearPasteImages: undefined })],
         linearPasteImages: true,
       }));
       api.setLinearPasteImages = vi.fn(async () => undefined);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
 
-      expect(
-        await screen.findByText(/attached while their links are fresh/),
-      ).toBeInTheDocument();
-    });
-
-    it("does not offer the Linear setting when the list omits it, as a peer's does", async () => {
-      const api = managedApi([managed()]);
-      api.setLinearPasteImages = vi.fn(async () => undefined);
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-
-      await findRow("Datadog");
+      await findLinearRow();
       expect(screen.queryByRole("switch", {
         name: "Attach images in text pasted from Linear",
       })).toBeNull();

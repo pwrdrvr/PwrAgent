@@ -2,7 +2,7 @@
  * Last GitHub Enterprise hosts discovered from `gh auth status --json hosts`
  * during this Settings session.
  *
- * Settings → Plugins reads this cache to annotate its GitHub Enterprise
+ * Settings → Plugins & MCPs reads this cache to annotate its GitHub Enterprise
  * suggestion row without spawning `gh` just to render the list.
  */
 

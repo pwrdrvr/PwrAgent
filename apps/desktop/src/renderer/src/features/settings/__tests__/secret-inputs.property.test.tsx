@@ -384,7 +384,7 @@ describe("a removal question", () => {
   });
 });
 
-/** Settings → Plugins with one local IPC connection, owned by this window. */
+/** Settings → Plugins & MCPs with one local IPC connection, owned by this window. */
 function ipcConnectionApi(stored: boolean): DesktopApi {
   const connection: McpConnectionStatus = {
     id: "native-app",
@@ -409,7 +409,7 @@ function ipcConnectionApi(stored: boolean): DesktopApi {
   } as unknown as DesktopApi;
 }
 
-/** The parts of the snapshot Settings → Plugins reads, gateway on. */
+/** The parts of the snapshot Settings → Plugins & MCPs reads, gateway on. */
 function pluginsSnapshot(): DesktopSettingsSnapshot {
   return {
     general: { mcpGatewayEnabled: { value: true, source: "default" } },

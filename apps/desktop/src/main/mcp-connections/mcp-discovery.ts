@@ -110,7 +110,7 @@ export class McpDiscovery {
       const detail = diagnostic.kind === "deadline" ? "discovery deadline expired"
         : diagnostic.kind === "cancelled" ? "request cancelled"
         : diagnostic.kind === "sdk_timeout" ? "upstream MCP request timed out"
-        : diagnostic.kind === "authorization" ? "reauthorization required in Settings → Plugins"
+        : diagnostic.kind === "authorization" ? "reauthorization required in Settings → Plugins & MCPs"
         : diagnostic.status ? `upstream HTTP ${diagnostic.status}`
         : diagnostic.networkCode ? `upstream connection failed (${diagnostic.networkCode})` : "upstream request failed";
       const McpDiscoveryError = await discoveryErrorClass.load();

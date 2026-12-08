@@ -397,11 +397,11 @@ export function boatSandboxStartAvailability(
   if (connection.state === "reauthorization_required") {
     return {
       canStart: false, reason: "key_needs_sign_in",
-      detail: connection.detail ?? "The operator signs in to Boat again in Settings → Plugins.",
+      detail: connection.detail ?? "The operator signs in to Boat again in Settings → Plugins & MCPs.",
     };
   }
   if (!connection.configured || connection.state === "disconnected") {
-    return { canStart: false, reason: "not_connected", detail: "Boat is not connected. The operator connects it in Settings → Plugins." };
+    return { canStart: false, reason: "not_connected", detail: "Boat is not connected. The operator connects it in Settings → Plugins & MCPs." };
   }
   if (account?.canStart === false) {
     return { canStart: false, reason: account.startBlock ?? "other", ...counts, detail: describeBoatStartBlock(account) };
@@ -876,7 +876,7 @@ export function buildMcpProjectToolApprovalOffer(input: {
   return {
     label: `Allow all ${input.serverLabel} tools in ${input.projectLabel}`,
     description: `Every thread in ${input.projectLabel} can call any ${input.serverLabel} tool without asking. `
-      + "Change it in Settings → Plugins.",
+      + "Change it in Settings → Plugins & MCPs.",
   };
 }
 

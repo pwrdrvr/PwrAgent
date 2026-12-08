@@ -870,8 +870,8 @@ function buildCopyCreateRequestForEntry(
     if (githubHost) {
       throw new Error(
         githubHost === GITHUB_MCP_PUBLIC_HOST
-          ? "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins instead."
-          : `GitHub's hosted MCP server for ${githubHost} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins instead.`,
+          ? "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins & MCPs instead."
+          : `GitHub's hosted MCP server for ${githubHost} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.`,
       );
     }
     if (!isSupportedPwrAgentRemoteUrl(match.draft.serverUrl, platform)) {
@@ -922,8 +922,8 @@ function buildCopyCreateRequestForEntry(
   if (githubStdio) {
     throw new Error(
       githubStdio.host === GITHUB_MCP_PUBLIC_HOST
-        ? "GitHub's MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins instead."
-        : `GitHub's MCP server for ${githubStdio.host} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins instead.`,
+        ? "GitHub's MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins & MCPs instead."
+        : `GitHub's MCP server for ${githubStdio.host} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.`,
     );
   }
 

@@ -50,6 +50,7 @@ test("desktop reconciles portable receipts and returns a new committed receipt t
     await expect(app.window.getByText("The replay harness is live.")).toBeVisible();
     await app.window.getByRole("button", { name: "Open settings" }).click();
     await app.window.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Federation", exact: true }).click();
+    await app.window.getByText("Full invites", { exact: true }).click();
     await app.window.getByLabel("Import invite").fill(gateway.invite);
     await app.window.getByRole("button", { name: "Import invite" }).click();
     await gateway.waitForConnection();

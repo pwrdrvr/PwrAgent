@@ -46,6 +46,8 @@ import {
   readFederationThreadDependencyProvenance,
 } from "../app-server/thread-dependencies-federation";
 import { pushResumableBlob, type ResumableBlobTransport } from "@pwragent/federation/federation-blob-sender";
+import type { CloudflareOriginProbes } from "@pwragent/federation/cloudflare-origin-probes";
+import type { FederationPairingSessions } from "@pwragent/federation/federation-pairing";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
 import type { ThreadTodoFeedDelta, ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, FEDERATION_OPERATOR_QUESTION_METHODS,
@@ -2008,6 +2010,7 @@ export class DesktopFederationRuntime {
   private blobLifetime = new AbortController();
   private lastConnectionError?: string;
   private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
+  private pairingSessions?: FederationPairingSessions;
   private cloudflareSignInRequiredEndpoint?: string;
   private cloudflareSignInPending = false;
   private cloudflareSignInExpiring?: { endpoint: string; expiresAt: number };
@@ -2532,6 +2535,22 @@ export class DesktopFederationRuntime {
           ? `The gateway listens on ${bound}, which the Cloudflare tunnel cannot reach. Listen on 127.0.0.1 or 0.0.0.0.`
           : "Enable the gateway on the selected port, listening on 127.0.0.1 or 0.0.0.0, before Cloudflare setup or validation.");
     }
+    return this.server.securityProbes;
+  }
+
+  /**
+   * Attaches the in-memory short-code pairing coordinator so the active
+   * gateway HTTP listener serves `/pwragent-pair` and `/pwragent-federation/pair`
+   * and notifies pairing completion when Noise IK enrollment finishes.
+   */
+  setPairingSessions(sessions: FederationPairingSessions | undefined): void {
+    this.pairingSessions = sessions;
+    this.server?.setPairingSessions(sessions);
+  }
+
+  /** Returns the active gateway listener's probe registry regardless of bind host. */
+  gatewaySecurityProbes(): CloudflareOriginProbes | undefined {
+    if (this.stopping || !this.server) return undefined;
     return this.server.securityProbes;
   }
 
@@ -5250,6 +5269,7 @@ export class DesktopFederationRuntime {
         cloudflareEnabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
         store: this.store(),
         noiseStatic,
+        pairingSessions: this.pairingSessions,
         onConnection: (connection) => this.registerGatewayConnection(connection),
         onDisconnect: (connection) => this.unregisterGatewayConnection(connection),
         onPeerReplaced: (info) => {

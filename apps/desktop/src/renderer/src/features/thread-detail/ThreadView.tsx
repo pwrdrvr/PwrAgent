@@ -967,12 +967,12 @@ export type ThreadViewProps = {
   /** Forwarded to ThreadHeader -> MessagingStatusBar - opens Messaging settings. */
   onOpenMessagingSettings?: () => void;
   /**
-   * Opens Settings -> Plugins. The MCP access panel needs this: a connection
+   * Opens Settings -> Plugins & MCPs. The MCP access panel needs this: a connection
    * that needs authorization, or that an operator turned off for every
    * thread, cannot be repaired from the panel itself.
    */
   onOpenMcpImport?: () => void;
-  /** Opens Settings → Plugins, at one connection's row when it is named. */
+  /** Opens Settings → Plugins & MCPs, at one connection's row when it is named. */
   onOpenPluginSettings?: (connectionId?: string) => void;
   /** The profile's Settings, for the Decisions tab's provider setup. */
   decisionSettings?: DecisionSetupSettings;

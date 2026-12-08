@@ -3,7 +3,7 @@ import { useState } from "react";
 /**
  * The expandable "Tools · 28 — a, b, c … Show 20 more" line.
  *
- * Lifted out of `McpInventoryPanel` so the Settings → Plugins → MCPs pane can
+ * Lifted out of `McpInventoryPanel` so the Settings → Plugins & MCPs pane can
  * render the same payload the same way. Both surfaces receive the identical
  * `CodexMcpServerSummary.tools` array; the Settings pane used to reduce it to
  * a count and drop the names on the floor.

@@ -18408,6 +18408,7 @@ button.stack-display__thread,
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel);
+  scroll-margin-top: 20px;
 }
 
 .settings-panel--collapsible {
@@ -23360,7 +23361,7 @@ button.stack-display__thread,
 }
 
 /*
- * Settings → Plugins, local command (stdio) servers. A label column beside
+ * Settings → Plugins & MCPs, local command (stdio) servers. A label column beside
  * each control, the way the design review lays the form out; the add form's
  * `label` rule is overridden because these fields carry a hint under the name.
  */
@@ -23598,7 +23599,7 @@ button.stack-display__thread,
 }
 
 /*
- * Settings → Plugins, GitHub. Account and server are two-way choices drawn
+ * Settings → Plugins & MCPs, GitHub. Account and server are two-way choices drawn
  * as cards, each carrying its own status line; toolsets are toggle chips.
  * Both are buttons, with the indicator box the local command form's Secret
  * toggle uses, so no native radio or checkbox is drawn.
@@ -31011,6 +31012,30 @@ button.stack-display__thread,
   text-transform: uppercase;
 }
 .tailscale-route__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.pairing-task {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.pairing-task .settings-button-row {
+  padding: 0;
+}
+.pairing-task__meta {
   margin: 0;
   color: var(--text-muted);
   font-size: 12px;

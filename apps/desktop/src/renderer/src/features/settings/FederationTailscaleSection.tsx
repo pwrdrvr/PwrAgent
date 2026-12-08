@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
+  FederationActiveConnection,
   FederationEndpointStatus,
+  FederationPeerSummary,
+  FederationRouteProbeResult,
   FederationTailscaleAction,
   FederationTailscaleDiagnosticCode,
   FederationTailscaleLinkTarget,
@@ -18,11 +21,15 @@ import {
   SettingsSection,
   useFocusSettingsSection,
 } from "./SettingsLayout";
+import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
 import {
+  attributeActiveConnections,
   classifyGatewayEndpoint,
+  clientEndpointChipView,
   directRouteView,
   formatTailscaleDiagnosticText,
   funnelRouteView,
+  routeCheckView,
   serveRouteView,
   tailscaleAppVariantLabel,
   tailscaleDeviceNotice,
@@ -54,6 +61,12 @@ export type FederationTailscaleSectionProps = {
   gatewayEndpoints: string[];
   /** Live endpoint states from federation health (client mode). */
   gatewayEndpointStatuses?: FederationEndpointStatus[];
+  /** Live active gateway connections for peer route attribution. */
+  activeConnections?: FederationActiveConnection[];
+  /** Known peers directory for attributing connection labels. */
+  peers?: FederationPeerSummary[];
+  /** Active gateway listen URL; changes trigger a fresh route check. */
+  listenUrl?: string;
   /** Saved Cloudflare endpoint URL, for tagging client routes. */
   cloudflareEndpoint?: string;
   /** Saved explicit advertised endpoints from the settings snapshot. */
@@ -106,6 +119,9 @@ export function FederationTailscaleSection(
     listenPort,
     gatewayEndpoints,
     gatewayEndpointStatuses,
+    activeConnections,
+    peers,
+    listenUrl,
     cloudflareEndpoint,
     advertisedEndpoints,
     saving,
@@ -120,14 +136,34 @@ export function FederationTailscaleSection(
     onOpenInvites,
   } = props;
   const focusSection = useFocusSettingsSection();
+  const launchGuidedSetup = useGuidedSetupLauncher();
   const openInvites = () => {
-    if (focusSection?.("invites")) {
+    if (focusSection?.("pairing") || focusSection?.("invites")) {
       onOpenInvites?.();
     }
   };
-  const canJoinWithInvite = Boolean(focusSection && desktopApi?.importFederationInvite);
+  const openHostPairing = (startAt?: "route" | "code") => {
+    if (launchGuidedSetup) {
+      launchGuidedSetup({ flow: "federation-pair-host", startAt });
+      return;
+    }
+    openInvites();
+  };
+  const openJoinPairing = () => {
+    if (launchGuidedSetup) {
+      launchGuidedSetup({ flow: "federation-pair-join" });
+      return;
+    }
+    openInvites();
+  };
+  const canJoinWithCode = Boolean(
+    launchGuidedSetup
+    || (focusSection && desktopApi?.importFederationInvite),
+  );
 
   const [status, setStatus] = useState<FederationTailscaleStatus>();
+  const [routeProbes, setRouteProbes] = useState<FederationRouteProbeResult[]>([]);
+  const [checkingRoutes, setCheckingRoutes] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<BusyKind>();
   const [confirm, setConfirm] = useState<"remove" | "public">();
@@ -257,11 +293,50 @@ export function FederationTailscaleSection(
   const isClient = mode === "client";
   const isDisabled = mode === "disabled";
 
+  const attributedConnections = useMemo(
+    () => attributeActiveConnections({ activeConnections, peers }),
+    [activeConnections, peers],
+  );
+  const directProbes = useMemo(
+    () =>
+      routeProbes.filter(
+        (probe) =>
+          probe.kind === "direct-dns"
+          || probe.kind === "direct-ipv4"
+          || probe.kind === "direct-lan",
+      ),
+    [routeProbes],
+  );
+  const serveProbes = useMemo(
+    () => routeProbes.filter((probe) => probe.kind === "serve"),
+    [routeProbes],
+  );
+
+  const runRouteChecks = useCallback(
+    async (options?: { force?: boolean }) => {
+      if (!isGateway || !desktopApi?.checkFederationRoutes) return;
+      setCheckingRoutes(true);
+      try {
+        const res = await desktopApi.checkFederationRoutes({
+          force: options?.force === true,
+        });
+        setRouteProbes(res.results);
+      } catch {
+        // Leave prior route check state intact on transient IPC error.
+      } finally {
+        setCheckingRoutes(false);
+      }
+    },
+    [desktopApi, isGateway],
+  );
+
   const summary = tailscaleSectionChip({
     status,
     mode,
     listenHost,
     loading: loading || busy === "check",
+    routeProbes,
+    attributedConnections,
   });
   const notice = tailscaleDeviceNotice(status, mode);
   const deviceSummary = tailscaleDeviceSummary(
@@ -278,8 +353,37 @@ export function FederationTailscaleSection(
   const funnel = funnelRouteView({ status });
   const isFunnelExpanded = funnel.lockedOpen || funnelOpen;
   const serveConfigured = serve.active && !serve.stalePort;
-  const canInvite = focusSection && desktopApi?.generateFederationInvite
-    && (direct.active || serveConfigured);
+  const hasConfiguredRoute = direct.active || serveConfigured;
+
+  const directCheck = direct.active
+    ? routeCheckView({
+        routeKind: "direct",
+        listenPort,
+        checking: checkingRoutes,
+        probes: directProbes,
+        attributedConnections,
+      })
+    : undefined;
+  const serveCheck = serve.active
+    ? routeCheckView({
+        routeKind: "serve",
+        listenPort,
+        stalePort: serve.stalePort,
+        checking: checkingRoutes,
+        probes: serveProbes,
+        attributedConnections,
+      })
+    : undefined;
+
+  // Trigger a route check on mount (when a gateway route is configured) and
+  // whenever the active listener URL changes. Never on a timer.
+  useEffect(() => {
+    if (!isGateway || !hasConfiguredRoute) {
+      setRouteProbes([]);
+      return;
+    }
+    void runRouteChecks({ force: false });
+  }, [isGateway, hasConfiguredRoute, listenUrl, runRouteChecks]);
 
   // Drop stale inline confirmations if external status changes revoke the action.
   useEffect(() => {
@@ -310,6 +414,7 @@ export function FederationTailscaleSection(
       onListenerWritten?.();
       await onSettingsChanged();
       await loadStatus();
+      void runRouteChecks({ force: true });
       setDirectMessage(
         status?.platform === "darwin"
           ? "Listen host saved as 0.0.0.0. If macOS asks whether PwrAgent may accept incoming connections, choose Allow."
@@ -429,6 +534,7 @@ export function FederationTailscaleSection(
       if (response.advertisedEndpointsPreview === undefined) {
         await loadStatus();
       }
+      void runRouteChecks({ force: true });
       if (action === "remove") {
         window.setTimeout(() => setupServeBtnRef.current?.focus(), 0);
       } else if (action === "funnel-on") {
@@ -533,7 +639,7 @@ export function FederationTailscaleSection(
   const renderThisComputerField = () => (
     <SettingsField
       label="This computer"
-      sub="What Tailscale reports here. Nothing about other devices is read."
+      sub="What Tailscale reports here."
       control={
         <div className="tailscale-device">
           <span className="tailscale-device__line">
@@ -693,10 +799,6 @@ export function FederationTailscaleSection(
       ? "Choose a federation mode to connect over your tailnet."
       : "How peers on your tailnet reach this gateway.";
 
-  const activeEndpointUrl = gatewayEndpointStatuses?.find(
-    (entry) => entry.state === "active",
-  )?.url;
-
   return (
     <SettingsSection
       sectionId="tailscale"
@@ -722,24 +824,24 @@ export function FederationTailscaleSection(
             <div className="settings-field__label" />
             <div className="settings-field__control">
               <p className="tailscale-route__meta">
-                Choose Gateway in Configuration to accept connections here.
-                Use an invite to connect to another computer.
+                Federation is off. Show a code to let another computer connect,
+                or enter one to connect to it.
               </p>
               <div className="settings-button-row">
                 <button
-                  className="button button--secondary"
+                  className="button button--primary"
                   type="button"
-                  onClick={focusModeField}
+                  onClick={() => openHostPairing()}
                 >
-                  Set up this computer
+                  Show a pairing code
                 </button>
-                {canJoinWithInvite ? (
+                {canJoinWithCode ? (
                   <button
                     className="button button--secondary"
                     type="button"
-                    onClick={openInvites}
+                    onClick={openJoinPairing}
                   >
-                    Join with an invite
+                    Enter a pairing code
                   </button>
                 ) : null}
               </div>
@@ -766,7 +868,10 @@ export function FederationTailscaleSection(
                             url,
                             cloudflareEndpoint,
                           );
-                          const isActive = activeEndpointUrl === url;
+                          const endpointStatus = gatewayEndpointStatuses?.find(
+                            (entry) => entry.url === url,
+                          );
+                          const endpointChip = clientEndpointChipView(endpointStatus);
                           const needsTailscale =
                             kind === "Tailnet"
                             && status !== undefined
@@ -779,14 +884,19 @@ export function FederationTailscaleSection(
                             <li key={url}>
                               <code>{url}</code>
                               <span className="settings-source">{kind}</span>
-                              {isActive ? (
-                                <span className={chipClassForTone("ok")}>
-                                  In use
+                              {endpointChip ? (
+                                <span className={chipClassForTone(endpointChip.tone)}>
+                                  {endpointChip.label}
                                 </span>
                               ) : null}
                               {needsTailscale ? (
                                 <span className={chipClassForTone("warn")}>
                                   Needs Tailscale
+                                </span>
+                              ) : null}
+                              {endpointChip?.errorMeta ? (
+                                <span className="tailscale-route__meta">
+                                  {endpointChip.errorMeta}
                                 </span>
                               ) : null}
                             </li>
@@ -799,19 +909,18 @@ export function FederationTailscaleSection(
                         gateway’s Tailscale section.
                       </p>
                     </>
-                  ) : canJoinWithInvite ? (
+                  ) : canJoinWithCode ? (
                     <>
                       <p className="tailscale-route__meta">
-                        Import an invite from the computer you want to reach.
-                        It includes the gateway addresses.
+                        Enter the code shown on the computer you want to reach.
                       </p>
                       <div className="settings-button-row">
                         <button
                           className="button button--primary"
                           type="button"
-                          onClick={openInvites}
+                          onClick={openJoinPairing}
                         >
-                          Join with an invite
+                          Enter a pairing code
                         </button>
                       </div>
                     </>
@@ -864,6 +973,37 @@ export function FederationTailscaleSection(
           <div className="settings-fields">
             {renderThisComputerField()}
 
+            {hasConfiguredRoute ? (
+              <SettingsField
+                label="Pair a computer"
+                sub="Show a code to type on the other computer."
+                control={
+                  <div className="pairing-task">
+                    <div className="settings-button-row">
+                      <button
+                        className="button button--primary"
+                        type="button"
+                        onClick={() => openHostPairing("code")}
+                      >
+                        Show a pairing code
+                      </button>
+                    </div>
+                    <p className="pairing-task__meta">
+                      {attributedConnections.filter((c) => c.route !== "cloudflare").length > 0
+                        ? (() => {
+                            const visible = attributedConnections.filter(
+                              (c) => c.route !== "cloudflare",
+                            );
+                            const noun = visible.length === 1 ? "computer" : "computers";
+                            return `${visible.length} ${noun} connected: ${visible.map((c) => c.label).join(", ")}`;
+                          })()
+                        : "No computers connected yet."}
+                    </p>
+                  </div>
+                }
+              />
+            ) : null}
+
             <SettingsField
               label="Direct over tailnet"
               source={serveConfigured ? "Optional" : "Recommended"}
@@ -876,11 +1016,33 @@ export function FederationTailscaleSection(
               control={
                 <div className="tailscale-route">
                   <div className="tailscale-route__state">
-                    <span className={chipClassForTone(direct.chipTone)}>
-                      {direct.chipLabel}
+                    <span
+                      className={chipClassForTone(
+                        directCheck?.chipTone ?? direct.chipTone,
+                      )}
+                    >
+                      {directCheck?.chipLabel ?? direct.chipLabel}
                     </span>
                     <span>{direct.stateText}</span>
                   </div>
+                  {directCheck?.verifyText ? (
+                    <p className="tailscale-route__verify">
+                      {directCheck.verifyText}
+                      {directCheck.showCheckAgain ? (
+                        <>
+                          {" "}
+                          <button
+                            className="tailscale-link"
+                            type="button"
+                            disabled={checkingRoutes}
+                            onClick={() => void runRouteChecks({ force: true })}
+                          >
+                            {checkingRoutes ? "Checking…" : "Check again"}
+                          </button>
+                        </>
+                      ) : null}
+                    </p>
+                  ) : null}
                   {direct.urls.length > 0 ? (
                     <ul className="tailscale-route__urls">
                       {direct.urls.map((row) => {
@@ -968,11 +1130,33 @@ export function FederationTailscaleSection(
               control={
                 <div className="tailscale-route">
                   <div className="tailscale-route__state">
-                    <span className={chipClassForTone(serve.chipTone)}>
-                      {serve.chipLabel}
+                    <span
+                      className={chipClassForTone(
+                        serveCheck?.chipTone ?? serve.chipTone,
+                      )}
+                    >
+                      {serveCheck?.chipLabel ?? serve.chipLabel}
                     </span>
                     <span>{serve.stateText}</span>
                   </div>
+                  {serveCheck?.verifyText ? (
+                    <p className="tailscale-route__verify">
+                      {serveCheck.verifyText}
+                      {serveCheck.showCheckAgain ? (
+                        <>
+                          {" "}
+                          <button
+                            className="tailscale-link"
+                            type="button"
+                            disabled={checkingRoutes}
+                            onClick={() => void runRouteChecks({ force: true })}
+                          >
+                            {checkingRoutes ? "Checking…" : "Check again"}
+                          </button>
+                        </>
+                      ) : null}
+                    </p>
+                  ) : null}
 
                   {serve.checks ? (
                     <>
@@ -1154,23 +1338,6 @@ export function FederationTailscaleSection(
                 </div>
               }
             />
-            {canInvite ? (
-              <SettingsField
-                label="Pair another computer"
-                sub="Create an invite to import on the other computer."
-                control={
-                  <div className="settings-button-row">
-                    <button
-                      className="button button--primary"
-                      type="button"
-                      onClick={openInvites}
-                    >
-                      Invite another computer
-                    </button>
-                  </div>
-                }
-              />
-            ) : null}
           </div>
 
           <button
