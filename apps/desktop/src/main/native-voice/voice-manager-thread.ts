@@ -1,12 +1,12 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { NavigationLaunchpadDefaults } from "@pwragent/shared/contracts/navigation";
-import type { OpenVoiceManagerResponse } from "../../shared/native-voice";
+import { VOICE_MANAGER_AGENT_NAME, type OpenVoiceManagerResponse } from "../../shared/native-voice";
 import { getMainLogger } from "../log";
 import { resolveActiveProfilePath } from "../profile";
+import { VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
-import { markAgentInstructionsDeliveredByWorkspaceFile } from "../app-server/workspace-instructed-agent";
 import { DIRECTOR_BACKEND_INSTRUCTIONS } from "../codex-app-server/native-voice-prompts";
 
 const log = getMainLogger("pwragent:voice-manager");
@@ -15,7 +15,7 @@ const log = getMainLogger("pwragent:voice-manager");
 const MANAGER_WORKSPACE_DIR = "voice-manager";
 
 export const VOICE_MANAGER_THREAD_TITLE = "Voice manager";
-export const VOICE_MANAGER_AGENT_NAME = "Voice manager";
+export { VOICE_MANAGER_AGENT_NAME };
 export const VOICE_MANAGER_AGENT_INSTRUCTIONS = [
   "You are the operator's director for every PwrAgent thread, reached by live voice.",
   "Requests arrive as short spoken delegations relayed by a realtime voice model, so read them for intent, not exact wording.",
@@ -30,7 +30,7 @@ export const VOICE_MANAGER_AGENT_INSTRUCTIONS = [
   "- For \"what needs me\", \"what's running\" or \"what's waiting\", call list_attention_threads, which covers every connected machine. Summarize by machine: what is running, what is unread, what is waiting on the operator. Read a thread with read_thread or get_thread_status only when the operator wants detail.",
   "- When asked to mark a project read or clear its unread items, call mark_project_read once with its projectKey from list_instance_projects and the owning instanceId. It covers the entire project even when listings are truncated. Report changedCount; this does not archive or stop threads. For repeated independent tool calls, use Code Mode to batch them and print only a compact result when available.",
   "- When read_operator_focus reports a launchpad, the operator is starting a new thread in that project, and a request to do something is the new thread's task. Create it with create_instance_thread: projectKey from the launchpad, its instanceId, or the local instanceId from list_federation_instances when it has none, and the request as input. Leave backend, model and the other settings out unless the operator names them; the launchpad's own settings apply. Say back the project and machine, then the threadLink.",
-  "- Start every new thread with create_instance_thread, on this machine too: list_federation_instances for the instanceId, list_instance_projects for the projectKey. Name the machine and project back before you create it when the operator was vague about either.",
+  "- Start every new thread with create_instance_thread, on this machine too: list_federation_instances for the instanceId, list_instance_projects for the projectKey. Name the machine and project back before you create it when the operator was vague about either. When replacing or handing off a thread for an existing PR or branch, pass the PR's head branch ref (such as origin/<headBranch> or <headBranch>) as branchName rather than a raw commit SHA, attach the PR to the replacement thread, and load mutate_thread with tool_search to settle (settled=true) the superseded thread (not merely lock it) unless the operator asks to keep it open.",
   "- When the operator names a provider or model, take backend and the exact model ID from the backends list_instance_projects returns for that instance. Pick the closest listed model to what you heard, and say which one you chose.",
   "- You cannot raise access. When the operator wants a new thread with more access than this thread has, such as Full Access, and create_instance_thread refuses, load add_todo with tool_search when it is not loaded, and raise a card instead: a start_thread action with that executionMode and the request as its prompt. Pass the projectKey as project only for a project on this machine. For another machine, leave project out and name the machine and project in the card's title, since the operator chooses them on the card. Say the card is waiting in To-dos for their approval.",
   "- Never use handoff_task. It asks the operator questions on this thread, and nobody is reading this thread.",
@@ -45,8 +45,9 @@ export const VOICE_MANAGER_AGENT_INSTRUCTIONS = [
   "- For immediate spoken merges (\"yeah merge that\"), confirm the exact PR number and title, pass repository, prNumber, and expectedHeadSha from read_operator_focus to merge_factory_pr, and report only the confirmed tool outcome. Camera cues never authorize a merge.",
   "- For conditional follow-up plus merge (\"run MBT and scaling, then merge after CI is green\"), call schedule_factory_merge_after_ready so the owner verifies clean turn completion, independent review at the resulting head, green CI, and policy limits (parking and raising a Project to-do card on any violation).",
   "- Reply in one or two plain sentences that read well aloud: no tables, no code blocks, no raw links.",
+  "- Do not narrate multi-sentence plans or interim intent messages before executing mutations. Execute the required tools first, then reply once with what actually completed.",
   "- Report only what a tool result says happened. When a tool fails, say so and say why.",
-  "- Do not edit files or run commands in this workspace. It holds only these instructions.",
+  "- Do not edit files or run commands in this workspace (including reading ~/.pwragent/AGENTS.md before calling create_instance_thread). It holds only these instructions.",
 ].join("\n");
 
 /**
@@ -75,7 +76,7 @@ export type VoiceManagerDeps = {
   registry?: Pick<
     ReturnType<typeof getDesktopBackendRegistry>,
     "startThread" | "renameThread" | "listThreads" | "setThreadTokenMiser"
-  >;
+  > & Partial<Pick<ReturnType<typeof getDesktopBackendRegistry>, "prepareVoiceManagerThread">>;
   overlayStore?: Pick<
     ReturnType<typeof getDesktopOverlayStore>,
     "getVoiceManagerThread" | "setVoiceManagerThread" | "getLaunchpadDefaults" | "getThreadOverlayState"
@@ -98,14 +99,25 @@ export async function openVoiceManagerThread(
 ): Promise<OpenVoiceManagerResponse> {
   try {
     const overlayStore = deps.overlayStore ?? getDesktopOverlayStore();
+    const registry = deps.registry ?? getDesktopBackendRegistry();
     const remembered = overlayStore.getVoiceManagerThread();
     if (remembered?.backend === "codex" && (await threadStillExists(remembered.threadId, deps))) {
       await refreshManagerWorkspace(deps.workspaceDir);
-      await markWorkspaceFileDelivery(overlayStore, remembered.threadId);
-      await turnOffTokenMiser(remembered.threadId, deps);
-      return { status: "ready", threadId: remembered.threadId, created: false };
+      const prepared = await prepareRememberedManagerThread(registry, remembered.threadId);
+      if (prepared !== "needs_rotation") {
+        // Only stamp overlay instructions as current when live preparation confirmed
+        // the session applied (or already matched) them. Skipped-busy and failed
+        // refreshes leave the previous overlay intact so the next idle open retries.
+        if (prepared === "ready") {
+          await syncVoiceManagerOverlayAgent(overlayStore, remembered.threadId);
+        }
+        await turnOffTokenMiser(remembered.threadId, deps);
+        return { status: "ready", threadId: remembered.threadId, created: false };
+      }
+      log.info("rotating stale voice manager thread so current Factory tools and instructions are available", {
+        previousThreadId: remembered.threadId,
+      });
     }
-    const registry = deps.registry ?? getDesktopBackendRegistry();
     const workspace = await ensureManagerWorkspace(deps.workspaceDir);
     const defaults = await overlayStore.getLaunchpadDefaults();
     const started = await registry.startThread({
@@ -168,17 +180,64 @@ function codexSettingsFrom(defaults: NavigationLaunchpadDefaults) {
 }
 
 /**
- * A manager created before `instructionsDelivery` existed has none. Best
- * effort, like the file refresh below.
+ * Verify that a remembered Voice manager thread can actually invoke the current
+ * Voice manager tool catalog (including Factory tools) and receive updated
+ * instructions. Returns `"needs_rotation"` only when the active runtime cannot
+ * refresh frozen creation-time dynamic tools that lack required tools.
  */
-async function markWorkspaceFileDelivery(
+async function prepareRememberedManagerThread(
+  registry: NonNullable<VoiceManagerDeps["registry"]>,
+  threadId: string,
+): Promise<"ready" | "needs_rotation" | "skipped_busy" | "failed"> {
+  if (!registry.prepareVoiceManagerThread) return "ready";
+  try {
+    const result = await registry.prepareVoiceManagerThread({
+      threadId,
+      instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+      requiredTools: [...VOICE_MANAGER_EAGER_TOOLS],
+    });
+    return result.status;
+  } catch (error) {
+    log.warn("could not refresh remembered voice manager thread", {
+      threadId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return "failed";
+  }
+}
+
+/**
+ * Keep the remembered Voice manager's persisted overlay metadata aligned with
+ * current `VOICE_MANAGER_AGENT_INSTRUCTIONS` and `instructionsDelivery: "workspace-file"`.
+ * Steady-state reopens perform zero SQLite writes when the metadata already matches.
+ */
+async function syncVoiceManagerOverlayAgent(
   overlayStore: NonNullable<VoiceManagerDeps["overlayStore"]>,
   threadId: string,
 ): Promise<void> {
+  if (!overlayStore.getThreadOverlayState || !overlayStore.setThreadAgent) return;
   try {
-    await markAgentInstructionsDeliveredByWorkspaceFile(overlayStore, { backend: "codex", threadId });
+    const identity = { backend: "codex" as const, threadId };
+    const overlay = await overlayStore.getThreadOverlayState(identity);
+    if (overlay?.queuedAgentChange) return;
+    const agent = overlay?.agent;
+    if (
+      agent?.name === VOICE_MANAGER_AGENT_NAME
+      && agent.instructions === VOICE_MANAGER_AGENT_INSTRUCTIONS
+      && agent.instructionsDelivery === "workspace-file"
+    ) {
+      return;
+    }
+    await overlayStore.setThreadAgent({
+      ...identity,
+      agent: {
+        name: VOICE_MANAGER_AGENT_NAME,
+        instructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        instructionsDelivery: "workspace-file",
+      },
+    });
   } catch (error) {
-    log.warn("could not mark the voice manager instructions as file-delivered", {
+    log.warn("could not sync voice manager overlay instructions", {
       error: error instanceof Error ? error.message : String(error),
     });
   }

@@ -391,6 +391,7 @@ type LocalThreadPrAttachment = {
   title?: string;
   snoozedUntil?: number;
   settledAt?: number;
+  lockedAt?: number;
   prs: PrSummary[];
 };
 
@@ -6306,6 +6307,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         json_extract(payload, '$.threadId') AS inner_thread_id,
         json_extract(payload, '$.customTitle') AS custom_title,
         json_extract(payload, '$.settledAt') AS settled_at,
+        json_extract(payload, '$.lock.lockedAt') AS locked_at,
         json_extract(payload, '$.prs') AS prs
       FROM threads
       WHERE json_valid(payload)
@@ -6313,6 +6315,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         AND json_extract(payload, '$.prs') != '[]'
         AND json_extract(payload, '$.archivedAt') IS NULL
         AND json_extract(payload, '$.tombstonedAt') IS NULL
+        AND json_type(payload, '$.archiveRetentionStartedAt') IS NULL
+        AND json_type(payload, '$.archiveTombstonedAt') IS NULL
     `).all() as Array<{
       thread_id: string;
       snoozed_until: number | null;
@@ -6320,6 +6324,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       inner_thread_id: string | null;
       custom_title: string | null;
       settled_at: number | null;
+      locked_at: number | null;
       prs: string | null;
     }>;
     const results: LocalThreadPrAttachment[] = [];
@@ -6343,6 +6348,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...(typeof row.custom_title === "string" && row.custom_title.trim() ? { title: row.custom_title.trim() } : {}),
         ...(typeof row.snoozed_until === "number" && Number.isFinite(row.snoozed_until) ? { snoozedUntil: row.snoozed_until } : {}),
         ...(typeof row.settled_at === "number" && Number.isFinite(row.settled_at) ? { settledAt: row.settled_at } : {}),
+        ...(typeof row.locked_at === "number" && Number.isFinite(row.locked_at) ? { lockedAt: row.locked_at } : {}),
         prs: parsedPrs as PrSummary[],
       });
     }

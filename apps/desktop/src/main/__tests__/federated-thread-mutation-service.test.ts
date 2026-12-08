@@ -318,6 +318,60 @@ describe("federated thread mutation service", () => {
       });
     });
 
+    it("pre-flight validates federated settled capability and active turn on dryRun and avoids partial lock on refusal", async () => {
+      // Missing setThreadSettledV1 must fail on dryRun without mutating.
+      const olderPeer = peerOwning("idle");
+      await expect(olderPeer.handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        settled: true,
+        dryRun: true,
+      })).rejects.toMatchObject({
+        code: "invalid_arguments",
+        message: expect.stringContaining("too old to settle"),
+      });
+
+      // Active peer thread must fail on dryRun when settled=true.
+      const busyPeer = peerOwning("active");
+      (busyPeer.backend as unknown as { setThreadSettledV1?: unknown }).setThreadSettledV1 = vi.fn(async () => ({
+        backend: "codex",
+        threadId: "remote-thread",
+        settled: true,
+      }));
+      await expect(busyPeer.handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        locked: true,
+        settled: true,
+        dryRun: true,
+      })).rejects.toMatchObject({
+        code: "invalid_arguments",
+        message: expect.stringContaining("running"),
+      });
+      expect(busyPeer.backend.setThreadLock).not.toHaveBeenCalled();
+
+      // Combined { locked: true, settled: true } refusal from peer must not apply lock.
+      const refusingPeer = peerOwning("idle");
+      const setThreadSettledV1 = vi.fn(async () => ({
+        backend: "codex",
+        threadId: "remote-thread",
+        refusal: "subthread-working",
+      }));
+      (refusingPeer.backend as unknown as { setThreadSettledV1?: unknown }).setThreadSettledV1 = setThreadSettledV1;
+      await expect(refusingPeer.handler({
+        backend: "codex",
+        threadId: "remote-thread",
+        locked: true,
+        settled: true,
+        dryRun: false,
+      })).rejects.toMatchObject({
+        code: "invalid_arguments",
+        message: expect.stringContaining("subthread-working"),
+      });
+      expect(setThreadSettledV1).toHaveBeenCalledOnce();
+      expect(refusingPeer.backend.setThreadLock).not.toHaveBeenCalled();
+    });
+
     it("pins and marks read on a peer that grants navigation alone", async () => {
       // Pin and read state are the owner's browse-level calls: asking for
       // turn control too would refuse a peer that allows exactly these.

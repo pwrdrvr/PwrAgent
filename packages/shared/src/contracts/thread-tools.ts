@@ -397,6 +397,12 @@ export type MutateThreadToolArgs = {
    */
   lockNote?: string;
   /**
+   * `true` settles the thread (moves it out of active lenses and active Factory
+   * PR thread lists, e.g. when superseded by a replacement thread). `false`
+   * unsettles it. Refused while the thread has a running turn.
+   */
+  settled?: boolean;
+  /**
    * Makes the thread a sub-thread of this thread, which must be another
    * thread on the same instance. The link only groups the two in the
    * sidebar: the child does not see the parent's transcript. A pinned
@@ -734,6 +740,7 @@ export type ThreadMutationField =
   | "unread"
   | "locked"
   | "lock_note"
+  | "settled"
   | "parent";
 
 export type ThreadMutationChangeStatus =

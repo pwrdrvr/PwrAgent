@@ -746,6 +746,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const linkedThreads = createFactoryLinkedThreadReader({
     readAttachments: () => getDesktopOverlayStore().listLocalThreadPullRequestAttachments(),
     isThreadRunning: (thread) => Boolean(registry.threadSettleBusy(thread)),
+    isThreadArchived: (thread) => registry.getThreadInfo(thread)?.archived === true,
     readThreadActivity: (thread) => registry.getCachedThreadActivity(thread),
     readPrLifecycle: (key) => terminalPrLifecycles.get(key),
   });
@@ -1791,6 +1792,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       await appServerService.markThreadSeen(request),
     setThreadParent: async (request) =>
       await appServerService.setThreadParent(request),
+    setThreadSettled: async (request) =>
+      await appServerService.setThreadSettled(request),
   });
 
 wireAppServerOwnerServices();

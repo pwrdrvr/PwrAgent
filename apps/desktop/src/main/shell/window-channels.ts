@@ -1,6 +1,9 @@
-import { recordOperatorWindowFocus } from "./native-voice/operator-focus-registry";
+import {
+  recordOperatorWindowFocus,
+  setActiveOperatorWindowResolver,
+} from "./native-voice/operator-focus-registry";
 import { flushRendererAgentEvents, forgetRendererAgentEvents } from "./renderer-agent-event-delivery";
-import type { BrowserWindow, WebContents } from "electron";
+import { BrowserWindow, type WebContents } from "electron";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 
 /**
@@ -91,7 +94,36 @@ export function registerWindowChannels(
     ...(federationTarget ? { federationTarget } : {}),
   });
   if ((kind === WINDOW_KIND_MAIN && !federationTarget) || kind === WINDOW_KIND_FACTORY) {
-    window.on("focus", () => recordOperatorWindowFocus(webContents, kind));
+    setActiveOperatorWindowResolver(() => {
+      const focused = typeof BrowserWindow?.getFocusedWindow === "function"
+        ? BrowserWindow.getFocusedWindow()
+        : null;
+      if (!focused || focused.isDestroyed()) return undefined;
+      const entry = entries.get(focused.webContents);
+      if (!entry) return undefined;
+      if (entry.kind === WINDOW_KIND_FACTORY) {
+        return { webContents: focused.webContents, kind: "factory" };
+      }
+      if (entry.kind === WINDOW_KIND_MAIN && entry.federationTarget === undefined) {
+        return { webContents: focused.webContents, kind: "main" };
+      }
+      return undefined;
+    });
+    const isWindowAliveAndFocused = (): boolean =>
+      (typeof window.isDestroyed !== "function" || !window.isDestroyed())
+      && typeof window.isFocused === "function"
+      && window.isFocused();
+    const recordFocus = () => recordOperatorWindowFocus(webContents, kind);
+    window.on("focus", recordFocus);
+    if (typeof webContents.on === "function") {
+      webContents.on("focus", recordFocus);
+    }
+    window.on("show", () => {
+      if (isWindowAliveAndFocused()) recordFocus();
+    });
+    if (isWindowAliveAndFocused()) {
+      recordFocus();
+    }
   }
   window.on("close", () => flushRendererAgentEvents(webContents));
   window.on("closed", () => {

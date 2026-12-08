@@ -602,4 +602,25 @@ describe("SqliteOverlayStore — thread PRs", () => {
       },
     });
   });
+
+  it("projects lockedAt and excludes archived/tombstoned threads in listLocalThreadPullRequestAttachments", async () => {
+    await store.addThreadPullRequestReference({ backend: "codex", threadId: "t-active", pr: prPassing });
+    await store.addThreadPullRequestReference({ backend: "codex", threadId: "t-locked", pr: prPassing });
+    await store.addThreadPullRequestReference({ backend: "codex", threadId: "t-archived", pr: prPassing });
+    await store.setThreadLock({
+      backend: "codex",
+      threadId: "t-locked",
+      lock: { lockedAt: 123_456, source: "agent_tool" },
+    });
+    await store.setThreadArchiveTombstone({
+      backend: "codex",
+      threadId: "t-archived",
+      archivedAt: 200_000,
+    });
+
+    const attachments = store.listLocalThreadPullRequestAttachments();
+    expect(attachments.map((row) => row.threadId).sort()).toEqual(["t-active", "t-locked"]);
+    const lockedRow = attachments.find((row) => row.threadId === "t-locked");
+    expect(lockedRow?.lockedAt).toBe(123_456);
+  });
 });

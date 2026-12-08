@@ -631,6 +631,8 @@ export interface LocalThreadInclusionInput {
   projectKey?: string;
   archivedAt?: number;
   settledAt?: number;
+  locked?: boolean;
+  agentRunning?: boolean;
   hasGitDirectory: boolean;
   hasOpenPr: boolean;
   gitWorkingState?: Pick<
@@ -648,8 +650,10 @@ export function isFactoryLocalThread(
 ): boolean {
   if (!input.projectKey || !trackedProjectKeys.has(input.projectKey)) return false;
   if (input.archivedAt !== undefined || input.settledAt !== undefined) return false;
+  if (input.locked === true && input.agentRunning !== true) return false;
   if (!input.hasGitDirectory) return false;
   if (input.hasOpenPr) return false;
+  if (input.agentRunning === true) return true;
   const git = input.gitWorkingState;
   if (!git) return false;
   const dirty = (git.dirtyFiles ?? 0) + (git.untrackedFiles ?? 0);
