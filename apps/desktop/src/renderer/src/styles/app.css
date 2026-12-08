@@ -11290,7 +11290,30 @@ button.stack-display__thread,
    the facts most worth reading whole. */
 .sidebar-thread-card {
   width: 312px;
-  padding-bottom: 8px;
+  padding: 0;
+}
+
+/* Scroll inside the card rather than on `.sidebar-thread-card` itself:
+   `.tooltip-hover-bridge` is a child positioned outside the card's border box,
+   so `overflow` on the outer card would clip the bridge. Subtract the 2px outer
+   border from `--viewport-tooltip-bounds-height` so the card's border box stays
+   below the macOS traffic-light gutter and above the bottom viewport margin. */
+.sidebar-thread-card__scroll {
+  box-sizing: border-box;
+  max-height: calc(var(--viewport-tooltip-bounds-height, calc(100vh - 24px)) - 2px);
+  padding: 12px 14px 8px;
+  border-radius: 7px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.sidebar-thread-card__scroll:focus {
+  outline: none;
+}
+
+.sidebar-thread-card__scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .thread-info-card__eyebrow {

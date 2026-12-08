@@ -1,7 +1,12 @@
+import { useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import "../src/renderer/src/styles/app.css";
+import {
+  SidebarThreadCardHost,
+  type SidebarThreadCardHandle,
+} from "../src/renderer/src/features/navigation/SidebarThreadCard";
 import { ThreadInfoCard, type ThreadInfo } from "../src/renderer/src/features/thread-detail/ThreadInfoCard";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadInfoFact, ThreadInfoRowFacts } from "../src/renderer/src/features/thread-detail/thread-info";
 import type { ResolvedThreadLink } from "../src/renderer/src/lib/thread-links";
 
@@ -109,27 +114,126 @@ const info: ThreadInfo = {
 const scenario = (params.get("scenario") ?? "committed") as ThreadInfoCardScenario;
 // `?pointed=base`: the row a pointed-at sidebar chip answers for.
 const pointed = (params.get("pointed") ?? undefined) as ThreadInfoFact | undefined;
+// `?hosted=1`: mount the real `SidebarThreadCardHost` beside a sidebar with a
+// macOS stoplight gutter and full settle/snooze actions to exercise viewport
+// placement, clamping, scrolling, and the hover bridge.
+const hosted = params.get("hosted") === "1";
 
-createRoot(document.getElementById("root")!).render(
-  <div style={{ padding: 24 }}>
-    <div
-      className="pr-status-card thread-info-card sidebar-thread-card"
-      data-testid="card"
-      style={{ position: "static" }}
-    >
-      <ThreadInfoCard
-        link={link}
-        label="Managing Multi-Threaded Factory Workflows"
-        info={info}
-        now={now}
-        row={threadInfoCardScenarios[scenario]}
-        onCopyBranch={() => undefined}
-        onCopyFolder={() => undefined}
-        onOpenPullRequest={() => undefined}
-        onShowTodos={() => undefined}
-        pointedFact={pointed}
-        pointedPulse="odd"
+const hostedThread: NavigationThreadSummary = {
+  id: "7f3c91d2-4b8e-7a10-9c5d-2e6f0a1b3c48",
+  title: "Managing Multi-Threaded Factory Workflows",
+  titleSource: "explicit",
+  source: "codex",
+  executionMode: "default",
+  createdAt: now - 3_600_000,
+  updatedAt: now,
+  threadStatus: "idle",
+  model: "gemini-4-neon",
+  reasoningEffort: "high",
+  linkedDirectories: [],
+  inbox: { unread: false },
+} as unknown as NavigationThreadSummary;
+
+function HostedSidebarThreadCardFixture() {
+  const hostRef = useRef<SidebarThreadCardHandle>(null);
+  const rowRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const row = rowRef.current;
+    if (!row) return;
+    hostRef.current?.focus(row, "hosted-thread");
+  }, []);
+
+  return (
+    <div className="app-shell" style={{ display: "flex", height: "100vh", width: "100vw" }}>
+      <aside className="sidebar" style={{ width: 320, flexShrink: 0, display: "flex", flexDirection: "column" }}>
+        <div
+          className="sidebar__masthead"
+          data-testid="masthead"
+          style={{ height: 44, flexShrink: 0 }}
+        />
+        <div
+          ref={rowRef}
+          className="thread-row"
+          data-testid="hosted-row"
+          style={{ marginTop: 120, padding: "8px 12px" }}
+        >
+          <button
+            className="thread-row__open"
+            type="button"
+            onFocus={() => {
+              if (rowRef.current) hostRef.current?.focus(rowRef.current, "hosted-thread");
+            }}
+          >
+            {hostedThread.title}
+          </button>
+        </div>
+      </aside>
+      <SidebarThreadCardHost
+        ref={hostRef}
+        options={{
+          snoozeClockNow: now,
+          readThread: (key) => (key === "hosted-thread" ? hostedThread : undefined),
+          rowFacts: () => threadInfoCardScenarios[scenario],
+          actionsFor: () => ({
+            open: {
+              targets: [
+                { id: "file-manager", kind: "file-manager", label: "Show in Finder" },
+                { id: "integrated-terminal", kind: "integrated-terminal", label: "Open terminal here" },
+              ],
+              run: () => undefined,
+            },
+            copyBranch: () => undefined,
+            copyFolder: () => undefined,
+            showPullRequest: () => undefined,
+            pin: { pinned: false, toggle: () => undefined },
+            archive: () => undefined,
+            settle: {
+              state: {
+                kind: "now",
+                primaryLabel: "Settle",
+                primaryAction: "settle",
+                primaryTooltip: "Mark settled",
+                primaryDisabled: false,
+                snoozeEnabled: true,
+                snoozeTooltip: "Snooze thread",
+              },
+              runPrimary: () => undefined,
+              snooze: () => undefined,
+              snoozeCustom: () => undefined,
+            },
+            openMenu: () => undefined,
+          }),
+        }}
       />
     </div>
-  </div>,
+  );
+}
+
+createRoot(document.getElementById("root")!).render(
+  hosted ? (
+    <HostedSidebarThreadCardFixture />
+  ) : (
+    <div style={{ padding: 24 }}>
+      <div
+        className="pr-status-card thread-info-card sidebar-thread-card"
+        data-testid="card"
+        style={{ position: "static", pointerEvents: "auto" }}
+      >
+        <ThreadInfoCard
+          link={link}
+          label="Managing Multi-Threaded Factory Workflows"
+          info={info}
+          now={now}
+          row={threadInfoCardScenarios[scenario]}
+          onCopyBranch={() => undefined}
+          onCopyFolder={() => undefined}
+          onOpenPullRequest={() => undefined}
+          onShowTodos={() => undefined}
+          pointedFact={pointed}
+          pointedPulse="odd"
+        />
+      </div>
+    </div>
+  ),
 );

@@ -12,6 +12,7 @@ import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HOVER_TRANSITION_GRACE_MS } from "../useHoverTransitionGrace";
 import {
+  TOOLTIP_BOUNDS_HEIGHT_PROPERTY,
   TOOLTIP_HOVER_DELAY_MS,
   useViewportTooltip,
 } from "../useViewportTooltip";
@@ -1644,5 +1645,47 @@ describe("observeTooltipAnchor native geometry", () => {
   it("ignores floating-point roundoff and still detects a 1/64-pixel move", () => {
     expect(anchorRectsMatch({ ...baseline, top: 100 + 1e-13 }, baseline)).toBe(true);
     expect(anchorRectsMatch({ ...baseline, left: 200 + 1 / 64 }, baseline)).toBe(false);
+  });
+
+  it("exposes available vertical viewport bounds height below the macOS masthead gutter", () => {
+    const previousInnerHeight = window.innerHeight;
+    const previousPlatform = document.documentElement.dataset.platform;
+    const masthead = document.createElement("div");
+    masthead.className = "sidebar__masthead";
+    masthead.getBoundingClientRect = () => new DOMRect(0, 0, 320, 44);
+    document.body.append(masthead);
+    try {
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 460 });
+      document.documentElement.dataset.platform = "darwin";
+      function Fixture() {
+        const tooltip = useViewportTooltip({
+          className: "pr-status-card sidebar-thread-card",
+          placement: "beside",
+        });
+        return (
+          <>
+            <button
+              type="button"
+              onFocus={(event) => tooltip.show(event.currentTarget, "Details")}
+            >
+              Trigger
+            </button>
+            {tooltip.tooltipNode}
+          </>
+        );
+      }
+      render(<Fixture />);
+      const trigger = screen.getByRole("button", { name: "Trigger" });
+      trigger.getBoundingClientRect = () => new DOMRect(12, 160, 280, 32);
+      fireEvent.focus(trigger);
+      const shown = screen.getByRole("tooltip");
+      // 460px viewport - 12px bottom padding - 44px macOS masthead gutter = 404px
+      expect(shown.style.getPropertyValue(TOOLTIP_BOUNDS_HEIGHT_PROPERTY)).toBe("404px");
+    } finally {
+      masthead.remove();
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: previousInnerHeight });
+      if (previousPlatform === undefined) delete document.documentElement.dataset.platform;
+      else document.documentElement.dataset.platform = previousPlatform;
+    }
   });
 });
