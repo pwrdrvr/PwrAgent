@@ -119,6 +119,7 @@ import {
   MessagingRoutesSettings,
   usePlatformDefaultAgent,
 } from "./MessagingRoutesSettings";
+import { MESSAGING_SETTINGS_PLATFORMS, type MessagingSettingsFocus } from "./settings-nav";
 import {
   RESPONSE_MODE_OPTIONS,
   optionalListSourceBadge,
@@ -127,26 +128,7 @@ import {
   sourceBadge,
 } from "./settings-fields";
 
-/** The six platforms that have a focused Settings screen. */
-export type MessagingSettingsFocus =
-  | "telegram"
-  | "discord"
-  | "mattermost"
-  | "slack"
-  | "feishu"
-  | "line";
-
-/** Settings-order list of the focused-screen platforms. The nav and
- *  the hub index both derive from this, and labels come from
- *  `formatMessagingPlatformName`, so the surfaces can never drift. */
-export const MESSAGING_SETTINGS_PLATFORMS: readonly MessagingSettingsFocus[] = [
-  "telegram",
-  "discord",
-  "mattermost",
-  "slack",
-  "feishu",
-  "line",
-];
+export { MESSAGING_SETTINGS_PLATFORMS, type MessagingSettingsFocus };
 
 export function MessagingSettings(props: {
   desktopApi?: DesktopApi;

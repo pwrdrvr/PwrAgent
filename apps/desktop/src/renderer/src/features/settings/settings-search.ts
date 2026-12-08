@@ -1,4 +1,4 @@
-import type { SettingsSection } from "./SettingsScreen";
+import type { SettingsSection } from "./settings-nav";
 
 /**
  * Something that has to exist before a setting shows, named on the field
@@ -43,6 +43,17 @@ export type SettingsSearchTarget = {
   section: SettingsSection;
   sub?: string;
   reveal?: SettingsRevealTarget;
+};
+
+/**
+ * A request from outside Settings (the jump palette): reveal a setting once
+ * the route Settings was opened at renders, or search for a query. Settings
+ * acts on each `id` once, so the same result chosen twice reveals twice.
+ */
+export type SettingsOpenRequest = {
+  id: number;
+  reveal?: SettingsRevealTarget;
+  query?: string;
 };
 
 /** One thing a search can find, with everything its result row shows. */
@@ -245,6 +256,24 @@ export function scoreSettingsSearchItem(
   if (item.kind === "page") score += 8;
   else if (item.kind === "section") score += 4;
   return score;
+}
+
+/**
+ * Whether the query names the item: every token occurs in its label,
+ * keywords or path, not only in its description. The ⌘K palette lists only
+ * these. A description is long prose, so a common word ("terminal", "error")
+ * finds some setting there almost every time, and that match would take the
+ * place of the palette's search of message content.
+ */
+export function settingsSearchNamesItem(
+  item: SettingsSearchItem,
+  tokens: readonly string[],
+): boolean {
+  if (tokens.length === 0) return false;
+  const named = normalizeSettingsSearchText(
+    [item.label, ...(item.keywords ?? []), ...item.path].join(" "),
+  );
+  return tokens.every((token) => named.includes(token));
 }
 
 export type SettingsSearchResults = {

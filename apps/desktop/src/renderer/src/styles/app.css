@@ -3060,6 +3060,46 @@ textarea,
   font-weight: 600;
 }
 
+/* A Settings result's label is what the operator is reading, so it keeps its
+   whole width and its place: AI Providers › Codex › Agent dispatch fills only
+   what is left, from a zero basis, and ends in an ellipsis. The label shrinks
+   only once the path has nothing left to give. A shrink ratio between the two
+   still trimmed the label by a fraction of a pixel, enough for an ellipsis. */
+.jump-palette__row--setting .jump-palette__row-title {
+  flex: 0 1 auto;
+}
+
+.jump-palette__row-path {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jump-palette__row.is-active .jump-palette__row-path {
+  color: var(--text-secondary);
+}
+
+/* Why a Settings result is not on screen yet ("Connect Linear first"). Words,
+   not a colour, as in Settings search. */
+.jump-palette__row-reason {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* The row into Settings search reads as a way on, not one more result. */
+.jump-palette__row-title--quiet {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
 /* The sidebar row's time column, in its type. It never shrinks, so the title
    and branch give way first. Its minimum fits the widest date label ("May 28",
    41.7px in Geist at 12px), so the project chips beside it line up down the
