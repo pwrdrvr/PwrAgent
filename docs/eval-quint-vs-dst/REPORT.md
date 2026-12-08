@@ -45,8 +45,10 @@ All PoC files live in this worktree without modifying production code or workspa
 | [`docs/eval-quint-vs-dst/federation_event_stream.qnt`](federation_event_stream.qnt) | Formal Quint spec of Viewer ↔ Gateway ↔ Owner event-stream epochs, `retainedStream`, `previousNavigationCursor`, gap recovery, and gateway reconnect with 4 safety invariants. |
 | [`docs/eval-quint-vs-dst/codex_status_ingress.qnt`](codex_status_ingress.qnt) | Formal Quint spec of Codex ingress status sequencing, `statusWatermark` vs. `lifecycleStatusWatermark`, stale `thread/read`, and post-await listener fan-out (`#5064` & `#5096`). |
 | [`docs/eval-quint-vs-dst/validate-trace.mjs`](validate-trace.mjs) | Trace validator compiling real TypeScript Vitest JSON traces into a Quint `run` replay module and running `quint test --backend typescript` to detect spec-vs-code drift. |
-| [`apps/desktop/src/main/__tests__/federation-event-stream.dst-eval.test.ts`](../../apps/desktop/src/main/__tests__/federation-event-stream.dst-eval.test.ts) | Single-process DST harness driving **3 real `DesktopFederationRuntime` instances** under `fc.scheduler`, seeded virtual clock, and fault-injecting network (reorder, drop, duplicate, gateway disconnect/reconnect), plus JSON trace export. |
-| [`apps/desktop/src/main/__tests__/codex-status-ingress.dst-eval.test.ts`](../../apps/desktop/src/main/__tests__/codex-status-ingress.dst-eval.test.ts) | Single-process DST harness driving the **real `DesktopBackendRegistry`** with `fc.scheduler` wrapping RPCs, overlay reads, and `withThreadMessageContext` awaits, plus a pre-`#5096` reducer oracle verification. |
+| [`apps/desktop/src/main/__tests__/helpers/dst-kit.ts`](../../apps/desktop/src/main/__tests__/helpers/dst-kit.ts) | Shared zero-dependency DST primitives (`createSimulatedClock`, `SimulatedEnvelopeQueue`, `drainSchedulerUntil`, `dstRunCount`). |
+| [`apps/desktop/src/main/__tests__/federation-event-stream.dst.property.test.ts`](../../apps/desktop/src/main/__tests__/federation-event-stream.dst.property.test.ts) | Single-process DST harness driving **3 real `DesktopFederationRuntime` instances** under `fc.scheduler`, seeded virtual clock, and fault-injecting network (reorder, drop, duplicate, gateway disconnect/reconnect), plus JSON trace export. |
+| [`apps/desktop/src/main/__tests__/codex-status-ingress.dst.property.test.ts`](../../apps/desktop/src/main/__tests__/codex-status-ingress.dst.property.test.ts) | Single-process DST harness driving the **real `DesktopBackendRegistry`** with `fc.scheduler` wrapping RPCs, overlay reads, and `withThreadMessageContext` awaits, plus a pre-`#5096` reducer oracle verification. |
+| [`.agents/skills/dst-state-machine-audit/SKILL.md`](../../.agents/skills/dst-state-machine-audit/SKILL.md) | In-repo skill guiding proactive DST audits across PwrAgent's stateful engines (plus optional design-time Quint protocol checks). |
 
 ### Reproducing the Spike Locally
 
@@ -59,8 +61,8 @@ Quint was installed strictly in the gitignored directory `.local/quint-eval/` (`
 .local/quint-eval/node_modules/.bin/quint verify --max-steps 7 --invariant allInvariants docs/eval-quint-vs-dst/codex_status_ingress.qnt
 
 # 2. Run single-process DST harnesses & export real DesktopFederationRuntime trace
-EXPORT_QUINT_TRACE=1 pnpm test apps/desktop/src/main/__tests__/federation-event-stream.dst-eval.test.ts --maxWorkers=2
-pnpm test apps/desktop/src/main/__tests__/codex-status-ingress.dst-eval.test.ts --maxWorkers=2
+EXPORT_QUINT_TRACE=1 pnpm test apps/desktop/src/main/__tests__/federation-event-stream.dst.property.test.ts --maxWorkers=2
+pnpm test apps/desktop/src/main/__tests__/codex-status-ingress.dst.property.test.ts --maxWorkers=2
 
 # 3. Validate the real TypeScript trace against the formal Quint specification
 node docs/eval-quint-vs-dst/validate-trace.mjs .local/quint-eval/federation-trace.json
@@ -169,8 +171,8 @@ Build a tiny, shared test-only DST toolkit (zero new npm dependencies, built on 
    - `SimulatedNetwork<TEnvelope>` (in-memory multi-peer router supporting deterministic reorder, drop, duplicate, and link disconnect/reconnect — modeled on `FederationEventStreamDstHarness` from this spike).
    - `ScheduledPort` helper wrapping async service ports/stores in `fc.scheduler` with deterministic `drainUntil`.
 2. **Target the 4 High-Churn Engines Proactively (not reactively after bugs hit):**
-   - **Federation Event Stream & Directory/Peer-Label Sync:** Promote `federation-event-stream.dst-eval.test.ts` into a permanent suite covering direct + gateway relay, `previousNavigationCursor`, `directory_set` / `todo_feed` watches, and peer label replacement (`#5095`).
-   - **Harness Provider Ingress (Codex, Claude, ACP):** Generalize `codex-status-ingress.dst-eval.test.ts` across all three providers (`backend-registry.ts`, `acp-backend-adapter.ts`, `claude-backend.ts`) so *every* async boundary (`overlayStore`, `readThread`, `withThreadMessageContext`, session operations `#5146`) is under `fc.scheduler` with universal readiness/thinking/history invariants (`#5064`, `#5096`, `#5132`).
+   - **Federation Event Stream & Directory/Peer-Label Sync:** Extend `federation-event-stream.dst.property.test.ts` to cover direct + gateway relay, `previousNavigationCursor`, `directory_set` / `todo_feed` watches, and peer label replacement (`#5095`).
+   - **Harness Provider Ingress (Codex, Claude, ACP):** Generalize `codex-status-ingress.dst.property.test.ts` across all three providers (`backend-registry.ts`, `acp-backend-adapter.ts`, `claude-backend.ts`) so *every* async boundary (`overlayStore`, `readThread`, `withThreadMessageContext`, session operations `#5146`) is under `fc.scheduler` with universal readiness/thinking/history invariants (`#5064`, `#5096`, `#5132`).
    - **Turn Queue + Managed Review + Archive/Settle + Recovery:** Combine `ThreadTurnQueue`, `turn-recovery-lifecycle`, and `ManagedReviewService` in one single-process DST harness with backward/forward clock jumps and concurrent review/auto-fix/archive commands (`#5040`, `#5053`, `#5031`, `#4950`).
    - **Factory Delivery Loop & Navigation Optimistic Overlay:** Run stateful `fc.commands` + `fc.scheduler` against real `navigation-optimistic-overlay.ts` (`#5063`) and Factory delivery loop coordinators (`#5135`, `#5142`, `#5055`) with an in-memory Git/PR/Linear oracle.
 3. **Add a Nightly / Scheduled Extended-Seed DST Job:**

@@ -17,6 +17,12 @@ import { FEDERATION_BACKEND_EVENT_METHOD } from "../federation/federation-backen
 import { FEDERATION_EVENT_STREAM_METHOD } from "../federation/federation-event-stream";
 import { FederationRouter } from "../federation/federation-router";
 import type { FederationGatewayConnection } from "../federation/federation-transport";
+import {
+  createSimulatedClock,
+  dstRunCount,
+  SimulatedEnvelopeQueue,
+  type SimulatedClock,
+} from "./helpers/dst-kit";
 
 vi.mock("../acp/acp-instance-discovery", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../acp/acp-instance-discovery")>()),
@@ -166,20 +172,20 @@ class FederationEventStreamDstHarness {
   readonly gateway: RuntimeInternal;
   readonly owner: RuntimeInternal;
 
-  readonly subToGateway: QueuedSubEnvelope[] = [];
-  readonly subToOwner: QueuedSubEnvelope[] = [];
-  readonly acksToViewer: QueuedAckEnvelope[] = [];
-  readonly framesToViewer: QueuedFrameEnvelope[] = [];
+  readonly subToGateway = new SimulatedEnvelopeQueue<QueuedSubEnvelope>();
+  readonly subToOwner = new SimulatedEnvelopeQueue<QueuedSubEnvelope>();
+  readonly acksToViewer = new SimulatedEnvelopeQueue<QueuedAckEnvelope>();
+  readonly framesToViewer = new SimulatedEnvelopeQueue<QueuedFrameEnvelope>();
 
   readonly delivered: Array<{ epoch: number; seq: number; isNav: boolean; navGen: number }> = [];
   readonly traceSteps: TraceStep[] = [];
+  readonly clock: SimulatedClock;
 
   gwOwnerConnected = true;
   ownerNavGen = 0;
   viewerLastSeenNavGen = 0;
   viewerLastInvalidatedNavGen = 0;
   invalidations = 0;
-  virtualNowMs = 1_700_000_000_000;
 
   private readonly subIdMap = new Map<string, number>();
   private readonly epochMap = new Map<string, number>();
@@ -188,6 +194,7 @@ class FederationEventStreamDstHarness {
   private readonly frameNavGen = new Map<string, { isNav: boolean; navGen: number; threadSel: SelectionKind }>();
 
   constructor(private readonly viaGateway = true) {
+    this.clock = createSimulatedClock();
     this.viewer = new DesktopFederationRuntime() as unknown as RuntimeInternal;
     this.gateway = new DesktopFederationRuntime() as unknown as RuntimeInternal;
     this.owner = new DesktopFederationRuntime() as unknown as RuntimeInternal;
@@ -283,9 +290,9 @@ class FederationEventStreamDstHarness {
         const wire = structuredClone(envelope);
         const traceMsg = this.parseSubEnvelope(wire);
         if (this.viaGateway) {
-          this.subToGateway.push({ envelope: wire, traceMsg });
+          this.subToGateway.enqueue({ envelope: wire, traceMsg });
         } else {
-          this.subToOwner.push({ envelope: wire, traceMsg });
+          this.subToOwner.enqueue({ envelope: wire, traceMsg });
         }
       }),
     );
@@ -294,7 +301,7 @@ class FederationEventStreamDstHarness {
       makeConnection("owner_one", (envelope) => {
         if (!this.gwOwnerConnected) return;
         const wire = structuredClone(envelope);
-        this.subToOwner.push({ envelope: wire, traceMsg: this.parseSubEnvelope(wire) });
+        this.subToOwner.enqueue({ envelope: wire, traceMsg: this.parseSubEnvelope(wire) });
       }),
     );
 
@@ -332,7 +339,7 @@ class FederationEventStreamDstHarness {
         prevEpoch: params.previousNavigationCursor ? this.mapEpoch(params.previousNavigationCursor.epoch) : 0,
         prevSeq: params.previousNavigationCursor?.sequence ?? 0,
       };
-      this.acksToViewer.push({ envelope, traceAck });
+      this.acksToViewer.enqueue({ envelope, traceAck });
       return;
     }
     if (envelope.method === FEDERATION_BACKEND_EVENT_METHOD) {
@@ -350,7 +357,7 @@ class FederationEventStreamDstHarness {
         navGen: meta?.navGen ?? this.ownerNavGen,
         threadSel: meta?.threadSel ?? (params.notification?.params?.threadId === "thread-2" ? "t2" : "t1"),
       };
-      this.framesToViewer.push({ envelope, traceFrame });
+      this.framesToViewer.enqueue({ envelope, traceFrame });
     }
   }
 
@@ -380,7 +387,7 @@ class FederationEventStreamDstHarness {
   }
 
   viewerSubscribe(wantTranscript: boolean, wantNav: boolean, tSel: SelectionKind, nSel: SelectionKind): void {
-    this.virtualNowMs += 10;
+    this.clock.advance(10);
     const classes: FederationEventClass[] = [];
     if (wantTranscript) classes.push("transcript");
     if (wantNav) classes.push("navigation");
@@ -402,18 +409,18 @@ class FederationEventStreamDstHarness {
   }
 
   gatewayForwardSub(index: number): boolean {
-    if (this.subToGateway.length === 0) return false;
-    const item = this.subToGateway.splice(index % this.subToGateway.length, 1)[0]!;
-    this.virtualNowMs += 5;
+    const item = this.subToGateway.take(index);
+    if (!item) return false;
+    this.clock.advance(5);
     this.gateway.applyEventSubscription(item.envelope, "viewer_one");
     this.recordStep("gatewayForwardSub", { msg: item.traceMsg });
     return true;
   }
 
   ownerApplySub(index: number): boolean {
-    if (this.subToOwner.length === 0) return false;
-    const item = this.subToOwner.splice(index % this.subToOwner.length, 1)[0]!;
-    this.virtualNowMs += 5;
+    const item = this.subToOwner.take(index);
+    if (!item) return false;
+    this.clock.advance(5);
     this.owner.applyEventSubscription(item.envelope, this.viaGateway ? "gateway_one" : "viewer_one");
     this.recordStep("ownerApplySub", { msg: item.traceMsg });
     return true;
@@ -427,7 +434,7 @@ class FederationEventStreamDstHarness {
 
     const beforeSeq = ownerSub.stream.sequence;
     const epochUuid = ownerSub.stream.epoch;
-    this.virtualNowMs += 15;
+    this.clock.advance(15);
     const threadId = threadSel === "t1" ? "thread-1" : "thread-2";
 
     const nextNavGen = isNav ? this.ownerNavGen + 1 : this.ownerNavGen;
@@ -471,10 +478,9 @@ class FederationEventStreamDstHarness {
   }
 
   viewerReceiveAck(index: number, duplicate = false): boolean {
-    if (this.acksToViewer.length === 0) return false;
-    const idx = index % this.acksToViewer.length;
-    const item = duplicate ? this.acksToViewer[idx]! : this.acksToViewer.splice(idx, 1)[0]!;
-    this.virtualNowMs += 5;
+    const item = duplicate ? this.acksToViewer.peek(index) : this.acksToViewer.take(index);
+    if (!item) return false;
+    this.clock.advance(5);
     this.viewer.publishRemoteBackendEvent(
       structuredClone(item.envelope),
       this.viaGateway ? "gateway_one" : "owner_one",
@@ -486,10 +492,9 @@ class FederationEventStreamDstHarness {
   }
 
   viewerReceiveFrame(index: number, duplicate = false): boolean {
-    if (this.framesToViewer.length === 0) return false;
-    const idx = index % this.framesToViewer.length;
-    const item = duplicate ? this.framesToViewer[idx]! : this.framesToViewer.splice(idx, 1)[0]!;
-    this.virtualNowMs += 5;
+    const item = duplicate ? this.framesToViewer.peek(index) : this.framesToViewer.take(index);
+    if (!item) return false;
+    this.clock.advance(5);
     this.viewer.publishRemoteBackendEvent(
       structuredClone(item.envelope),
       this.viaGateway ? "gateway_one" : "owner_one",
@@ -501,8 +506,8 @@ class FederationEventStreamDstHarness {
   }
 
   networkDropFrame(index: number): boolean {
-    if (this.framesToViewer.length === 0) return false;
-    const item = this.framesToViewer.splice(index % this.framesToViewer.length, 1)[0]!;
+    const item = this.framesToViewer.drop(index);
+    if (!item) return false;
     this.recordStep("networkDropFrame", { frame: item.traceFrame });
     return true;
   }
@@ -510,7 +515,7 @@ class FederationEventStreamDstHarness {
   ownerGatewayDisconnect(): boolean {
     if (!this.viaGateway || !this.gwOwnerConnected) return false;
     this.gwOwnerConnected = false;
-    this.virtualNowMs += 20;
+    this.clock.advance(20);
     this.owner.removeEventSubscriptionsForPeer("gateway_one");
     this.viewer.remoteThreadSummaryCache?.invalidate("owner_one");
     this.recordStep("ownerGatewayDisconnect", {});
@@ -520,10 +525,14 @@ class FederationEventStreamDstHarness {
   ownerGatewayReconnect(): boolean {
     if (!this.viaGateway || this.gwOwnerConnected) return false;
     this.gwOwnerConnected = true;
-    this.virtualNowMs += 20;
+    this.clock.advance(20);
     this.gateway.replayRelayedEventSubscriptions("owner_one");
     this.recordStep("ownerGatewayReconnect", {});
     return true;
+  }
+
+  restore(): void {
+    this.clock.restore();
   }
 
   assertInvariants(): void {
@@ -598,7 +607,6 @@ describe("Federation event-stream DST & Quint trace validation evaluation", () =
         fc.array(dstOpArbitrary, { minLength: 12, maxLength: 30 }),
         async (scheduler, ops) => {
           const harness = new FederationEventStreamDstHarness(true);
-          const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => harness.virtualNowMs);
           try {
             // Seed an initial transcript + navigation subscription so runs immediately
             // explore interesting multi-epoch / gap / disconnect interactions.
@@ -646,17 +654,16 @@ describe("Federation event-stream DST & Quint trace validation evaluation", () =
             await scheduler.waitAll();
             harness.assertInvariants();
           } finally {
-            dateNowSpy.mockRestore();
+            harness.restore();
           }
         },
       ),
-      { numRuns: 35 },
+      { numRuns: dstRunCount(35) },
     );
   });
 
   it("exports a real DesktopFederationRuntime multi-epoch gap & reconnect execution trace for Quint trace validation", () => {
     const harness = new FederationEventStreamDstHarness(true);
-    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => harness.virtualNowMs);
     try {
       // 1. Establish initial transcript(t1) + navigation(all) stream through gateway
       harness.viewerSubscribe(true, true, "t1", "all");
@@ -719,7 +726,7 @@ describe("Federation event-stream DST & Quint trace validation evaluation", () =
           JSON.stringify(
             {
               spec: "federation_event_stream",
-              source: "apps/desktop/src/main/__tests__/federation-event-stream.dst-eval.test.ts",
+              source: "apps/desktop/src/main/__tests__/federation-event-stream.dst.property.test.ts",
               steps: harness.traceSteps,
             },
             null,
@@ -729,7 +736,7 @@ describe("Federation event-stream DST & Quint trace validation evaluation", () =
         );
       }
     } finally {
-      dateNowSpy.mockRestore();
+      harness.restore();
     }
   });
 });

@@ -9,6 +9,7 @@ import {
   type CodexThreadActivity,
 } from "../app-server/codex-thread-activity";
 import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 /**
  * Proactive Single-Process Deterministic Simulation (DST) harness for Codex
@@ -31,18 +32,6 @@ const dstActionArbitrary: fc.Arbitrary<DstAction> = fc.oneof(
   fc.record({ kind: fc.constant("advanceClock" as const), deltaMs: fc.integer({ min: 1, max: 500 }) }),
 );
 
-async function drainUntil(scheduler: fc.Scheduler, done: () => boolean): Promise<void> {
-  for (let i = 0; i < 400 && !done(); i++) {
-    if (scheduler.count() > 0) {
-      await scheduler.waitOne();
-    }
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-  if (!done()) {
-    throw new Error("DST scheduler timed out draining tasks");
-  }
-}
-
 describe("Codex status ingress DST evaluation", () => {
   it("preserves turn readiness and mid-turn thinking invariants across arbitrary fc.scheduler interleavings", async () => {
     await fc.assert(
@@ -53,8 +42,7 @@ describe("Codex status ingress DST evaluation", () => {
         fc.boolean(),
         async (scheduler, interleavedActions, idleBeforeCompleted, startTurn2BeforeIdleSettles) => {
           const threadId = "dst-thread-1";
-          let virtualNow = 1_700_000_000_000;
-          const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => virtualNow);
+          const clock = createSimulatedClock();
 
           const overlayStore = createOverlayStoreMock({ executionMode: "default" });
           const rawGetOverlay = overlayStore.getThreadOverlayState.bind(overlayStore);
@@ -139,7 +127,7 @@ describe("Codex status ingress DST evaluation", () => {
             }).finally(() => { t1Done = true; });
             allPromises.push(t1Promise);
 
-            await drainUntil(scheduler, () => turnCounter >= 1);
+            await drainSchedulerUntil(scheduler, () => turnCounter >= 1);
 
             const t1Emits: Promise<void>[] = [];
             t1Emits.push(codexClient.emit({
@@ -154,7 +142,7 @@ describe("Codex status ingress DST evaluation", () => {
             const midReads: Promise<unknown>[] = [];
             for (const act of interleavedActions.slice(0, Math.floor(interleavedActions.length / 2))) {
               if (act.kind === "advanceClock") {
-                virtualNow += act.deltaMs;
+                clock.advance(act.deltaMs);
               } else if (act.kind === "readThread") {
                 nextReadStatus = act.staleActive ? "active" : "idle";
                 midReads.push(registry.readThread({ backend: "codex", threadId }));
@@ -188,13 +176,13 @@ describe("Codex status ingress DST evaluation", () => {
             void Promise.all([...t1Emits, ...midReads]).finally(() => { t1EmitsDone = true; });
 
             if (!startTurn2BeforeIdleSettles) {
-              await drainUntil(scheduler, () => t1Done && t1EmitsDone && turn1CompletedFannedOut);
+              await drainSchedulerUntil(scheduler, () => t1Done && t1EmitsDone && turn1CompletedFannedOut);
               await t1Promise;
               // Invariant 1 (PR #5064 / #5096): after turn-1 drains, stale reads/active
               // status must not leave thread occupied.
               expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(false);
             } else {
-              await drainUntil(scheduler, () => t1Done && turn1CompletedFannedOut);
+              await drainSchedulerUntil(scheduler, () => t1Done && turn1CompletedFannedOut);
               await t1Promise;
             }
 
@@ -207,7 +195,7 @@ describe("Codex status ingress DST evaluation", () => {
             }).finally(() => { t2Done = true; });
             allPromises.push(t2Promise);
 
-            await drainUntil(scheduler, () => turnCounter >= 2);
+            await drainSchedulerUntil(scheduler, () => turnCounter >= 2);
 
             const t2Emits: Promise<void>[] = [];
             t2Emits.push(codexClient.emit({
@@ -222,7 +210,7 @@ describe("Codex status ingress DST evaluation", () => {
             const turn2Reads: Promise<unknown>[] = [];
             for (const act of interleavedActions.slice(Math.floor(interleavedActions.length / 2))) {
               if (act.kind === "advanceClock") {
-                virtualNow += act.deltaMs;
+                clock.advance(act.deltaMs);
               } else if (act.kind === "readThread") {
                 nextReadStatus = act.staleActive ? "active" : "idle";
                 turn2Reads.push(registry.readThread({ backend: "codex", threadId }));
@@ -234,7 +222,7 @@ describe("Codex status ingress DST evaluation", () => {
             void Promise.all([...t1Emits, ...midReads, ...t2Emits, ...turn2Reads]).finally(() => {
               t2ActiveSettled = true;
             });
-            await drainUntil(scheduler, () => t2Done && t2ActiveSettled);
+            await drainSchedulerUntil(scheduler, () => t2Done && t2ActiveSettled);
             await t2Promise;
 
             // Invariant 2 (PR #5096): no stale idle cleared thinking while turn-2 was active
@@ -254,17 +242,17 @@ describe("Codex status ingress DST evaluation", () => {
             ]).finally(() => { t2EndDone = true; });
             allPromises.push(t2End);
 
-            await drainUntil(scheduler, () => t2EndDone);
+            await drainSchedulerUntil(scheduler, () => t2EndDone);
             await t2End;
             expect(registry.isThreadTurnOccupied({ backend: "codex", threadId })).toBe(false);
           } finally {
-            dateNowSpy.mockRestore();
+            clock.restore();
             await Promise.allSettled(allPromises);
             await registry.close();
           }
         },
       ),
-      { numRuns: 20 },
+      { numRuns: dstRunCount(20) },
     );
   });
 
