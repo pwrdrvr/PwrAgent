@@ -54,7 +54,10 @@ const WINDOWS_RESERVED_STEMS = [
   "LPT\u00B3",
 ] as const;
 
-const SAFE_SEGMENT = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/);
+const WINDOWS_RESERVED_STEM_SET = new Set<string>(WINDOWS_RESERVED_STEMS);
+const PATH_SEGMENT = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/);
+const SAFE_SEGMENT = PATH_SEGMENT
+  .filter((segment) => !WINDOWS_RESERVED_STEM_SET.has(segment.toUpperCase()));
 
 describe("host path safety rules (POSIX and Windows flavors)", () => {
   it("rejects Windows device-namespace paths unconditionally, even if listed as approved roots", () => {
@@ -164,8 +167,8 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
   it("rejects unapproved network/UNC shares and file://host/share URLs before OS access, and allows only explicitly approved share roots", () => {
     fc.assert(
       fc.property(
-        SAFE_SEGMENT,
-        SAFE_SEGMENT,
+        PATH_SEGMENT,
+        PATH_SEGMENT,
         SAFE_SEGMENT,
         SAFE_SEGMENT,
         fc.constantFrom("\\\\", "//"),
@@ -174,7 +177,7 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
           const sep = slashes === "\\\\" ? "\\" : "/";
           const candidate = `${slashes}${server}${sep}${share}${sep}${dir}${sep}${file}.png`;
           const approvedRoot = `\\\\${server.toUpperCase()}\\${share.toLowerCase()}\\${dir}`;
-          const differentShare = `\\\\${server}\\other-share\\${dir}`;
+          const differentShare = `\\\\${server}\\other-${share}\\${dir}`;
 
           expect(parseNetworkUncPath(candidate, "win32")).toBeDefined();
           // Rejected without matching approved root (on both Windows and POSIX).
@@ -220,11 +223,20 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
     ).toEqual({ ok: true });
   });
 
+  it("rejects an SMB path when only a similarly named share is approved", () => {
+    expect(
+      checkHostFilePathSafety("\\\\a\\other-share\\a\\A.png", {
+        platform: "win32",
+        approvedRoots: ["\\\\a\\other-other-share\\a"],
+      }),
+    ).toMatchObject({ ok: false, reason: "network-share" });
+  });
+
   it("handles WSL UNC paths explicitly without misclassifying them as SMB shares or waking unapproved distros", () => {
     fc.assert(
       fc.property(
         fc.constantFrom("wsl.localhost", "wsl$", "WSL.LOCALHOST", "WSL$"),
-        SAFE_SEGMENT,
+        PATH_SEGMENT,
         SAFE_SEGMENT,
         SAFE_SEGMENT,
         (wslHost, distro, folder, file) => {
@@ -263,6 +275,28 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
     expect(
       checkHostFilePathSafety("file://wsl.localhost/Ubuntu/home/dev/readme.md", { platform: "win32" }),
     ).toMatchObject({ ok: false, reason: "wsl-unc-unapproved" });
+  });
+
+  it.each([
+    { component: "SMB server", approvedRoot: "\\\\con\\team\\repo" },
+    { component: "SMB share", approvedRoot: "\\\\server\\com1\\repo" },
+    { component: "WSL distro", approvedRoot: "\\\\wsl.localhost\\NuL\\home\\dev" },
+  ])("allows an approved UNC path with a reserved-looking $component name", ({ approvedRoot }) => {
+    expect(
+      checkHostFilePathSafety(`${approvedRoot}\\readme.md`, {
+        platform: "win32",
+        approvedRoots: [approvedRoot],
+      }),
+    ).toEqual({ ok: true });
+  });
+
+  it("rejects a Windows reserved device name inside an approved WSL UNC root", () => {
+    expect(
+      checkHostFilePathSafety("\\\\wsl.localhost\\a\\home\\a\\con.md", {
+        platform: "win32",
+        approvedRoots: ["\\\\wsl.localhost\\a\\home\\a"],
+      }),
+    ).toMatchObject({ ok: false, reason: "windows-reserved-device" });
   });
 
   it("rejects POSIX device and virtual filesystem paths including /dev/fd, case variants, and traversals", () => {
