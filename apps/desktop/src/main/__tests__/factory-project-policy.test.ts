@@ -225,3 +225,52 @@ it("round-trips the per-project PR import policy through config.toml and rejects
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it("persists placement policy and per-stage WIP caps cleanly in profile config.toml", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "factory-placement-toml-"));
+  const configPath = path.join(directory, "config.toml");
+  const projectKey = "directory:/projects/outpost-repo";
+  try {
+    writeFileSync(configPath, "[factory]\n");
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: {
+              executionTarget: "outpost_contained",
+              pinnedInstanceId: "outpost-arm-01",
+              pinnedHostLabel: "outpost-arm-01",
+              requireOutpostForExternalPrs: true,
+            },
+            stageWipCaps: {
+              implement: 3,
+              fix: 2,
+              review: 2,
+              preflight: 1,
+              reservedReviewSlots: 1,
+              maxTotalConcurrent: 6,
+            },
+          },
+        },
+      },
+    });
+    const reloaded = readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey];
+    expect(reloaded?.placement).toEqual({
+      executionTarget: "outpost_contained",
+      pinnedInstanceId: "outpost-arm-01",
+      pinnedHostLabel: "outpost-arm-01",
+      requireOutpostForExternalPrs: true,
+    });
+    expect(reloaded?.stageWipCaps).toEqual({
+      implement: 3,
+      fix: 2,
+      review: 2,
+      preflight: 1,
+      reservedReviewSlots: 1,
+      maxTotalConcurrent: 6,
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

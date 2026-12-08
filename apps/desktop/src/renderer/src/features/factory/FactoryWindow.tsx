@@ -3340,6 +3340,8 @@ function FactoryWorkspace(props: {
               federationPolicyBusy={federationPolicyBusy}
               onSetPeerAutopilotMode={handleSetPeerAutopilotMode}
               onSetRefineryHost={handleSetRefineryHost}
+              deliveryLoopSnapshot={deliveryLoopState.snapshot}
+              onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);

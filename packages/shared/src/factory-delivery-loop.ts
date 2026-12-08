@@ -1,3 +1,38 @@
+import type {
+  FactoryDeliveryLoopStageWipCaps,
+  FactoryDeliveryLoopWipStage,
+  FactoryExecutionLease,
+  FactoryExecutionTarget,
+  FactoryItemPlacementOverride,
+  FactoryLeaseReclaimEntry,
+  FactoryLeaseReclaimResult,
+  FactoryPlacementBlockReason,
+  FactoryPlacementHostSummary,
+  FactoryPlacementPolicy,
+} from "./factory-placement";
+
+export {
+  DEFAULT_FACTORY_STAGE_WIP_CAPS,
+  FACTORY_EXECUTION_TARGET_ISOLATION_RANK,
+  FACTORY_EXECUTION_TARGETS,
+  FACTORY_PLACEMENT_BLOCK_REASONS,
+  FACTORY_WIP_STAGES,
+  isFactoryExecutionTarget,
+  isFactoryPlacementBlockReason,
+  MAX_FACTORY_STAGE_WIP_CAP,
+  type FactoryDeliveryLoopStageWipCaps,
+  type FactoryDeliveryLoopWipStage,
+  type FactoryExecutionLease,
+  type FactoryExecutionTarget,
+  type FactoryItemPlacementOverride,
+  type FactoryLeaseReclaimDisposition,
+  type FactoryLeaseReclaimEntry,
+  type FactoryLeaseReclaimResult,
+  type FactoryPlacementBlockReason,
+  type FactoryPlacementHostSummary,
+  type FactoryPlacementPolicy,
+} from "./factory-placement";
+
 export const FACTORY_DELIVERY_LOOP_STATES = [
   "backlog",
   "todo",
@@ -190,6 +225,8 @@ export interface FactoryDeliveryLoopCaps {
   reviewerBootRetries: number;
   infraFailures: number;
   perTick: FactoryDeliveryLoopPerTickCaps;
+  /** Optional per-stage concurrency caps & reserved review slots (Symphony max_concurrent_agents_by_state). */
+  stageWip?: FactoryDeliveryLoopStageWipCaps;
 }
 
 export const DEFAULT_FACTORY_DELIVERY_LOOP_CAPS: FactoryDeliveryLoopCaps = {
@@ -268,6 +305,8 @@ export interface FactoryDeliveryLoopConfig {
   requireExplicitBranchName: boolean;
   tickIntervalMs: number;
   caps: FactoryDeliveryLoopCaps;
+  /** Optional project-level Federation placement & Contained Outpost isolation policy. */
+  placement?: FactoryPlacementPolicy;
   updatedAt: number;
 }
 
@@ -398,6 +437,12 @@ export interface FactoryDeliveryLoopPullRequest {
   reviews: FactoryDeliveryLoopReview[];
   reviewThreads: FactoryDeliveryLoopReviewThread[];
   externalTeamsPending?: string[];
+  /** GitHub login of the PR author, when known. */
+  authorLogin?: string;
+  /** GitHub author association of the PR author, used for untrusted 3rd-party PR isolation. */
+  authorAssociation?: FactoryGitHubAuthorAssociation;
+  /** True when the PR head comes from an external fork repository. */
+  isCrossRepository?: boolean;
 }
 
 export type FactoryDeliveryLoopTaskRole = "builder" | "fixer" | "reviewer" | "researcher";
@@ -412,6 +457,18 @@ export interface FactoryDeliveryLoopLiveTask {
   lastUpdatedAt: number;
   status: "running" | "completed" | "failed" | "cancelled" | "superseded";
   hostLabel?: string;
+  /** Federation instanceId executing this task (local or remote peer/Outpost). */
+  hostInstanceId?: string;
+  /** Physical machineId executing this task. */
+  machineId?: string;
+  /** Owner project key (`directory:...`) on the executing host. */
+  ownerProjectKey?: string;
+  /** True when executing inside a verified Contained Outpost. */
+  isContainedOutpost?: boolean;
+  /** Active lease CAS generation bound to this live task. */
+  leaseGeneration?: number;
+  /** Active lease expiration timestamp bound to this live task. */
+  leaseExpiresAt?: number;
   targetHeadOid?: string;
   failureReason?: string;
   madeProgress?: boolean;
@@ -525,6 +582,22 @@ export interface FactoryDeliveryLoopIssueInput {
   operatorReplyAt?: number;
   /** Optional concise operator reply note captured when unblocking `input_required`. */
   operatorReplyText?: string;
+  /** Optional external tracker issue/PR author login for 3rd-party isolation detection. */
+  authorLogin?: string;
+  /** Optional GitHub author association on the issue/PR. */
+  authorAssociation?: FactoryGitHubAuthorAssociation;
+  /** Explicit flag indicating an untrusted 3rd-party external contributor. */
+  isExternalContributor?: boolean;
+  /** Optional per-item execution target override (e.g. "run this item in an outpost"). */
+  placementOverride?: FactoryItemPlacementOverride;
+  /** Active durable execution lease when claimed by a local or federated worker. */
+  executionLease?: FactoryExecutionLease;
+  /** Highest monotonically issued lease generation for this work item (preserved across reclaims). */
+  leaseGeneration?: number;
+  /** Fail-closed placement block reason when dispatch is waiting on isolation/capacity/Refinery. */
+  placementBlockedReason?: FactoryPlacementBlockReason;
+  /** Human-readable explanation when placement blocked dispatch. */
+  placementBlockedDetail?: string;
 }
 
 export type FactoryDeliveryLoopActionKind =
@@ -564,6 +637,19 @@ export interface FactoryDeliveryLoopPlannedAction {
   dryRunLabel: string;
   reason: string;
   deferredByTickCap: boolean;
+  /** True when deferred specifically by per-stage WIP caps or reserved review slots. */
+  deferredByWipCap?: boolean;
+  /** WIP stage bucket for dispatch actions (`implement` | `fix` | `review` | `preflight`). */
+  wipStage?: FactoryDeliveryLoopWipStage;
+  /** Resolved placement & Contained Outpost isolation requirement for this dispatch action. */
+  placementRequirement?: {
+    executionTarget: FactoryExecutionTarget;
+    pinnedInstanceId?: string;
+    requiredContainedOutpost: boolean;
+    externalContributorTriggered: boolean;
+  };
+  /** Non-empty when placement failed closed (e.g. no Contained Outpost available). */
+  placementBlockedReason?: FactoryPlacementBlockReason;
   disarmAutoMerge: boolean;
   autoMergeDisarmed?: FactoryDeliveryLoopAutoMergeDisarm;
   /** Non-empty when a running turn must be interrupted (and optionally its terminal worktree cleaned up). */
@@ -608,6 +694,13 @@ export interface FactoryDeliveryLoopTickResult {
   controls: FactoryDeliveryLoopTickControls;
   actions: FactoryDeliveryLoopPlannedAction[];
   tickBudgetUsed: FactoryDeliveryLoopPerTickCaps;
+  /** Per-stage active WIP occupancy and effective caps evaluated during this tick. */
+  wipOccupancy?: {
+    active: Record<FactoryDeliveryLoopWipStage, number> & { total: number };
+    caps?: FactoryDeliveryLoopStageWipCaps;
+  };
+  /** Bounded stale-lease reclamation entries observed/applied during this tick, if any. */
+  reclaimedLeases?: FactoryLeaseReclaimEntry[];
   cycleGroups: string[][];
 }
 
@@ -622,6 +715,10 @@ export interface FactoryDeliveryLoopSnapshot {
   config: FactoryDeliveryLoopConfig;
   issues: FactoryDeliveryLoopIssueInput[];
   lastTick?: FactoryDeliveryLoopTickResult;
+  /** Latest stale-lease reclaim / dry-run result, when available. */
+  lastReclaim?: FactoryLeaseReclaimResult;
+  /** Candidate local + Federation placement hosts observed for this project. */
+  placementHosts?: FactoryPlacementHostSummary[];
   /** Ordered node IDs currently on the persisted work-item DAG ready front. */
   readyFrontIds?: string[];
 }
@@ -689,9 +786,31 @@ export type FactoryDeliveryLoopCommand =
   | {
     action: "update_caps";
     projectKey: string;
-    caps: Partial<Omit<FactoryDeliveryLoopCaps, "perTick">> & {
+    caps: Partial<Omit<FactoryDeliveryLoopCaps, "perTick" | "stageWip">> & {
       perTick?: Partial<FactoryDeliveryLoopPerTickCaps>;
+      stageWip?: Partial<FactoryDeliveryLoopStageWipCaps>;
     };
+  }
+  | {
+    action: "set_placement_policy";
+    projectKey: string;
+    /** `null` clears profile-stored placement override so repo/default policy applies. */
+    placement: FactoryPlacementPolicy | null;
+  }
+  | {
+    action: "set_item_placement";
+    projectKey: string;
+    issueId: string;
+    /** `null` clears the per-item override so the project placement policy applies. */
+    override: FactoryItemPlacementOverride | null;
+  }
+  | {
+    action: "reclaim_leases";
+    projectKey: string;
+    /** When true, computes stale-lease reclaim plan with zero mutations and zero SQLite writes. */
+    dryRun?: boolean;
+    /** Optional max expired leases to inspect/reclaim in this pass. */
+    maxReclaim?: number;
   }
   | {
     action: "add_owner_login";
@@ -735,6 +854,8 @@ export interface FactoryDeliveryLoopLocalItemInput {
   branchName?: string;
   blockedBy?: FactoryDeliveryLoopBlockingIssueRef[];
   preflightStatus?: FactoryDeliveryLoopPreflightStatus;
+  placementOverride?: FactoryItemPlacementOverride;
+  isExternalContributor?: boolean;
 }
 
 /* -------------------------------------------------------------------------- */

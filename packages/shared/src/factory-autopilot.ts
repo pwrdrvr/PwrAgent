@@ -1,3 +1,7 @@
+import type {
+  FactoryDeliveryLoopStageWipCaps,
+  FactoryPlacementPolicy,
+} from "./factory-placement";
 import type { FactoryReviewCoverageMode } from "./factory-review-coverage";
 import type {
   FactoryReviewTier1ProviderPreference,
@@ -120,6 +124,10 @@ export interface FactoryLocalProjectPolicy {
   standingMergeAuthority?: boolean;
   /** Profile-local Semi-auto post-merge continuation toggle for multi-PR threads. */
   autoContinueAfterMerge?: boolean;
+  /** Profile-local Federation placement & Contained Outpost isolation policy. Repo .pwragent/FACTORY.md can never weaken containment. */
+  placement?: FactoryPlacementPolicy;
+  /** Profile-local per-stage WIP concurrency ceilings & reserved review slots. Repo .pwragent/FACTORY.md can never raise these. */
+  stageWipCaps?: Partial<FactoryDeliveryLoopStageWipCaps>;
   reviewPolicy?: Partial<FactoryPolicy["review"]> & {
     /** Human approval seats by assessed risk band. A scalar applies to all bands. */
     requiredReviewers?: FactorySeatCount | Partial<Record<FactoryRiskBand, FactorySeatCount>>;
@@ -146,7 +154,11 @@ export interface FactoryPolicy {
     dailySpendUsd: number;
     maxConcurrentRuns: number;
     autoContinueAfterMerge?: boolean;
+    /** Effective per-stage WIP caps & reserved review slots (repo defaults clamped by profile ceilings). */
+    maxConcurrentByState?: FactoryDeliveryLoopStageWipCaps;
   };
+  /** Effective Federation placement & Contained Outpost isolation policy (one-way isolation ratchet). */
+  placement?: FactoryPlacementPolicy;
   intake: {
     linearTeam?: string;
     label: string;

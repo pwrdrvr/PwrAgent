@@ -549,7 +549,7 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await expect(page.getByTestId("factory-local-autopilot")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
         const autopilotCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
-          "[data-testid='factory-local-autopilot']",
+          "[data-testid='factory-policy-slideover']",
           { surface: "factory-local-autopilot" },
         ));
         expect(autopilotCheck.violations, `Autopilot slideover at ${width}px`).toEqual([]);

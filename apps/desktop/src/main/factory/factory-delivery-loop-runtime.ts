@@ -4,7 +4,19 @@ import {
   isWorktreeBackedDeliveryLoopAction,
   type FactoryDeliveryLoopStore,
 } from "@pwragent/owner-core/factory-delivery-loop";
+import {
+  acquireFactoryExecutionLease,
+  DEFAULT_FACTORY_LEASE_GRACE_MS,
+  DEFAULT_FACTORY_LEASE_TTL_MS,
+  FactoryLeaseHeartbeatTracker,
+  isFactoryLeasePastGrace,
+  reclaimStaleFactoryLeases,
+  reconcileLeasesOnRefineryHandoff,
+  type FactoryLeaseRealityCheck,
+} from "@pwragent/owner-core/factory-leases";
+import { mergePlacementPoliciesWithRatchet } from "@pwragent/owner-core/factory-placement";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import type { FactoryRefineryAuthorityDecision } from "@pwragent/shared/factory-refinery";
 import {
   normalizeEnabledTrackers,
 } from "@pwragent/owner-core/factory-tracker";
@@ -18,6 +30,9 @@ import {
   FACTORY_DELIVERY_LOOP_ISSUE_SOURCES,
   FACTORY_DELIVERY_LOOP_STATES,
   FACTORY_TRACKER_KINDS,
+  isFactoryExecutionTarget,
+  isFactoryPlacementBlockReason,
+  MAX_FACTORY_STAGE_WIP_CAP,
   validateDeliveryLoopRunDisposition,
   type FactoryDeliveryLoopActionKind,
   type FactoryDeliveryLoopAttemptCategory,
@@ -42,12 +57,19 @@ import {
   type FactoryDeliveryLoopRedMainMetadata,
   type FactoryDeliveryLoopRunDisposition,
   type FactoryDeliveryLoopSnapshot,
+  type FactoryDeliveryLoopStageWipCaps,
   type FactoryDeliveryLoopState,
   type FactoryDeliveryLoopSubtaskProposal,
   type FactoryDeliveryLoopTaskRole,
   type FactoryDeliveryLoopTickResult,
   type FactoryDeliveryLoopTrackerAvailability,
+  type FactoryExecutionLease,
   type FactoryGitHubAuthorAssociation,
+  type FactoryItemPlacementOverride,
+  type FactoryLeaseReclaimResult,
+  type FactoryPlacementBlockReason,
+  type FactoryPlacementHostSummary,
+  type FactoryPlacementPolicy,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { DeliveryLoopIntakeTriageResult } from "./factory-intake-triage";
@@ -134,10 +156,28 @@ export interface FactoryDeliveryLoopSyncResult {
 }
 
 export interface FactoryDeliveryLoopDispatchResult {
+  /** Explicit `false` indicates placement failed closed without dispatching a turn. */
+  placed?: boolean;
+  /** Structured reason when placement blocked dispatch fail-closed. */
+  blockReason?: FactoryPlacementBlockReason;
+  /** Human-readable explanation when placement blocked dispatch. */
+  blockDetail?: string;
   taskId?: string;
   /** Unique per-turn run identity so reused owning threads classify every turn independently. */
   runId?: string;
   hostLabel?: string;
+  /** Executing host Federation instanceId (local or peer/Outpost). */
+  hostInstanceId?: string;
+  /** Physical machine ID for CPU-checkout deduplication. */
+  machineId?: string;
+  /** Executing host's local projectKey (`directory:...`). */
+  ownerProjectKey?: string;
+  /** True when placed onto a verified Contained Outpost. */
+  isContainedOutpost?: boolean;
+  /** Optional physical-machine CPU checkout requestId associated with this lease. */
+  cpuCheckoutRequestId?: string;
+  /** Singleton Refinery fencing epoch under which dispatch was admitted. */
+  refineryEpoch?: number;
   /** Owning thread reference for worktree-backed builder/fixer tasks. */
   owningThreadId?: string;
   /** Isolated worktree path bound to `owningThreadId`. */
@@ -267,6 +307,24 @@ export interface FactoryDeliveryLoopRuntimeOptions {
     persistToDag?: boolean;
   }) => Promise<FactoryDeliveryLoopSyncResult>;
   ports?: FactoryDeliveryLoopLivePorts;
+  /** Evaluates local Singleton Refinery authority before any automatic live placement. */
+  evaluateRefineryAuthority?: (projectKey: string) => Promise<FactoryRefineryAuthorityDecision>;
+  /** Owner & forge reality oracle for stale-lease reclamation and Refinery handoff reconciliation. */
+  checkLeaseReality?: (
+    projectKey: string,
+    issue: FactoryDeliveryLoopIssueInput,
+    lease: FactoryExecutionLease,
+  ) => Promise<FactoryLeaseRealityCheck>;
+  /** Releases an associated physical-machine CPU checkout when a lease completes or is reclaimed. */
+  releaseCpuCheckout?: (lease: FactoryExecutionLease) => Promise<void>;
+  /** Lists candidate local + Federation hosts for placement inspection & UI selectors. */
+  listPlacementHosts?: (projectKey: string) => Promise<FactoryPlacementHostSummary[]>;
+  /** Local Federation instanceId for durable lease ownership records. */
+  localInstanceId?: string;
+  /** Execution lease TTL in ms (default 10 minutes). */
+  leaseTtlMs?: number;
+  /** Stale-lease grace window after TTL expiry in ms (default 2 minutes). */
+  leaseGraceMs?: number;
   schedulerPollIntervalMs?: number;
   onSchedulerError?: (projectKey: string, error: unknown) => void;
   now?: () => number;
@@ -295,6 +353,7 @@ const POLICY_DERIVED_DELIVERY_LOOP_KEYS = [
   "enabledTrackers",
   "redMainEnabled",
   "specNeededThreshold",
+  "placement",
 ] as const;
 
 type PolicyDerivedDeliveryLoopKey = (typeof POLICY_DERIVED_DELIVERY_LOOP_KEYS)[number];
@@ -312,9 +371,22 @@ function toStoredDeliveryLoopConfig(
   stored: FactoryDeliveryLoopConfig | undefined,
   explicit: ReadonlySet<PolicyDerivedDeliveryLoopKey>,
   cleared: ReadonlySet<PolicyDerivedDeliveryLoopKey> = new Set(),
+  explicitStageWip = false,
 ): FactoryDeliveryLoopConfig {
+  const persistedCaps: FactoryDeliveryLoopCaps = {
+    ...next.caps,
+    perTick: { ...next.caps.perTick },
+  };
+  if (!explicitStageWip) {
+    if (stored?.caps.stageWip !== undefined) {
+      persistedCaps.stageWip = { ...stored.caps.stageWip };
+    } else {
+      delete persistedCaps.stageWip;
+    }
+  }
   const persisted: FactoryDeliveryLoopConfig = {
     ...next,
+    caps: persistedCaps,
     // Never freeze repo `.pwragent/FACTORY.md` intake.label into stored config
     // on unrelated commands (enroll, WIP cap, mode, etc.); preserve whatever
     // releaseLabel was previously stored (or the built-in default "factory").
@@ -409,12 +481,14 @@ function parseRedMainMetadata(raw: unknown, prefix: string): FactoryDeliveryLoop
   };
 }
 
-function parseCapsPatch(raw: unknown): Partial<Omit<FactoryDeliveryLoopCaps, "perTick">> & {
+function parseCapsPatch(raw: unknown): Partial<Omit<FactoryDeliveryLoopCaps, "perTick" | "stageWip">> & {
   perTick?: Partial<FactoryDeliveryLoopPerTickCaps>;
+  stageWip?: Partial<FactoryDeliveryLoopStageWipCaps>;
 } {
   const input = asRecord(raw);
-  const patch: Partial<Omit<FactoryDeliveryLoopCaps, "perTick">> & {
+  const patch: Partial<Omit<FactoryDeliveryLoopCaps, "perTick" | "stageWip">> & {
     perTick?: Partial<FactoryDeliveryLoopPerTickCaps>;
+    stageWip?: Partial<FactoryDeliveryLoopStageWipCaps>;
   } = {};
 
   for (const key of [
@@ -443,7 +517,112 @@ function parseCapsPatch(raw: unknown): Partial<Omit<FactoryDeliveryLoopCaps, "pe
     patch.perTick = perTickPatch;
   }
 
+  if (input.stageWip !== undefined) {
+    const rawStage = asRecord(input.stageWip);
+    const stagePatch: Partial<FactoryDeliveryLoopStageWipCaps> = {};
+    for (const key of ["implement", "fix", "review", "preflight"] as const) {
+      if (rawStage[key] !== undefined) {
+        stagePatch[key] = parseCapInt(rawStage[key], `stageWip.${key}`, 0, MAX_FACTORY_STAGE_WIP_CAP);
+      }
+    }
+    if (rawStage.reservedReviewSlots !== undefined) {
+      stagePatch.reservedReviewSlots = parseCapInt(
+        rawStage.reservedReviewSlots,
+        "stageWip.reservedReviewSlots",
+        0,
+        MAX_FACTORY_STAGE_WIP_CAP,
+      );
+    }
+    if (rawStage.maxTotalConcurrent !== undefined) {
+      stagePatch.maxTotalConcurrent = parseCapInt(
+        rawStage.maxTotalConcurrent,
+        "stageWip.maxTotalConcurrent",
+        1,
+        MAX_FACTORY_STAGE_WIP_CAP * 4,
+      );
+    }
+    patch.stageWip = stagePatch;
+  }
+
   return patch;
+}
+
+function parsePlacementPolicy(raw: unknown, field = "placement"): FactoryPlacementPolicy {
+  const input = asRecord(raw);
+  const policy: FactoryPlacementPolicy = {};
+  if (input.executionTarget !== undefined) {
+    if (!isFactoryExecutionTarget(input.executionTarget)) {
+      throw new Error(`Invalid Factory delivery loop ${field}.executionTarget.`);
+    }
+    policy.executionTarget = input.executionTarget;
+  }
+  if (input.pinnedInstanceId !== undefined) {
+    policy.pinnedInstanceId = requireText(input.pinnedInstanceId, `${field}.pinnedInstanceId`, 256);
+  }
+  if (input.pinnedHostLabel !== undefined) {
+    policy.pinnedHostLabel = requireText(input.pinnedHostLabel, `${field}.pinnedHostLabel`, 256);
+  }
+  if (input.requireOutpostForExternalPrs !== undefined) {
+    if (typeof input.requireOutpostForExternalPrs !== "boolean") {
+      throw new Error(`Invalid Factory delivery loop ${field}.requireOutpostForExternalPrs.`);
+    }
+    policy.requireOutpostForExternalPrs = input.requireOutpostForExternalPrs;
+  }
+  return policy;
+}
+
+function parseItemPlacementOverride(raw: unknown, field = "override"): FactoryItemPlacementOverride {
+  const input = asRecord(raw);
+  if (!isFactoryExecutionTarget(input.executionTarget)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.executionTarget.`);
+  }
+  return {
+    executionTarget: input.executionTarget,
+    ...(input.pinnedInstanceId !== undefined
+      ? { pinnedInstanceId: requireText(input.pinnedInstanceId, `${field}.pinnedInstanceId`, 256) }
+      : {}),
+    ...(input.pinnedHostLabel !== undefined
+      ? { pinnedHostLabel: requireText(input.pinnedHostLabel, `${field}.pinnedHostLabel`, 256) }
+      : {}),
+    ...(input.updatedAt !== undefined ? { updatedAt: parseFiniteNumber(input.updatedAt, `${field}.updatedAt`) } : {}),
+  };
+}
+
+function parseExecutionLease(raw: unknown, field: string): FactoryExecutionLease {
+  const input = asRecord(raw);
+  if (typeof input.role !== "string" || !VALID_TASK_ROLES.has(input.role)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.role.`);
+  }
+  if (typeof input.category !== "string" || !VALID_TASK_CATEGORIES.has(input.category)) {
+    throw new Error(`Invalid Factory delivery loop ${field}.category.`);
+  }
+  const generation = parseNonNegInt(input.generation, `${field}.generation`);
+  if (generation < 1) {
+    throw new Error(`Invalid Factory delivery loop ${field}.generation.`);
+  }
+  return {
+    generation,
+    hostInstanceId: requireText(input.hostInstanceId, `${field}.hostInstanceId`, 256),
+    ...(input.hostLabel !== undefined ? { hostLabel: requireText(input.hostLabel, `${field}.hostLabel`, 256) } : {}),
+    ...(input.machineId !== undefined ? { machineId: requireText(input.machineId, `${field}.machineId`, 256) } : {}),
+    ...(input.ownerProjectKey !== undefined
+      ? { ownerProjectKey: requireText(input.ownerProjectKey, `${field}.ownerProjectKey`, 1024) }
+      : {}),
+    ...(typeof input.isContainedOutpost === "boolean" ? { isContainedOutpost: input.isContainedOutpost } : {}),
+    threadRef: requireText(input.threadRef, `${field}.threadRef`, 1024),
+    ...(input.worktreePath !== undefined
+      ? { worktreePath: requireText(input.worktreePath, `${field}.worktreePath`, 1024) }
+      : {}),
+    role: input.role as FactoryDeliveryLoopTaskRole,
+    category: input.category as FactoryDeliveryLoopAttemptCategory | "preflight",
+    refineryEpoch: parseNonNegInt(input.refineryEpoch, `${field}.refineryEpoch`),
+    acquiredAt: parseFiniteNumber(input.acquiredAt, `${field}.acquiredAt`),
+    lastHeartbeatAt: parseFiniteNumber(input.lastHeartbeatAt, `${field}.lastHeartbeatAt`),
+    leaseExpiresAt: parseFiniteNumber(input.leaseExpiresAt, `${field}.leaseExpiresAt`),
+    ...(input.cpuCheckoutRequestId !== undefined
+      ? { cpuCheckoutRequestId: requireText(input.cpuCheckoutRequestId, `${field}.cpuCheckoutRequestId`, 256) }
+      : {}),
+  };
 }
 
 function parseFiniteNumber(value: unknown, field: string): number {
@@ -553,6 +732,20 @@ function parseLiveTask(raw: unknown, field: string): FactoryDeliveryLoopLiveTask
     lastUpdatedAt: parseFiniteNumber(input.lastUpdatedAt, `${field}.lastUpdatedAt`),
     status: input.status as FactoryDeliveryLoopLiveTask["status"],
     ...(input.hostLabel !== undefined ? { hostLabel: requireText(input.hostLabel, `${field}.hostLabel`, 256) } : {}),
+    ...(input.hostInstanceId !== undefined
+      ? { hostInstanceId: requireText(input.hostInstanceId, `${field}.hostInstanceId`, 256) }
+      : {}),
+    ...(input.machineId !== undefined ? { machineId: requireText(input.machineId, `${field}.machineId`, 256) } : {}),
+    ...(input.ownerProjectKey !== undefined
+      ? { ownerProjectKey: requireText(input.ownerProjectKey, `${field}.ownerProjectKey`, 1024) }
+      : {}),
+    ...(typeof input.isContainedOutpost === "boolean" ? { isContainedOutpost: input.isContainedOutpost } : {}),
+    ...(input.leaseGeneration !== undefined
+      ? { leaseGeneration: parseNonNegInt(input.leaseGeneration, `${field}.leaseGeneration`) }
+      : {}),
+    ...(input.leaseExpiresAt !== undefined
+      ? { leaseExpiresAt: parseFiniteNumber(input.leaseExpiresAt, `${field}.leaseExpiresAt`) }
+      : {}),
     ...(input.targetHeadOid !== undefined ? { targetHeadOid: requireText(input.targetHeadOid, `${field}.targetHeadOid`, 128) } : {}),
     ...(input.failureReason !== undefined ? { failureReason: requireText(input.failureReason, `${field}.failureReason`, 2048) } : {}),
     ...(typeof input.madeProgress === "boolean" ? { madeProgress: input.madeProgress } : {}),
@@ -711,6 +904,19 @@ function parsePullRequest(raw: unknown, prefix: string): FactoryDeliveryLoopPull
     headBranch: requireText(input.headBranch, `${prefix}.pr.headBranch`, 256),
     headOid: requireText(input.headOid, `${prefix}.pr.headOid`, 128),
     ...(input.headCommittedAt !== undefined ? { headCommittedAt: parseFiniteNumber(input.headCommittedAt, `${prefix}.pr.headCommittedAt`) } : {}),
+    ...(input.authorLogin !== undefined ? { authorLogin: requireText(input.authorLogin, `${prefix}.pr.authorLogin`, 128) } : {}),
+    ...(input.authorAssociation !== undefined
+      ? {
+        authorAssociation: (
+          typeof input.authorAssociation === "string" && VALID_AUTHOR_ASSOCIATIONS.has(input.authorAssociation)
+        )
+          ? input.authorAssociation as FactoryGitHubAuthorAssociation
+          : (() => {
+            throw new Error(`Invalid Factory delivery loop ${prefix}.pr.authorAssociation.`);
+          })(),
+      }
+      : {}),
+    ...(typeof input.isCrossRepository === "boolean" ? { isCrossRepository: input.isCrossRepository } : {}),
     mergeableState: input.mergeableState as FactoryDeliveryLoopPullRequest["mergeableState"],
     autoMergeArmed: input.autoMergeArmed,
     checks,
@@ -895,6 +1101,44 @@ function parseIssueInputList(raw: unknown): FactoryDeliveryLoopIssueInput[] {
       ...(input.operatorReplyText !== undefined
         ? { operatorReplyText: requireText(input.operatorReplyText, `${prefix}.operatorReplyText`, 2048) }
         : {}),
+      ...(input.authorLogin !== undefined
+        ? { authorLogin: requireText(input.authorLogin, `${prefix}.authorLogin`, 128) }
+        : {}),
+      ...(input.authorAssociation !== undefined
+        ? {
+          authorAssociation: (
+            typeof input.authorAssociation === "string" && VALID_AUTHOR_ASSOCIATIONS.has(input.authorAssociation)
+          )
+            ? input.authorAssociation as FactoryGitHubAuthorAssociation
+            : (() => {
+              throw new Error(`Invalid Factory delivery loop ${prefix}.authorAssociation.`);
+            })(),
+        }
+        : {}),
+      ...(typeof input.isExternalContributor === "boolean"
+        ? { isExternalContributor: input.isExternalContributor }
+        : {}),
+      ...(input.placementOverride !== undefined
+        ? { placementOverride: parseItemPlacementOverride(input.placementOverride, `${prefix}.placementOverride`) }
+        : {}),
+      ...(input.executionLease !== undefined
+        ? { executionLease: parseExecutionLease(input.executionLease, `${prefix}.executionLease`) }
+        : {}),
+      ...(input.leaseGeneration !== undefined
+        ? { leaseGeneration: parseNonNegInt(input.leaseGeneration, `${prefix}.leaseGeneration`) }
+        : {}),
+      ...(input.placementBlockedReason !== undefined
+        ? {
+          placementBlockedReason: isFactoryPlacementBlockReason(input.placementBlockedReason)
+            ? input.placementBlockedReason
+            : (() => {
+              throw new Error(`Invalid Factory delivery loop ${prefix}.placementBlockedReason.`);
+            })(),
+        }
+        : {}),
+      ...(input.placementBlockedDetail !== undefined
+        ? { placementBlockedDetail: requireText(input.placementBlockedDetail, `${prefix}.placementBlockedDetail`, 1024) }
+        : {}),
     };
   });
 }
@@ -964,6 +1208,12 @@ function parseLocalItemInput(raw: unknown): FactoryDeliveryLoopLocalItemInput {
     ...(input.branchName !== undefined ? { branchName: requireText(input.branchName, "item.branchName", 256) } : {}),
     ...(input.blockedBy !== undefined ? { blockedBy: parseBlockingRefs(input.blockedBy, "item.blockedBy") } : {}),
     ...(preflightStatus ? { preflightStatus } : {}),
+    ...(input.placementOverride !== undefined
+      ? { placementOverride: parseItemPlacementOverride(input.placementOverride, "item.placementOverride") }
+      : {}),
+    ...(typeof input.isExternalContributor === "boolean"
+      ? { isExternalContributor: input.isExternalContributor }
+      : {}),
   };
 }
 
@@ -1050,6 +1300,28 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       };
     case "update_caps":
       return { action: "update_caps", projectKey, caps: parseCapsPatch(input.caps) };
+    case "set_placement_policy":
+      return {
+        action: "set_placement_policy",
+        projectKey,
+        placement: input.placement === null ? null : parsePlacementPolicy(input.placement, "placement"),
+      };
+    case "set_item_placement":
+      return {
+        action: "set_item_placement",
+        projectKey,
+        issueId: requireText(input.issueId, "issueId", 256),
+        override: input.override === null ? null : parseItemPlacementOverride(input.override, "override"),
+      };
+    case "reclaim_leases":
+      return {
+        action: "reclaim_leases",
+        projectKey,
+        ...(typeof input.dryRun === "boolean" ? { dryRun: input.dryRun } : {}),
+        ...(input.maxReclaim !== undefined
+          ? { maxReclaim: parseCapInt(input.maxReclaim, "maxReclaim", 1, 100) }
+          : {}),
+      };
     case "add_owner_login":
     case "remove_owner_login": {
       const login = requireText(input.login, "login", 64).replace(/^@/, "");
@@ -1375,16 +1647,25 @@ function applyPlannedActionToIssue(
     };
     labelApplied?: string;
     createdSubtasks?: FactoryDeliveryLoopBlockingIssueRef[];
+    executionLease?: FactoryExecutionLease;
+    clearExecutionLease?: boolean;
+    placementBlocked?: {
+      reason: FactoryPlacementBlockReason;
+      detail?: string;
+    };
+    clearPlacementBlocked?: boolean;
   },
 ): FactoryDeliveryLoopIssueInput {
   let preflightStatus = issue.preflightStatus;
-  if (planned.action === "dispatch_preflight") {
+  if (planned.action === "dispatch_preflight" && !extras?.placementBlocked) {
     preflightStatus = "running";
   }
 
   const nextState: FactoryDeliveryLoopState = extras?.triageResult
     ? extras.triageResult.nextState
-    : planned.nextState;
+    : extras?.placementBlocked
+      ? issue.state
+      : planned.nextState;
 
   const nextPr = issue.pr
     ? {
@@ -1406,7 +1687,9 @@ function applyPlannedActionToIssue(
       ? undefined
       : issue.previousStateBeforeEscalation;
 
-  const liveTaskSpec = !planned.deferredByTickCap ? liveTaskSpecForAction(planned.action) : undefined;
+  const liveTaskSpec = !planned.deferredByTickCap && !extras?.placementBlocked
+    ? liveTaskSpecForAction(planned.action)
+    : undefined;
   const cancelledRunningTask = Boolean(planned.cancelTask);
   const dispatchedTaskId = liveTaskSpec
     ? (dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${now}`)
@@ -1416,6 +1699,7 @@ function applyPlannedActionToIssue(
     && issue.lastCompletedTask?.taskId === dispatchedTaskId
     ? issue.lastCompletedTask.assistantMessageId
     : undefined;
+  const acquiredLease = liveTaskSpec ? extras?.executionLease : undefined;
   const nextLiveTask: FactoryDeliveryLoopLiveTask | undefined = liveTaskSpec && dispatchedTaskId
     ? {
       taskId: dispatchedTaskId,
@@ -1426,12 +1710,48 @@ function applyPlannedActionToIssue(
       lastUpdatedAt: now,
       status: "running",
       ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
+      ...(dispatchMeta?.hostInstanceId ?? acquiredLease?.hostInstanceId
+        ? { hostInstanceId: dispatchMeta?.hostInstanceId ?? acquiredLease?.hostInstanceId }
+        : {}),
+      ...(dispatchMeta?.machineId ?? acquiredLease?.machineId
+        ? { machineId: dispatchMeta?.machineId ?? acquiredLease?.machineId }
+        : {}),
+      ...(dispatchMeta?.ownerProjectKey ?? acquiredLease?.ownerProjectKey
+        ? { ownerProjectKey: dispatchMeta?.ownerProjectKey ?? acquiredLease?.ownerProjectKey }
+        : {}),
+      ...(typeof (dispatchMeta?.isContainedOutpost ?? acquiredLease?.isContainedOutpost) === "boolean"
+        ? { isContainedOutpost: dispatchMeta?.isContainedOutpost ?? acquiredLease?.isContainedOutpost }
+        : {}),
+      ...(acquiredLease ? { leaseGeneration: acquiredLease.generation, leaseExpiresAt: acquiredLease.leaseExpiresAt } : {}),
       ...(issue.pr?.headOid ? { targetHeadOid: issue.pr.headOid } : {}),
       ...(priorAssistantMessageId ? { previousAssistantMessageId: priorAssistantMessageId } : {}),
     }
     : (cancelledRunningTask || planned.action === "escalate")
       ? undefined
       : issue.liveTask;
+
+  const nextExecutionLease: FactoryExecutionLease | undefined = acquiredLease
+    ? acquiredLease
+    : (cancelledRunningTask || planned.action === "escalate" || extras?.clearExecutionLease)
+      ? undefined
+      : issue.executionLease;
+
+  const nextLeaseGeneration = Math.max(
+    issue.leaseGeneration ?? 0,
+    issue.executionLease?.generation ?? 0,
+    acquiredLease?.generation ?? 0,
+  ) || undefined;
+
+  const nextPlacementBlockedReason: FactoryPlacementBlockReason | undefined = extras?.placementBlocked
+    ? extras.placementBlocked.reason
+    : (liveTaskSpec || extras?.clearPlacementBlocked || cancelledRunningTask || planned.action === "escalate")
+      ? undefined
+      : issue.placementBlockedReason;
+  const nextPlacementBlockedDetail: string | undefined = extras?.placementBlocked
+    ? extras.placementBlocked.detail
+    : (liveTaskSpec || extras?.clearPlacementBlocked || cancelledRunningTask || planned.action === "escalate")
+      ? undefined
+      : issue.placementBlockedDetail;
 
   const nextLastCompletedTask: FactoryDeliveryLoopLiveTask | undefined = cancelledRunningTask && issue.liveTask
     ? {
@@ -1518,17 +1838,23 @@ function applyPlannedActionToIssue(
   }
 
   const nextOperatorReplyText = isWorktreeDispatch ? undefined : issue.operatorReplyText;
+  const nextAttempts = extras?.placementBlocked ? issue.attempts : planned.nextAttempts;
 
   const changed = nextState !== issue.state
     || preflightStatus !== issue.preflightStatus
     || planned.disarmAutoMerge
     || planned.action === "arm_auto_merge"
-    || !areDeliveryLoopAttemptsEqual(planned.nextAttempts, issue.attempts)
+    || !areDeliveryLoopAttemptsEqual(nextAttempts, issue.attempts)
     || (autoMergeDisarmed !== issue.autoMergeDisarmed
       && JSON.stringify(autoMergeDisarmed) !== JSON.stringify(issue.autoMergeDisarmed))
     || previousStateBeforeEscalation !== issue.previousStateBeforeEscalation
     || (nextLiveTask !== issue.liveTask
       && JSON.stringify(nextLiveTask) !== JSON.stringify(issue.liveTask))
+    || (nextExecutionLease !== issue.executionLease
+      && JSON.stringify(nextExecutionLease) !== JSON.stringify(issue.executionLease))
+    || nextLeaseGeneration !== issue.leaseGeneration
+    || nextPlacementBlockedReason !== issue.placementBlockedReason
+    || nextPlacementBlockedDetail !== issue.placementBlockedDetail
     || (nextLastCompletedTask !== issue.lastCompletedTask
       && JSON.stringify(nextLastCompletedTask) !== JSON.stringify(issue.lastCompletedTask))
     || nextOwningThreadId !== issue.owningThreadId
@@ -1571,7 +1897,7 @@ function applyPlannedActionToIssue(
     ...(issue.agentReviewedHeadOid ? { agentReviewedHeadOid: issue.agentReviewedHeadOid } : {}),
     ...(issue.agentReviewVerdict ? { agentReviewVerdict: issue.agentReviewVerdict } : {}),
     ...(autoMergeDisarmed ? { autoMergeDisarmed } : {}),
-    attempts: planned.nextAttempts,
+    attempts: nextAttempts,
     ...(previousStateBeforeEscalation ? { previousStateBeforeEscalation } : {}),
     ...(issue.untrustedComments ? { untrustedComments: issue.untrustedComments } : {}),
     ...(issue.dagBlocked !== undefined ? { dagBlocked: issue.dagBlocked } : {}),
@@ -1584,6 +1910,14 @@ function applyPlannedActionToIssue(
     ...(nextIntakeTriage ? { intakeTriage: nextIntakeTriage } : {}),
     ...(issue.operatorReplyAt !== undefined ? { operatorReplyAt: issue.operatorReplyAt } : {}),
     ...(nextOperatorReplyText ? { operatorReplyText: nextOperatorReplyText } : {}),
+    ...(issue.authorLogin !== undefined ? { authorLogin: issue.authorLogin } : {}),
+    ...(issue.authorAssociation !== undefined ? { authorAssociation: issue.authorAssociation } : {}),
+    ...(issue.isExternalContributor !== undefined ? { isExternalContributor: issue.isExternalContributor } : {}),
+    ...(issue.placementOverride !== undefined ? { placementOverride: issue.placementOverride } : {}),
+    ...(nextExecutionLease ? { executionLease: nextExecutionLease } : {}),
+    ...(nextLeaseGeneration !== undefined ? { leaseGeneration: nextLeaseGeneration } : {}),
+    ...(nextPlacementBlockedReason !== undefined ? { placementBlockedReason: nextPlacementBlockedReason } : {}),
+    ...(nextPlacementBlockedDetail !== undefined ? { placementBlockedDetail: nextPlacementBlockedDetail } : {}),
   };
 }
 
@@ -1598,6 +1932,11 @@ export function createFactoryDeliveryLoopRuntime(
   const lastTickByProject = new Map<string, FactoryDeliveryLoopTickResult>();
   const lastSyncedIssuesByProject = new Map<string, FactoryDeliveryLoopIssueInput[]>();
   const lastScheduledAtByProject = new Map<string, number>();
+  const lastReconciledRefineryEpochByProject = new Map<string, number>();
+  const lastReclaimByProject = new Map<string, FactoryLeaseReclaimResult>();
+  const heartbeatTracker = new FactoryLeaseHeartbeatTracker();
+  const leaseTtlMs = Math.max(1_000, options.leaseTtlMs ?? DEFAULT_FACTORY_LEASE_TTL_MS);
+  const leaseGraceMs = Math.max(0, options.leaseGraceMs ?? DEFAULT_FACTORY_LEASE_GRACE_MS);
   const inFlightByProject = new Set<string>();
   let dispatchRunSeq = 0;
   let schedulerTimer: ReturnType<typeof setInterval> | undefined;
@@ -1674,12 +2013,24 @@ export function createFactoryDeliveryLoopRuntime(
       ? normalizeEnabledTrackers(policy.intake.trackers)
       : undefined;
     const configSources = resolveDeliveryLoopConfigSources(stored, policy);
+    const mergedPlacement = stored?.placement !== undefined || policy?.placement !== undefined
+      ? mergePlacementPoliciesWithRatchet(stored?.placement, policy?.placement)
+      : undefined;
+    const mergedStageWip = stored?.caps.stageWip !== undefined
+      ? stored.caps.stageWip
+      : policy?.autopilot.maxConcurrentByState;
     // Security boundary: repo-committed .pwragent/FACTORY.md may supply shared
     // intake defaults (linearTeam, label, trackers, redMain, triage threshold)
-    // but can NEVER grant enrollment, live mode, owner logins, or higher caps.
+    // and tighten placement isolation, but can NEVER grant enrollment, live
+    // mode, owner logins, weaker containment, or higher caps.
     const config: FactoryDeliveryLoopConfig = stored
       ? {
         ...stored,
+        caps: {
+          ...stored.caps,
+          ...(mergedStageWip ? { stageWip: mergedStageWip } : {}),
+        },
+        ...(mergedPlacement ? { placement: mergedPlacement } : {}),
         ...(stored.releaseLabel === "factory" && policy?.intake.label
           ? { releaseLabel: policy.intake.label }
           : {}),
@@ -1694,18 +2045,26 @@ export function createFactoryDeliveryLoopRuntime(
           ? { specNeededThreshold: policy.triage.specNeededThreshold }
           : {}),
       }
-      : {
-        ...defaultFactoryDeliveryLoopConfig(projectKey, {
+      : (() => {
+        const base = defaultFactoryDeliveryLoopConfig(projectKey, {
           linearTeamKey: effectiveTeamKey,
           now: 0,
-        }),
-        ...(policy?.intake.label ? { releaseLabel: policy.intake.label } : {}),
-        ...(policyTrackers !== undefined ? { enabledTrackers: policyTrackers } : {}),
-        ...(policy?.intake.redMain !== undefined ? { redMainEnabled: policy.intake.redMain } : {}),
-        ...(policy?.triage.specNeededThreshold !== undefined
-          ? { specNeededThreshold: policy.triage.specNeededThreshold }
-          : {}),
-      };
+        });
+        return {
+          ...base,
+          caps: {
+            ...base.caps,
+            ...(mergedStageWip ? { stageWip: mergedStageWip } : {}),
+          },
+          ...(mergedPlacement ? { placement: mergedPlacement } : {}),
+          ...(policy?.intake.label ? { releaseLabel: policy.intake.label } : {}),
+          ...(policyTrackers !== undefined ? { enabledTrackers: policyTrackers } : {}),
+          ...(policy?.intake.redMain !== undefined ? { redMainEnabled: policy.intake.redMain } : {}),
+          ...(policy?.triage.specNeededThreshold !== undefined
+            ? { specNeededThreshold: policy.triage.specNeededThreshold }
+            : {}),
+        };
+      })();
     return { config, configSources };
   }
 
@@ -1749,6 +2108,8 @@ export function createFactoryDeliveryLoopRuntime(
       githubConnected?: boolean;
       availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
       configSources?: FactoryDeliveryLoopConfigSources;
+      lastReclaim?: FactoryLeaseReclaimResult;
+      placementHosts?: FactoryPlacementHostSummary[];
     },
   ): FactoryDeliveryLoopSnapshot {
     let enrichedIssues = issues;
@@ -1758,6 +2119,7 @@ export function createFactoryDeliveryLoopRuntime(
       enrichedIssues = projected.issues;
       readyFrontIds = projected.readyFrontIds;
     }
+    const effectiveReclaim = trackerMeta?.lastReclaim ?? lastReclaimByProject.get(projectKey);
     return {
       projectKey,
       linearConnected,
@@ -1768,6 +2130,8 @@ export function createFactoryDeliveryLoopRuntime(
       config,
       issues: enrichedIssues,
       ...(tick ? { lastTick: tick } : {}),
+      ...(effectiveReclaim ? { lastReclaim: effectiveReclaim } : {}),
+      ...(trackerMeta?.placementHosts ? { placementHosts: trackerMeta.placementHosts } : {}),
       ...(readyFrontIds ? { readyFrontIds } : {}),
     };
   }
@@ -1840,13 +2204,28 @@ export function createFactoryDeliveryLoopRuntime(
     );
 
     const evaluatedAt = now();
+    // Extend execution leases strictly in-memory for healthy active turns observed
+    // during sync/hydration: zero SQLite commits and zero background timers.
+    for (const issue of currentIssues) {
+      if (issue.executionLease && issue.liveTask?.status === "running") {
+        heartbeatTracker.recordHeartbeat({
+          projectKey: input.projectKey,
+          issueId: issue.id,
+          generation: issue.executionLease.generation,
+          now: evaluatedAt,
+          ttlMs: leaseTtlMs,
+        });
+      }
+    }
+
     const rawTick = evaluateDeliveryLoopTick({
       config,
       issues: currentIssues,
       now: evaluatedAt,
       dryRunOverride: effectiveDryRunOverride,
+      ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
     });
-    const tick: FactoryDeliveryLoopTickResult = syncWarnings.length > 0
+    let tick: FactoryDeliveryLoopTickResult = syncWarnings.length > 0
       ? {
         ...rawTick,
         controls: {
@@ -1896,8 +2275,167 @@ export function createFactoryDeliveryLoopRuntime(
       };
     }
 
+    // Refinery authority gate: automatic delivery-loop placement runs strictly on
+    // the authorized Singleton Refinery host.
+    let currentRefineryEpoch = 0;
+    if (options.evaluateRefineryAuthority) {
+      const refineryDecision = await options.evaluateRefineryAuthority(input.projectKey);
+      currentRefineryEpoch = refineryDecision.epoch ?? 0;
+      if (!refineryDecision.authorized) {
+        const blockedTick: FactoryDeliveryLoopTickResult = {
+          ...tick,
+          controls: {
+            ...tick.controls,
+            ok: false,
+            errors: [
+              ...tick.controls.errors,
+              `Singleton Refinery authority not held (${refineryDecision.reason}): ${refineryDecision.detail}`,
+            ],
+          },
+        };
+        lastTickByProject.set(input.projectKey, blockedTick);
+        return {
+          snapshot: buildSnapshot(
+            input.projectKey,
+            config,
+            linearConnected,
+            currentIssues,
+            blockedTick,
+            syncedReadyFrontIds,
+            trackerMeta,
+          ),
+          tick: blockedTick,
+        };
+      }
+    }
+
+    // Singleton Refinery handoff reconciliation: on Refinery epoch bump, reconcile
+    // all active remote/local leases BEFORE admitting any new work.
+    const defaultLeaseRealityCheck = async (
+      issue: FactoryDeliveryLoopIssueInput,
+      lease: FactoryExecutionLease,
+    ): Promise<FactoryLeaseRealityCheck> => {
+      if (options.checkLeaseReality) {
+        return await options.checkLeaseReality(input.projectKey, issue, lease);
+      }
+      return {
+        kind: "uncertain",
+        reason: "No owner/forge lease reality oracle is wired on this host.",
+      };
+    };
+
+    const preTickLeaseMutations = new Map<string, FactoryDeliveryLoopIssueInput>();
+    if (
+      currentRefineryEpoch > 0
+      && lastReconciledRefineryEpochByProject.get(input.projectKey) !== currentRefineryEpoch
+    ) {
+      const hasActiveLeases = currentIssues.some((item) => Boolean(item.executionLease));
+      if (!hasActiveLeases) {
+        lastReconciledRefineryEpochByProject.set(input.projectKey, currentRefineryEpoch);
+      } else {
+        const handoff = await reconcileLeasesOnRefineryHandoff({
+          projectKey: input.projectKey,
+          newRefineryEpoch: currentRefineryEpoch,
+          issues: currentIssues,
+          now: evaluatedAt,
+          ttlMs: leaseTtlMs,
+          graceMs: leaseGraceMs,
+          heartbeatTracker,
+          checkOwnerAndForgeReality: defaultLeaseRealityCheck,
+          ...(options.releaseCpuCheckout ? { releaseCpuCheckout: options.releaseCpuCheckout } : {}),
+        });
+        currentIssues = handoff.issues;
+        for (const mutated of handoff.mutatedIssues) {
+          preTickLeaseMutations.set(mutated.id, mutated);
+        }
+        if (!handoff.readyForAdmission) {
+          if (preTickLeaseMutations.size > 0) {
+            store.saveIssuesBatch(input.projectKey, [...preTickLeaseMutations.values()]);
+          }
+          const reconcilingTick: FactoryDeliveryLoopTickResult = {
+            ...tick,
+            controls: {
+              ...tick.controls,
+              ok: false,
+              errors: [
+                ...tick.controls.errors,
+                `Refinery handoff (epoch ${currentRefineryEpoch}) is holding admission fail-closed until ${handoff.heldUncertainCount} active remote lease(s) are reconciled.`,
+              ],
+            },
+          };
+          lastTickByProject.set(input.projectKey, reconcilingTick);
+          return {
+            snapshot: buildSnapshot(
+              input.projectKey,
+              config,
+              linearConnected,
+              currentIssues,
+              reconcilingTick,
+              syncedReadyFrontIds,
+              trackerMeta,
+            ),
+            tick: reconcilingTick,
+          };
+        }
+        lastReconciledRefineryEpochByProject.set(input.projectKey, currentRefineryEpoch);
+      }
+    }
+
+    // Bounded stale-lease reclamation: only inspect leases past grace expiry.
+    const hasExpiredLease = currentIssues.some((item) => {
+      if (!item.executionLease) return false;
+      return isFactoryLeasePastGrace({
+        projectKey: input.projectKey,
+        issueId: item.id,
+        lease: item.executionLease,
+        now: evaluatedAt,
+        graceMs: leaseGraceMs,
+        heartbeatTracker,
+      }).pastGrace;
+    });
+    if (hasExpiredLease) {
+      const reclaimed = await reclaimStaleFactoryLeases({
+        projectKey: input.projectKey,
+        issues: currentIssues,
+        now: evaluatedAt,
+        ttlMs: leaseTtlMs,
+        graceMs: leaseGraceMs,
+        dryRun: false,
+        heartbeatTracker,
+        checkOwnerAndForgeReality: defaultLeaseRealityCheck,
+        ...(options.releaseCpuCheckout ? { releaseCpuCheckout: options.releaseCpuCheckout } : {}),
+      });
+      currentIssues = reclaimed.issues;
+      for (const mutated of reclaimed.mutatedIssues) {
+        preTickLeaseMutations.set(mutated.id, mutated);
+      }
+      lastReclaimByProject.set(input.projectKey, reclaimed.result);
+      if (reclaimed.result.entries.length > 0) {
+        tick = {
+          ...tick,
+          reclaimedLeases: reclaimed.result.entries,
+        };
+      }
+    }
+
+    // Re-evaluate planned actions if Refinery handoff reconciliation or stale-lease
+    // reclamation mutated issue lease/task state before port execution.
+    if (preTickLeaseMutations.size > 0) {
+      const refreshed = evaluateDeliveryLoopTick({
+        config,
+        issues: currentIssues,
+        now: evaluatedAt,
+        dryRunOverride: effectiveDryRunOverride,
+        ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
+      });
+      tick = {
+        ...refreshed,
+        ...(tick.reclaimedLeases ? { reclaimedLeases: tick.reclaimedLeases } : {}),
+      };
+    }
+
     // Commit hydrated tracker graph to the persisted DAG ONLY after post-sync
-    // abort, config re-validation, active lease, and warning checks all pass.
+    // abort, config re-validation, active lease, Refinery authority, and warning checks all pass.
     if (commitDagSync) {
       commitDagSync();
     }
@@ -1919,14 +2457,27 @@ export function createFactoryDeliveryLoopRuntime(
     const ports = options.ports;
     const appliedByIssueId = new Map<string, FactoryDeliveryLoopIssueInput>();
     const mutatedIssues: FactoryDeliveryLoopIssueInput[] = [];
+    const mutatedIssueIds = new Set<string>();
+    const recordMutatedIssue = (item: FactoryDeliveryLoopIssueInput): void => {
+      if (mutatedIssueIds.has(item.id)) {
+        const idx = mutatedIssues.findIndex((existing) => existing.id === item.id);
+        if (idx >= 0) mutatedIssues[idx] = item;
+      } else {
+        mutatedIssueIds.add(item.id);
+        mutatedIssues.push(item);
+      }
+    };
     let firstPortError: unknown;
     let portsCompletedCleanly = false;
     try {
       for (const issue of currentIssues) {
         const planned = actionByIssueId.get(issue.id);
         if (!planned) {
-          if (hydratedFromSync && persistedById.get(issue.id) !== JSON.stringify(issue)) {
-            mutatedIssues.push(issue);
+          if (
+            preTickLeaseMutations.has(issue.id)
+            || (hydratedFromSync && persistedById.get(issue.id) !== JSON.stringify(issue))
+          ) {
+            recordMutatedIssue(issue);
           }
           appliedByIssueId.set(issue.id, issue);
           continue;
@@ -1937,6 +2488,7 @@ export function createFactoryDeliveryLoopRuntime(
         let cleanupWorktreeSucceeded = false;
         let disarmSucceeded = false;
         let dispatchSucceeded = false;
+        let placementBlocked: { reason: FactoryPlacementBlockReason; detail?: string } | undefined;
         let transitionSucceeded = false;
         let labelApplied: string | undefined;
         let createdSubtasks: FactoryDeliveryLoopBlockingIssueRef[] | undefined;
@@ -2115,8 +2667,9 @@ export function createFactoryDeliveryLoopRuntime(
             } else {
               const isDispatchAction = planned.action.startsWith("dispatch_") && !planned.deferredByTickCap;
               if (isDispatchAction && ports.dispatchTask) {
-                // Dispatch BEFORE transitioning tracker state so a busy owning thread
-                // or provider error never pollutes Linear state without a running turn.
+                // Dispatch BEFORE transitioning tracker state so a busy owning thread,
+                // fail-closed placement block, or provider error never pollutes Linear
+                // state without a running turn.
                 const result = await ports.dispatchTask({
                   projectKey: input.projectKey,
                   action: planned,
@@ -2125,98 +2678,110 @@ export function createFactoryDeliveryLoopRuntime(
                 });
                 if (result && typeof result === "object") {
                   dispatchMeta = result;
-                }
-                dispatchSucceeded = true;
-              }
-
-              if ((planned.triageLabelToApply || planned.duplicateOf) && ports.applyIssueLabel) {
-                await ports.applyIssueLabel({
-                  projectKey: input.projectKey,
-                  issueId: issue.id,
-                  issueKey: issue.key,
-                  ...(issue.source ? { source: issue.source } : {}),
-                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                  ...(planned.triageLabelToApply ? { label: planned.triageLabelToApply } : {}),
-                  ...(planned.duplicateOf ? { duplicateOf: planned.duplicateOf } : {}),
-                });
-                labelApplied = planned.triageLabelToApply;
-              } else if (planned.triageLabelToApply && isLocalDeliveryLoopIssue(issue)) {
-                labelApplied = planned.triageLabelToApply;
-              }
-
-              if (
-                planned.recordedDisposition?.disposition === "split_into_subtasks"
-                && planned.recordedDisposition.subtasks
-                && planned.recordedDisposition.subtasks.length > 0
-                && ports.createSubtasks
-              ) {
-                createdSubtasks = await ports.createSubtasks({
-                  projectKey: input.projectKey,
-                  parentIssue: issue,
-                  subtasks: planned.recordedDisposition.subtasks,
-                });
-              }
-
-              if (planned.nextState !== planned.state && ports.transitionIssueState) {
-                await ports.transitionIssueState({
-                  projectKey: input.projectKey,
-                  issueId: issue.id,
-                  issueKey: issue.key,
-                  ...(issue.source ? { source: issue.source } : {}),
-                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                  ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
-                  previousState: planned.state,
-                  nextState: planned.nextState,
-                  reason: planned.reason,
-                });
-                transitionSucceeded = true;
-              } else if (planned.nextState !== planned.state && !ports.transitionIssueState) {
-                transitionSucceeded = true;
-              }
-
-              if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
-                await ports.armAutoMerge({
-                  projectKey: input.projectKey,
-                  prNumber: issue.pr.number,
-                  headOid: issue.pr.headOid,
-                });
-              } else if (
-                planned.action === "escalate"
-                && planned.notifyEscalation !== false
-                && ports.postEscalationComment
-              ) {
-                await ports.postEscalationComment({
-                  projectKey: input.projectKey,
-                  issueId: issue.id,
-                  issueKey: issue.key,
-                  ...(issue.source ? { source: issue.source } : {}),
-                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                  reason: planned.reason,
-                });
-              } else if (
-                planned.action === "transition_state"
-                && planned.recordedDisposition
-                && planned.recordedDisposition.disposition !== "pr_opened"
-                && ports.postIssueComment
-              ) {
-                const enrichedDisp = createdSubtasks && planned.recordedDisposition.subtasks
-                  ? {
-                    ...planned.recordedDisposition,
-                    subtasks: planned.recordedDisposition.subtasks.map((sub, idx) => ({
-                      ...sub,
-                      ...(createdSubtasks?.[idx]?.id ? { createdIssueId: createdSubtasks[idx]!.id } : {}),
-                      ...(createdSubtasks?.[idx]?.key && !sub.key ? { key: createdSubtasks[idx]!.key } : {}),
-                    })),
+                  if (result.placed === false) {
+                    placementBlocked = {
+                      reason: result.blockReason ?? "no_eligible_host_with_capacity",
+                      ...(result.blockDetail ? { detail: result.blockDetail } : {}),
+                    };
+                    planned.placementBlockedReason = placementBlocked.reason;
+                  } else {
+                    dispatchSucceeded = true;
                   }
-                  : planned.recordedDisposition;
-                await ports.postIssueComment({
-                  projectKey: input.projectKey,
-                  issueId: issue.id,
-                  issueKey: issue.key,
-                  ...(issue.source ? { source: issue.source } : {}),
-                  ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
-                  body: formatDispositionCommentBody(issue.key, enrichedDisp),
-                });
+                } else {
+                  dispatchSucceeded = true;
+                }
+              }
+
+              if (!placementBlocked) {
+                if ((planned.triageLabelToApply || planned.duplicateOf) && ports.applyIssueLabel) {
+                  await ports.applyIssueLabel({
+                    projectKey: input.projectKey,
+                    issueId: issue.id,
+                    issueKey: issue.key,
+                    ...(issue.source ? { source: issue.source } : {}),
+                    ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                    ...(planned.triageLabelToApply ? { label: planned.triageLabelToApply } : {}),
+                    ...(planned.duplicateOf ? { duplicateOf: planned.duplicateOf } : {}),
+                  });
+                  labelApplied = planned.triageLabelToApply;
+                } else if (planned.triageLabelToApply && isLocalDeliveryLoopIssue(issue)) {
+                  labelApplied = planned.triageLabelToApply;
+                }
+
+                if (
+                  planned.recordedDisposition?.disposition === "split_into_subtasks"
+                  && planned.recordedDisposition.subtasks
+                  && planned.recordedDisposition.subtasks.length > 0
+                  && ports.createSubtasks
+                ) {
+                  createdSubtasks = await ports.createSubtasks({
+                    projectKey: input.projectKey,
+                    parentIssue: issue,
+                    subtasks: planned.recordedDisposition.subtasks,
+                  });
+                }
+
+                if (planned.nextState !== planned.state && ports.transitionIssueState) {
+                  await ports.transitionIssueState({
+                    projectKey: input.projectKey,
+                    issueId: issue.id,
+                    issueKey: issue.key,
+                    ...(issue.source ? { source: issue.source } : {}),
+                    ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                    ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
+                    previousState: planned.state,
+                    nextState: planned.nextState,
+                    reason: planned.reason,
+                  });
+                  transitionSucceeded = true;
+                } else if (planned.nextState !== planned.state && !ports.transitionIssueState) {
+                  transitionSucceeded = true;
+                }
+
+                if (planned.action === "arm_auto_merge" && issue.pr && ports.armAutoMerge) {
+                  await ports.armAutoMerge({
+                    projectKey: input.projectKey,
+                    prNumber: issue.pr.number,
+                    headOid: issue.pr.headOid,
+                  });
+                } else if (
+                  planned.action === "escalate"
+                  && planned.notifyEscalation !== false
+                  && ports.postEscalationComment
+                ) {
+                  await ports.postEscalationComment({
+                    projectKey: input.projectKey,
+                    issueId: issue.id,
+                    issueKey: issue.key,
+                    ...(issue.source ? { source: issue.source } : {}),
+                    ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                    reason: planned.reason,
+                  });
+                } else if (
+                  planned.action === "transition_state"
+                  && planned.recordedDisposition
+                  && planned.recordedDisposition.disposition !== "pr_opened"
+                  && ports.postIssueComment
+                ) {
+                  const enrichedDisp = createdSubtasks && planned.recordedDisposition.subtasks
+                    ? {
+                      ...planned.recordedDisposition,
+                      subtasks: planned.recordedDisposition.subtasks.map((sub, idx) => ({
+                        ...sub,
+                        ...(createdSubtasks?.[idx]?.id ? { createdIssueId: createdSubtasks[idx]!.id } : {}),
+                        ...(createdSubtasks?.[idx]?.key && !sub.key ? { key: createdSubtasks[idx]!.key } : {}),
+                      })),
+                    }
+                    : planned.recordedDisposition;
+                  await ports.postIssueComment({
+                    projectKey: input.projectKey,
+                    issueId: issue.id,
+                    issueKey: issue.key,
+                    ...(issue.source ? { source: issue.source } : {}),
+                    ...(issue.sourceTodoId ? { sourceTodoId: issue.sourceTodoId } : {}),
+                    body: formatDispositionCommentBody(issue.key, enrichedDisp),
+                  });
+                }
               }
 
               if (labelApplied || (createdSubtasks && createdSubtasks.length > 0)) {
@@ -2254,18 +2819,78 @@ export function createFactoryDeliveryLoopRuntime(
             },
             allocateDispatchSeq: () => ++dispatchRunSeq,
           });
-          if (applied !== issue) mutatedIssues.push(applied);
+          if (applied !== issue || preTickLeaseMutations.has(issue.id)) {
+            recordMutatedIssue(applied);
+          }
           appliedByIssueId.set(issue.id, applied);
           continue;
         }
 
-        const nextDispatchSeq = !planned.deferredByTickCap && liveTaskSpecForAction(planned.action)
-          ? ++dispatchRunSeq
-          : 0;
-        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, triageExtras);
+        // Release stale lease / CPU checkout when a previously running task finished,
+        // was cancelled, or escalated.
+        const taskNoLongerRunning = Boolean(
+          issue.executionLease
+          && (Boolean(planned.cancelTask)
+            || planned.action === "escalate"
+            || !issue.liveTask
+            || issue.liveTask.status !== "running"),
+        );
+        if (taskNoLongerRunning && issue.executionLease) {
+          heartbeatTracker.clear(input.projectKey, issue.id, issue.executionLease.generation);
+          if (options.releaseCpuCheckout) {
+            await options.releaseCpuCheckout(issue.executionLease).catch(() => undefined);
+          }
+        }
+
+        // Acquire a fresh monotonic execution lease on successful dispatch.
+        const liveTaskSpec = !planned.deferredByTickCap && !placementBlocked
+          ? liveTaskSpecForAction(planned.action)
+          : undefined;
+        let acquiredLease: FactoryExecutionLease | undefined;
+        if (liveTaskSpec) {
+          const dispatchedTaskId = dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${evaluatedAt}`;
+          const leaseResult = acquireFactoryExecutionLease({
+            projectKey: input.projectKey,
+            issue,
+            hostInstanceId: dispatchMeta?.hostInstanceId ?? options.localInstanceId ?? "local",
+            ...(dispatchMeta?.hostLabel ? { hostLabel: dispatchMeta.hostLabel } : {}),
+            ...(dispatchMeta?.machineId ? { machineId: dispatchMeta.machineId } : {}),
+            ...(dispatchMeta?.ownerProjectKey ? { ownerProjectKey: dispatchMeta.ownerProjectKey } : {}),
+            ...(dispatchMeta?.isContainedOutpost !== undefined
+              ? { isContainedOutpost: dispatchMeta.isContainedOutpost }
+              : {}),
+            threadRef: dispatchedTaskId,
+            ...(dispatchMeta?.owningWorktreePath ? { worktreePath: dispatchMeta.owningWorktreePath } : {}),
+            role: liveTaskSpec.role,
+            category: planned.dispatchCategory ?? liveTaskSpec.category,
+            refineryEpoch: dispatchMeta?.refineryEpoch ?? currentRefineryEpoch,
+            now: evaluatedAt,
+            ttlMs: leaseTtlMs,
+            ...(dispatchMeta?.cpuCheckoutRequestId ? { cpuCheckoutRequestId: dispatchMeta.cpuCheckoutRequestId } : {}),
+            heartbeatTracker,
+            allowReplaceExisting: true,
+          });
+          if (leaseResult.ok) {
+            acquiredLease = leaseResult.lease;
+          }
+        }
+
+        const nextDispatchSeq = liveTaskSpec ? ++dispatchRunSeq : 0;
+        const mergedExtras: Parameters<typeof applyPlannedActionToIssue>[5] = (
+          triageExtras || acquiredLease || taskNoLongerRunning || placementBlocked
+        )
+          ? {
+            ...(triageExtras ?? {}),
+            ...(acquiredLease ? { executionLease: acquiredLease } : {}),
+            ...(taskNoLongerRunning && !acquiredLease ? { clearExecutionLease: true } : {}),
+            ...(placementBlocked ? { placementBlocked } : {}),
+          }
+          : undefined;
+        const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta, nextDispatchSeq, mergedExtras);
         const changed = applied !== issue
+          || preTickLeaseMutations.has(applied.id)
           || (hydratedFromSync && persistedById.get(applied.id) !== JSON.stringify(applied));
-        if (changed) mutatedIssues.push(applied);
+        if (changed) recordMutatedIssue(applied);
         appliedByIssueId.set(issue.id, applied);
       }
       portsCompletedCleanly = firstPortError === undefined;
@@ -2466,9 +3091,18 @@ export function createFactoryDeliveryLoopRuntime(
         : projectIssuesWithDag(cmd.projectKey, baseIssues);
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
         config.enrolled && projected.issues.length > 0
-          ? evaluateDeliveryLoopTick({ config, issues: projected.issues, now: now(), dryRunOverride: true })
+          ? evaluateDeliveryLoopTick({
+            config,
+            issues: projected.issues,
+            now: now(),
+            dryRunOverride: true,
+            ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
+          })
           : undefined
       );
+      const placementHosts = options.listPlacementHosts
+        ? await options.listPlacementHosts(cmd.projectKey).catch(() => undefined)
+        : undefined;
       return buildSnapshot(
         cmd.projectKey,
         config,
@@ -2476,7 +3110,89 @@ export function createFactoryDeliveryLoopRuntime(
         projected.issues,
         cachedTick,
         projected.readyFrontIds,
-        { githubConnected, availableTrackers, configSources },
+        {
+          githubConnected,
+          availableTrackers,
+          configSources,
+          ...(placementHosts ? { placementHosts } : {}),
+        },
+      );
+    }
+
+    if (cmd.action === "reclaim_leases") {
+      const dryRun = cmd.dryRun === true;
+      if (!dryRun) {
+        requireLease();
+      }
+      const {
+        config,
+        linearConnected,
+        githubConnected,
+        availableTrackers,
+        configSources,
+        policy,
+      } = await resolveConfig(cmd.projectKey);
+      if (!dryRun) {
+        requireLease();
+      }
+      const storedIssues = store.listIssues(cmd.projectKey);
+      const evaluatedAt = now();
+      const reclaimed = await reclaimStaleFactoryLeases({
+        projectKey: cmd.projectKey,
+        issues: storedIssues,
+        now: evaluatedAt,
+        ttlMs: leaseTtlMs,
+        graceMs: leaseGraceMs,
+        ...(cmd.maxReclaim !== undefined ? { maxReclaim: cmd.maxReclaim } : {}),
+        dryRun,
+        heartbeatTracker,
+        checkOwnerAndForgeReality: async (issue, lease) => {
+          if (options.checkLeaseReality) {
+            return await options.checkLeaseReality(cmd.projectKey, issue, lease);
+          }
+          return {
+            kind: "uncertain",
+            reason: "No owner/forge lease reality oracle is wired on this host.",
+          };
+        },
+        ...(options.releaseCpuCheckout ? { releaseCpuCheckout: options.releaseCpuCheckout } : {}),
+      });
+      if (!dryRun && reclaimed.mutatedIssues.length > 0) {
+        store.saveIssuesBatch(cmd.projectKey, reclaimed.mutatedIssues);
+        if (dagStore) {
+          syncMutatedDeliveryLoopIssuesToDag({
+            projectKey: cmd.projectKey,
+            dagStore,
+            issues: reclaimed.mutatedIssues,
+            now: evaluatedAt,
+          });
+        }
+        lastSyncedIssuesByProject.delete(cmd.projectKey);
+      }
+      lastReclaimByProject.set(cmd.projectKey, reclaimed.result);
+      const projected = projectIssuesWithDag(cmd.projectKey, reclaimed.issues);
+      const cachedTick = config.enrolled && projected.issues.length > 0
+        ? evaluateDeliveryLoopTick({
+          config,
+          issues: projected.issues,
+          now: evaluatedAt,
+          dryRunOverride: true,
+          ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
+        })
+        : undefined;
+      return buildSnapshot(
+        cmd.projectKey,
+        config,
+        linearConnected,
+        projected.issues,
+        cachedTick,
+        projected.readyFrontIds,
+        {
+          githubConnected,
+          availableTrackers,
+          configSources,
+          lastReclaim: reclaimed.result,
+        },
       );
     }
 
@@ -2519,6 +3235,7 @@ export function createFactoryDeliveryLoopRuntime(
     let nextConfig: FactoryDeliveryLoopConfig = current;
     const explicitPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
     const clearedPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
+    let explicitStageWip = false;
 
     switch (cmd.action) {
       case "enroll":
@@ -2615,20 +3332,91 @@ export function createFactoryDeliveryLoopRuntime(
         lastSyncedIssuesByProject.delete(cmd.projectKey);
         break;
       }
-      case "update_caps":
+      case "update_caps": {
+        if (cmd.caps.stageWip !== undefined) {
+          explicitStageWip = true;
+        }
+        const mergedStageWip = cmd.caps.stageWip !== undefined
+          ? {
+            implement: current.caps.stageWip?.implement ?? 2,
+            fix: current.caps.stageWip?.fix ?? 2,
+            review: current.caps.stageWip?.review ?? 2,
+            preflight: current.caps.stageWip?.preflight ?? 2,
+            reservedReviewSlots: current.caps.stageWip?.reservedReviewSlots ?? 1,
+            ...(current.caps.stageWip?.maxTotalConcurrent !== undefined
+              ? { maxTotalConcurrent: current.caps.stageWip.maxTotalConcurrent }
+              : {}),
+            ...cmd.caps.stageWip,
+          }
+          : current.caps.stageWip;
+        const { perTick: _cmdPerTick, stageWip: _cmdStageWip, ...restCaps } = cmd.caps;
         nextConfig = {
           ...current,
           caps: {
             ...current.caps,
-            ...cmd.caps,
+            ...restCaps,
             perTick: {
               ...current.caps.perTick,
               ...(cmd.caps.perTick ?? {}),
             },
+            ...(mergedStageWip !== undefined ? { stageWip: mergedStageWip } : {}),
           },
           updatedAt,
         };
         break;
+      }
+      case "set_placement_policy": {
+        nextConfig = { ...current, updatedAt };
+        if (cmd.placement === null) {
+          clearedPolicyKeys.add("placement");
+          delete nextConfig.placement;
+          if (currentPolicy?.placement !== undefined) {
+            nextConfig.placement = mergePlacementPoliciesWithRatchet(undefined, currentPolicy.placement);
+          }
+        } else {
+          explicitPolicyKeys.add("placement");
+          nextConfig.placement = mergePlacementPoliciesWithRatchet(cmd.placement, currentPolicy?.placement);
+        }
+        break;
+      }
+      case "set_item_placement": {
+        const storedList = store.listIssues(cmd.projectKey);
+        const existing = storedList.find((entry) => entry.id === cmd.issueId)
+          ?? lastSyncedIssuesByProject.get(cmd.projectKey)?.find((entry) => entry.id === cmd.issueId);
+        if (!existing) {
+          throw new Error(`Factory delivery loop item '${cmd.issueId}' was not found for project '${cmd.projectKey}'.`);
+        }
+        const {
+          placementOverride: _prevOverride,
+          placementBlockedReason: _prevBlockedReason,
+          placementBlockedDetail: _prevBlockedDetail,
+          ...restExisting
+        } = existing;
+        const updated: FactoryDeliveryLoopIssueInput = {
+          ...restExisting,
+          ...(cmd.override !== null
+            ? {
+              placementOverride: {
+                ...cmd.override,
+                updatedAt,
+              },
+            }
+            : {}),
+          updatedAt: existing.updatedAt,
+        };
+        if (JSON.stringify(updated) !== JSON.stringify(existing)) {
+          const persisted = { ...updated, updatedAt };
+          store.saveIssuesBatch(cmd.projectKey, [persisted]);
+          const cached = lastSyncedIssuesByProject.get(cmd.projectKey);
+          if (cached) {
+            lastSyncedIssuesByProject.set(
+              cmd.projectKey,
+              cached.map((entry) => (entry.id === persisted.id ? persisted : entry)),
+            );
+          }
+        }
+        break;
+      }
       case "add_owner_login": {
         const lower = cmd.login.toLowerCase();
         const exists = current.ownerLogins.some((entry) => entry.toLowerCase() === lower);
@@ -2701,6 +3489,16 @@ export function createFactoryDeliveryLoopRuntime(
               : {}),
           blockedBy: cmd.item.blockedBy ?? existing?.blockedBy ?? [],
           preflightStatus: cmd.item.preflightStatus ?? existing?.preflightStatus ?? "skipped",
+          ...(cmd.item.placementOverride !== undefined
+            ? { placementOverride: { ...cmd.item.placementOverride, updatedAt } }
+            : existing?.placementOverride !== undefined
+              ? { placementOverride: existing.placementOverride }
+              : {}),
+          ...(cmd.item.isExternalContributor !== undefined
+            ? { isExternalContributor: cmd.item.isExternalContributor }
+            : existing?.isExternalContributor !== undefined
+              ? { isExternalContributor: existing.isExternalContributor }
+              : {}),
           updatedAt: existing?.updatedAt ?? updatedAt,
         };
         if (!existing || JSON.stringify(upserted) !== JSON.stringify(existing)) {
@@ -2784,12 +3582,14 @@ export function createFactoryDeliveryLoopRuntime(
       cmd.action !== "upsert_local_item"
       && cmd.action !== "transition_local_item"
       && cmd.action !== "record_operator_reply"
+      && cmd.action !== "set_item_placement"
     ) {
       const persisted = toStoredDeliveryLoopConfig(
         nextConfig,
         storedConfig,
         explicitPolicyKeys,
         clearedPolicyKeys,
+        explicitStageWip,
       );
       store.saveConfig(persisted);
       nextSources = resolveDeliveryLoopConfigSources(persisted, currentPolicy);
@@ -2808,7 +3608,13 @@ export function createFactoryDeliveryLoopRuntime(
       : storedIssues;
     const projected = projectIssuesWithDag(cmd.projectKey, baseIssues);
     const tick = nextConfig.enrolled && projected.issues.length > 0
-      ? evaluateDeliveryLoopTick({ config: nextConfig, issues: projected.issues, now: updatedAt, dryRunOverride: true })
+      ? evaluateDeliveryLoopTick({
+        config: nextConfig,
+        issues: projected.issues,
+        now: updatedAt,
+        dryRunOverride: true,
+        ...(currentPolicy?.placement ? { repoPlacementPolicy: currentPolicy.placement } : {}),
+      })
       : undefined;
     if (tick) lastTickByProject.set(cmd.projectKey, tick);
     else lastTickByProject.delete(cmd.projectKey);

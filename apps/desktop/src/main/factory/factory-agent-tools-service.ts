@@ -104,6 +104,9 @@ export interface FactoryProjectSetupPorts {
   listSkills(projectKey: string): Promise<FactoryProjectSkill[]>;
   readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
   enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
+  setItemPlacement?(
+    args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "set_item_placement" }>,
+  ): Promise<unknown>;
   linearDiscovery(): "missing" | "untested" | "unsupported" | "ready" | "failed";
 }
 
@@ -135,6 +138,7 @@ export async function handleFactoryProjectSetup(
         review: policy.review,
         seats: policy.seats,
         riskRouting: policy.riskRouting,
+        ...(policy.placement ? { placement: policy.placement } : {}),
         instructions: policy.instructionsMarkdown?.slice(0, 1024),
         repoWorkflows: policy.repoWorkflows?.map((document) => ({ name: document.name, path: document.path })),
       },
@@ -164,6 +168,13 @@ export async function handleFactoryProjectSetup(
       return { ok: false, error: { code: "policy_blocked", message: "Change live enrollment from the Factory operator controls." } };
     }
     return { ok: true, data: { projectKey, deliveryLoop } };
+  }
+  if (args.action === "set_item_placement") {
+    if (!ports.setItemPlacement) {
+      return { ok: false, error: { code: "provider_unavailable", message: "Delivery loop item placement is unavailable." } };
+    }
+    const result = await ports.setItemPlacement(args);
+    return { ok: true, data: { projectKey, issueId: args.issueId, placement: result } };
   }
 
   const library = ports.readLibrary();

@@ -15,6 +15,8 @@ import {
   type FactoryDeliveryLoopConfigSource,
   type FactoryDeliveryLoopIssueInput,
   type FactoryDeliveryLoopSnapshot,
+  type FactoryDeliveryLoopWipStage,
+  type FactoryItemPlacementOverride,
   type FactoryTrackerKind,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
@@ -38,6 +40,19 @@ import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-activ
 
 const EMPTY_BACKLOG_STALENESS_MAP: ReadonlyMap<string, ThreadTodoStalenessThreadContext> = new Map();
 import type { FactoryDeliveryLoopCommandOutcome } from "./FactoryDeliveryLoopPanel";
+import {
+  BacklogBlockedReason,
+  BacklogPlacementSelect,
+  DeliveryLoopCapacityStrip,
+  HostPill,
+  LeaseIndicator,
+  PlacementBadge,
+  ReclaimDisclosure,
+  deriveIssueLeaseIndicator,
+  formatPlacementBlockDisplay,
+  issueRequiresLockedOutpost,
+  toPlacementHostUiOptions,
+} from "./FactoryPlacementControls";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
   buildBacklogStartRequest,
@@ -374,6 +389,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const [dispatchedIds, setDispatchedIds] = useState<Record<string, boolean>>({});
   const [doneIds, setDoneIds] = useState<Record<string, boolean>>({});
   const [selectedHostByTodoId, setSelectedHostByTodoId] = useState<Record<string, string>>({});
+  const [reclaimExpanded, setReclaimExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string>();
   const [actionError, setActionError] = useState("");
   const [staleBusy, setStaleBusy] = useState(false);
@@ -483,6 +499,78 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   );
   const redMainOn = Boolean(deliveryLoopSnapshot?.config.redMainEnabled);
   const sourceProvenance = deliveryLoopSnapshot ? formatSourceProvenance(deliveryLoopSnapshot) : undefined;
+  const placementUiHosts = useMemo(
+    () => toPlacementHostUiOptions(deliveryLoopSnapshot?.placementHosts),
+    [deliveryLoopSnapshot?.placementHosts],
+  );
+  const onlineHostCount = useMemo(
+    () => placementUiHosts.filter((host) => host.state !== "offline").length,
+    [placementUiHosts],
+  );
+  const onlineContainedCount = useMemo(
+    () => placementUiHosts.filter((host) => host.kind === "outpost" && host.state !== "offline").length,
+    [placementUiHosts],
+  );
+  const effectiveStageCaps = deliveryLoopSnapshot?.config.caps.stageWip
+    ?? deliveryLoopSnapshot?.lastTick?.wipOccupancy?.caps;
+  const stageOccupancy = useMemo<Record<FactoryDeliveryLoopWipStage, number>>(() => {
+    if (deliveryLoopSnapshot?.lastTick?.wipOccupancy?.active) {
+      const a = deliveryLoopSnapshot.lastTick.wipOccupancy.active;
+      return {
+        implement: a.implement,
+        fix: a.fix,
+        review: a.review,
+        preflight: a.preflight,
+      };
+    }
+    const counts: Record<FactoryDeliveryLoopWipStage, number> = {
+      implement: 0,
+      fix: 0,
+      review: 0,
+      preflight: 0,
+    };
+    for (const issue of pipelineIssues) {
+      const task = issue.liveTask;
+      if (!task || task.status !== "running") continue;
+      if (task.role === "reviewer") counts.review += 1;
+      else if (task.role === "researcher" || task.category === "preflight") counts.preflight += 1;
+      else if (task.role === "fixer") counts.fix += 1;
+      else counts.implement += 1;
+    }
+    return counts;
+  }, [deliveryLoopSnapshot?.lastTick?.wipOccupancy?.active, pipelineIssues]);
+  const totalStageSlotsUsed = stageOccupancy.implement + stageOccupancy.fix + stageOccupancy.review + stageOccupancy.preflight;
+  const totalStageSlotsCap = effectiveStageCaps
+    ? (effectiveStageCaps.maxTotalConcurrent
+      ?? (effectiveStageCaps.implement
+        + effectiveStageCaps.fix
+        + effectiveStageCaps.review
+        + effectiveStageCaps.preflight
+        + effectiveStageCaps.reservedReviewSlots))
+    : undefined;
+  const reclaimEntries = useMemo(
+    () => deliveryLoopSnapshot?.lastReclaim?.entries ?? deliveryLoopSnapshot?.lastTick?.reclaimedLeases ?? [],
+    [deliveryLoopSnapshot?.lastReclaim?.entries, deliveryLoopSnapshot?.lastTick?.reclaimedLeases],
+  );
+  const wouldReclaimIssueIds = useMemo(
+    () => new Set(
+      reclaimEntries
+        .filter((entry) => entry.disposition === "would_reclaim")
+        .map((entry) => entry.issueId),
+    ),
+    [reclaimEntries],
+  );
+  const projectPlacementTarget = deliveryLoopSnapshot?.config.placement?.executionTarget ?? "any";
+
+  const handleSetItemPlacement = (issueId: string, override: FactoryItemPlacementOverride | null) => {
+    if (!onDeliveryLoopCommand || !deliveryLoopSnapshot || deliveryLoopBusy) return;
+    void onDeliveryLoopCommand({
+      action: "set_item_placement",
+      projectKey: deliveryLoopSnapshot.projectKey,
+      issueId,
+      override,
+    });
+  };
 
   const rows = useMemo<UnifiedBacklogRow[]>(() => {
     const list: UnifiedBacklogRow[] = [];
@@ -857,32 +945,45 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 </span>
               )
             ) : null}
-            <div className="factory-loop-card__wip">
-              <span className="factory-loop-card__wip-lbl">WIP cap</span>
-              <div className="factory-stepper" role="group" aria-label="WIP cap">
-                <button
-                  type="button"
-                  aria-label="Lower WIP cap"
-                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
-                  onClick={() => handleStepWip(-1)}
-                >
-                  −
-                </button>
-                <span className="factory-num" aria-live="polite">{wipCap}</span>
-                <button
-                  type="button"
-                  aria-label="Raise WIP cap"
-                  disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 9}
-                  onClick={() => handleStepWip(1)}
-                >
-                  +
-                </button>
+            {!effectiveStageCaps ? (
+              <div className="factory-loop-card__wip">
+                <span className="factory-loop-card__wip-lbl">WIP cap</span>
+                <div className="factory-stepper" role="group" aria-label="WIP cap">
+                  <button
+                    type="button"
+                    aria-label="Lower WIP cap"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap <= 1}
+                    onClick={() => handleStepWip(-1)}
+                  >
+                    −
+                  </button>
+                  <span className="factory-num" aria-live="polite">{wipCap}</span>
+                  <button
+                    type="button"
+                    aria-label="Raise WIP cap"
+                    disabled={deliveryLoopBusy || !onDeliveryLoopCommand || wipCap >= 9}
+                    onClick={() => handleStepWip(1)}
+                  >
+                    +
+                  </button>
+                </div>
               </div>
-            </div>
+            ) : null}
             <span className="factory-loop-card__pipe-count factory-num">
-              {pipelineIssues.length} of {wipCap} in pipeline
+              {totalStageSlotsCap !== undefined
+                ? `${totalStageSlotsUsed} of ${totalStageSlotsCap} slots in use`
+                : `${pipelineIssues.length} of ${wipCap} in pipeline`}
             </span>
           </div>
+
+          {effectiveStageCaps ? (
+            <DeliveryLoopCapacityStrip
+              occupancy={stageOccupancy}
+              caps={effectiveStageCaps}
+              hostCount={onlineHostCount}
+              containedCount={onlineContainedCount}
+            />
+          ) : null}
 
           <div className="factory-loop-card__sources">
             <span className="factory-loop-card__sources-lbl" id="factory-loop-sources-label">Watching</span>
@@ -974,40 +1075,95 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             ) : null}
           </div>
 
+          {(!loopLive || Boolean(deliveryLoopSnapshot.lastReclaim?.dryRun)) && reclaimEntries.length > 0 ? (
+            <ReclaimDisclosure
+              entries={reclaimEntries}
+              expanded={reclaimExpanded}
+              onToggle={() => setReclaimExpanded((prev) => !prev)}
+            />
+          ) : null}
+
           {loopEnrolled ? (
             pipelineIssues.length > 0 ? (
               <div className="factory-loop-pipe" role="list">
-                {pipelineIssues.map((issue) => (
-                  <div key={issue.id} className="factory-loop-pipe__row" role="listitem">
-                    <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
-                    <span className="factory-loop-pipe__title">{issue.title}</span>
-                    <span className="factory-loop-pipe__meta">
-                      <span>{formatPipelineStage(issue)}</span>
-                      {issue.pr ? (
-                        <>
-                          <span>·</span>
-                          {onJumpToPr ? (
-                            <button
-                              type="button"
-                              className="button button--ghost factory-btn--sm factory-mono"
-                              onClick={() => onJumpToPr(issue.pr!.number)}
-                            >
-                              #{issue.pr.number}
-                            </button>
-                          ) : (
-                            <span className="factory-mono">#{issue.pr.number}</span>
-                          )}
-                        </>
+                {pipelineIssues.map((issue) => {
+                  const blockDisplay = issue.placementBlockedReason
+                    ? formatPlacementBlockDisplay(issue.placementBlockedReason, issue.placementBlockedDetail)
+                    : undefined;
+                  const lease = issue.executionLease;
+                  const hostKind: "local" | "peer" | "outpost" = (
+                    lease?.isContainedOutpost || issue.liveTask?.isContainedOutpost
+                  )
+                    ? "outpost"
+                    : (lease && localInstanceId && lease.hostInstanceId !== localInstanceId && lease.hostInstanceId !== "local")
+                      ? "peer"
+                      : "local";
+                  const hostName = lease?.hostLabel ?? issue.liveTask?.hostLabel ?? lease?.hostInstanceId;
+                  const leaseIndicator = lease
+                    ? deriveIssueLeaseIndicator(lease, {
+                      now: Date.now(),
+                      dryRun: !loopLive,
+                      wouldReclaim: wouldReclaimIssueIds.has(issue.id),
+                    })
+                    : undefined;
+                  return (
+                    <div
+                      key={issue.id}
+                      className="factory-loop-pipe__row"
+                      role="listitem"
+                      data-blocked={blockDisplay ? "true" : undefined}
+                    >
+                      <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
+                      <span className="factory-loop-pipe__title">{issue.title}</span>
+                      <span className="factory-loop-pipe__meta">
+                        {blockDisplay ? (
+                          <>
+                            {issue.isExternalContributor || issue.pr?.isCrossRepository
+                              ? <PlacementBadge kind="external" />
+                              : null}
+                            <PlacementBadge kind="blocked" targetLabel={blockDisplay.targetLabel} />
+                          </>
+                        ) : (
+                          <>
+                            <span>{formatPipelineStage(issue)}</span>
+                            {issue.pr ? (
+                              <>
+                                <span>·</span>
+                                {onJumpToPr ? (
+                                  <button
+                                    type="button"
+                                    className="button button--ghost factory-btn--sm factory-mono"
+                                    onClick={() => onJumpToPr(issue.pr!.number)}
+                                  >
+                                    #{issue.pr.number}
+                                  </button>
+                                ) : (
+                                  <span className="factory-mono">#{issue.pr.number}</span>
+                                )}
+                              </>
+                            ) : null}
+                            {hostName ? (
+                              <>
+                                <span>·</span>
+                                <span className="factory-loop-pipe__place">
+                                  {lease || issue.liveTask?.isContainedOutpost ? (
+                                    <HostPill label={hostName} kind={hostKind} />
+                                  ) : (
+                                    <span>{hostName}</span>
+                                  )}
+                                  {leaseIndicator ? <LeaseIndicator {...leaseIndicator} /> : null}
+                                </span>
+                              </>
+                            ) : null}
+                          </>
+                        )}
+                      </span>
+                      {blockDisplay ? (
+                        <span className="factory-loop-pipe__reason">{blockDisplay.message}</span>
                       ) : null}
-                      {issue.liveTask?.hostLabel ? (
-                        <>
-                          <span>·</span>
-                          <span>{issue.liveTask.hostLabel}</span>
-                        </>
-                      ) : null}
-                    </span>
-                  </div>
-                ))}
+                    </div>
+                  );
+                })}
               </div>
             ) : (
               <p className="factory-loop-card__empty">
@@ -1109,6 +1265,19 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             const loopRowNote = row.issue && !dispatched ? loopDispatchNote : undefined;
             const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
             const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
+            const isExternalIssue = Boolean(row.issue?.isExternalContributor || row.issue?.pr?.isCrossRepository);
+            const lockedToOutpost = Boolean(
+              row.issue && issueRequiresLockedOutpost(row.issue, deliveryLoopSnapshot?.config.placement),
+            );
+            const rowBlockDisplay = row.issue?.placementBlockedReason
+              ? formatPlacementBlockDisplay(row.issue.placementBlockedReason, row.issue.placementBlockedDetail)
+              : (lockedToOutpost && placementUiHosts.length > 0 && onlineContainedCount === 0
+                ? formatPlacementBlockDisplay("external_pr_requires_contained_outpost")
+                : undefined);
+            const lockedTooltip = lockedToOutpost
+              ? "External contributor · project requires a Contained Outpost"
+              : undefined;
+            const dispatchBlockedByIsolation = Boolean(rowBlockDisplay);
             return (
               <div key={row.id} className="factory-brow" role="listitem">
                 <div className="factory-brow__main">
@@ -1125,14 +1294,18 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     </span>
                     {scope === "all" && row.projectLabel ? <FactoryRepoPill label={row.projectLabel} /> : null}
                     {row.ageMs ? <span className="factory-num">{formatRelativeTime(row.ageMs)}</span> : null}
-                    <span className="factory-brow__dep" data-ready={row.ready ? "true" : "false"}>
+                    <span className="factory-brow__dep" data-ready={row.ready && !dispatchBlockedByIsolation ? "true" : "false"}>
                       {row.dependencyLabel}
                     </span>
-                    {nextInLoop ? (
+                    {isExternalIssue ? <PlacementBadge kind="external" /> : null}
+                    {rowBlockDisplay ? (
+                      <PlacementBadge kind="blocked" targetLabel={rowBlockDisplay.targetLabel} />
+                    ) : null}
+                    {nextInLoop && !dispatchBlockedByIsolation ? (
                       <span className="factory-brow__wip-note">
                         Loop picks this up when a WIP slot opens
                       </span>
-                    ) : loopRowNote ? (
+                    ) : loopRowNote && !dispatchBlockedByIsolation ? (
                       <span className="factory-brow__wip-note">{loopRowNote}</span>
                     ) : null}
                   </div>
@@ -1141,9 +1314,23 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     <HandoffIcon size={12} />
                     <span>{row.stopLine}</span>
                   </div>
+                  {rowBlockDisplay ? (
+                    <BacklogBlockedReason rowId={row.id}>{rowBlockDisplay.message}</BacklogBlockedReason>
+                  ) : null}
                 </div>
                 <div className="factory-brow__act">
-                  {row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
+                  {row.issue && deliveryLoopSnapshot && !dispatched ? (
+                    <BacklogPlacementSelect
+                      rowId={row.id}
+                      rowTitle={row.title}
+                      override={row.issue.placementOverride}
+                      projectTarget={projectPlacementTarget}
+                      hosts={placementUiHosts}
+                      lockedReason={lockedTooltip}
+                      disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
+                      onChange={(nextOverride) => handleSetItemPlacement(row.issue!.id, nextOverride)}
+                    />
+                  ) : row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
                     <Select
                       className="factory-brow__host"
                       aria-label={`Start host for ${row.title}`}
@@ -1166,7 +1353,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       <CheckIcon size={13} />
                       Dispatched · in Board
                     </span>
-                  ) : loopRowNote ? null : row.todo && !row.todo.action ? (
+                  ) : loopRowNote && !dispatchBlockedByIsolation ? null : row.todo && !row.todo.action ? (
                     desktopApi?.resolveThreadTodo ? (
                       <button
                         type="button"
@@ -1180,14 +1367,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   ) : (
                     <button
                       type="button"
-                      className={row.ready && !nextInLoop ? "button button--primary factory-btn--sm" : "button button--secondary factory-btn--sm"}
-                      disabled={isBusy || !row.ready || (row.todo ? !desktopApi?.runThreadTodoAction : !onDeliveryLoopCommand)}
+                      className={row.ready && !nextInLoop && !dispatchBlockedByIsolation ? "button button--primary factory-btn--sm" : "button button--secondary factory-btn--sm"}
+                      disabled={isBusy || !row.ready || dispatchBlockedByIsolation || (row.todo ? !desktopApi?.runThreadTodoAction : !onDeliveryLoopCommand)}
                       onClick={() => {
                         if (row.todo) void dispatchTodo(row.todo);
                         else void dispatchLoopIssue(row);
                       }}
                     >
-                      {isBusy ? "Dispatching…" : nextInLoop ? "Dispatch now" : row.ready ? "Dispatch" : "Waiting"}
+                      {isBusy ? "Dispatching…" : dispatchBlockedByIsolation ? "Waiting" : nextInLoop ? "Dispatch now" : row.ready ? "Dispatch" : "Waiting"}
                     </button>
                   )}
                   <BacklogRowMenu

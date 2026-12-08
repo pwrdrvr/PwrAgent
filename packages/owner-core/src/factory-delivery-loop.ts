@@ -24,8 +24,11 @@ import {
   type FactoryDeliveryLoopRunDisposition,
   type FactoryDeliveryLoopState,
   type FactoryDeliveryLoopTickResult,
+  type FactoryDeliveryLoopWipStage,
   type FactoryGitHubAuthorAssociation,
+  type FactoryPlacementPolicy,
 } from "@pwragent/shared/factory-delivery-loop";
+import { resolveEffectivePlacementRequirement } from "./factory-placement";
 
 const EARLY_CRASH_WINDOW_MS = 3 * 60_000;
 const NO_CI_GRACE_MS = 30 * 60_000;
@@ -927,11 +930,49 @@ function tickBucketForAction(
   }
 }
 
+export function wipStageForAction(
+  action: FactoryDeliveryLoopActionKind,
+): FactoryDeliveryLoopWipStage | undefined {
+  switch (action) {
+    case "dispatch_implement":
+      return "implement";
+    case "dispatch_ci_fix":
+    case "dispatch_review_fix":
+    case "dispatch_merge_queue_fix":
+      return "fix";
+    case "dispatch_review":
+      return "review";
+    case "dispatch_triage":
+    case "dispatch_preflight":
+      return "preflight";
+    default:
+      return undefined;
+  }
+}
+
+export function wipStageForLiveTask(
+  task: Pick<FactoryDeliveryLoopLiveTask, "role" | "category">,
+): FactoryDeliveryLoopWipStage {
+  if (task.role === "reviewer" || task.category === "reviewer_boot") return "review";
+  if (task.role === "researcher" || task.category === "preflight") return "preflight";
+  if (
+    task.role === "fixer"
+    || task.category === "ci_fix"
+    || task.category === "review_fix"
+    || task.category === "merge_queue_fix"
+  ) {
+    return "fix";
+  }
+  return "implement";
+}
+
 export interface EvaluateDeliveryLoopTickInput {
   config: FactoryDeliveryLoopConfig;
   issues: readonly FactoryDeliveryLoopIssueInput[];
   now: number;
   dryRunOverride?: boolean;
+  /** Optional repo-sourced placement policy (merged with profile-local policy via one-way isolation ratchet). */
+  repoPlacementPolicy?: FactoryPlacementPolicy;
 }
 
 export interface FactoryDeliveryLoopStore {
@@ -1456,6 +1497,32 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     preflight: 0,
     notifications: 0,
   };
+  const activeWipByStage: Record<FactoryDeliveryLoopWipStage, number> = {
+    implement: 0,
+    fix: 0,
+    review: 0,
+    preflight: 0,
+  };
+  for (const issue of issues) {
+    if (issue.liveTask && issue.liveTask.status === "running") {
+      const stage = wipStageForLiveTask(issue.liveTask);
+      activeWipByStage[stage] += 1;
+    }
+  }
+  const stageWipCaps = config.caps.stageWip;
+  const buildWipOccupancy = () => {
+    const total = activeWipByStage.implement
+      + activeWipByStage.fix
+      + activeWipByStage.review
+      + activeWipByStage.preflight;
+    return {
+      active: {
+        ...activeWipByStage,
+        total,
+      },
+      ...(stageWipCaps ? { caps: { ...stageWipCaps } } : {}),
+    };
+  };
 
   const { cycleGroups, cycleByKey } = detectBlockingCycles(issues);
   const issueStateById = new Map<string, FactoryDeliveryLoopState>();
@@ -1526,6 +1593,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       controls: { ok: issues.length > 0, issuesRead: issues.length, errors: [] },
       actions,
       tickBudgetUsed,
+      wipOccupancy: buildWipOccupancy(),
       cycleGroups,
     };
   }
@@ -1586,6 +1654,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       let nextState = decision.nextState;
       let reason = decision.reason;
       let deferredByTickCap = false;
+      let deferredByWipCap = false;
       let disarmAutoMerge = decision.disarmAutoMerge === true;
       let autoMergeDisarmed = decision.autoMergeDisarmed;
       const cancelTask = decision.cancelTask;
@@ -1594,10 +1663,51 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       const recordedDisposition = decision.recordedDisposition ?? pendingRecordedDisposition;
       let notifyEscalation: boolean | undefined;
 
-      // Enforce per-tick dispatch caps.
+      // Enforce per-stage WIP caps (Symphony max_concurrent_agents_by_state + reserved review slots)
+      // and per-tick dispatch caps.
       const bucket = tickBucketForAction(action);
-      if (bucket) {
-        if (tickBudgetUsed[bucket] >= config.caps.perTick[bucket]) {
+      const stage = wipStageForAction(action);
+      if (bucket && stage) {
+        let wipBlockedReason: string | undefined;
+        if (stageWipCaps) {
+          const stageLimit = stageWipCaps[stage];
+          const currentStageActive = activeWipByStage[stage];
+          const totalActive = activeWipByStage.implement
+            + activeWipByStage.fix
+            + activeWipByStage.review
+            + activeWipByStage.preflight;
+          const maxTotal = stageWipCaps.maxTotalConcurrent;
+          const reservedReview = Math.max(
+            0,
+            Math.min(
+              stageWipCaps.reservedReviewSlots,
+              stageWipCaps.review,
+              maxTotal ?? stageWipCaps.review,
+            ),
+          );
+
+          if (currentStageActive >= stageLimit) {
+            wipBlockedReason = `Deferred: ${stage} stage WIP cap (${currentStageActive}/${stageLimit}) reached.`;
+          } else if (maxTotal !== undefined && totalActive >= maxTotal) {
+            wipBlockedReason = `Deferred: total WIP cap (${totalActive}/${maxTotal}) reached.`;
+          } else if (maxTotal !== undefined && stage !== "review" && reservedReview > 0) {
+            const remainingReservedReview = Math.max(0, reservedReview - activeWipByStage.review);
+            const nonReviewCeiling = Math.max(0, maxTotal - remainingReservedReview);
+            if (totalActive >= nonReviewCeiling) {
+              wipBlockedReason = `Deferred: reserving ${reservedReview} review slot${reservedReview === 1 ? "" : "s"} out of ${maxTotal} total WIP (${activeWipByStage.review} review active).`;
+            }
+          }
+        }
+
+        if (wipBlockedReason) {
+          deferredByTickCap = true;
+          deferredByWipCap = true;
+          action = "wait";
+          nextState = issue.state;
+          disarmAutoMerge = false;
+          autoMergeDisarmed = undefined;
+          reason = wipBlockedReason;
+        } else if (tickBudgetUsed[bucket] >= config.caps.perTick[bucket]) {
           deferredByTickCap = true;
           action = "wait";
           nextState = issue.state;
@@ -1606,6 +1716,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           reason = `Deferred to next tick: per-tick ${bucket} cap (${config.caps.perTick[bucket]}) reached.`;
         } else {
           tickBudgetUsed[bucket] += 1;
+          activeWipByStage[stage] += 1;
           if (dispatchCategory && dispatchCategory !== "preflight") {
             if (dispatchCategory !== "reviewer_boot") {
               setCategoryCount(nextAttempts, dispatchCategory, getCategoryCount(nextAttempts, dispatchCategory) + 1);
@@ -1620,6 +1731,8 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           // moving the issue back from Requires human does not double-charge infra,
           // while still allowing future turns on a reused thread to classify.
           nextAttempts.lastClassifiedTaskId = cancelTask.classificationId ?? cancelTask.taskId;
+          const cancelledStage = wipStageForLiveTask(cancelTask);
+          activeWipByStage[cancelledStage] = Math.max(0, activeWipByStage[cancelledStage] - 1);
         }
         if (tickBudgetUsed.notifications < config.caps.perTick.notifications) {
           tickBudgetUsed.notifications += 1;
@@ -1632,12 +1745,23 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         // the infra failure budget on subsequent ticks, while leaving future
         // turns on the same owning thread classifiable.
         nextAttempts.lastClassifiedTaskId = cancelTask.classificationId ?? cancelTask.taskId;
+        const cancelledStage = wipStageForLiveTask(cancelTask);
+        activeWipByStage[cancelledStage] = Math.max(0, activeWipByStage[cancelledStage] - 1);
       }
 
       const reuseOwningThreadId = !deferredByTickCap
         && isWorktreeBackedDeliveryLoopAction(action)
         && issue.owningThreadId
         ? issue.owningThreadId
+        : undefined;
+
+      const resolvedPlacement = !deferredByTickCap && stage
+        ? resolveEffectivePlacementRequirement({
+          issue,
+          localPolicy: config.placement,
+          repoPolicy: input.repoPlacementPolicy,
+          ownerLogins: config.ownerLogins,
+        })
         : undefined;
 
       const labels = actionDisplayLabel(action, deferredByTickCap);
@@ -1651,6 +1775,16 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         dryRunLabel: labels.dryRunLabel,
         reason,
         deferredByTickCap,
+        ...(deferredByWipCap ? { deferredByWipCap: true } : {}),
+        ...(stage ? { wipStage: stage } : {}),
+        ...(resolvedPlacement ? {
+          placementRequirement: {
+            executionTarget: resolvedPlacement.executionTarget,
+            ...(resolvedPlacement.pinnedInstanceId ? { pinnedInstanceId: resolvedPlacement.pinnedInstanceId } : {}),
+            requiredContainedOutpost: resolvedPlacement.requiredContainedOutpost,
+            externalContributorTriggered: resolvedPlacement.externalContributorTriggered,
+          },
+        } : {}),
         disarmAutoMerge,
         ...(autoMergeDisarmed ? { autoMergeDisarmed } : {}),
         ...(cancelTask ? { cancelTask } : {}),
@@ -2574,6 +2708,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     controls: { ok: issues.length > 0, issuesRead: issues.length, errors: [] },
     actions,
     tickBudgetUsed,
+    wipOccupancy: buildWipOccupancy(),
     cycleGroups,
   };
 }
