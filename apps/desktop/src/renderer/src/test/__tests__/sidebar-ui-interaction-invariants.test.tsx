@@ -475,14 +475,25 @@ describe("Sidebar & navigation UI interaction invariants", () => {
     expect(container.contains(dialog)).toBe(false);
     expect(document.body.contains(dialog)).toBe(true);
     expect(checkLabelContentNameMatch(dialog)).toEqual([]);
-    // Every project and thread row uses `<li role="option">` directly with no nested `<button>`
-    // wrapper (and no `<span role="button">` nested inside a `<button>`).
-    expect(dialog.querySelectorAll('[role="option"] button')).toHaveLength(0);
-    expect(
-      checkNoNestedInteractive(dialog).filter(
-        (v) => !(v.target === 'li[role="option"]' && v.detail.includes('span[role="button"]')),
-      ),
-    ).toEqual([]);
+    // No exemptions: a focusable PR chip inside a `role="option"` (whose children are
+    // presentational) is a nested interactive control, WCAG 4.1.2.
+    expect(checkNoNestedInteractive(dialog)).toEqual([]);
+    // The results are a grid, not a listbox, so the focusable PR chips need not live in an
+    // `option`. Each row is a `row` whose title `gridcell` is the field's aria-activedescendant;
+    // the chips sit in a sibling `gridcell`, which may hold widgets.
+    const grid = screen.getByRole("grid", { name: "Threads and projects" });
+    expect(dialog.querySelectorAll('[role="option"], [role="listbox"]')).toHaveLength(0);
+    expect(grid.querySelectorAll('[role="row"] button')).toHaveLength(0);
+    const chips = grid.querySelectorAll<HTMLElement>('[role="row"] [data-pr-chip]');
+    expect(chips.length).toBeGreaterThan(0);
+    for (const chip of chips) {
+      expect(chip.closest('[role="gridcell"]')).not.toBeNull();
+      expect(chip.tabIndex).toBe(0);
+    }
+    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const activeCell = document.getElementById(input.getAttribute("aria-activedescendant")!);
+    expect(activeCell?.getAttribute("role")).toBe("gridcell");
+    expect(activeCell?.closest('[role="row"]')?.getAttribute("aria-selected")).toBe("true");
 
     // Inside pointerdown keeps dialog open.
     fireEvent.pointerDown(dialog);

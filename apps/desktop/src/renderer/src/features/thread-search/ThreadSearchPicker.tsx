@@ -151,6 +151,7 @@ export function ThreadSearchPicker<T>(props: {
           role="combobox"
           aria-label={props.fieldLabel}
           aria-expanded={listVisible}
+          aria-haspopup="grid"
           aria-autocomplete="list"
           aria-controls={listVisible ? listId : undefined}
           aria-activedescendant={listVisible ? rowId(activeIndex) : undefined}
@@ -168,7 +169,7 @@ export function ThreadSearchPicker<T>(props: {
           ref={listRef}
           id={listId}
           className="thread-search-picker__results"
-          role="listbox"
+          role="grid"
           aria-label={props.listLabel}
           // Keep the caret in the field; click still picks the row.
           onMouseDown={(event) => event.preventDefault()}

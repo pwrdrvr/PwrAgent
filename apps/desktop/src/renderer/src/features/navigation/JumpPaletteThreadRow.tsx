@@ -15,17 +15,24 @@ import { isThreadActive, isThreadRemoteWorkHere, ThreadRowStatus } from "./Threa
 
 /**
  * One thread result of the jump palette (⌘K), shared with every picker that
- * searches threads the palette's way. The row is an `option` steered by its
- * field through `aria-activedescendant`; the button is never a tab stop, so
- * typing never leaves the field.
+ * searches threads the palette's way. The results are a `grid` steered by its
+ * field (in the picker, the ARIA 1.2 combobox-with-grid pattern): each result
+ * is a `row` whose title `gridcell` carries `id` and is the field's
+ * `aria-activedescendant`, and the row carries `aria-selected`. Nothing in
+ * the row is a tab stop except its PR chips, so typing never leaves the field.
  *
- * Everything after the title sits in `.jump-palette__row-meta`, which is
- * `display: contents` in the palette's one-line row. A narrow host (the
+ * The PR chips are real controls, so they live in a `gridcell`, which may
+ * hold widgets. An `option` may not: its children are presentational, and a
+ * focusable chip inside one is a nested interactive control (WCAG 4.1.2).
+ *
+ * Everything after the title sits in the `.jump-palette__row-meta` cell, which
+ * is `display: contents` in the palette's one-line row. A narrow host (the
  * to-do card's destination picker) lays it out as a second line instead.
  */
 export function JumpPaletteThreadRow(props: {
   thread: NavigationThreadSummary;
   thinkingThreadKeys?: Record<string, boolean>;
+  /** The title cell's id: the field's `aria-activedescendant` for this row. */
   id: string;
   active: boolean;
   /** The query's free text, which puts an exactly matching PR first. */
@@ -45,20 +52,19 @@ export function JumpPaletteThreadRow(props: {
     .join("|")}`;
   return (
     <li
-      id={props.id}
-      role="option"
+      role="row"
       aria-selected={props.active}
       className={`jump-palette__row${props.active ? " is-active" : ""}`}
       onMouseMove={props.onPoint}
       onClick={props.onChoose}
     >
-      <span className="jump-palette__row-title">
+      <span id={props.id} role="gridcell" className="jump-palette__row-title">
         {isThreadActive(thread, props.thinkingThreadKeys) ? (
           <ThreadRowStatus status="thinking" remoteWork={isThreadRemoteWorkHere(thread)} />
         ) : null}
         {thread.title}
       </span>
-      <span className="jump-palette__row-meta">
+      <span role="gridcell" className="jump-palette__row-meta">
         {thread.federation ? (
           <InstanceChip
             icon={thread.federation.celestialIcon}
