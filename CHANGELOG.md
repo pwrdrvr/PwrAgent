@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.11 - 2026-12-07
+
+- Saved Prompts - Find recently used prompts, manage them in Settings, and use fields to customize a prompt before sending. Open the prompt picker with /p.
+- Factory and Director Voice - Handle voice requests in private, temporary workers while keeping approvals accessible. Restore PR readiness when a PR leaves the merge queue, and keep linked threads and tool state in sync.
+- Federation - Preserve live images and file previews across machines, keep launchpad preferences with the owning machine, and make Move Work easier to use with many machines or long names.
+- Transcripts and Workspaces - Load ACP activity details on demand and fetch incremental transcript updates. Reduce Git checks during directory status refreshes, preserve the worktree selected on a to-do, and keep drafts in view when changing projects.
+- File Access and Token Miser - Tighten transcript and preview file access, and scope Codex Token Miser hooks to the owning app.
+
 ## v1.6.10 - 2026-12-07
 
 - Factory - Set up project workflows from agent threads and intake work from multiple trackers or local sources. Reset delivery-loop sources to repository defaults or change the Linear team without re-enrolling.
