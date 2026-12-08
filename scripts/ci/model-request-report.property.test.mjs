@@ -246,10 +246,19 @@ it("strictly validates federation hydration schemas, integer bounds, scenario ID
   incoherentReasoning.scenarios[0].observed.reasoningBodyBytes = 101;
   expect(report.validateHydrationResult(incoherentReasoning)).toBeUndefined();
 
-  for (const badBackend of ["", "@owner", "https://evil.test", "acp|evil", "a__b", "codex.evil", "a".repeat(60)]) {
+  for (const badBackend of [
+    "", "@owner", "https://evil.test", "acp|evil", "a__b", "codex.evil", "a".repeat(60),
+    "a:_b", "c_", "GHSA-1234-5678-9abc", "abcdef1234567", "unallowlisted-backend",
+  ]) {
     const invalidBackend = hydrationResult({ baseSha: mainSha });
     invalidBackend.scenarios[0].backends = [badBackend];
     expect(report.validateHydrationResult(invalidBackend)).toBeUndefined();
+  }
+
+  for (const goodBackend of ["codex", "claude", "acp", "acp:antigravity", "acp:gemini", "acp:opencode", "acp:claude-code"]) {
+    const validBackend = hydrationResult({ baseSha: mainSha });
+    validBackend.scenarios[0].backends = [goodBackend];
+    expect(report.validateHydrationResult(validBackend)).toBe(validBackend);
   }
 
   for (const badLabel of ["", "   ", "line1\nline2", "tab\tlabel", "x".repeat(81)]) {
@@ -259,13 +268,17 @@ it("strictly validates federation hydration schemas, integer bounds, scenario ID
   }
 });
 
-it("sanitizes untrusted hydration labels so PR artifacts cannot inject mentions, links, HTML, or table breaks", () => {
-  const scenarioIds = [
-    "acp-initial", "codex-initial", "revisit-stable",
-    "revisit-plus-one", "revisit-metadata-only", "revisit-active-turn-settle",
-  ];
+it("always renders canonical scenario labels and allowlisted backends instead of untrusted PR text", () => {
+  const canonicalLabels = {
+    "acp-initial": "ACP initial",
+    "codex-initial": "Codex initial",
+    "revisit-stable": "Revisit stable",
+    "revisit-plus-one": "Revisit +1 turn",
+    "revisit-metadata-only": "Revisit metadata-only",
+    "revisit-active-turn-settle": "Revisit active-turn settle",
+  };
   fc.assert(fc.property(
-    fc.constantFrom(...scenarioIds),
+    fc.constantFrom(...Object.keys(canonicalLabels)),
     fc.constantFrom(
       "| @owner <script>alert(1)</script>",
       "[click](https://evil.test)",
@@ -273,26 +286,54 @@ it("sanitizes untrusted hydration labels so PR artifacts cannot inject mentions,
       "ACP\n## Fake heading",
       "Label with `code` and #123",
       "**bold** _italic_ ~strike~",
+      "GHSA-1234-5678-9abc",
+      "abcdef1234567",
+      "Spoofed prose pretending to be github-actions",
     ),
     fc.string({ maxLength: 20 }),
-    (scenarioId, hostile, noise) => {
-      const candidate = `${noise}${hostile}`;
-      const sanitized = report.sanitizeHydrationLabel(candidate, scenarioId);
-      expect(sanitized.length).toBeGreaterThan(0);
-      expect(sanitized).not.toMatch(/[@<>|[\]`\r\n]/);
-      expect(sanitized).not.toContain("://");
-      expect(sanitized.toLowerCase()).not.toContain("www.");
+    (scenarioId, untrusted, noise) => {
+      const candidate = `${noise}${untrusted}`;
+      expect(report.sanitizeHydrationLabel(candidate, scenarioId)).toBe(canonicalLabels[scenarioId]);
 
       const currentHydration = hydrationResult({ baseSha: mainSha });
       const target = currentHydration.scenarios.find(({ id }) => id === scenarioId);
-      target.label = hostile.replace(/[\r\n]/g, " ");
+      target.label = untrusted.replace(/[\r\n]/g, " ");
+      target.backends = ["acp:antigravity", "a:_b", "c_", "GHSA-1234-5678-9abc"];
       const comment = report.renderComment({ currentHydration, source, runUrl });
       expect(comment).not.toContain("@owner");
       expect(comment).not.toContain("<script>");
       expect(comment).not.toContain("evil.test");
       expect(comment).not.toContain("## Fake heading");
+      expect(comment).not.toContain("GHSA-1234-5678-9abc");
+      expect(comment).not.toContain("abcdef1234567");
+      expect(comment).not.toContain("Spoofed prose");
+      expect(comment).not.toContain("a:_b");
+      expect(comment).toContain(`| ${canonicalLabels[scenarioId]} | Antigravity |`);
     },
-  ), { examples: [["acp-initial", "www.evil.test", "0"]] });
+  ), { examples: [["acp-initial", "www.evil.test", "0"], ["acp-initial", "GHSA-1234-5678-9abc", ""]] });
+});
+
+it("never prints identical rounded endpoints for distinct byte ceiling changes", () => {
+  fc.assert(fc.property(
+    fc.integer({ min: 1_024, max: 2_000_000 }),
+    fc.integer({ min: 1, max: 50 }),
+    (before, delta) => {
+      const after = before + delta;
+      const currentHydration = hydrationResult({ baseSha: mainSha });
+      const baselineHydration = hydrationResult({ baseSha: null });
+      baselineHydration.scenarios[0].ceilings.decodedBytes = before;
+      currentHydration.scenarios[0].ceilings.decodedBytes = after;
+      const comment = report.renderComment({
+        currentHydration, baselineHydration, source, runUrl, exactHydrationBase: true,
+      });
+      const line = stripDetails(comment).split("\n").find((entry) => entry.includes("ACP initial · Decoded bytes from "));
+      expect(line).toBeDefined();
+      const [, fromText, toText] = line.match(/from (.+) to (.+)$/) ?? [];
+      expect(fromText).toBeTruthy();
+      expect(toText).toBeTruthy();
+      expect(fromText).not.toBe(toText);
+    },
+  ), { examples: [[60_000, 10], [1_277_695, 5]] });
 });
 
 it("compares federation hydration scenarios against their own baselines regardless of order and surfaces breaches at top level", () => {

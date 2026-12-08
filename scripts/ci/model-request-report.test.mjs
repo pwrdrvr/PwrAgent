@@ -463,20 +463,52 @@ it("folds passing detail tables into details disclosures while keeping a compact
 
 it("keeps breaches, regressions, ceiling changes, and missing-case warnings visible at top level outside details", () => {
   const current = { ...splitResult(301, 210), baseSha: mainSha };
+  current.results[0].ceilings.nextBytes = 60_010;
   const baseline = splitResult(300, 200);
+  baseline.results[0].ceilings.nextBytes = 60_000;
   baseline.results[1].ceilings.firstCalls = 2;
   const currentMcp = { ...splitMcpResult(100, 350, 200), baseSha: mainSha };
   currentMcp.results[2].fullSchemasAdvertised[0] = true;
   const baselineMcp = splitMcpResult(100, 300, 200);
+  const passingWireReq = {
+    bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
+  };
+  const currentWire = [
+    {
+      version: 1,
+      provider: "codex",
+      requests: [
+        ...Array(9).fill(passingWireReq),
+        { ...passingWireReq, bytes: 19_000 },
+      ],
+    },
+    {
+      version: 1,
+      provider: "claude",
+      requests: [
+        ...Array(9).fill(passingWireReq),
+        { ...passingWireReq, toolBytes: 3_500 },
+      ],
+    },
+    {
+      version: 1,
+      provider: "acp:qwen",
+      requests: [
+        ...Array(9).fill(passingWireReq),
+        { ...passingWireReq, bytes: 19_500, toolBytes: 3_400 },
+      ],
+    },
+  ];
   const currentHydration = hydrationResult({
     baseSha: mainSha, acpDecoded: 60_010, acpActivity: 512, revisitDecoded: 500,
   });
+  currentHydration.scenarios[0].ceilings.decodedBytes = 60_005;
   currentHydration.scenarios = currentHydration.scenarios.slice(0, 3);
   const baselineHydration = hydrationResult({ baseSha: null });
   baselineHydration.scenarios[1].ceilings.gzipBytes = 10_000;
 
   const body = report.renderComment({
-    current, baseline, currentMcp, baselineMcp, currentHydration, baselineHydration,
+    current, baseline, currentMcp, baselineMcp, currentWire, currentHydration, baselineHydration,
     source,
     baselineRun: { id: 10, sha: mainSha },
     baselineMcpRun: { id: 10, sha: mainSha },
@@ -489,8 +521,13 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
   expect(topLevel).toContain("❌ **Default** · Codex · First turn conversation bytes: 301 B > 300 B");
   expect(topLevel).toContain("❌ **240 MCP tools** · Claude · First turn conversation bytes: 350 B > 300 B");
   expect(topLevel).toContain("❌ Antigravity advertised full fixture schemas on the first turn.");
-  // Rounded-value collision (60,010 vs 60,000 both round to 58.6 KiB) uses exact bytes.
-  expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Decoded bytes: 60,010 B > 60,000 B");
+  expect(topLevel).toContain("| Five-turn wire | ❌ | 3/8 routes · 3 routes exceeded ceiling |");
+  expect(topLevel).toContain("- ❌ **Five-turn wire** · Codex: request body 19,000 B > 18,000 B");
+  expect(topLevel).toContain("- ❌ **Five-turn wire** · Claude: peak tools 3,500 B > 3,000 B");
+  expect(topLevel).toContain("- ❌ **Five-turn wire** · Qwen Code: request body 19,500 B > 18,000 B, peak tools 3,400 B > 3,000 B");
+  expect(topLevel).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, Grok Build in this attempt.");
+  // Rounded-value collision (60,010 vs 60,005 both round to 58.6 KiB) uses exact bytes.
+  expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Decoded bytes: 60,010 B > 60,005 B");
   // Zero baseline delta must never show Infinity%.
   expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Activity details bytes: 512 B > 0 B · Δ +512 B");
   expect(topLevel).not.toContain("Infinity");
@@ -499,9 +536,25 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
   expect(topLevel).toContain("**Default** · Claude:");
   expect(topLevel).toContain("**Federation hydration** · Revisit stable: Decoded bytes +80 B (+19.0%)");
   expect(topLevel).toContain("**Ceiling changes**");
+  expect(topLevel).toContain("Codex · Follow-up conversation bytes from 60,000 B to 60,010 B");
   expect(topLevel).toContain("Claude · First turn conversation calls from 2 to 1");
+  expect(topLevel).toContain("Federation hydration · ACP initial · Decoded bytes from 60,000 B to 60,005 B");
   expect(topLevel).toContain("Federation hydration · Codex initial · Gzip bytes from 9.8 KiB to 11.7 KiB");
   expect(topLevel).toContain("This CI attempt has no Federation hydration measurement for Revisit +1 turn, Revisit metadata-only, Revisit active-turn settle.");
+
+  // Partial wire coverage without breaches shows a top-level warning status and missing-route note.
+  const partialWireBody = report.renderComment({
+    currentWire: [
+      { version: 1, provider: "codex", requests: Array(10).fill(passingWireReq) },
+      { version: 1, provider: "claude", requests: Array(10).fill(passingWireReq) },
+    ],
+    source,
+    runUrl,
+  });
+  const partialWireTop = stripDetails(partialWireBody);
+  expect(partialWireTop).toContain("| Five-turn wire | ⚠️ | 2/8 routes · within ceilings (partial coverage) |");
+  expect(partialWireTop).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, Qwen Code, Grok Build in this attempt.");
+  expect(partialWireTop).not.toContain("**Budget breaches**");
 });
 
 it.skipIf(process.platform === "win32")("publishes federation hydration budgets with exact, fallback, and missing main baselines", async () => {

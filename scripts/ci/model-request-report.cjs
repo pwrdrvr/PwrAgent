@@ -79,6 +79,14 @@ const HYDRATION_SCENARIOS = {
   "revisit-metadata-only": "Revisit metadata-only",
   "revisit-active-turn-settle": "Revisit active-turn settle",
 };
+const HYDRATION_BACKENDS = {
+  ...WIRE_PROVIDERS,
+  acp: "ACP",
+  "acp:opencode": "OpenCode",
+  "acp:claude": "Claude ACP",
+  "acp:claude-code": "Claude Code ACP",
+  "acp:codex-acp": "Codex ACP",
+};
 const HYDRATION_FIXTURE_KEYS = ["turns", "entries", "rawDecodedBytes", "rawGzipBytes"];
 const HYDRATION_METRICS = {
   decodedBytes: "Decoded bytes",
@@ -90,10 +98,7 @@ const HYDRATION_METRICS = {
 const HYDRATION_METRIC_KEYS = Object.keys(HYDRATION_METRICS);
 const HYDRATION_DEFERRAL_KEYS = ["activities", "reasonings"];
 const MAX_HYDRATION_LABEL_LENGTH = 80;
-const MAX_HYDRATION_BACKENDS = 16;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
-const SAFE_HYDRATION_LABEL = /^[A-Za-z0-9][A-Za-z0-9 .,:;+()/·–—'-]{0,79}$/;
-const SAFE_HYDRATION_BACKEND = /^[a-z0-9][a-z0-9:_-]{0,47}$/i;
 
 function hasKeys(value, keys) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -211,29 +216,17 @@ function validateWireResult(rows) {
   return Array.isArray(rows) && rows.length > 0 && validRows(rows, WIRE_PROVIDERS, validRow, false) ? rows : undefined;
 }
 
-function sanitizeHydrationLabel(label, scenarioId) {
-  const fallback = Object.hasOwn(HYDRATION_SCENARIOS, scenarioId) ? HYDRATION_SCENARIOS[scenarioId] : "Scenario";
-  if (typeof label !== "string") return fallback;
-  const collapsed = label.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
-  if (!collapsed || collapsed.length > MAX_HYDRATION_LABEL_LENGTH
-    || collapsed.includes("://") || /www\./i.test(collapsed)
-    || !SAFE_HYDRATION_LABEL.test(collapsed)) {
-    return fallback;
-  }
-  return collapsed;
+function sanitizeHydrationLabel(_label, scenarioId) {
+  // Never emit untrusted fork-PR artifact text into the privileged bot comment.
+  return Object.hasOwn(HYDRATION_SCENARIOS, scenarioId) ? HYDRATION_SCENARIOS[scenarioId] : "Scenario";
 }
 
 function formatHydrationBackends(backends) {
   if (!Array.isArray(backends) || !backends.length) return "—";
   const labels = [];
   for (const backend of backends) {
-    if (typeof backend !== "string" || !SAFE_HYDRATION_BACKEND.test(backend) || backend.includes("__")) continue;
-    if (Object.hasOwn(WIRE_PROVIDERS, backend)) {
-      labels.push(WIRE_PROVIDERS[backend]);
-    } else if (backend === "acp") {
-      labels.push("ACP");
-    } else {
-      labels.push(backend);
+    if (typeof backend === "string" && Object.hasOwn(HYDRATION_BACKENDS, backend)) {
+      labels.push(HYDRATION_BACKENDS[backend]);
     }
   }
   return labels.length ? labels.join(", ") : "—";
@@ -255,10 +248,10 @@ function validateHydrationResult(result) {
       || typeof row.id !== "string" || !Object.hasOwn(HYDRATION_SCENARIOS, row.id) || seen.has(row.id)
       || typeof row.label !== "string" || !row.label.trim()
       || row.label.length > MAX_HYDRATION_LABEL_LENGTH || CONTROL_CHARS.test(row.label)
-      || !Array.isArray(row.backends) || row.backends.length === 0 || row.backends.length > MAX_HYDRATION_BACKENDS
+      || !Array.isArray(row.backends) || row.backends.length === 0
+      || row.backends.length > Object.keys(HYDRATION_BACKENDS).length
       || new Set(row.backends).size !== row.backends.length
-      || !row.backends.every((backend) => typeof backend === "string"
-        && SAFE_HYDRATION_BACKEND.test(backend) && !backend.includes("__"))
+      || !row.backends.every((backend) => typeof backend === "string" && Object.hasOwn(HYDRATION_BACKENDS, backend))
       || !validMetrics(row.observed, HYDRATION_METRIC_KEYS, 0)
       || !validMetrics(row.ceilings, HYDRATION_METRIC_KEYS, 0)
       || !validMetrics(row.deferrals, HYDRATION_DEFERRAL_KEYS, 0)
@@ -341,12 +334,17 @@ function impact(current, baseline, metric) {
     : `${magnitude} (${sign}${(Math.abs(change) / baseline * 100).toFixed(1)}%)`;
 }
 
-function formatBreachPair(value, limit, key, exactBytes = false) {
-  const formattedValue = formatMetricValue(value, key, exactBytes);
-  const formattedLimit = formatMetricValue(limit, key, exactBytes);
-  if (!exactBytes && formattedValue === formattedLimit && key.toLowerCase().endsWith("bytes")) {
-    return `${value.toLocaleString("en-US")} B > ${limit.toLocaleString("en-US")} B`;
+function formatValuePair(first, second, key, exactBytes = false) {
+  const formattedFirst = formatMetricValue(first, key, exactBytes);
+  const formattedSecond = formatMetricValue(second, key, exactBytes);
+  if (!exactBytes && first !== second && formattedFirst === formattedSecond && key.toLowerCase().endsWith("bytes")) {
+    return [`${first.toLocaleString("en-US")} B`, `${second.toLocaleString("en-US")} B`];
   }
+  return [formattedFirst, formattedSecond];
+}
+
+function formatBreachPair(value, limit, key, exactBytes = false) {
+  const [formattedValue, formattedLimit] = formatValuePair(value, limit, key, exactBytes);
   return `${formattedValue} > ${formattedLimit}`;
 }
 
@@ -438,7 +436,8 @@ function buildDefaultSection(current, baseline, exactBase, runUrl, source) {
       const next = measurements.get(provider).ceilings;
       for (const key of METRIC_KEYS) {
         if (!incomparable.includes(key) && previous[key] !== next[key]) {
-          ceilingChanges.push(`- ${name} · ${summary[key] ?? DETAIL_METRICS[key]} from ${format(previous[key], key)} to ${format(next[key], key)}`);
+          const [fromValue, toValue] = formatValuePair(previous[key], next[key], key);
+          ceilingChanges.push(`- ${name} · ${summary[key] ?? DETAIL_METRICS[key]} from ${fromValue} to ${toValue}`);
         }
       }
     }
@@ -716,7 +715,8 @@ function buildHydrationSection(current, baseline, {
       if (!baseRow) continue;
       for (const key of HYDRATION_METRIC_KEYS) {
         if (baseRow.ceilings[key] !== row.ceilings[key]) {
-          ceilingChanges.push(`- Federation hydration · ${row.name} · ${HYDRATION_METRICS[key]} from ${format(baseRow.ceilings[key], key)} to ${format(row.ceilings[key], key)}`);
+          const [fromValue, toValue] = formatValuePair(baseRow.ceilings[key], row.ceilings[key], key);
+          ceilingChanges.push(`- Federation hydration · ${row.name} · ${HYDRATION_METRICS[key]} from ${fromValue} to ${toValue}`);
         }
       }
     }
