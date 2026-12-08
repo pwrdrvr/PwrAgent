@@ -11358,6 +11358,13 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
+/* Base drift is a sentence, not an identifier: it wraps rather than hide
+   a fork parent or a long base name behind an ellipsis. */
+.thread-info-card__fact-value--wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .thread-info-card__fact-value--mono {
   font-family: var(--font-mono);
   font-size: 11.5px;

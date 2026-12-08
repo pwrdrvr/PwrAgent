@@ -434,7 +434,9 @@ function ThreadInfoRowLayout(props: {
         {row.base ? (
           <div className="thread-info-card__fact">
             <CommitIcon aria-hidden="true" size={13} />
-            <span className="thread-info-card__fact-value">{formatBaseDrift(row.base)}</span>
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--wrap">
+              {formatBaseDrift(row.base)}
+            </span>
             {row.base.diff ? (
               <LineCounts
                 additions={row.base.diff.additions}

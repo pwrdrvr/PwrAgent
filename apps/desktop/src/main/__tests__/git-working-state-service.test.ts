@@ -648,6 +648,46 @@ describe("probeWorktreeWorkingState", () => {
     }
   });
 
+  it("runs the branch diff once per base and head across real refreshes", async () => {
+    const root = await mkdtemp(makeTempPrefix());
+    try {
+      await git(root, "init", "-b", "main");
+      await git(root, "config", "user.name", "PwrAgent Test");
+      await git(root, "config", "user.email", "test@example.com");
+      await writeFile(path.join(root, "kept.txt"), "one\n");
+      await git(root, "add", ".");
+      await git(root, "commit", "-m", "base");
+      await git(root, "checkout", "-b", "feat/refresh");
+      await writeFile(path.join(root, "kept.txt"), "one\ntwo\n");
+      await git(root, "commit", "-am", "feature 1");
+
+      const diffs: string[][] = [];
+      const service = new GitWorkingStateService({
+        runGit: async (_cwd, args) => {
+          if (args.includes("diff") && args.includes("--find-renames")) diffs.push(args);
+          return git(root, ...args);
+        },
+      });
+      const read = async () => {
+        service.invalidate(root);
+        return service.readWorkingState(root);
+      };
+
+      expect(await read()).toMatchObject({ baseDiffAdditions: 1, baseDiffDeletions: 0 });
+      expect(await read()).toMatchObject({ baseDiffAdditions: 1, baseDiffDeletions: 0 });
+      expect(diffs).toHaveLength(1);
+
+      await writeFile(path.join(root, "kept.txt"), "ONE\ntwo\nthree\n");
+      await git(root, "commit", "-am", "feature 2");
+      expect(await read()).toMatchObject({ baseDiffAdditions: 3, baseDiffDeletions: 1 });
+      expect(diffs).toHaveLength(2);
+      // The diff names the commit it measured, never the moving HEAD.
+      expect(diffs.at(-1)!.at(-1)).toBe((await git(root, "rev-parse", "HEAD")).trim());
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("reports no branch diff when HEAD has no commits past its base", async () => {
     const root = await mkdtemp(makeTempPrefix());
     try {

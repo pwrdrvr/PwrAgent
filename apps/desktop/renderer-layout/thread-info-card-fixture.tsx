@@ -1,0 +1,94 @@
+import { createRoot } from "react-dom/client";
+import "../src/renderer/src/styles/app.css";
+import { ThreadInfoCard, type ThreadInfo } from "../src/renderer/src/features/thread-detail/ThreadInfoCard";
+import type { ThreadInfoRowFacts } from "../src/renderer/src/features/thread-detail/thread-info";
+import type { ResolvedThreadLink } from "../src/renderer/src/lib/thread-links";
+
+/**
+ * A sidebar row's thread card at its shipped width (`.sidebar-thread-card`),
+ * with Git states from a plain branch to a long base and a fork parent.
+ * Select one with `?scenario=` and the theme with `?theme=`.
+ */
+const common: ThreadInfoRowFacts = {
+  backendLabel: "Antigravity",
+  folders: [
+    { label: "PwrAgnt", path: "/worktrees/mxesqele/PwrAgnt", kind: "worktree" },
+    { label: "gastown", path: "/src/gastown", kind: "local" },
+  ],
+  machine: { label: "M5 Max", local: true },
+  branch: { name: "feat/federated-factory", kind: "worktree" },
+  model: "gemini-4-neon · high",
+  context: { totalTokens: 399_000, modelContextWindow: 512_000 },
+};
+
+const branchAhead = { name: "main", ahead: 2, behind: 1, diff: { additions: 1_204, deletions: 37 } };
+
+export const threadInfoCardScenarios = {
+  committed: { ...common, base: branchAhead },
+  uncommitted: { ...common, base: branchAhead, dirty: { additions: 5, deletions: 1 } },
+  fork: {
+    ...common,
+    base: { ...branchAhead, behind: 0, upstream: { name: "upstream/main", behind: 4 } },
+  },
+  longest: {
+    ...common,
+    base: {
+      name: "releases/4.3",
+      ahead: 128,
+      behind: 1_042,
+      diff: { additions: 123_456, deletions: 98_765 },
+      upstream: { name: "upstream/releases/4.3", behind: 37 },
+    },
+    dirty: { additions: 12_345, deletions: 6_789 },
+  },
+} satisfies Record<string, ThreadInfoRowFacts>;
+
+export type ThreadInfoCardScenario = keyof typeof threadInfoCardScenarios;
+
+const params = new URLSearchParams(location.search);
+document.documentElement.dataset.theme = params.get("theme") ?? "dark";
+document.documentElement.dataset.platform = "darwin";
+// The card reads cost and peers through the desktop API; nothing here needs them.
+(window as unknown as { pwragent: unknown }).pwragent = new Proxy({}, {
+  get: (_target, key) => typeof key === "string" && /^on[A-Z]/.test(key)
+    ? () => () => undefined
+    : async () => ({}),
+});
+
+const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+const link = {
+  threadId: "7f3c91d2-4b8e-7a10-9c5d-2e6f0a1b3c48",
+  backend: "antigravity",
+} as unknown as ResolvedThreadLink;
+const info: ThreadInfo = {
+  facts: {
+    title: "Managing Multi-Threaded Factory Workflows",
+    running: true,
+    subAgentWorking: true,
+    updatedAt: now,
+    model: "gemini-4-neon",
+  },
+  factsState: "ready",
+  cost: { state: "ready", ownMicros: 11_140_000, familyMicros: 11_140_000, partial: false, children: 0 },
+} as unknown as ThreadInfo;
+const scenario = (params.get("scenario") ?? "committed") as ThreadInfoCardScenario;
+
+createRoot(document.getElementById("root")!).render(
+  <div style={{ padding: 24 }}>
+    <div
+      className="pr-status-card thread-info-card sidebar-thread-card"
+      data-testid="card"
+      style={{ position: "static" }}
+    >
+      <ThreadInfoCard
+        link={link}
+        label="Managing Multi-Threaded Factory Workflows"
+        info={info}
+        now={now}
+        row={threadInfoCardScenarios[scenario]}
+        onCopyBranch={() => undefined}
+        onCopyFolder={() => undefined}
+      />
+    </div>
+  </div>,
+);
