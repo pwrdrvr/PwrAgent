@@ -861,9 +861,15 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
       const db = openInMemoryStateDb();
       try {
         const orchardCount = Math.max(1, Math.floor(size / 10));
+        const orchardStart = size - orchardCount;
+        const oldestOrchardId = `thread-${size - 1}`;
+        // Place /repos/Orchard threads at the OLDEST timestamps (behind 90
+        // newer /repos/Other threads at N=100) so dropping project scoping from
+        // buildContentCandidates fills the 50-candidate window with /repos/Other
+        // threads and fails both the result check and the read budget.
         const threads: AppServerThreadSummary[] = Array.from({ length: size }, (_, index) => {
-          const isOrchard = index < orchardCount;
-          const isTitleMatch = index === 0;
+          const isOrchard = index >= orchardStart;
+          const isTitleMatch = index === size - 1;
           return {
             id: `thread-${index}`,
             title: isTitleMatch ? "Cobalt lantern title lookup" : `Routine thread ${index}`,
@@ -883,7 +889,6 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
             model: "gpt-5.5",
           };
         });
-        const oldestOrchardId = `thread-${orchardCount - 1}`;
         const readThread = vi.fn(async ({ threadId }: { threadId: string }) =>
           makeReadResponse(
             threadId,
@@ -903,7 +908,7 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
           undefined,
           { caller: "search_threads", callId: "budget-title" },
         );
-        expect(titleResult.results.map((r) => r.threadId)).toEqual(["thread-0"]);
+        expect(titleResult.results.map((r) => r.threadId)).toEqual([oldestOrchardId]);
         const titleLookupTranscriptReads = readThread.mock.calls.length;
 
         // 2. Project-only query in available mode must also read 0 transcripts.
