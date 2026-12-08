@@ -88,6 +88,7 @@ import { WINDOW_OPEN_SETTINGS_CHANNEL, WINDOW_UNDO_THREAD_ACTION_CHANNEL } from 
 import {
   extractFederationPairingDeepLinkFromArgv,
   handleFederationPairingDeepLinkUrl,
+  registerFederationPairingDeepLinkWindowOpener,
 } from "./federation-pairing-deep-link";
 import {
   disposeApplicationIpcHandlers,
@@ -941,7 +942,12 @@ function installProfileFocusRequestWatcher(): void {
   profileFocusRequestWatcher = startProfileFocusRequestWatcher(
     resolveActiveProfileName(),
     {
-      onFocus: focusPwrAgentWindows,
+      onFocus: (request) => {
+        focusPwrAgentWindows();
+        if (request.deepLinkUrl) {
+          handleFederationPairingDeepLinkUrl(request.deepLinkUrl);
+        }
+      },
     },
   );
 }
@@ -1546,7 +1552,7 @@ export function bootstrapApp(): void {
   installProcessShutdownHandlers();
   installBootErrorHandlers();
 
-  // Register custom-protocol deep-link listeners early (macOS delivers cold
+  // Register custom-protocol deep-link listener early (macOS delivers cold
   // `open-url` events before `whenReady`). Invalid or non-pairing URLs are
   // ignored; valid `pwragent://pair?...` links only prefill the Join dialog.
   app.on("open-url", (event, url) => {
@@ -1554,14 +1560,21 @@ export function bootstrapApp(): void {
       event.preventDefault();
     }
   });
-  app.on("second-instance", (_event, argv) => {
-    const deepLink = extractFederationPairingDeepLinkFromArgv(argv);
-    if (deepLink) {
-      handleFederationPairingDeepLinkUrl(deepLink);
-    }
-  });
+  // On Windows/Linux, protocol launches pass the URI via `process.argv`. If an
+  // instance of this profile is already live, hand the link off through
+  // PwrAgent's profile focus-request watcher instead of spawning a duplicate
+  // process; otherwise queue it for this process's main window on mount.
   const initialDeepLink = extractFederationPairingDeepLinkFromArgv(process.argv);
   if (initialDeepLink) {
+    if (
+      bootDecision.kind === "open"
+      && requestProfileInstanceFocus(bootDecision.profileName, {
+        deepLinkUrl: initialDeepLink,
+      })
+    ) {
+      app.exit(0);
+      return;
+    }
     handleFederationPairingDeepLinkUrl(initialDeepLink);
   }
   if (app.isPackaged && process.env.PWRAGENT_E2E !== "1") {
@@ -1805,6 +1818,11 @@ export function bootstrapApp(): void {
     });
     quitAppOnMainWindowClose(mainWindow);
     startupWindowCreated = true;
+    registerFederationPairingDeepLinkWindowOpener(() => {
+      if (isWindowCreationBlocked()) return;
+      const win = createMainWindow({ onShown: markMainWindowBooted });
+      quitAppOnMainWindowClose(win);
+    });
     recordStartupProfileEvent({ type: "main-window-create:end" });
     recordStartupProfileEvent({ type: "startup-thread-list-prewarm:start" });
     ownerServices.prewarm(issueProviderDiscoveryPermit("startup"));

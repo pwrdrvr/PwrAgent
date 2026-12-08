@@ -380,10 +380,28 @@ export function buildHostPairAddresses(params: {
   const cfPublic = params.cloudflarePublicUrl?.trim();
   if (cfPublic && rows.length < 4) {
     try {
-      const parsed = new URL(cfPublic);
+      const parsed = new URL(cfPublic.includes("://") ? cfPublic : `https://${cfPublic}`);
       if (parsed.protocol === "wss:" || parsed.protocol === "https:") {
-        const httpsAddress = `https://${parsed.host}`;
-        if (!rows.some((r) => r.address === httpsAddress || r.address === parsed.host)) {
+        const cleanPath =
+          parsed.pathname && parsed.pathname !== "/"
+            ? parsed.pathname.replace(/\/+$/, "")
+            : "";
+        const httpsAddress = `https://${parsed.host}${cleanPath}`;
+        const cfHostnameLower = parsed.hostname.toLowerCase();
+        const alreadyListed = rows.some((row) => {
+          if (row.address.toLowerCase() === httpsAddress.toLowerCase()) {
+            return true;
+          }
+          try {
+            const rowUrl = new URL(
+              row.address.includes("://") ? row.address : `https://${row.address}`,
+            );
+            return rowUrl.hostname.toLowerCase() === cfHostnameLower;
+          } catch {
+            return false;
+          }
+        });
+        if (!alreadyListed) {
           rows.push({
             id: "cloudflare-access",
             address: httpsAddress,

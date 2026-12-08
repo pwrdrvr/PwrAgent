@@ -73,6 +73,7 @@ export function FederationPairHostFlow(props: {
 
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
   const [advertisedPreview, setAdvertisedPreview] = useState<string[]>();
+  const [cloudflareAccessUrl, setCloudflareAccessUrl] = useState<string>();
   const [routeProbes, setRouteProbes] = useState<FederationRouteProbeResult[]>([]);
   const [checkedAt, setCheckedAt] = useState<string>();
   const [currentGatewayLabel, setCurrentGatewayLabel] = useState<string>();
@@ -168,12 +169,25 @@ export function FederationPairHostFlow(props: {
   useEffect(() => {
     let active = true;
     const init = async () => {
-      const [tsRes, healthRes, pairRes] = await Promise.all([
+      const [tsRes, healthRes, pairRes, cfRes] = await Promise.all([
         desktopApi?.readFederationTailscaleStatus?.({}).catch(() => undefined),
         desktopApi?.readFederationHealth?.({}).catch(() => undefined),
         desktopApi?.readFederationPairing?.({}).catch(() => undefined),
+        desktopApi?.configureFederationCloudflare?.({ action: "status" }).catch(() => undefined),
       ]);
       if (!active) return;
+      if (
+        cfRes
+        && cfRes.gatewayEnabled !== false
+        && cfRes.applicationId
+        && cfRes.hostname?.trim()
+        && cfRes.gatewayConnection?.state !== "disabled"
+        && cfRes.gatewayConnection?.state !== "unconfigured"
+      ) {
+        setCloudflareAccessUrl(`https://${cfRes.hostname.trim()}`);
+      } else {
+        setCloudflareAccessUrl(undefined);
+      }
       if (tsRes) {
         setTailscaleStatus(tsRes.status);
         setAdvertisedPreview(tsRes.advertisedEndpointsPreview);
@@ -426,9 +440,6 @@ export function FederationPairHostFlow(props: {
         ? "0.0.0.0"
         : settings.snapshot?.federation.listenHost.value ?? listenHost;
 
-  const cloudflarePublicUrl =
-    federationCfg?.publicUrl?.value?.trim() || undefined;
-
   const addresses = useMemo(
     () =>
       buildHostPairAddresses({
@@ -437,7 +448,7 @@ export function FederationPairHostFlow(props: {
         listenPort,
         advertisedEndpointsPreview: advertisedPreview,
         routeProbes,
-        cloudflarePublicUrl,
+        cloudflarePublicUrl: cloudflareAccessUrl,
       }),
     [
       tailscaleStatus,
@@ -445,7 +456,7 @@ export function FederationPairHostFlow(props: {
       listenPort,
       advertisedPreview,
       routeProbes,
-      cloudflarePublicUrl,
+      cloudflareAccessUrl,
     ],
   );
 
@@ -461,6 +472,12 @@ export function FederationPairHostFlow(props: {
   }, [session, primaryAddress]);
 
   const remoteConfirmationNote = useMemo(() => {
+    const wrongServer = routeProbes.find(
+      (probe) => probe.remoteConfirmation?.status === "wrong-server",
+    )?.remoteConfirmation;
+    if (wrongServer) {
+      return `Something answered when ${wrongServer.peerLabel} checked this route, but not this PwrAgent.`;
+    }
     const confirmed = routeProbes.find(
       (probe) => probe.remoteConfirmation?.status === "verified",
     )?.remoteConfirmation;

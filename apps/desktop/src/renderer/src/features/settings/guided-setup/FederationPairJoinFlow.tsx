@@ -129,6 +129,7 @@ export function FederationPairJoinFlow(props: {
       setTailnetName(response.tailnetName);
       setUnavailable(response.unavailable);
       if (prefillActiveRef.current) {
+        prefillActiveRef.current = false;
         const prefillLower = prefillHostRef.current.toLowerCase();
         const matching = !response.unavailable
           ? response.candidates.find(
@@ -144,22 +145,28 @@ export function FederationPairJoinFlow(props: {
       }
       if (!response.unavailable) {
         const autoSelected = autoSelectJoinCandidate(response.candidates);
-        if (autoSelected) {
-          setSelectedCandidateId(autoSelected);
-          requestAnimationFrame(() => codeInputRef.current?.focus());
-        } else {
-          setSelectedCandidateId((prev) =>
+        let preservedUserSelection = false;
+        setSelectedCandidateId((prev) => {
+          if (
             prev === "manual"
-              || (prev && response.candidates.some((c) => c.id === prev))
-              ? prev
-              : undefined,
-          );
-          requestAnimationFrame(() => {
-            const firstRadio = deviceListRef.current?.querySelector<HTMLButtonElement>(
-              '[role="radio"]',
-            );
-            firstRadio?.focus();
-          });
+            || (prev && response.candidates.some((c) => c.id === prev))
+          ) {
+            preservedUserSelection = true;
+            return prev;
+          }
+          return autoSelected;
+        });
+        if (!preservedUserSelection) {
+          if (autoSelected) {
+            requestAnimationFrame(() => codeInputRef.current?.focus());
+          } else {
+            requestAnimationFrame(() => {
+              const firstRadio = deviceListRef.current?.querySelector<HTMLButtonElement>(
+                '[role="radio"]',
+              );
+              firstRadio?.focus();
+            });
+          }
         }
       } else {
         requestAnimationFrame(() => addressInputRef.current?.focus());
@@ -581,6 +588,7 @@ export function FederationPairJoinFlow(props: {
           unavailable={unavailable}
           selectedCandidateId={selectedCandidateId}
           onSelectCandidate={(id) => {
+            prefillActiveRef.current = false;
             setSelectedCandidateId(id);
             setError((prev) => (prev?.field === "computer" ? undefined : prev));
             if (id === "manual") {
@@ -590,6 +598,7 @@ export function FederationPairJoinFlow(props: {
           onRefreshCandidates={() => void loadCandidates()}
           manualAddress={manualAddress}
           onChangeManualAddress={(value) => {
+            prefillActiveRef.current = false;
             setManualAddress(value);
             setError((prev) => (prev?.field === "computer" ? undefined : prev));
           }}

@@ -384,12 +384,15 @@ export type FederationGatewayWebSocketServerOptions = {
   /** Operational switch for Cloudflare ingress, independent of local federation. */
   cloudflareEnabled?: () => boolean;
   /**
-   * Whether short-code pairing requests arriving over Cloudflare Tunnel with a
-   * Cloudflare Access JWT assertion (`cf-access-jwt-assertion`) are permitted.
-   * Defaults to false so unauthenticated public Cloudflare tunnels always return
-   * 404 on pairing routes.
+   * Cryptographic verifier for `cf-access-jwt-assertion` headers on
+   * Cloudflare-proxied short-code pairing requests. When unset or returning
+   * false, every Cloudflare-proxied pairing request receives 404 so plain
+   * Cloudflare Tunnels without verified Access JWTs never expose pairing.
    */
-  cloudflareAccessPairingAllowed?: () => boolean;
+  verifyCloudflareAccessAssertion?: (params: {
+    token: string;
+    request: http.IncomingMessage;
+  }) => Promise<boolean> | boolean;
   /**
    * Gateway's Noise static keypair. When set, every connection runs a Noise_IK
    * handshake (responder role) before auth, and all frames are encrypted. When
@@ -478,27 +481,12 @@ export function matchPairingHttpRoute(
   return undefined;
 }
 
-const CLOUDFLARE_ACCESS_JWT_PATTERN =
-  /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
-const CLOUDFLARE_ACCESS_JWT_MAX_LENGTH = 16 * 1024;
-
 function hasCloudflareIngressHeaders(request: http.IncomingMessage): boolean {
   return (
     typeof request.headers["cf-ray"] === "string"
     || typeof request.headers["cf-access-jwt-assertion"] === "string"
     || typeof request.headers["cf-connecting-ip"] === "string"
   );
-}
-
-function hasValidCloudflareAccessAssertionHeader(
-  header: string | string[] | undefined,
-): boolean {
-  if (typeof header !== "string") return false;
-  const trimmed = header.trim();
-  if (!trimmed || trimmed.length > CLOUDFLARE_ACCESS_JWT_MAX_LENGTH) {
-    return false;
-  }
-  return CLOUDFLARE_ACCESS_JWT_PATTERN.test(trimmed);
 }
 
 function writePairingHttpResponse(
@@ -778,14 +766,24 @@ export class FederationGatewayWebSocketServer {
   ): Promise<void> {
     const cloudflareIngress = hasCloudflareIngressHeaders(request);
     if (cloudflareIngress) {
-      const authenticatedCloudflareAccess =
+      const verifier = this.options.verifyCloudflareAccessAssertion;
+      const rawAssertion = request.headers["cf-access-jwt-assertion"];
+      const token = typeof rawAssertion === "string" ? rawAssertion.trim() : "";
+      let verified = false;
+      if (
         this.options.cloudflareEnabled?.() !== false
-        && this.options.cloudflareAccessPairingAllowed?.() === true
+        && typeof verifier === "function"
         && isLoopbackAddress(request.socket.remoteAddress)
-        && hasValidCloudflareAccessAssertionHeader(
-          request.headers["cf-access-jwt-assertion"],
-        );
-      if (!authenticatedCloudflareAccess) {
+        && token.length > 0
+      ) {
+        try {
+          verified = (await verifier({ token, request })) === true;
+        } catch {
+          verified = false;
+        }
+      }
+      if (response.writableEnded || response.destroyed) return;
+      if (!verified) {
         writePairingHttpResponse(response, { status: 404 });
         return;
       }

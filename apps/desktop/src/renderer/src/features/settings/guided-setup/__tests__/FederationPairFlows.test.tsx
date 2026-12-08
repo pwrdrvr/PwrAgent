@@ -490,15 +490,113 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
     const withCf = buildHostPairAddresses({
       listenHost: "127.0.0.1",
       listenPort: 47830,
-      cloudflarePublicUrl: "wss://gateway.example.com",
+      cloudflarePublicUrl: "wss://gateway.example.com/custom-path",
     });
     expect(withCf).toEqual([
       {
         id: "cloudflare-access",
-        address: "https://gateway.example.com",
+        address: "https://gateway.example.com/custom-path",
         routeLabel: "Cloudflare Access",
       },
     ]);
+  });
+
+  it("reports remote wrong-server note on Host step 2 and preserves user selection across Refresh after deep-link prefill", async () => {
+    // 1. Host step 2 shows remote wrong-server explanation instead of generic firewall note.
+    const hostSettings = makeSettingsState({ mode: "gateway", listenHost: "0.0.0.0" });
+    const hostApi: Partial<DesktopApi> = {
+      readFederationTailscaleStatus: vi.fn().mockResolvedValue({
+        status: makeRunningTailscale(),
+        advertisedEndpointsPreview: ["ws://100.64.0.9:47830"],
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "gateway", role: "gateway", listenUrl: "ws://0.0.0.0:47830", peers: [] },
+      }),
+      readFederationPairing: vi.fn().mockResolvedValue({
+        session: makeOpenSession({ code: "K7M4R9T2", formattedCode: "K7M4-R9T2" }),
+      }),
+      checkFederationRoutes: vi.fn().mockResolvedValue({
+        checkedAt: new Date().toISOString(),
+        results: [
+          {
+            kind: "direct-dns",
+            url: "http://mac-studio.tail4f2a.ts.net:47830/",
+            status: "verified",
+            checkedAt: new Date().toISOString(),
+            remoteConfirmation: {
+              status: "wrong-server",
+              peerId: "pwr_55555555-5555-4555-8555-555555555555",
+              peerLabel: "Travel MacBook",
+              checkedAt: new Date().toISOString(),
+            },
+          },
+        ],
+      }),
+      onFederationPairingEvent: vi.fn(() => () => undefined),
+    };
+
+    const { unmount } = render(
+      <FederationPairHostFlow
+        settings={hostSettings}
+        desktopApi={hostApi as DesktopApi}
+        startAt="code"
+        onClose={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByText(/Something answered when Travel MacBook checked this route/i),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Cloudflare Access/i)).toBeNull();
+    unmount();
+
+    // 2. Join flow Refresh after deep-link prefill does NOT clobber user's device choice.
+    const joinSettings = makeSettingsState({ mode: "disabled" });
+    const listCandidates = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          id: "ts-peer-0",
+          hostName: "mac-studio",
+          dnsName: "mac-studio.tail4f2a.ts.net",
+          ipv4: "100.64.0.9",
+          os: "macOS",
+          showingCode: true,
+        },
+        {
+          id: "ts-peer-1",
+          hostName: "linux-builder",
+          dnsName: "linux-builder.tail4f2a.ts.net",
+          ipv4: "100.64.0.10",
+          os: "linux",
+          showingCode: false,
+        },
+      ],
+      offlineCount: 0,
+      tailnetName: "example.ts.net",
+    });
+    render(
+      <FederationPairJoinFlow
+        settings={joinSettings}
+        desktopApi={{
+          listFederationPairCandidates: listCandidates,
+          readFederationHealth: vi.fn().mockResolvedValue({
+            health: { mode: "disabled", role: "disabled", peers: [] },
+          }),
+          onFederationPairClaimProgress: vi.fn(() => () => undefined),
+        } as DesktopApi}
+        initialPrefill={{ host: "mac-studio.tail4f2a.ts.net", code: "K7M4-R9T2" }}
+        onClose={vi.fn()}
+      />,
+    );
+    const linuxRadio = await screen.findByRole("radio", { name: /linux-builder/i });
+    fireEvent.click(linuxRadio);
+    expect(linuxRadio.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(listCandidates).toHaveBeenCalledTimes(2);
+    });
+    expect(
+      screen.getByRole("radio", { name: /linux-builder/i }).getAttribute("aria-checked"),
+    ).toBe("true");
   });
 
   it("renders optional QR code encoding pwragent://pair URI and shows Verified remotely chip when peer confirms reachability", async () => {

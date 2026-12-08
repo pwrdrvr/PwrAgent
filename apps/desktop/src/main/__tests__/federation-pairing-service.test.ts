@@ -32,7 +32,17 @@ import {
   consumePendingFederationPairingDeepLink,
   extractFederationPairingDeepLinkFromArgv,
   handleFederationPairingDeepLinkUrl,
+  markFederationPairingDeepLinkListenerReady,
+  registerFederationPairingDeepLinkWindowOpener,
 } from "../shell/federation-pairing-deep-link";
+import {
+  _resetWindowChannelsForTests,
+  registerWindowChannels,
+  WINDOW_KIND_MAIN,
+} from "../shell/window-channels";
+import { FEDERATION_PAIRING_DEEP_LINK_CHANNEL } from "../../shared/ipc";
+import { EventEmitter } from "node:events";
+import type { BrowserWindow, WebContents } from "electron";
 import { FederationTailscaleService } from "../federation/federation-tailscale";
 import { expectProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 
@@ -666,6 +676,28 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
       },
     });
 
+    // 1b. Single-endpoint legacy fallback still works when both gatewayEndpoints and gatewayUrl hold the same endpoint.
+    const legacySingle = await resolveCloudflarePairingHeaders({
+      url: "https://gateway.example.com/pwragent-pair",
+      config: {
+        gatewayEndpoints: ["wss://gateway.example.com"],
+        gatewayUrl: "wss://gateway.example.com",
+        cloudflareAccessServiceAuthEnabled: true,
+      },
+      readCredentials: () => ({
+        accessClientId: "cf-id",
+        accessClientSecret: "cf-secret",
+      }),
+      getOAuthAccessToken: async () => "oauth-jwt-token",
+    });
+    expect(legacySingle).toEqual({
+      ok: true,
+      headers: {
+        "CF-Access-Client-Id": "cf-id",
+        "CF-Access-Client-Secret": "cf-secret",
+      },
+    });
+
     // 2. Non-designated HTTPS host (e.g. Tailscale Serve) never receives Cloudflare credentials.
     const wrongHost = await resolveCloudflarePairingHeaders({
       url: "https://mac-studio.tail4f2a.ts.net/pwragent-federation/pair",
@@ -795,6 +827,37 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
         allowedGatewayEndpoints: allowedEndpoints,
       }),
     ).toBe(false);
+    // IPv4-mapped IPv6, *.localhost, arbitrary ports, and protocol downgrades must all be rejected.
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://[::ffff:127.0.0.1]:47830/",
+        allowedGatewayEndpoints: [...allowedEndpoints, "ws://[::ffff:127.0.0.1]:47830"],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://[::ffff:169.254.169.254]:80/",
+        allowedGatewayEndpoints: [...allowedEndpoints, "ws://[::ffff:169.254.169.254]:80"],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://sub.localhost:47830/",
+        allowedGatewayEndpoints: [...allowedEndpoints, "ws://sub.localhost:47830"],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://mac-studio.tail4f2a.ts.net:9222/",
+        allowedGatewayEndpoints: allowedEndpoints,
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://gateway.example.com/",
+        allowedGatewayEndpoints: ["wss://gateway.example.com"],
+      }),
+    ).toBe(false);
 
     // 2. executePeerRouteProbeRequest only fetches allowlisted targets.
     const peerFetched: string[] = [];
@@ -893,29 +956,80 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
     });
   });
 
-  it("parses pwragent://pair deep links from argv and queues cold-start payloads safely", () => {
+  it("parses pwragent://pair deep links, opens a window when none exist, queues during load, and pushes only once ready", () => {
     _resetFederationPairingDeepLinkForTests();
-    expect(
-      extractFederationPairingDeepLinkFromArgv([
-        "/Applications/PwrAgent.app/Contents/MacOS/PwrAgent",
-        "--profile=default",
-        "pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2",
-      ]),
-    ).toBe("pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2");
+    _resetWindowChannelsForTests();
+    try {
+      expect(
+        extractFederationPairingDeepLinkFromArgv([
+          "/Applications/PwrAgent.app/Contents/MacOS/PwrAgent",
+          "--profile=default",
+          "pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2",
+        ]),
+      ).toBe("pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2");
 
-    expect(handleFederationPairingDeepLinkUrl("pwragent://unknown?foo=bar")).toBe(false);
-    expect(consumePendingFederationPairingDeepLink()).toBeNull();
+      expect(handleFederationPairingDeepLinkUrl("pwragent://unknown?foo=bar")).toBe(false);
+      expect(consumePendingFederationPairingDeepLink()).toBeNull();
 
-    expect(
-      handleFederationPairingDeepLinkUrl(
-        "pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2",
-      ),
-    ).toBe(true);
-    expect(consumePendingFederationPairingDeepLink()).toEqual({
-      host: "studio.tail4f2a.ts.net",
-      code: "K7M4-R9T2",
-    });
-    // Consumed once.
-    expect(consumePendingFederationPairingDeepLink()).toBeNull();
+      // 1. Zero open windows (e.g. macOS): queues payload and invokes window opener.
+      const opener = vi.fn();
+      registerFederationPairingDeepLinkWindowOpener(opener);
+      expect(
+        handleFederationPairingDeepLinkUrl(
+          "pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2",
+        ),
+      ).toBe(true);
+      expect(opener).toHaveBeenCalledTimes(1);
+      expect(consumePendingFederationPairingDeepLink()).toEqual({
+        host: "studio.tail4f2a.ts.net",
+        code: "K7M4-R9T2",
+      });
+      expect(consumePendingFederationPairingDeepLink()).toBeNull();
+
+      // 2. Window registered but renderer has NOT finished mounting: keeps queued, does not drop!
+      const send = vi.fn();
+      let loading = true;
+      const wc = Object.assign(new EventEmitter(), {
+        id: 901,
+        isDestroyed: () => false,
+        isLoading: () => loading,
+        send,
+      }) as unknown as WebContents;
+      const win = Object.assign(new EventEmitter(), {
+        webContents: wc,
+        isDestroyed: () => false,
+        show: vi.fn(),
+      }) as unknown as BrowserWindow;
+      registerWindowChannels(win, WINDOW_KIND_MAIN, [FEDERATION_PAIRING_DEEP_LINK_CHANNEL]);
+
+      expect(
+        handleFederationPairingDeepLinkUrl(
+          "pwragent://pair?host=studio.tail4f2a.ts.net&code=M3N4P5Q6",
+        ),
+      ).toBe(true);
+      expect(send).not.toHaveBeenCalled();
+
+      // Renderer finishes loading and mounts -> consumes queued link & marks ready.
+      loading = false;
+      expect(markFederationPairingDeepLinkListenerReady(wc)).toEqual({
+        host: "studio.tail4f2a.ts.net",
+        code: "M3N4-P5Q6",
+      });
+
+      // 3. Subsequent link while mounted -> pushes directly!
+      expect(
+        handleFederationPairingDeepLinkUrl(
+          "pwragent://pair?host=studio.tail4f2a.ts.net&code=R7S8T9V2",
+        ),
+      ).toBe(true);
+      expect(send).toHaveBeenCalledWith(FEDERATION_PAIRING_DEEP_LINK_CHANNEL, {
+        host: "studio.tail4f2a.ts.net",
+        code: "R7S8-T9V2",
+      });
+      expect(consumePendingFederationPairingDeepLink()).toBeNull();
+    } finally {
+      _resetFederationPairingDeepLinkForTests();
+      _resetWindowChannelsForTests();
+    }
   });
 });

@@ -361,5 +361,32 @@ describe("federation-tailscale-view properties", () => {
     expect(remoteBlocked.chipLabel).toBe("Verified here");
     expect(remoteBlocked.showCheckAgain).toBe(true);
     expect(remoteBlocked.verifyText).toContain("Travel MacBook couldn't reach");
+
+    // Local self-check fails (e.g. hairpin NAT) while remote peer cryptographically confirms reachability.
+    const remoteOnlyVerified = routeCheckView({
+      routeKind: "direct",
+      listenPort: 47830,
+      checking: false,
+      attributedConnections: [],
+      probes: [
+        {
+          kind: "direct-dns",
+          url: "http://mac-studio.tail4f2a.ts.net:47830/",
+          status: "not-answering",
+          reason: "timeout",
+          checkedAt,
+          remoteConfirmation: {
+            status: "verified",
+            peerId,
+            peerLabel: "Travel MacBook",
+            checkedAt,
+          },
+        },
+      ],
+    });
+    expect(remoteOnlyVerified.chipLabel).toBe("Verified remotely");
+    expect(remoteOnlyVerified.chipTone).toBe("ok");
+    expect(remoteOnlyVerified.verifyText).toContain("Confirmed from Travel MacBook");
+    expect(remoteOnlyVerified.verifyText).not.toContain("also verified from this computer");
   });
 });

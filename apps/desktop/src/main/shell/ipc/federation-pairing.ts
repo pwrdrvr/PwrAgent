@@ -43,7 +43,7 @@ import { getDesktopFederationRuntime } from "../../federation/federation-runtime
 import { getFederationTailscaleService } from "../../federation/federation-tailscale";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import { isFederationWindowWebContents } from "../federation-window-registry";
-import { consumePendingFederationPairingDeepLink } from "../federation-pairing-deep-link";
+import { markFederationPairingDeepLinkListenerReady } from "../federation-pairing-deep-link";
 import { broadcastLocalMainWindowEvent } from "../window-channels";
 
 const INVITE_TAILSCALE_BUDGET_MS = 2_000;
@@ -129,12 +129,19 @@ export async function resolveCloudflarePairingHeaders(params: {
 
   const wssEndpoint = `wss://${parsed.host}`;
   const designated = params.config.cloudflareEndpoint?.trim();
-  const configuredEndpoints = [
-    ...(params.config.gatewayEndpoints ?? []),
-    ...(params.config.gatewayUrl ? [params.config.gatewayUrl] : []),
-  ]
-    .map((entry) => entry.trim())
-    .filter(Boolean);
+  const normalizedGatewayEndpoints = [
+    ...new Set(
+      (params.config.gatewayEndpoints ?? [])
+        .map((entry) => entry.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const configuredEndpoints =
+    normalizedGatewayEndpoints.length > 0
+      ? normalizedGatewayEndpoints
+      : params.config.gatewayUrl?.trim()
+        ? [params.config.gatewayUrl.trim()]
+        : [];
 
   // Never send Cloudflare Access credentials to an arbitrary unconfigured HTTPS
   // host during pairing (such as a Tailscale Serve `.ts.net` endpoint). Require
@@ -339,7 +346,7 @@ export function registerFederationPairingIpc(): void {
       if (isFederationWindowWebContents(event?.sender)) {
         return { payload: null };
       }
-      return { payload: consumePendingFederationPairingDeepLink() };
+      return { payload: markFederationPairingDeepLinkListenerReady(event?.sender) };
     },
   );
 

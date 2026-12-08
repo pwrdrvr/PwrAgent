@@ -1185,6 +1185,19 @@ export function routeCheckView(params: {
     };
   }
 
+  if (remoteVerifiedProbe?.remoteConfirmation) {
+    const { peerLabel, checkedAt } = remoteVerifiedProbe.remoteConfirmation;
+    const localNote =
+      verifiedProbes.length > 0 ? " (also verified from this computer)" : "";
+    return {
+      chipLabel: "Verified remotely",
+      chipTone: "ok",
+      verifyText: `Confirmed from ${peerLabel} at ${formatCheckTime(checkedAt)}${localNote}.`,
+      showCheckAgain: false,
+      severity: "verified",
+    };
+  }
+
   if (notAnsweringProbe) {
     let detail =
       `Nothing answered at ${notAnsweringProbe.url} within 3 seconds. Federation may still be starting, or the port is blocked on this computer.`;
@@ -1199,19 +1212,6 @@ export function routeCheckView(params: {
       verifyText: detail,
       showCheckAgain: true,
       severity: "not-answering",
-    };
-  }
-
-  if (remoteVerifiedProbe?.remoteConfirmation) {
-    const { peerLabel, checkedAt } = remoteVerifiedProbe.remoteConfirmation;
-    const localNote =
-      verifiedProbes.length > 0 ? " (also verified from this computer)" : "";
-    return {
-      chipLabel: "Verified remotely",
-      chipTone: "ok",
-      verifyText: `Confirmed from ${peerLabel} at ${formatCheckTime(checkedAt)}${localNote}.`,
-      showCheckAgain: false,
-      severity: "verified",
     };
   }
 

@@ -60,6 +60,7 @@ import {
   readFederationThreadDependencyProvenance,
 } from "../app-server/thread-dependencies-federation";
 import { pushResumableBlob, type ResumableBlobTransport } from "@pwragent/federation/federation-blob-sender";
+import { CloudflareAccessJwtVerifier } from "@pwragent/federation/cloudflare-access-jwt";
 import type { CloudflareOriginProbes } from "@pwragent/federation/cloudflare-origin-probes";
 import type { FederationPairingSessions } from "@pwragent/federation/federation-pairing";
 import {
@@ -2044,6 +2045,7 @@ export class DesktopFederationRuntime {
   private blobLifetime = new AbortController();
   private lastConnectionError?: string;
   private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
+  private readonly cloudflareJwtVerifier = new CloudflareAccessJwtVerifier();
   private pairingSessions?: FederationPairingSessions;
   private cloudflareSignInRequiredEndpoint?: string;
   private cloudflareSignInPending = false;
@@ -2616,7 +2618,7 @@ export class DesktopFederationRuntime {
             probeId: params.probeId,
             targets: params.targets.map((target) => ({ url: target.url })),
           },
-          timeoutMs: 3_500,
+          timeoutMs: 4_500,
         });
         if (Array.isArray(reply?.results) && reply.results.length > 0) {
           const record = this.store().getPeer(conn.peerId);
@@ -5372,12 +5374,23 @@ export class DesktopFederationRuntime {
         port: config.listenPort,
         compressionEnabled: config.compressionEnabled,
         cloudflareEnabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
-        cloudflareAccessPairingAllowed: () => {
+        verifyCloudflareAccessAssertion: async ({ token }) => {
           const cfg = getDesktopSettingsService().readFederationConfig();
-          return (
-            cfg.cloudflareGatewayEnabled !== false
-            && Boolean(cfg.publicUrl?.trim() || cfg.cloudflareEndpoint?.trim())
-          );
+          if (cfg.cloudflareGatewayEnabled === false) return false;
+          const setup = await loadCloudflareSetup().catch(() => undefined);
+          if (
+            !setup?.dnsId
+            || !setup.applicationId
+            || !setup.applicationAud
+            || !setup.teamDomain
+          ) {
+            return false;
+          }
+          return await this.cloudflareJwtVerifier.verify({
+            token,
+            expectedAud: setup.applicationAud,
+            teamDomain: setup.teamDomain,
+          });
         },
         store: this.store(),
         noiseStatic,

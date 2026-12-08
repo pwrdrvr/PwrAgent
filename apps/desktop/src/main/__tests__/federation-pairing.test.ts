@@ -1,4 +1,5 @@
 import {
+  createSign,
   diffieHellman,
   generateKeyPairSync,
   randomBytes,
@@ -7,6 +8,7 @@ import http from "node:http";
 import net from "node:net";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
+import { CloudflareAccessJwtVerifier } from "@pwragent/federation/cloudflare-access-jwt";
 import {
   FEDERATION_INVITE_VERSION,
   type FederationInstanceId,
@@ -1031,7 +1033,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     expect(await res.json()).toEqual({ error: "body-too-large" });
   });
 
-  it("allows authenticated Cloudflare Access short-code pairing only with valid cf-access-jwt-assertion, loopback ingress, and opt-in gateway flag", async () => {
+  it("allows authenticated Cloudflare Access short-code pairing only with cryptographically verified JWT, loopback ingress, and gateway verifier", async () => {
     const gatewayStore = createMemoryFederationStore();
     const gatewayIdentity = generateFederationIdentityKeyPair();
     const gatewayNoise = generateNoiseStaticKeyPair();
@@ -1040,8 +1042,74 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     const pairingSessions = new FederationPairingSessions({ kdf: FAST_TEST_KDF });
     closers.push(async () => pairingSessions.dispose());
 
+    // Generate a real RSA keypair to act as the Cloudflare Access team JWKS signer.
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const publicJwk = {
+      ...rsa.publicKey.export({ format: "jwk" }),
+      kid: "cf-key-1",
+      use: "sig",
+      alg: "RS256",
+    };
+    const teamDomain = "example-team.cloudflareaccess.com";
+    const expectedAud = "aud-tag-1234567890abcdef";
+    const signJwt = (
+      headerObj: Record<string, unknown>,
+      claimsObj: Record<string, unknown>,
+    ): string => {
+      const h = Buffer.from(JSON.stringify(headerObj)).toString("base64url");
+      const p = Buffer.from(JSON.stringify(claimsObj)).toString("base64url");
+      const signer = createSign("RSA-SHA256");
+      signer.update(`${h}.${p}`);
+      const sig = signer.sign(rsa.privateKey).toString("base64url");
+      return `${h}.${p}.${sig}`;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "cf-key-1", typ: "JWT" },
+      {
+        iss: `https://${teamDomain}`,
+        aud: [expectedAud],
+        sub: "operator@example.com",
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    );
+    const wrongAudJwt = signJwt(
+      { alg: "RS256", kid: "cf-key-1" },
+      {
+        iss: `https://${teamDomain}`,
+        aud: ["other-aud"],
+        exp: nowSec + 300,
+      },
+    );
+    const expiredJwt = signJwt(
+      { alg: "RS256", kid: "cf-key-1" },
+      {
+        iss: `https://${teamDomain}`,
+        aud: [expectedAud],
+        exp: nowSec - 120,
+      },
+    );
+    const algNoneJwt = `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(
+      JSON.stringify({
+        iss: `https://${teamDomain}`,
+        aud: [expectedAud],
+        exp: nowSec + 300,
+      }),
+    ).toString("base64url")}.forged`;
+
+    const jwtVerifier = new CloudflareAccessJwtVerifier({
+      fetchImpl: async (url) => {
+        expect(url).toBe(`https://${teamDomain}/cdn-cgi/access/certs`);
+        return new Response(JSON.stringify({ keys: [publicJwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
     let cloudflareEnabled = true;
-    let cfPairingAllowed = true;
+    let cfVerifierActive = true;
     const server = new FederationGatewayWebSocketServer({
       store: gatewayStore,
       gatewayInstanceId,
@@ -1051,7 +1119,9 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       host: "127.0.0.1",
       port: 0,
       cloudflareEnabled: () => cloudflareEnabled,
-      cloudflareAccessPairingAllowed: () => cfPairingAllowed,
+      verifyCloudflareAccessAssertion: async ({ token }) =>
+        cfVerifierActive
+        && (await jwtVerifier.verify({ token, expectedAud, teamDomain })),
       pairingSessions,
     });
     const started = await server.start();
@@ -1070,25 +1140,25 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       permissionRole: "contained",
     });
 
-    const validJwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJl";
-
     // 1. Unauthenticated Cloudflare tunnel (cf-ray only, no JWT) -> 404.
     const unauthRes = await fetch(baseUrl, {
       headers: { "cf-ray": "ray-123", "cf-connecting-ip": "203.0.113.10" },
     });
     expect(unauthRes.status).toBe(404);
 
-    // 2. Malformed cf-access-jwt-assertion -> 404.
-    const badJwtRes = await fetch(baseUrl, {
-      headers: {
-        "cf-ray": "ray-123",
-        "cf-access-jwt-assertion": "not-a-jwt",
-      },
-    });
-    expect(badJwtRes.status).toBe(404);
+    // 2. Forged 3-part base64url syntax (`a.b.c`), wrong aud, expired, and alg:none -> all 404.
+    for (const badToken of ["a.b.c", "not-a-jwt", wrongAudJwt, expiredJwt, algNoneJwt]) {
+      const badRes = await fetch(baseUrl, {
+        headers: {
+          "cf-ray": "ray-123",
+          "cf-access-jwt-assertion": badToken,
+        },
+      });
+      expect(badRes.status).toBe(404);
+    }
 
-    // 3. Valid cf-access-jwt-assertion when cloudflareAccessPairingAllowed=false -> 404.
-    cfPairingAllowed = false;
+    // 3. Valid JWT when gateway verifier is inactive (e.g. non-Access setup) -> 404.
+    cfVerifierActive = false;
     const optedOutRes = await fetch(baseUrl, {
       headers: {
         "cf-ray": "ray-123",
@@ -1096,9 +1166,9 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       },
     });
     expect(optedOutRes.status).toBe(404);
-    cfPairingAllowed = true;
+    cfVerifierActive = true;
 
-    // 4. Valid cf-access-jwt-assertion when cloudflareEnabled=false -> rejected (403) before pairing.
+    // 4. Valid JWT when cloudflareEnabled=false -> rejected (403) before pairing.
     cloudflareEnabled = false;
     const disabledRes = await fetch(baseUrl, {
       headers: {
@@ -1109,7 +1179,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     expect(disabledRes.status).toBe(403);
     cloudflareEnabled = true;
 
-    // 5. Valid cf-access-jwt-assertion + cf-connecting-ip over loopback -> 200 & full handshake succeeds, attributing cf-connecting-ip.
+    // 5. Cryptographically verified JWT + cf-connecting-ip over loopback -> 200 & full handshake succeeds.
     const cfFetch: PairingFetch = (url, init) =>
       fetch(url, {
         ...init,
@@ -1133,19 +1203,48 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     expect(pairingSessions.getSnapshot().session?.claimedBy?.remoteAddress).toBe("203.0.113.42");
   });
 
-  it("classifies Cloudflare Access auth challenges as auth-required and never attaches auth headers to plain http:// URLs", async () => {
+  it("classifies only HTTPS Cloudflare Access challenges as auth-required (not generic 401/403) and never attaches auth headers to http:// URLs", async () => {
+    // Plain HTTP or unrelated HTTPS 401/403 (and origin disabled-gateway 403) -> wrong-server, never auth-required.
     expect(
       classifyPairingHelloResponse({
         status: 401,
         headers: {},
         bodyText: "Unauthorized",
+        isHttps: false,
       }),
-    ).toEqual({ kind: "auth-required" });
+    ).toEqual({ kind: "wrong-server" });
     expect(
       classifyPairingHelloResponse({
         status: 403,
         headers: {},
         bodyText: "Forbidden",
+        isHttps: true,
+      }),
+    ).toEqual({ kind: "wrong-server" });
+    expect(
+      classifyPairingHelloResponse({
+        status: 403,
+        headers: { "cf-ray": "ray-disabled", server: "cloudflare" },
+        bodyText: "Cloudflare ingress is disabled.",
+        isHttps: true,
+      }),
+    ).toEqual({ kind: "wrong-server" });
+
+    // Real HTTPS Cloudflare Access challenges -> auth-required.
+    expect(
+      classifyPairingHelloResponse({
+        status: 401,
+        headers: { "cf-ray": "ray-1", server: "cloudflare" },
+        bodyText: "Unauthorized",
+        isHttps: true,
+      }),
+    ).toEqual({ kind: "auth-required" });
+    expect(
+      classifyPairingHelloResponse({
+        status: 403,
+        headers: { "cf-ray": "ray-2", "cf-access-domain": "team.cloudflareaccess.com" },
+        bodyText: "Forbidden",
+        isHttps: true,
       }),
     ).toEqual({ kind: "auth-required" });
     expect(
@@ -1153,6 +1252,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
         status: 302,
         headers: { location: "https://team.cloudflareaccess.com/cdn-cgi/access/login/gateway.example.com" },
         bodyText: "",
+        isHttps: true,
       }),
     ).toEqual({ kind: "auth-required" });
 
@@ -1165,10 +1265,13 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
         auth: hdrs.Authorization,
         clientId: hdrs["CF-Access-Client-Id"],
       });
-      return new Response("Unauthorized", { status: 401 });
+      return new Response("Unauthorized", {
+        status: 401,
+        headers: { "cf-ray": "ray-edge", server: "cloudflare" },
+      });
     };
 
-    await probePairingHello({
+    const httpProbe = await probePairingHello({
       baseUrl: "http://100.64.0.9:47830/pwragent-pair",
       fetchImpl: spyFetch,
       headers: {
@@ -1176,6 +1279,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
         "CF-Access-Client-Id": "id-1",
       },
     });
+    expect(httpProbe).toEqual({ kind: "wrong-server" });
     expect(seenHeaders[0]).toEqual({
       url: "http://100.64.0.9:47830/pwragent-pair",
       auth: undefined,

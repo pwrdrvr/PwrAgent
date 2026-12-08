@@ -25,6 +25,7 @@ import {
   type CloudflareGate,
 } from "./cloudflare-api";
 import { createCloudflareCa, issueCloudflareClient, type CloudflareCertificate } from "./cloudflare-certificates";
+import { normalizeCloudflareTeamDomain } from "@pwragent/federation/cloudflare-access-jwt";
 import type { CloudflareOriginProbes } from "./cloudflare-origin-probes";
 import { validateCloudflareBoundary, type CloudflareProbeCredentials } from "./cloudflare-security-validation";
 
@@ -68,6 +69,10 @@ export type CloudflareSetupState = {
   emails?: string[];
   certificateId?: string;
   applicationId?: string;
+  /** Cloudflare Access Application Audience (`aud`) tag used to verify `cf-access-jwt-assertion`. */
+  applicationAud?: string;
+  /** Cloudflare Access team auth domain (`<team>.cloudflareaccess.com`) for JWKS verification. */
+  teamDomain?: string;
   /** The Service Auth policy: every credential, or under `oauth` the validator alone. */
   policyId?: string;
   /** `oauth` only: the allow policy naming `emails`. */
@@ -389,7 +394,7 @@ export class CloudflareSetupService {
     }
     if (!state.applicationId) {
       // Empty policy list denies all access while the certificate rule is added.
-      const result = await api.request<{ id: string }>(`${base}/access/apps`, "POST", {
+      const result = await api.request<{ id: string; aud?: string }>(`${base}/access/apps`, "POST", {
         // People see this name on Cloudflare's login page, so it names the
         // endpoint and leaves out the random suffix the other resources carry.
         name: cloudflareApplicationName(hostname), domain: hostname, type: "self_hosted",
@@ -400,7 +405,20 @@ export class CloudflareSetupService {
           : {}),
       });
       state.applicationId = result.id;
+      if (typeof result.aud === "string" && result.aud.trim()) {
+        state.applicationAud = result.aud.trim();
+      }
       await this.deps.save(state);
+    }
+    if (!state.teamDomain) {
+      const org = await api
+        .request<{ auth_domain?: string }>(`${base}/access/organizations`)
+        .catch(() => undefined);
+      const teamDomain = normalizeCloudflareTeamDomain(org?.auth_domain);
+      if (teamDomain) {
+        state.teamDomain = teamDomain;
+        await this.deps.save(state);
+      }
     }
     if (cloudflareSetupGate(state) === "oauth" && !state.identityPolicyId) {
       if (!state.emails?.length) throw new Error("This setup has no sign-in allowlist. Recreate the protected endpoint.");
@@ -491,6 +509,24 @@ export class CloudflareSetupService {
         ? api.list<{ id: string; type: string; content: string; proxied: boolean }>(`/zones/${state.zoneId}/dns_records?name=${state.hostname}`)
         : Promise.resolve(undefined),
     ]);
+    let metadataUpdated = false;
+    if (typeof app.aud === "string" && app.aud.trim() && state.applicationAud !== app.aud.trim()) {
+      state.applicationAud = app.aud.trim();
+      metadataUpdated = true;
+    }
+    if (!state.teamDomain) {
+      const org = await api
+        .request<{ auth_domain?: string }>(`${base}/access/organizations`)
+        .catch(() => undefined);
+      const teamDomain = normalizeCloudflareTeamDomain(org?.auth_domain);
+      if (teamDomain) {
+        state.teamDomain = teamDomain;
+        metadataUpdated = true;
+      }
+    }
+    if (metadataUpdated) {
+      await this.deps.save(state);
+    }
     const servicePolicy = policies.find((policy) => policy.id === state.policyId);
     const identityPolicy = policies.find((policy) => policy.id === state.identityPolicyId);
     const admitted = this.admissionIds(state);

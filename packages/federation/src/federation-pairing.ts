@@ -890,20 +890,41 @@ export type PairingHelloClassification =
 
 function isCloudflareAccessAuthChallenge(params: {
   status: number;
+  isHttps: boolean;
   getHeader: (name: string) => string | null;
+  bodyText?: string;
 }): boolean {
-  if (params.status === 401) {
-    return true;
-  }
-  if (params.status === 403) {
-    return true;
+  if (!params.isHttps) {
+    return false;
   }
   if (params.status >= 300 && params.status < 400) {
     const location = params.getHeader("location")?.toLowerCase() ?? "";
-    if (
-      location.includes("cloudflareaccess.com")
+    return (
+      location.includes(".cloudflareaccess.com")
       || location.includes("/cdn-cgi/access/login")
-      || params.getHeader("cf-ray") !== null
+    );
+  }
+  if (params.status === 401 || params.status === 403) {
+    if (params.bodyText?.includes("Cloudflare ingress is disabled.")) {
+      return false;
+    }
+    const wwwAuth = params.getHeader("www-authenticate")?.toLowerCase() ?? "";
+    const server = params.getHeader("server")?.toLowerCase() ?? "";
+    const hasCfAccessHeader =
+      params.getHeader("cf-access-domain") !== null
+      || params.getHeader("cf-access-authenticated-user-email") !== null
+      || wwwAuth.includes("cf-access")
+      || wwwAuth.includes("cloudflare");
+    if (hasCfAccessHeader) {
+      return true;
+    }
+    const hasCfRay = params.getHeader("cf-ray") !== null;
+    if (
+      hasCfRay
+      && (params.status === 401
+        || server.includes("cloudflare")
+        || wwwAuth.includes("bearer")
+        || (params.bodyText?.toLowerCase().includes("cloudflare access") ?? false))
     ) {
       return true;
     }
@@ -923,6 +944,7 @@ export function classifyPairingHelloResponse(params: {
   status: number;
   headers: { get(name: string): string | null } | Record<string, string | undefined>;
   bodyText: string;
+  isHttps?: boolean;
 }): PairingHelloClassification {
   const getHeader = (name: string): string | null => {
     if (typeof (params.headers as { get?: unknown }).get === "function") {
@@ -941,7 +963,14 @@ export function classifyPairingHelloResponse(params: {
   ) {
     return { kind: "not-open" };
   }
-  if (isCloudflareAccessAuthChallenge({ status: params.status, getHeader })) {
+  if (
+    isCloudflareAccessAuthChallenge({
+      status: params.status,
+      isHttps: params.isHttps === true,
+      getHeader,
+      bodyText: params.bodyText,
+    })
+  ) {
     return { kind: "auth-required" };
   }
   if (params.status !== 200) {
@@ -1014,6 +1043,7 @@ export async function probePairingHello(params: {
       status: response.status,
       headers: response.headers,
       bodyText,
+      isHttps: httpsTarget,
     });
   } catch (error) {
     return {
@@ -1139,7 +1169,9 @@ export async function runFederationPairingHandshake(params: {
   if (
     isCloudflareAccessAuthChallenge({
       status: startRes.response.status,
+      isHttps: httpsTarget,
       getHeader: (name) => startRes.response.headers.get(name),
+      bodyText: startRes.text,
     })
   ) {
     return { ok: false, errorCode: "auth-required" };
@@ -1236,7 +1268,9 @@ export async function runFederationPairingHandshake(params: {
   if (
     isCloudflareAccessAuthChallenge({
       status: claimRes.response.status,
+      isHttps: httpsTarget,
       getHeader: (name) => claimRes.response.headers.get(name),
+      bodyText: claimRes.text,
     })
   ) {
     return { ok: false, errorCode: "auth-required" };

@@ -75,6 +75,7 @@ export type PeerRouteProbeResponse = {
 };
 
 const PEER_ROUTE_PROBE_MAX_TARGETS = 4;
+const PEER_ROUTE_PROBE_TIMEOUT_MS = 2_000;
 const PEER_ROUTE_PROBE_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
 const PEER_ROUTE_PROBE_ALLOWED_PATHS = new Set(["/", "/pwragent-federation"]);
 
@@ -86,28 +87,69 @@ function normalizeHostForProbeAllowlist(host: string): string {
   return lower;
 }
 
+function extractMappedIpv4FromIpv6(normalizedHost: string): string | undefined {
+  const dotted = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(
+    normalizedHost,
+  );
+  if (dotted) {
+    return dotted[1];
+  }
+  const hex = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
+    normalizedHost,
+  );
+  if (hex) {
+    const hi = Number.parseInt(hex[1]!, 16);
+    const lo = Number.parseInt(hex[2]!, 16);
+    if (hi >= 0 && hi <= 0xffff && lo >= 0 && lo <= 0xffff) {
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return undefined;
+}
+
+function isDisallowedIpv4Host(ipv4: string): boolean {
+  const parts = ipv4.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts as [number, number, number, number];
+  return a === 0 || a === 127 || (a === 169 && b === 254);
+}
+
 function isDisallowedRemoteProbeHost(host: string): boolean {
   const normalized = normalizeHostForProbeAllowlist(host);
   if (
     !normalized
     || normalized === "localhost"
-    || normalized === "127.0.0.1"
+    || normalized.endsWith(".localhost")
     || normalized === "::1"
-    || normalized === "0.0.0.0"
     || normalized === "::"
-    || normalized.startsWith("127.")
-    || normalized.startsWith("169.254.")
-    || normalized.startsWith("fe80:")
+    || normalized === "0:0:0:0:0:0:0:0"
+    || normalized === "0:0:0:0:0:0:0:1"
+    || /^fe[89ab][0-9a-f]:/.test(normalized)
   ) {
+    return true;
+  }
+  if (isDisallowedIpv4Host(normalized)) {
+    return true;
+  }
+  const mappedIpv4 = extractMappedIpv4FromIpv6(normalized);
+  if (mappedIpv4 && isDisallowedIpv4Host(mappedIpv4)) {
     return true;
   }
   return false;
 }
 
+function effectivePortForProtocol(protocol: "http:" | "https:", rawPort: string): string {
+  if (rawPort) return rawPort;
+  return protocol === "https:" ? "443" : "80";
+}
+
 /**
  * Validates that a peer-requested route probe URL is strictly scoped to one of
- * the peer's already-known gateway hostnames and an exact security-probe path,
- * preventing SSRF to loopback, metadata, or arbitrary third-party hosts.
+ * the peer's already-known gateway `(protocol, host, port)` tuples and exact
+ * security-probe path, preventing SSRF to loopback, IPv4-mapped IPv6,
+ * `*.localhost`, link-local metadata, arbitrary ports, or third-party hosts.
  */
 export function isAllowedPeerRouteProbeTarget(params: {
   url: string;
@@ -136,26 +178,52 @@ export function isAllowedPeerRouteProbeTarget(params: {
   if (isDisallowedRemoteProbeHost(targetHost)) {
     return false;
   }
+  const targetProtocol = parsed.protocol;
+  const targetPort = effectivePortForProtocol(targetProtocol, parsed.port);
 
-  const allowedHosts = new Set<string>();
   for (const endpoint of params.allowedGatewayEndpoints) {
+    let ep: URL;
     try {
-      const ep = new URL(endpoint);
-      const host = normalizeHostForProbeAllowlist(ep.hostname);
-      if (host && !isDisallowedRemoteProbeHost(host)) {
-        allowedHosts.add(host);
-      }
+      ep = new URL(endpoint);
     } catch {
-      // Ignore malformed configured endpoints.
+      continue;
+    }
+    const epProtocol =
+      ep.protocol === "ws:" || ep.protocol === "http:"
+        ? "http:"
+        : ep.protocol === "wss:" || ep.protocol === "https:"
+          ? "https:"
+          : undefined;
+    if (!epProtocol || epProtocol !== targetProtocol) continue;
+    const epHost = normalizeHostForProbeAllowlist(ep.hostname);
+    if (!epHost || isDisallowedRemoteProbeHost(epHost) || epHost !== targetHost) {
+      continue;
+    }
+    const epPort = effectivePortForProtocol(epProtocol, ep.port);
+    if (epPort !== targetPort) continue;
+
+    if (epProtocol === "http:") {
+      if (trimmedPath === "/") return true;
+      continue;
+    }
+    const epPath =
+      ep.pathname.length > 1 && ep.pathname.endsWith("/")
+        ? ep.pathname.slice(0, -1)
+        : ep.pathname;
+    if (epPath === "/pwragent-federation") {
+      if (trimmedPath === "/pwragent-federation") return true;
+    } else if (trimmedPath === "/" || trimmedPath === "/pwragent-federation") {
+      return true;
     }
   }
-  return allowedHosts.has(targetHost);
+  return false;
 }
 
 /**
  * Executes a gateway-requested `federation.probeRoute.v1` off-host check on a
- * connected peer. Only probes targets whose hostnames match the peer's already
- * known gateway endpoints; never sends cookies or auth headers.
+ * connected peer. Only probes targets whose `(protocol, host, port, path)`
+ * match the peer's already-known gateway endpoints; never sends cookies or auth
+ * headers.
  */
 export async function executePeerRouteProbeRequest(params: {
   probeId: unknown;
@@ -173,7 +241,7 @@ export async function executePeerRouteProbeRequest(params: {
   }
   const probeId = params.probeId;
   const fetchImpl = params.fetchImpl ?? globalThis.fetch;
-  const timeoutMs = Math.min(params.timeoutMs ?? ROUTE_CHECK_TIMEOUT_MS, 5_000);
+  const timeoutMs = Math.min(params.timeoutMs ?? PEER_ROUTE_PROBE_TIMEOUT_MS, 5_000);
   const validUrls: string[] = [];
   for (const item of params.targets.slice(0, PEER_ROUTE_PROBE_MAX_TARGETS)) {
     const url =
