@@ -75,7 +75,7 @@ Run the focused checks matching the files you touched:
 ## High-value targets for follow-up audits
 
 When running an open-ended audit sweep, prioritize:
-1. `AppServerReadThreadRequest` forwarding (`readThreadForPeer`) and client deduplication (`FederationRemoteBackendClient.readThread`).
-2. Consolidating remaining `pwragent-image://` parsers (`TranscriptImageTile.tsx`, `transcript-image-layout.ts`, `transcript-images.ts`, `load-image-blob.ts`, `thread-rewind.ts`, `ThreadView.tsx`) onto one discriminated-union parser in `@pwragent/shared`.
-3. `NavigationThreadSummary` compaction (`compactNavigationSearchResult`) and `AppServerThreadMessage` projection (`readTurnAssistantReplyForPeer`).
-4. Newly added Codex/Claude/ACP transcript item types across live `item/started` + `item/completed` vs. hydrated `readThread`.
+1. Claude and ACP live `item/started` + `item/completed` transcript items vs. hydrated `readThread` replay normalization (including tool attachments, subagent calls, and reasoning/plan entries).
+2. Federation RPC request/response mappers and parameter parsers in `federation-backend-bridge.ts`, `desktop-app-server-service.ts`, and `agent-ipc.ts` that still reconstruct fields manually instead of spreading or deriving from a policy table.
+3. Cross-surface projections (Main thread view vs. Star Map / Messaging / Remote Window) for newly added `NavigationThreadSummary`, `AppServerThreadEntry`, or `AppServerThreadActivityDetail` fields.
+4. Any new custom protocol URL scheme or peer-supplied media/resource ingress path — verify WHATWG scheme normalization and peer-scoping parity across live, hydrated, and queued-turn paths.

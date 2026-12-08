@@ -475,6 +475,7 @@ import {
   readTranscriptImageProtocolRequest,
   rewriteFederatedTranscriptImageUrlForRenderer,
   rewriteFederatedTranscriptImageUrlsForRenderer,
+  sanitizeFederatedNotificationImageContent,
   sanitizeFederatedRendererImageParts,
   toFederatedTranscriptImageProtocolUrl,
 } from "../transcript-images";
@@ -8267,13 +8268,17 @@ export class DesktopFederationRuntime {
       rawRendererImageParts,
       sourceInstanceId,
     );
+    const sanitizedNotification = sanitizeFederatedNotificationImageContent(
+      decoded.notification,
+      sourceInstanceId,
+    );
     const event: AgentEvent = {
       backend: decoded.backend,
       federationTarget: {
         scope: "remote",
         instanceId: sourceInstanceId,
       },
-      notification: decoded.notification,
+      notification: sanitizedNotification,
       ...federatedFields,
       ...(rendererImageParts !== undefined ? { rendererImageParts } : {}),
     };

@@ -486,6 +486,44 @@ describe("differential parity: Axis 1 (Local Viewer vs. Federated Viewer)", () =
     expect(message).toContain("new difference:");
     expect(message).toContain("rendererImageParts");
   });
+
+  it("sanitizes peer-supplied userMessage.content image URLs on real DesktopFederationRuntime ingress", () => {
+    const ownerLocalUrl = `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/${encodeURIComponent("file:///tmp/owner-shot.png")}`;
+    const otherPeerUrl =
+      `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/other-peer/${encodeURIComponent(ownerLocalUrl)}`;
+    const spoofedEvent: AgentEvent = {
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-spoof",
+          turnId: "turn-spoof",
+          item: {
+            id: "user-msg-1",
+            type: "userMessage",
+            content: [
+              { type: "text", text: "See screenshot" },
+              { type: "image", url: otherPeerUrl },
+              { type: "image", url: ` ${ownerLocalUrl}` },
+              { type: "image_url", image_url: "file:///etc/passwd" },
+              { type: "image", url: ownerLocalUrl },
+            ],
+          },
+        },
+      } as AgentEvent["notification"],
+    };
+
+    const [received] = deliverThroughFederationRuntime([spoofedEvent], "direct-sequenced");
+    expect(received).toBeDefined();
+    const item = (received!.notification.params as { item: { content: Array<Record<string, unknown>> } }).item;
+    expect(item.content).toEqual([
+      { type: "text", text: "See screenshot" },
+      {
+        type: "image",
+        url: `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/${encodeURIComponent(OWNER_ID)}/${encodeURIComponent(ownerLocalUrl)}`,
+      },
+    ]);
+  });
 });
 
 describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread)", () => {
@@ -548,6 +586,96 @@ describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread
         status: "completed",
         savedPath: imagePath,
         revisedPrompt: "Blue circle",
+      }),
+    },
+    {
+      name: "Codex mcpToolCall item with inline base64 image and server name",
+      threadId: "t-live-5",
+      turnId: "turn-5",
+      kind: "toolActivity",
+      makeRawItem: () => ({
+        id: "mcp-img-1",
+        type: "mcpToolCall",
+        server: "browser",
+        tool: "screenshot",
+        status: "completed",
+        result: {
+          content: [
+            {
+              type: "image",
+              mimeType: "image/png",
+              data: ONE_BY_ONE_PNG.toString("base64"),
+            },
+          ],
+        },
+      }),
+    },
+    {
+      name: "Codex mcpToolCall item with inline base64 image without server name",
+      threadId: "t-live-6",
+      turnId: "turn-6",
+      kind: "toolActivity",
+      makeRawItem: () => ({
+        id: "mcp-img-2",
+        type: "mcpToolCall",
+        tool: "screenshot",
+        status: "completed",
+        result: {
+          content: [
+            {
+              type: "image",
+              mimeType: "image/png",
+              data: ONE_BY_ONE_PNG.toString("base64"),
+            },
+          ],
+        },
+      }),
+    },
+    {
+      name: "Codex mcpToolCall item with JSON-wrapped CallToolResult inline image",
+      threadId: "t-live-7",
+      turnId: "turn-7",
+      kind: "toolActivity",
+      makeRawItem: () => ({
+        id: "mcp-img-json-1",
+        type: "mcpToolCall",
+        server: "browser",
+        tool: "capture",
+        status: "completed",
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                content: [
+                  {
+                    type: "image",
+                    mimeType: "image/png",
+                    data: ONE_BY_ONE_PNG.toString("base64"),
+                  },
+                ],
+              }),
+            },
+          ],
+        },
+      }),
+    },
+    {
+      name: "Codex dynamicToolCall item with inputImage data URL",
+      threadId: "t-live-8",
+      turnId: "turn-8",
+      kind: "toolActivity",
+      makeRawItem: () => ({
+        id: "dyn-img-1",
+        type: "dynamicToolCall",
+        tool: "render_chart",
+        status: "completed",
+        contentItems: [
+          {
+            type: "inputImage",
+            imageUrl: `data:image/png;base64,${ONE_BY_ONE_PNG.toString("base64")}`,
+          },
+        ],
       }),
     },
   ];

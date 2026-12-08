@@ -75,9 +75,13 @@ import { codexMcpOutputFiles } from "@pwragent/shared/mcp-output-files";
 import { formatCodexProviderModelId, parseCodexProviderModelId } from "@pwragent/shared/codex-model-providers";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "@pwragent/shared/openrouter-assumed-pricing";
 import {
+  BASE64_IMAGE_BLOB_PATTERN,
+  extractDynamicToolCallImageParts as extractSharedDynamicToolCallImageParts,
+  extractMcpToolResultContentImageParts as extractSharedMcpToolResultContentImageParts,
   isLegacyPwrSnapMediaUrl,
+  MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS,
+  MCP_RESOURCE_IMAGE_MIME_TYPES,
   pwrSnapResourceLinkImageParts,
-  pwrSnapToolImageParts,
 } from "@pwragent/shared/transcript-image-sources";
 import {
   estimateTokenUsageCost,
@@ -414,18 +418,7 @@ const PREFERRED_CODEX_MODEL_ORDER = [
   "gpt-5.2",
 ] as const;
 const MAX_INLINE_FILE_DIFF_CHARS = 512 * 1024;
-const MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS = Math.ceil((16 * 1024 * 1024) / 3) * 4;
 const THREAD_METADATA_READ_RETRY_DELAYS_MS = [50, 150, 300] as const;
-const MCP_RESOURCE_IMAGE_MIME_TYPES = new Set([
-  "image/avif",
-  "image/bmp",
-  "image/gif",
-  "image/jpeg",
-  "image/jpg",
-  "image/png",
-  "image/webp",
-]);
-const BASE64_IMAGE_BLOB_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 // A second profile runtime may browse through Codex's protocol. Every other
 // request, including future protocol additions, requires the retained owner claim.
@@ -3188,21 +3181,9 @@ function extractDynamicToolCallImageParts(
   item: Record<string, unknown>,
   toolName: string,
 ): AppServerThreadImagePart[] {
-  const contentItems = Array.isArray(item.contentItems)
-    ? item.contentItems
-    : Array.isArray(item.content_items)
-      ? item.content_items
-      : [];
-  return [...pwrSnapToolImageParts(item), ...contentItems.flatMap((value): AppServerThreadImagePart[] => {
-    const contentItem = asRecord(value);
-    if (normalizeItemType(pickString(contentItem ?? {}, ["type"])) !== "inputimage") {
-      return [];
-    }
-    const image = buildImagePartFromUrl(
-      pickString(contentItem ?? {}, ["imageUrl", "image_url"]),
-    );
-    return image ? [{ ...image, alt: `${toolName} result` }] : [];
-  })];
+  return extractSharedDynamicToolCallImageParts(item, toolName, {
+    normalizeImageUrl: normalizeRenderableImageUrl,
+  });
 }
 
 function extractImagePartsFromValue(value: unknown): AppServerThreadImagePart[] {
@@ -5124,64 +5105,7 @@ function extractMcpToolResultContentImageParts(
   item: Record<string, unknown>,
   toolName: string,
 ): AppServerThreadImagePart[] {
-  const result = asRecord(item.result);
-  const content = Array.isArray(result?.content) ? result.content : [];
-  const identifier = formatToolIdentifier(
-    pickString(item, ["server", "serverName", "server_name"]),
-    toolName,
-  );
-  return dedupeImageParts(content.flatMap((value): AppServerThreadImagePart[] => {
-    const directImagePart = buildMcpContentImagePart(asRecord(value) ?? undefined, identifier);
-    const contentRecord = asRecord(value);
-    // Some MCP adapters accidentally serialize a complete CallToolResult into
-    // one text block. Accept one wrapper layer while retaining the normal
-    // MIME, size, and base64 validation for the nested image content.
-    const parsedText = parseStructuredValue(
-      typeof value === "string"
-        ? value
-        : pickString(contentRecord ?? {}, ["text"]),
-    );
-    const nestedResult = asRecord(parsedText);
-    const nestedContent = Array.isArray(nestedResult?.content)
-      ? nestedResult.content
-      : [];
-    const nestedImageParts = nestedContent.flatMap((nestedValue) => {
-      const imagePart = buildMcpContentImagePart(asRecord(nestedValue) ?? undefined, identifier);
-      return imagePart ? [imagePart] : [];
-    });
-    return [
-      ...(directImagePart ? [directImagePart] : []),
-      ...nestedImageParts,
-    ];
-  }));
-}
-
-function buildMcpContentImagePart(
-  block: Record<string, unknown> | undefined,
-  identifier: string,
-): AppServerThreadImagePart | undefined {
-  const type = normalizeItemType(pickString(block ?? {}, ["type"]));
-  const mimeType = pickString(block ?? {}, ["mimeType", "mime_type"])
-    ?.trim()
-    .toLowerCase();
-  const data = pickString(block ?? {}, ["data"]);
-  if (
-    type !== "image"
-    || !mimeType
-    || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)
-    || !data
-    || data.length > MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS
-    || data.length % 4 === 1
-    || !BASE64_IMAGE_BLOB_PATTERN.test(data)
-  ) {
-    return undefined;
-  }
-
-  return {
-    type: "image",
-    url: `data:${mimeType};base64,${data}`,
-    alt: `${identifier} result`,
-  };
+  return extractSharedMcpToolResultContentImageParts(item, toolName);
 }
 
 /**

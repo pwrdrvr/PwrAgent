@@ -28,7 +28,7 @@ import {
   QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE,
   type SubmitServerRequestDispatchRequest,
 } from "../../../shared/questionnaire-answer-images";
-import { rewriteFederatedTranscriptImageUrlForRenderer } from "../transcript-image-protocol";
+import { sanitizeFederatedRendererImageParts } from "../transcript-image-protocol";
 import type { ReadQueuedTurnRequest, ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { issueProviderDiscoveryPermit } from "../../settings/provider-discovery-permit";
@@ -770,10 +770,10 @@ export function registerAgentIpcHandlers(): void {
         return {
           ...response,
           input: request.forEdit ? await stageQueuedFileInputs(response.input) : response.input,
-          imageParts: response.imageParts?.map((image) => ({
-            ...image,
-            url: rewriteFederatedTranscriptImageUrlForRenderer(image.url, federationTarget.instanceId),
-          })),
+          imageParts: sanitizeFederatedRendererImageParts(
+            response.imageParts,
+            federationTarget.instanceId,
+          ),
         };
       }
       return registry.readQueuedTurn(request);

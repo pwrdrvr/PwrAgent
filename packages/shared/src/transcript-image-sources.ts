@@ -1,4 +1,5 @@
 import type { AppServerThreadImagePart } from "./contracts/normalized-app-server";
+import { formatToolIdentifier } from "./tool-activity";
 
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
@@ -322,11 +323,192 @@ export function unwrapTranscriptImageProtocolSourceUrl(
 
 /** The largest transcript image PwrAgent copies, decoded. */
 export const MAX_TRANSCRIPT_IMAGE_BYTES = 64 * 1024 * 1024;
+/** Maximum base64 payload accepted for inline MCP tool result images (16 MiB decoded). */
+export const MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS = Math.ceil((16 * 1024 * 1024) / 3) * 4;
+export const MCP_RESOURCE_IMAGE_MIME_TYPES = new Set([
+  "image/avif",
+  "image/bmp",
+  "image/gif",
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+]);
+export const BASE64_IMAGE_BLOB_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const PWRSNAP_RESOURCE_SCHEME = "pwrsnap:";
 const MAX_PWRSNAP_RESOURCE_URI_LENGTH = 2048;
 const LEGACY_PWRSNAP_MEDIA_ORIGIN = "http://127.0.0.1:51729";
 const PWRSNAP_IMAGE_UNAVAILABLE = "PwrSnap image unavailable.";
+
+function asImageSourceRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function readTrimmedStringField(
+  record: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): string | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function dedupeToolImageParts(
+  parts: readonly AppServerThreadImagePart[],
+): AppServerThreadImagePart[] {
+  const seen = new Set<string>();
+  const deduped: AppServerThreadImagePart[] = [];
+  for (const part of parts) {
+    if (seen.has(part.url)) continue;
+    seen.add(part.url);
+    deduped.push(part);
+  }
+  return deduped;
+}
+
+function buildMcpContentImagePart(
+  block: Record<string, unknown> | undefined,
+  identifier: string,
+): AppServerThreadImagePart | undefined {
+  const type = readTrimmedStringField(block, ["type"])?.toLowerCase();
+  const mimeType = readTrimmedStringField(block, ["mimeType", "mime_type"])?.toLowerCase();
+  const data = readTrimmedStringField(block, ["data"]);
+  if (
+    type !== "image"
+    || !mimeType
+    || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)
+    || !data
+    || data.length > MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS
+    || data.length % 4 === 1
+    || !BASE64_IMAGE_BLOB_PATTERN.test(data)
+  ) {
+    return undefined;
+  }
+  return {
+    type: "image",
+    url: `data:${mimeType};base64,${data}`,
+    alt: `${identifier} result`,
+  };
+}
+
+/**
+ * Extracts validated inline base64 images from an MCP tool call result,
+ * accepting both direct `type: "image"` content blocks and a single-level
+ * JSON-stringified `CallToolResult` text wrapper.
+ */
+export function extractMcpToolResultContentImageParts(
+  item: Record<string, unknown>,
+  toolName?: string,
+): AppServerThreadImagePart[] {
+  const result = asImageSourceRecord(item.result);
+  const content = Array.isArray(result?.content) ? result.content : [];
+  const resolvedToolName =
+    toolName?.trim()
+    || readTrimmedStringField(item, ["tool", "toolName", "tool_name"])
+    || "Tool";
+  const identifier = formatToolIdentifier(
+    readTrimmedStringField(item, ["server", "serverName", "server_name"]),
+    resolvedToolName,
+  );
+  return dedupeToolImageParts(content.flatMap((value): AppServerThreadImagePart[] => {
+    const contentRecord = asImageSourceRecord(value);
+    const directImagePart = buildMcpContentImagePart(contentRecord, identifier);
+    const rawText = typeof value === "string"
+      ? value.trim()
+      : readTrimmedStringField(contentRecord, ["text"]);
+    let nestedImageParts: AppServerThreadImagePart[] = [];
+    if (
+      rawText
+      && rawText.length <= MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS + 16_384
+      && rawText.startsWith("{")
+      && rawText.includes("\"content\"")
+    ) {
+      try {
+        const nestedResult = asImageSourceRecord(JSON.parse(rawText));
+        const nestedContent = Array.isArray(nestedResult?.content) ? nestedResult.content : [];
+        nestedImageParts = nestedContent.flatMap((nestedValue) => {
+          const imagePart = buildMcpContentImagePart(asImageSourceRecord(nestedValue), identifier);
+          return imagePart ? [imagePart] : [];
+        });
+      } catch {
+        // Ignore non-JSON text blocks.
+      }
+    }
+    return [
+      ...(directImagePart ? [directImagePart] : []),
+      ...nestedImageParts,
+    ];
+  }));
+}
+
+/**
+ * Extracts image parts from a Codex `dynamicToolCall` item (PwrSnap resource
+ * links plus `contentItems` `inputImage` blocks).
+ */
+export function extractDynamicToolCallImageParts(
+  item: Record<string, unknown>,
+  toolName?: string,
+  options?: { normalizeImageUrl?: (value: string) => string | undefined },
+): AppServerThreadImagePart[] {
+  const resolvedToolName =
+    toolName?.trim()
+    || readTrimmedStringField(item, ["tool", "toolName", "tool_name"])
+    || "Tool";
+  const contentItems = Array.isArray(item.contentItems)
+    ? item.contentItems
+    : Array.isArray(item.content_items)
+      ? item.content_items
+      : [];
+  const normalizeUrl = options?.normalizeImageUrl ?? ((value: string) =>
+    value.startsWith("data:image/") ? value : undefined);
+  return dedupeToolImageParts([
+    ...pwrSnapToolImageParts(item),
+    ...contentItems.flatMap((value): AppServerThreadImagePart[] => {
+      const contentItem = asImageSourceRecord(value);
+      if (readTrimmedStringField(contentItem, ["type"])?.toLowerCase() !== "inputimage") {
+        return [];
+      }
+      const rawUrl = readTrimmedStringField(contentItem, ["imageUrl", "image_url"]);
+      const url = rawUrl ? normalizeUrl(rawUrl) : undefined;
+      return url ? [{ type: "image", url, alt: `${resolvedToolName} result` }] : [];
+    }),
+  ]);
+}
+
+/**
+ * Canonical tool-result image extractor shared across hydrated `readThread`,
+ * live main-process materialization, and live renderer activity projections so
+ * `mcpToolCall` and `dynamicToolCall` produce identical image parts live and on reload.
+ */
+export function codexToolResultImageParts(
+  item: Record<string, unknown>,
+  options?: {
+    toolName?: string;
+    normalizeDynamicImageUrl?: (value: string) => string | undefined;
+  },
+): AppServerThreadImagePart[] {
+  const itemType = readTrimmedStringField(item, ["type"])?.toLowerCase();
+  if (itemType === "mcptoolcall") {
+    return dedupeToolImageParts([
+      ...extractMcpToolResultContentImageParts(item, options?.toolName),
+      ...pwrSnapResourceLinkImageParts(item.result),
+    ]);
+  }
+  if (itemType === "dynamictoolcall") {
+    return extractDynamicToolCallImageParts(item, options?.toolName, {
+      normalizeImageUrl: options?.normalizeDynamicImageUrl,
+    });
+  }
+  return [];
+}
 
 /**
  * Presentation hints from an MCP result, never authority to read a resource.

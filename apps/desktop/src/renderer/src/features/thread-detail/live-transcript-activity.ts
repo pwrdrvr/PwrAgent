@@ -14,7 +14,7 @@ import {
 import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import { buildTokenUsageActivityEntry } from "@pwragent/shared/thread-usage-display";
 import {
-  pwrSnapResourceLinkImageParts,
+  codexToolResultImageParts,
   pwrSnapToolImageParts,
 } from "@pwragent/shared/transcript-image-sources";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
@@ -137,43 +137,10 @@ function readToolResultImages(
   itemType: string,
   toolName: string,
 ): AppServerThreadImagePart[] {
-  if (itemType === "dynamictoolcall") {
-    const contentItems = Array.isArray(item.contentItems)
-      ? item.contentItems
-      : Array.isArray(item.content_items)
-        ? item.content_items
-        : [];
-    return [...pwrSnapToolImageParts(item), ...contentItems.flatMap((value): AppServerThreadImagePart[] => {
-      const contentItem = readRecord(value);
-      const imageUrl =
-        readString(contentItem, "imageUrl") ?? readString(contentItem, "image_url");
-      if (
-        readString(contentItem, "type")?.toLowerCase() !== "inputimage" ||
-        !imageUrl?.startsWith("data:image/")
-      ) {
-        return [];
-      }
-      return [{ type: "image", url: imageUrl, alt: `${toolName} result` }];
-    })];
-  }
-
-  if (itemType !== "mcptoolcall") {
+  if (itemType !== "dynamictoolcall" && itemType !== "mcptoolcall") {
     return [];
   }
-  const result = readRecord(item.result);
-  const content = Array.isArray(result?.content) ? result.content : [];
-  const serverName = readString(item, "server") ?? readString(item, "serverName");
-  const alt = `${serverName ? `${serverName}/` : "MCP "}${toolName} result`;
-  return [...pwrSnapResourceLinkImageParts(result), ...content.flatMap((value): AppServerThreadImagePart[] => {
-    const block = readRecord(value);
-    const type = readString(block, "type")?.toLowerCase();
-    const mimeType = readString(block, "mimeType") ?? readString(block, "mime_type");
-    const data = typeof block?.data === "string" ? block.data : undefined;
-    if (type !== "image" || !mimeType?.startsWith("image/") || !data) {
-      return [];
-    }
-    return [{ type: "image", url: `data:${mimeType};base64,${data}`, alt }];
-  })];
+  return codexToolResultImageParts(item, { toolName });
 }
 
 function summarizeDynamicToolResult(item: Record<string, unknown>): string | undefined {
@@ -817,12 +784,21 @@ function liveToolDetails(
         ? summarizeDynamicToolResult(item)
       : summarizeToolOutput(readToolOutputText(item));
   const sourceImages = readToolResultImages(item, itemType, toolName);
-  const replacedLinks = new Set(pwrSnapToolImageParts(item).map((image) => image.url));
+  const pwrSnapLinks = pwrSnapToolImageParts(item);
+  const replacedLinks = new Set(pwrSnapLinks.map((image) => image.url));
   const seenImages = new Set<string>();
-  const images = (retainedImages === undefined ? sourceImages : [
-    ...retainedImages,
-    ...sourceImages.filter((image) => !replacedLinks.has(image.url)),
-  ]).filter((image) => {
+  const images = (
+    retainedImages === undefined
+      ? sourceImages
+      : pwrSnapLinks.length > 0
+        && retainedImages.length === pwrSnapLinks.length
+        && sourceImages.length > pwrSnapLinks.length
+        ? [
+            ...retainedImages,
+            ...sourceImages.filter((image) => !replacedLinks.has(image.url)),
+          ]
+        : retainedImages
+  ).filter((image) => {
     if (seenImages.has(image.url)) return false;
     seenImages.add(image.url);
     return true;
