@@ -10,6 +10,7 @@ import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
   parseMcpPaste,
   suggestMcpConnectionNameFromUrl,
+  type McpPasteSourceFormat,
   type ParsedMcpConnectionDraft,
 } from "@pwragent/shared/mcp-paste-parser";
 import { PendingSpinner } from "../../components/PendingSpinner";
@@ -149,6 +150,109 @@ export function suggestDistinctConnectionName(base: string, sameAddress: readonl
   }
 }
 
+/** Auto-derived distinct name for a remote server when the operator has not typed one. */
+export function deriveRemoteConnectionName(
+  connections: readonly McpConnectionStatus[],
+  serverUrl: string,
+  serverName?: string,
+): string {
+  const base = serverName?.trim() || suggestMcpConnectionNameFromUrl(serverUrl);
+  return suggestDistinctConnectionName(base, connectionsAtAddress(connections, serverUrl));
+}
+
+/**
+ * Decide whether a parsed stdio draft should switch the Server field into
+ * Local command mode. A CLI/JSON/TOML snippet or a command with arguments,
+ * env, working folder, or path separator is clearly a command; a single bare
+ * word like `datadog` or `mcp.example.com` stays on Server URL so invalid
+ * text reports a parse error instead of hijacking the mode.
+ */
+export function shouldAutoConvertTypedStdio(
+  draft: ParsedMcpConnectionDraft,
+  format: McpPasteSourceFormat,
+): boolean {
+  if (draft.kind !== "stdio") return false;
+  if (format !== "stdio_command") return true;
+  return draft.args.length > 0
+    || draft.env.length > 0
+    || Boolean(draft.cwd)
+    || /[\\/~]/.test(draft.command);
+}
+
+export type ProbeWaiterQueue = {
+  readonly seq: number;
+  readonly inFlightKey: string | undefined;
+  /** Begin a new probe generation, cancelling any waiters from earlier generations. */
+  begin(key: string): number;
+  /** Wait for the current probe generation; resolves with `undefined` if superseded or cancelled. */
+  wait(): Promise<ProbeMcpConnectionResponse | undefined>;
+  /** Resolve waiters belonging to `seq` if it is still current; returns false when stale. */
+  complete(seq: number, result: ProbeMcpConnectionResponse): boolean;
+  /** Advance the generation and cancel every in-flight waiter. */
+  cancelAll(): number;
+};
+
+export function createProbeWaiterQueue(): ProbeWaiterQueue {
+  let seq = 0;
+  let inFlightKey: string | undefined;
+  let waiters: Array<{
+    seq: number;
+    resolve: (result: ProbeMcpConnectionResponse | undefined) => void;
+  }> = [];
+
+  const cancelStale = (keepSeq?: number) => {
+    const remaining: typeof waiters = [];
+    for (const waiter of waiters) {
+      if (keepSeq !== undefined && waiter.seq === keepSeq) {
+        remaining.push(waiter);
+      } else {
+        waiter.resolve(undefined);
+      }
+    }
+    waiters = remaining;
+  };
+
+  return {
+    get seq() {
+      return seq;
+    },
+    get inFlightKey() {
+      return inFlightKey;
+    },
+    begin(key: string) {
+      seq += 1;
+      inFlightKey = key;
+      cancelStale(seq);
+      return seq;
+    },
+    wait() {
+      const expected = seq;
+      return new Promise((resolve) => {
+        waiters.push({ seq: expected, resolve });
+      });
+    },
+    complete(completedSeq: number, result: ProbeMcpConnectionResponse) {
+      if (completedSeq !== seq) {
+        cancelStale(seq);
+        return false;
+      }
+      inFlightKey = undefined;
+      const current = waiters;
+      waiters = [];
+      for (const waiter of current) {
+        waiter.resolve(waiter.seq === completedSeq ? result : undefined);
+      }
+      return true;
+    },
+    cancelAll() {
+      seq += 1;
+      inFlightKey = undefined;
+      cancelStale();
+      return seq;
+    },
+  };
+}
+
 /**
  * The headers worth sending: rows with a value, leaving out the empty
  * `Bearer ` the card puts in after a 401 until a key is pasted after it.
@@ -276,14 +380,15 @@ export function McpAddServerCard(props: {
   const pendingFocusRef = useRef<(() => { focus: () => void } | null | undefined) | undefined>(undefined);
   const [focusTick, setFocusTick] = useState(0);
 
-  const probeSeqRef = useRef(0);
-  const probeWaitersRef = useRef<Array<{ seq: number; resolve: (result: ProbeMcpConnectionResponse) => void }>>([]);
+  const [probeQueue] = useState(createProbeWaiterQueue);
+  const probeTimerRef = useRef<number | undefined>(undefined);
+  const submitSeqRef = useRef(0);
   /** Probe without the idle wait: a paste, a blur, a pin, a submit. */
   const probeNowRef = useRef(false);
   /** Bumped to re-run the probe effect at once (leaving the Server field). */
   const [probeKick, setProbeKick] = useState(0);
 
-  const disabled = props.busy || pending === "create" || pending === "test";
+  const disabled = props.busy || pending !== undefined;
   const urlKey = kind === "remote" && isProbeableMcpUrl(source)
     ? `${mcpAddressKey(source)}\u0000${isMcpIpcUrl(source) ? "" : headersFingerprint(remoteDraft)}\u0000${remoteDraft.oauthClient.issuer.trim()}`
     : undefined;
@@ -298,8 +403,18 @@ export function McpAddServerCard(props: {
     [kind, probeResult, props.connections, source],
   );
 
+  const clearProbeTimer = useCallback(() => {
+    if (probeTimerRef.current !== undefined) {
+      window.clearTimeout(probeTimerRef.current);
+      probeTimerRef.current = undefined;
+    }
+  }, []);
+
   const reset = useCallback(() => {
-    probeSeqRef.current += 1;
+    clearProbeTimer();
+    probeQueue.cancelAll();
+    submitSeqRef.current += 1;
+    setPending(undefined);
     setKind("remote");
     setSource("");
     setName("");
@@ -318,13 +433,20 @@ export function McpAddServerCard(props: {
     setBatch(undefined);
     setParseError(undefined);
     setError(undefined);
-  }, []);
+  }, [clearProbeTimer, probeQueue]);
+
+  useEffect(() => () => {
+    clearProbeTimer();
+    probeQueue.cancelAll();
+    submitSeqRef.current += 1;
+  }, [clearProbeTimer, probeQueue]);
 
   // ---- probing ---------------------------------------------------------
 
   const runProbe = useCallback(async (key: string, url: string, draft: RemoteConnectionDraft) => {
+    clearProbeTimer();
     const api = props.desktopApi?.probeMcpConnection;
-    const seq = ++probeSeqRef.current;
+    const seq = probeQueue.begin(key);
     setProbe({ key, seq });
     let result: ProbeMcpConnectionResponse;
     try {
@@ -337,12 +459,9 @@ export function McpAddServerCard(props: {
     } catch (caught) {
       result = { ok: false, problem: "not_mcp", message: cleanMcpErrorMessage(caught) };
     }
-    if (seq !== probeSeqRef.current) return;
+    if (!probeQueue.complete(seq, result)) return;
     setProbe({ key, seq, result });
-    const waiters = probeWaitersRef.current;
-    probeWaitersRef.current = [];
-    for (const waiter of waiters) waiter.resolve(result);
-  }, [props.desktopApi]);
+  }, [clearProbeTimer, probeQueue, props.desktopApi]);
 
   useEffect(() => {
     if (!open || !urlKey) return;
@@ -351,29 +470,33 @@ export function McpAddServerCard(props: {
     probeNowRef.current = false;
     const url = source;
     const draft = remoteDraft;
-    const timer = window.setTimeout(() => void runProbe(urlKey, url, draft), delay);
-    return () => window.clearTimeout(timer);
+    clearProbeTimer();
+    probeTimerRef.current = window.setTimeout(() => {
+      probeTimerRef.current = undefined;
+      if (probeQueue.inFlightKey === urlKey) return;
+      void runProbe(urlKey, url, draft);
+    }, delay);
+    return clearProbeTimer;
     // The key already folds in source and the headers that matter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, urlKey, probe, runProbe, probeKick]);
+  }, [open, urlKey, probe, runProbe, probeKick, clearProbeTimer, probeQueue]);
 
   /** The probe for the current address: the one in flight, a finished one, or a new one. */
-  const awaitProbe = (fresh: boolean): Promise<ProbeMcpConnectionResponse> => {
+  const awaitProbe = (fresh: boolean): Promise<ProbeMcpConnectionResponse | undefined> => {
+    const key = urlKey!;
     if (probeResult && !fresh) return Promise.resolve(probeResult);
-    return new Promise((resolve) => {
-      if (fresh || !probe || probe.key !== urlKey) {
-        void runProbe(urlKey!, source, remoteDraft);
-      }
-      probeWaitersRef.current.push({ seq: probeSeqRef.current, resolve });
-    });
+    if (fresh || probeQueue.inFlightKey !== key) {
+      void runProbe(key, source, remoteDraft);
+    }
+    return probeQueue.wait();
   };
 
   // Derived name and the forms a probe asks for.
   useEffect(() => {
     if (!probeResult?.ok) return;
     if (!nameTouched) {
-      const base = probeResult.serverName?.trim() || suggestMcpConnectionNameFromUrl(probeResult.serverUrl);
-      setName(suggestDistinctConnectionName(base, connectionsAtAddress(props.connections, probeResult.serverUrl)));
+      setName(deriveRemoteConnectionName(props.connections, probeResult.serverUrl, probeResult.serverName));
+      setNameError(undefined);
     }
     if (probeResult.requiresCustomOAuthClient && !remoteDraft.oauthClient.clientId.trim()) {
       setOAuthExpanded(true);
@@ -381,7 +504,7 @@ export function McpAddServerCard(props: {
     }
     if (probeResult.requiresHeaders) {
       setHeadersExpanded(true);
-      if (!remoteDraft.headers.some((entry) => entry.value.trim())) {
+      if (remoteDraft.headers.length === 0) {
         const added = appendOrFindRemoteHeader(remoteDraft, "Authorization", "Bearer ", true);
         setRemoteDraft(added.draft);
         setFocusHeaderKey(added.key);
@@ -422,7 +545,7 @@ export function McpAddServerCard(props: {
       reset();
       if (prefill.kind === "text") {
         // A search word is a start, not a paste: leave it in Server to finish.
-        applySourceText(prefill.text, false);
+        applySourceText(prefill.text, "type");
       } else if (prefill.kind === "remote") {
         setSource(prefill.serverUrl);
         if (prefill.remoteDraft) {
@@ -455,8 +578,8 @@ export function McpAddServerCard(props: {
 
   // ---- the Server field --------------------------------------------------
 
-  /** Read text typed or pasted into Server. `parse` reads commands and configs; typing a URL does not need it. */
-  const applySourceText = (text: string, parse: boolean): void => {
+  /** Read text typed or pasted into Server. `mode` controls when commands/configs are parsed. */
+  const applySourceText = (text: string, mode: "type" | "blur" | "paste" | "submit"): boolean => {
     setParseError(undefined);
     setError(undefined);
     setNameError(undefined);
@@ -465,8 +588,9 @@ export function McpAddServerCard(props: {
       setKind("remote");
       setSource(text);
       setBatch(undefined);
-      return;
+      return true;
     }
+    const parse = mode !== "type";
     if (looksLikeUrlText(trimmed) && !/\s/.test(trimmed)) {
       setKind("remote");
       setSource(text);
@@ -475,20 +599,17 @@ export function McpAddServerCard(props: {
         probeNowRef.current = true;
         // A name to start from; the server's own name replaces it when the probe has one.
         if (!nameTouched && isProbeableMcpUrl(trimmed)) {
-          setName(suggestDistinctConnectionName(
-            suggestMcpConnectionNameFromUrl(trimmed),
-            connectionsAtAddress(props.connections, trimmed),
-          ));
+          setName(deriveRemoteConnectionName(props.connections, trimmed));
         }
       }
-      return;
+      return true;
     }
     setSource(text);
-    if (!parse) return;
+    if (!parse) return true;
     const parsed = parseMcpPaste(trimmed);
     if (!parsed.ok) {
       setParseError(parsed.error);
-      return;
+      return false;
     }
     if (parsed.drafts.length > 1) {
       const selected = new Set<number>();
@@ -500,9 +621,19 @@ export function McpAddServerCard(props: {
       });
       setKind("batch");
       setBatch({ drafts: parsed.drafts, selected, added: new Set(), failed: {} });
-      return;
+      return true;
     }
-    applyParsedDraft(parsed.drafts[0]!, trimmed, parsed.format === "stdio_command");
+    const draft = parsed.drafts[0]!;
+    if (draft.kind === "stdio" && !shouldAutoConvertTypedStdio(draft, parsed.format)) {
+      if (mode === "paste" || mode === "submit") {
+        setParseError(
+          "Enter an https://, unix://, or pipe:// URL, a command with arguments, or switch to Local command.",
+        );
+      }
+      return false;
+    }
+    applyParsedDraft(draft, trimmed, parsed.format === "stdio_command");
+    return true;
   };
 
   const applyParsedDraft = (draft: ParsedMcpConnectionDraft, original: string, commandLine: boolean) => {
@@ -591,14 +722,21 @@ export function McpAddServerCard(props: {
     }
     if (!ipc && (hasFlaggedRemoteHeaders(remoteDraft.headers) || hasUnfilledSecretHeaders(remoteDraft.headers))) {
       setHeadersExpanded(true);
+      const firstUnfilled = remoteDraft.headers.find((entry) => entry.secret && !entry.value.trim());
+      if (firstUnfilled) setFocusHeaderKey(firstUnfilled.key);
       setError("Finish the HTTP headers first.");
       return;
     }
+    const submitSeq = ++submitSeqRef.current;
     setPending("submit");
     // Try again: a failed answer is checked once more, then the add goes on.
     const retry = Boolean(probeResult && !probeResult.ok
       && probeResult.problem !== "looks_like_stdio" && probeResult.problem !== "github_server");
     const result = await awaitProbe(retry);
+    if (submitSeq !== submitSeqRef.current || !result) {
+      if (submitSeq === submitSeqRef.current) setPending(undefined);
+      return;
+    }
     setPending(undefined);
     if (!result.ok) {
       if (result.problem === "looks_like_stdio") {
@@ -632,7 +770,9 @@ export function McpAddServerCard(props: {
       return;
     }
     if (issuerPinHost(result, remoteDraft)) return;
-    const displayName = resolvedName(result.serverName ?? suggestMcpConnectionNameFromUrl(result.serverUrl));
+    const displayName = resolvedName(
+      deriveRemoteConnectionName(props.connections, result.serverUrl, result.serverName),
+    );
     if (!displayName) {
       setNameError("");
       focusLater(() => nameRef.current);
@@ -656,51 +796,61 @@ export function McpAddServerCard(props: {
         ...(oauthClient ? { oauthClient } : {}),
         ...(resultIpc && ipcToken.trim() ? { ipcBearerToken: ipcToken } : {}),
       });
+      if (submitSeq !== submitSeqRef.current) return;
       setPending(undefined);
       await finishAdded(response.connection);
     } catch (caught) {
+      if (submitSeq !== submitSeqRef.current) return;
       setPending(undefined);
       setError(`Couldn’t add ${displayName}: ${cleanMcpErrorMessage(caught)}`);
     }
   };
 
-  const testLocal = async (): Promise<TestMcpStdioConnectionResponse | undefined> => {
+  const testLocal = async (expectedSubmitSeq?: number): Promise<TestMcpStdioConnectionResponse | undefined> => {
     const api = props.desktopApi?.testMcpStdioConnection;
     if (!api) return undefined;
+    const submitSeq = expectedSubmitSeq ?? ++submitSeqRef.current;
     setPending("test");
     setError(undefined);
     try {
       const result = await api({ stdio: localCommandLaunchInput(localDraft) });
+      if (submitSeq !== submitSeqRef.current) return undefined;
       setLocalTest(result);
       if (result.ok && !nameTouched && result.serverName) setName(result.serverName);
       return result;
     } catch (caught) {
+      if (submitSeq !== submitSeqRef.current) return undefined;
       setError(cleanMcpErrorMessage(caught));
       return undefined;
     } finally {
-      setPending(undefined);
+      if (submitSeq === submitSeqRef.current) setPending(undefined);
     }
   };
 
-  const createLocal = async (fallbackName?: string) => {
+  const createLocal = async (fallbackName?: string, expectedSubmitSeq?: number) => {
     const api = props.desktopApi?.createMcpConnection;
     if (!api) {
       setError("Adding MCP connections is unavailable in this build.");
       return;
     }
-    const displayName = resolvedName(fallbackName);
+    const displayName = !nameTouched && fallbackName?.trim()
+      ? fallbackName.trim()
+      : resolvedName(fallbackName);
     if (!displayName) {
       setNameError("");
       focusLater(() => nameRef.current);
       return;
     }
+    const submitSeq = expectedSubmitSeq ?? ++submitSeqRef.current;
     setPending("create");
     setError(undefined);
     try {
       const response = await api({ displayName, stdio: localCommandLaunchInput(localDraft) });
+      if (submitSeq !== submitSeqRef.current) return;
       setPending(undefined);
       await finishAdded(response.connection);
     } catch (caught) {
+      if (submitSeq !== submitSeqRef.current) return;
       setPending(undefined);
       setError(`Couldn’t add ${displayName}: ${cleanMcpErrorMessage(caught)}`);
     }
@@ -711,9 +861,10 @@ export function McpAddServerCard(props: {
       setError("Enter the command that starts the server.");
       return;
     }
-    const tested = localTest ?? await testLocal();
-    if (!tested?.ok) return;
-    await createLocal(tested.serverName);
+    const submitSeq = ++submitSeqRef.current;
+    const tested = localTest?.ok ? localTest : await testLocal(submitSeq);
+    if (submitSeq !== submitSeqRef.current || !tested?.ok) return;
+    await createLocal(tested.serverName, submitSeq);
   };
 
   const submitBatch = async () => {
@@ -775,7 +926,7 @@ export function McpAddServerCard(props: {
   };
 
   const submit = () => {
-    if (pending) return;
+    if (pending || props.busy) return;
     setError(undefined);
     setNameError(undefined);
     if (kind === "batch") {
@@ -784,10 +935,7 @@ export function McpAddServerCard(props: {
     }
     if (kind === "remote" && source.trim() && !looksLikeUrlText(source)) {
       // A command or config typed, not pasted: read it now.
-      applySourceText(source, true);
-      const parsed = parseMcpPaste(source.trim());
-      if (!parsed.ok && !convertToLocal(source)) {
-        setError(parsed.error);
+      if (!applySourceText(source, "submit")) {
         focusLater(() => sourceRef.current);
       }
       return;
@@ -936,7 +1084,7 @@ export function McpAddServerCard(props: {
           value=""
           onChange={(event) => {
             setOpen(true);
-            applySourceText(event.target.value, false);
+            applySourceText(event.target.value, "type");
             focusSource();
           }}
           onPaste={(event) => {
@@ -944,7 +1092,7 @@ export function McpAddServerCard(props: {
             if (!pasted) return;
             event.preventDefault();
             setOpen(true);
-            applySourceText(pasted, true);
+            applySourceText(pasted, "paste");
             focusSource();
           }}
         />
@@ -1036,13 +1184,13 @@ export function McpAddServerCard(props: {
                 spellCheck={false}
                 value={source}
                 onBlur={() => {
-                  if (kind === "remote" && source.trim() && !looksLikeUrlText(source)) applySourceText(source, true);
+                  if (kind === "remote" && source.trim() && !looksLikeUrlText(source)) applySourceText(source, "blur");
                   else if (urlKey && (!probe || probe.key !== urlKey)) {
                     probeNowRef.current = true;
                     setProbeKick((value) => value + 1);
                   }
                 }}
-                onChange={(event) => applySourceText(event.target.value, false)}
+                onChange={(event) => applySourceText(event.target.value, "type")}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
                   if (event.metaKey || event.ctrlKey || !event.currentTarget.value.includes("\n")) {
@@ -1058,7 +1206,7 @@ export function McpAddServerCard(props: {
                     + pasted
                     + target.value.slice(target.selectionEnd ?? target.value.length);
                   event.preventDefault();
-                  applySourceText(next, true);
+                  applySourceText(next, "paste");
                 }}
               />
               {status ? renderStatus(status) : (
