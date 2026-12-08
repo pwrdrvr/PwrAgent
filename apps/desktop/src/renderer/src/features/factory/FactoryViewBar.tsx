@@ -3,6 +3,11 @@ import {
   compareFactoryProjectPriority,
   type FactoryProjectOption,
 } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryFleetHealth,
+  FactoryReadHealth,
+  FactoryReadSourceId,
+} from "@pwragent/shared/factory-guided-setup";
 import {
   CheckIcon,
   CloseIcon,
@@ -10,13 +15,13 @@ import {
   HelpCircleIcon,
   PackageIcon,
   PlusIcon,
-  RefreshIcon,
   SearchIcon,
 } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
-import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryHomeView, FactoryViewMode } from "./factory-view-preferences";
+import { FactoryFleetHealthStrip } from "./FactoryFleetHealthStrip";
+import { FactoryReadHealthStatus } from "./FactoryStallRecovery";
 import { factoryCheckoutPathHints, partitionFactoryScopeProjects } from "./factory-scope-projects";
 import {
   factoryScopeFilterState,
@@ -119,6 +124,10 @@ export interface FactoryViewBarProps {
   onSelectBoardViewMode: (next: FactoryViewMode) => void;
   onOpenBrief?: () => void;
   observedAt?: number;
+  readHealth?: FactoryReadHealth;
+  onRetryReadSource?: (sourceId: FactoryReadSourceId) => void;
+  fleetHealth?: FactoryFleetHealth;
+  onShowInStuck?: () => void;
   busy: boolean;
   online: boolean;
   onRefresh: () => void;
@@ -154,6 +163,10 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectBoardViewMode,
     onOpenBrief,
     observedAt,
+    readHealth,
+    onRetryReadSource,
+    fleetHealth,
+    onShowInStuck,
     busy,
     online,
     onRefresh,
@@ -339,11 +352,10 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     }
   };
 
-  const freshnessText = busy
-    ? "Refreshing…"
-    : observedAt !== undefined
-      ? `Updated ${formatRelativeTime(observedAt)}`
-      : "";
+  const effectiveReadHealth = useMemo<FactoryReadHealth>(
+    () => readHealth ?? { sources: [] },
+    [readHealth],
+  );
 
   return (
     <nav className="factory-viewbar" aria-label="Factory">
@@ -684,6 +696,13 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           </div>
         ) : null}
 
+        {fleetHealth ? (
+          <FactoryFleetHealthStrip
+            fleet={fleetHealth}
+            onShowInStuck={onShowInStuck}
+          />
+        ) : null}
+
         {onOpenBrief ? (
           <button
             type="button"
@@ -696,25 +715,14 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           </button>
         ) : null}
 
-        <span className="factory-freshness" data-testid="factory-refresh-status">
-          <span aria-hidden="true">{freshnessText}</span>
-          <span className="factory-sr" aria-live="polite" aria-atomic="true">
-            {busy ? "Refreshing…" : ""}
-          </span>
-        </span>
-
-        <button
-          type="button"
-          className="button button--ghost factory-icon-btn factory-refresh-btn tooltip-target"
-          data-busy={busy ? "true" : "false"}
-          data-tooltip="Refresh pull requests"
-          aria-label="Refresh pull requests"
-          aria-busy={busy || undefined}
-          disabled={busy || !online}
-          onClick={onRefresh}
-        >
-          <RefreshIcon size={15} />
-        </button>
+        <FactoryReadHealthStatus
+          health={effectiveReadHealth}
+          observedAt={observedAt}
+          busy={busy}
+          online={online}
+          onRefreshAll={onRefresh}
+          onRetrySource={onRetryReadSource}
+        />
 
         <button
           type="button"

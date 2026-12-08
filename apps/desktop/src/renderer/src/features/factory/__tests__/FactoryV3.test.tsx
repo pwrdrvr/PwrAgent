@@ -1119,12 +1119,15 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     expect(backlog.querySelectorAll("select")).toHaveLength(0);
     expect(within(backlog).getAllByRole("combobox", { name: /Start host for/i }).length).toBeGreaterThan(0);
 
-    // 4. In dry run, Linear PWR-412 explains how to dispatch instead of offering a Dispatch
-    //    button that can only fail, and the loop card's mode control switches to Live.
-    const linearRow = within(backlog).getByText("Add keyboard navigation for federated pins").closest('[role="listitem"]')!;
+    // 4. In dry run, Linear PWR-412 renders a plan decision chip (replacing the old italic
+    //    dry-run note) instead of offering a Dispatch button that can only fail, and the loop
+    //    card shows the dry-run plan and mode control switching to Live.
+    const intakeList = backlog.querySelector(".factory-backlog__list") as HTMLElement;
+    const linearRow = within(intakeList).getByText("Add keyboard navigation for federated pins").closest('[role="listitem"]')!;
     expect(within(linearRow as HTMLElement).queryByRole("button", { name: "Dispatch" })).toBeNull();
-    expect(within(linearRow as HTMLElement).getByText("Dry run · switch the loop to Live to dispatch")).toBeVisible();
+    expect(within(linearRow as HTMLElement).getByText(/Dispatch 1st|Held|Blocked/)).toBeVisible();
     const loopCard = within(backlog).getByTestId("factory-delivery-loop");
+    expect(within(loopCard).getByTestId("factory-dry-run-plan")).toBeVisible();
     const modeGroup = within(loopCard).getByRole("group", { name: "Loop mode" });
     expect(within(modeGroup).getByRole("button", { name: "Dry run" })).toHaveAttribute("aria-pressed", "true");
     await act(async () => {

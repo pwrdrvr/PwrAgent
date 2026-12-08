@@ -305,23 +305,32 @@ export function useFactoryDeliveryLoop(options: {
   linearTeamKey?: string;
   refreshNonce: number;
   refreshOnSync?: boolean;
+  onReadSuccess?: (projectKey: string, observedAt: number) => void;
+  onReadFailure?: (projectKey: string, error: string) => void;
 }): {
   snapshot?: FactoryDeliveryLoopSnapshot;
   busy: boolean;
+  stale: boolean;
   error?: string;
   runCommand: (cmd: FactoryDeliveryLoopCommand) => Promise<boolean>;
   runCommandResult: (cmd: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopCommandOutcome>;
 } {
-  const { command, projectKey, linearTeamKey, refreshNonce, refreshOnSync } = options;
+  const { command, projectKey, linearTeamKey, refreshNonce, refreshOnSync, onReadSuccess, onReadFailure } = options;
   const [snapshot, setSnapshot] = useState<FactoryDeliveryLoopSnapshot>();
   const [busy, setBusy] = useState(false);
+  const [stale, setStale] = useState(false);
   const [error, setError] = useState<string>();
   const activeKeyRef = useRef(projectKey);
   activeKeyRef.current = projectKey;
+  const onReadSuccessRef = useRef(onReadSuccess);
+  onReadSuccessRef.current = onReadSuccess;
+  const onReadFailureRef = useRef(onReadFailure);
+  onReadFailureRef.current = onReadFailure;
 
   useEffect(() => {
     if (!command || !projectKey) {
       setSnapshot(undefined);
+      setStale(false);
       setError(undefined);
       return;
     }
@@ -336,11 +345,17 @@ export function useFactoryDeliveryLoop(options: {
       (result) => {
         if (!active || activeKeyRef.current !== requestedKey) return;
         setSnapshot(result);
+        setStale(false);
         setError(undefined);
+        onReadSuccessRef.current?.(requestedKey, result.lastTick?.evaluatedAt ?? Date.now());
       },
-      () => {
+      (cause) => {
         if (!active || activeKeyRef.current !== requestedKey) return;
-        setSnapshot(undefined);
+        // Preserve the last good snapshot on failure and mark it stale (DESIGN_SPEC §5.3).
+        const message = cause instanceof Error ? cause.message : "Could not read delivery loop.";
+        setStale(true);
+        setError(message);
+        onReadFailureRef.current?.(requestedKey, message);
       },
     );
     return () => { active = false; };
@@ -393,7 +408,7 @@ export function useFactoryDeliveryLoop(options: {
   }, [runCommandResult]);
 
   const matched = snapshot && projectKey && snapshot.projectKey === projectKey ? snapshot : undefined;
-  return { snapshot: matched, busy, error, runCommand, runCommandResult };
+  return { snapshot: matched, busy, stale, error, runCommand, runCommandResult };
 }
 
 export function FactoryDeliveryLoopPanel(props: {

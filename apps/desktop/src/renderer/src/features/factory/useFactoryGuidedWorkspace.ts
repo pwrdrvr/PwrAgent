@@ -1,0 +1,473 @@
+import { useCallback, useMemo, useState } from "react";
+import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
+import type { FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
+import type { FactoryFederationRepositoryPolicySummary } from "@pwragent/shared/factory-refinery";
+import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import {
+  deriveFactoryAuthoritySummary,
+  deriveFactoryDryRunPlan,
+  deriveFactoryFleetHealthAndProblems,
+  deriveFactoryLandingGates,
+  deriveFactorySetupProgress,
+  deriveFactorySetupReceipt,
+  type FactoryAuthoritySummary,
+  type FactoryBlockedItemInput,
+  type FactoryDryRunPlan,
+  type FactoryFleetHealth,
+  type FactoryFleetRefineryStatus,
+  type FactoryFleetWorkerInput,
+  type FactoryHostRef,
+  type FactoryItemAttempt,
+  type FactoryLandingGate,
+  type FactoryProblem,
+  type FactoryReadHealth,
+  type FactoryReadSourceStatus,
+  type FactorySetupProgress,
+  type FactorySetupReceipt,
+  type FactorySetupStepId,
+} from "@pwragent/shared/factory-guided-setup";
+import type { FactoryQueueItem } from "./factory-queue-model";
+import type { FactoryProjectFleetEntry } from "./useFactoryFleetReads";
+import {
+  readFactorySetupLocalState,
+  writeFactorySetupLocalState,
+  type FactoryProjectSetupLocalState,
+} from "./factory-guided-setup-storage";
+import type { FactorySetupIntakeOption } from "./FactorySetupGuide";
+
+export interface UseFactoryGuidedWorkspaceInput {
+  primaryProject?: FactoryProjectOption;
+  localMachineLabel?: string;
+  autopilotSnapshot?: FactoryAutopilotProjectSnapshot;
+  deliveryLoopSnapshot?: FactoryDeliveryLoopSnapshot;
+  federationPolicy?: FactoryFederationRepositoryPolicySummary;
+  fleetEntry?: FactoryProjectFleetEntry;
+  localItems: readonly FactoryLocalItem[];
+  queueItems: readonly FactoryQueueItem[];
+  readHealth: FactoryReadHealth;
+  readHealthBySource: Readonly<Record<string, FactoryReadSourceStatus | undefined>>;
+  attemptsByItem: Readonly<Record<string, readonly FactoryItemAttempt[] | undefined>>;
+  trackingError?: string;
+}
+
+export interface UseFactoryGuidedWorkspaceResult {
+  localHost: FactoryHostRef;
+  setupProgress?: FactorySetupProgress;
+  setupReceipt?: FactorySetupReceipt;
+  setupIntakeSources: FactorySetupIntakeOption[];
+  setupPlan?: FactoryDryRunPlan;
+  setupGates: FactoryLandingGate[];
+  setupAuthority?: FactoryAuthoritySummary;
+  fleetHealth: FactoryFleetHealth;
+  problems: FactoryProblem[];
+  markPlanReviewed: (projectKey: string, computedAt: number) => void;
+  markWorkflowSaved: (projectKey: string, savedAt?: number) => void;
+  dismissSetup: (projectKey: string) => void;
+  reopenSetup: (projectKey: string) => void;
+}
+
+export function useFactoryGuidedWorkspace(
+  input: UseFactoryGuidedWorkspaceInput,
+): UseFactoryGuidedWorkspaceResult {
+  const {
+    primaryProject,
+    localMachineLabel,
+    autopilotSnapshot,
+    deliveryLoopSnapshot,
+    federationPolicy,
+    fleetEntry,
+    localItems,
+    queueItems,
+    readHealth,
+    readHealthBySource,
+    attemptsByItem,
+    trackingError,
+  } = input;
+
+  const [setupStateByProject, setSetupStateByProject] = useState<
+    Record<string, FactoryProjectSetupLocalState>
+  >(() => readFactorySetupLocalState());
+
+  const localHost = useMemo<FactoryHostRef>(() => ({
+    hostId: "local",
+    label: localMachineLabel || "This Mac",
+    local: true,
+    online: true,
+  }), [localMachineLabel]);
+
+  const remoteOwner = useMemo<FactoryHostRef | undefined>(() => {
+    if (!primaryProject?.remoteOnly) return undefined;
+    const peerHost = federationPolicy?.hosts.find((h) => !h.isLocal && h.hasCheckout)
+      ?? federationPolicy?.hosts.find((h) => !h.isLocal);
+    if (peerHost) {
+      return {
+        hostId: peerHost.instanceId,
+        label: peerHost.instanceLabel,
+        local: false,
+        online: peerHost.status === "connected",
+      };
+    }
+    const projectPeer = primaryProject.peers?.[0];
+    return {
+      hostId: projectPeer?.instanceId ?? "remote",
+      label: projectPeer?.instanceLabel ?? "Remote peer",
+      local: false,
+      online: Boolean(projectPeer),
+    };
+  }, [federationPolicy?.hosts, primaryProject?.peers, primaryProject?.remoteOnly]);
+
+  const actingOwner = remoteOwner ?? localHost;
+
+  const markPlanReviewed = useCallback((projectKey: string, computedAt: number) => {
+    setSetupStateByProject(writeFactorySetupLocalState(projectKey, { planReviewedAt: Math.max(computedAt, Date.now()) }));
+  }, []);
+
+  const markWorkflowSaved = useCallback((projectKey: string, savedAt = Date.now()) => {
+    setSetupStateByProject(writeFactorySetupLocalState(projectKey, { workflowSavedAt: savedAt }));
+  }, []);
+
+  const dismissSetup = useCallback((projectKey: string) => {
+    setSetupStateByProject(writeFactorySetupLocalState(projectKey, { dismissedAt: Date.now() }));
+  }, []);
+
+  const reopenSetup = useCallback((projectKey: string) => {
+    setSetupStateByProject(writeFactorySetupLocalState(projectKey, { dismissedAt: undefined }));
+  }, []);
+
+  const setupIntakeSources = useMemo<FactorySetupIntakeOption[]>(() => {
+    const enabledTrackers = deliveryLoopSnapshot?.config.enabledTrackers ?? ["local", "github"];
+    const linearConnected = Boolean(deliveryLoopSnapshot?.linearConnected);
+    const redMainOn = deliveryLoopSnapshot?.config.redMainEnabled !== false;
+    return [
+      {
+        id: "local",
+        kind: "todo",
+        label: "To-dos",
+        detail: "Deferred to-dos from threads in this repo",
+        connected: true,
+        enabled: enabledTrackers.includes("local"),
+      },
+      {
+        id: "github",
+        kind: "github",
+        label: "GitHub Issues",
+        detail: primaryProject?.origin
+          ? `${primaryProject.origin.owner}/${primaryProject.origin.repository}`
+          : "Connected GitHub repository",
+        connected: deliveryLoopSnapshot?.githubConnected ?? Boolean(primaryProject?.origin),
+        enabled: enabledTrackers.includes("github"),
+      },
+      {
+        id: "github-ci",
+        kind: "github-ci",
+        label: "Red main CI",
+        detail: "Failed GitHub Actions runs on the default branch",
+        connected: deliveryLoopSnapshot?.githubConnected ?? Boolean(primaryProject?.origin),
+        enabled: enabledTrackers.includes("github") && redMainOn,
+      },
+      {
+        id: "linear",
+        kind: "linear",
+        label: "Linear",
+        detail: linearConnected
+          ? `Team ${deliveryLoopSnapshot?.config.linearTeamKey || "connected"}`
+          : "Connect Linear in Settings to pull ready issues",
+        connected: linearConnected,
+        enabled: linearConnected && enabledTrackers.includes("linear"),
+      },
+    ];
+  }, [deliveryLoopSnapshot, primaryProject?.origin]);
+
+  const setupPlan = useMemo<FactoryDryRunPlan | undefined>(() => {
+    if (!primaryProject) return undefined;
+    return deriveFactoryDryRunPlan({
+      projectKey: primaryProject.key,
+      snapshot: deliveryLoopSnapshot,
+      ownerLabel: actingOwner.label,
+      wipCap: deliveryLoopSnapshot?.config.caps.perTick.implement ?? 2,
+      attemptsByItemKey: attemptsByItem,
+      readHealthBySource,
+      now: deliveryLoopSnapshot?.lastTick?.evaluatedAt ?? Date.now(),
+    });
+  }, [actingOwner.label, attemptsByItem, deliveryLoopSnapshot, primaryProject, readHealthBySource]);
+
+  const setupGates = useMemo<FactoryLandingGate[]>(() => {
+    const assignment = federationPolicy?.assignment;
+    const refEnabled = Boolean(assignment && assignment.mode !== "disabled" && federationPolicy?.authority.role !== "disabled");
+    const refHost = federationPolicy?.hosts.find(
+      (h) => h.instanceId === (assignment?.hostInstanceId ?? federationPolicy.authority.activeHostInstanceId),
+    );
+    const isRepo = Boolean(autopilotSnapshot?.repoPolicyFound || autopilotSnapshot?.policy.source.found);
+    return deriveFactoryLandingGates({
+      requiredCheckCount: deliveryLoopSnapshot?.config.requiredChecks.length || undefined,
+      managedReviewEnabled: (autopilotSnapshot?.policy.review.maxRounds ?? 3) > 0,
+      requiredHumanApprovals: autopilotSnapshot?.policy.riskRouting?.allowGithubApprovedReady !== false ? 1 : 0,
+      policySource: isRepo ? "factory-md" : "defaults",
+      refinery: {
+        enabled: refEnabled,
+        hostLabel: refHost?.instanceLabel ?? assignment?.hostLabel,
+        online: refHost ? (refHost.isLocal || refHost.status === "connected") : true,
+      },
+    });
+  }, [autopilotSnapshot, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicy]);
+
+  const setupAuthority = useMemo<FactoryAuthoritySummary | undefined>(() => {
+    if (!primaryProject) return undefined;
+    return deriveFactoryAuthoritySummary({
+      projectKey: primaryProject.key,
+      localHost,
+      remoteOwner,
+      autopilotMode: autopilotSnapshot?.policy.autopilot.mode ?? "off",
+      deliveryLoop: deliveryLoopSnapshot
+        ? {
+          enrolled: deliveryLoopSnapshot.config.enrolled,
+          live: deliveryLoopSnapshot.config.mode === "live",
+          wipCap: deliveryLoopSnapshot.config.caps.perTick.implement,
+          lastEvaluatedAt: deliveryLoopSnapshot.lastTick?.evaluatedAt,
+        }
+        : undefined,
+      federationPolicy,
+      now: Date.now(),
+    });
+  }, [autopilotSnapshot?.policy.autopilot.mode, deliveryLoopSnapshot, federationPolicy, localHost, primaryProject, remoteOwner]);
+
+  const setupProgress = useMemo<FactorySetupProgress | undefined>(() => {
+    if (!primaryProject) return undefined;
+    const localState = setupStateByProject[primaryProject.key];
+    const repoSlug = primaryProject.origin
+      ? `${primaryProject.origin.owner}/${primaryProject.origin.repository}`
+      : primaryProject.label;
+    const firstReadError = trackingError ?? fleetEntry?.error;
+    const firstReadSucceeded = Boolean(fleetEntry?.inventory || (!firstReadError && primaryProject.tracked));
+    const enabledCount = setupIntakeSources.filter((s) => s.connected && s.enabled).length;
+    const workflowConfigured = Boolean(
+      localState?.workflowSavedAt
+      || deliveryLoopSnapshot?.config.enrolled
+      || autopilotSnapshot?.repoPolicyFound,
+    );
+    const dispatchCount = setupPlan?.rows.filter((r) => r.decision === "dispatch").length ?? 0;
+    const mode = autopilotSnapshot?.policy.autopilot.mode ?? "off";
+    const modeLabel = mode === "semi_auto" ? "Semi-auto" : mode === "observe" ? "Observe" : mode === "enforce" ? "Enforce" : "Off";
+
+    return deriveFactorySetupProgress({
+      projectKey: primaryProject.key,
+      tracked: Boolean(primaryProject.tracked),
+      firstReadSucceeded,
+      firstReadError,
+      trackSummary: primaryProject.remoteOnly
+        ? `${repoSlug} · ${actingOwner.label}`
+        : `${repoSlug} · main`,
+      workflowConfigured,
+      workflowSummary: `PR Early · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
+      enabledIntakeCount: enabledCount,
+      workflowSavedAt: localState?.workflowSavedAt,
+      planComputedAt: setupPlan?.computedAt,
+      planReviewedAt: localState?.planReviewedAt,
+      dryRunSummary: `${dispatchCount} would dispatch`,
+      autopilotMode: mode,
+      authoritySummary: `${modeLabel} · ${actingOwner.label}`,
+      dismissedAt: localState?.dismissedAt,
+      previousDoneCount: localState?.lastDoneCount,
+    });
+  }, [
+    actingOwner.label,
+    autopilotSnapshot?.policy.autopilot.mode,
+    autopilotSnapshot?.repoPolicyFound,
+    deliveryLoopSnapshot?.config.enrolled,
+    fleetEntry?.error,
+    fleetEntry?.inventory,
+    primaryProject,
+    setupIntakeSources,
+    setupPlan,
+    setupStateByProject,
+    trackingError,
+  ]);
+
+  const setupReceipt = useMemo<FactorySetupReceipt | undefined>(() => {
+    if (!primaryProject) return undefined;
+    const repoSlug = primaryProject.origin
+      ? `${primaryProject.origin.owner}/${primaryProject.origin.repository}`
+      : primaryProject.label;
+    const err = trackingError ?? fleetEntry?.error;
+    const status: FactorySetupReceipt["status"] = err
+      ? "failed"
+      : fleetEntry?.inventory
+        ? "ok"
+        : "ok";
+    const openPrs = fleetEntry?.inventory?.pullRequests.length ?? 0;
+    const projectPrePr = localItems.filter((item) => item.projectKey === primaryProject.key).length;
+    const waitingOnYou = queueItems.filter(
+      (item) => item.projectKey === primaryProject.key && (item.section === "ready" || item.section === "needs_you"),
+    ).length;
+    const isRepoPolicy = Boolean(autopilotSnapshot?.repoPolicyFound || autopilotSnapshot?.policy.source.found);
+    const nextStepId: FactorySetupStepId = setupProgress?.steps.find((s) => s.state !== "done")?.id ?? "workflow";
+
+    return deriveFactorySetupReceipt({
+      projectKey: primaryProject.key,
+      repo: repoSlug,
+      status,
+      firstReadAt: fleetEntry?.inventory?.authority.observedAt ?? Date.now(),
+      checkoutPath: primaryProject.path || repoSlug,
+      branch: "main",
+      owner: actingOwner,
+      remote: Boolean(primaryProject.remoteOnly),
+      policySource: isRepoPolicy ? "factory-md" : "defaults",
+      intake: setupIntakeSources.map((src) => ({
+        id: src.id,
+        label: src.label,
+        state: src.connected ? "ready" : "missing",
+        count: src.connected
+          ? (setupPlan?.coverage.find((c) => c.sourceId === src.id)?.count ?? 0)
+          : undefined,
+        reason: src.connected ? undefined : "not connected",
+      })),
+      openPrs,
+      prePrThreads: projectPrePr,
+      waitingOnYou,
+      nextStepId,
+      ...(err
+        ? {
+          failure: {
+            code: "read_failed",
+            reason: `Factory couldn't read ${repoSlug}. ${err}`,
+          },
+          diagnostics: {
+            code: "read_failed",
+            lines: [`read_inventory project=${primaryProject.key} error=${err}`],
+          },
+        }
+        : {}),
+    });
+  }, [
+    actingOwner,
+    autopilotSnapshot?.policy.source.found,
+    autopilotSnapshot?.repoPolicyFound,
+    fleetEntry?.error,
+    fleetEntry?.inventory,
+    localItems,
+    primaryProject,
+    queueItems,
+    setupIntakeSources,
+    setupPlan?.coverage,
+    setupProgress?.steps,
+    trackingError,
+  ]);
+
+  // Single shared derivation of FleetHealth + Stuck problems (§7.2–7.4).
+  const { fleetHealth, problems } = useMemo(() => {
+    const now = Date.now();
+    const workers: FactoryFleetWorkerInput[] = [];
+
+    for (const item of localItems) {
+      if (!item.agentRunning && item.disposition.nextStep?.status !== "running") continue;
+      const isRemote = Boolean(item.peer);
+      const host: FactoryHostRef = isRemote
+        ? {
+          hostId: item.peer!.instanceId,
+          label: item.peer!.instanceLabel,
+          local: false,
+          online: !item.peer!.status || item.peer!.status === "connected",
+        }
+        : localHost;
+      workers.push({
+        id: `local:${item.projectKey}:${item.threadId}`,
+        itemTitle: item.title,
+        itemRef: `Pre-PR · ${item.branch || "local"}`,
+        step: item.disposition.nextStep?.step.label ?? "Running",
+        host,
+        lastProgressAt: item.lastActivityAt || now,
+        subjectItemId: `local:${item.projectKey}:${item.threadId}`,
+      });
+    }
+
+    const blockedItems: FactoryBlockedItemInput[] = [];
+    const automationActive = (
+      autopilotSnapshot?.policy.autopilot.mode === "semi_auto"
+      || autopilotSnapshot?.policy.autopilot.mode === "enforce"
+      || deliveryLoopSnapshot?.config.mode === "live"
+    );
+    if (automationActive) {
+      for (const qItem of queueItems) {
+        const pr = qItem.row.pr;
+        if (!pr) continue;
+        const factoryOwnsRun = Boolean(
+          autopilotSnapshot?.runs?.some((r) => r.prNumber === pr.number)
+          || (qItem.hasOwningThread && qItem.section === "background"),
+        );
+        if (factoryOwnsRun && pr.activity?.checks === "failed" && !pr.localState?.agentRunning) {
+          blockedItems.push({
+            id: qItem.id,
+            title: `#${pr.number} ${qItem.row.title}`,
+            owner: localHost,
+            ciFailedAt: pr.activity.updatedAt ?? now,
+            hasRunningThread: Boolean(pr.localState?.agentRunning),
+            subjectItemId: qItem.id,
+          });
+        }
+      }
+    }
+
+    const assignment = federationPolicy?.assignment;
+    let refinery: FactoryFleetRefineryStatus = { state: "none" };
+    if (assignment && assignment.mode !== "disabled" && federationPolicy?.authority.role !== "disabled") {
+      const refHost = federationPolicy?.hosts.find(
+        (h) => h.instanceId === (assignment.hostInstanceId ?? federationPolicy.authority.activeHostInstanceId),
+      );
+      const refOnline = refHost ? (refHost.isLocal || refHost.status === "connected") : true;
+      const refHostRef: FactoryHostRef | undefined = refHost
+        ? {
+          hostId: refHost.instanceId,
+          label: refHost.instanceLabel,
+          local: refHost.isLocal,
+          online: refOnline,
+        }
+        : undefined;
+      refinery = {
+        state: !refOnline
+          ? "offline"
+          : federationPolicy?.authority.authorized
+            ? "active"
+            : "paused",
+        host: refHostRef,
+        repoLabel: primaryProject?.label,
+        epoch: assignment.epoch,
+        note: `Pinned · epoch ${assignment.epoch} · ${refOnline ? "active" : "merges paused"}`,
+      };
+    }
+
+    return deriveFactoryFleetHealthAndProblems({
+      workers,
+      refinery,
+      blockedItems,
+      readHealth,
+      now,
+    });
+  }, [
+    autopilotSnapshot?.runs,
+    autopilotSnapshot?.policy.autopilot.mode,
+    deliveryLoopSnapshot?.config.mode,
+    federationPolicy,
+    localHost,
+    localItems,
+    primaryProject?.label,
+    queueItems,
+    readHealth,
+  ]);
+
+  return {
+    localHost,
+    setupProgress,
+    setupReceipt,
+    setupIntakeSources,
+    setupPlan,
+    setupGates,
+    setupAuthority,
+    fleetHealth,
+    problems,
+    markPlanReviewed,
+    markWorkflowSaved,
+    dismissSetup,
+    reopenSetup,
+  };
+}

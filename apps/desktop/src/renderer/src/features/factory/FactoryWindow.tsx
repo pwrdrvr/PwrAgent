@@ -89,10 +89,23 @@ import {
 } from "../native-voice/DirectorVoice";
 import { isNativeVoiceApi } from "../native-voice/NativeVoice";
 import { useUnsavedSettingsGuard } from "../settings/UnsavedSettingsChanges";
+import {
+  formatFactoryAgeCompact,
+  resolveFactoryQueueSelection,
+  type FactoryActionReceipt as FactoryActionReceiptModel,
+  type FactoryProblem,
+  type FactorySetupProgress,
+  type FactorySetupStepId,
+} from "@pwragent/shared/factory-guided-setup";
+import { FactoryActionReceipt, useFactoryActionReceipts } from "./FactoryActionReceipt";
+import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
 import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { useFactoryDeliveryLoop } from "./FactoryDeliveryLoopPanel";
 import { FactoryKanbanView } from "./FactoryKanbanView";
+import { FactorySetupPill, FactorySetupStepPane, FactoryWatchingSummary } from "./FactorySetupGuide";
+import { FactoryProblemDetail, useFactoryReadHealth } from "./FactoryStallRecovery";
+import { useFactoryGuidedWorkspace } from "./useFactoryGuidedWorkspace";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
 import { FactoryLocalAutopilotPanel, formatFactoryProjectMarkdownExport } from "./FactoryPolicyPanel";
@@ -161,6 +174,7 @@ import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryFleetReads, type FactoryProjectFleetEntry } from "./useFactoryFleetReads";
 import { useFactoryKeyboard } from "./useFactoryKeyboard";
 import "./factory.css";
+import "./factory-guided-setup.css";
 
 const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   off: "Off",
@@ -231,6 +245,11 @@ export function FactoryWindow() {
   const [listing, setListing] = useState(true);
   const [titlebarSnapshot, setTitlebarSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
   const [anyAutopilotActive, setAnyAutopilotActive] = useState(false);
+  const [titlebarSetup, setTitlebarSetup] = useState<{
+    progress: FactorySetupProgress;
+    projectName: string;
+    onOpen: () => void;
+  } | undefined>(undefined);
   const [overlay, setOverlay] = useState<FactoryOverlay>(null);
   const [autopilotTargetProjectKey, setAutopilotTargetProjectKey] = useState<string | undefined>(undefined);
   const [factoryFocus, setFactoryFocus] = useState<OperatorFocusSnapshot>(() => ({
@@ -426,6 +445,13 @@ export function FactoryWindow() {
                 Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
               </span>
             ) : null}
+            {titlebarSetup ? (
+              <FactorySetupPill
+                progress={titlebarSetup.progress}
+                projectName={titlebarSetup.projectName}
+                onOpen={titlebarSetup.onOpen}
+              />
+            ) : null}
             <button
               type="button"
               className="factory-mode-pill"
@@ -436,7 +462,8 @@ export function FactoryWindow() {
               onClick={() => openPolicyOverlay()}
             >
               <span className="factory-mode-dot" aria-hidden="true" />
-              Autopilot · {MODE_LABELS[mode]}
+              <span className="factory-mode-pill__word">Autopilot ·</span>{" "}
+              {MODE_LABELS[mode]}
             </button>
           </div>
         ) : null}
@@ -472,6 +499,7 @@ export function FactoryWindow() {
             setTitlebarSnapshot(snapshot);
             setAnyAutopilotActive(anyOn);
           }}
+          onTitlebarSetupChange={setTitlebarSetup}
           onFactoryFocusChange={setFactoryFocus}
           onRegisterCommandRunner={registerBoardCommandRunner}
         />
@@ -518,8 +546,12 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
           if (track) {
             try {
               await track({ action: "set_project_tracking", projectKey: result.directoryKey, tracked: true });
-            } catch {
-              // Fall back to registered directory if tracking write fails transiently.
+            } catch (cause) {
+              setError(
+                cause instanceof Error
+                  ? cause.message
+                  : "Folder registered, but Factory tracking failed to save.",
+              );
             }
           }
           onAdded(result.directoryKey);
@@ -586,6 +618,11 @@ function FactoryWorkspace(props: {
   onMarkProjectTracked: (projectKey: string) => void;
   onMarkProjectUntracked: (projectKey: string) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined, anyAutopilotActive: boolean) => void;
+  onTitlebarSetupChange?: (setup: {
+    progress: FactorySetupProgress;
+    projectName: string;
+    onOpen: () => void;
+  } | undefined) => void;
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
 }) {
@@ -629,13 +666,24 @@ function FactoryWorkspace(props: {
   const { keepActiveIds: staleTodoKeepActiveIds } = useStaleTodoKeepActiveIds();
   const [pinnedRailOrder, setPinnedRailOrder] = useState<string[] | undefined>(undefined);
   const [selectedQueueId, setSelectedQueueId] = useState<string | undefined>(undefined);
+  const [selectedReceiptId, setSelectedReceiptId] = useState<string | undefined>(undefined);
+  const [selectedProblemKey, setSelectedProblemKey] = useState<string | undefined>(undefined);
+  const [lastViewedProblem, setLastViewedProblem] = useState<FactoryProblem | undefined>(undefined);
+  const [selectedSetupStep, setSelectedSetupStep] = useState<FactorySetupStepId | undefined>(undefined);
+  const [localItemsRetrying, setLocalItemsRetrying] = useState(false);
   const [boardSelectedRowKey, setBoardSelectedRowKey] = useState<string | undefined>(undefined);
+  const readHealth = useFactoryReadHealth();
+  const actionReceipts = useFactoryActionReceipts();
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [briefProjectKey, setBriefProjectKey] = useState<string | undefined>(undefined);
   const [briefDraft, setBriefDraft] = useState<{ text: string; nonce: number }>();
 
   const [autopilotSnapshots, setAutopilotSnapshots] = useState<Record<string, FactoryAutopilotProjectSnapshot | undefined>>({});
+  const [federationPoliciesByRepo, setFederationPoliciesByRepo] = useState<
+    Record<string, FactoryFederationRepositoryPolicySummary>
+  >({});
+  const [federationPolicyBusy, setFederationPolicyBusy] = useState(false);
   const autopilotSnapshotsRef = useRef(autopilotSnapshots);
   const storeAutopilotSnapshot = useCallback((projectKey: string, snapshot: FactoryAutopilotProjectSnapshot) => {
     // Inventory can arrive after an IPC settles but before React renders its snapshot.
@@ -938,26 +986,60 @@ function FactoryWorkspace(props: {
     let active = true;
     void readLibrary().then(
       (snapshot) => {
-        if (active) setWorkflowLibrary(snapshot);
+        if (!active) return;
+        setWorkflowLibrary(snapshot);
+        readHealth.recordSuccess({
+          id: "workflow-library",
+          label: "Workflow library",
+          scopeLabel: "This Mac",
+        });
       },
-      () => undefined,
+      (cause) => {
+        if (!active) return;
+        readHealth.recordFailure({
+          id: "workflow-library",
+          label: "Workflow library",
+          scopeLabel: "This Mac",
+          error: cause instanceof Error ? cause.message : "Could not read workflow library.",
+        });
+      },
     );
     return () => {
       active = false;
     };
-  }, [api?.readFactoryWorkflowLibrary, workflowLibraryRefreshNonce]);
+  }, [api?.readFactoryWorkflowLibrary, readHealth.recordFailure, readHealth.recordSuccess, workflowLibraryRefreshNonce]);
 
   // Read local & federated pre-PR threads across tracked projects (owner-computed git state + workflow runs).
+  // Preserves previous `localItems` on rejection and reports read health (§5.2, §5.3).
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
     if (!readLocals || props.projects.length === 0) return undefined;
     let active = true;
+    const scopeLabel = "This Mac";
     const load = () => {
+      setLocalItemsRetrying(true);
       void readLocals({ projectKeys: props.projects.map((p) => p.key) }).then(
         (items) => {
-          if (active) setLocalItems(items);
+          if (!active) return;
+          setLocalItems(items);
+          setLocalItemsRetrying(false);
+          readHealth.recordSuccess({
+            id: "local-items",
+            label: "Pre-PR work",
+            scopeLabel,
+          });
         },
-        () => undefined,
+        (cause) => {
+          if (!active) return;
+          // Never clear `localItems` on failure: preserve last good rows as stale (§5.2).
+          setLocalItemsRetrying(false);
+          readHealth.recordFailure({
+            id: "local-items",
+            label: "Pre-PR work",
+            scopeLabel,
+            error: cause instanceof Error ? cause.message : "Timed out reading pre-PR work.",
+          });
+        },
       );
     };
     load();
@@ -966,7 +1048,7 @@ function FactoryWorkspace(props: {
       active = false;
       window.removeEventListener("focus", load);
     };
-  }, [api?.readFactoryLocalItems, localRefreshNonce, props.projects]);
+  }, [api?.readFactoryLocalItems, localRefreshNonce, props.projects, readHealth.recordFailure, readHealth.recordSuccess]);
 
   const localItemsByProject = useMemo(() => {
     const map = new Map<string, FactoryLocalItem[]>();
@@ -1061,8 +1143,23 @@ function FactoryWorkspace(props: {
           projectKey: project.key,
           repository: repo,
         }).then(
-          (result) => result as FactoryAutopilotProjectSnapshot,
-          () => undefined,
+          (result) => {
+            readHealth.recordSuccess({
+              id: `policy:${project.key}`,
+              label: "Policy",
+              scopeLabel: project.label,
+            });
+            return result as FactoryAutopilotProjectSnapshot;
+          },
+          (cause) => {
+            readHealth.recordFailure({
+              id: `policy:${project.key}`,
+              label: "Policy",
+              scopeLabel: project.label,
+              error: cause instanceof Error ? cause.message : "Could not read Autopilot policy.",
+            });
+            return undefined;
+          },
         );
         const inFlightEntry = { nonce: autopilotRefreshNonce, promise: snapshotPromise };
         inFlightSnapshotRef.current.set(project.key, inFlightEntry);
@@ -1221,7 +1318,47 @@ function FactoryWorkspace(props: {
     linearTeamKey: primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.intake.linearTeam : undefined,
     refreshNonce: autopilotRefreshNonce,
     refreshOnSync: homeView === "backlog",
+    onReadSuccess: (projectKey, observedAt) => {
+      const label = projectByKey.get(projectKey)?.label ?? "Delivery loop";
+      readHealth.recordSuccess({
+        id: "delivery-loop",
+        label: "Delivery loop",
+        scopeLabel: label,
+        observedAt,
+      });
+    },
+    onReadFailure: (projectKey, err) => {
+      const label = projectByKey.get(projectKey)?.label ?? "Delivery loop";
+      readHealth.recordFailure({
+        id: "delivery-loop",
+        label: "Delivery loop",
+        scopeLabel: label,
+        error: err,
+      });
+    },
   });
+
+  // Sync fleet inventory read health into the unified ReadHealth registry (§5.3).
+  useEffect(() => {
+    for (const [projectKey, entry] of fleet.entriesByProject) {
+      const sourceId = `inventory:${projectKey}`;
+      if (entry.error) {
+        readHealth.recordFailure({
+          id: sourceId,
+          label: "Pull requests",
+          scopeLabel: entry.label,
+          error: entry.error,
+        });
+      } else if (entry.inventory) {
+        readHealth.recordSuccess({
+          id: sourceId,
+          label: "Pull requests",
+          scopeLabel: entry.label,
+          observedAt: entry.inventory.authority.observedAt,
+        });
+      }
+    }
+  }, [fleet.entriesByProject, readHealth.recordFailure, readHealth.recordSuccess]);
 
   // Build rows & queue items across all loaded projects with per-project memoization
   // so updating one project's PR detail or policy rebuilds only that project (O(M), not O(P * M)).
@@ -1631,8 +1768,108 @@ function FactoryWorkspace(props: {
   }, [activeScope, deliveryLoopState.snapshot]);
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
 
-  // Keep selectedQueueId pointing at a valid rail item (defaults to first visible rail item).
-  const activeQueueItem = (selectedQueueId ? railItemById.get(selectedQueueId) : undefined) ?? selectableRail[0];
+  const primaryRepoKey = primaryProject?.origin
+    ? canonicalRepositoryKeyFromOrigin(primaryProject.origin)
+    : undefined;
+  const guided = useFactoryGuidedWorkspace({
+    primaryProject,
+    localMachineLabel: federationTodos.localMachineLabel,
+    autopilotSnapshot: primaryProjectKey ? autopilotSnapshots[primaryProjectKey] : undefined,
+    deliveryLoopSnapshot: deliveryLoopState.snapshot,
+    federationPolicy: primaryRepoKey ? federationPoliciesByRepo[primaryRepoKey] : undefined,
+    fleetEntry: primaryProjectKey ? fleet.entriesByProject.get(primaryProjectKey) : undefined,
+    localItems,
+    queueItems: scopedQueueItems,
+    readHealth: readHealth.health,
+    readHealthBySource: readHealth.sourcesById,
+    attemptsByItem: actionReceipts.attemptsByItem,
+    trackingError: props.adding?.error,
+  });
+
+  // Keep titlebar Setup X/4 pill in sync with primary project's setup progress (§3.1).
+  const onTitlebarSetupChange = props.onTitlebarSetupChange;
+  useEffect(() => {
+    if (!onTitlebarSetupChange) return;
+    if (!primaryProject || !guided.setupProgress || guided.setupProgress.doneCount >= 4) {
+      onTitlebarSetupChange(undefined);
+      return;
+    }
+    const nextStepId = guided.setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track";
+    onTitlebarSetupChange({
+      progress: guided.setupProgress,
+      projectName: primaryProject.label,
+      onOpen: () => {
+        guided.reopenSetup(primaryProject.key);
+        setSelectedReceiptId(undefined);
+        setSelectedProblemKey(undefined);
+        setSelectedSetupStep(nextStepId);
+        setHomeView("queue");
+      },
+    });
+    return () => onTitlebarSetupChange(undefined);
+  }, [guided.reopenSetup, guided.setupProgress, onTitlebarSetupChange, primaryProject]);
+
+  const queueIsEmpty = partition.ready.length === 0
+    && needsGroups.visibleNeeds.length === 0
+    && needsGroups.quietNeeds.length === 0
+    && needsGroups.botNeedsCount === 0
+    && partition.prePr.length === 0;
+  const autoSetupStep = queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount < 4
+    ? (selectedSetupStep ?? guided.setupProgress.steps.find((s) => s.state !== "done")?.id ?? "track")
+    : selectedSetupStep;
+
+  const availableItemIds = useMemo(() => new Set(railItemById.keys()), [railItemById]);
+  const availableProblemKeys = useMemo(() => new Set(guided.problems.map((p) => p.key)), [guided.problems]);
+
+  // Resolve selection without blindly hijacking to selectableRail[0] while a receipt,
+  // Stuck problem, or setup step is active (§6.1).
+  const explicitSelection = selectedReceiptId
+    ? ({ kind: "receipt", receiptId: selectedReceiptId } as const)
+    : selectedProblemKey
+      ? ({ kind: "problem", problemKey: selectedProblemKey } as const)
+      : autoSetupStep
+        ? ({ kind: "setup", stepId: autoSetupStep } as const)
+        : selectedQueueId
+          ? ({ kind: "item", itemId: selectedQueueId } as const)
+          : ({ kind: "none" } as const);
+
+  const resolvedSelection = useMemo(() => resolveFactoryQueueSelection({
+    explicitSelection,
+    availableItemIds,
+    pinnedReceipts: actionReceipts.receipts,
+    availableProblemKeys,
+    activeSetupStep: autoSetupStep,
+  }), [actionReceipts.receipts, autoSetupStep, availableItemIds, availableProblemKeys, explicitSelection]);
+
+  // If a pinned receipt materialized into a real rail item, move selection cleanly to that item (§6.2).
+  useEffect(() => {
+    if (selectedReceiptId && resolvedSelection.kind === "item") {
+      setSelectedReceiptId(undefined);
+      setSelectedQueueId(resolvedSelection.itemId);
+    }
+  }, [resolvedSelection, selectedReceiptId]);
+
+  const activeSelectedReceipt = resolvedSelection.kind === "receipt"
+    ? actionReceipts.receipts.find((r) => r.id === resolvedSelection.receiptId)
+    : undefined;
+  const activeSelectedProblem = resolvedSelection.kind === "problem"
+    ? guided.problems.find((p) => p.key === resolvedSelection.problemKey)
+    : selectedProblemKey && lastViewedProblem?.key === selectedProblemKey
+      ? lastViewedProblem
+      : undefined;
+  const activeProblemIsResolved = Boolean(
+    activeSelectedProblem
+    && selectedProblemKey
+    && !availableProblemKeys.has(selectedProblemKey),
+  );
+  const activeSetupStepPane = resolvedSelection.kind === "setup" ? resolvedSelection.stepId : undefined;
+
+  // Keep selectedQueueId pointing at a valid rail item when no receipt/problem/setup holds selection.
+  const activeQueueItem = (activeSelectedReceipt || activeSelectedProblem || activeSetupStepPane)
+    ? undefined
+    : resolvedSelection.kind === "item"
+      ? railItemById.get(resolvedSelection.itemId)
+      : (selectedQueueId ? railItemById.get(selectedQueueId) : selectableRail[0]);
 
   const boardSelectedPrRef = useRef<{ projectKey: string; prNumber: number } | undefined>(undefined);
   const activeBoardItem = useMemo(() => {
@@ -1760,7 +1997,25 @@ function FactoryWorkspace(props: {
     if (!advance) return;
     setLocalStepBusy(true);
     setLocalStepError(undefined);
+    const stepEntry = localItem.plan.find((p) => p.step.id === params.stepId);
+    const verb = stepEntry?.step.kind === "open_pr" || params.override === "open_pr_now"
+      ? "Open PR"
+      : stepEntry?.step.kind === "commit"
+        ? "Commit"
+        : (stepEntry?.step.label ?? "Advance step");
+    const ownerLabel = localItem.peer?.instanceLabel ?? guided.localHost.label;
+    const itemId = `local:${localItem.projectKey}:${localItem.threadId}`;
+    const receipt = actionReceipts.begin({
+      actionKey: `${itemId}:${params.stepId}`,
+      verb,
+      itemTitle: localItem.title,
+      itemId,
+    });
+    setSelectedSetupStep(undefined);
+    setSelectedProblemKey(undefined);
+    setSelectedReceiptId(receipt.id);
     try {
+      actionReceipts.ack(receipt.id, ownerLabel);
       const result = await advance({
         projectKey: localItem.projectKey,
         threadId: localItem.threadId,
@@ -1774,21 +2029,45 @@ function FactoryWorkspace(props: {
         ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
       });
       if (result.prUrl) {
-        showToast(`Opened PR for ${localItem.branch || localItem.title}`);
+        const prMatch = result.prUrl.match(/\/pull\/(\d+)/);
+        const resultLabel = prMatch ? `PR #${prMatch[1]} opened` : "PR opened";
+        const targetItemId = prMatch ? `${localItem.projectKey}#${prMatch[1]}` : itemId;
+        actionReceipts.materialize(receipt.id, { label: resultLabel, itemId: targetItemId });
+        showToast(prMatch ? `Opened PR #${prMatch[1]} · selected` : `Opened PR for ${localItem.branch || localItem.title}`);
         const project = projectByKey.get(localItem.projectKey);
         if (project && online) {
           void fleet.readProjects([project], { refresh: true });
         }
       } else if (result.action) {
+        actionReceipts.materialize(receipt.id, {
+          label: result.action.replace(/_/g, " "),
+          itemId,
+        });
         showToast(`Updated workflow (${result.action.replace(/_/g, " ")})`);
       }
       setLocalRefreshNonce((n) => n + 1);
     } catch (cause) {
-      setLocalStepError(cause instanceof Error ? cause.message : "Could not advance workflow step.");
+      const message = cause instanceof Error ? cause.message : "Could not advance workflow step.";
+      const isTimeout = /timed? ?out/i.test(message);
+      actionReceipts.fail({
+        id: receipt.id,
+        failedAt: 2,
+        code: isTimeout ? "timeout" : "transient",
+        reason: message,
+        createdNothing: true,
+        diagnostics: {
+          code: isTimeout ? "timeout" : "transient",
+          lines: [
+            `request ${params.stepId} receipt=${receipt.id} item=${itemId}`,
+            `result failed error=${message}`,
+          ],
+        },
+      });
+      setLocalStepError(message);
     } finally {
       setLocalStepBusy(false);
     }
-  }, [api?.advanceFactoryLocalStep, fleet, online, projectByKey, showToast]);
+  }, [actionReceipts, api?.advanceFactoryLocalStep, fleet, guided.localHost.label, online, projectByKey, showToast]);
 
   const handleControlContinuation = useCallback(async (
     localItem: FactoryLocalItem,
@@ -1804,6 +2083,22 @@ function FactoryWorkspace(props: {
     if (!control) return;
     setLocalStepBusy(true);
     setLocalStepError(undefined);
+    const itemId = `local:${localItem.projectKey}:${localItem.threadId}`;
+    const ownerLabel = localItem.peer?.instanceLabel ?? guided.localHost.label;
+    const receipt = params.action === "dispatch"
+      ? actionReceipts.begin({
+        actionKey: `${itemId}:next_chunk`,
+        verb: "Start next chunk",
+        itemTitle: localItem.title,
+        itemId,
+      })
+      : undefined;
+    if (receipt) {
+      setSelectedSetupStep(undefined);
+      setSelectedProblemKey(undefined);
+      setSelectedReceiptId(receipt.id);
+      actionReceipts.ack(receipt.id, ownerLabel);
+    }
     try {
       const result = await control({
         projectKey: localItem.projectKey,
@@ -1819,16 +2114,43 @@ function FactoryWorkspace(props: {
       });
       if (params.action === "dispatch") {
         if (result.status === "dispatched") {
+          if (receipt) {
+            actionReceipts.materialize(receipt.id, {
+              label: "Next chunk started",
+              itemId,
+            });
+          }
           showToast(
-            result.prNumber
-              ? `Started next chunk after PR #${result.prNumber}`
-              : "Started next chunk",
+            receipt && receipt.attempt > 1
+              ? "Retry started next chunk · attempt 1 stays in its history"
+              : result.prNumber
+                ? `Started next chunk after PR #${result.prNumber}`
+                : "Started next chunk",
           );
         } else if (result.status === "already_handled") {
+          if (receipt) actionReceipts.materialize(receipt.id, { label: "Already started", itemId });
           showToast("Next chunk was already started for this PR");
         } else if (result.status === "thread_busy") {
+          if (receipt) {
+            actionReceipts.fail({
+              id: receipt.id,
+              failedAt: 2,
+              code: "transient",
+              reason: "Thread is already running a turn",
+              createdNothing: true,
+            });
+          }
           showToast("Thread is already running a turn");
         } else if (result.status === "ineligible") {
+          if (receipt) {
+            actionReceipts.fail({
+              id: receipt.id,
+              failedAt: 2,
+              code: "transient",
+              reason: "Thread is no longer eligible to start the next chunk",
+              createdNothing: true,
+            });
+          }
           showToast("Thread is no longer eligible to start the next chunk");
         }
       } else if (params.action === "dismiss") {
@@ -1846,11 +2168,29 @@ function FactoryWorkspace(props: {
       }
       setLocalRefreshNonce((n) => n + 1);
     } catch (cause) {
-      setLocalStepError(cause instanceof Error ? cause.message : "Could not update post-merge continuation.");
+      const message = cause instanceof Error ? cause.message : "Could not update post-merge continuation.";
+      if (receipt) {
+        const isTimeout = /timed? ?out/i.test(message);
+        actionReceipts.fail({
+          id: receipt.id,
+          failedAt: 2,
+          code: isTimeout ? "timeout" : "transient",
+          reason: message,
+          createdNothing: true,
+          diagnostics: {
+            code: isTimeout ? "timeout" : "transient",
+            lines: [
+              `request start_next_chunk receipt=${receipt.id} item=${itemId}`,
+              `result failed error=${message}`,
+            ],
+          },
+        });
+      }
+      setLocalStepError(message);
     } finally {
       setLocalStepBusy(false);
     }
-  }, [api?.controlFactoryThreadContinuation, showToast]);
+  }, [actionReceipts, api?.controlFactoryThreadContinuation, guided.localHost.label, showToast]);
 
   // Auto-load PR detail (changed files + exact check receipts) for the selected item when missing.
   const activeDrawerKey = activeDrawerItem?.id;
@@ -1892,11 +2232,17 @@ function FactoryWorkspace(props: {
   const mergedRuntimeRef = useRef(mergedRuntimeById);
   mergedRuntimeRef.current = mergedRuntimeById;
 
+  const selectedReceiptIdRef = useRef(selectedReceiptId);
+  selectedReceiptIdRef.current = selectedReceiptId;
+
   const scheduleAutoAdvance = useCallback((fromId: string) => {
     if (homeView !== "queue") return;
+    // Never move selection while a pinned action receipt is selected (§6.1).
+    if (selectedReceiptIdRef.current !== undefined) return;
     if (advanceTimerRef.current !== undefined) window.clearTimeout(advanceTimerRef.current);
     advanceTimerRef.current = window.setTimeout(() => {
       advanceTimerRef.current = undefined;
+      if (selectedReceiptIdRef.current !== undefined) return;
       const nextId = nextOpenQueueItemId(partition.railOrder, mergedRuntimeRef.current, fromId);
       if (nextId) setSelectedQueueId(nextId);
     }, 700);
@@ -1974,6 +2320,9 @@ function FactoryWorkspace(props: {
     if (activeQueueItem && activeQueueItem.id !== id) {
       clearArmed(activeQueueItem.id);
     }
+    setSelectedReceiptId(undefined);
+    setSelectedProblemKey(undefined);
+    setSelectedSetupStep(undefined);
     setSelectedQueueId(id);
     setFeedbackOpen(false);
     // Lock rail ordering on first interaction so refreshes never shift items above selection.
@@ -2896,11 +3245,6 @@ function FactoryWorkspace(props: {
     }));
   }, [props.pickerProjects, props.projects.length]);
 
-  const [federationPoliciesByRepo, setFederationPoliciesByRepo] = useState<
-    Record<string, FactoryFederationRepositoryPolicySummary>
-  >({});
-  const [federationPolicyBusy, setFederationPolicyBusy] = useState(false);
-
   const effectiveAutopilotRepoKey = useMemo(() => {
     if (!effectiveAutopilotProject) return undefined;
     if (effectiveAutopilotProject.repositoryKey) {
@@ -2999,6 +3343,29 @@ function FactoryWorkspace(props: {
           onSelectBoardViewMode={handleSelectBoardViewMode}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
+          readHealth={readHealth.health}
+          onRetryReadSource={(sourceId) => {
+            if (sourceId === "local-items") {
+              setLocalRefreshNonce((n) => n + 1);
+            } else if (sourceId.startsWith("inventory:")) {
+              const targetKey = sourceId.slice("inventory:".length);
+              const targetProject = projectByKey.get(targetKey);
+              if (targetProject) void fleet.readProjects([targetProject], { refresh: true });
+            } else {
+              handleRefresh();
+            }
+          }}
+          fleetHealth={guided.fleetHealth}
+          onShowInStuck={() => {
+            handleSelectHomeView("queue");
+            const firstProblem = guided.problems[0];
+            if (firstProblem) {
+              setSelectedReceiptId(undefined);
+              setSelectedSetupStep(undefined);
+              setLastViewedProblem(firstProblem);
+              setSelectedProblemKey(firstProblem.key);
+            }
+          }}
           busy={fleet.pending}
           online={online}
           onRefresh={handleRefresh}
@@ -3057,9 +3424,243 @@ function FactoryWorkspace(props: {
                   handleSelectHomeView("board");
                 }}
                 rowRefs={rowRefs}
+                setupProgress={guided.setupProgress}
+                setupProjectName={primaryProject?.label}
+                setupSelectedStep={activeSetupStepPane}
+                setupRemoteOwnerLabel={primaryProject?.remoteOnly ? guided.setupReceipt?.owner.label : undefined}
+                onSelectSetupStep={(stepId) => {
+                  setSelectedReceiptId(undefined);
+                  setSelectedProblemKey(undefined);
+                  setSelectedSetupStep(stepId);
+                }}
+                onDismissSetup={() => {
+                  if (primaryProject) {
+                    guided.dismissSetup(primaryProject.key);
+                    setSelectedSetupStep(undefined);
+                  }
+                }}
+                receipts={actionReceipts.receipts}
+                selectedReceiptId={activeSelectedReceipt?.id}
+                onSelectReceipt={(receiptId) => {
+                  setSelectedProblemKey(undefined);
+                  setSelectedSetupStep(undefined);
+                  setSelectedReceiptId(receiptId);
+                }}
+                onDismissReceipt={(receiptId) => {
+                  actionReceipts.dismiss(receiptId);
+                  if (selectedReceiptId === receiptId) setSelectedReceiptId(undefined);
+                }}
+                onRetryReceipt={(receipt: FactoryActionReceiptModel) => {
+                  const retried = actionReceipts.retry(receipt.id);
+                  if (retried) setSelectedReceiptId(retried.id);
+                }}
+                onOpenReceiptThread={(receipt) => {
+                  if (receipt.itemId) {
+                    const matched = railItemById.get(receipt.itemId);
+                    const ref = matched?.localItem?.threadRef ?? matched?.row.linkedThread?.threadRef;
+                    if (ref) void props.openThread(ref);
+                  }
+                }}
+                onGoToReceiptResult={(itemId) => {
+                  setSelectedReceiptId(undefined);
+                  setSelectedQueueId(itemId);
+                }}
+                onRefreshReads={handleRefresh}
+                problems={guided.problems}
+                selectedProblemKey={activeSelectedProblem?.key}
+                onSelectProblem={(problemKey) => {
+                  const matched = guided.problems.find((p) => p.key === problemKey);
+                  if (matched) setLastViewedProblem(matched);
+                  setSelectedReceiptId(undefined);
+                  setSelectedSetupStep(undefined);
+                  setSelectedProblemKey(problemKey);
+                }}
+                localItemsStale={readHealth.sourcesById["local-items"] && !readHealth.sourcesById["local-items"]!.ok
+                  ? {
+                    lastSuccessAt: readHealth.sourcesById["local-items"]!.lastSuccessAt,
+                    error: readHealth.sourcesById["local-items"]!.error,
+                    retrying: localItemsRetrying,
+                  }
+                  : undefined}
+                onRetryLocalItems={() => setLocalRefreshNonce((n) => n + 1)}
               />
-              {activeQueueItem ? (
+              {activeSelectedReceipt ? (
+                <section className="factory-drawer" aria-label="Action progress">
+                  <div className="factory-drawer-v3__scroll">
+                    <div className="factory-setup-step">
+                      <header className="factory-setup-step__head">
+                        <span className="factory-eyebrow">
+                          {activeSelectedReceipt.verb} · {formatFactoryAgeCompact(activeSelectedReceipt.requestedAt, Date.now())}
+                        </span>
+                        <h2>{activeSelectedReceipt.itemTitle}</h2>
+                      </header>
+                      <FactoryActionReceipt
+                        receipt={activeSelectedReceipt}
+                        variant="pane"
+                        onRetry={(receipt) => {
+                          const retried = actionReceipts.retry(receipt.id);
+                          if (retried) setSelectedReceiptId(retried.id);
+                        }}
+                        onOpenThread={(receipt) => {
+                          if (receipt.itemId) {
+                            const matched = railItemById.get(receipt.itemId);
+                            const ref = matched?.localItem?.threadRef ?? matched?.row.linkedThread?.threadRef;
+                            if (ref) void props.openThread(ref);
+                          }
+                        }}
+                        onGoToResult={(itemId) => {
+                          setSelectedReceiptId(undefined);
+                          setSelectedQueueId(itemId);
+                        }}
+                        onRefresh={handleRefresh}
+                        onCopyDiagnostics={(text) => {
+                          void copyText(text).then(() => showToast("Diagnostics copied"), () => undefined);
+                        }}
+                      />
+                      <FactoryAttemptHistory
+                        attempts={actionReceipts.attemptsForItem(activeSelectedReceipt.itemId ?? activeSelectedReceipt.actionKey)}
+                        onOpenResult={(itemId) => {
+                          setSelectedReceiptId(undefined);
+                          setSelectedQueueId(itemId);
+                        }}
+                        onCopyDiagnostics={(text) => {
+                          void copyText(text).then(() => showToast("Diagnostics copied"), () => undefined);
+                        }}
+                      />
+                    </div>
+                  </div>
+                </section>
+              ) : activeSelectedProblem ? (
+                <section className="factory-drawer" aria-label="Problem details">
+                  <div className="factory-drawer-v3__scroll">
+                    <FactoryProblemDetail
+                      problem={activeSelectedProblem}
+                      resolved={activeProblemIsResolved}
+                      onAction={(actionId, problem) => {
+                        if (actionId === "retry_read") {
+                          handleRefresh();
+                        } else if (actionId === "reconnect") {
+                          handleRefresh();
+                          showToast(`Reconnecting to ${problem.owner.label}…`);
+                        } else if (actionId === "move_refinery_local" && primaryRepoKey) {
+                          const policy = federationPoliciesByRepo[primaryRepoKey];
+                          const localHost = policy?.hosts.find((h) => h.isLocal);
+                          if (localHost) {
+                            void handleSetRefineryHost({
+                              repositoryKey: primaryRepoKey,
+                              mode: "pinned",
+                              hostInstanceId: localHost.instanceId,
+                              hostLabel: localHost.instanceLabel,
+                            });
+                          }
+                        } else if (actionId === "start_fix_thread" && problem.subjectItemId) {
+                          const item = railItemById.get(problem.subjectItemId);
+                          if (item) {
+                            setSelectedProblemKey(undefined);
+                            setSelectedQueueId(item.id);
+                          }
+                        } else if (actionId === "snooze" && problem.subjectItemId) {
+                          const item = railItemById.get(problem.subjectItemId);
+                          if (item) snoozeItem(item);
+                        } else if (actionId === "open_thread" && problem.subjectItemId) {
+                          const item = railItemById.get(problem.subjectItemId);
+                          const ref = item?.localItem?.threadRef ?? item?.row.linkedThread?.threadRef;
+                          if (ref) void props.openThread(ref);
+                        }
+                      }}
+                      onCopyDiagnostics={(text) => {
+                        void copyText(text).then(() => showToast("Diagnostics copied"), () => undefined);
+                      }}
+                    />
+                  </div>
+                </section>
+              ) : activeSetupStepPane && primaryProject && guided.setupReceipt && guided.setupPlan ? (
+                <section className="factory-drawer" aria-label="Factory setup">
+                  <div className="factory-drawer-v3__scroll">
+                    <FactorySetupStepPane
+                      stepId={activeSetupStepPane}
+                      projectName={primaryProject.label}
+                      repoSlug={guided.setupReceipt.repo}
+                      ownerLabel={guided.setupReceipt.owner.label}
+                      receipt={guided.setupReceipt}
+                      prTiming="early"
+                      intakeSources={guided.setupIntakeSources}
+                      plan={guided.setupPlan}
+                      gates={guided.setupGates}
+                      planBusy={deliveryLoopState.busy}
+                      autopilotMode={autopilotSnapshots[primaryProject.key]?.policy.autopilot.mode ?? "off"}
+                      loopLive={Boolean(deliveryLoopState.snapshot?.config.enrolled && deliveryLoopState.snapshot.config.mode === "live")}
+                      wipCap={guided.setupPlan.wip.cap}
+                      inFlightCount={guided.setupPlan.wip.inFlight}
+                      onAdvanceStep={(nextStep) => setSelectedSetupStep(nextStep)}
+                      onUseAnotherCheckout={props.adding?.add}
+                      onRetryFirstRead={handleRefresh}
+                      onSaveWorkflowAndIntake={({ enabledSourceIds }) => {
+                        guided.markWorkflowSaved(primaryProject.key);
+                        const trackers = enabledSourceIds.filter(
+                          (id): id is "local" | "github" | "linear" => id === "local" || id === "github" || id === "linear",
+                        );
+                        if (props.deliveryLoop && trackers.length > 0) {
+                          void deliveryLoopState.runCommand({
+                            action: "set_trackers",
+                            projectKey: primaryProject.key,
+                            enabledTrackers: trackers,
+                            redMainEnabled: enabledSourceIds.includes("github-ci"),
+                          });
+                        }
+                      }}
+                      onConnectIntake={() => props.openPolicyOverlay(primaryProject.key)}
+                      onRerunPlan={props.deliveryLoop
+                        ? () => {
+                          void deliveryLoopState.runCommand({
+                            action: "evaluate_tick",
+                            projectKey: primaryProject.key,
+                          });
+                        }
+                        : undefined}
+                      onApprovePlan={() => {
+                        if (guided.setupPlan) {
+                          guided.markPlanReviewed(primaryProject.key, guided.setupPlan.computedAt);
+                        }
+                      }}
+                      onSaveAuthority={({ mode, loopLive }) => {
+                        void handleUpdateLocalPolicy(primaryProject.key, { autopilotMode: mode });
+                        if (props.deliveryLoop && loopLive) {
+                          void deliveryLoopState.runCommand({
+                            action: "enroll",
+                            projectKey: primaryProject.key,
+                          }).then(() => deliveryLoopState.runCommand({
+                            action: "set_mode",
+                            projectKey: primaryProject.key,
+                            mode: "live",
+                          }));
+                        }
+                        setSelectedSetupStep(undefined);
+                        if (mode !== "off") {
+                          const modeText = mode === "semi_auto" ? "Semi-auto" : "Observe";
+                          showToast(`Setup complete · ${modeText} on ${primaryProject.label}`);
+                        }
+                      }}
+                      onCopyDiagnostics={(text) => {
+                        void copyText(text).then(() => showToast("Diagnostics copied"), () => undefined);
+                      }}
+                    />
+                  </div>
+                </section>
+              ) : activeQueueItem ? (
                 renderDrawer(activeQueueItem, false)
+              ) : queueIsEmpty && guided.setupProgress && guided.setupProgress.doneCount >= 4 && guided.setupAuthority ? (
+                <section className="factory-drawer" aria-label="Watching">
+                  <div className="factory-drawer-v3__scroll">
+                    <FactoryWatchingSummary
+                      sources={guided.setupIntakeSources}
+                      authority={guided.setupAuthority}
+                      lastReadAt={oldestObservedAt}
+                      now={Date.now()}
+                      onOpenBacklog={() => handleSelectHomeView("backlog")}
+                    />
+                  </div>
+                </section>
               ) : (
                 <section className="factory-drawer factory-drawer--empty" aria-label="Decision">
                   <div className="factory-drawer-v3__scroll">
@@ -3222,6 +3823,24 @@ function FactoryWorkspace(props: {
               onOpenThread={(ref) => void props.openThread(ref)}
               onTodosRefresh={federationTodos.sharedTodos.refresh}
               threadStalenessByKey={factoryThreadStalenessByKey}
+              autopilotSnapshot={primaryProjectKey ? autopilotSnapshots[primaryProjectKey] : undefined}
+              federationPolicySummary={primaryRepoKey ? federationPoliciesByRepo[primaryRepoKey] : undefined}
+              attemptsByItem={actionReceipts.attemptsByItem}
+              readHealthBySource={readHealth.sourcesById}
+              onGoLiveConfirmed={(dispatchedRows) => {
+                if (!primaryProject) return;
+                const receipt = actionReceipts.begin({
+                  actionKey: `golive:${primaryProject.key}`,
+                  verb: "Go live",
+                  itemTitle: `${primaryProject.label} delivery loop`,
+                });
+                actionReceipts.ack(receipt.id, guided.localHost.label);
+                actionReceipts.materialize(receipt.id, {
+                  label: `Live · ${dispatchedRows.length} started`,
+                  itemId: primaryProject.key,
+                });
+                showToast(`Delivery loop live · ${dispatchedRows.length} queued to start`);
+              }}
             />
           )}
         </div>
@@ -3338,8 +3957,13 @@ function FactoryWorkspace(props: {
                 ? federationPoliciesByRepo[effectiveAutopilotRepoKey]
                 : undefined}
               federationPolicyBusy={federationPolicyBusy}
+              deliveryLoopSnapshot={deliveryLoopState.snapshot}
               onSetPeerAutopilotMode={handleSetPeerAutopilotMode}
               onSetRefineryHost={handleSetRefineryHost}
+              onReconnectPeer={() => {
+                handleRefresh();
+                showToast("Reconnecting peer…");
+              }}
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);
