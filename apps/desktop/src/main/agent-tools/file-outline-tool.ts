@@ -113,8 +113,13 @@ async function readOutlinePage(
   }
   const pages = await run({ file, source, digest, query, offset }, signal);
   signal?.throwIfAborted();
-  for (const page of pages) {
-    cachedPages.set(key + ":" + page.offset, page.text);
+  // Insert from farthest page to requested page so immediate follow-up pages
+  // stay newest in LRU order and distant prefetched pages evict first.
+  for (let index = pages.length - 1; index >= 0; index--) {
+    const page = pages[index];
+    const entryKey = key + ":" + page.offset;
+    cachedPages.delete(entryKey);
+    cachedPages.set(entryKey, page.text);
     if (cachedPages.size > maxCachedPages) cachedPages.delete(cachedPages.keys().next().value!);
   }
   return pages[0].text;
