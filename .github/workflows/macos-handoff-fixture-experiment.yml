@@ -59,7 +59,7 @@ jobs:
             if [[ "$variant" == candidate ]]; then git apply -R "$patch"; fi
             git diff --exit-code -- "$handoff" "$archive"
           done
-      - uses: actions/upload-artifact@v8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: handoff-ab-${{ matrix.order }}
