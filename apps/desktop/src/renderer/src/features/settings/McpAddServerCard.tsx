@@ -12,6 +12,7 @@ import {
   suggestMcpConnectionNameFromUrl,
   type ParsedMcpConnectionDraft,
 } from "@pwragent/shared/mcp-paste-parser";
+import { PendingSpinner } from "../../components/PendingSpinner";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SegmentedControl } from "./SettingsLayout";
 import {
@@ -1194,7 +1195,7 @@ export function McpAddServerCard(props: {
               className="button button--primary settings-mcp-add__primary"
               type="submit"
             >
-              {pending ? <span aria-hidden="true" className="settings-mcp-add__spinner" /> : null}
+              {pending ? <PendingSpinner pairing="paired" size="sm" /> : null}
               {primaryLabel}
             </button>
           </div>
@@ -1210,7 +1211,7 @@ export function McpAddServerCard(props: {
         id={statusId}
         role={line.tone === "err" ? "alert" : "status"}
       >
-        {line.tone === "busy" ? <span aria-hidden="true" className="settings-mcp-add__spinner" /> : null}
+        {line.tone === "busy" ? <PendingSpinner pairing="paired" size="sm" /> : null}
         {line.tag ? <span className="settings-mcp-add__tag">{line.tag}</span> : null}
         <span className="settings-mcp-add__status-text">{line.text}</span>
         {line.action ? (

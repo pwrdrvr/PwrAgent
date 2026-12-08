@@ -427,7 +427,6 @@ describe("bare .button font size", () => {
   // 12px inside 11–13px text.
   it.each([
     [".settings-row__error", "Try again in Codex skill profiles"],
-    [".settings-mcp-paste__status", "Set up GitHub in MCP quick paste"],
     [".settings-mcp-create label", "secret reveal in a new MCP server's fields"],
     [".factory-receipts li", "Open review thread in a Factory decision"],
     [".factory-preparation-summary", "Retry and View in Factory preparation"],

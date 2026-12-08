@@ -7649,7 +7649,6 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   .settings-field__help,
   .settings-row__error,
   .settings-mcp-local__field,
-  .settings-mcp-paste__status,
   .settings-mcp-create label,
   .settings-mcp-edit label,
   .table-viewer-modal__empty,
@@ -23448,23 +23447,6 @@ button.stack-display__thread,
   cursor: progress;
 }
 
-.settings-mcp-add__spinner {
-  width: 11px;
-  height: 11px;
-  border: 1.5px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  animation: settings-mcp-add-spin 0.9s linear infinite;
-}
-
-@keyframes settings-mcp-add-spin {
-  to { transform: rotate(360deg); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .settings-mcp-add__spinner { animation: none; border-right-color: currentColor; opacity: 0.6; }
-}
-
 .settings-mcp-add__batch {
   display: grid;
   gap: 6px;
@@ -24374,82 +24356,7 @@ button.stack-display__thread,
   margin-left: 0;
 }
 
-/* Quick paste zone inside the custom MCP server form */
-.settings-mcp-paste {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-panel);
-}
-
-.settings-mcp-paste__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.settings-mcp-paste__label {
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.settings-mcp-paste__formats {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-}
-
-.settings-mcp-paste__clear {
-  margin-left: auto;
-  min-height: 24px;
-  padding: 2px 8px;
-  font-size: 11px;
-}
-
-.settings-mcp-paste__row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.settings-mcp-paste__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 54px;
-  max-height: 160px;
-  padding: 8px 10px;
-  resize: vertical;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__parse {
-  flex: 0 0 auto;
-  min-height: 30px;
-  padding: 5px 12px;
-  font-size: 12px;
-}
-
-.settings-mcp-paste__status {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__status-text {
-  color: var(--success-text);
-  font-weight: 500;
-}
-
+/* Messages and checkboxes shared by the CLI import view and the Add server card's batch list */
 .settings-mcp-paste__error {
   margin: 0;
   color: var(--danger-text);
@@ -24465,86 +24372,11 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
-.settings-mcp-paste__multi {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.settings-mcp-paste__multi-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.settings-mcp-paste__multi-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel-elevated);
-}
-
 .settings-mcp-paste__checkbox {
   flex: 0 0 auto;
   width: 15px;
   height: 15px;
   accent-color: var(--accent);
-}
-
-.settings-mcp-paste__multi-main {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.settings-mcp-paste__multi-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-.settings-mcp-paste__multi-detail {
-  overflow: hidden;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.settings-mcp-paste__multi-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.settings-mcp-paste__multi-count {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
-.settings-mcp-paste__batch-result {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.settings-mcp-paste__batch-ok {
-  margin: 0;
-  color: var(--success-text);
-  font-size: 11.5px;
 }
 
 /* Read-only Agent CLI import view inside the Plugin Store dialog */
