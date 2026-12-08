@@ -490,7 +490,7 @@ describe("Sidebar & navigation UI interaction invariants", () => {
       expect(chip.closest('[role="gridcell"]')).not.toBeNull();
       expect(chip.tabIndex).toBe(0);
     }
-    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread or project" });
     const activeCell = document.getElementById(input.getAttribute("aria-activedescendant")!);
     expect(activeCell?.getAttribute("role")).toBe("gridcell");
     expect(activeCell?.closest('[role="row"]')?.getAttribute("aria-selected")).toBe("true");

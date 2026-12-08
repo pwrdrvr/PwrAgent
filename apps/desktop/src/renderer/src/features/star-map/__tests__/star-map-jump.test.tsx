@@ -101,7 +101,7 @@ async function openPalette(): Promise<void> {
 }
 
 function search(query: string): void {
-  fireEvent.change(screen.getByRole("textbox", { name: "Fly to thread" }), {
+  fireEvent.change(screen.getByRole("combobox", { name: "Fly to thread" }), {
     target: { value: query },
   });
 }

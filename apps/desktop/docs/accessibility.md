@@ -271,10 +271,15 @@ the control out of the option fails `aria-required-children` instead.
   active, so it names that meta cell in `aria-describedby`; without it a
   screen reader hears the title alone, with no branch, project, age or PR.
   Project rows in the palette follow the same two-cell shape.
+- **The field is an editable `combobox` with a grid popup.** It carries
+  `aria-haspopup="grid"`, `aria-autocomplete="list"`, and `aria-expanded`,
+  which is true only while the grid is in the DOM; `aria-controls` and
+  `aria-activedescendant` are set under the same condition, so they never
+  point at a missing element.
 - **Focus stays in the field.** The arrows steer the active row, Enter opens
   it, and only the PR chips are tab stops. In the palette, Tab walks the
   active row's chips and then returns to the field.
-- **Tests query `row`, not `option`.** `renderer-layout/jump-palette.spec.ts`
+- **Tests query the field as `combobox` and results as `row`, not `option`.** `renderer-layout/jump-palette.spec.ts`
   runs axe on both surfaces in Chromium, and
   `sidebar-ui-interaction-invariants.test.tsx` checks `nested-interactive`
   with no exemptions.
