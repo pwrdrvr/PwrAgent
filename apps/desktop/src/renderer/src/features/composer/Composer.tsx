@@ -713,7 +713,9 @@ export type ComposerProps = {
    * directory's editable `launchpad:<directoryKey>` scope.
    */
   launchpadComposerScopeKey?: string;
+  unavailableLabel?: string;
   unavailableReason?: string;
+  unavailableTone?: "danger" | "warning";
   onActiveTurnIdChange?: (turnId?: string) => void;
   fullAccessRiskWarningDismissed?: boolean;
   skillCatalogTargetKey?: string;
@@ -14038,7 +14040,9 @@ function useComposerController(props: ComposerProps) {
           props.disabled && backend?.available === false && !backend.discoveryPending,
         )}
         launchpad={Boolean(props.launchpad)}
+        unavailableLabel={props.unavailableLabel}
         unavailableReason={props.unavailableReason}
+        unavailableTone={props.unavailableTone}
       />
       <ComposerUnavailableModelRow
         model={
@@ -18217,14 +18221,19 @@ function ComposerView({ render }: { render: () => ReactNode }) {
 function ComposerUnavailableRow({
   backendUnavailable,
   launchpad,
+  unavailableLabel,
   unavailableReason,
+  unavailableTone = "danger",
 }: {
   backendUnavailable: boolean;
   launchpad: boolean;
+  unavailableLabel?: string;
   unavailableReason: string | undefined;
+  unavailableTone?: "danger" | "warning";
 }): ReactNode {
   if (!unavailableReason && !backendUnavailable) return null;
-  const label = backendUnavailable ? "Backend unavailable" : "Unavailable";
+  const label = unavailableLabel ?? (backendUnavailable ? "Backend unavailable" : "Unavailable");
+  const showBackendDraftingNote = backendUnavailable && !unavailableLabel;
   const draftingNote = unavailableReason
     ? launchpad
       ? "Your draft stays here until send is available again."
@@ -18232,15 +18241,20 @@ function ComposerUnavailableRow({
     : launchpad
       ? "This backend is unavailable right now. Your draft stays here until send is available again."
       : "This thread's backend is unavailable right now. You can keep drafting, but send is unavailable.";
+  const toneClass = unavailableTone === "warning"
+    ? "composer__queued--warning"
+    : unavailableReason
+      ? "composer__queued--failed"
+      : "";
 
   return (
     <div
       className={[
         "composer__queued",
         "composer__queued--unavailable",
-        unavailableReason ? "composer__queued--failed" : "",
+        toneClass,
       ].filter(Boolean).join(" ")}
-      role="group"
+      role={unavailableTone === "warning" ? "status" : "group"}
       aria-label={label}
     >
       <div className="composer__queued-copy">
@@ -18250,7 +18264,7 @@ function ComposerUnavailableRow({
             {unavailableReason}
           </span>
         ) : null}
-        {backendUnavailable ? (
+        {showBackendDraftingNote ? (
           <span
             className={
               unavailableReason

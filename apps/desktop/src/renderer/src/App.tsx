@@ -204,6 +204,10 @@ import {
   readRendererFederationTarget,
 } from "./lib/federation-window";
 import { useFederationPeerConnectivity } from "./lib/useFederationPeerConnectivity";
+import {
+  isFederationRuntimeStopped,
+  type RemotePeerOfflineState,
+} from "./lib/federation-peer-offline";
 import { useFederationHealth } from "./lib/useFederationHealth";
 import { useFederationThreadEventSubscriptions } from "./lib/useFederationThreadEventSubscriptions";
 import { useRecentRemoteThreads } from "./lib/useRecentRemoteThreads";
@@ -1974,6 +1978,20 @@ function DesktopAppShell(props: {
   const remoteReadsSuspended = Boolean(
     activeFederationTarget
     && (!peerConnectivity.ready || !peerConnectivity.connected),
+  );
+  const federationStopped = isFederationRuntimeStopped({
+    healthEnabled: liveFederationHealth?.enabled,
+    peerUnavailableReason: peerConnectivity.unavailableReason,
+  });
+  const remotePeerOffline = useMemo<RemotePeerOfflineState | undefined>(
+    () =>
+      !peerConnectivity.connected
+        ? {
+            ownerLabel: activeFederationOwnerLabel,
+            federationStopped,
+          }
+        : undefined,
+    [activeFederationOwnerLabel, federationStopped, peerConnectivity.connected],
   );
   const applications = useDesktopApplications({
     desktopApi,
@@ -4190,6 +4208,8 @@ function DesktopAppShell(props: {
         })(),
         composerDraftStore,
         desktopApi: remoteReadsSuspended ? undefined : threadDesktopApi,
+        localDesktopApi: desktopApi,
+        remotePeerOffline,
         launchpadError: navigation.launchpadError,
         onClearLaunchpadError: navigation.clearLaunchpadError,
         onProviderSelected: refreshSelectedAcpProvider,
@@ -4946,22 +4966,8 @@ function DesktopAppShell(props: {
             inert={layerView ? true : undefined}
             className={`app-main${
               threadDetailPending ? " app-main--thread-detail-pending" : ""
-            }${
-              !peerConnectivity.connected
-                ? " app-main--federation-disconnected"
-                : ""
             }`}
           >
-            {!peerConnectivity.connected ? (
-              // The runtime keeps reconnecting on its own; this banner
-              // explains why the window went read-only (composer disabled,
-              // remote polling suspended) instead of leaving a half-dead
-              // surface that fails silently.
-              <div className="federation-disconnected-banner" role="alert">
-                <span className="federation-disconnected-banner__dot" aria-hidden="true" />
-                {`${activeFederationOwnerLabel ?? "Remote instance"} is unreachable — reconnecting. Threads shown may be stale.`}
-              </div>
-            ) : null}
             {mainView === "search" ? (
               <ThreadSearchPanel
                 desktopApi={desktopApi}
@@ -4975,6 +4981,7 @@ function DesktopAppShell(props: {
                 }}
                 masthead={mastheadActions}
                 history={historyNav}
+                remotePeerOffline={remotePeerOffline}
                 state={threadSearchState}
                 threads={navigation.threads}
                 onClose={() => {
