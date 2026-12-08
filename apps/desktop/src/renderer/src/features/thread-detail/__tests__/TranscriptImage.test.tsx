@@ -580,16 +580,56 @@ describe("MBT and scaling regressions for transcript images", () => {
     );
   });
 
-  it("preserves forceTransparentBackground when canvas probing is tainted or pending, then yields to verified pixels", async () => {
+  it("probes tainted federated transcript images through readTranscriptImage and updates data-has-alpha", async () => {
     const federatedSrc =
-      "pwragent-image://federation/peer-1/" + encodeURIComponent("file:///tmp/generated.png");
+      "pwragent-image://federation/peer-1/"
+      + encodeURIComponent("pwragent-image://file/" + encodeURIComponent("file:///tmp/fed-transparent.png"));
+    let resolveProbe!: (value: { dataBase64: string; mimeType: string }) => void;
+    const readTranscriptImage = vi.fn(
+      () => new Promise<{ dataBase64: string; mimeType: string }>((resolve) => {
+        resolveProbe = resolve;
+      }),
+    );
+    setWindowPwragent({ readTranscriptImage });
+    stubTaintedImgAndAlphaBitmapCanvas([10, 20, 30, 0, 40, 50, 60, 255]);
+
+    const view = render(
+      <TranscriptImageGrid
+        align="start"
+        images={[{ type: "image", url: federatedSrc, alt: "Federated transparent" }]}
+      />,
+    );
+    const img = view.getByAltText("Federated transparent") as HTMLImageElement;
+    Object.defineProperty(img, "naturalWidth", { configurable: true, value: 128 });
+    Object.defineProperty(img, "naturalHeight", { configurable: true, value: 128 });
+    fireEvent.load(img);
+
+    expect(readTranscriptImage).toHaveBeenCalledTimes(1);
+    expect(readTranscriptImage).toHaveBeenCalledWith(federatedSrc);
+    expect(view.getByRole("button")).not.toHaveAttribute("data-has-alpha");
+
+    resolveProbe({ dataBase64: "AAAA", mimeType: "image/png" });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(view.getByRole("button")).toHaveAttribute("data-has-alpha", "true");
+  });
+
+  it("preserves forceTransparentBackground when canvas probing is tainted or pending, then yields to verified pixels", async () => {
+    const externalSrc = "https://example.test/generated.png";
+    const federatedSrc =
+      "pwragent-image://federation/peer-1/"
+      + encodeURIComponent("pwragent-image://file/" + encodeURIComponent("file:///tmp/generated.png"));
     const localSrc =
       "pwragent-image://file/" + encodeURIComponent("file:///tmp/local-generated-opaque.png");
 
-    let resolveLocalProbe!: (value: { dataBase64: string; mimeType: string }) => void;
+    const pendingProbes = new Map<string, (value: { dataBase64: string; mimeType: string }) => void>();
     const readTranscriptImage = vi.fn(
-      () => new Promise<{ dataBase64: string; mimeType: string }>((resolve) => {
-        resolveLocalProbe = resolve;
+      (url: string) => new Promise<{ dataBase64: string; mimeType: string }>((resolve) => {
+        pendingProbes.set(url, resolve);
       }),
     );
     setWindowPwragent({ readTranscriptImage });
@@ -601,7 +641,7 @@ describe("MBT and scaling regressions for transcript images", () => {
         <TranscriptImageGrid
           align="start"
           forceTransparentBackground
-          images={[{ type: "image", url: federatedSrc, alt: "Federated generated" }]}
+          images={[{ type: "image", url: externalSrc, alt: "External generated" }]}
         />
         <TranscriptImageGrid
           align="start"
@@ -610,12 +650,17 @@ describe("MBT and scaling regressions for transcript images", () => {
         />
         <TranscriptImageGrid
           align="start"
-          images={[{ type: "image", url: federatedSrc, alt: "Federated unhinted" }]}
+          images={[{ type: "image", url: externalSrc, alt: "External unhinted" }]}
+        />
+        <TranscriptImageGrid
+          align="start"
+          forceTransparentBackground
+          images={[{ type: "image", url: federatedSrc, alt: "Federated generated" }]}
         />
       </>,
     );
 
-    for (const alt of ["Federated generated", "Local generated", "Federated unhinted"]) {
+    for (const alt of ["External generated", "Local generated", "External unhinted", "Federated generated"]) {
       const img = view.getByAltText(alt) as HTMLImageElement;
       Object.defineProperty(img, "naturalWidth", { configurable: true, value: 256 });
       Object.defineProperty(img, "naturalHeight", { configurable: true, value: 256 });
@@ -623,21 +668,24 @@ describe("MBT and scaling regressions for transcript images", () => {
     }
 
     const buttons = view.getAllByRole("button");
-    // Federated tainted without async fallback keeps forceTransparentBackground hint.
+    // Unprobeable cross-origin image without async fallback keeps forceTransparentBackground hint.
     expect(buttons[0]).toHaveAttribute("data-has-alpha", "true");
-    // Local pending async probe keeps forceTransparentBackground hint without flashing off.
+    // Local and federated pending async probes keep forceTransparentBackground hint without flashing off.
     expect(buttons[1]).toHaveAttribute("data-has-alpha", "true");
-    // Unhinted tainted federated image stays safely false.
+    // Unhinted tainted external image stays safely false.
     expect(buttons[2]).not.toHaveAttribute("data-has-alpha");
+    expect(buttons[3]).toHaveAttribute("data-has-alpha", "true");
 
-    // Once the local async probe verifies opaque pixels, the checkerboard turns off.
-    resolveLocalProbe({ dataBase64: "AAAA", mimeType: "image/png" });
+    // Once the local and federated async probes verify opaque pixels, the checkerboard turns off.
+    pendingProbes.get(localSrc)?.({ dataBase64: "AAAA", mimeType: "image/png" });
+    pendingProbes.get(federatedSrc)?.({ dataBase64: "AAAA", mimeType: "image/png" });
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(buttons[1]).not.toHaveAttribute("data-has-alpha");
+    expect(buttons[3]).not.toHaveAttribute("data-has-alpha");
   });
 
   it("invalidates cached reading-anchor rowBlocks when .transcript-user-turn article children mutate", () => {

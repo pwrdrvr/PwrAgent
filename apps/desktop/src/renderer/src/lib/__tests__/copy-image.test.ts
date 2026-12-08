@@ -78,6 +78,64 @@ describe("copyImage", () => {
     expect(write.mock.calls[0][0][0].data["image/png"]).toBe(png);
   });
 
+  it("copies a federated PNG transcript image through readTranscriptImage without fetch", async () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const readTranscriptImage = vi.fn().mockResolvedValue({
+      dataBase64: btoa(String.fromCharCode(...pngBytes)),
+      mimeType: "image/png",
+    });
+    (window as Window & { pwragent?: unknown }).pwragent = { readTranscriptImage };
+    const fetchImage = vi.fn();
+    vi.stubGlobal("fetch", fetchImage);
+    const write = clipboard();
+    const federatedUrl = "pwragent-image://federation/owner_one/pwragent-image%3A%2F%2Ffile%2Fshot.png";
+
+    try {
+      await copyImage(federatedUrl);
+      expect(readTranscriptImage).toHaveBeenCalledWith(federatedUrl);
+      expect(fetchImage).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledTimes(1);
+      const copiedBlob = write.mock.calls[0][0][0].data["image/png"] as Blob;
+      expect(copiedBlob.type).toBe("image/png");
+      expect(new Uint8Array(await copiedBlob.arrayBuffer())).toEqual(pngBytes);
+    } finally {
+      delete (window as Window & { pwragent?: unknown }).pwragent;
+    }
+  });
+
+  it("rasterizes and copies a federated SVG transcript image through readTranscriptImage without fetch", async () => {
+    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"/>');
+    const png = new Blob(["rasterized federated svg"], { type: "image/png" });
+    const readTranscriptImage = vi.fn().mockResolvedValue({
+      dataBase64: btoa(String.fromCharCode(...svgBytes)),
+      mimeType: "image/svg+xml",
+    });
+    (window as Window & { pwragent?: unknown }).pwragent = { readTranscriptImage };
+    const fetchImage = vi.fn();
+    vi.stubGlobal("fetch", fetchImage);
+    const decode = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("Image", class {
+      naturalWidth = 80;
+      naturalHeight = 40;
+      src = "";
+      decode = decode;
+    });
+    vi.stubGlobal("URL", { createObjectURL: vi.fn().mockReturnValue("blob:fed-svg"), revokeObjectURL: vi.fn() });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => { callback(png); });
+    const write = clipboard();
+    const federatedSvgUrl = "pwragent-image://federation/owner_one/pwragent-image%3A%2F%2Ffile%2Fdiagram.svg";
+
+    try {
+      await copyImage(federatedSvgUrl);
+      expect(readTranscriptImage).toHaveBeenCalledWith(federatedSvgUrl);
+      expect(fetchImage).not.toHaveBeenCalled();
+      expect(write.mock.calls[0][0][0].data["image/png"]).toBe(png);
+    } finally {
+      delete (window as Window & { pwragent?: unknown }).pwragent;
+    }
+  });
+
   it("rejects failed loads and clipboard writes", async () => {
     const write = clipboard();
     const fetchImage = vi.fn().mockResolvedValue({ ok: false });

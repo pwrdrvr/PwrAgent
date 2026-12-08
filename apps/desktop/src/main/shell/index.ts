@@ -245,6 +245,7 @@ import {
 import { retryQuitAfterDispatch } from "./quit-retry";
 import { watchSystemShutdown } from "./system-shutdown";
 import {
+  createCachedFederatedImageResolver,
   installTranscriptImageProtocol,
   registerTranscriptImageProtocolScheme,
 } from "./transcript-image-protocol";
@@ -1719,7 +1720,15 @@ export function bootstrapApp(): void {
     registerApplicationIpcHandlers();
     registerAutomationIpcHandlers();
     registerAppMetadataIpcHandlers();
-    registerClipboardIpcHandlers();
+    const resolveFederatedTranscriptImage = createCachedFederatedImageResolver(
+      async ({ instanceId, url }) =>
+        await getDesktopFederationRuntime()
+          .remoteBackend({ scope: "remote", instanceId })
+          .readTranscriptImage({ url }),
+    );
+    registerClipboardIpcHandlers({
+      resolveFederatedImage: resolveFederatedTranscriptImage,
+    });
     registerAppUpdateIpcHandlers({
       requestQuit: async (performQuit, beforeQuit) =>
         await requestQuit({ performQuit, beforeQuit, source: "update-install" }),
@@ -1730,10 +1739,7 @@ export function bootstrapApp(): void {
     registerStarMapIpcHandlers();
     registerImageNormalizationIpcHandlers();
     installTranscriptImageProtocol({
-      resolveFederatedImage: async ({ instanceId, url }) =>
-        await getDesktopFederationRuntime()
-          .remoteBackend({ scope: "remote", instanceId })
-          .readTranscriptImage({ url }),
+      resolveFederatedImage: resolveFederatedTranscriptImage,
     });
     registerPreloadLogIpcHandlers();
     registerProfilesIpcHandlers({

@@ -1,7 +1,10 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ImgHTMLAttributes, SyntheticEvent } from "react";
 import { getDesktopApi } from "../../lib/desktop-api";
-import { loadImageBlob } from "../../lib/load-image-blob";
+import {
+  loadImageBlob,
+  supportsRendererTranscriptImageRead,
+} from "../../lib/load-image-blob";
 import {
   TRANSCRIPT_IMAGE_IO_ROOT_MARGIN,
   getCachedTranscriptImageMetadata,
@@ -117,7 +120,7 @@ export const TranscriptImage = memo(function TranscriptImage(props: TranscriptIm
   const subscribeAsyncAlphaProbe = useCallback(
     (naturalWidth: number, naturalHeight: number) => {
       if (
-        !src.startsWith("pwragent-image://file/")
+        !supportsRendererTranscriptImageRead(src)
         || !getDesktopApi()?.readTranscriptImage
       ) {
         return;
@@ -175,7 +178,7 @@ export const TranscriptImage = memo(function TranscriptImage(props: TranscriptIm
     const probe = probeImageElementAlpha(image, src);
     const canFallbackAsync =
       probe.status === "tainted"
-      && src.startsWith("pwragent-image://file/")
+      && supportsRendererTranscriptImageRead(src)
       && Boolean(getDesktopApi()?.readTranscriptImage);
     const metadata: TranscriptImageMetadata = {
       naturalWidth,
