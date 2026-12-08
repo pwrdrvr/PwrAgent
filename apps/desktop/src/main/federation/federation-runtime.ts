@@ -484,6 +484,7 @@ import { dispatchStarMapIntake } from "../app-server/star-map-intake";
 import { spawnTerminalPty } from "../terminal/integrated-terminal-service";
 import { registerWorktreeTerminalOwner } from "../terminal/worktree-terminals";
 import {
+  observeFederatedCompletedItemRendererImageParts,
   readTranscriptImageProtocolRequest,
   rewriteFederatedTranscriptImageUrlForRenderer,
   rewriteFederatedTranscriptImageUrlsForRenderer,
@@ -8331,6 +8332,7 @@ export class DesktopFederationRuntime {
       ...federatedFields,
       ...(rendererImageParts !== undefined ? { rendererImageParts } : {}),
     };
+    observeFederatedCompletedItemRendererImageParts(event);
     // Match retained demand directly; do not rebuild/sort the entire fleet's
     // aggregate selectors for every streamed item.
     if (!this.wantsRemoteEvent(sourceInstanceId, eventClass, event)) {

@@ -1,4 +1,7 @@
-import { mainBoundaryTripwire } from "@pwragent/shared/boundary-tripwire";
+import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireRegistry,
+} from "@pwragent/shared/boundary-tripwire";
 import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
 import {
   assertNever,
@@ -836,6 +839,102 @@ export function sanitizeFederatedNotificationImageContent(
       },
     },
   } as AgentEvent["notification"];
+}
+
+function classifyFederatedImagePartUrl(
+  url: string,
+): "protocol-url" | "embedded-image" | undefined {
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+    case "federated":
+    case "malformed-protocol":
+      return "protocol-url";
+    case "inline-data":
+    case "remote-http":
+      return "embedded-image";
+    case "file":
+    case "blob":
+    case "other":
+      return undefined;
+    default:
+      return assertNever(parsed, "classifyFederatedImagePartUrl");
+  }
+}
+
+/**
+ * Flags incoming federated `item/completed` events whose payload carries
+ * owner-materializable images (`imageView`, `imageGeneration`, `pwragent-image://`
+ * protocol references, or embedded renderable image parts) yet arrived with
+ * `rendererImageParts === undefined`.
+ *
+ * Explicit `rendererImageParts: []` (e.g. blocked local image views) and plain
+ * markdown text referencing unmaterialized local paths stay silent.
+ */
+export function observeFederatedCompletedItemRendererImageParts(
+  event: AgentEvent,
+  registry: BoundaryTripwireRegistry = mainBoundaryTripwire,
+): void {
+  if (
+    event.federationTarget?.scope !== "remote"
+    || event.notification.method !== "item/completed"
+    || event.rendererImageParts !== undefined
+  ) {
+    return;
+  }
+  const item = event.notification.params.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return;
+  }
+  const record = item as Record<string, unknown>;
+  if (typeof record.id !== "string") {
+    return;
+  }
+
+  let detailCode: "image-view" | "image-generation" | "protocol-url" | "embedded-image" | undefined;
+  if (event.backend === "codex" && record.type === "imageView") {
+    detailCode = "image-view";
+  } else if (event.backend === "codex" && record.type === "imageGeneration") {
+    detailCode = "image-generation";
+  } else {
+    const isMessage = record.type === "agentMessage"
+      && (typeof record.text === "string" || Array.isArray(record.content));
+    if (
+      isMessage
+      && typeof record.text === "string"
+      && record.text.toLowerCase().includes(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://`)
+    ) {
+      detailCode = "protocol-url";
+    }
+    if (!detailCode) {
+      const candidateParts = [
+        ...(isMessage ? readCompletedItemImageParts(record.content) : []),
+        ...codexToolResultImageParts(record, {
+          normalizeDynamicImageUrl: normalizeRenderableDynamicToolImageUrl,
+        }),
+        ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeRenderableDynamicToolImageUrl)),
+      ];
+      for (const part of candidateParts) {
+        const classified = classifyFederatedImagePartUrl(part.url);
+        if (classified === "protocol-url") {
+          detailCode = "protocol-url";
+          break;
+        }
+        if (classified === "embedded-image") {
+          detailCode = "embedded-image";
+        }
+      }
+    }
+  }
+
+  if (detailCode) {
+    registry.record({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "missing-renderer-image-parts",
+      detailCode,
+    });
+  }
 }
 
 const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES = 64;
