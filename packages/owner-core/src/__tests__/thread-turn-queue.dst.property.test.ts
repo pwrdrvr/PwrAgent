@@ -439,6 +439,8 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
               const key = buildThreadIdentityKey(backend, threadId);
               return externalActive.has(key) || activeBackendTurns.has(key);
             },
+            hasActiveTurn: ({ backend, threadId }) =>
+              activeBackendTurns.has(buildThreadIdentityKey(backend, threadId)),
             isDispatchHeld: () => dispatchHeld,
             isQuotaHeld: () => quotaHeld,
             prepareDispatch: (entry) => (refuseDispatchIds.has(entry.id) ? "refused-by-policy" : entry),
@@ -1071,6 +1073,9 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
       terminalEntered = resolve;
     });
 
+    let activeReviewDuringTerminalExclude: boolean | undefined;
+    let activeReviewDuringTerminalInclude: boolean | undefined;
+    const queueRef: { current?: ThreadTurnQueue } = {};
     const queue = new ThreadTurnQueue({
       startTurn: async (entry) => {
         startedIds.push(entry.id);
@@ -1081,6 +1086,14 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
           await startedGate;
         }
         if (event.type === "terminal" && event.entry.id === "e1") {
+          activeReviewDuringTerminalExclude = queueRef.current?.hasActiveReviewAutoFix(
+            { backend: BACKEND, threadId: "t1" },
+            { includePublishingTerminal: false },
+          );
+          activeReviewDuringTerminalInclude = queueRef.current?.hasActiveReviewAutoFix(
+            { backend: BACKEND, threadId: "t1" },
+            { includePublishingTerminal: true },
+          );
           terminalEnteredCount += 1;
           terminalEntered();
           await terminalGate;
@@ -1088,12 +1101,17 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
         eventOrder.push(`${event.type}:${event.entry.id}`);
       },
     });
+    queueRef.current = queue;
     try {
       const submit1 = queue.submit({
         id: "e1",
         backend: BACKEND,
         threadId: "t1",
         origin: "manual",
+        messageOrigin: {
+          kind: "pwragent",
+          reviewAutoFix: { reviewId: "rev-1", findingCount: 1 },
+        },
         input: textInput("first"),
       });
       await Promise.resolve();
@@ -1113,6 +1131,9 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
       releaseStarted();
       await idleRelease;
       await terminalEnteredPromise;
+
+      expect(activeReviewDuringTerminalExclude).toBe(false);
+      expect(activeReviewDuringTerminalInclude).toBe(true);
 
       // Authoritative turn/failed arrives while buffered idle release is settling e1.
       await queue.releaseThread({
@@ -1138,10 +1159,10 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
     }
   });
 
-  it("releases pre-admitted slot across non-turn active blockers, consumes pre-admitted slot on direct submit failure, and re-checks cap after review preflight", async () => {
-    const externalActive = new Set<string>();
-    let activeTurnThread: string | undefined;
-    let failNextStart = false;
+  it("releases pre-admitted slot on non-turn blockers, retains it for external active turns, and consumes it on direct submit failure", async () => {
+    const externalBlockers = new Set<string>();
+    const activeTurnThreads = new Set<string>();
+    let failNextStartAfterMacrotask = false;
     const queueRef: { current?: ThreadTurnQueue } = {};
     const providerConcurrency = new ProviderConcurrencyScheduler({
       initialPolicies: {
@@ -1157,27 +1178,35 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
     const queue = new ThreadTurnQueue({
       providerConcurrency,
       isThreadActive: ({ backend, threadId }) =>
-        externalActive.has(buildThreadIdentityKey(backend, threadId))
-        || activeTurnThread === threadId,
+        externalBlockers.has(buildThreadIdentityKey(backend, threadId))
+        || activeTurnThreads.has(buildThreadIdentityKey(backend, threadId)),
+      hasActiveTurn: ({ backend, threadId }) =>
+        activeTurnThreads.has(buildThreadIdentityKey(backend, threadId)),
       startTurn: async (entry) => {
-        if (failNextStart) {
-          failNextStart = false;
+        if (failNextStartAfterMacrotask) {
+          failNextStartAfterMacrotask = false;
+          // Yield a macrotask so drainAdmittedSlot's scheduled startNext runs while
+          // this direct submit is still in `admissions` (exposing any missing
+          // preAdmittedSlots consumption in tryAcquireConcurrencySlot).
+          await new Promise<void>((resolve) => setImmediate(resolve));
           throw new Error("provider-failed");
         }
-        activeTurnThread = entry.threadId;
+        activeTurnThreads.add(buildThreadIdentityKey(entry.backend, entry.threadId));
         return { backend: entry.backend, threadId: entry.threadId, turnId: `turn-${entry.id}` };
       },
     });
     queueRef.current = queue;
     try {
-      // Fill cap=1 on thread-b and queue thread-a into providerConcurrency wait queue.
+      const threadAKey = buildThreadIdentityKey(BACKEND, "thread-a");
+      const threadBKey = buildThreadIdentityKey(BACKEND, "thread-b");
+
+      // 1. Non-turn active blocker (e.g. checkout restore / workspace move) blocks thread-a.
       await queue.submit({ id: "b1", backend: BACKEND, threadId: "thread-b", origin: "manual", input: textInput("b1") });
       await queue.submit({ id: "a1", backend: BACKEND, threadId: "thread-a", origin: "manual", input: textInput("a1") });
       expect(providerConcurrency.statusForProvider(BACKEND).queuedCount).toBe(1);
 
-      // Non-turn active blocker (e.g. checkout restore / workspace move) blocks thread-a.
-      externalActive.add(buildThreadIdentityKey(BACKEND, "thread-a"));
-      activeTurnThread = undefined;
+      externalBlockers.add(threadAKey);
+      activeTurnThreads.delete(threadBKey);
       await queue.releaseThread({
         backend: BACKEND,
         threadId: "thread-b",
@@ -1189,15 +1218,32 @@ describe("ThreadTurnQueue + ProviderConcurrencyScheduler DST", () => {
       // Pre-admitted slot on thread-a must have been released instead of leaking.
       expect(providerConcurrency.statusForProvider(BACKEND).inFlightCount).toBe(0);
 
-      // Cancel a1 and submit a2 directly while pre-admitted slot is pending before setImmediate.
-      externalActive.delete(buildThreadIdentityKey(BACKEND, "thread-a"));
-      queue.cancelEntry("a1", "cancelled");
-      providerConcurrency.markInFlight(BACKEND, buildThreadIdentityKey(BACKEND, "thread-a"));
+      // 2. External active turn starts on thread-a before drainAdmittedSlot's setImmediate runs:
+      //    releasePreAdmittedSlot must NOT evict the live external turn's slot!
+      externalBlockers.delete(threadAKey);
+      providerConcurrency.markInFlight(BACKEND, threadAKey);
       queue.drainAdmittedSlot({ backend: BACKEND, threadId: "thread-a" });
-      failNextStart = true;
+      activeTurnThreads.add(threadAKey);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(providerConcurrency.isThreadInFlight(BACKEND, threadAKey)).toBe(true);
+      expect(providerConcurrency.statusForProvider(BACKEND).inFlightCount).toBe(1);
+      // Clean up external turn as turnState.onTurnUnregistered would.
+      activeTurnThreads.delete(threadAKey);
+      providerConcurrency.releaseSlot(BACKEND, threadAKey, "completed");
+      expect(providerConcurrency.statusForProvider(BACKEND).inFlightCount).toBe(0);
+
+      // 3. Cancel a1 and submit a2 directly while pre-admitted slot is pending before setImmediate.
+      //    startTurn yields a macrotask before failing so drainAdmittedSlot's drain runs while
+      //    a2 is still in admissions; without tryAcquireConcurrencySlot consuming preAdmittedSlots,
+      //    a2 would leave the slot permanently leaked.
+      queue.cancelEntry("a1", "cancelled");
+      providerConcurrency.markInFlight(BACKEND, threadAKey);
+      queue.drainAdmittedSlot({ backend: BACKEND, threadId: "thread-a" });
+      failNextStartAfterMacrotask = true;
       await expect(
         queue.submit({ id: "a2", backend: BACKEND, threadId: "thread-a", origin: "manual", input: textInput("a2") }),
       ).rejects.toThrow("provider-failed");
+      expect(providerConcurrency.statusForProvider(BACKEND).inFlightCount).toBe(0);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(providerConcurrency.statusForProvider(BACKEND).inFlightCount).toBe(0);
     } finally {

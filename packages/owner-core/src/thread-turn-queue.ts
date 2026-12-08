@@ -244,6 +244,18 @@ export type ThreadTurnQueueOptions = {
     threadId: ThreadIdentifier;
   }) => boolean;
   /**
+   * Whether the backend currently has a registered active turn owning a
+   * provider concurrency slot on this thread (distinct from non-turn
+   * `isThreadActive` blockers such as checkout restores, workspace moves,
+   * or shutdown). When provided, `releasePreAdmittedSlot` preserves slots
+   * owned by externally registered active turns while releasing slots
+   * blocked only by non-turn activity.
+   */
+  hasActiveTurn?: (params: {
+    backend: AppServerBackendKind;
+    threadId: ThreadIdentifier;
+  }) => boolean;
+  /**
    * Whether a gate outside the queue keeps this entry from starting or
    * steering now (the quiet-restart gate). A held entry keeps its place and
    * starts on a later drain; `drainAll` follows the gate opening.
@@ -1090,7 +1102,7 @@ export class ThreadTurnQueue {
     // Stack settlement can act on the outcome during terminal publication.
     // The queue still owns the turn through its lifecycle callbacks.
     return (admission?.phase !== "idle" && admission?.kind === "review-auto-fix"
-      && (includePublishingTerminal || admission.phase === "starting" || !admission.terminal))
+      && (includePublishingTerminal || admission.phase === "starting" || (!admission.terminal && !admission.idleRelease)))
       || (running?.entry.messageOrigin?.reviewAutoFix !== undefined
         && (ignoringTurnId === undefined || running.turnId !== ignoringTurnId)
         && (includePublishingTerminal || !running.publishingTerminal));
@@ -1662,7 +1674,11 @@ export class ThreadTurnQueue {
     key: string,
     info: { backend: AppServerBackendKind; threadId: ThreadIdentifier },
   ): void {
-    if (this.runningEntries.has(key) || this.admissions.has(key)) {
+    if (
+      this.runningEntries.has(key)
+      || this.admissions.has(key)
+      || (this.options.hasActiveTurn?.(info) ?? false)
+    ) {
       return;
     }
     this.options.providerConcurrency?.releaseSlot(info.backend, key, "cancelled");
