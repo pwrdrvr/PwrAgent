@@ -21,7 +21,7 @@ import type {
 import type { DesktopHelperModelSettings, HelperModelId } from "@pwragent/shared/helper-models";
 import type { JsonRpcTransport } from "@pwrdrvr/agent-transport";
 import { pullRequestReviewPrompt, pullRequestReviewUrl } from "../../shared/__tests__/fixtures/pull-request-review";
-import gitBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 import navigationListingBudgets from "./fixtures/navigation-listing-budgets.json";
 import contentFilterCapture from "./fixtures/codex-content-filter-block.json";
 import { nativeCodexMcpApprovalFixture } from "./fixtures/native-codex-mcp-approval";
@@ -4183,11 +4183,12 @@ describe("CodexAppServerClient", () => {
   });
 
   it("validates each directory once per listing even across mapper batches", async () => {
+    const directoryEnrichmentBudget = readProcessFanoutBudget("directory-enrichment-100x");
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const threadDirectoryEnricher = vi.fn(async () => ({ linkedDirectories: [] }));
     const client = new CodexAppServerClient({ command: "codex", threadDirectoryEnricher });
     const threads: AppServerThreadSummary[] = Array.from(
-      { length: gitBudgets.directoryEnrichment.threadsPerListing },
+      { length: 100 },
       (_, index) => ({
         id: `thread-${index}`,
         title: `Thread ${index}`,
@@ -4201,12 +4202,12 @@ describe("CodexAppServerClient", () => {
       expect((await client.enrichThreadDirectories(threads)).map((thread) => thread.id))
         .toEqual(threads.map((thread) => thread.id));
       expect(threadDirectoryEnricher).toHaveBeenCalledTimes(
-        gitBudgets.directoryEnrichment.uniqueDirectories,
+        directoryEnrichmentBudget.listingEnricherCalls,
       );
       await client.enrichThreadDirectories(threads);
       // A new listing must validate directories again to detect external changes.
       expect(threadDirectoryEnricher).toHaveBeenCalledTimes(
-        2 * gitBudgets.directoryEnrichment.uniqueDirectories,
+        2 * directoryEnrichmentBudget.listingEnricherCalls,
       );
     } finally {
       await client.close();

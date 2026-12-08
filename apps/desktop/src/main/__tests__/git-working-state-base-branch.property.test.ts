@@ -10,7 +10,9 @@ import {
   openPrBaseHints,
   type OpenPrBaseHint,
 } from "../../shared/pull-request-publication";
-import gitSubprocessBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
+
+const WORKING_STATE_MAX_GIT_COMMANDS = readProcessFanoutBudget("working-state-probe-100x").coldGitSpawns;
 
 type FakeRef = {
   ref: string;
@@ -140,7 +142,7 @@ describe("multi-remote base branch resolution", () => {
     });
     expect(state).not.toHaveProperty("upstreamBranch");
     expect(mergeBaseTargets).toEqual(["refs/remotes/upstream/main"]);
-    expect(calls.length).toBeLessThanOrEqual(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+    expect(calls.length).toBeLessThanOrEqual(WORKING_STATE_MAX_GIT_COMMANDS);
   });
 
   // Stale local main sitting at the branch point (behind=0) must not beat fresh origin/main (behind=12)
@@ -284,7 +286,7 @@ describe("multi-remote base branch resolution", () => {
       baseBehindCommitCount: 0,
       baseAheadCommitCount: 2,
     });
-    expect(feature.calls.length).toBeLessThanOrEqual(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+    expect(feature.calls.length).toBeLessThanOrEqual(WORKING_STATE_MAX_GIT_COMMANDS);
 
     const onDefault = await probeFakeCheckout({
       currentBranch: "next",
@@ -327,7 +329,7 @@ describe("multi-remote base branch resolution", () => {
       isBehindBase: true,
     });
     expect(tiedFork.state).not.toHaveProperty("upstreamBranch");
-    expect(tiedFork.calls.length).toBeLessThanOrEqual(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+    expect(tiedFork.calls.length).toBeLessThanOrEqual(WORKING_STATE_MAX_GIT_COMMANDS);
 
     const stacked = await probeFakeCheckout({
       currentBranch: "ci/memory-budget-gate",
@@ -568,7 +570,7 @@ describe("multi-remote base branch resolution", () => {
             isBehindBase: input.otherBehind > 0,
           });
           expect(mergeBaseTargets).toEqual([`refs/remotes/${input.otherRemote}/${input.branch}`]);
-          expect(calls.length).toBeLessThanOrEqual(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+          expect(calls.length).toBeLessThanOrEqual(WORKING_STATE_MAX_GIT_COMMANDS);
         },
       ),
       { numRuns: 50 },
@@ -664,7 +666,7 @@ describe("GitWorkingStateService base-hint cache and scaling model", () => {
         // never re-spawn Git while the cache entry is warm.
         expect(deltaCalls).toBe(0);
       } else {
-        expect(deltaCalls).toBeLessThanOrEqual(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+        expect(deltaCalls).toBeLessThanOrEqual(WORKING_STATE_MAX_GIT_COMMANDS);
         warmTargets.add(target);
       }
     }
@@ -742,13 +744,13 @@ describe("GitWorkingStateService base-hint cache and scaling model", () => {
       baseBehindCommitCount: 0,
       baseAheadCommitCount: 1,
     });
-    expect(calls.length).toBe(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+    expect(calls.length).toBe(WORKING_STATE_MAX_GIT_COMMANDS);
     expect(mergeBaseTargets).toEqual(["refs/remotes/upstream/main"]);
 
     // Repeated warm reads (10 * scale) trigger 0 additional Git processes.
     for (let repeat = 0; repeat < 10 * scale; repeat += 1) {
       await service.readWorkingState("/repo/wt", { openPrBaseHints });
     }
-    expect(calls.length).toBe(gitSubprocessBudgets.workingStateProbe.maxGitCommands);
+    expect(calls.length).toBe(WORKING_STATE_MAX_GIT_COMMANDS);
   });
 });

@@ -26,6 +26,24 @@ type BudgetEntry = {
 
 type BudgetFile = Record<string, BudgetEntry>;
 
+export function readProcessFanoutBudget(
+  scenario: string,
+  budgetFile?: string,
+): ProcessFanoutCounts {
+  const budgetPath = budgetFile
+    ? path.join(import.meta.dirname, budgetFile)
+    : BUDGETS_PATH;
+  const { budgets } = readBudgets(budgetPath);
+  const entry = budgets[scenario];
+  if (!entry) {
+    throw new Error(
+      `No process/fanout budget recorded for "${scenario}".\n`
+        + "Record it with UPDATE_PROCESS_FANOUT_BUDGETS=1 and commit the result.",
+    );
+  }
+  return entry.counts;
+}
+
 export function expectProcessFanoutBudget(params: {
   scenario: string;
   note: string;
