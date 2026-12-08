@@ -176,6 +176,9 @@ export type ClaudeBackendOptions = {
   liveUsageIntervalMs?: number;
   /** Overrides CLAUDE_INTERRUPT_GRACE_MS. */
   interruptGraceMs?: number;
+  /** Optional timer hooks for deterministic simulation tests. */
+  setTimeout?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
   /** Overrides CLAUDE_REWIND_PREVIEW_TIMEOUT_MS. */
   rewindPreviewTimeoutMs?: number;
   /** Workspace, branch, and pull request for a review card. Never fails a review. */
@@ -1287,7 +1290,7 @@ export class ClaudeBackend {
     await this.requireInstallation();
     // A running turn's entries are unfinished, and would stay so in the fork.
     const live = this.sessions.get(params.sourceThreadId);
-    if (live?.turn || (!live && this.starting.has(params.sourceThreadId))) {
+    if (live?.turn || this.continuing.has(params.sourceThreadId) || (!live && this.starting.has(params.sourceThreadId))) {
       throw new Error("Wait for the active Claude turn to finish before forking.");
     }
     const source = await this.store.read(params.sourceThreadId);
@@ -1619,7 +1622,7 @@ export class ClaudeBackend {
       throw new Error("Claude is rewinding this thread. Try again when it finishes.");
     }
     const live = this.sessions.get(threadId);
-    if (live?.turn || (!live && this.starting.has(threadId))) {
+    if (live?.turn || this.continuing.has(threadId) || (!live && this.starting.has(threadId))) {
       throw new Error("Wait for the active Claude turn to finish before moving this thread.");
     }
     if (live && this.hasRunningTasks(live)) {
@@ -2035,7 +2038,7 @@ export class ClaudeBackend {
     // Claude runs prompts in order, so a dropped prompt's result comes before
     // this turn's own and lands in it. None is left to open no turn after it.
     live.heldSelfStarts = 0;
-    if (live.followUpTimer) clearTimeout(live.followUpTimer);
+    if (live.followUpTimer) this.clearTimer(live.followUpTimer);
     live.followUpTimer = undefined;
     // A steer for this turn must follow its prompt into the input stream.
     const prompted = claudeDeferred();
@@ -2677,7 +2680,7 @@ export class ClaudeBackend {
     live.input.close();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), this.options.exitNoticeDrainMs ?? 2_000);
+      timer = this.scheduleTimer(() => resolve(undefined), this.options.exitNoticeDrainMs ?? 2_000);
     });
     try {
       for (;;) {
@@ -2692,7 +2695,7 @@ export class ClaudeBackend {
     } catch (error) {
       claudeBackendLog.warn("Could not drain Claude exit diagnostics", { threadId: live.session.thread.id, error });
     } finally {
-      clearTimeout(timer);
+      if (timer) this.clearTimer(timer);
     }
   }
 
@@ -2767,7 +2770,7 @@ export class ClaudeBackend {
     const turn = claudeTurn(live.session.thread.id, ++this.authSequence, live.session, true);
     live.turn = turn;
     live.lastTurnId = turn.turnId;
-    if (live.followUpTimer) clearTimeout(live.followUpTimer);
+    if (live.followUpTimer) this.clearTimer(live.followUpTimer);
     live.followUpTimer = undefined;
     this.options.onFollowUpTurnStarted?.({ threadId: live.session.thread.id, turnId: turn.turnId });
     await this.emit({ method: "turn/started", params: {
@@ -2815,13 +2818,13 @@ export class ClaudeBackend {
 
   /** Bound the wait for a follow-up Claude may not run. */
   private armFollowUpGrace(live: LiveSession): void {
-    if (live.followUpTimer) clearTimeout(live.followUpTimer);
+    if (live.followUpTimer) this.clearTimer(live.followUpTimer);
     live.followUpTimer = undefined;
     if (live.turn || this.hasRunningTasks(live)) return;
     if (live.lastNotificationSeq < live.lastResultSeq) return;
     if (live.sessionState !== undefined && live.sessionState !== "idle") return;
     const armedAt = live.messageSeq;
-    live.followUpTimer = setTimeout(() => {
+    live.followUpTimer = this.scheduleTimer(() => {
       live.followUpTimer = undefined;
       // Any message since arming answers for itself.
       if (live.messageSeq !== armedAt) return;
@@ -2863,7 +2866,7 @@ export class ClaudeBackend {
     // The stream can no longer report init. Terminal accounting awaits the
     // account read captured at turn start, so release it before emitting.
     live.accountChecked.resolve();
-    if (live.followUpTimer) clearTimeout(live.followUpTimer);
+    if (live.followUpTimer) this.clearTimer(live.followUpTimer);
     if (live.wakeExpiryTimer) clearTimeout(live.wakeExpiryTimer);
     // A turn still opening in a live session is failed by its own start.
     const turn = live.turn?.started ? live.turn : undefined;
@@ -4510,7 +4513,7 @@ export class ClaudeBackend {
   private assertRewindable(threadId: string): void {
     if (this.rewinding.has(threadId)) throw new Error("Claude is already rewinding this thread.");
     const live = this.sessions.get(threadId);
-    if (live?.turn || (!live && this.starting.has(threadId))) {
+    if (live?.turn || this.continuing.has(threadId) || (!live && this.starting.has(threadId))) {
       throw new Error("Wait for the active Claude turn to finish before rewinding.");
     }
     if (live && this.hasRunningTasks(live)) throw new Error("Stop Claude's background tasks before rewinding.");
@@ -4562,7 +4565,7 @@ export class ClaudeBackend {
    * live conversation is never dropped.
    */
   async continueInNewSession(threadId: string): Promise<{ threadId: string }> {
-    const busy = () => this.sessions.has(threadId) || this.starting.has(threadId)
+    const busy = () => this.sessions.has(threadId) || this.starting.has(threadId) || this.continuing.has(threadId)
       || this.rewinding.has(threadId) || this.rewindQueries.has(threadId);
     if (busy()) throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
     const session = await this.store.read(threadId);
@@ -4645,7 +4648,7 @@ export class ClaudeBackend {
     try {
       // A turn that started before this query claimed the thread has its own
       // process on the session.
-      if (this.sessions.has(threadId) || this.starting.has(threadId)) {
+      if (this.sessions.has(threadId) || this.starting.has(threadId) || this.continuing.has(threadId)) {
         throw new Error("Wait for the active Claude turn to finish before rewinding.");
       }
       return await this.runRewindQuery(session, run);
@@ -4733,11 +4736,11 @@ export class ClaudeBackend {
     const answered = await Promise.race([
       turn.ended.promise.then(() => true),
       new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), this.options.interruptGraceMs ?? CLAUDE_INTERRUPT_GRACE_MS);
+        timer = this.scheduleTimer(() => resolve(false), this.options.interruptGraceMs ?? CLAUDE_INTERRUPT_GRACE_MS);
         timer.unref?.();
       }),
     ]);
-    if (timer) clearTimeout(timer);
+    if (timer) this.clearTimer(timer);
     if (!answered && live.turn === turn) {
       turn.abandoned = true;
       live.wake.wake();
@@ -4824,6 +4827,14 @@ export class ClaudeBackend {
       writes = live.inputWrites;
       await writes;
     } while (writes !== live.inputWrites);
+  }
+
+  private scheduleTimer(callback: () => void, ms: number): ReturnType<typeof setTimeout> {
+    return (this.options.setTimeout ?? setTimeout)(callback, ms);
+  }
+
+  private clearTimer(timer: ReturnType<typeof setTimeout>): void {
+    (this.options.clearTimeout ?? clearTimeout)(timer);
   }
 
   close(): Promise<void> {

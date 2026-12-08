@@ -529,12 +529,17 @@ describe("AcpAgentClient DST", () => {
       transport.disconnected = true;
     };
 
+    const postDisposeSessionUpdates: string[] = [];
+    let disposed = false;
     const client = new AcpAgentClient({
       backendId: "acp:antigravity",
       store,
       transport,
       now: () => clock,
       supportsTurnSteering: true,
+      onSessionUpdate: (event) => {
+        if (disposed) postDisposeSessionUpdates.push(String(event.update.kind));
+      },
     });
     await client.initialize();
     const session = await client.startSession({
@@ -556,6 +561,8 @@ describe("AcpAgentClient DST", () => {
     );
     await new Promise<void>((r) => setImmediate(r));
 
+    const requestCountBeforeDispose = transport.requestLog.length;
+    disposed = true;
     await client.dispose();
     const raced = await Promise.race([
       steerOutcome,
@@ -565,6 +572,11 @@ describe("AcpAgentClient DST", () => {
     if (raced.status === "rejected") {
       expect(String(raced.error)).toMatch(/disposed/i);
     }
+    const postDisposeMethods = transport.requestLog
+      .slice(requestCountBeforeDispose)
+      .map((entry) => entry.method);
+    expect(postDisposeMethods).not.toContain("session/cancel");
+    expect(postDisposeSessionUpdates).toEqual([]);
   });
 
   it("re-anchors idle tracking on backward wall-clock jumps so idle sessions still close after idleMs", async () => {
@@ -727,5 +739,90 @@ describe("AcpAgentClient DST", () => {
       }),
     ).toThrow(/disposed/i);
     expect(client.hasOpenSessions()).toBe(false);
+  });
+
+  it("skips confirmAntigravityMode() and keeps hasOpenSessions() false when session/load resolves after dispose()", async () => {
+    const store = new MemoryAcpSessionStore();
+    const loadGate = deferred<unknown>();
+    const transport = new ScheduledAcpTransport({
+      onRequest: (method) => {
+        if (method === "session/load") return loadGate.promise;
+        if (transport.disconnected) {
+          return Promise.reject(new Error(`ACP transport disconnected during ${method}`));
+        }
+        return undefined;
+      },
+    });
+    transport.close = async () => {
+      transport.disconnected = true;
+    };
+    let liveMcp = 0;
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      store,
+      transport,
+      mcpServers: () => {
+        liveMcp += 1;
+        return {
+          servers: [],
+          releaseSessionRegistration: () => {
+            liveMcp -= 1;
+          },
+        };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: "/tmp/dst-acp",
+      executionMode: "default",
+      title: "Mode Confirm After Dispose",
+    });
+    const stored = store.getSession("acp:antigravity", session.sessionId);
+    expect(stored).toBeDefined();
+    store.upsertSession({
+      ...stored!,
+      acpRuntime: {
+        currentModeId: "plan",
+        configValues: { mode: "plan" },
+        updatedAt: 1_700_000_000_000,
+      },
+    });
+    await client.closeIdleSessions({ idleMs: 0 });
+
+    const refreshPromise = client.refreshSession(store.getSession("acp:antigravity", session.sessionId)!);
+    await new Promise<void>((r) => setImmediate(r));
+
+    const requestsBeforeDispose = transport.requestLog.length;
+    await client.dispose();
+
+    // Load resolves with "default" (mismatching saved "plan") AFTER dispose().
+    loadGate.resolve({
+      configOptions: [
+        {
+          id: "mode",
+          category: "mode",
+          name: "Mode",
+          currentValue: "default",
+          options: [
+            { value: "default", name: "Default" },
+            { value: "plan", name: "Plan" },
+          ],
+        },
+      ],
+      modes: {
+        currentModeId: "default",
+        availableModes: [{ id: "default", name: "Default" }, { id: "plan", name: "Plan" }],
+      },
+    });
+    await refreshPromise.catch(() => undefined);
+
+    const postDisposeMethods = transport.requestLog
+      .slice(requestsBeforeDispose)
+      .map((entry) => entry.method);
+    expect(postDisposeMethods).not.toContain("session/set_config_option");
+    expect(postDisposeMethods).not.toContain("session/set_mode");
+    expect(postDisposeMethods).not.toContain("session/close");
+    expect(client.hasOpenSessions()).toBe(false);
+    expect(liveMcp).toBe(0);
   });
 });

@@ -1679,7 +1679,12 @@ export class AcpAgentClient {
         { sessionId: protocolSessionId },
         ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS,
       );
-      this.sessionMcpServers.get(sessionId)?.release?.();
+      const servers = this.sessionMcpServers.get(sessionId);
+      if (servers?.release) {
+        const release = servers.release;
+        servers.release = undefined;
+        release();
+      }
       this.sessionLastActivityAt.delete(sessionId);
       return true;
     } catch (error) {
@@ -2323,10 +2328,10 @@ export class AcpAgentClient {
       },
       reject: (error) => {
         // The original ordinary prompt kept ownership.
-        if (!activeTurn.isCompactCommand && compactUsage?.pending) {
+        if (!this.disposed && !activeTurn.isCompactCommand && compactUsage?.pending) {
           void this.notifySessionUpdate(compactUsage.pending);
         }
-        if (!nextPromptSettled && !this.disconnected) {
+        if (!nextPromptSettled && !this.disposed && !this.disconnected) {
           void this.cancelSessionOperation(params.sessionId).catch(() => undefined);
         }
         handoff.reject(error);
@@ -5893,6 +5898,9 @@ export class AcpAgentClient {
         return undefined;
       }
       requestMs = performance.now() - requestStartedAt;
+      if (this.disposed) {
+        return undefined;
+      }
       if (mode) {
         try {
           result = await this.confirmAntigravityMode(
@@ -6030,6 +6038,7 @@ export class AcpAgentClient {
     protocolSessionId: string,
     cwd: string,
   ): Promise<void> {
+    if (this.disposed) return;
     const pending = this.idleClosedSessions.get(sessionId);
     try {
       if (!this.supportsSessionClose()) throw new Error("Agent does not advertise session/close");
@@ -6037,12 +6046,14 @@ export class AcpAgentClient {
       this.loadedSessionCwds.delete(protocolSessionId);
       if (pending) pending.workerOpen = false;
     } catch (error) {
-      // Retain both facts: archive and idle cleanup still own a live worker,
-      // and the next request must confirm its mode before using it.
-      this.loadedSessionCwds.set(protocolSessionId, cwd);
-      if (pending) pending.workerOpen = true;
-      else this.idleClosedSessions.set(sessionId, { closed: Promise.resolve(), workerOpen: true });
-      this.touchSession(sessionId);
+      if (!this.disposed) {
+        // Retain both facts: archive and idle cleanup still own a live worker,
+        // and the next request must confirm its mode before using it.
+        this.loadedSessionCwds.set(protocolSessionId, cwd);
+        if (pending) pending.workerOpen = true;
+        else this.idleClosedSessions.set(sessionId, { closed: Promise.resolve(), workerOpen: true });
+        this.touchSession(sessionId);
+      }
       acpClientLog.warn("could not close ACP worker after unconfirmed Antigravity mode", {
         sessionId,
         error: error instanceof Error ? error.message : String(error),

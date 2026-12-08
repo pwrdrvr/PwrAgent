@@ -373,6 +373,27 @@ describe("ClaudeBackend DST", () => {
           const releaseCounts: number[] = [];
           let interruptingTurnId: string | undefined;
           const invariantErrors: string[] = [];
+          let nextTimerId = 1;
+          const activeTimers = new Map<number, { cancelled: boolean }>();
+          const scheduledSetTimeout = (callback: () => void, ms: number): ReturnType<typeof setTimeout> => {
+            const id = nextTimerId++;
+            const entry = { cancelled: false };
+            activeTimers.set(id, entry);
+            void scheduler.schedule(Promise.resolve(), `timer:${id}:${ms}ms`).then(() => {
+              if (entry.cancelled) return;
+              activeTimers.delete(id);
+              callback();
+            });
+            return id as unknown as ReturnType<typeof setTimeout>;
+          };
+          const scheduledClearTimeout = (timer: ReturnType<typeof setTimeout>): void => {
+            const id = timer as unknown as number;
+            const entry = activeTimers.get(id);
+            if (entry) {
+              entry.cancelled = true;
+              activeTimers.delete(id);
+            }
+          };
 
           const backend = new ClaudeBackend({
             store: store as unknown as ClaudeSessionStore,
@@ -402,6 +423,9 @@ describe("ClaudeBackend DST", () => {
             cancelRequest: async () => {},
             interruptGraceMs: 25,
             taskFollowUpGraceMs: 25,
+            liveUsageIntervalMs: 60_000_000,
+            setTimeout: scheduledSetTimeout,
+            clearTimeout: scheduledClearTimeout,
             query: ((args: Parameters<typeof query>[0]) => {
               const id = ++querySeq;
               const sdkSessionId = `sdk-session-${id}`;
@@ -709,8 +733,24 @@ describe("ClaudeBackend DST", () => {
       await setModelEntered.promise;
 
       // Turn 2 must claim active operation so a concurrent Turn 3 rejects immediately with ClaudeTurnActiveError
-      // instead of racing reconfigure() on the same live SDK query.
+      // instead of racing reconfigure() on the same live SDK query, and sibling lifecycle guards also refuse.
       expect(backend.hasActiveOperation(THREAD_ID)).toBe(true);
+      expect(() => backend.assertWorkspaceMovable(THREAD_ID)).toThrow(/active Claude turn/i);
+      await expect(
+        backend.forkThread({
+          sourceThreadId: THREAD_ID,
+          cwd: "/tmp/dst-claude-fork",
+          executionMode: "default",
+        }),
+      ).rejects.toThrow(/active Claude turn/i);
+      await expect(
+        backend.rewindThread({
+          threadId: THREAD_ID,
+          target: { messageId: "msg-1" },
+          mode: "conversation",
+        }),
+      ).rejects.toThrow(/active Claude turn/i);
+      await expect(backend.continueInNewSession(THREAD_ID)).rejects.toBeInstanceOf(ClaudeTurnActiveError);
       await expect(
         backend.startTurn({
           threadId: THREAD_ID,
@@ -846,9 +886,12 @@ describe("ClaudeBackend DST", () => {
   it("does not let a rejected peer startTurn steal and prematurely fire carriedReleases during a session relaunch", async () => {
     const store = new MemoryClaudeSessionStore();
     store.seedThread(THREAD_ID);
+    const relaunchEmitGate = deferred<void>();
+    const relaunchEmitEntered = deferred<void>();
     const relaunchReadGate = deferred<void>();
     const turn1Done = deferred<void>();
     const relaunchReadEntered = deferred<void>();
+    let suspendRelaunchEmit = false;
     let suspendStartSessionRead = false;
     let release1Calls = 0;
     let release2Calls = 0;
@@ -868,6 +911,15 @@ describe("ClaudeBackend DST", () => {
       emit: async (event) => {
         if (event.notification.method === "turn/completed") {
           turn1Done.resolve();
+        }
+        if (
+          suspendRelaunchEmit
+          && event.notification.method === "thread/backgroundTasks/updated"
+          && (event.notification.params as { tasks?: unknown[] }).tasks?.length === 0
+        ) {
+          suspendRelaunchEmit = false;
+          relaunchEmitEntered.resolve();
+          await relaunchEmitGate.promise;
         }
       },
       request: async () => ({ behavior: "allow" }),
@@ -925,6 +977,7 @@ describe("ClaudeBackend DST", () => {
       expect(release1Calls).toBe(0);
 
       // Turn 2 changes strictMcpConfig -> triggers relaunch (moves release1 into carriedReleases, closes old live, starts new session).
+      suspendRelaunchEmit = true;
       suspendStartSessionRead = true;
       const turn2Promise = backend.startTurn({
         threadId: THREAD_ID,
@@ -934,9 +987,31 @@ describe("ClaudeBackend DST", () => {
           release2Calls += 1;
         },
       });
+      await relaunchEmitEntered.promise;
+
+      // While Turn 2 is suspended inside closeSession() AFTER `sessions.delete(threadId)` and BEFORE
+      // `startSession()` claims `starting` (ONLY `continuing` is set), sibling lifecycle operations must all reject.
+      expect(backend.hasLiveSession(THREAD_ID)).toBe(false);
+      expect(() => backend.assertWorkspaceMovable(THREAD_ID)).toThrow(/active Claude turn/i);
+      await expect(backend.continueInNewSession(THREAD_ID)).rejects.toBeInstanceOf(ClaudeTurnActiveError);
+      await expect(
+        backend.forkThread({
+          sourceThreadId: THREAD_ID,
+          cwd: "/tmp/dst-claude-fork",
+          executionMode: "default",
+        }),
+      ).rejects.toThrow(/active Claude turn/i);
+      await expect(
+        backend.rewindThread({
+          threadId: THREAD_ID,
+          target: { messageId: "msg-1" },
+          mode: "conversation",
+        }),
+      ).rejects.toThrow(/active Claude turn/i);
+
+      relaunchEmitGate.resolve();
       await relaunchReadEntered.promise;
 
-      // While Turn 2 is suspended in startSession() before `this.sessions.set(...)`,
       // Turn 3 arrives and rejects with ClaudeTurnActiveError.
       await expect(
         backend.startTurn({
@@ -957,6 +1032,7 @@ describe("ClaudeBackend DST", () => {
       expect(release1Calls).toBe(0);
       expect(release2Calls).toBe(0);
     } finally {
+      relaunchEmitGate.resolve();
       relaunchReadGate.resolve();
       await backend.close();
     }
