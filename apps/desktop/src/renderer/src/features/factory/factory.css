@@ -5646,7 +5646,7 @@
   padding: 0;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
-  background: var(--bg-app);
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1;
@@ -5662,7 +5662,8 @@
   color: var(--text-primary);
 }
 
-.factory-icon-btn:focus-visible {
+.factory-icon-btn:focus-visible,
+.button.factory-icon-btn:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
@@ -5672,11 +5673,17 @@
   cursor: default;
 }
 
+/* `.button--ghost:hover` would otherwise repaint a disabled button. */
+.button.factory-icon-btn:disabled:hover {
+  background: transparent;
+}
+
 /* The workflow editor's step row (↑ ↓ ×) sits beside 11.5px inputs. */
 .factory-icon-btn.factory-icon-btn--compact {
   width: 24px;
   height: 24px;
   border-radius: 5px;
+  background: var(--bg-app);
   font-size: 11.5px;
 }
 

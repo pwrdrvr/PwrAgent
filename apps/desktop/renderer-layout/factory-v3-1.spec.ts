@@ -145,9 +145,15 @@ type IconButtonMetrics = {
 // first opaque background behind it.
 async function measureFactoryIconButtons(page: Page): Promise<IconButtonMetrics[]> {
   return page.evaluate(() => {
+    // Computed colors can serialize as `color(srgb 0-1 …)` (color-mix tokens),
+    // so let a canvas resolve every form to 8-bit sRGB.
+    const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
     const rgba = (value: string) => {
-      const parts = value.match(/[\d.]+/g)?.map(Number) ?? [0, 0, 0, 0];
-      return { r: parts[0], g: parts[1], b: parts[2], a: parts[3] ?? 1 };
+      canvas.clearRect(0, 0, 1, 1);
+      canvas.fillStyle = value;
+      canvas.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data;
+      return { r, g, b, a: a / 255 };
     };
     const luminance = ({ r, g, b }: { r: number; g: number; b: number }) => {
       const channel = (c: number) => {
