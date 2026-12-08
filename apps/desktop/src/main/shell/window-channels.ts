@@ -158,7 +158,9 @@ export function isLocalMainWindowWebContents(
   webContents: WebContents | undefined,
 ): boolean {
   const entry = webContents ? entries.get(webContents) : undefined;
-  return entry?.kind === WINDOW_KIND_MAIN && entry.federationTarget === undefined;
+  return entry?.kind === WINDOW_KIND_MAIN
+    && entry.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents);
 }
 
 /**
@@ -171,17 +173,22 @@ export function isLocalResearchWebContents(
 ): boolean {
   const entry = webContents ? entries.get(webContents) : undefined;
   return entry?.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents)
     && (entry?.kind === WINDOW_KIND_MAIN || entry?.kind === WINDOW_KIND_RESEARCH);
 }
 
 export function isLocalResourceCheckoutWebContents(webContents: WebContents): boolean {
   const entry = entries.get(webContents);
   return entry?.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents)
     && (entry?.kind === WINDOW_KIND_MAIN || entry?.kind === WINDOW_KIND_RESOURCES);
 }
 
 export function isFactoryWindowWebContents(webContents: WebContents): boolean {
-  return entries.get(webContents)?.kind === WINDOW_KIND_FACTORY;
+  const entry = entries.get(webContents);
+  return entry?.kind === WINDOW_KIND_FACTORY
+    && entry.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents);
 }
 
 /** Return every WebContents that has subscribed to the given channel. */
