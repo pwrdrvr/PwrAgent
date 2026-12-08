@@ -143,11 +143,12 @@ export class ReplayResearchService {
     for (const delivery of endedWithOwner) {
       this.append(this.requireRun(run.id), `adopted-delivery:${delivery.id}:${this.ports.ownerId}`, this.operator(run), { type: "delivery", delivery: { ...delivery, state: "ended" } });
     }
-    const limited = this.stopCutOffPastTurnLimit(run.id);
+    for (const approach of this.requireRun(run.id).approaches) this.settleItemCancellation(run.id, approach.id);
+    this.stopCutOffPastTurnLimit(run.id);
     const current = this.requireRun(run.id);
     if (current.status === "running") {
       this.scheduleDeadline(current);
-      if (limited) this.finishExploration(current);
+      this.finishExploration(current);
     }
     else if (current.status === "stopping" && !this.stops.has(run.id)) {
       const stopping = this.performStop(run.id, this.operator(run));
@@ -560,7 +561,7 @@ export class ReplayResearchService {
             const current = this.requireRun(id);
             const terminal = receipt.turnId && this.turnEnded(current, approachId!, receipt.turnId);
             const delivery: ResearchDelivery = { id: deliveryId, target, approachId, ...receipt,
-              state: terminal ? current.status === "stopping" ? "cancelled" : "ended" : receipt.queueEntryId ? "queued" : receipt.turnId ? "started" : "unknown" };
+              state: terminal ? current.status === "stopping" ? "cancelled" : "ended" : receipt.turnId ? "started" : receipt.queueEntryId ? "queued" : "unknown" };
             this.append(this.requireRun(id), `receipt:${deliveryId}`, actor, { type: "delivery", delivery });
             const queuedEvent = receipt.queueEntryId ? this.pendingQueueEvents.get(`${id}:${deliveryId}`)?.get(receipt.queueEntryId) : undefined;
             if (receipt.queueEntryId && queuedEvent) await this.observeQueue(target, receipt.queueEntryId, queuedEvent.status, queuedEvent.turnId);
@@ -654,7 +655,9 @@ export class ReplayResearchService {
       }
       return run;
     }
-    this.append(run, requestId, actor, { type: "status", status: "stopping", reason: `${outcome}: ${reason}` }, signature);
+    if (run.status === "running") {
+      this.append(run, requestId, actor, { type: "status", status: "stopping", reason: `${outcome}: ${reason}` }, signature);
+    }
     this.deadlines.get(id)?.();
     this.deadlines.delete(id);
     const promise = this.performStop(id, actor);
@@ -678,8 +681,12 @@ export class ReplayResearchService {
       if (resume && (!resume.turnId || approach.worker?.turnId !== resume.turnId)) continue;
       if (!resume && this.pendingStarts.has(key)) continue;
       if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
-      else if (approach.state === "pending") this.append(this.requireRun(id), `unstarted:${approach.id}`, actor, { type: "worker", approachId: approach.id, state: "stopped" });
+      else if (approach.state === "pending") {
+        this.append(this.requireRun(id), `unstarted:${approach.id}`, actor, { type: "worker", approachId: approach.id, state: "stopped" });
+        this.settleItemCancellation(id, approach.id);
+      }
     }
+    for (const approach of this.requireRun(id).approaches) this.settleItemCancellation(id, approach.id);
     this.finishStopping(this.requireRun(id));
     return this.requireRun(id);
   }
@@ -901,6 +908,14 @@ export class ReplayResearchService {
         if (receipt.turnId && current.state === "starting" && current.worker?.turnId === worker.turnId) {
           this.append(this.requireRun(id), `resume-started:${approach.id}:${receipt.turnId}`, actor, { type: "worker", approachId: approach.id, state: "running", worker: { ...thread, turnId: receipt.turnId } });
         } else if (!receipt.turnId && receipt.queueEntryId && current.state === "starting") this.queuedResumes.set(`${id}:${approach.id}`, { entryId: receipt.queueEntryId });
+        else if (!receipt.turnId && !receipt.queueEntryId && current.state === "starting" && current.worker?.turnId === worker.turnId) {
+          this.append(this.requireRun(id), `resume-unknown:${approach.id}:${requestId}`, actor, {
+            type: "worker",
+            approachId: approach.id,
+            state: "unknown",
+            note: "Resume delivery returned without a confirmed turn or queue receipt.",
+          });
+        }
         const limitNote = this.turnLimitReachedNote(this.requireRun(id), approach.id);
         if (limitNote || !this.canAdmitApproach(this.requireRun(id), approach)) await this.withdrawResume(id, approach.id, actor, limitNote);
       } catch (error) {
@@ -1015,8 +1030,11 @@ export class ReplayResearchService {
     if (run.status !== "stopping"
       || run.deliveries.some((d) => this.pendingDeliveries.has(`${run.id}:${d.id}`) || !["cancelled", "ended"].includes(d.state))
       || run.approaches.some((a) => this.pendingStarts.has(`${run.id}:${a.id}`) || researchApproachOccupiesSlot(a))) return;
-    const status = run.reason?.startsWith("deadline:") ? "deadline" : run.reason?.startsWith("completed:") ? "completed" : "stopped";
-    this.append(run, `settled:${run.revision}`, this.operator(run), { type: "status", status, reason: run.reason ?? status });
+    for (const approach of run.approaches) this.settleItemCancellation(run.id, approach.id);
+    const latest = this.requireRun(run.id);
+    if (latest.status !== "stopping") return;
+    const status = latest.reason?.startsWith("deadline:") ? "deadline" : latest.reason?.startsWith("completed:") ? "completed" : "stopped";
+    this.append(latest, `settled:${latest.revision}`, this.operator(latest), { type: "status", status, reason: latest.reason ?? status });
   }
 
   private finishExploration(run: ResearchRun): void {
