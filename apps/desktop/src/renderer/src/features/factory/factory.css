@@ -6824,6 +6824,16 @@
   gap: 2px;
 }
 
+.factory-method-menu[data-align="end"] {
+  left: auto;
+  right: 0;
+}
+
+.factory-method-menu[data-placement="above"] {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
 .factory-method-menu button {
   height: 28px;
   padding: 0 10px;

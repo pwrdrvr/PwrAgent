@@ -437,6 +437,42 @@ describe("Factory dropdown, popover, menu, and surface interaction invariants (j
     expect(menu).not.toBeNull();
     expect(checkLabelContentNameMatch(menu!)).toEqual([]);
     expect(checkNoNestedInteractive(menu!)).toEqual([]);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape", code: "Escape" });
+
+    // Linux 420px counterexample: trigger near the right viewport edge must
+    // align end (`right: 0`) so the 132px menu stays inside the viewport,
+    // while a wrapped left-edge trigger keeps start alignment (`left: 0`).
+    const originalInnerWidth = window.innerWidth;
+    const originalInnerHeight = window.innerHeight;
+    let mockTriggerRect = new DOMRect(301, 650, 78, 30);
+    const originalProtoRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === trigger) return mockTriggerRect;
+      if (this.classList.contains("factory-method-menu")) {
+        return new DOMRect(mockTriggerRect.left, mockTriggerRect.bottom + 4, 132, 98);
+      }
+      return originalProtoRect.call(this);
+    });
+    try {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 420 });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 840 });
+
+      fireEvent.click(trigger);
+      let alignedMenu = document.querySelector<HTMLElement>("[role=\"menu\"][aria-label=\"Merge method\"]");
+      expect(alignedMenu?.getAttribute("data-align")).toBe("end");
+      expect(alignedMenu?.getAttribute("data-placement")).toBe("below");
+      fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape", code: "Escape" });
+
+      mockTriggerRect = new DOMRect(16, 650, 78, 30);
+      fireEvent.click(trigger);
+      alignedMenu = document.querySelector<HTMLElement>("[role=\"menu\"][aria-label=\"Merge method\"]");
+      expect(alignedMenu?.getAttribute("data-align")).toBe("start");
+      expect(alignedMenu?.getAttribute("data-placement")).toBe("below");
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: originalInnerHeight });
+    }
   });
 
   it("FactoryQueueRail Drafts popover satisfies outside-pointer dismissal, Escape focus restoration, WCAG 2.5.3, and non-nesting laws", () => {
