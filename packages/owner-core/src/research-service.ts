@@ -1318,13 +1318,6 @@ export class ResearchService {
           if (queuedEvent) {
             await this.observeQueue(thread, receipt.queueEntryId, queuedEvent.status, queuedEvent.turnId, queuedEvent.outcome);
           }
-        } else if (!receipt.turnId && !receipt.queueEntryId && current.state === "starting" && current.worker?.turnId === worker.turnId) {
-          this.append(this.requireHeader(id), `resume-unknown:${approach.id}:${requestId}`, actor, {
-            type: "worker",
-            approachId: approach.id,
-            state: "unknown",
-            note: "Resume delivery returned without a confirmed turn or queue receipt.",
-          });
         }
         if (!this.ownsRun(id)) return;
         // A stop or a closed item can win while the message is in flight, as it can for a start.

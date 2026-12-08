@@ -273,6 +273,7 @@ describe("ResearchService DST", () => {
 
           const activeDecisionThreads = new Set<string>();
           const liveQueuedEntries = new Map<string, { thread: ResearchThread; turnId?: string; settled: boolean }>();
+          const awaitingStartThreads = new Set<string>();
           const ownerAlive = new Set<string>(["owner-1"]);
           const invariantErrors: string[] = [];
           const bgPromises: Promise<void>[] = [];
@@ -341,6 +342,7 @@ describe("ResearchService DST", () => {
                 const mode = notifyModes[notifyCursor++ % notifyModes.length] ?? "started";
                 await scheduler.schedule(Promise.resolve(), `notify:pre:${target.threadId}:${mode}`);
                 if (mode === "empty_receipt") {
+                  awaitingStartThreads.add(`${target.backend}:${target.threadId}`);
                   return {};
                 }
                 if (mode === "started") {
@@ -731,14 +733,16 @@ describe("ResearchService DST", () => {
                   `Approach ${approach.id} stranded in "pending" after start/assign settled`,
                 ).not.toBe("pending");
                 if (approach.state === "starting") {
+                  const workerKey = approach.worker ? `${approach.worker.backend}:${approach.worker.threadId}` : undefined;
                   const hasLiveQueue = approach.worker !== undefined
                     && [...liveQueuedEntries.values()].some(
                       (rec) => !rec.settled
                         && rec.thread.backend === approach.worker!.backend
                         && rec.thread.threadId === approach.worker!.threadId,
                     );
+                  const awaitingObserveStart = workerKey !== undefined && awaitingStartThreads.has(workerKey);
                   expect(
-                    hasLiveQueue,
+                    hasLiveQueue || awaitingObserveStart,
                     `Approach ${approach.id} stranded in "starting" with no unsettled queued entry (worker=${JSON.stringify(approach.worker)})`,
                   ).toBe(true);
                 }
@@ -1250,7 +1254,7 @@ describe("ResearchService DST", () => {
     }
   });
 
-  it("marks resumed approach unknown instead of stranding in starting when notify() returns an empty receipt", async () => {
+  it("keeps a resumed approach in starting until observeStart arrives when notify() returns an empty receipt", async () => {
     const storage = new MemoryResearchStorage();
     const wheel = new VirtualTimerWheel();
     const alive = new Set(["owner-1"]);
@@ -1258,7 +1262,7 @@ describe("ResearchService DST", () => {
     const owner1 = new ResearchService(storage, basePorts("owner-1", wheel, alive));
     const header = await owner1.start(
       {
-        objective: "Empty resume receipt regression",
+        objective: "Empty resume receipt waits for observeStart",
         minutes: 10,
         workspaceMode: "none",
         approaches: [{ title: "A1", task: "Task 1" }],
@@ -1266,6 +1270,7 @@ describe("ResearchService DST", () => {
       COORDINATOR_AGENT,
     );
     const runId = header.id;
+    const worker = storage.get(runId)!.approaches[0]!.worker!;
     alive.delete("owner-1");
     owner1.close();
 
@@ -1280,8 +1285,10 @@ describe("ResearchService DST", () => {
       owner2.initialize();
       await owner2.update(runId, "resume-1", { action: "resume" }, OPERATOR);
 
-      const approach = storage.get(runId)!.approaches[0]!;
-      expect(approach.state).toBe("unknown");
+      expect(storage.get(runId)!.approaches[0]!.state).toBe("starting");
+      await owner2.observeStart({ backend: worker.backend, threadId: worker.threadId }, "t-resumed-later");
+      expect(storage.get(runId)!.approaches[0]!.state).toBe("running");
+      expect(storage.get(runId)!.approaches[0]!.worker?.turnId).toBe("t-resumed-later");
     } finally {
       owner2.close();
     }

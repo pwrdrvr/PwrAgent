@@ -965,13 +965,6 @@ export class ReplayResearchService {
           if (queuedEvent) {
             await this.observeQueue(thread, receipt.queueEntryId, queuedEvent.status, queuedEvent.turnId, queuedEvent.outcome);
           }
-        } else if (!receipt.turnId && !receipt.queueEntryId && current.state === "starting" && current.worker?.turnId === worker.turnId) {
-          this.append(this.requireRun(id), `resume-unknown:${approach.id}:${requestId}`, actor, {
-            type: "worker",
-            approachId: approach.id,
-            state: "unknown",
-            note: "Resume delivery returned without a confirmed turn or queue receipt.",
-          });
         }
         const limitNote = this.turnLimitReachedNote(this.requireRun(id), approach.id);
         if (limitNote || !this.canAdmitApproach(this.requireRun(id), approach)) await this.withdrawResume(id, approach.id, actor, limitNote);
