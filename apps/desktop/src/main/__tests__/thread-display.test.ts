@@ -696,6 +696,7 @@ it("defers completed ACP/Antigravity activity details while keeping inline cards
   };
   const inlineCases = [
     { type: "activity" as const, id: "call_live", summary: "Running", status: "in_progress" as const, turn: { id: "t1", status: "in_progress" as const }, details: [{ id: "call_live", kind: "command" as const, label: "Running", command: { displayCommand: "ls", output: big } }] },
+    { type: "activity" as const, id: "call_active_no_status", summary: "Streaming", turn: { id: "t1", status: "in_progress" as const }, details: [{ id: "call_active_no_status", kind: "command" as const, label: "Streaming", command: { displayCommand: "ls", output: big } }] },
     { type: "activity" as const, id: "call_warn", summary: "Warning", tone: "warning" as const, status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "call_warn", kind: "read" as const, label: "Warning", markdown: big }] },
     { type: "activity" as const, id: "acp-notice:1", summary: "Notice", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "acp-notice:1", kind: "read" as const, label: "Notice", markdown: big }] },
     { type: "activity" as const, id: "correspondence:1", summary: "Sent message", status: "completed" as const, turn: { id: "t1", status: "completed" as const }, details: [{ id: "c1", kind: "read" as const, label: "Sent message", markdown: big }] },

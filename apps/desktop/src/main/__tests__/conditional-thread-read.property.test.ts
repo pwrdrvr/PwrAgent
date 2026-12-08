@@ -279,7 +279,18 @@ describe("conditionalThreadRead prefix-verified delta model", () => {
                 break;
               }
               case "corruptClientPrefixes": {
-                sentPrefixes = [{ count: entries.length, lastEntryId: entries[entries.length - 1]?.id ?? "x", hash: "0".repeat(64) }];
+                nextId += 1;
+                const turnId = `turn-${turnCounter}`;
+                const turnStatus = threadStatus === "active" ? "in_progress" : "completed";
+                entries = [
+                  ...entries,
+                  makeEntry(`e-${nextId}`, turnId, turnStatus, "completed", "after-corrupt-prefix"),
+                ];
+                sentPrefixes = [
+                  { count: prevCount, lastEntryId: entries[prevCount - 1]?.id ?? "x", hash: "0".repeat(64) },
+                  { count: entries.length + 5, lastEntryId: "oob", hash: "f".repeat(64) },
+                  { count: 0, lastEntryId: "zero", hash: "not-hex" },
+                ];
                 break;
               }
             }
@@ -302,7 +313,9 @@ describe("conditionalThreadRead prefix-verified delta model", () => {
             } else if (op.kind === "slideWindow" && prevCount > 1) {
               expect(wire.replayDelta).toBeUndefined();
             } else if (op.kind === "corruptClientPrefixes") {
-              expect(wire.unchanged).toBe(true);
+              expect(wire.unchanged).not.toBe(true);
+              expect(wire.replayDelta).toBeUndefined();
+              expect(wire.replay.entries).toHaveLength(entries.length);
             }
 
             viewerCached = applyViewerConditionalResponse(viewerTransformResponse(wire), viewerCached);

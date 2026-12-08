@@ -225,6 +225,7 @@ function isDeferrableAcpActivity(
   if (
     !entry.turn?.id
     || entry.status === "in_progress"
+    || (entry.turn.status === "in_progress" && entry.status === undefined)
     || entry.tone
     || isOverlayOwnedTranscriptEntry(entry)
     || entry.id.startsWith("live-")
