@@ -94,8 +94,17 @@ export function reconcileFactoryRefineryAssignment(
 ): { assignment: FactoryRefineryAssignment; changed: boolean } {
   const normalizedRepo = normalizeCanonicalRepositoryKey(incoming.repositoryKey);
   const normalizedIncoming: FactoryRefineryAssignment = {
-    ...incoming,
     repositoryKey: normalizedRepo ?? incoming.repositoryKey.toLowerCase(),
+    mode: incoming.mode,
+    epoch: incoming.epoch,
+    updatedAt: incoming.updatedAt,
+    ...(incoming.mode === "pinned" && incoming.hostInstanceId
+      ? { hostInstanceId: incoming.hostInstanceId }
+      : {}),
+    ...(incoming.mode === "pinned" && incoming.hostLabel
+      ? { hostLabel: incoming.hostLabel }
+      : {}),
+    ...(incoming.updatedByInstanceId ? { updatedByInstanceId: incoming.updatedByInstanceId } : {}),
   };
   if (!current) {
     return { assignment: normalizedIncoming, changed: true };

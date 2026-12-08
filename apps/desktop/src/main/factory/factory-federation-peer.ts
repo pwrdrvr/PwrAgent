@@ -327,8 +327,8 @@ export function validateFactorySyncRefineryAssignmentRequest(
     mode,
     epoch: a.epoch,
     updatedAt: a.updatedAt,
-    ...(hostInstanceId ? { hostInstanceId } : {}),
-    ...(hostLabel ? { hostLabel } : {}),
+    ...(mode === "pinned" && hostInstanceId ? { hostInstanceId } : {}),
+    ...(mode === "pinned" && hostLabel ? { hostLabel } : {}),
     ...(updatedByInstanceId ? { updatedByInstanceId } : {}),
   };
   return { assignment };
@@ -376,6 +376,7 @@ export function mergeLocalAndPeerFactoryProjects(params: {
   for (const bucket of peerBuckets) {
     const status = bucket.status ?? "connected";
     let accepted = 0;
+    const seenRepoKeysForPeer = new Set<string>();
     for (const summary of bucket.projects) {
       if (accepted >= FACTORY_PEER_PROJECTS_LIMIT) break;
       const repoKey = normalizeCanonicalRepositoryKey(summary.repositoryKey)
@@ -383,15 +384,21 @@ export function mergeLocalAndPeerFactoryProjects(params: {
           `github.com/${summary.origin?.owner ?? ""}/${summary.origin?.repository ?? ""}`,
         );
       if (!repoKey || !summary.origin?.owner || !summary.origin?.repository) continue;
+      if (seenRepoKeysForPeer.has(repoKey)) continue;
+      seenRepoKeysForPeer.add(repoKey);
       accepted += 1;
 
       const hostMap = peersByRepoKey.get(repoKey) ?? new Map<string, FactoryProjectPeerHost>();
+      const validOwnerProjectKey = typeof summary.ownerProjectKey === "string"
+        && summary.ownerProjectKey.startsWith("directory:")
+        ? summary.ownerProjectKey
+        : undefined;
       if (!hostMap.has(bucket.instanceId)) {
         hostMap.set(bucket.instanceId, {
           instanceId: bucket.instanceId,
           instanceLabel: bucket.instanceLabel,
           status,
-          ...(summary.ownerProjectKey ? { ownerProjectKey: summary.ownerProjectKey } : {}),
+          ...(validOwnerProjectKey ? { ownerProjectKey: validOwnerProjectKey } : {}),
         });
       }
       peersByRepoKey.set(repoKey, hostMap);

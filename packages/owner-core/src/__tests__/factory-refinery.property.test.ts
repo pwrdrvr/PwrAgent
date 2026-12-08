@@ -69,6 +69,52 @@ describe("Singleton Refinery fencing-epoch semilattice", () => {
     );
   });
 
+  it("enforces deterministic 5-level tie-breaking, reports changed accurately, and strips hostInstanceId for non-pinned modes", () => {
+    const base: FactoryRefineryAssignment = {
+      repositoryKey: REPO_KEY,
+      mode: "auto",
+      epoch: 3,
+      updatedAt: 1000,
+      updatedByInstanceId: "host-b",
+    };
+
+    // Level 1: epoch beats everything
+    expect(compareFactoryRefineryAssignments({ ...base, epoch: 4, updatedAt: 1 }, base)).toBeGreaterThan(0);
+    // Level 2: newer updatedAt wins at same epoch
+    expect(compareFactoryRefineryAssignments({ ...base, updatedAt: 1001 }, base)).toBeGreaterThan(0);
+    // Level 3: fail-closed mode rank (disabled > pinned > auto)
+    const pinned: FactoryRefineryAssignment = { ...base, mode: "pinned", hostInstanceId: "host-b" };
+    const disabled: FactoryRefineryAssignment = { ...base, mode: "disabled" };
+    expect(compareFactoryRefineryAssignments(disabled, pinned)).toBeGreaterThan(0);
+    expect(compareFactoryRefineryAssignments(pinned, base)).toBeGreaterThan(0);
+    // Level 4: lexicographically smaller updatedByInstanceId wins
+    expect(compareFactoryRefineryAssignments({ ...base, updatedByInstanceId: "host-a" }, base)).toBeGreaterThan(0);
+    // Level 5: lexicographically smaller hostInstanceId wins for pinned
+    expect(
+      compareFactoryRefineryAssignments({ ...pinned, hostInstanceId: "host-a" }, pinned),
+    ).toBeGreaterThan(0);
+
+    // reconcileFactoryRefineryAssignment reports changed=true on initial and dominating incoming, false on stale
+    const first = reconcileFactoryRefineryAssignment(undefined, {
+      ...base,
+      repositoryKey: "HTTPS://GitHub.com/PwrDrvr/PwrAgent.git",
+      hostInstanceId: "spoofed-host",
+      hostLabel: "Spoofed",
+    });
+    expect(first.changed).toBe(true);
+    expect(first.assignment.repositoryKey).toBe(REPO_KEY);
+    expect(first.assignment.hostInstanceId).toBeUndefined();
+    expect(first.assignment.hostLabel).toBeUndefined();
+
+    const upgraded = reconcileFactoryRefineryAssignment(first.assignment, disabled);
+    expect(upgraded.changed).toBe(true);
+    expect(upgraded.assignment.mode).toBe("disabled");
+
+    const stale = reconcileFactoryRefineryAssignment(upgraded.assignment, base);
+    expect(stale.changed).toBe(false);
+    expect(stale.assignment.mode).toBe("disabled");
+  });
+
   it("nextFactoryRefineryEpoch strictly dominates every known epoch", () => {
     fc.assert(
       fc.property(fc.array(fc.option(assignmentArb, { nil: undefined }), { maxLength: 10 }), (known) => {
@@ -414,6 +460,73 @@ describe("Singleton Refinery safety invariant (no multi-master split-brain)", ()
     expect(staleHost.epoch).toBe(2);
     expect(staleHost.activeHostInstanceId).toBe("m2-max");
   });
+
+  it("ignores self-peer entries, enforces disabled role/reason, and fails closed on ineligible or malformed pins", () => {
+    // Self-peer and empty instanceId entries must be ignored so local stays standalone_local.
+    const selfFiltered = evaluateFactoryRefineryAuthority({
+      repositoryKey: REPO_KEY,
+      localInstanceId: "local-1",
+      localInstanceLabel: "Local 1",
+      localEligible: true,
+      peers: [
+        { instanceId: "local-1", instanceLabel: "Self", status: "disconnected", supportsFactoryV2: false, hasRepository: "yes", refineryEligible: true },
+        { instanceId: "", instanceLabel: "Empty", status: "disconnected", supportsFactoryV2: false, hasRepository: "yes", refineryEligible: true },
+      ],
+    });
+    expect(selfFiltered.authorized).toBe(true);
+    expect(selfFiltered.reason).toBe("standalone_local");
+
+    // Disabled assignment returns role: disabled, reason: refinery_disabled.
+    const disabled = evaluateFactoryRefineryAuthority({
+      repositoryKey: REPO_KEY,
+      localInstanceId: "local-1",
+      localInstanceLabel: "Local 1",
+      localEligible: true,
+      localAssignment: { repositoryKey: REPO_KEY, mode: "disabled", epoch: 2, updatedAt: 1000 },
+      peers: [],
+    });
+    expect(disabled.authorized).toBe(false);
+    expect(disabled.role).toBe("disabled");
+    expect(disabled.reason).toBe("refinery_disabled");
+
+    // Pinned local but ineligible fails closed with local_ineligible.
+    const pinnedIneligible = evaluateFactoryRefineryAuthority({
+      repositoryKey: REPO_KEY,
+      localInstanceId: "local-1",
+      localInstanceLabel: "Local 1",
+      localEligible: false,
+      localAssignment: { repositoryKey: REPO_KEY, mode: "pinned", hostInstanceId: "local-1", epoch: 3, updatedAt: 1000 },
+      peers: [],
+    });
+    expect(pinnedIneligible.authorized).toBe(false);
+    expect(pinnedIneligible.reason).toBe("local_ineligible");
+
+    // Malformed pin missing hostInstanceId fails closed.
+    const malformedPin = evaluateFactoryRefineryAuthority({
+      repositoryKey: REPO_KEY,
+      localInstanceId: "local-1",
+      localInstanceLabel: "Local 1",
+      localEligible: true,
+      localAssignment: { repositoryKey: REPO_KEY, mode: "pinned", epoch: 3, updatedAt: 1000 },
+      peers: [],
+    });
+    expect(malformedPin.authorized).toBe(false);
+    expect(malformedPin.reason).toBe("pinned_remote");
+
+    // Auto mode when local is ineligible reports elected remote peer when all peers connected.
+    const remoteOnlyViewer = evaluateFactoryRefineryAuthority({
+      repositoryKey: REPO_KEY,
+      localInstanceId: "viewer-1",
+      localInstanceLabel: "Viewer",
+      localEligible: false,
+      peers: [
+        { instanceId: "outpost-1", instanceLabel: "Outpost", status: "connected", supportsFactoryV2: true, hasRepository: "yes", refineryEligible: true, isAlwaysOn: true },
+      ],
+    });
+    expect(remoteOnlyViewer.authorized).toBe(false);
+    expect(remoteOnlyViewer.reason).toBe("local_ineligible");
+    expect(remoteOnlyViewer.activeHostInstanceId).toBe("outpost-1");
+  });
 });
 
 describe("Two-phase demote-first Refinery handoff planner", () => {
@@ -430,13 +543,13 @@ describe("Two-phase demote-first Refinery handoff planner", () => {
           const uniquePeers = [...new Set(connectedPeerIds)].sort();
           if (targetHostInstanceId) {
             expect(plan.demoteFirst).not.toContain(targetHostInstanceId);
+            const expectedDemote = uniquePeers.filter((id) => id !== targetHostInstanceId);
+            const expectedPromote = uniquePeers.includes(targetHostInstanceId) ? [targetHostInstanceId] : [];
+            expect(plan.demoteFirst).toEqual(expectedDemote);
+            expect(plan.promoteLast).toEqual(expectedPromote);
           } else {
+            expect(plan.demoteFirst).toEqual(uniquePeers);
             expect(plan.promoteLast).toEqual([]);
-          }
-          expect(new Set([...plan.demoteFirst, ...plan.promoteLast])).toEqual(new Set(uniquePeers));
-          expect(plan.demoteFirst.length + plan.promoteLast.length).toBe(uniquePeers.length);
-          for (const id of plan.promoteLast) {
-            expect(plan.demoteFirst).not.toContain(id);
           }
         },
       ),

@@ -1061,11 +1061,39 @@ describe("factory-federation-peer", () => {
         validateFactoryPeerProjectsRequest({ instanceId: "other" }),
       ).toThrow(/recursive/i);
       expect(() =>
+        validateFactoryPeerProjectsRequest({ includeUntracked: "yes" }),
+      ).toThrow(/boolean/i);
+      expect(validateFactoryPeerProjectsRequest(undefined)).toEqual({ includeUntracked: true });
+      expect(validateFactoryPeerProjectsRequest(null)).toEqual({ includeUntracked: true });
+      expect(validateFactoryPeerProjectsRequest({ includeUntracked: false })).toEqual({ includeUntracked: false });
+
+      expect(() =>
         validateFactoryPeerPoliciesRequest({
           repositoryKeys: ["github.com/pwrdrvr/pwragent"],
           federationTarget: { scope: "remote", instanceId: "other" },
         }),
       ).toThrow(/recursive/i);
+      expect(() => validateFactoryPeerPoliciesRequest({})).toThrow(/array/i);
+      expect(() =>
+        validateFactoryPeerPoliciesRequest({ repositoryKeys: [123] }),
+      ).toThrow(/string/i);
+      expect(() =>
+        validateFactoryPeerPoliciesRequest({
+          repositoryKeys: Array.from({ length: 101 }, (_, i) => `github.com/pwrdrvr/r-${i}`),
+        }),
+      ).toThrow(/maximum length/i);
+      expect(
+        validateFactoryPeerPoliciesRequest({
+          repositoryKeys: Array.from({ length: 100 }, (_, i) => `github.com/pwrdrvr/r-${i}`),
+        }).repositoryKeys,
+      ).toHaveLength(100);
+
+      expect(() =>
+        validateFactorySetPeerAutopilotModeRequest({
+          repositoryKey: "not-a-repo",
+          mode: "observe",
+        }),
+      ).toThrow(/canonical/i);
       expect(() =>
         validateFactorySetPeerAutopilotModeRequest({
           repositoryKey: "github.com/pwrdrvr/pwragent",
@@ -1079,6 +1107,19 @@ describe("factory-federation-peer", () => {
           instanceId: "other",
         }),
       ).toThrow(/recursive/i);
+
+      expect(() => validateFactorySyncRefineryAssignmentRequest({ assignment: null })).toThrow(/object/i);
+      expect(() => validateFactorySyncRefineryAssignmentRequest({ assignment: [] })).toThrow(/object/i);
+      expect(() =>
+        validateFactorySyncRefineryAssignmentRequest({
+          assignment: { repositoryKey: "bad", mode: "auto", epoch: 1, updatedAt: 1 },
+        }),
+      ).toThrow(/canonical/i);
+      expect(() =>
+        validateFactorySyncRefineryAssignmentRequest({
+          assignment: { repositoryKey: "github.com/pwrdrvr/pwragent", mode: "bogus", epoch: 1, updatedAt: 1 },
+        }),
+      ).toThrow(/auto, pinned, or disabled/i);
       expect(() =>
         validateFactorySyncRefineryAssignmentRequest({
           assignment: {
@@ -1099,9 +1140,33 @@ describe("factory-federation-peer", () => {
           },
         }),
       ).toThrow(/epoch/i);
-      expect(
-        validateFactoryPeerProjectsRequest({ includeUntracked: false }),
-      ).toEqual({ includeUntracked: false });
+      expect(() =>
+        validateFactorySyncRefineryAssignmentRequest({
+          assignment: {
+            repositoryKey: "github.com/pwrdrvr/pwragent",
+            mode: "auto",
+            epoch: 1,
+            updatedAt: -5,
+          },
+        }),
+      ).toThrow(/updatedAt/i);
+      // Strips spoofed hostInstanceId/hostLabel on non-pinned assignments.
+      const sanitizedAuto = validateFactorySyncRefineryAssignmentRequest({
+        assignment: {
+          repositoryKey: "https://github.com/PwrDrvr/PwrAgent.git",
+          mode: "auto",
+          hostInstanceId: "spoofed-host",
+          hostLabel: "Spoofed",
+          epoch: 2,
+          updatedAt: 1000,
+        },
+      });
+      expect(sanitizedAuto.assignment).toEqual({
+        repositoryKey: "github.com/pwrdrvr/pwragent",
+        mode: "auto",
+        epoch: 2,
+        updatedAt: 1000,
+      });
       expect(
         validateFactorySetPeerAutopilotModeRequest({
           repositoryKey: "https://github.com/PwrDrvr/PwrAgent.git",
@@ -1111,6 +1176,43 @@ describe("factory-federation-peer", () => {
         repositoryKey: "github.com/pwrdrvr/pwragent",
         mode: "semi_auto",
       });
+    });
+
+    it("prevents duplicate repo rows from one peer from inflating activity counts and rejects non-directory ownerProjectKeys", () => {
+      const merged = mergeLocalAndPeerFactoryProjects({
+        localProjects: [],
+        peerBuckets: [
+          {
+            instanceId: "peer-dup",
+            instanceLabel: "Dup Peer",
+            status: "connected",
+            projects: [
+              {
+                repositoryKey: "github.com/pwrdrvr/dup-repo",
+                ownerProjectKey: "repo:spoofed",
+                label: "dup-repo",
+                origin: { owner: "pwrdrvr", repository: "dup-repo" },
+                tracked: true,
+                recentThreadCount: 3,
+                activeThreadCount: 1,
+              },
+              {
+                repositoryKey: "github.com/pwrdrvr/dup-repo",
+                ownerProjectKey: "directory:/srv/dup-repo",
+                label: "dup-repo",
+                origin: { owner: "pwrdrvr", repository: "dup-repo" },
+                tracked: true,
+                recentThreadCount: 99,
+                activeThreadCount: 99,
+              },
+            ],
+          },
+        ],
+      });
+      expect(merged).toHaveLength(1);
+      expect(merged[0]?.recentThreadCount).toBe(3);
+      expect(merged[0]?.activeThreadCount).toBe(1);
+      expect(merged[0]?.peers?.[0]?.ownerProjectKey).toBeUndefined();
     });
 
     it("routes all four factory_federation_v2 RPCs through FederationRouter and blocks read-only mutations", async () => {

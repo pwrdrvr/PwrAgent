@@ -142,11 +142,12 @@ export function readFactoryRefineryAssignments(
     if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) continue;
     const updatedAt = row.updated_at;
     if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt) || updatedAt < 0) continue;
-    const hostInstanceId = typeof row.host_instance_id === "string" && row.host_instance_id.trim()
+    const isPinned = mode === "pinned";
+    const hostInstanceId = isPinned && typeof row.host_instance_id === "string" && row.host_instance_id.trim()
       ? row.host_instance_id.trim()
       : undefined;
-    if (mode === "pinned" && !hostInstanceId) continue;
-    const hostLabel = typeof row.host_label === "string" && row.host_label.trim()
+    if (isPinned && !hostInstanceId) continue;
+    const hostLabel = isPinned && typeof row.host_label === "string" && row.host_label.trim()
       ? row.host_label.trim()
       : undefined;
     const updatedByInstanceId = typeof row.updated_by_instance_id === "string" && row.updated_by_instance_id.trim()
@@ -182,13 +183,14 @@ export function factoryRefineryAssignmentEdit(
   const index = rows.findIndex(
     (row) => typeof row.repository_key === "string" && normalizeCanonicalRepositoryKey(row.repository_key) === repositoryKey,
   );
+  const isPinned = assignment.mode === "pinned";
   const nextRow: ProjectRow = {
     repository_key: repositoryKey,
     mode: assignment.mode,
     epoch: assignment.epoch,
     updated_at: Math.max(0, Math.floor(assignment.updatedAt)),
-    ...(assignment.hostInstanceId?.trim() ? { host_instance_id: assignment.hostInstanceId.trim() } : {}),
-    ...(assignment.hostLabel?.trim() ? { host_label: assignment.hostLabel.trim() } : {}),
+    ...(isPinned && assignment.hostInstanceId?.trim() ? { host_instance_id: assignment.hostInstanceId.trim() } : {}),
+    ...(isPinned && assignment.hostLabel?.trim() ? { host_label: assignment.hostLabel.trim() } : {}),
     ...(assignment.updatedByInstanceId?.trim() ? { updated_by_instance_id: assignment.updatedByInstanceId.trim() } : {}),
   };
   if (index === -1) rows.push(nextRow);
