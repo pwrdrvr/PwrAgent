@@ -913,7 +913,7 @@ export class ResearchService {
     }
     if (this.closed) return this.requireHeader(id);
     const latest = this.requireHeader(id);
-    if (latest.ownerId !== this.ports.ownerId) return latest;
+    if (!this.canRecordOnRun(latest)) return latest;
     if (["interrupted", "exhausted"].includes(latest.status)) {
       this.append(latest, requestId, actor, { type: "status", status: "completed", reason }, signature);
       await this.cancelCoordinatorReviewNotices(id);
@@ -1269,7 +1269,6 @@ export class ResearchService {
       if (!starting.size && this.pendingStarts.get(id) === starting) this.pendingStarts.delete(id);
       return this.requireHeader(id);
     }
-    let stoppedByTurnLimit = false;
     await Promise.all(targets.map(async (approach) => {
       const worker = approach.worker!;
       const thread = { backend: worker.backend, threadId: worker.threadId };
@@ -1281,7 +1280,6 @@ export class ResearchService {
         const beforeApproach = this.requireApproach(id, approach.id);
         const beforeLimitNote = beforeNotify.turnMinutes === undefined ? undefined : this.turnLimitReachedNote(beforeNotify, beforeApproach);
         if (beforeLimitNote || !this.canAdmitApproach(beforeNotify, approach)) {
-          if (beforeLimitNote) stoppedByTurnLimit = true;
           if (beforeApproach.state === "starting") {
             this.append(beforeNotify, `resume-unadmitted:${approach.id}:${requestId}`, actor, {
               type: "worker",
@@ -1295,14 +1293,28 @@ export class ResearchService {
         const receipt = await this.ports.notify(actor, thread, researchResumePrompt(id, approach, readyDecisions));
         if (!this.ownsRun(id)) return;
         const current = this.requireApproach(id, approach.id);
+        const queuedEvent = receipt.queueEntryId
+          ? this.pendingResumes.get(id)?.get(approach.id)?.get(receipt.queueEntryId)
+          : undefined;
         // A trusted provider event can precede the reply. It already owns this transition.
         if (receipt.turnId && current.state === "starting" && current.worker?.turnId === worker.turnId) {
-          this.append(this.requireHeader(id), `resume-started:${approach.id}:${receipt.turnId}`, actor, { type: "worker", approachId: approach.id, state: "running", worker: { ...thread, turnId: receipt.turnId } });
+          const admitted = { ...thread, turnId: receipt.turnId };
+          if (queuedEvent && queuedEvent.status === "terminal" && (!queuedEvent.turnId || queuedEvent.turnId === receipt.turnId)) {
+            const terminal = this.workerTerminal(id, approach.id, receipt.turnId, {
+              ...queuedEvent.outcome,
+              note: queuedEvent.outcome.note ?? (queuedEvent.outcome.failed ? "The worker turn failed." : undefined),
+            });
+            this.append(this.requireHeader(id), terminal.commandId, actor, { type: "worker", approachId: approach.id, worker: admitted, ...terminal.data });
+          } else if (this.turnEnded(id, approach.id, receipt.turnId)) {
+            const terminal = this.workerTerminal(id, approach.id, receipt.turnId, {});
+            this.append(this.requireHeader(id), terminal.commandId, actor, { type: "worker", approachId: approach.id, worker: admitted, ...terminal.data });
+          } else {
+            this.append(this.requireHeader(id), `resume-started:${approach.id}:${receipt.turnId}`, actor, { type: "worker", approachId: approach.id, state: "running", worker: admitted });
+          }
         } else if (!receipt.turnId && receipt.queueEntryId && current.state === "starting") {
           // Held so a stop can withdraw it; the worker is running again once its turn is seen to start.
           const queued = this.queuedResumes.get(id) ?? new Map<string, QueuedResearchResume>();
           this.queuedResumes.set(id, queued.set(approach.id, { entryId: receipt.queueEntryId }));
-          const queuedEvent = this.pendingResumes.get(id)?.get(approach.id)?.get(receipt.queueEntryId);
           if (queuedEvent) {
             await this.observeQueue(thread, receipt.queueEntryId, queuedEvent.status, queuedEvent.turnId, queuedEvent.outcome);
           }
@@ -1319,7 +1331,6 @@ export class ResearchService {
         // The per-worker limit may have been lowered past this worker's turn while the message was sent.
         const header = this.requireHeader(id);
         const limitNote = header.turnMinutes === undefined ? undefined : this.turnLimitReachedNote(header, this.requireApproach(id, approach.id));
-        if (limitNote) stoppedByTurnLimit = true;
         if (limitNote || !this.canAdmitApproach(header, approach)) await this.withdrawResume(id, approach.id, actor, limitNote);
       } catch (error) {
         if (!this.ownsRun(id)) return;
@@ -1341,7 +1352,7 @@ export class ResearchService {
     const settled = this.requireHeader(id);
     if (!this.ownsRun(id)) return settled;
     if (settled.status === "stopping") this.finishStopping(settled);
-    else if (stoppedByTurnLimit) this.finishExploration(settled);
+    else this.finishExploration(settled);
     return this.requireHeader(id);
   }
 
@@ -1589,7 +1600,8 @@ export class ResearchService {
   /** Appends at `run.revision`, which must be the journal's current revision, and tells the run's members. */
   private append(run: ResearchRunHeader, commandId: string, actor: ResearchActor, data: ResearchEventData, signature = JSON.stringify(data), allowWhileClosed = false): void {
     // Once closed or superseded by another owner, in-flight continuations must never mutate the journal.
-    if ((!allowWhileClosed && this.closed) || (data.type !== "adopted" && run.ownerId !== this.ports.ownerId)) return;
+    if (!allowWhileClosed && this.closed) return;
+    if (data.type !== "adopted" && !this.canRecordOnRun(run, data)) return;
     // Contribution limits cannot block receipts or cancellation settlement.
     if (run.revision >= RESEARCH_MAX_EVENTS && !["status", "worker", "delivery", "delivery_failed", "adopted"].includes(data.type)
       && !(data.type === "item_work" && ["cancel_requested", "cancelled"].includes(data.work.state))) throw new Error("Research event limit reached; finish this run before starting another");
@@ -1622,6 +1634,19 @@ export class ResearchService {
   }
   private ownsRun(id: string): boolean {
     return !this.closed && this.storage.header(id)?.ownerId === this.ports.ownerId;
+  }
+  /**
+   * Whether this process may record an event on `run`. Active native runs require exact
+   * `ownerId` ownership (after adoption); dead-owner Harness crash recovery and retained
+   * runs that do not need adoption follow `researchRunHeldBy`.
+   */
+  private canRecordOnRun(run: ResearchRunHeader, data?: ResearchEventData): boolean {
+    if (run.ownerId === this.ports.ownerId) return true;
+    if (run.harness && ["running", "stopping"].includes(run.status) && data?.type === "status" && data.status === "interrupted") {
+      return !this.ports.isOwnerAlive(run);
+    }
+    return !researchRunNeedsAdoption(run, this.ports.ownerId)
+      && researchRunHeldBy(run, this.ports.ownerId, this.ports.isOwnerAlive);
   }
   private requireHeader(id: string): ResearchRunHeader { const run = this.storage.header(id); if (!run) throw new Error("Research run not found"); return run; }
   private approach(id: string, approachId: string): ResearchApproach | undefined { const item = this.storage.readItem(id, approachId); return item?.type === "approach" ? item.record : undefined; }
@@ -1667,7 +1692,8 @@ export class ResearchService {
 
   private async cancelRunDecisions(id: string, run: Pick<ResearchRunHeader, "coordinator">, reason: string): Promise<void> {
     for (const member of this.storage.members(id)) {
-      if (!this.ownsRun(id)) return;
+      const current = this.storage.header(id);
+      if (this.closed || !current || !this.canRecordOnRun(current)) return;
       if (sameResearchThread(member, run.coordinator)) {
         await this.cancelDecisions(member, reason, { researchRunId: id });
       } else {

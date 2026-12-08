@@ -1286,4 +1286,211 @@ describe("ResearchService DST", () => {
       owner2.close();
     }
   });
+
+  it("allows dead-owner Harness crash recovery and post-restart review/completion of retained runs", async () => {
+    const storage = new MemoryResearchStorage();
+    const wheel = new VirtualTimerWheel();
+    const alive = new Set<string>();
+    const cancelledDecisionThreads: string[] = [];
+
+    // Seed a live Harness run and a retired native run owned by a dead process.
+    const harnessRunId = "run-harness-dead";
+    storage.create(harnessRunId, "start:harness", {
+      seq: 1,
+      commandId: "start",
+      signature: "seed",
+      at: wheel.now(),
+      actor: OPERATOR,
+      data: {
+        type: "created",
+        objective: "Dead-owner Harness run",
+        coordinator: COORDINATOR_THREAD,
+        ownerId: "dead-owner",
+        ownerPid: 111,
+        ownerStartedAt: 10,
+        workspaceMode: "none",
+        approaches: [{ id: "a1", title: "A1", task: "T1", state: "running" }],
+        harness: {
+          version: 1,
+          mode: "execute",
+          project: "p",
+          session: "s",
+          swarm: "w",
+          workspace: "/w",
+          upstreamRevision: "rev-1",
+          cursor: 1,
+          members: ["m1"],
+          cancelSupported: true,
+          note: "",
+          state: "running",
+        },
+      },
+    });
+
+    const retainedRunId = "run-retained-dead";
+    storage.create(retainedRunId, "start:retained", {
+      seq: 1,
+      commandId: "start",
+      signature: "seed",
+      at: wheel.now(),
+      actor: OPERATOR,
+      data: {
+        type: "created",
+        objective: "Dead-owner retained native run",
+        coordinator: COORDINATOR_THREAD,
+        ownerId: "dead-owner",
+        ownerPid: 111,
+        ownerStartedAt: 10,
+        workspaceMode: "none",
+        approaches: [{ id: "a1", title: "A1", task: "T1", state: "ended" }],
+      },
+    });
+    storage.append(retainedRunId, 1, {
+      seq: 2,
+      commandId: "sub-1",
+      signature: "sub-1",
+      at: wheel.now(),
+      actor: OPERATOR,
+      data: {
+        type: "submission",
+        submission: { id: "s1", approachId: "a1", text: "Candidate", paths: [] },
+      },
+    });
+    storage.append(retainedRunId, 2, {
+      seq: 3,
+      commandId: "retire-1",
+      signature: "retire-1",
+      at: wheel.now(),
+      actor: OPERATOR,
+      data: { type: "status", status: "interrupted", reason: "Prior owner exited" },
+    });
+
+    alive.add("new-owner");
+    const service = new ResearchService(
+      storage,
+      basePorts("new-owner", wheel, alive, {
+        cancelDecisionBatches: async (thread) => {
+          cancelledDecisionThreads.push(thread.threadId);
+        },
+      }),
+    );
+    try {
+      service.initialize();
+      // Dead-owner live Harness run must be retired to interrupted on initialize().
+      expect(storage.header(harnessRunId)!.status).toBe("interrupted");
+
+      // Dead-owner retained run can be reviewed and completed after restart, cancelling decisions.
+      await service.update(
+        retainedRunId,
+        "rev-1",
+        { action: "review", submissionId: "s1", decision: "accepted", reason: "Accepted after restart" },
+        OPERATOR,
+      );
+      const sub = storage.readItem(retainedRunId, "s1");
+      expect(sub?.type === "submission" && sub.record.review?.decision).toBe("accepted");
+
+      const finished = await service.update(
+        retainedRunId,
+        "fin-1",
+        { action: "finish", reason: "Completed after restart" },
+        OPERATOR,
+      );
+      expect(finished.status).toBe("completed");
+      expect(cancelledDecisionThreads).toContain(COORDINATOR_THREAD.threadId);
+    } finally {
+      service.close();
+    }
+  });
+
+  it("exhausts a running run after resume() settles when the resumed worker ends while pendingStarts is held", async () => {
+    const storage = new MemoryResearchStorage();
+    const wheel = new VirtualTimerWheel();
+    const alive = new Set(["owner-1"]);
+
+    const owner1 = new ResearchService(storage, basePorts("owner-1", wheel, alive));
+    const header = await owner1.start(
+      {
+        objective: "Resume exhaustion convergence regression",
+        minutes: 10,
+        workspaceMode: "none",
+        approaches: [{ title: "A1", task: "Task 1" }],
+      },
+      COORDINATOR_AGENT,
+    );
+    const runId = header.id;
+    alive.delete("owner-1");
+    owner1.close();
+
+    alive.add("owner-2");
+    const owner2Ref: { current?: ResearchService } = {};
+    const owner2 = new ResearchService(
+      storage,
+      basePorts("owner-2", wheel, alive, {
+        notify: async (_actor, target) => {
+          // Worker starts and finishes before notify() resolves, while pendingStarts still holds a1.
+          await owner2Ref.current!.observeStart(target, "t-resumed-fast");
+          owner2Ref.current!.observeEnd(target, "t-resumed-fast", {});
+          return { turnId: "t-resumed-fast" };
+        },
+      }),
+    );
+    owner2Ref.current = owner2;
+    try {
+      owner2.initialize();
+      await owner2.update(runId, "resume-1", { action: "resume" }, OPERATOR);
+
+      const finalRun = storage.get(runId)!;
+      expect(finalRun.status).toBe("exhausted");
+      expect(finalRun.activeWorkers).toBe(0);
+      expect(wheel.activeCount).toBe(0);
+    } finally {
+      owner2.close();
+    }
+  });
+
+  it("applies buffered queue terminal events when resume() notify returns both queueEntryId and turnId", async () => {
+    const storage = new MemoryResearchStorage();
+    const wheel = new VirtualTimerWheel();
+    const alive = new Set(["owner-1"]);
+
+    const owner1 = new ResearchService(storage, basePorts("owner-1", wheel, alive));
+    const header = await owner1.start(
+      {
+        objective: "Combined resume receipt terminal replay regression",
+        minutes: 10,
+        workspaceMode: "none",
+        approaches: [{ title: "A1", task: "Task 1" }],
+      },
+      COORDINATOR_AGENT,
+    );
+    const runId = header.id;
+    alive.delete("owner-1");
+    owner1.close();
+
+    alive.add("owner-2");
+    const owner2Ref: { current?: ResearchService } = {};
+    const owner2 = new ResearchService(
+      storage,
+      basePorts("owner-2", wheel, alive, {
+        notify: async (_actor, target) => {
+          // Queue publishes terminal before notify() resolves with both queueEntryId and turnId.
+          await owner2Ref.current!.observeQueue(target, "q-combo", "terminal", "t-combo", { failed: true, note: "Turn failed fast" });
+          return { queueEntryId: "q-combo", turnId: "t-combo" };
+        },
+      }),
+    );
+    owner2Ref.current = owner2;
+    try {
+      owner2.initialize();
+      await owner2.update(runId, "resume-1", { action: "resume" }, OPERATOR);
+
+      const finalRun = storage.get(runId)!;
+      expect(finalRun.approaches[0]!.state).toBe("failed");
+      expect(finalRun.approaches[0]!.worker?.turnId).toBe("t-combo");
+      expect(finalRun.status).toBe("exhausted");
+      expect(finalRun.activeWorkers).toBe(0);
+    } finally {
+      owner2.close();
+    }
+  });
 });
