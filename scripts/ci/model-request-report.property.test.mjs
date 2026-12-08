@@ -336,6 +336,90 @@ it("never prints identical rounded endpoints for distinct byte ceiling changes",
   ), { examples: [[60_000, 10], [1_277_695, 5]] });
 });
 
+it("renders identical canonical comments regardless of provider or scenario order in any artifact", () => {
+  const wireProviders = ["codex", "claude", "acp:antigravity", "acp:qwen"];
+  const makeWire = () => wireProviders.map((provider) => ({
+    version: 1,
+    provider,
+    requests: Array(10).fill({
+      bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_000, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
+    }),
+  }));
+  const canonical = report.renderComment({
+    current: { ...splitResult(100, 200), baseSha: mainSha },
+    baseline: splitResult(100, 200),
+    currentMcp: { ...splitMcpResult(100, 200), baseSha: mainSha },
+    baselineMcp: splitMcpResult(100, 200),
+    currentWire: makeWire(),
+    currentHydration: hydrationResult({ baseSha: mainSha }),
+    baselineHydration: hydrationResult({ baseSha: null }),
+    source,
+    baselineRun: { id: 10, sha: mainSha },
+    baselineMcpRun: { id: 10, sha: mainSha },
+    baselineHydrationRun: { id: 10, sha: mainSha },
+    exactBase: true,
+    exactMcpBase: true,
+    exactHydrationBase: true,
+    runUrl,
+  });
+
+  fc.assert(fc.property(
+    fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(),
+    (revDef, revBaseDef, revMcp, revBaseMcp, revWire, revHyd, revBaseHyd) => {
+      const current = { ...splitResult(100, 200), baseSha: mainSha };
+      const baseline = splitResult(100, 200);
+      const currentMcp = { ...splitMcpResult(100, 200), baseSha: mainSha };
+      const baselineMcp = splitMcpResult(100, 200);
+      const currentWire = makeWire();
+      const currentHydration = hydrationResult({ baseSha: mainSha });
+      const baselineHydration = hydrationResult({ baseSha: null });
+
+      if (revDef) current.results.reverse();
+      if (revBaseDef) baseline.results.reverse();
+      if (revMcp) {
+        currentMcp.results.reverse();
+        currentMcp.toolUse.reverse();
+      }
+      if (revBaseMcp) {
+        baselineMcp.results.reverse();
+        baselineMcp.toolUse.reverse();
+      }
+      if (revWire) currentWire.reverse();
+      if (revHyd) currentHydration.scenarios.reverse();
+      if (revBaseHyd) baselineHydration.scenarios.reverse();
+
+      const permuted = report.renderComment({
+        current, baseline, currentMcp, baselineMcp, currentWire, currentHydration, baselineHydration,
+        source,
+        baselineRun: { id: 10, sha: mainSha },
+        baselineMcpRun: { id: 10, sha: mainSha },
+        baselineHydrationRun: { id: 10, sha: mainSha },
+        exactBase: true,
+        exactMcpBase: true,
+        exactHydrationBase: true,
+        runUrl,
+      });
+      expect(permuted).toBe(canonical);
+    },
+  ), {
+    examples: [
+      // Counterexamples that previously failed when MCP catalogs and title rows kept raw artifact order.
+      [false, false, true, false, false, false, false],
+      [true, false, false, false, false, false, false],
+    ],
+  });
+
+  // Fallback hydration baseline warning still appears even without an explicit baselineHydrationRun object.
+  const fallbackComment = report.renderComment({
+    currentHydration: hydrationResult({ baseSha: mainSha }),
+    baselineHydration: hydrationResult({ baseSha: null }),
+    exactHydrationBase: false,
+    source,
+    runUrl,
+  });
+  expect(stripDetails(fallbackComment)).toContain("Federation hydration deltas use a recent successful `main` measurement");
+});
+
 it("compares federation hydration scenarios against their own baselines regardless of order and surfaces breaches at top level", () => {
   fc.assert(fc.property(
     fc.integer({ min: 0, max: 75_000 }),

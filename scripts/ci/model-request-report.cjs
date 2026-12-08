@@ -489,7 +489,9 @@ function buildMcpSection(current, baseline, { exactMcpBase, baselineRun, baselin
   const accountingChanged = differentTitleAccounting(current, baseline, MCP_TITLE_SPLIT_VERSION);
   const catalogMetrics = split ? { ...LARGE_METRICS, ...CONVERSATION_SUMMARY_METRICS } : LARGE_METRICS;
   const catalogOptions = { ...options, incomparable: accountingChanged ? TURN_TOTAL_KEYS : [] };
-  const results = current.results.map(catalogTableRow);
+  const catalogByProvider = new Map(current.results.map((row) => [row.provider, row]));
+  const results = Object.keys(PROVIDERS).flatMap((provider) =>
+    catalogByProvider.has(provider) ? [catalogTableRow(catalogByProvider.get(provider))] : []);
   const availableCatalogs = new Set(results.map(({ provider }) => provider));
   const historicalCatalogs = new Set(baseline?.results.map(({ provider }) => provider));
   const missingCatalogs = Object.entries(PROVIDERS).filter(([provider]) => !availableCatalogs.has(provider));
@@ -725,7 +727,7 @@ function buildHydrationSection(current, baseline, {
   const warnings = [];
   if (!baseline) {
     warnings.push("> No `main` Federation hydration baseline is available yet. Deltas will appear once `main` uploads one.");
-  } else if (baselineHydrationRun && !exactHydrationBase && (!baselineRun || baselineRun.id !== baselineHydrationRun.id || exactBase)) {
+  } else if (exactHydrationBase === false && (!baselineRun || !baselineHydrationRun || baselineRun.id !== baselineHydrationRun.id || exactBase)) {
     warnings.push("> Federation hydration deltas use a recent successful `main` measurement. The exact base has no usable hydration measurement.");
   }
   if (missingScenarios.length) {
@@ -791,15 +793,22 @@ function buildHydrationSection(current, baseline, {
   };
 }
 
+function orderByProviders(rows, providers) {
+  const byProvider = new Map(rows.map((row) => [row.provider, row]));
+  return Object.keys(providers).flatMap((provider) => byProvider.has(provider) ? [byProvider.get(provider)] : []);
+}
+
 function titleTrafficRows(defaultResult, mcpResult) {
   const turns = (scenario, provider, first, next) => [
     { scenario: `${scenario} first turn`, provider, traffic: first },
     { scenario: `${scenario} follow-up`, provider, traffic: next },
   ];
-  const defaults = defaultResult?.version >= DEFAULT_TITLE_SPLIT_VERSION ? defaultResult.results : [];
+  const defaults = defaultResult?.version >= DEFAULT_TITLE_SPLIT_VERSION
+    ? orderByProviders(defaultResult.results, PROVIDERS) : [];
   const catalogs = mcpResult?.version >= MCP_TITLE_SPLIT_VERSION
-    ? [...mcpResult.results, ...(mcpResult.thirdParty ? [mcpResult.thirdParty] : [])] : [];
-  const toolUse = mcpResult?.version >= MCP_TITLE_SPLIT_VERSION ? mcpResult.toolUse : [];
+    ? [...orderByProviders(mcpResult.results, PROVIDERS), ...(mcpResult.thirdParty ? [mcpResult.thirdParty] : [])] : [];
+  const toolUse = mcpResult?.version >= MCP_TITLE_SPLIT_VERSION
+    ? orderByProviders(mcpResult.toolUse, TOOL_USE_PROVIDERS) : [];
   return [
     ...defaults.flatMap(({ provider, title }) => turns("Default", provider, title.first, title.next)),
     ...catalogs.flatMap(({ provider, first, next }) => turns("240 tools", provider, first.title, next.title)),
@@ -957,13 +966,35 @@ function findAttemptArtifact(artifacts, attempt, kind = "default") {
     && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= MAX_ARTIFACT_BYTES);
 }
 
-async function downloadMeasurement(github, repo, run, core, kind = "default") {
-  if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return undefined;
+const ARTIFACT_LIST_PAGE_SIZE = 100;
+
+async function listRunArtifacts(github, repo, run, core) {
+  if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return { artifacts: null, truncated: false, failed: false };
   try {
     const { data } = await github.rest.actions.listWorkflowRunArtifacts({
-      ...repo, run_id: run.id, name: `${artifactName(kind)}-attempt-${run.run_attempt}`, per_page: 100,
+      ...repo, run_id: run.id, per_page: ARTIFACT_LIST_PAGE_SIZE,
     });
-    const artifact = findAttemptArtifact(data.artifacts, run.run_attempt, kind);
+    const artifacts = data.artifacts ?? [];
+    const truncated = artifacts.length >= ARTIFACT_LIST_PAGE_SIZE
+      || (Number.isSafeInteger(data.total_count) && data.total_count > artifacts.length);
+    return { artifacts, truncated, failed: false };
+  } catch {
+    core.info(`Could not read model request artifact for run ${run.id} attempt ${run.run_attempt}.`);
+    return { artifacts: null, truncated: false, failed: true };
+  }
+}
+
+async function downloadMeasurement(github, repo, run, core, kind = "default", runListing = null) {
+  if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return undefined;
+  if (runListing?.failed) return undefined;
+  try {
+    let artifact = runListing?.artifacts ? findAttemptArtifact(runListing.artifacts, run.run_attempt, kind) : undefined;
+    if (!artifact && (!runListing || runListing.truncated)) {
+      const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+        ...repo, run_id: run.id, name: `${artifactName(kind)}-attempt-${run.run_attempt}`, per_page: ARTIFACT_LIST_PAGE_SIZE,
+      });
+      artifact = findAttemptArtifact(data.artifacts, run.run_attempt, kind);
+    }
     if (!artifact) return undefined;
     const archive = await github.rest.actions.downloadArtifact({
       ...repo, artifact_id: artifact.id, archive_format: "zip",
@@ -992,10 +1023,11 @@ async function findBaseline(github, repo, source, current, currentMcp, currentHy
   const candidates = new Map([...exactRuns, ...recentRuns].map((run) => [run.id, run]));
   const comparison = {};
   for (const run of candidates.values()) {
+    const runListing = await listRunArtifacts(github, repo, run, core);
     const [baseline, baselineMcp, baselineHydration] = await Promise.all([
-      current && !comparison.baseline ? downloadMeasurement(github, repo, run, core) : undefined,
-      currentMcp && !comparison.baselineMcp ? downloadMeasurement(github, repo, run, core, "mcp") : undefined,
-      currentHydration && !comparison.baselineHydration ? downloadMeasurement(github, repo, run, core, "hydration") : undefined,
+      current && !comparison.baseline ? downloadMeasurement(github, repo, run, core, "default", runListing) : undefined,
+      currentMcp && !comparison.baselineMcp ? downloadMeasurement(github, repo, run, core, "mcp", runListing) : undefined,
+      currentHydration && !comparison.baselineHydration ? downloadMeasurement(github, repo, run, core, "hydration", runListing) : undefined,
     ]);
     const selected = { id: run.id, sha: run.head_sha };
     const exact = run.head_sha === baseSha;
@@ -1022,11 +1054,12 @@ async function publish({ github, context, core }) {
   const matchedPull = await findPull(github, context, run);
   if (!matchedPull) return core.info("No unique current pull request matches this CI run.");
   const pullNumber = matchedPull.number;
+  const runListing = await listRunArtifacts(github, context.repo, run, core);
   const [measurement, mcpMeasurement, currentWire, hydrationMeasurement] = await Promise.all([
-    downloadMeasurement(github, context.repo, run, core),
-    downloadMeasurement(github, context.repo, run, core, "mcp"),
-    downloadMeasurement(github, context.repo, run, core, "wire"),
-    downloadMeasurement(github, context.repo, run, core, "hydration"),
+    downloadMeasurement(github, context.repo, run, core, "default", runListing),
+    downloadMeasurement(github, context.repo, run, core, "mcp", runListing),
+    downloadMeasurement(github, context.repo, run, core, "wire", runListing),
+    downloadMeasurement(github, context.repo, run, core, "hydration", runListing),
   ]);
   const current = measurement?.baseSha ? measurement : undefined;
   const currentMcp = mcpMeasurement?.baseSha === null ? undefined : mcpMeasurement;

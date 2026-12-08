@@ -640,3 +640,49 @@ it.skipIf(process.platform === "win32")("enforces fork-PR baseSha matching and a
   await report.publish(nullBaseFork);
   expect(nullBaseFork.comments).toHaveLength(0);
 });
+
+it.skipIf(process.platform === "win32")("lists each run's artifacts once per run when complete and falls back to name filtering when truncated", async () => {
+  const api = fixtureApi();
+  const prDefault = archiveFixture(JSON.stringify({ ...splitResult(100, 200), baseSha: mainSha }));
+  const prMcp = archiveFixture(JSON.stringify({ ...splitMcpResult(100, 200), baseSha: mainSha }), "model-request-mcp-result.json");
+  const prHydration = archiveFixture(JSON.stringify(hydrationResult({ baseSha: mainSha })), "federation-hydration-result.json");
+  const mainDefault = archiveFixture(JSON.stringify(splitResult(100, 200)));
+  const mainMcp = archiveFixture(JSON.stringify(splitMcpResult(100, 200)), "model-request-mcp-result.json");
+  const mainHydration = archiveFixture(JSON.stringify(hydrationResult({ baseSha: null })), "federation-hydration-result.json");
+
+  api.upload(api.run, prDefault);
+  api.upload(api.run, prMcp, "mcp");
+  api.upload(api.run, prHydration, "hydration");
+  api.upload(api.exact, mainDefault);
+  api.upload(api.exact, mainMcp, "mcp");
+  api.upload(api.exact, mainHydration, "hydration");
+
+  await report.publish(api);
+  expect(api.comments).toHaveLength(1);
+  // One artifact listing for the PR run and one for the exact main run (2 total instead of 7).
+  expect(api.github.rest.actions.listWorkflowRunArtifacts).toHaveBeenCalledTimes(2);
+
+  // When a run has more than 100 retained artifacts (truncated page 1), fall back to name-filtered lookup.
+  const truncatedApi = fixtureApi();
+  const hiddenHydration = { id: 9999, name: "federation-hydration-results-attempt-1", size_in_bytes: prHydration.length };
+  truncatedApi.downloads.set(hiddenHydration.id, prHydration);
+  truncatedApi.github.rest.actions.listWorkflowRunArtifacts.mockImplementation(({ run_id, name }) => {
+    if (run_id !== truncatedApi.run.id) return Promise.resolve({ data: { total_count: 0, artifacts: [] } });
+    if (name === hiddenHydration.name) return Promise.resolve({ data: { total_count: 1, artifacts: [hiddenHydration] } });
+    return Promise.resolve({
+      data: {
+        total_count: 105,
+        artifacts: name ? [] : Array.from({ length: 100 }, (_, i) => ({
+          id: i + 1, name: `unrelated-artifact-${i}`, size_in_bytes: 100,
+        })),
+      },
+    });
+  });
+
+  await report.publish(truncatedApi);
+  expect(truncatedApi.comments).toHaveLength(1);
+  expect(stripDetails(truncatedApi.comments[0].body)).toContain("| Federation hydration | ✅ |");
+  expect(truncatedApi.github.rest.actions.listWorkflowRunArtifacts).toHaveBeenCalledWith(
+    expect.objectContaining({ run_id: truncatedApi.run.id, name: "federation-hydration-results-attempt-1" }),
+  );
+});
