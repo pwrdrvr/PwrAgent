@@ -98,6 +98,8 @@ test("thread card keeps WCAG 2.5.3 Label in Name while folder and branch rows sh
 // hover-bridge strip outside the card border unclipped.
 for (const viewportHeight of [460, 520]) {
   test(`hosted sidebar thread card stays inside short viewport (${viewportHeight}px) when Snooze expands`, async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.setViewportSize({ width: 900, height: viewportHeight });
     await page.goto("/thread-info-card.html?hosted=1&scenario=longest");
     const card = page.locator(".sidebar-thread-card");
@@ -177,6 +179,7 @@ for (const viewportHeight of [460, 520]) {
     await expect(card).toBeVisible();
     expect(scrolled.scrollTop).toBeGreaterThan(0);
     expect(scrolled.actionsBottom).toBeLessThanOrEqual(scrolled.cardBottom + 0.5);
+    expect(pageErrors, "no uncaught errors while hosting the thread card").toEqual([]);
   });
 }
 
