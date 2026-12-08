@@ -46,6 +46,9 @@ const IMAGE_MIME_TYPES = new Map<string, string>([
   [".webp", "image/webp"],
 ]);
 
+const ALLOWED_FEDERATED_IMAGE_MIME_TYPES = new Set<string>(IMAGE_MIME_TYPES.values());
+const MAX_FEDERATED_IMAGE_BASE64_CHARS = Math.ceil(MAX_TRANSCRIPT_IMAGE_BYTES / 3) * 4 + 64;
+
 const DATA_IMAGE_EXTENSIONS = new Map<string, string>([
   ["image/avif", "avif"],
   ["image/bmp", "bmp"],
@@ -869,11 +872,25 @@ async function federatedTranscriptImageUrlForMessaging(
 export function decodeFederatedTranscriptImageResponse(
   remote: FederatedTranscriptImageResponse,
 ): { bytes: Buffer; mimeType: string } | undefined {
+  if (
+    !remote
+    || typeof remote !== "object"
+    || typeof remote.mimeType !== "string"
+    || typeof remote.dataBase64 !== "string"
+    || remote.dataBase64.length === 0
+    || remote.dataBase64.length > MAX_FEDERATED_IMAGE_BASE64_CHARS
+  ) {
+    return undefined;
+  }
+  // Exact canonical MIME match prevents parameter/whitespace/CRLF injection
+  // (for example, `image/svg+xml; charset=utf-8` bypassing the SVG CSP guard).
   const mimeType = remote.mimeType.toLowerCase();
+  if (!ALLOWED_FEDERATED_IMAGE_MIME_TYPES.has(mimeType)) {
+    return undefined;
+  }
   const bytes = Buffer.from(remote.dataBase64, "base64");
   if (
-    !mimeType.startsWith("image/")
-    || bytes.byteLength === 0
+    bytes.byteLength === 0
     || bytes.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
   ) {
     return undefined;
@@ -1829,6 +1846,24 @@ export async function resolveTranscriptImageProtocolRequest(
   return await resolveTranscriptImageFile(sourcePath, options);
 }
 
+/** Opens a resolved local transcript image without following symlinks and enforces size bounds. */
+export async function readLocalTranscriptImageBytes(filePath: string): Promise<Buffer> {
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const fileStat = await file.stat();
+    if (
+      !fileStat.isFile()
+      || fileStat.size === 0
+      || fileStat.size > MAX_TRANSCRIPT_IMAGE_BYTES
+    ) {
+      throw new Error("Transcript image size is not supported");
+    }
+    return await file.readFile();
+  } finally {
+    await file.close();
+  }
+}
+
 export async function readTranscriptImageProtocolRequest(
   requestUrl: string,
   options?: TranscriptImageProtocolOptions,
@@ -1841,45 +1876,45 @@ export async function readTranscriptImageProtocolRequest(
     throw new Error(resolution.message);
   }
 
-  const fileStat = await stat(resolution.path);
-  if (fileStat.size === 0 || fileStat.size > MAX_TRANSCRIPT_IMAGE_BYTES) {
-    throw new Error("transcript image size is not supported");
-  }
-  const bytes = await readFile(resolution.path);
+  const bytes = await readLocalTranscriptImageBytes(resolution.path);
   return {
     dataBase64: bytes.toString("base64"),
     mimeType: resolution.mimeType,
   };
 }
 
-/** Match the image protocol's approved local roots before exposing bytes. */
+/** Match the image protocol's approved local roots or federation trust checks before exposing bytes. */
 export async function readTranscriptImageForRenderer(
   requestUrl: string,
-  options?: TranscriptImageProtocolOptions,
+  options?: TranscriptImageProtocolOptions & TranscriptImageProtocolInstallOptions,
 ): Promise<FederatedTranscriptImageResponse> {
+  const federatedRequest = decodeFederatedTranscriptImageProtocolRequest(requestUrl);
+  if (federatedRequest) {
+    if (!options?.resolveFederatedImage) {
+      throw new Error("Federated transcript image transport unavailable");
+    }
+    const image = decodeFederatedTranscriptImageResponse(
+      await options.resolveFederatedImage(federatedRequest),
+    );
+    if (!image) {
+      throw new Error("Invalid federated transcript image response");
+    }
+    return {
+      dataBase64: image.bytes.toString("base64"),
+      mimeType: image.mimeType,
+    };
+  }
   if (!requestUrl.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`)) {
-    throw new Error("Only local transcript images can be read");
+    throw new Error("Only local or federated transcript images can be read");
   }
   const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
   if (!resolution.ok) throw new Error(resolution.message);
 
-  const file = await open(resolution.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const fileStat = await file.stat();
-    if (
-      !fileStat.isFile()
-      || fileStat.size === 0
-      || fileStat.size > MAX_TRANSCRIPT_IMAGE_BYTES
-    ) {
-      throw new Error("Transcript image size is not supported");
-    }
-    return {
-      dataBase64: (await file.readFile()).toString("base64"),
-      mimeType: resolution.mimeType,
-    };
-  } finally {
-    await file.close();
-  }
+  const bytes = await readLocalTranscriptImageBytes(resolution.path);
+  return {
+    dataBase64: bytes.toString("base64"),
+    mimeType: resolution.mimeType,
+  };
 }
 
 function decodeTranscriptImageProtocolRequest(requestUrl: string): string | undefined {

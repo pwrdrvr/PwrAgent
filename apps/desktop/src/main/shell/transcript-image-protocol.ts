@@ -1,6 +1,14 @@
 import { protocol } from "electron";
-import { readFile } from "node:fs/promises";
-import { TRANSCRIPT_IMAGE_PROTOCOL_SCHEME, decodeFederatedTranscriptImageProtocolRequest, decodeFederatedTranscriptImageResponse, resolveTranscriptImageProtocolRequest, transcriptImageResponse, type TranscriptImageProtocolInstallOptions } from "../transcript-images";
+import {
+  TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
+  decodeFederatedTranscriptImageProtocolRequest,
+  decodeFederatedTranscriptImageResponse,
+  readLocalTranscriptImageBytes,
+  resolveTranscriptImageProtocolRequest,
+  transcriptImageResponse,
+  type TranscriptImageProtocolInstallOptions,
+  type TranscriptImageProtocolOptions,
+} from "../transcript-images";
 export * from "../transcript-images";
 export function registerTranscriptImageProtocolScheme(): void {
   protocol.registerSchemesAsPrivileged([
@@ -16,7 +24,7 @@ export function registerTranscriptImageProtocolScheme(): void {
 }
 
 export function installTranscriptImageProtocol(
-  options: TranscriptImageProtocolInstallOptions = {},
+  options: TranscriptImageProtocolInstallOptions & TranscriptImageProtocolOptions = {},
 ): void {
   protocol.handle(TRANSCRIPT_IMAGE_PROTOCOL_SCHEME, async (request) => {
     const federatedRequest = decodeFederatedTranscriptImageProtocolRequest(
@@ -52,7 +60,7 @@ export function installTranscriptImageProtocol(
       }
     }
 
-    const resolution = await resolveTranscriptImageProtocolRequest(request.url);
+    const resolution = await resolveTranscriptImageProtocolRequest(request.url, options);
     if (!resolution.ok) {
       return new Response(resolution.message, {
         status: resolution.status,
@@ -60,7 +68,17 @@ export function installTranscriptImageProtocol(
       });
     }
 
-    const bytes = await readFile(resolution.path);
-    return transcriptImageResponse(bytes, resolution.mimeType);
+    try {
+      const bytes = await readLocalTranscriptImageBytes(resolution.path);
+      return transcriptImageResponse(bytes, resolution.mimeType);
+    } catch (error) {
+      return new Response(
+        error instanceof Error ? error.message : "transcript image could not be read",
+        {
+          status: 400,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        },
+      );
+    }
   });
 }

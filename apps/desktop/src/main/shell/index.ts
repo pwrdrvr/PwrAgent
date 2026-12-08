@@ -1719,7 +1719,19 @@ export function bootstrapApp(): void {
     registerApplicationIpcHandlers();
     registerAutomationIpcHandlers();
     registerAppMetadataIpcHandlers();
-    registerClipboardIpcHandlers();
+    const resolveFederatedTranscriptImage = async ({
+      instanceId,
+      url,
+    }: {
+      instanceId: string;
+      url: string;
+    }) =>
+      await getDesktopFederationRuntime()
+        .remoteBackend({ scope: "remote", instanceId })
+        .readTranscriptImage({ url });
+    registerClipboardIpcHandlers({
+      resolveFederatedImage: resolveFederatedTranscriptImage,
+    });
     registerAppUpdateIpcHandlers({
       requestQuit: async (performQuit, beforeQuit) =>
         await requestQuit({ performQuit, beforeQuit, source: "update-install" }),
@@ -1730,10 +1742,7 @@ export function bootstrapApp(): void {
     registerStarMapIpcHandlers();
     registerImageNormalizationIpcHandlers();
     installTranscriptImageProtocol({
-      resolveFederatedImage: async ({ instanceId, url }) =>
-        await getDesktopFederationRuntime()
-          .remoteBackend({ scope: "remote", instanceId })
-          .readTranscriptImage({ url }),
+      resolveFederatedImage: resolveFederatedTranscriptImage,
     });
     registerPreloadLogIpcHandlers();
     registerProfilesIpcHandlers({
