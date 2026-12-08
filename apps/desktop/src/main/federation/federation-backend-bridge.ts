@@ -1,5 +1,33 @@
-import type { BoundedDurableTurnStart, DurableTurnPayload } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
+import {
+  pickFederatedForkThreadIngress,
+  pickFederatedReplaceQueuedMessageIngress,
+  pickFederatedStartThreadIngress,
+  pickFederatedStartTurnIngress,
+  pickFederatedSteerTurnIngress,
+  type FederationReplaceQueuedMessageRequest,
+  type FederationStartTurnRequest,
+  type FederationWireTurnInputItem,
+} from "./federation-turn-ingress";
+export {
+  FEDERATION_FORK_THREAD_INGRESS_POLICY,
+  FEDERATION_REPLACE_QUEUED_MESSAGE_INGRESS_POLICY,
+  FEDERATION_START_THREAD_INGRESS_POLICY,
+  FEDERATION_START_TURN_INGRESS_POLICY,
+  FEDERATION_STEER_TURN_INGRESS_POLICY,
+  pickFederatedForkThreadIngress,
+  pickFederatedReplaceQueuedMessageIngress,
+  pickFederatedStartThreadIngress,
+  pickFederatedStartTurnIngress,
+  pickFederatedSteerTurnIngress,
+  type FederationReplaceQueuedMessageIngressFieldPolicy,
+  type FederationReplaceQueuedMessageRequest,
+  type FederationStartTurnIngressFieldPolicy,
+  type FederationStartTurnRequest,
+  type FederationStripOrForwardPolicy,
+  type FederationTurnInputBlobReference,
+  type FederationWireTurnInputItem,
+} from "./federation-turn-ingress";
 import { isAgentMemoryRead } from "@pwragent/shared/contracts/agent-memory";
 import { registerNavigationBackendHandlers, type NavigationBackendOperations } from "./federation-navigation-handlers";
 import { startTurnInputOutcome, steerInputOutcome, type TurnInputOutcome } from "./turn-input-viewers";
@@ -254,7 +282,6 @@ import type {
   SetThreadModelSettingsResponse,
   SteerTurnRequest,
   SteerTurnResponse,
-  StartTurnRequest,
   StartTurnResponse,
   StartReviewRequest,
   StartReviewResponse,
@@ -629,14 +656,6 @@ export type FederationReadTurnAssistantReplyResponse = {
   message: AppServerThreadMessage | null;
 };
 
-export type FederationStartTurnRequest = StartTurnRequest & {
-  /** Used only by the validated durable inbox path. */
-  boundedStart?: BoundedDurableTurnStart;
-  factoryBuilderIsolation?: DurableTurnPayload["factoryBuilderIsolation"];
-  messageOrigin?: AppServerThreadMessageOrigin;
-  delivery?: "new_turn";
-};
-
 /** The caller supplies the receiver's authenticated peer and messaging-route admission. */
 export function federationTurnInputSource(
   sourceInstanceId: string,
@@ -652,23 +671,6 @@ export function federationTurnInputSource(
     || typeof sender.threadId !== "string" || !sender.threadId.trim()) return "unknown";
   return resolveTurnInputSource({ messageOrigin });
 }
-
-export type FederationReplaceQueuedMessageRequest = {
-  backend: StartTurnRequest["backend"];
-  threadId: string;
-  queueEntryId: string;
-  input: AppServerTurnInputItem[];
-  messageOrigin?: AppServerThreadMessageOrigin;
-};
-
-export type FederationTurnInputBlobReference = {
-  type: "federationBlob";
-  transferId: string;
-};
-
-export type FederationWireTurnInputItem =
-  | AppServerTurnInputItem
-  | FederationTurnInputBlobReference;
 
 export type FederationStarMapIntakeAttachment =
   | Pick<AppServerLocalImageInputItem, "type" | "name" | "path">
@@ -2069,14 +2071,14 @@ export function registerFederationBackendHandlers(params: {
     FEDERATION_BACKEND_METHODS.startThread,
     async (envelope) =>
       await params.backend.startThread(
-        envelope.params as StartThreadRequest,
+        pickFederatedStartThreadIngress(envelope.params),
       ),
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.forkThread,
     async (envelope) =>
       await params.backend.forkThread(
-        envelope.params as ForkThreadRequest,
+        pickFederatedForkThreadIngress(envelope.params),
         {
           onCodexEnvironmentSetupProgress: (event) => {
             forwardEnvironmentSetupProgress(event, envelope.sourceInstanceId);
@@ -2087,26 +2089,25 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.startTurn,
     async (envelope) => {
-      const { turnInputSource: _claimedSource, boundedStart: _unvalidatedBoundedStart,
-        factoryBuilderIsolation: _unvalidatedFactoryIsolation, ...request } = envelope.params as Omit<
+      const rawRequest = envelope.params as Omit<
         FederationStartTurnRequest,
         "input"
       > & { input: FederationWireTurnInputItem[]; turnInputSource?: unknown };
       const messageOrigin = authenticateMessageOrigin({
-        messageOrigin: request.messageOrigin,
+        messageOrigin: rawRequest?.messageOrigin,
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
-        request.input,
+        rawRequest?.input,
         envelope.sourceInstanceId,
       );
-      const response = await params.backend.startTurn({
-        ...request,
-        input,
-        ...(messageOrigin ? { messageOrigin } : {}),
-      }, federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true));
+      const request = pickFederatedStartTurnIngress(rawRequest, input, messageOrigin);
+      const response = await params.backend.startTurn(
+        request,
+        federationTurnInputSource(envelope.sourceInstanceId, messageOrigin, true),
+      );
       turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
         startTurnInputOutcome(response));
       return response;
@@ -2118,18 +2119,20 @@ export function registerFederationBackendHandlers(params: {
       if (!params.backend.replaceQueuedMessage) {
         throw new Error("Queued message replacement is unavailable on this instance.");
       }
-      const request = envelope.params as Omit<FederationReplaceQueuedMessageRequest, "input"> & { input: FederationWireTurnInputItem[] };
+      const rawRequest = envelope.params as Omit<FederationReplaceQueuedMessageRequest, "input"> & { input: FederationWireTurnInputItem[] };
       const messageOrigin = authenticateMessageOrigin({
-        messageOrigin: request.messageOrigin,
+        messageOrigin: rawRequest?.messageOrigin,
         resolveSourceInstance: params.resolveSourceInstance,
         sourceInstanceId: envelope.sourceInstanceId,
       });
       const input = await resolveFederationTurnInput(
         params.resolveTurnInput,
-        request.input,
+        rawRequest?.input,
         envelope.sourceInstanceId,
       );
-      return await params.backend.replaceQueuedMessage({ ...request, input, messageOrigin });
+      return await params.backend.replaceQueuedMessage(
+        pickFederatedReplaceQueuedMessageIngress(rawRequest, input, messageOrigin),
+      );
     },
   );
   params.router.registerHandler(
@@ -2426,7 +2429,7 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.steerTurn,
     async (envelope) => {
-      const request = envelope.params as SteerTurnRequest;
+      const request = pickFederatedSteerTurnIngress(envelope.params);
       const response = await params.backend.steerTurn(request, "federation");
       turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
         steerInputOutcome(response));

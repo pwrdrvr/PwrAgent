@@ -20,6 +20,52 @@ import type { DurableTurnRequestStorage } from "./durable-turn-request-storage";
 
 export { DurableTurnRequestError } from "@pwragent/shared/contracts/durable-turn-requests";
 
+export type DurableTurnPayloadFieldPolicy = "allow";
+
+/**
+ * Exhaustive allowlist policy for `DurableTurnPayload` fields. Adding a new
+ * field to `StartTurnRequest` or `DurableTurnPayload` fails typecheck until
+ * explicitly classified here.
+ */
+export const DURABLE_TURN_PAYLOAD_POLICY = {
+  backend: "allow",
+  threadId: "allow",
+  input: "allow",
+  clientUserMessageId: "allow",
+  executionMode: "allow",
+  approvalPolicy: "allow",
+  sandbox: "allow",
+  model: "allow",
+  collaborationMode: "allow",
+  serviceTier: "allow",
+  reasoningEffort: "allow",
+  reasoningSummary: "allow",
+  fastMode: "allow",
+  reviewFix: "allow",
+  acpRuntime: "allow",
+  messageOrigin: "allow",
+  delivery: "allow",
+  boundedStart: "allow",
+  factoryBuilderIsolation: "allow",
+} as const satisfies Record<keyof DurableTurnPayload, DurableTurnPayloadFieldPolicy>;
+
+/**
+ * Exhaustive allowlist policy for `DurableSteerPayload` fields.
+ */
+export const DURABLE_STEER_PAYLOAD_POLICY = {
+  backend: "allow",
+  threadId: "allow",
+  input: "allow",
+  expectedTurnId: "allow",
+} as const satisfies Record<keyof DurableSteerPayload, DurableTurnPayloadFieldPolicy>;
+
+const ALLOWED_DURABLE_TURN_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(DURABLE_TURN_PAYLOAD_POLICY),
+);
+const ALLOWED_DURABLE_STEER_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(DURABLE_STEER_PAYLOAD_POLICY),
+);
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const STALE_DISPATCH_MS = 5 * 60_000;
 type Receipt = DurableTurnReceipt | DurableSteerReceipt;
@@ -72,10 +118,11 @@ export class DurableTurnRequestService {
       || "queueEntryId" in request || "federationTarget" in request
       || request.input.some((item) => !item || typeof item !== "object" || item.type === ("federationBlob" as string))) this.fail("request_invalid");
     const allowed = operation === "steerTurn"
-      ? new Set(["backend", "threadId", "input", "expectedTurnId"])
-      : new Set(["backend", "threadId", "input", "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode", "serviceTier", "reasoningEffort", "reasoningSummary", "fastMode", "clientUserMessageId", "acpRuntime", "messageOrigin", "delivery", "boundedStart", "factoryBuilderIsolation"]);
+      ? ALLOWED_DURABLE_STEER_KEYS
+      : ALLOWED_DURABLE_TURN_KEYS;
     if (Object.keys(request).some((key) => !allowed.has(key))
       || ("delivery" in request && request.delivery !== undefined && request.delivery !== "new_turn")
+      || ("reviewFix" in request && request.reviewFix !== undefined && typeof request.reviewFix !== "boolean")
       || ("clientUserMessageId" in request && request.clientUserMessageId !== undefined
         && (typeof request.clientUserMessageId !== "string" || !request.clientUserMessageId || request.clientUserMessageId.length > 512))) this.fail("request_invalid");
     if (operation === "steerTurn" && (!("expectedTurnId" in request)

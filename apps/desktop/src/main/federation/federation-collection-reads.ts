@@ -120,6 +120,56 @@ export function validateArchivedThreadLookup(
   return new Set(request.threadIds);
 }
 
+export type FederationArchivedThreadSummaryFieldPolicy = "forward" | "strip";
+
+/**
+ * Exhaustive projection policy for `projectFederationArchivedThreads`. Adding
+ * a field to `AppServerThreadSummary` fails typecheck until its archived-lookup
+ * wire disposition is declared here.
+ */
+export const FEDERATION_ARCHIVED_THREAD_SUMMARY_POLICY = {
+  contextWindow: "strip",
+  id: "forward",
+  title: "forward",
+  titleSource: "forward",
+  threadStatus: "strip",
+  isPinned: "strip",
+  summary: "strip",
+  projectKey: "forward",
+  createdAt: "forward",
+  updatedAt: "forward",
+  archivedAt: "forward",
+  archiveRetentionStartedAt: "strip",
+  archiveRetentionProtectedReason: "strip",
+  linkedDirectories: "forward",
+  gitBranch: "strip",
+  gitOriginUrl: "strip",
+  observedGitBranch: "strip",
+  gitWorkingState: "strip",
+  source: "forward",
+  executionMode: "strip",
+  model: "strip",
+  serviceTier: "strip",
+  reasoningEffort: "strip",
+  fastMode: "strip",
+  acpRuntime: "strip",
+  jobMonitorCreationControl: "strip",
+  workspaceHandoff: "strip",
+  workspaceMissing: "strip",
+  workspaceHibernated: "strip",
+  codexEnvironmentRuntime: "strip",
+  worktreeSnapshots: "strip",
+  codexNativeSubAgent: "strip",
+  codexNativeSubAgents: "strip",
+} as const satisfies Record<
+  keyof AppServerThreadSummary,
+  FederationArchivedThreadSummaryFieldPolicy
+>;
+
+const ARCHIVED_THREAD_SUMMARY_FORWARD_KEYS = (
+  Object.keys(FEDERATION_ARCHIVED_THREAD_SUMMARY_POLICY) as Array<keyof AppServerThreadSummary>
+).filter((key) => FEDERATION_ARCHIVED_THREAD_SUMMARY_POLICY[key] === "forward");
+
 /** Exact-ID proof, not a fuzzy search or a viewer-side archive scan. */
 export function projectFederationArchivedThreads(
   threads: readonly AppServerThreadSummary[],
@@ -132,17 +182,16 @@ export function projectFederationArchivedThreads(
       ids.delete(thread.id);
       return true;
     })
-      .map((thread): AppServerThreadSummary => ({
-        id: thread.id,
-        source: thread.source,
-        title: thread.title,
-        titleSource: thread.titleSource,
-        archivedAt: thread.archivedAt,
-        projectKey: thread.projectKey,
-        updatedAt: thread.updatedAt,
-        createdAt: thread.createdAt,
-        linkedDirectories: thread.linkedDirectories,
-      })),
+      .map((thread): AppServerThreadSummary => {
+        const projected: Record<string, unknown> = {};
+        for (const key of ARCHIVED_THREAD_SUMMARY_FORWARD_KEYS) {
+          const value = thread[key];
+          if (value !== undefined) {
+            projected[key] = value;
+          }
+        }
+        return projected as AppServerThreadSummary;
+      }),
   };
   assertCollectionBytes(result);
   return result;

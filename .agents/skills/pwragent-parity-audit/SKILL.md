@@ -75,7 +75,7 @@ Run the focused checks matching the files you touched:
 ## High-value targets for follow-up audits
 
 When running an open-ended audit sweep, prioritize:
-1. Claude and ACP live `item/started` + `item/completed` transcript items vs. hydrated `readThread` replay normalization (including tool attachments, subagent calls, and reasoning/plan entries).
-2. Federation RPC request/response mappers and parameter parsers in `federation-backend-bridge.ts`, `desktop-app-server-service.ts`, and `agent-ipc.ts` that still reconstruct fields manually instead of spreading or deriving from a policy table.
+1. Claude and ACP live `item/started` + `item/completed` transcript items vs. hydrated `readThread` replay normalization (tool images on `commandExecution`/`dynamicToolCall`, `acp-tool-images.ts` MIME/WHATWG validation, `claudeActivityItem` shell-command image retention, subagent calls, and reasoning/plan entries).
+2. Any newly added Federation RPC handler, durable request payload, or summary allowlist — enforce compile-time `satisfies Record<keyof T, Policy>` tables (see `federation-turn-ingress.ts`, `durable-turn-request-service.ts`, `navigation-search-result.ts`, and `federation-collection-reads.ts`).
 3. Cross-surface projections (Main thread view vs. Star Map / Messaging / Remote Window) for newly added `NavigationThreadSummary`, `AppServerThreadEntry`, or `AppServerThreadActivityDetail` fields.
 4. Any new custom protocol URL scheme or peer-supplied media/resource ingress path — verify WHATWG scheme normalization and peer-scoping parity across live, hydrated, and queued-turn paths.
