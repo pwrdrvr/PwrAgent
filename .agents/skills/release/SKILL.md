@@ -357,13 +357,23 @@ failed logs once the run has concluded:
 gh run view <run-id> --log-failed
 ```
 
-After success, verify the release and generated assets:
+After the original tag-push run concludes successfully, inspect the public
+release metadata and choose the exact installer for the smoke-test machine.
+For example, on Apple Silicon:
 
 ```bash
-gh release view v<version>
-gh release download v<version> --dir .local/release/v<version>
-ls .local/release/v<version>
+RELEASE_TAG=v<version>
+gh release view "$RELEASE_TAG" --repo pwrdrvr/PwrAgent --json assets,body,isPrerelease
+ASSET="PwrAgent-${RELEASE_TAG#v}-arm64.dmg"
+python3 scripts/build-artifact.py --smoke-asset "$RELEASE_TAG" "$ASSET" \
+  --output ".local/release/$RELEASE_TAG/$ASSET"
 ```
+
+The smoke command uses the original Actions build artifact and verifies the
+chosen file against the published SHA-256 and size before use. Smoke-test the
+verified installer with the native signature and install checks in the desktop
+release runbook. If the build is still running, wait for it to finish. If the
+artifact is missing or expired, treat that as a blocker.
 
 Expect these signed and notarized macOS assets:
 
@@ -430,21 +440,25 @@ Promote only a suffix-free tag, and only once all of these hold:
   is attached and names the published version.
 - The release body carries the matching `CHANGELOG.md` entry.
 - The build has been smoke-checked on at least one machine.
+- The original tag-push run concluded successfully, the npm receipt was
+  verified, and the original macOS and Windows Actions artifacts are retained.
 
 ```bash
-gh release edit v<version> --repo pwrdrvr/PwrAgent --latest --prerelease=false
+RELEASE_TAG=v<version>
+python3 scripts/build-artifact.py --preflight-promotion "$RELEASE_TAG" &&
+  gh release edit "$RELEASE_TAG" --repo pwrdrvr/PwrAgent --latest --prerelease=false
 ```
 
 No retag is needed. Clearing the flag moves a suffix-free tag from Stable
 Prerelease into Stable Latest.
 
 After promotion, follow the package-manager distribution runbook through
-platform validation, Homebrew/Winget submissions, review/merge and refreshed
-client publication checks. If the promotion did not trigger the workflow,
-dispatch `package-manager-distribution.yml` with `submit=true`. Validate
-architecture-specific released artifacts and actual downloaded checksums,
-signature/notarization, fresh install and previous-version upgrade. Never
-substitute an alias URL, an unsigned build or a guessed hash.
+Homebrew's automatic tap publication, Winget submission and review, and
+refreshed client publication checks. If the promotion did not trigger Winget,
+dispatch `package-manager-distribution.yml` with `submit=true`. Validate the
+verified, architecture-specific build artifacts, signatures/notarization,
+fresh installation and upgrade from the previous version. Use the versioned
+asset URLs and verified hashes in the package-manager manifests.
 
 The release handoff must report both channel versions and outcomes. Link each
 pending PR or failed run, name any credential/CLA/review/index/cache blocker,

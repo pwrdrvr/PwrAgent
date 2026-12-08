@@ -53,6 +53,15 @@ expiry or validator changes. Identical successful unpublished validations reuse
 trusted success records; changed inputs require fresh coverage using artifact
 bytes. Missing caches never authorize release-download fallback.
 
+On Dec 4, 2026 UTC, promoting v1.6.3 while its original run still awaited npm
+verification triggered a Winget prepare failure. The installer archives were
+already retained, but the run had yet to conclude successfully. Winget stopped
+at artifact selection. The original run completed at 21:43 UTC, and the later
+tap run used its DMGs and seeded the Homebrew caches.
+[Winget prepare](https://github.com/pwrdrvr/PwrAgent/actions/runs/47426335721),
+[original build](https://github.com/pwrdrvr/PwrAgent/actions/runs/47199018682),
+[tap reconciliation](https://github.com/pwrdrvr/homebrew-tap/actions/runs/47433518008).
+
 ## Winget validation and submission
 
 `package-manager-distribution.yml` is scoped to Winget. Preparation audits public
@@ -121,7 +130,8 @@ downloaded-byte integrity, native install/upgrade success, or client discovery.
 
 ## Stable promotion and verification
 
-1. Promote the authorized stable release; keep product publication separate from
+1. Follow the [promotion preflight](desktop-release-runbook.md#promoting-a-release-to-latest)
+   before promoting the authorized stable release. Keep product publication separate from
    package-manager repair. Events emitted by `GITHUB_TOKEN` may not start another
    workflow, so explicitly dispatch `homebrew.yml` if immediate follow-up is
    needed. The tap schedule independently reconciles missed events.
