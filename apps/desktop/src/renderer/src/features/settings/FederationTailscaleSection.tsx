@@ -27,6 +27,7 @@ import {
   tailscaleDeviceNotice,
   tailscaleDeviceSummary,
   tailscaleDiagnosticCommandLine,
+  tailscaleExampleDnsSuffix,
   tailscaleInterfaceSummary,
   tailscaleSectionChip,
   type TailscalePrereqCheck,
@@ -66,7 +67,7 @@ export type FederationTailscaleSectionProps = {
   onPublicUrlChanged?: () => void;
   onStatusLoaded?: (
     status: FederationTailscaleStatus,
-    advertisedEndpointsPreview?: string[],
+    preview?: { hasPreview: boolean; endpoints?: string[] },
   ) => void;
   focusModeField: () => void;
 };
@@ -161,10 +162,10 @@ export function FederationTailscaleSection(
         const response = await desktopApi.readFederationTailscaleStatus({});
         if (generation !== requestGenerationRef.current) return;
         setStatus(response.status);
-        onStatusLoadedRef.current?.(
-          response.status,
-          response.advertisedEndpointsPreview,
-        );
+        onStatusLoadedRef.current?.(response.status, {
+          hasPreview: true,
+          endpoints: response.advertisedEndpointsPreview,
+        });
       } catch (err) {
         if (generation !== requestGenerationRef.current) return;
         setInlineError({
@@ -287,7 +288,9 @@ export function FederationTailscaleSection(
       await onSettingsChanged();
       await loadStatus();
       setDirectMessage(
-        "Listen host saved as 0.0.0.0. If macOS asks whether PwrAgent may accept incoming connections, choose Allow.",
+        status?.platform === "darwin"
+          ? "Listen host saved as 0.0.0.0. If macOS asks whether PwrAgent may accept incoming connections, choose Allow."
+          : "Listen host saved as 0.0.0.0.",
       );
     } catch {
       setInlineError({
@@ -354,6 +357,10 @@ export function FederationTailscaleSection(
 
   const runTailscaleAction = async (action: FederationTailscaleAction) => {
     if (isBusy || !desktopApi?.configureFederationTailscale) return;
+    // Supersede any in-flight `loadStatus()` so a stale status response can
+    // never overwrite this action's result or diagnostic state.
+    const actionGeneration = ++requestGenerationRef.current;
+    setLoading(false);
     const errorTarget: InlineErrorTarget =
       action === "funnel-on" || action === "funnel-off" ? "funnel" : "serve";
     setInlineError(undefined);
@@ -364,8 +371,9 @@ export function FederationTailscaleSection(
         action,
         listenPort,
       });
+      if (actionGeneration !== requestGenerationRef.current) return;
       setStatus(response.status);
-      onStatusLoadedRef.current?.(response.status);
+      onStatusLoadedRef.current?.(response.status, { hasPreview: false });
       if (response.diagnosticCode) {
         if (response.diagnosticCode === "linux-operator-required") {
           setLastRefusedAction(action);
@@ -393,6 +401,7 @@ export function FederationTailscaleSection(
         window.setTimeout(() => makePrivateBtnRef.current?.focus(), 0);
       }
     } catch (err) {
+      if (actionGeneration !== requestGenerationRef.current) return;
       setInlineError({
         target: errorTarget,
         message: stripIpcErrorPrefix(
@@ -440,6 +449,52 @@ export function FederationTailscaleSection(
       ))}
     </ul>
   );
+
+  const renderOperatorNotice = (
+    scope: "serve" | "funnel",
+    retryAction: FederationTailscaleAction,
+  ) => {
+    const surfaceName = scope === "funnel" ? "Funnel" : "Serve";
+    const copyKey = `operator-cmd-${scope}`;
+    return (
+      <div
+        className="tailscale-setup__notice tailscale-setup__notice--warn"
+        role="note"
+      >
+        <div className="tailscale-setup__notice-title">
+          <span className="tailscale-setup__notice-kind">Linux</span>
+          Let PwrAgent change Tailscale {surfaceName}
+        </div>
+        <p>
+          On Linux, only root or Tailscale’s operator can change {surfaceName}.
+          Run this once in a terminal, then try again.
+        </p>
+        <div className="tailscale-setup__command">
+          <code>sudo tailscale set --operator=$USER</code>
+          <button
+            className="button button--ghost tailscale-copy"
+            type="button"
+            aria-label="Copy sudo tailscale set --operator=$USER"
+            onClick={() =>
+              void copyValue(copyKey, "sudo tailscale set --operator=$USER")
+            }
+          >
+            {copiedKey === copyKey ? "Copied" : "Copy"}
+          </button>
+        </div>
+        <div className="settings-button-row">
+          <button
+            className="button button--secondary"
+            type="button"
+            disabled={isBusy || !desktopApi?.configureFederationTailscale}
+            onClick={() => void runTailscaleAction(retryAction)}
+          >
+            Try again
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   const renderThisComputerField = () => (
     <SettingsField
@@ -704,7 +759,7 @@ export function FederationTailscaleSection(
                     <p className="tailscale-route__meta">
                       The gateway’s Direct address looks like{" "}
                       <code>
-                        ws://gateway.{status?.tailnetName ?? "tailnet.ts.net"}:47830
+                        ws://gateway.{tailscaleExampleDnsSuffix(status)}:47830
                       </code>
                       . Copy it from the gateway’s Settings → Federation →
                       Tailscale.
@@ -871,55 +926,16 @@ export function FederationTailscaleSection(
                     </>
                   ) : null}
 
-                  {serve.showOperatorNotice ? (
-                    <div
-                      className="tailscale-setup__notice tailscale-setup__notice--warn"
-                      role="note"
-                    >
-                      <div className="tailscale-setup__notice-title">
-                        <span className="tailscale-setup__notice-kind">
-                          Linux
-                        </span>
-                        Let PwrAgent change Tailscale Serve
-                      </div>
-                      <p>
-                        On Linux, only root or Tailscale’s operator can change
-                        Serve. Run this once in a terminal, then try again.
-                      </p>
-                      <div className="tailscale-setup__command">
-                        <code>sudo tailscale set --operator=$USER</code>
-                        <button
-                          className="button button--ghost tailscale-copy"
-                          type="button"
-                          aria-label="Copy sudo tailscale set --operator=$USER"
-                          onClick={() =>
-                            void copyValue(
-                              "operator-cmd",
-                              "sudo tailscale set --operator=$USER",
-                            )
-                          }
-                        >
-                          {copiedKey === "operator-cmd" ? "Copied" : "Copy"}
-                        </button>
-                      </div>
-                      <div className="settings-button-row">
-                        <button
-                          className="button button--secondary"
-                          type="button"
-                          disabled={
-                            isBusy || !desktopApi?.configureFederationTailscale
-                          }
-                          onClick={() =>
-                            void runTailscaleAction(
-                              lastRefusedAction ?? "serve-on",
-                            )
-                          }
-                        >
-                          Try again
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
+                  {serve.showOperatorNotice
+                    ? renderOperatorNotice(
+                        "serve",
+                        lastRefusedAction === "serve-on"
+                          || lastRefusedAction === "repoint"
+                          || lastRefusedAction === "remove"
+                          ? lastRefusedAction
+                          : "serve-on",
+                      )
+                    : null}
 
                   {serve.previewUrl && !serve.activeUrl ? (
                     <ul className="tailscale-route__urls">
@@ -1117,6 +1133,18 @@ export function FederationTailscaleSection(
                         </div>
                       </>
                     ) : null}
+
+                    {funnel.showOperatorNotice
+                      ? renderOperatorNotice(
+                          "funnel",
+                          lastRefusedAction === "funnel-on"
+                            || lastRefusedAction === "funnel-off"
+                            ? lastRefusedAction
+                            : funnel.active
+                              ? "funnel-off"
+                              : "funnel-on",
+                        )
+                      : null}
 
                     {funnel.activeUrl ? (
                       <ul className="tailscale-route__urls">

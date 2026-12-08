@@ -78,6 +78,7 @@ export type FunnelRouteView = {
   active: boolean;
   activeUrl?: string;
   checks?: TailscalePrereqCheck[];
+  showOperatorNotice: boolean;
   canMakePublic: boolean;
   canMakePrivate: boolean;
   meta?: string;
@@ -101,8 +102,39 @@ export function isLoopbackListenHost(listenHost: string): boolean {
   return LOOPBACK_HOSTS.has(listenHost.trim().toLowerCase());
 }
 
+const DNS_SUFFIX_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+
+/**
+ * Returns a syntactically valid DNS suffix (e.g. `tail1234.ts.net`) for example
+ * gateway URLs. Never falls back to human display `tailnetName`, which can
+ * contain spaces or `@` characters (e.g. `alice@gmail.com`).
+ */
+export function tailscaleExampleDnsSuffix(
+  status: FederationTailscaleStatus | undefined,
+): string {
+  const fromSuffix = status?.magicDnsSuffix?.trim().replace(/^\.+|\.+$/g, "");
+  if (fromSuffix && DNS_SUFFIX_PATTERN.test(fromSuffix)) {
+    return fromSuffix;
+  }
+  const dnsName = status?.dnsName?.trim().replace(/^\.+|\.+$/g, "");
+  if (dnsName) {
+    const dotIndex = dnsName.indexOf(".");
+    if (dotIndex > 0 && dotIndex < dnsName.length - 1) {
+      const derived = dnsName.slice(dotIndex + 1);
+      if (DNS_SUFFIX_PATTERN.test(derived)) {
+        return derived;
+      }
+    }
+  }
+  return "tailnet.ts.net";
+}
+
 function hasTailnetAddress(status: FederationTailscaleStatus | undefined): boolean {
   if (!status) return false;
+  if (status.deviceState !== "running" && status.deviceState !== "cli-blocked") {
+    return false;
+  }
   return Boolean(status.tailnetIPv4 || status.tailnetIPv6 || (status.connected && status.dnsName));
 }
 
@@ -647,6 +679,7 @@ export function funnelRouteView(params: {
       chipTone: "muted",
       stateText: serveUnavailableText(status),
       active: false,
+      showOperatorNotice: false,
       canMakePublic: false,
       canMakePrivate: false,
     };
@@ -661,6 +694,7 @@ export function funnelRouteView(params: {
       stateText: "Reachable from the internet.",
       active: true,
       activeUrl: status.gatewayUrl,
+      showOperatorNotice: Boolean(status.operatorRequired),
       canMakePublic: false,
       canMakePrivate: true,
       meta: "Same address as Serve, now also reachable off the tailnet. Give it to devices that can’t join your tailnet; peers without an invite are refused.",
@@ -700,6 +734,21 @@ export function funnelRouteView(params: {
           linkTarget: "admin-acls",
         },
       ],
+      showOperatorNotice: false,
+      canMakePublic: false,
+      canMakePrivate: false,
+    };
+  }
+
+  if (status.operatorRequired) {
+    return {
+      disclosureMeta: "Funnel · Needs permission",
+      lockedOpen: false,
+      chipLabel: "Needs permission",
+      chipTone: "warn",
+      stateText: "Tailscale refused the change.",
+      active: false,
+      showOperatorNotice: true,
       canMakePublic: false,
       canMakePrivate: false,
     };
@@ -712,6 +761,7 @@ export function funnelRouteView(params: {
     chipTone: "muted",
     stateText: "Only your tailnet can reach this gateway.",
     active: false,
+    showOperatorNotice: false,
     canMakePublic: true,
     canMakePrivate: false,
     meta: "For devices that can’t join your tailnet. Sets up Serve too, if it isn’t already.",

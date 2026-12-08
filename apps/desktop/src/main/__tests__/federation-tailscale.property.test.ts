@@ -258,10 +258,33 @@ describe("federation-tailscale properties", () => {
     );
   });
 
-  it("accepts only loopback or wildcard hosts on the exact port for Serve listener checks", () => {
+  it("never classifies non-Linux output as linux-operator-required", () => {
     fc.assert(
       fc.property(
-        fc.constantFrom("127.0.0.1", "0.0.0.0", "localhost", "[::1]", "[::]", "192.168.1.5", "10.0.0.9"),
+        fc.constantFrom("darwin", "win32", "other") as fc.Arbitrary<"darwin" | "win32" | "other">,
+        fc.constantFrom("serve", "funnel", "serve-status", "status") as fc.Arbitrary<
+          "serve" | "funnel" | "serve-status" | "status"
+        >,
+        fc.constantFrom(
+          "Access denied",
+          "requires root",
+          "prefs write access denied",
+          "run with --operator",
+        ),
+        (platform, command, output) => {
+          expect(
+            classifyTailscaleOutput({ output, platform, command }),
+          ).not.toBe("linux-operator-required");
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("accepts only IPv4 loopback or 0.0.0.0 wildcard hosts on the exact port for Serve listener checks", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("127.0.0.1", "0.0.0.0", "localhost", "[::1]", "[::]", "::1", "192.168.1.5", "10.0.0.9"),
         fc.integer({ min: 1, max: 65_535 }),
         fc.integer({ min: 1, max: 65_535 }),
         (host, boundPort, expectedPort) => {
@@ -269,12 +292,7 @@ describe("federation-tailscale properties", () => {
             `ws://${host}:${boundPort}`,
             expectedPort,
           );
-          const isAllowedHost =
-            host === "127.0.0.1"
-            || host === "0.0.0.0"
-            || host === "localhost"
-            || host === "[::1]"
-            || host === "[::]";
+          const isAllowedHost = host === "127.0.0.1" || host === "0.0.0.0";
           expect(reachable).toBe(isAllowedHost && boundPort === expectedPort);
         },
       ),

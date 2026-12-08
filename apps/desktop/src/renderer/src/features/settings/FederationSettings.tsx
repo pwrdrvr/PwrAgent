@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Select } from "../../components/Select";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
+import { tailscaleExampleDnsSuffix } from "./federation-tailscale-view";
 import { CloudflareSetup } from "./CloudflareSetup";
 import { FederationConnections } from "../federation-activity/FederationConnections";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
@@ -785,11 +786,11 @@ export function FederationSettings(props: FederationSettingsProps) {
               <>
                 Direct over tailnet:{" "}
                 <code>
-                  ws://gateway.{tailscaleStatus?.tailnetName ?? "tailnet.ts.net"}:47830
+                  ws://gateway.{tailscaleExampleDnsSuffix(tailscaleStatus)}:47830
                 </code>
                 . Tailscale Serve:{" "}
                 <code>
-                  wss://gateway.{tailscaleStatus?.tailnetName ?? "tailnet.ts.net"}/pwragent-federation
+                  wss://gateway.{tailscaleExampleDnsSuffix(tailscaleStatus)}/pwragent-federation
                 </code>
                 . SSH: <code>ssh://user@host?forward=127.0.0.1:47830</code>.
                 Copy these from the gateway&rsquo;s Tailscale section.
@@ -952,8 +953,8 @@ export function FederationSettings(props: FederationSettingsProps) {
         onPublicUrlChanged={() => configuration.discard("publicUrl")}
         onStatusLoaded={(nextStatus, preview) => {
           setTailscaleStatus(nextStatus);
-          if (preview) {
-            setAdvertisedEndpointsPreview(preview);
+          if (preview?.hasPreview) {
+            setAdvertisedEndpointsPreview(preview.endpoints);
           }
         }}
         focusModeField={focusModeField}

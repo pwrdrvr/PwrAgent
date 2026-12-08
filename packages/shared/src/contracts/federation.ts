@@ -889,6 +889,8 @@ export type FederationTailscaleStatus = {
   dnsName?: string;
   hostName?: string;
   tailnetName?: string;
+  /** DNS domain suffix for MagicDNS hostnames (e.g. `tail1234.ts.net`), distinct from display `tailnetName`. */
+  magicDnsSuffix?: string;
   serveConfigured: boolean;
   funnelConfigured: boolean;
   gatewayUrl?: string;

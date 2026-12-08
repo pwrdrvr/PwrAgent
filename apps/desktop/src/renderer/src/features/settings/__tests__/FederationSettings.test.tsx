@@ -1676,6 +1676,346 @@ describe("FederationSettings", () => {
     expect(screen.getByRole("button", { name: "Go to Mode" })).toBeInTheDocument();
   });
 
+  it("uses magicDnsSuffix rather than display tailnetName in example URLs", async () => {
+    const clientSnapshot: DesktopSettingsSnapshot = {
+      ...settingsSnapshot(),
+      federation: {
+        ...settingsSnapshot().federation,
+        mode: { value: "client", source: "config" },
+        gatewayEndpoints: { value: [], source: "default" },
+      },
+    };
+    render(
+      <FederationSettings
+        desktopApi={{
+          ...federationHealthApi(),
+          readFederationTailscaleStatus: vi.fn(async () => ({
+            status: {
+              installed: true,
+              connected: true,
+              deviceState: "running" as const,
+              platform: "darwin" as const,
+              tailnetName: "alice@gmail.com",
+              magicDnsSuffix: "tail9c1f.ts.net",
+              dnsName: "laptop.tail9c1f.ts.net",
+              tailnetIPv4: "100.120.240.52",
+              serveConfigured: false,
+              funnelConfigured: false,
+              serve: { state: "off" as const, funnel: false },
+            },
+          })),
+        }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={clientSnapshot}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+
+    expect(
+      await screen.findAllByText("ws://gateway.tail9c1f.ts.net:47830"),
+    ).toHaveLength(2);
+    expect(
+      screen.getByText("wss://gateway.tail9c1f.ts.net/pwragent-federation"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/gateway\.alice@gmail\.com/)).not.toBeInTheDocument();
+  });
+
+  it("shows Linux operator remediation in the Funnel panel when Funnel action is refused", async () => {
+    const baseStatus: FederationTailscaleStatus = {
+      installed: true,
+      connected: true,
+      version: "1.98.10",
+      dnsName: "studio.example.ts.net",
+      magicDnsSuffix: "example.ts.net",
+      tailnetName: "Example Tailnet",
+      tailnetIPv4: "100.120.240.52",
+      addressSource: "cli",
+      magicDnsEnabled: true,
+      httpsCertificatesEnabled: true,
+      funnelAllowed: true,
+      serveConfigured: false,
+      funnelConfigured: false,
+      gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+      deviceState: "running",
+      platform: "linux",
+      serve: { state: "off", funnel: false },
+    };
+    const configureFederationTailscale = vi.fn(async () => ({
+      status: {
+        ...baseStatus,
+        operatorRequired: true,
+        diagnostic: {
+          code: "linux-operator-required" as const,
+          command: "funnel" as const,
+          checkedAt: "2026-12-08T15:00:00.000Z",
+        },
+      },
+      diagnosticCode: "linux-operator-required" as const,
+      error: "Tailscale on Linux requires an operator to change Funnel.",
+    }));
+
+    render(
+      <FederationSettings
+        desktopApi={{
+          ...federationHealthApi(),
+          readFederationTailscaleStatus: vi.fn(async () => ({ status: baseStatus })),
+          configureFederationTailscale,
+        }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+
+    const disclosure = await screen.findByRole("button", {
+      name: /Public internet access/i,
+    });
+    fireEvent.click(disclosure);
+    fireEvent.click(screen.getByRole("button", { name: "Make public…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Make public" }));
+
+    expect(
+      await screen.findByText("Let PwrAgent change Tailscale Funnel"),
+    ).toBeInTheDocument();
+    const funnelPanel = document.getElementById(
+      disclosure.getAttribute("aria-controls")!,
+    )!;
+    fireEvent.click(within(funnelPanel).getByRole("button", { name: "Try again" }));
+    await waitFor(() =>
+      expect(configureFederationTailscale).toHaveBeenCalledTimes(2),
+    );
+    expect(configureFederationTailscale).toHaveBeenLastCalledWith({
+      action: "funnel-on",
+      listenPort: 8765,
+    });
+  });
+
+  it("ignores a stale in-flight status refresh that resolves after a failed Tailscale action", async () => {
+    const baseStatus: FederationTailscaleStatus = {
+      installed: true,
+      connected: true,
+      version: "1.98.10",
+      dnsName: "studio.example.ts.net",
+      magicDnsSuffix: "example.ts.net",
+      tailnetName: "Example Tailnet",
+      tailnetIPv4: "100.120.240.52",
+      addressSource: "cli",
+      magicDnsEnabled: true,
+      httpsCertificatesEnabled: true,
+      funnelAllowed: true,
+      serveConfigured: false,
+      funnelConfigured: false,
+      gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+      deviceState: "running",
+      platform: "linux",
+      serve: { state: "off", funnel: false },
+    };
+    let resolveSecondRefresh:
+      | ((value: { status: FederationTailscaleStatus }) => void)
+      | undefined;
+    let statusCalls = 0;
+    const readFederationTailscaleStatus = vi.fn(
+      () =>
+        new Promise<{ status: FederationTailscaleStatus }>((resolve) => {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            resolve({ status: baseStatus });
+          } else {
+            resolveSecondRefresh = resolve;
+          }
+        }),
+    );
+    const configureFederationTailscale = vi.fn(async () => ({
+      status: {
+        ...baseStatus,
+        operatorRequired: true,
+        diagnostic: {
+          code: "linux-operator-required" as const,
+          command: "serve" as const,
+          checkedAt: "2026-12-08T15:00:00.000Z",
+        },
+      },
+      diagnosticCode: "linux-operator-required" as const,
+      error: "Tailscale on Linux requires an operator to change Serve.",
+    }));
+
+    const view = render(
+      <FederationSettings
+        desktopApi={{
+          ...federationHealthApi(),
+          readFederationTailscaleStatus,
+          configureFederationTailscale,
+        }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+
+    const setupButton = await screen.findByRole("button", { name: "Set up Serve" });
+    // Trigger an in-flight status refresh (e.g. via port change) that stays pending.
+    view.rerender(
+      <FederationSettings
+        desktopApi={{
+          ...federationHealthApi(),
+          readFederationTailscaleStatus,
+          configureFederationTailscale,
+        }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={{
+          ...settingsSnapshot(),
+          federation: {
+            ...settingsSnapshot().federation,
+            listenPort: { value: 8766, source: "config" },
+          },
+        }}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+    await waitFor(() => expect(resolveSecondRefresh).toBeDefined());
+
+    fireEvent.click(setupButton);
+    expect(
+      await screen.findByText("Let PwrAgent change Tailscale Serve"),
+    ).toBeInTheDocument();
+
+    // Now resolve the earlier in-flight status refresh with stale pre-action status.
+    await act(async () => {
+      resolveSecondRefresh?.({ status: baseStatus });
+    });
+
+    // Diagnostic & operator remediation must survive the stale refresh.
+    expect(
+      screen.getByText("Let PwrAgent change Tailscale Serve"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("linux-operator-required")).toBeInTheDocument();
+  });
+
+  it("clears stale advertisedEndpointsPreview when mode leaves gateway/dual", async () => {
+    const baseStatus: FederationTailscaleStatus = {
+      installed: true,
+      connected: true,
+      version: "1.98.10",
+      dnsName: "studio.example.ts.net",
+      magicDnsSuffix: "example.ts.net",
+      tailnetName: "Example Tailnet",
+      tailnetIPv4: "100.120.240.52",
+      addressSource: "cli",
+      magicDnsEnabled: true,
+      httpsCertificatesEnabled: true,
+      serveConfigured: false,
+      funnelConfigured: false,
+      deviceState: "running",
+      platform: "darwin",
+      serve: { state: "off", funnel: false },
+    };
+    let currentMode: "gateway" | "client" = "gateway";
+    const desktopApi = {
+      ...federationHealthApi(),
+      readFederationTailscaleStatus: vi.fn(async () => ({
+        status: baseStatus,
+        ...(currentMode === "gateway"
+          ? { advertisedEndpointsPreview: ["ws://studio.example.ts.net:8765"] }
+          : {}),
+      })),
+    };
+    const gatewaySnapshot = settingsSnapshot();
+    const view = render(
+      <FederationSettings
+        desktopApi={desktopApi}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={gatewaySnapshot}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+
+    expect(
+      await screen.findByText(/New invites now carry:/),
+    ).toBeInTheDocument();
+
+    currentMode = "client";
+    view.rerender(
+      <FederationSettings
+        desktopApi={desktopApi}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={{
+          ...gatewaySnapshot,
+          federation: {
+            ...gatewaySnapshot.federation,
+            mode: { value: "client", source: "config" },
+          },
+        }}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByText(/New invites now carry:/)).not.toBeInTheDocument(),
+    );
+  });
+
+  it("omits macOS firewall prompt copy when enabling Direct over tailnet on Linux", async () => {
+    const onWriteConfig = vi.fn(async () => true);
+    render(
+      <FederationSettings
+        desktopApi={{
+          ...federationHealthApi(),
+          readFederationTailscaleStatus: vi.fn(async () => ({
+            status: {
+              installed: true,
+              connected: true,
+              version: "1.98.10",
+              dnsName: "box.example.ts.net",
+              magicDnsSuffix: "example.ts.net",
+              tailnetName: "Example Tailnet",
+              tailnetIPv4: "100.120.240.52",
+              addressSource: "cli" as const,
+              magicDnsEnabled: true,
+              httpsCertificatesEnabled: true,
+              serveConfigured: false,
+              funnelConfigured: false,
+              deviceState: "running" as const,
+              platform: "linux" as const,
+              serve: { state: "off" as const, funnel: false },
+            },
+          })),
+        }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={settingsSnapshot()}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={onWriteConfig}
+      />,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Use Direct over tailnet" }),
+    );
+    expect(
+      await screen.findByText("Listen host saved as 0.0.0.0."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/If macOS asks/)).not.toBeInTheDocument();
+  });
+
   it("disables fields that do not apply to the selected mode", async () => {
     const gatewaySnapshot = settingsSnapshot();
     const { unmount } = render(

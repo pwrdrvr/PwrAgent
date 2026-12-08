@@ -184,7 +184,8 @@ export function classifyTailscaleOutput(params: {
     return "daemon-unreachable";
   }
   if (
-    (params.command === "serve"
+    params.platform === "linux"
+    && (params.command === "serve"
       || params.command === "funnel"
       || params.command === "serve-status")
     && /access denied|requires root|--operator|prefs write access denied/i.test(
@@ -253,9 +254,9 @@ export function parseTailscaleServeState(
 
 /**
  * Tailscale Serve always proxies to `http://127.0.0.1:<port>`, which reaches
- * both a loopback-bound listener (`127.0.0.1` / `localhost` / `[::1]`) and an
- * all-interface listener (`0.0.0.0` / `[::]`). A single LAN address cannot
- * answer loopback proxy traffic.
+ * IPv4 loopback (`127.0.0.1`) and IPv4 all-interface (`0.0.0.0`) listeners.
+ * IPv6-only (`[::1]`) and single LAN binds cannot answer IPv4 loopback proxy
+ * traffic, matching `FederationRuntime.loopbackListenPort()`.
  */
 export function isListenerReachableByTailscaleServe(
   listenUrl: string | undefined,
@@ -269,13 +270,7 @@ export function isListenerReachableByTailscaleServe(
   const host = match[1].toLowerCase();
   const port = Number(match[2]);
   if (port !== listenPort) return false;
-  return (
-    host === "127.0.0.1"
-    || host === "0.0.0.0"
-    || host === "localhost"
-    || host === "[::1]"
-    || host === "[::]"
-  );
+  return host === "127.0.0.1" || host === "0.0.0.0";
 }
 
 export class FederationTailscaleService {
@@ -402,6 +397,10 @@ export class FederationTailscaleService {
       readString(currentTailnet?.Name)
       ?? readString(currentTailnet?.MagicDNSSuffix)
       ?? readString(statusJson.MagicDNSSuffix);
+    const magicDnsSuffix =
+      readMagicDnsSuffix(currentTailnet?.MagicDNSSuffix)
+      ?? readMagicDnsSuffix(statusJson.MagicDNSSuffix)
+      ?? deriveMagicDnsSuffixFromDnsName(dnsName);
     const magicDnsEnabled = typeof currentTailnet?.MagicDNSEnabled === "boolean"
       ? currentTailnet.MagicDNSEnabled
       : Boolean(dnsName);
@@ -415,12 +414,15 @@ export class FederationTailscaleService {
     const cliIPv6 = connected
       ? cliTailscaleIps.find((entry) => isTailscaleUlaIpv6(entry))?.split("%")[0]
       : undefined;
-    const verifiedInterfaces = collectTailscaleInterfaceAddresses(
-      interfaceAddresses,
-      connected ? cliTailscaleIps : undefined,
-    );
-    const tailnetIPv4 = cliIPv4 ?? (connected ? verifiedInterfaces.ipv4 : interfaceFallback.ipv4);
-    const tailnetIPv6 = cliIPv6 ?? (connected ? verifiedInterfaces.ipv6 : interfaceFallback.ipv6);
+    // Once `status --json` returned a parsed non-running BackendState
+    // (`Stopped`, `NeedsLogin`, `NeedsMachineAuth`, `Starting`), never fall
+    // back to OS tunnel interfaces: the adapter often keeps a stale CGNAT/ULA
+    // IP while disconnected.
+    const verifiedInterfaces = connected
+      ? collectTailscaleInterfaceAddresses(interfaceAddresses, cliTailscaleIps)
+      : {};
+    const tailnetIPv4 = connected ? (cliIPv4 ?? verifiedInterfaces.ipv4) : undefined;
+    const tailnetIPv6 = connected ? (cliIPv6 ?? verifiedInterfaces.ipv6) : undefined;
     const addressSource: "cli" | "interface" | undefined =
       cliIPv4 || cliIPv6
         ? "cli"
@@ -480,6 +482,7 @@ export class FederationTailscaleService {
       ...(dnsName ? { dnsName } : {}),
       ...(hostName ? { hostName } : {}),
       ...(tailnetName ? { tailnetName } : {}),
+      ...(magicDnsSuffix ? { magicDnsSuffix } : {}),
       serveConfigured,
       funnelConfigured,
       ...(dnsName ? { gatewayUrl: buildGatewayUrl(dnsName) } : {}),
@@ -532,13 +535,16 @@ export class FederationTailscaleService {
     }
 
     const targetUrl = `http://127.0.0.1:${request.listenPort}`;
-    const commandKind: FederationTailscaleDiagnosticCommand =
-      action === "funnel-on" || (action === "repoint" && before.serve.funnel)
+    let activeCommand: FederationTailscaleDiagnosticCommand =
+      action === "funnel-on"
+      || action === "funnel-off"
+      || ((action === "repoint" || action === "remove") && before.serve.funnel)
         ? "funnel"
         : "serve";
 
     try {
       if (action === "serve-on") {
+        activeCommand = "serve";
         await this.runCommand(discovered.command, [
           "serve",
           "--bg",
@@ -547,14 +553,16 @@ export class FederationTailscaleService {
           targetUrl,
         ]);
       } else if (action === "repoint") {
+        activeCommand = before.serve.funnel ? "funnel" : "serve";
         await this.runCommand(discovered.command, [
-          before.serve.funnel ? "funnel" : "serve",
+          activeCommand,
           "--bg",
           "--yes",
           `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
           targetUrl,
         ]);
       } else if (action === "funnel-on") {
+        activeCommand = "funnel";
         await this.runCommand(discovered.command, [
           "funnel",
           "--bg",
@@ -563,12 +571,14 @@ export class FederationTailscaleService {
           targetUrl,
         ]);
       } else if (action === "funnel-off") {
+        activeCommand = "funnel";
         await this.runCommand(discovered.command, [
           "funnel",
           "--https=443",
           `--set-path=${PWRAGENT_TAILSCALE_PATH}`,
           "off",
         ]);
+        activeCommand = "serve";
         await this.runCommand(discovered.command, [
           "serve",
           "--bg",
@@ -578,6 +588,7 @@ export class FederationTailscaleService {
         ]);
       } else if (action === "remove") {
         if (before.serve.funnel) {
+          activeCommand = "funnel";
           await this.runCommand(discovered.command, [
             "funnel",
             "--https=443",
@@ -586,6 +597,7 @@ export class FederationTailscaleService {
           ]);
         }
         try {
+          activeCommand = "serve";
           await this.runCommand(discovered.command, [
             "serve",
             "--https=443",
@@ -611,7 +623,7 @@ export class FederationTailscaleService {
       const code = classifyTailscaleOutput({
         output: `${failure.stdout}\n${failure.stderr}\n${failure.message}`,
         platform: this.platform,
-        command: commandKind,
+        command: activeCommand,
         timedOut: failure.timedOut,
       });
       const fresh = await this.readStatus({ expectedListenPort: request.listenPort });
@@ -620,7 +632,7 @@ export class FederationTailscaleService {
         ...(code === "linux-operator-required" ? { operatorRequired: true } : {}),
         diagnostic: {
           code,
-          command: commandKind,
+          command: activeCommand,
           checkedAt,
         },
       };
@@ -628,7 +640,7 @@ export class FederationTailscaleService {
         status: statusWithDiag,
         ...(statusWithDiag.gatewayUrl ? { gatewayUrl: statusWithDiag.gatewayUrl } : {}),
         diagnosticCode: code,
-        error: actionFailureMessage(code, commandKind),
+        error: actionFailureMessage(code, activeCommand),
       };
     }
 
@@ -957,6 +969,23 @@ function readFunnelAllowed(
     );
   }
   return undefined;
+}
+
+const DNS_SUFFIX_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+
+function readMagicDnsSuffix(value: unknown): string | undefined {
+  const raw = readString(value);
+  if (!raw) return undefined;
+  const normalized = raw.replace(/^\.+|\.+$/g, "");
+  return DNS_SUFFIX_PATTERN.test(normalized) ? normalized : undefined;
+}
+
+function deriveMagicDnsSuffixFromDnsName(dnsName: string | undefined): string | undefined {
+  if (!dnsName) return undefined;
+  const dotIndex = dnsName.indexOf(".");
+  if (dotIndex <= 0 || dotIndex >= dnsName.length - 1) return undefined;
+  return readMagicDnsSuffix(dnsName.slice(dotIndex + 1));
 }
 
 function parseProxyPort(proxy: string): number | undefined {

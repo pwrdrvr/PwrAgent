@@ -11,6 +11,7 @@ import {
   funnelRouteView,
   serveRouteView,
   tailscaleDeviceNotice,
+  tailscaleExampleDnsSuffix,
   tailscaleSectionChip,
 } from "../federation-tailscale-view";
 
@@ -40,6 +41,7 @@ describe("federation-tailscale-view properties", () => {
         fc.boolean(),
         fc.boolean(),
         fc.boolean(),
+        fc.boolean(),
         (
           deviceState,
           mode,
@@ -50,25 +52,28 @@ describe("federation-tailscale-view properties", () => {
           magicDnsEnabled,
           httpsCertificatesEnabled,
           funnelAllowed,
+          operatorRequired,
         ) => {
           const connected = deviceState === "running";
           const effectiveServeState = connected ? serveState : "off";
           const effectiveFunnel = effectiveServeState !== "off" && funnelOn;
+          // Deliberately allow stale tailnetIPv4 on disconnected states too, to
+          // prove the view model never falsely marks Direct active when Tailscale
+          // is stopped, signed out, starting, or unapproved.
           const tailnetIPv4 =
-            connected || (deviceState === "cli-blocked" && hasInterfaceIp)
-              ? "100.120.240.52"
-              : undefined;
+            connected || hasInterfaceIp ? "100.120.240.52" : undefined;
           const dnsName = connected && magicDnsEnabled ? "studio.tail.ts.net" : undefined;
           const status: FederationTailscaleStatus = {
             installed: deviceState !== "not-installed",
             connected,
             deviceState,
-            platform: "darwin",
+            platform: "linux",
             ...(dnsName ? { dnsName, gatewayUrl: `wss://${dnsName}/pwragent-federation` } : {}),
             ...(tailnetIPv4 ? { tailnetIPv4 } : {}),
             magicDnsEnabled,
             httpsCertificatesEnabled,
             funnelAllowed,
+            ...(connected && operatorRequired ? { operatorRequired: true } : {}),
             serveConfigured: effectiveServeState !== "off",
             funnelConfigured: effectiveFunnel,
             serve: {
@@ -95,6 +100,13 @@ describe("federation-tailscale-view properties", () => {
           const serve = serveRouteView({ status, listenPort: 47_830 });
           const funnel = funnelRouteView({ status });
 
+          // Disconnected device states must never report Direct active even if a
+          // stale interface IP was present.
+          if (deviceState !== "running" && deviceState !== "cli-blocked") {
+            expect(direct.active).toBe(false);
+            expect(chip.label.includes("Direct")).toBe(false);
+          }
+
           // Gateway chip never claims Direct/Serve/Funnel unless the route row agrees.
           if (mode === "gateway" || mode === "dual") {
             expect(chip.label.includes("Direct")).toBe(direct.active);
@@ -108,12 +120,54 @@ describe("federation-tailscale-view properties", () => {
           // Funnel disclosure is always locked open while Funnel is active.
           expect(funnel.lockedOpen).toBe(connected && effectiveFunnel);
 
+          // Linux operator refusal always surfaces remediation in the Funnel panel
+          // whenever Funnel is active or Funnel prerequisites pass.
+          if (
+            connected
+            && operatorRequired
+            && (effectiveFunnel || (magicDnsEnabled && httpsCertificatesEnabled && funnelAllowed))
+          ) {
+            expect(funnel.showOperatorNotice).toBe(true);
+          }
+
           // Running devices never raise a top-level device blocker notice.
           if (deviceState === "running") {
             expect(tailscaleDeviceNotice(status, mode)).toBeUndefined();
           } else {
             expect(tailscaleDeviceNotice(status, mode)).toBeDefined();
           }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("never interpolates display tailnetName into example DNS suffixes", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("alice@gmail.com", "Example Tailnet", "org.github", "my team"),
+        fc.option(fc.constantFrom("tail9c1f.ts.net", ".tail9c1f.ts.net.", "bad suffix@x"), {
+          nil: undefined,
+        }),
+        fc.option(fc.constantFrom("studio.tail9c1f.ts.net", "box.example.ts.net"), {
+          nil: undefined,
+        }),
+        (tailnetName, magicDnsSuffix, dnsName) => {
+          const suffix = tailscaleExampleDnsSuffix({
+            installed: true,
+            connected: true,
+            deviceState: "running",
+            platform: "darwin",
+            tailnetName,
+            ...(magicDnsSuffix ? { magicDnsSuffix } : {}),
+            ...(dnsName ? { dnsName } : {}),
+            serveConfigured: false,
+            funnelConfigured: false,
+            serve: { state: "off", funnel: false },
+          });
+          expect(suffix).toMatch(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i);
+          expect(suffix).not.toContain("@");
+          expect(suffix).not.toContain(" ");
         },
       ),
       { numRuns: 100 },
