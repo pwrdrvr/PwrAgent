@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
+import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
+import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   beginNativeDragInteraction,
   endNativeDragInteraction,
@@ -22,6 +24,9 @@ import { HOVER_TRANSITION_GRACE_MS } from "../../../lib/useHoverTransitionGrace"
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
+import { ThreadTodoRevealContext } from "../../thread-todos/thread-todo-reveal";
+import { ThreadTodoCountsContext } from "../../thread-todos/useThreadTodos";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 
 /** Thread rows read by the archive-group count: the walk over the whole list. */
@@ -1013,7 +1018,7 @@ describe("sidebar thread card", () => {
     expect(shown).toHaveTextContent("peer");
     expect(within(shown).queryByRole("button", { name: /Open in|Show in Finder|Choose an app/, hidden: true })).toBeNull();
     expect(within(shown).queryByRole("button", { name: /Archive/, hidden: true })).toBeNull();
-    expect(within(shown).getByRole("button", { name: "Copy branch name docs/rewrite", hidden: true })).toBeInTheDocument();
+    expect(within(shown).getByRole("button", { name: /^docs\/rewrite, \w+\. Copy branch name$/, hidden: true })).toBeInTheDocument();
     fireEvent.click(within(shown).getByRole("button", { name: "Open terminal on lab-mini", hidden: true }));
     const federationTarget = { scope: "remote", instanceId: "lab" };
     expect(openApplication).toHaveBeenCalledWith({
@@ -1059,7 +1064,7 @@ describe("sidebar thread card", () => {
     // This machine's apps and file manager cannot open a peer's folder, and
     // this peer withholds its terminal and turn_control (Archive).
     expect(iconRow(shown).map((button) => button.getAttribute("aria-label"))).toEqual(["More thread actions"]);
-    expect(within(shown).getByRole("button", { name: "Copy branch name docs/rewrite", hidden: true })).toBeInTheDocument();
+    expect(within(shown).getByRole("button", { name: /^docs\/rewrite, \w+\. Copy branch name$/, hidden: true })).toBeInTheDocument();
     cleanup();
 
     renderSidebar({
@@ -1086,7 +1091,7 @@ describe("sidebar thread card", () => {
     (window as { pwragent?: unknown }).pwragent = { copyText: copy };
     renderSidebar({ threads: [thread("a", { gitBranch: "fix/table-header" })] });
     const shown = hoverOpen("a");
-    const branch = within(shown).getByRole("button", { name: "Copy branch name fix/table-header", hidden: true });
+    const branch = within(shown).getByRole("button", { name: /^fix\/table-header, \w+\. Copy branch name$/, hidden: true });
     // The glyph is in the row from the start; CSS shows it on hover or focus.
     expect(branch.querySelector(".thread-info-card__copy-hint")).not.toBeNull();
     fireEvent.click(branch);
@@ -1217,10 +1222,10 @@ describe("sidebar thread card", () => {
     const shown = hoverOpen("a");
     const chipGlyph = within(row("a")).getByRole("button", { name: "Copy path for worktree PwrAgnt" })
       .querySelector("svg")!.innerHTML;
-    const folder = within(shown).getByRole("button", { name: "Copy worktree path /wt/mxesqele/PwrAgnt", hidden: true });
+    const folder = within(shown).getByRole("button", { name: "PwrAgnt, 1 folder. Copy worktree path /wt/mxesqele/PwrAgnt", hidden: true });
     expect(folder.querySelector("svg")!.innerHTML).toBe(chipGlyph);
     // The branch row keeps the branch glyph, as the row's branch chip does.
-    const branch = within(shown).getByRole("button", { name: "Copy branch name fix/table-header", hidden: true });
+    const branch = within(shown).getByRole("button", { name: /^fix\/table-header, \w+\. Copy branch name$/, hidden: true });
     expect(branch.querySelector("svg")!.innerHTML).not.toBe(chipGlyph);
     expect(folder.querySelector(".thread-info-card__copy-hint")).not.toBeNull();
     fireEvent.click(folder);
@@ -1246,6 +1251,76 @@ describe("sidebar thread card", () => {
     expect(document.querySelector(".viewport-tooltip")).toBeNull();
   });
 
+  describe("the to-dos fact row", () => {
+    const todoKey = threadTodoThreadKey({ backend: "codex", threadId: "a" });
+    const todoCard = (title: string, createdAt: number): ThreadTodo => ({
+      id: title,
+      backend: "codex",
+      threadId: "a",
+      kind: "reminder",
+      status: "open",
+      title,
+      createdAt,
+      updatedAt: createdAt,
+    }) as ThreadTodo;
+    const todos = [
+      todoCard("Build PWR-286: Bubble child & subagent approvals into parent transcript", 1),
+      todoCard("Second", 2),
+    ];
+
+    function renderWithTodos(reveal = vi.fn()) {
+      render(
+        <ThreadTodoCountsContext.Provider value={new Map([[todoKey, todos]])}>
+          <OperatorWaitsContext.Provider
+            value={{ waitsByThreadKey: new Map(), seenKeys: new Set([operatorTodoItemKey("Second")]) }}
+          >
+            <ThreadTodoRevealContext.Provider value={reveal}>
+              {sidebarElement({ threads: [thread("a")] })}
+            </ThreadTodoRevealContext.Provider>
+          </OperatorWaitsContext.Provider>
+        </ThreadTodoCountsContext.Provider>,
+      );
+      return reveal;
+    }
+
+    it("leads with the first card and counts what the row's chip counts", () => {
+      renderWithTodos();
+      const shown = hoverOpen("a");
+      const row = within(shown).getByRole("button", {
+        name: "Build PWR-286: Bubble child & subagent approvals into parent transcript, 2 to-dos. Show to-dos, 1 unread",
+        hidden: true,
+      });
+      expect(row).toHaveTextContent("Build PWR-286: Bubble child & subagent approvals into parent transcript");
+      expect(row).toHaveTextContent("2 to-dos");
+      expect(row.querySelector(".thread-info-card__fact-meta--unread")).not.toBeNull();
+    });
+
+    it("opens the thread's cards and closes, as the chip does", () => {
+      const reveal = renderWithTodos();
+      const shown = hoverOpen("a");
+      fireEvent.click(within(shown).getByRole("button", { name: /\. Show to-dos/, hidden: true }));
+      expect(reveal).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }));
+      expect(card()).toBeNull();
+    });
+
+    it("opens no tooltip beside the card from the to-dos chip, but keeps it for keyboard focus", () => {
+      renderWithTodos();
+      const chip = within(row("a")).getByRole("button", { name: "2 open to-dos, 1 unread" });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(card()).toHaveTextContent("2 to-dos");
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+
+      const matches = HTMLElement.prototype.matches;
+      vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+        return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+      });
+      fireEvent.focus(chip);
+      expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("2 open to-dos, 1 unread");
+    });
+  });
+
   describe("the PR fact row", () => {
     function showRects(): void {
       vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(
@@ -1257,7 +1332,7 @@ describe("sidebar thread card", () => {
       showRects();
       renderSidebar({ threads: [thread("a", { prs: [pr(7)] })] });
       const shown = hoverOpen("a");
-      const fact = within(shown).getByRole("button", { name: "Open pull request #7", hidden: true });
+      const fact = within(shown).getByRole("button", { name: /\. Open pull request #7$/, hidden: true });
       expect(fact).toHaveTextContent("#7 · ");
       fireEvent.click(fact);
       expect(document.activeElement).toBe(row("a").querySelector("[data-pr-chip]"));
@@ -1268,7 +1343,7 @@ describe("sidebar thread card", () => {
       const open = vi.spyOn(window, "open").mockImplementation(() => null);
       renderSidebar({ threads: [thread("a", { prs: [pr(7), pr(8), pr(9)] })] });
       const shown = hoverOpen("a");
-      const fact = within(shown).getByRole("button", { name: /^Show 3 pull requests, #\d+ leading$/, hidden: true });
+      const fact = within(shown).getByRole("button", { name: /\. Show 3 pull requests, #\d+ leading$/, hidden: true });
       expect(fact.textContent).toMatch(/#\d+ \+2/);
       expect(fact).not.toHaveTextContent("more");
       fireEvent.click(fact);
@@ -1281,7 +1356,7 @@ describe("sidebar thread card", () => {
     it("opens the lead PR where the row's density hides its rollup", () => {
       const open = vi.spyOn(window, "open").mockImplementation(() => null);
       renderSidebar({ threads: [thread("a", { prs: [pr(7), pr(8)] })] });
-      fireEvent.click(within(hoverOpen("a")).getByRole("button", { name: /^Show 2 pull requests/, hidden: true }));
+      fireEvent.click(within(hoverOpen("a")).getByRole("button", { name: /\. Show 2 pull requests/, hidden: true }));
       expect(open).toHaveBeenCalledWith(expect.stringMatching(/\/pull\/[78]$/), "_blank", "noopener,noreferrer");
     });
   });

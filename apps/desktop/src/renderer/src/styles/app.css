@@ -11365,6 +11365,15 @@ button.stack-display__thread,
   overflow-wrap: anywhere;
 }
 
+/* A to-do's title is prose: two lines before it ends in an ellipsis. */
+.thread-info-card__fact-value--clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .thread-info-card__fact-value--mono {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -11378,6 +11387,11 @@ button.stack-display__thread,
   font-family: var(--font-mono);
   font-size: 11px;
   white-space: nowrap;
+}
+
+/* A to-do or wait on the row arrived since the operator last looked. */
+.thread-info-card__fact-meta--unread {
+  color: var(--accent-bright);
 }
 
 .thread-info-card__add {

@@ -10,8 +10,10 @@ import {
   PricingIcon,
   PullRequestIcon,
   ServerIcon,
+  TodoIcon,
   WorktreeIcon,
 } from "../../icons";
+import { formatOpenItemCount } from "../thread-todos/open-item-summary";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { formatExecutionModeLabel } from "../../lib/execution-mode";
@@ -124,6 +126,7 @@ export function ThreadInfoCard(props: {
   onCopyBranch?: () => void;
   onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
+  onShowTodos?: () => void;
 }) {
   const { link, info } = props;
   const now = props.now ?? Date.now();
@@ -178,6 +181,7 @@ export function ThreadInfoCard(props: {
         onCopyBranch={props.onCopyBranch}
         onCopyFolder={props.onCopyFolder}
         onOpenPullRequest={props.onOpenPullRequest}
+        onShowTodos={props.onShowTodos}
       />
     );
   }
@@ -341,6 +345,7 @@ function ThreadInfoRowLayout(props: {
   onCopyBranch?: () => void;
   onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
+  onShowTodos?: () => void;
 }) {
   const { row, cost } = props;
   // Which fact row last copied, for its brief "Copied".
@@ -385,7 +390,10 @@ function ThreadInfoRowLayout(props: {
       <div className="thread-info-card__facts">
         {primary ? (
           <FactTarget
-            label={`Copy ${primary.kind === "worktree" ? "worktree path" : "path"} ${primary.path}`}
+            shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
+              row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`
+            }`}
+            action={`Copy ${primary.kind === "worktree" ? "worktree path" : "path"} ${primary.path}`}
             onActivate={copyFrom("folder", props.onCopyFolder)}
           >
             <FolderGlyph aria-hidden="true" size={13} />
@@ -393,6 +401,7 @@ function ThreadInfoRowLayout(props: {
               {primary.label}
               {attached.length ? <span className="thread-info-card__aside"> + {attached[0].label}</span> : null}
             </span>
+            {FACT_TEXT_GAP}
             <span className="thread-info-card__fact-meta">
               {copied === "folder" ? "Copied" : (
                 <>
@@ -413,11 +422,13 @@ function ThreadInfoRowLayout(props: {
         </div>
         {row.branch ? (
           <FactTarget
-            label={`Copy branch name ${row.branch.name}`}
+            shows={`${row.branch.name}, ${row.branch.kind}`}
+            action="Copy branch name"
             onActivate={copyFrom("branch", props.onCopyBranch)}
           >
             <BranchIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value thread-info-card__fact-value--mono">{row.branch.name}</span>
+            {FACT_TEXT_GAP}
             <span className="thread-info-card__fact-meta">
               {copied === "branch" ? "Copied" : (
                 <>
@@ -455,9 +466,32 @@ function ThreadInfoRowLayout(props: {
             />
           </div>
         ) : null}
+        {row.todos ? (
+          <FactTarget
+            shows={`${row.todos.lead}, ${formatOpenItemCount(row.todos)}`}
+            action={`Show ${row.todos.noun}s${
+              row.todos.unread > 0 ? `, ${row.todos.unread.toLocaleString()} unread` : ""
+            }`}
+            onActivate={props.onShowTodos}
+          >
+            <TodoIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--clamp">
+              {row.todos.lead}
+            </span>
+            {FACT_TEXT_GAP}
+            <span
+              className={`thread-info-card__fact-meta${
+                row.todos.unread > 0 ? " thread-info-card__fact-meta--unread" : ""
+              }`}
+            >
+              {formatOpenItemCount(row.todos)}
+            </span>
+          </FactTarget>
+        ) : null}
         {pr ? (
           <FactTarget
-            label={pr.more > 0
+            shows={`#${pr.pr.number}${pr.more > 0 ? ` +${pr.more}` : ` · ${prStatusLabel(pr.pr)}`}, ${prState}`}
+            action={pr.more > 0
               ? `Show ${pr.more + 1} pull requests, #${pr.pr.number} leading`
               : `Open pull request #${pr.pr.number}`}
             onActivate={props.onOpenPullRequest}
@@ -473,6 +507,7 @@ function ThreadInfoRowLayout(props: {
                 <span className="thread-info-card__aside"> +{pr.more}</span>
               ) : ` · ${prStatusLabel(pr.pr)}`}
             </span>
+            {FACT_TEXT_GAP}
             <span className="thread-info-card__fact-meta">{prState}</span>
           </FactTarget>
         ) : null}
@@ -513,11 +548,23 @@ function ThreadInfoRowLayout(props: {
 }
 
 /** A fact row that is also a pointer shortcut, like the card's actions. */
-function FactTarget(props: { label: string; onActivate?: () => void; children: ReactNode }) {
+/**
+ * A space between a row's value and its meta. The grid draws no box for it,
+ * but text-based readers, like axe's Label in Name check, then see
+ * "feat/x worktree" rather than "feat/xworktree".
+ */
+const FACT_TEXT_GAP = " ";
+
+/**
+ * A fact row that acts. Its name starts with the row's visible text (WCAG
+ * 2.5.3, Label in Name: voice control users say what they see), then says
+ * what activating it does.
+ */
+function FactTarget(props: { shows: string; action: string; onActivate?: () => void; children: ReactNode }) {
   if (!props.onActivate) return <div className="thread-info-card__fact">{props.children}</div>;
   return (
     <button
-      aria-label={props.label}
+      aria-label={`${props.shows}. ${props.action}`}
       className="thread-info-card__fact thread-info-card__fact--target"
       tabIndex={-1}
       type="button"

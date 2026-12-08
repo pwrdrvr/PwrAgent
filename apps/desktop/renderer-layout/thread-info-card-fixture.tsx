@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import "../src/renderer/src/styles/app.css";
 import { ThreadInfoCard, type ThreadInfo } from "../src/renderer/src/features/thread-detail/ThreadInfoCard";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadInfoRowFacts } from "../src/renderer/src/features/thread-detail/thread-info";
 import type { ResolvedThreadLink } from "../src/renderer/src/lib/thread-links";
 
@@ -26,6 +27,16 @@ const branchAhead = { name: "main", ahead: 2, behind: 1, diff: { additions: 1_20
 export const threadInfoCardScenarios = {
   committed: { ...common, base: branchAhead },
   uncommitted: { ...common, base: branchAhead, dirty: { additions: 5, deletions: 1 } },
+  todos: {
+    ...common,
+    base: branchAhead,
+    todos: {
+      count: 1,
+      noun: "to-do",
+      lead: "Build PWR-286: Bubble child and sub-agent approvals into the parent transcript",
+      unread: 1,
+    },
+  },
   fork: {
     ...common,
     base: { ...branchAhead, behind: 0, upstream: { name: "upstream/main", behind: 4 } },
@@ -40,6 +51,25 @@ export const threadInfoCardScenarios = {
       upstream: { name: "upstream/releases/4.3", behind: 37 },
     },
     dirty: { additions: 12_345, deletions: 6_789 },
+    pr: {
+      pr: {
+        provider: "github.com",
+        org: "pwrdrvr",
+        repo: "PwrAgent",
+        number: 5222,
+        title: "Show a branch's committed line counts in the thread card",
+        state: "passing",
+        lifecycleState: "open",
+        url: "https://github.com/pwrdrvr/PwrAgent/pull/5222",
+      } as PrSummary,
+      more: 2,
+    },
+    todos: {
+      count: 12,
+      noun: "item",
+      lead: "Build PWR-286: Bubble child and sub-agent approvals into the parent transcript, then confirm every peer shows them",
+      unread: 3,
+    },
   },
 } satisfies Record<string, ThreadInfoRowFacts>;
 
@@ -88,6 +118,8 @@ createRoot(document.getElementById("root")!).render(
         row={threadInfoCardScenarios[scenario]}
         onCopyBranch={() => undefined}
         onCopyFolder={() => undefined}
+        onOpenPullRequest={() => undefined}
+        onShowTodos={() => undefined}
       />
     </div>
   </div>,

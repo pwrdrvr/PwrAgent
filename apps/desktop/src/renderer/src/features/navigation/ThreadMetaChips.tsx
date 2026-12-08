@@ -91,9 +91,10 @@ type ThreadMetaChipsProps = {
    */
   hideInstanceChip?: boolean;
   /**
-   * The row's own hover card shows the folders, branch and Git state
-   * (sidebar rows), so those chips only copy: a tooltip beside that card
-   * repeats it. Surfaces without that card keep the tooltips.
+   * The row's own hover card shows the folders, branch, Git state, to-dos
+   * and waits (sidebar rows), so a tooltip beside that card repeats it:
+   * those chips show theirs only for keyboard focus. Surfaces without that
+   * card keep the tooltips.
    */
   detailsInThreadCard?: boolean;
   /**
@@ -234,6 +235,12 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   };
   const leaveTooltip = (event: SyntheticEvent<HTMLElement>): void => {
     dismissTooltip(event.currentTarget);
+  };
+  // Where the row's card shows a chip's facts, the pointer gets the card and
+  // keyboard focus, which closes that card, still gets the tooltip.
+  const showCardFactTooltip = (event: SyntheticEvent<HTMLElement>, content: () => string): void => {
+    if (detailsInThreadCard && (event.type !== "focus" || !event.currentTarget.matches(":focus-visible"))) return;
+    showTooltip(event.currentTarget, content());
   };
   const revealTodos = useThreadTodoReveal();
   // Queue entries carry the same owner identity as navigation. The session's
@@ -508,12 +515,12 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           onBlur={openQuestion ? leaveTooltip : undefined}
           onClick={openQuestion ? openLeadQuestion : undefined}
           onFocus={openQuestion
-            ? (event) => showTooltip(event.currentTarget, waitTooltipText())
+            ? (event) => showCardFactTooltip(event, waitTooltipText)
             : undefined}
           onKeyDown={openQuestion ? (event) => {
             if (event.key === "Enter" || event.key === " ") openLeadQuestion(event);
           } : undefined}
-          onMouseEnter={(event) => showTooltip(event.currentTarget, waitTooltipText())}
+          onMouseEnter={(event) => showCardFactTooltip(event, waitTooltipText)}
           onMouseLeave={leaveTooltip}
         >
           {operatorWaitLabel(leadWait)}
@@ -534,12 +541,12 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           data-unread={unreadItemCount > 0 ? unreadItemCount : undefined}
           onBlur={leaveTooltip}
           onClick={openTodoCards}
-          onFocus={openTodoCards ? (event) => showTooltip(event.currentTarget, todoTooltipText()) : undefined}
+          onFocus={openTodoCards ? (event) => showCardFactTooltip(event, todoTooltipText) : undefined}
           onKeyDown={openTodoCards ? (event) => {
             if (event.key !== "Enter" && event.key !== " ") return;
             openTodoCards(event);
           } : undefined}
-          onMouseEnter={(event) => showTooltip(event.currentTarget, todoTooltipText())}
+          onMouseEnter={(event) => showCardFactTooltip(event, todoTooltipText)}
           onMouseLeave={leaveTooltip}
         >
           <span aria-hidden="true" className="thread-row__chip-icon">

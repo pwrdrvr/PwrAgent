@@ -55,6 +55,11 @@ import {
   type ThreadInfoCost,
   type ThreadInfoRowFacts,
 } from "../thread-detail/thread-info";
+import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { useOperatorWaitsContext } from "../operator-requests/useOperatorRequests";
+import { summarizeOpenItems } from "../thread-todos/open-item-summary";
+import { useThreadTodoReveal } from "../thread-todos/thread-todo-reveal";
+import { useThreadTodosForKey } from "../thread-todos/useThreadTodos";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "./ProjectHeaderCard";
 import type { ThreadCardOpenTarget } from "./thread-card-open-targets";
 import type { ThreadCardSettleButtonState } from "./thread-card-settle";
@@ -564,6 +569,17 @@ function SidebarThreadCardContent(props: {
     return () => { current = false; };
   }, [api, peerId, folderPath, onPeerApplicationsReady]);
   const cost = useThreadCardCost(thread);
+  // What the row's to-dos chip counts, so the card says it in place of the
+  // chip's tooltip.
+  const itemThreadKey = threadSummaryIdentityKey(thread);
+  const openTodos = useThreadTodosForKey(itemThreadKey);
+  const waitsContext = useOperatorWaitsContext();
+  const waits = waitsContext?.waitsByThreadKey.get(itemThreadKey);
+  const todos = useMemo(
+    () => summarizeOpenItems(waits ?? [], openTodos, waitsContext?.seenKeys),
+    [openTodos, waits, waitsContext?.seenKeys],
+  );
+  const revealTodos = useThreadTodoReveal();
   const info: ThreadInfo = { facts: threadInfoFacts(thread), factsState: "ready", cost };
   const now = props.snoozeClockNow ?? Date.now();
   const settled = thread.settledAt !== undefined;
@@ -578,7 +594,15 @@ function SidebarThreadCardContent(props: {
         context,
         ...(settled ? { settled: true } : {}),
         ...(snoozed ? { snoozed: true } : {}),
+        ...(todos ? { todos } : {}),
       }}
+      onShowTodos={revealTodos
+        ? () => {
+            // As the row's chip does: open the thread with its cards in view.
+            onDone();
+            revealTodos(thread);
+          }
+        : undefined}
       onCopyBranch={actions.copyBranch}
       onCopyFolder={actions.copyFolder}
       onOpenPullRequest={actions.showPullRequest

@@ -6,6 +6,7 @@ import { type FederationRemoteTarget } from "@pwragent/shared/contracts/federati
 import { type ReadThreadFamilyPricingResponse } from "@pwragent/shared/thread-family-pricing";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkRow } from "../../lib/thread-link-rows";
+import type { OpenItemSummary } from "../thread-todos/open-item-summary";
 import {
   buildPullRequestStatusKey,
   type NavigationThreadSummary,
@@ -157,6 +158,8 @@ export type ThreadInfoRowFacts = {
   };
   /** Uncommitted changes in the checkout. */
   dirty?: { additions: number; deletions: number };
+  /** What the row's to-dos chip counts: waits on the operator, then open cards. */
+  todos?: OpenItemSummary;
   pr?: { pr: PrSummary; more: number };
   model?: string;
   context?: ThreadInfoContext;
