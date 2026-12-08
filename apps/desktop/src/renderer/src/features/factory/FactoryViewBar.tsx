@@ -215,6 +215,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
   const trackedPathHints = useMemo(() => {
     const byLabel = new Map<string, FactoryProjectOption[]>();
     for (const project of trackedProjects) {
+      if (project.remoteOnly || !project.path) continue;
       const group = byLabel.get(project.label);
       if (group) group.push(project);
       else byLabel.set(project.label, [project]);
@@ -426,7 +427,19 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   const readError = projectReadErrors?.get(project.key);
                   const visible = isProjectSelected(project.key);
                   const state = projectFilterState(project.key);
-                  const pathHint = trackedPathHints.get(project.key) ?? "";
+                  const peerHostHint = project.remoteOnly
+                    ? (project.peers && project.peers.length === 1
+                      ? `Remote · ${project.peers[0]!.instanceLabel}`
+                      : project.peers && project.peers.length > 1
+                        ? `Remote · ${project.peers.length} peers`
+                        : "Remote · offline")
+                    : "";
+                  const pathHint = peerHostHint || trackedPathHints.get(project.key) || "";
+                  const tooltipText = project.remoteOnly
+                    ? (project.origin
+                      ? `${project.origin.owner}/${project.origin.repository} (${peerHostHint})`
+                      : peerHostHint)
+                    : project.path;
                   const metaText = count !== undefined
                     ? `${count} ${count === 1 ? "PR" : "PRs"}`
                     : readError !== undefined
@@ -454,7 +467,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                       key={project.key}
                       type="button"
                       className="factory-scope-row factory-scope-row--filter tooltip-target"
-                      data-tooltip={project.path}
+                      data-tooltip={tooltipText}
                       data-scope-filter-state={state}
                       data-visible={visible ? "true" : "false"}
                       aria-label={`${visibleText}, ${stateText}. Click to ${nextText}.`}
@@ -492,7 +505,19 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                   {sortedFilteredUntracked.map(({ project, checkoutCount }) => {
                     const slug = project.origin ? `${project.origin.owner}/${project.origin.repository}` : "";
                     const isTracking = trackingProjectKey === project.key;
-                    const metaText = isTracking ? "Tracking…" : checkoutCount > 1 ? `${checkoutCount} checkouts` : "";
+                    const peerHint = project.remoteOnly
+                      ? (project.peers && project.peers.length === 1
+                        ? `On ${project.peers[0]!.instanceLabel}`
+                        : project.peers && project.peers.length > 1
+                          ? `On ${project.peers.length} peers`
+                          : "Remote")
+                      : "";
+                    const metaText = isTracking
+                      ? "Tracking…"
+                      : peerHint || (checkoutCount > 1 ? `${checkoutCount} checkouts` : "");
+                    const tooltipText = project.remoteOnly
+                      ? (slug ? `${slug} · ${peerHint}` : peerHint)
+                      : project.path;
                     // The name opens with the row's visible text, word for word
                     // (WCAG 2.5.3), then says what a click does.
                     const visibleText = [project.label, slug, metaText].filter(Boolean).join(" ");
@@ -503,7 +528,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         key={project.key}
                         type="button"
                         className="factory-scope-row factory-scope-row--filter factory-scope-row--track tooltip-target"
-                        data-tooltip={project.path}
+                        data-tooltip={tooltipText}
                         data-busy={isTracking ? "true" : undefined}
                         aria-disabled={isTracking ? "true" : undefined}
                         aria-label={isTracking

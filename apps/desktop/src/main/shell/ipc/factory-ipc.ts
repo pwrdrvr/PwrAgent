@@ -9,6 +9,14 @@ import { isFactoryUiCommandResult } from "@pwragent/shared/contracts/factory-too
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import type {
+  FactoryReadFederationPoliciesRequest,
+  FactoryReadFederationPoliciesResponse,
+  FactorySetPeerAutopilotModeResponse,
+  FactoryViewerSetPeerAutopilotModeRequest,
+  FactoryViewerSetRefineryHostRequest,
+  FactoryViewerSetRefineryHostResponse,
+} from "@pwragent/shared/factory-refinery";
+import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
   FactoryListProjectSkillsRequestPayload,
@@ -41,6 +49,9 @@ import {
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
+  FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
+  FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { resolveFactoryUiCommand } from "../factory-command-bus";
@@ -72,6 +83,9 @@ const channels = [
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
+  FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
+  FACTORY_SET_REFINERY_HOST_CHANNEL,
 ];
 
 function isTopFrame(event: IpcMainInvokeEvent): boolean {
@@ -121,6 +135,15 @@ export function registerFactoryIpcHandlers(
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
     readFactoryWorkflowLibrary?(): Promise<FactoryWorkflowLibrarySnapshot>;
     saveFactoryWorkflowLibrary?(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
+    readFactoryFederationPolicies?(
+      request: FactoryReadFederationPoliciesRequest,
+    ): Promise<FactoryReadFederationPoliciesResponse>;
+    setFactoryPeerAutopilotMode?(
+      request: FactoryViewerSetPeerAutopilotModeRequest,
+    ): Promise<FactorySetPeerAutopilotModeResponse>;
+    setFactoryRefineryHost?(
+      request: FactoryViewerSetRefineryHostRequest,
+    ): Promise<FactoryViewerSetRefineryHostResponse>;
   },
   admission?: Pick<FactoryAdmission, "command">,
   landing?: false | ((request: unknown) => Promise<unknown>),
@@ -174,6 +197,9 @@ export function registerFactoryIpcHandlers(
     [FACTORY_OPEN_LOCAL_PR_CHANNEL, "openFactoryLocalPullRequest"],
     [FACTORY_LIST_PROJECT_SKILLS_CHANNEL, "listFactoryProjectSkills"],
     [FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, "saveFactoryWorkflowLibrary"],
+    [FACTORY_READ_FEDERATION_POLICIES_CHANNEL, "readFactoryFederationPolicies"],
+    [FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, "setFactoryPeerAutopilotMode"],
+    [FACTORY_SET_REFINERY_HOST_CHANNEL, "setFactoryRefineryHost"],
   ] as const) {
     ipcMain.handle(channel, (event, request) => {
       if (!isLocalFactoryOperator(event)) {

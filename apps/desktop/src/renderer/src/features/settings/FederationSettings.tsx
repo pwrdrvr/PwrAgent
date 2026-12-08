@@ -1986,6 +1986,7 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   questionnaire_answer_images_v1: "",
   // Federated Factory reads and actions ride on thread_navigation and turn_control.
   factory_federation_v1: "",
+  factory_federation_v2: "",
 };
 
 function formatFederationCapabilities(

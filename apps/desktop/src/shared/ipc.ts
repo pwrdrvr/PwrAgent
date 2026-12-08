@@ -1227,3 +1227,6 @@ export const FACTORY_OPEN_LOCAL_PR_CHANNEL = "factory:openLocalPullRequest";
 export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
 export const FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL = "factory:readWorkflowLibrary";
 export const FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL = "factory:saveWorkflowLibrary";
+export const FACTORY_READ_FEDERATION_POLICIES_CHANNEL = "factory:readFederationPolicies";
+export const FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL = "factory:setPeerAutopilotMode";
+export const FACTORY_SET_REFINERY_HOST_CHANNEL = "factory:setRefineryHost";

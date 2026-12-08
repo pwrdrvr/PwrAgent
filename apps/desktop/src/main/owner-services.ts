@@ -1108,6 +1108,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       sync: async (project, active) => {
         const allowed = () => active() && service.factoryAllowsBackgroundPolling(project.key);
         if (!allowed()) return;
+        const refinery = await service.evaluateLocalFactoryRefineryAuthority(project.key, {
+          leaseHeld: federationLease.snapshot().leaseHeld,
+        });
+        if (!refinery.authorized) return;
         await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key, allowed), allowed, factoryAutopilot,
           (...args) => service.getForgeCiClient().requestGithub(...args),
           async (input) => { await factoryAutopilotPostMergeRef?.observeMainCommits(input); });
@@ -1127,6 +1131,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         threadId: parseThreadUrl(run.threads.builder ?? run.threads.steward ?? "")?.threadId,
       }),
       squashMergePullRequest: async ({ run, live, prNumber, prUrl, headOid }) => {
+        const refinery = await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
+          leaseHeld: federationLease.snapshot().leaseHeld,
+        });
+        if (!refinery.authorized) {
+          throw new Error(refinery.detail);
+        }
         const mode = (await factoryAutopilot.readPolicy(run.projectKey)).policy.autopilot.mode;
         const current = factoryAutopilot.engine.readRun(run.projectKey, run.id);
         if (!federationLease.snapshot().leaseHeld || (mode !== "semi_auto" && mode !== "enforce")
@@ -1293,9 +1303,17 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend }) };
       },
       onTransition: dispatchAutopilotTransition,
+      isRefineryAuthorized: async (run) =>
+        await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
+          leaseHeld: federationLease.snapshot().leaseHeld,
+        }),
       onError: (message, details) => mainLog.warn(message, details),
     });
     factoryAutopilotLandingRef = createFactoryAutopilotLanding(factoryAutopilot.engine, {
+      isRefineryAuthorized: async (run) =>
+        await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
+          leaseHeld: federationLease.snapshot().leaseHeld,
+        }),
       readGuards: (run) => evaluateProjectAutopilotGuards({
         projectKey: run.projectKey,
         repository: run.repository,
@@ -1315,6 +1333,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
     const reviewTriageGit = createGitReviewTriagePort();
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
+      isRefineryAuthorized: async (run) =>
+        await service.evaluateLocalFactoryRefineryAuthority(run.projectKey, {
+          leaseHeld: federationLease.snapshot().leaseHeld,
+        }),
       checkCommitAncestor: async ({ run, ancestorOid, descendantOid }) => {
         const projectDir = run.projectKey.startsWith("directory:")
           ? run.projectKey.slice("directory:".length)
@@ -2264,7 +2286,31 @@ wireOwnerRendererEvents();
         : undefined,
       checkTrackerAvailability: deliveryLoopWiring.checkTrackerAvailability,
       syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
-      ports: deliveryLoopWiring.ports,
+      ports: {
+        ...deliveryLoopWiring.ports,
+        armAutoMerge: deliveryLoopWiring.ports.armAutoMerge
+          ? async (input) => {
+            const refinery = await service.evaluateLocalFactoryRefineryAuthority(input.projectKey, {
+              leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+            });
+            if (!refinery.authorized) {
+              throw new Error(refinery.detail);
+            }
+            return await deliveryLoopWiring.ports.armAutoMerge!(input);
+          }
+          : undefined,
+        disarmAutoMerge: deliveryLoopWiring.ports.disarmAutoMerge
+          ? async (input) => {
+            const refinery = await service.evaluateLocalFactoryRefineryAuthority(input.projectKey, {
+              leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
+            });
+            if (!refinery.authorized) {
+              throw new Error(refinery.detail);
+            }
+            return await deliveryLoopWiring.ports.disarmAutoMerge!(input);
+          }
+          : undefined,
+      },
       onSchedulerError: (projectKey, error) => {
         mainLog.warn("Factory delivery loop scheduled tick failed", {
           projectKey,
@@ -2656,13 +2702,20 @@ export function wireAppServerOwnerServices(): void {
   setSettledThreadsReleaser(async (threads) => await appServerService.releaseSettledThreads(threads));
   unsubscribeSettledPeerCatchUp?.();
   unsubscribeSettledPeerCatchUp = getDesktopFederationRuntime().onPeerStatusChanged((instanceId, status) => {
-    if (status === "connected") void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
+    if (status === "connected") {
+      void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
+      void appServerService.syncRefineryAssignmentsToPeer(instanceId);
+    }
   });
   getDesktopFederationRuntime().setFactoryPeerHandler({
     readPeerLocalItems: async (request) => await appServerService.readFactoryPeerLocalItemsForFederation(request),
     readPeerPrStates: async (request) => await appServerService.readFactoryPeerPrStatesForFederation(request),
     advanceLocalStep: async (request) => await appServerService.advanceFactoryLocalStepForOwner(request),
     openLocalPullRequest: async (request) => await appServerService.openFactoryLocalPullRequestForOwner(request),
+    listPeerProjects: async (request) => await appServerService.listFactoryPeerProjectsForFederation(request),
+    readPeerPolicies: async (request) => await appServerService.readFactoryPeerPoliciesForFederation(request),
+    setPeerAutopilotMode: async (request) => await appServerService.setFactoryPeerAutopilotModeForFederation(request),
+    syncRefineryAssignment: async (request) => await appServerService.syncFactoryRefineryAssignmentForFederation(request),
   });
   getDesktopBackendRegistry().setThreadPrWatchesPeerHandler(async (request) => {
     // Envelope params are the viewer's; only the named fields reach the store.

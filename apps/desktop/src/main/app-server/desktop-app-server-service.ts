@@ -87,15 +87,52 @@ import {
   settleFactoryWorkflowRun,
 } from "../factory/factory-local-threads";
 import {
+  evaluateFactoryRefineryAuthority,
+  nextFactoryRefineryEpoch,
+  planFactoryRefineryHandoffOrder,
+  reconcileFactoryRefineryAssignment,
+  resolveHighestFactoryRefineryAssignment,
+  type FactoryRefineryPeerObservation,
+} from "@pwragent/owner-core/factory-refinery";
+import {
   matchOwnerProjectsByRepositoryKeys,
+  mergeLocalAndPeerFactoryProjects,
   remapPeerLocalItemsForViewer,
   stampPeerPrStateForViewer,
 } from "../factory/factory-federation-peer";
 import {
   collectCanonicalRepositoryKeys,
+  isFactoryProjectKey,
+  isRemoteFactoryProjectKey,
   mergeViewerAndPeerPrStates,
   normalizeCanonicalRepositoryKey,
+  parseRemoteFactoryProjectKey,
 } from "@pwragent/shared/factory-federation";
+import {
+  FACTORY_FEDERATION_V2_CAPABILITY,
+  type FactoryFederationHostPolicyEntry,
+  type FactoryFederationRepositoryPolicySummary,
+  type FactoryPeerPoliciesRequest,
+  type FactoryPeerPoliciesResponse,
+  type FactoryPeerProjectPolicyStatus,
+  type FactoryReadFederationPoliciesRequest,
+  type FactoryReadFederationPoliciesResponse,
+  type FactoryRefineryAssignment,
+  type FactoryRefineryAuthorityDecision,
+  type FactorySetPeerAutopilotModeRequest,
+  type FactorySetPeerAutopilotModeResponse,
+  type FactorySyncRefineryAssignmentRequest,
+  type FactorySyncRefineryAssignmentResponse,
+  type FactoryViewerSetPeerAutopilotModeRequest,
+  type FactoryViewerSetRefineryHostRequest,
+  type FactoryViewerSetRefineryHostResponse,
+} from "@pwragent/shared/factory-refinery";
+import {
+  FACTORY_PEER_PROJECTS_LIMIT,
+  type FactoryPeerProjectsRequest,
+  type FactoryPeerProjectsResponse,
+  type FactoryPeerProjectSummary,
+} from "@pwragent/shared/factory-projection";
 import {
   FACTORY_FEDERATION_CAPABILITY,
   FACTORY_PEER_LOCAL_ITEMS_LIMIT,
@@ -1492,6 +1529,13 @@ class DesktopAppServerService {
   private readonly factoryOrigins = new Map<string, FactoryOriginCacheEntry>();
   private readonly factoryForgeCache = new FactoryForgeCache();
   private readonly factoryPolicyReader = createGitDefaultBranchPolicyReader();
+  private readonly factoryPeerObservations = new Map<string, {
+    repoKeys: Set<string>;
+    refineryEligible: boolean;
+    isAlwaysOn: boolean;
+    observedAt: number;
+    assignmentsByRepo: Map<string, FactoryRefineryAssignment>;
+  }>();
   private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
   private readonly pendingFactoryReviewCoverageNotifications = new Map<string, {
     projectKey: string;
@@ -4460,8 +4504,17 @@ class DesktopAppServerService {
     directoryKey: string,
     resolveSsh?: (host: string) => Promise<string | undefined>,
     options?: { useCachedOrigin?: boolean; fallbackToCachedOriginOnThrottle?: boolean },
-  ) {
+  ): Promise<{ path: string; origin?: GitHubRepoRef; remoteOnly?: boolean } | undefined> {
     const tracked = getExistingDesktopConfigStore()?.read("factory").tracking?.[directoryKey];
+    const remoteRepo = parseRemoteFactoryProjectKey(directoryKey);
+    if (remoteRepo) {
+      if (tracked !== true) return undefined;
+      return {
+        path: "",
+        origin: { host: remoteRepo.host, owner: remoteRepo.owner, repo: remoteRepo.name },
+        remoteOnly: true,
+      };
+    }
     const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
     const directory = trackedFactoryPath(directoryKey, tracked, project);
     if (!directory) return undefined;
@@ -4661,7 +4714,7 @@ class DesktopAppServerService {
     request: FactoryPeerLocalItemsRequest,
   ): Promise<FactoryPeerLocalItemsResponse> {
     if (!request.repositoryKeys.length) return { items: [] };
-    const projects = await this.listFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    const projects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
     const matched = matchOwnerProjectsByRepositoryKeys(projects, request.repositoryKeys);
     if (matched.size === 0) return { items: [] };
     const allItems = await this.readLocalOnlyFactoryItems([...matched.keys()], {
@@ -4676,16 +4729,20 @@ class DesktopAppServerService {
 
   async readFactoryLocalItems(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> {
     const projectKeys = Array.isArray(request?.projectKeys)
-      ? request.projectKeys.filter((key): key is string => typeof key === "string" && key.startsWith("directory:"))
+      ? request.projectKeys.filter((key): key is string => typeof key === "string" && isFactoryProjectKey(key))
       : [];
     if (projectKeys.length === 0) return [];
 
-    const projectSet = new Set(projectKeys);
-    const knownProjects = await this.listFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    const localProjectKeys = projectKeys.filter((key) => key.startsWith("directory:"));
+    const remoteProjectKeys = projectKeys.filter((key) => isRemoteFactoryProjectKey(key));
+    const localProjectSet = new Set(localProjectKeys);
+    const knownProjects = localProjectKeys.length > 0
+      ? await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[])
+      : [];
     const viewerProjectsByRepoKey = new Map<string, { projectKey: string; projectLabel: string }>();
     const repoKeyByProjectKey = new Map<string, string>();
     for (const project of knownProjects) {
-      if (!projectSet.has(project.key)) continue;
+      if (!localProjectSet.has(project.key)) continue;
       const canonicalKeys = collectCanonicalRepositoryKeys(project);
       if (canonicalKeys.length === 0) continue;
       repoKeyByProjectKey.set(project.key, canonicalKeys[0]!);
@@ -4698,8 +4755,8 @@ class DesktopAppServerService {
         }
       }
     }
-    // Resolve any requested projectKey whose origin wasn't cached in listFactoryProjects yet.
-    const unresolvedKeys = projectKeys.filter((key) => !repoKeyByProjectKey.has(key));
+    // Resolve any requested local projectKey whose origin wasn't cached in listLocalFactoryProjects yet.
+    const unresolvedKeys = localProjectKeys.filter((key) => !repoKeyByProjectKey.has(key));
     if (unresolvedKeys.length > 0) {
       await Promise.all(
         unresolvedKeys.map(async (projectKey) => {
@@ -4723,6 +4780,17 @@ class DesktopAppServerService {
         }),
       );
     }
+    for (const projectKey of remoteProjectKeys) {
+      const parsed = parseRemoteFactoryProjectKey(projectKey);
+      if (!parsed) continue;
+      repoKeyByProjectKey.set(projectKey, parsed.repositoryKey);
+      if (!viewerProjectsByRepoKey.has(parsed.repositoryKey)) {
+        viewerProjectsByRepoKey.set(parsed.repositoryKey, {
+          projectKey,
+          projectLabel: parsed.name,
+        });
+      }
+    }
 
     const federation = getExistingDesktopFederationRuntime();
     const connectedPeers = federation?.connectedPeerTargets() ?? [];
@@ -4739,10 +4807,12 @@ class DesktopAppServerService {
     const requestedRepoKeys = [...viewerProjectsByRepoKey.keys()];
 
     const [localItems, peerBuckets] = await Promise.all([
-      this.readLocalOnlyFactoryItems(projectKeys, {
-        repoKeyByProjectKey,
-        ...(legacyPeerIds.size > 0 ? { includeLegacyFederatedPeerIds: legacyPeerIds } : {}),
-      }),
+      localProjectKeys.length > 0
+        ? this.readLocalOnlyFactoryItems(localProjectKeys, {
+            repoKeyByProjectKey,
+            ...(legacyPeerIds.size > 0 ? { includeLegacyFederatedPeerIds: legacyPeerIds } : {}),
+          })
+        : Promise.resolve([] as FactoryLocalItem[]),
       federation && requestedRepoKeys.length > 0 && factoryPeers.length > 0
         ? Promise.all(
           factoryPeers.map(async (peer) => {
@@ -4789,7 +4859,7 @@ class DesktopAppServerService {
     if (tracked?.path && tracked.origin) {
       return tracked;
     }
-    const knownProjects = await this.listFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    const knownProjects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
     const matched = knownProjects.find((candidate) => candidate.key === directoryKey);
     const trustedPath = tracked?.path
       ?? matched?.path
@@ -4818,7 +4888,7 @@ class DesktopAppServerService {
       const explicit = options?.pathByProjectKey?.get(projectKey);
       if (explicit) return explicit;
       if (!knownProjectPaths) {
-        const known = await this.listFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+        const known = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
         knownProjectPaths = new Map(known.map((candidate) => [candidate.key, candidate.path]));
       }
       return knownProjectPaths.get(projectKey);
@@ -5406,7 +5476,7 @@ class DesktopAppServerService {
     let projectPath: string | undefined;
     let projectKey: string | undefined;
     if (canonicalKey) {
-      const projects = await this.listFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+      const projects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
       const matched = matchOwnerProjectsByRepositoryKeys(projects, [canonicalKey]);
       const firstKey = matched.keys().next().value;
       if (firstKey) {
@@ -5669,10 +5739,20 @@ class DesktopAppServerService {
   }
 
   async setFactoryProjectTracking(projectKey: string, tracked: boolean): Promise<void> {
-    if (!projectKey.startsWith("directory:")) throw new Error("Select a local GitHub project.");
-    const store = this.getOverlayStore();
     const config = getExistingDesktopConfigStore();
     const tracking = config?.read("factory").tracking;
+    const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
+    if (remoteRepo) {
+      const normalizedKey = `repo:${remoteRepo.repositoryKey}`;
+      const currentTracked = tracking?.[normalizedKey] === true;
+      if (currentTracked === tracked) return;
+      await getDesktopSettingsService().writeConfigPatchTargeted({
+        factory: { projectTracking: { projectKey: normalizedKey, tracked } },
+      });
+      return;
+    }
+    if (!projectKey.startsWith("directory:")) throw new Error("Select a local or remote GitHub project.");
+    const store = this.getOverlayStore();
     const launchpad = await store.getDirectoryLaunchpad({ directoryKey: projectKey });
 
     let candidatePath: string | undefined;
@@ -5754,7 +5834,7 @@ class DesktopAppServerService {
     await getDesktopSettingsService().writeConfigPatchTargeted({ factory: { projectTracking: { projectKey, tracked } } });
   }
 
-  async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+  async listLocalFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const config = getExistingDesktopConfigStore();
@@ -5938,6 +6018,865 @@ class DesktopAppServerService {
     }
     options.sort((a, b) => compareFactoryProjectPriority(a, b, now));
     return options;
+  }
+
+  private localFactoryIdentity(): {
+    instanceId: string;
+    instanceLabel: string;
+    isAlwaysOn: boolean;
+    contained: boolean;
+  } {
+    const federation = getExistingDesktopFederationRuntime();
+    const config = getExistingDesktopConfigStore();
+    const fedConfig = config?.read("federation");
+    const instanceId = federation?.knownLocalInstanceId() ?? "local";
+    const instanceLabel = fedConfig?.instanceLabel?.trim() || os.hostname() || "This machine";
+    const isAlwaysOn = !process.versions.electron;
+    const contained = fedConfig?.memberRole === "contained";
+    return { instanceId, instanceLabel, isAlwaysOn, contained };
+  }
+
+  private recordPeerFactoryObservation(
+    instanceId: string,
+    update: {
+      repoKeys?: Iterable<string>;
+      replaceRepoKeys?: boolean;
+      refineryEligible?: boolean;
+      isAlwaysOn?: boolean;
+      assignments?: Iterable<FactoryRefineryAssignment>;
+    },
+  ): void {
+    const existing = this.factoryPeerObservations.get(instanceId) ?? {
+      repoKeys: new Set<string>(),
+      refineryEligible: true,
+      isAlwaysOn: false,
+      observedAt: Date.now(),
+      assignmentsByRepo: new Map<string, FactoryRefineryAssignment>(),
+    };
+    if (update.repoKeys) {
+      if (update.replaceRepoKeys) existing.repoKeys.clear();
+      for (const key of update.repoKeys) {
+        const normalized = normalizeCanonicalRepositoryKey(key);
+        if (normalized) existing.repoKeys.add(normalized);
+      }
+    }
+    if (update.refineryEligible !== undefined) {
+      existing.refineryEligible = update.refineryEligible;
+    }
+    if (update.isAlwaysOn !== undefined) {
+      existing.isAlwaysOn = update.isAlwaysOn;
+    }
+    if (update.assignments) {
+      for (const assignment of update.assignments) {
+        const normalized = normalizeCanonicalRepositoryKey(assignment.repositoryKey);
+        if (!normalized) continue;
+        const current = existing.assignmentsByRepo.get(normalized);
+        const joined = reconcileFactoryRefineryAssignment(current, assignment).assignment;
+        existing.assignmentsByRepo.set(normalized, joined);
+      }
+    }
+    existing.observedAt = Date.now();
+    this.factoryPeerObservations.set(instanceId, existing);
+  }
+
+  async listFactoryPeerProjectsForFederation(
+    request: FactoryPeerProjectsRequest = { includeUntracked: true },
+  ): Promise<FactoryPeerProjectsResponse> {
+    const includeUntracked = request.includeUntracked !== false;
+    const localProjects = await this.listLocalFactoryProjects(includeUntracked).catch(
+      () => [] as FactoryProjectOption[],
+    );
+    const byRepoKey = new Map<string, FactoryPeerProjectSummary>();
+    for (const project of localProjects) {
+      if (!project.origin) continue;
+      const isTracked = project.tracked ?? !project.requiresRegistration;
+      if (!includeUntracked && !isTracked) continue;
+      const repoKey = normalizeCanonicalRepositoryKey(
+        project.repositoryKey ?? `github.com/${project.origin.owner}/${project.origin.repository}`,
+      );
+      if (!repoKey) continue;
+      const existing = byRepoKey.get(repoKey);
+      if (existing) {
+        // Prefer a tracked checkout, then non-worktree primary clone.
+        if (!existing.tracked && isTracked) {
+          byRepoKey.set(repoKey, {
+            repositoryKey: repoKey,
+            origin: { owner: project.origin.owner, repository: project.origin.repository },
+            label: project.label,
+            ownerProjectKey: project.key,
+            tracked: isTracked,
+            ...(project.lastActivityAt !== undefined ? { lastActivityAt: project.lastActivityAt } : {}),
+            ...(project.recentThreadCount !== undefined ? { recentThreadCount: project.recentThreadCount } : {}),
+            ...(project.activeThreadCount !== undefined ? { activeThreadCount: project.activeThreadCount } : {}),
+            ...(project.linkedPrCount !== undefined ? { linkedPrCount: project.linkedPrCount } : {}),
+          });
+        }
+        continue;
+      }
+      byRepoKey.set(repoKey, {
+        repositoryKey: repoKey,
+        origin: { owner: project.origin.owner, repository: project.origin.repository },
+        label: project.label,
+        ownerProjectKey: project.key,
+        tracked: isTracked,
+        ...(project.lastActivityAt !== undefined ? { lastActivityAt: project.lastActivityAt } : {}),
+        ...(project.recentThreadCount !== undefined ? { recentThreadCount: project.recentThreadCount } : {}),
+        ...(project.activeThreadCount !== undefined ? { activeThreadCount: project.activeThreadCount } : {}),
+        ...(project.linkedPrCount !== undefined ? { linkedPrCount: project.linkedPrCount } : {}),
+      });
+    }
+    const all = [...byRepoKey.values()];
+    const truncated = all.length > FACTORY_PEER_PROJECTS_LIMIT;
+    return {
+      projects: truncated ? all.slice(0, FACTORY_PEER_PROJECTS_LIMIT) : all,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+
+  async listFactoryProjects(includePinned = false): Promise<FactoryProjectOption[]> {
+    const localProjects = await this.listLocalFactoryProjects(includePinned);
+    const config = getExistingDesktopConfigStore();
+    const tracking = config?.read("factory").tracking;
+    const federation = getExistingDesktopFederationRuntime();
+    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const v2Peers = connectedPeers.filter(
+      (peer) =>
+        peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+        && peer.capabilities.includes("thread_navigation"),
+    );
+
+    const peerBuckets = federation && v2Peers.length > 0
+      ? await Promise.all(
+        v2Peers.map(async (peer) => {
+          try {
+            const backend = federation.remoteBackend(peer.target);
+            if (!backend.listFactoryPeerProjects) return undefined;
+            const response = await backend.listFactoryPeerProjects(
+              { includeUntracked: true },
+              { deadlineAt: Date.now() + 4_000 },
+            );
+            const projects = response.projects ?? [];
+            this.recordPeerFactoryObservation(peer.target.instanceId, {
+              repoKeys: projects.map((entry) => entry.repositoryKey),
+              replaceRepoKeys: !response.truncated,
+            });
+            return {
+              instanceId: peer.target.instanceId,
+              instanceLabel: peer.shortLabel ?? peer.label,
+              status: "connected" as const,
+              projects,
+            };
+          } catch {
+            return undefined;
+          }
+        }),
+      )
+      : [];
+
+    const validBuckets = peerBuckets.filter(
+      (entry): entry is NonNullable<typeof entry> => entry !== undefined,
+    );
+    return mergeLocalAndPeerFactoryProjects({
+      localProjects,
+      peerBuckets: validBuckets,
+      tracking,
+      now: Date.now(),
+    });
+  }
+
+  private async resolveCanonicalRepositoryKeyForProject(projectKey: string): Promise<string | undefined> {
+    const remote = parseRemoteFactoryProjectKey(projectKey);
+    if (remote) return remote.repositoryKey;
+    const direct = normalizeCanonicalRepositoryKey(projectKey);
+    if (direct) return direct;
+    if (!projectKey.startsWith("directory:")) return undefined;
+    const cachedRepo = this.directoryGitStatus.getCachedRepositoryIdentity(projectKey);
+    if (cachedRepo?.repositoryKey) {
+      const normalized = normalizeCanonicalRepositoryKey(cachedRepo.repositoryKey);
+      if (normalized) return normalized;
+    }
+    const resolved = await this.resolveFactoryProject(projectKey, undefined, {
+      useCachedOrigin: true,
+      fallbackToCachedOriginOnThrottle: true,
+    }).catch(() => undefined);
+    if (resolved?.origin) {
+      return normalizeCanonicalRepositoryKey(
+        `${resolved.origin.host}/${resolved.origin.owner}/${resolved.origin.repo}`,
+      );
+    }
+    const localProjects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    const matched = localProjects.find((candidate) => candidate.key === projectKey);
+    if (matched) {
+      return collectCanonicalRepositoryKeys(matched)[0];
+    }
+    return undefined;
+  }
+
+  private buildRefineryPeerObservations(
+    repositoryKey: string,
+    liveOverrides?: ReadonlyMap<string, {
+      hasRepository: "yes" | "no" | "unknown";
+      refineryEligible: boolean;
+      isAlwaysOn?: boolean;
+      observedAssignment?: FactoryRefineryAssignment;
+    }>,
+  ): FactoryRefineryPeerObservation[] {
+    const federation = getExistingDesktopFederationRuntime();
+    if (!federation) return [];
+    const localId = federation.knownLocalInstanceId();
+    const visible = typeof federation.listVisiblePeers === "function"
+      ? federation.listVisiblePeers()
+      : federation.connectedPeerTargets().map((peer) => ({
+        instanceId: peer.target.instanceId,
+        label: peer.shortLabel ?? peer.label,
+        status: "connected" as const,
+        capabilities: peer.capabilities,
+      }));
+    const observations: FactoryRefineryPeerObservation[] = [];
+    for (const peer of visible) {
+      if (!peer.instanceId || (localId && peer.instanceId === localId)) continue;
+      const live = liveOverrides?.get(peer.instanceId);
+      const cached = this.factoryPeerObservations.get(peer.instanceId);
+      const hasRepository: "yes" | "no" | "unknown" = live
+        ? live.hasRepository
+        : cached
+          ? (cached.repoKeys.has(repositoryKey) ? "yes" : "no")
+          : "unknown";
+      const observedAssignment = live?.observedAssignment
+        ?? cached?.assignmentsByRepo.get(repositoryKey);
+      observations.push({
+        instanceId: peer.instanceId,
+        instanceLabel: peer.label,
+        status: peer.status,
+        supportsFactoryV2: peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY),
+        hasRepository,
+        refineryEligible: live?.refineryEligible ?? cached?.refineryEligible ?? true,
+        isAlwaysOn: live?.isAlwaysOn ?? cached?.isAlwaysOn ?? false,
+        ...(observedAssignment ? { observedAssignment } : {}),
+      });
+    }
+    return observations;
+  }
+
+  /**
+   * Evaluates whether THIS instance currently holds singleton per-repo Refinery
+   * authority for `repositoryKeyOrProjectKey`. Fails closed whenever another
+   * host is pinned/elected, Refinery is disabled, or a known repo peer is
+   * offline in `"auto"` mode.
+   */
+  async evaluateLocalFactoryRefineryAuthority(
+    repositoryKeyOrProjectKey: string,
+    options?: {
+      hasLocalCheckout?: boolean;
+      leaseHeld?: boolean;
+      livePeerOverrides?: ReadonlyMap<string, {
+        hasRepository: "yes" | "no" | "unknown";
+        refineryEligible: boolean;
+        isAlwaysOn?: boolean;
+        observedAssignment?: FactoryRefineryAssignment;
+      }>;
+    },
+  ): Promise<FactoryRefineryAuthorityDecision> {
+    const repositoryKey = (await this.resolveCanonicalRepositoryKeyForProject(repositoryKeyOrProjectKey))
+      ?? repositoryKeyOrProjectKey.toLowerCase();
+    const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
+    const config = getExistingDesktopConfigStore();
+    const localAssignment = config?.read("factory").refineryAssignments?.[repositoryKey];
+
+    let hasLocalCheckout = options?.hasLocalCheckout;
+    if (hasLocalCheckout === undefined) {
+      if (isRemoteFactoryProjectKey(repositoryKeyOrProjectKey)) {
+        hasLocalCheckout = false;
+      } else if (repositoryKeyOrProjectKey.startsWith("directory:")) {
+        hasLocalCheckout = Boolean(
+          await this.resolveFactoryProject(repositoryKeyOrProjectKey, undefined, {
+            useCachedOrigin: true,
+            fallbackToCachedOriginOnThrottle: true,
+          }).catch(() => undefined),
+        );
+      } else {
+        const localProjects = await this.listLocalFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+        hasLocalCheckout = matchOwnerProjectsByRepositoryKeys(localProjects, [repositoryKey]).size > 0;
+      }
+    }
+
+    let githubEnabled = true;
+    try {
+      githubEnabled = getDesktopSettingsService().isForgeEnabled("github");
+    } catch {
+      githubEnabled = true;
+    }
+    const leaseHeld = options?.leaseHeld ?? true;
+    const localEligible = Boolean(hasLocalCheckout && leaseHeld && githubEnabled && !contained);
+    const peers = this.buildRefineryPeerObservations(repositoryKey, options?.livePeerOverrides);
+
+    return evaluateFactoryRefineryAuthority({
+      repositoryKey,
+      localInstanceId: instanceId,
+      localInstanceLabel: instanceLabel,
+      localEligible,
+      localIsAlwaysOn: isAlwaysOn,
+      localAssignment,
+      peers,
+    });
+  }
+
+  private async readLocalProjectPolicyStatus(
+    project: FactoryProjectOption,
+    repositoryKey: string,
+  ): Promise<FactoryPeerProjectPolicyStatus> {
+    const config = getExistingDesktopConfigStore();
+    const factoryConfig = config?.read("factory");
+    const localPolicy = factoryConfig?.projectPolicies?.[project.key];
+    const localMode = localPolicy?.autopilotMode ?? "off";
+    const parsedRepo = await this.factoryPolicyReader
+      .readDefaultBranchPolicy(project.path)
+      .catch(() => undefined);
+    const effective = parsedRepo
+      ? effectiveFactoryPolicy(parsedRepo, localPolicy)
+      : undefined;
+    const effectiveMode = effective?.policy.autopilot.mode ?? localMode;
+    const repoPolicyFound = Boolean(effective?.policy.source.found);
+    const policySource = effective?.policy.policySource ?? (localPolicy ? "local" : "default");
+    const authority = await this.evaluateLocalFactoryRefineryAuthority(repositoryKey, {
+      hasLocalCheckout: true,
+    });
+    const assignment = factoryConfig?.refineryAssignments?.[repositoryKey];
+
+    return {
+      repositoryKey,
+      ownerProjectKey: project.key,
+      projectLabel: project.label,
+      effectiveMode,
+      localMode,
+      policySource,
+      repoPolicyFound,
+      tracked: Boolean(project.tracked ?? !project.requiresRegistration),
+      refinery: {
+        mode: authority.mode,
+        role: authority.role,
+        authorized: authority.authorized,
+        reason: authority.reason,
+        epoch: authority.epoch,
+        ...(authority.activeHostInstanceId ? { activeHostInstanceId: authority.activeHostInstanceId } : {}),
+        ...(authority.activeHostLabel ? { activeHostLabel: authority.activeHostLabel } : {}),
+        ...(assignment ? { assignment } : {}),
+      },
+    };
+  }
+
+  async readFactoryPeerPoliciesForFederation(
+    request: FactoryPeerPoliciesRequest,
+  ): Promise<FactoryPeerPoliciesResponse> {
+    const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
+    let githubEnabled = true;
+    try {
+      githubEnabled = getDesktopSettingsService().isForgeEnabled("github");
+    } catch {
+      githubEnabled = true;
+    }
+    const refineryEligible = githubEnabled && !contained;
+    if (request.repositoryKeys.length === 0) {
+      return { instanceId, instanceLabel, refineryEligible, isAlwaysOn, policies: [] };
+    }
+    const localProjects = await this.listLocalFactoryProjects(true).catch(
+      () => [] as FactoryProjectOption[],
+    );
+    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, request.repositoryKeys);
+    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
+    // Pick one representative local checkout per canonical repositoryKey (prefer tracked, non-worktree).
+    const bestByRepoKey = new Map<string, FactoryProjectOption>();
+    for (const [projectKey, repoKey] of matched.entries()) {
+      const candidate = projectByKey.get(projectKey);
+      if (!candidate) continue;
+      const existing = bestByRepoKey.get(repoKey);
+      if (!existing) {
+        bestByRepoKey.set(repoKey, candidate);
+        continue;
+      }
+      const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
+      const existingTracked = Boolean(existing.tracked ?? !existing.requiresRegistration);
+      if (candTracked !== existingTracked) {
+        if (candTracked) bestByRepoKey.set(repoKey, candidate);
+      } else if (Boolean(candidate.linkedWorktree) !== Boolean(existing.linkedWorktree) && !candidate.linkedWorktree) {
+        bestByRepoKey.set(repoKey, candidate);
+      }
+    }
+
+    const policies = await Promise.all(
+      [...bestByRepoKey.entries()].map(([repoKey, project]) =>
+        this.readLocalProjectPolicyStatus(project, repoKey),
+      ),
+    );
+    return {
+      instanceId,
+      instanceLabel,
+      refineryEligible,
+      isAlwaysOn,
+      policies,
+    };
+  }
+
+  async setFactoryPeerAutopilotModeForFederation(
+    request: FactorySetPeerAutopilotModeRequest,
+  ): Promise<FactorySetPeerAutopilotModeResponse> {
+    const localProjects = await this.listLocalFactoryProjects(true).catch(
+      () => [] as FactoryProjectOption[],
+    );
+    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, [request.repositoryKey]);
+    if (matched.size === 0) {
+      throw new Error(`This machine has no checkout for ${request.repositoryKey}.`);
+    }
+    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
+    let targetProject: FactoryProjectOption | undefined;
+    if (request.ownerProjectKey && matched.has(request.ownerProjectKey)) {
+      targetProject = projectByKey.get(request.ownerProjectKey);
+    }
+    if (!targetProject) {
+      // Pick best matched local project (tracked primary clone preferred).
+      for (const projectKey of matched.keys()) {
+        const candidate = projectByKey.get(projectKey);
+        if (!candidate) continue;
+        if (!targetProject) {
+          targetProject = candidate;
+          continue;
+        }
+        const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
+        const curTracked = Boolean(targetProject.tracked ?? !targetProject.requiresRegistration);
+        if (candTracked && !curTracked) targetProject = candidate;
+      }
+    }
+    if (!targetProject) {
+      throw new Error(`This machine has no accessible checkout for ${request.repositoryKey}.`);
+    }
+    await getDesktopSettingsService().writeConfigPatchTargeted({
+      factory: {
+        projectPolicy: {
+          projectKey: targetProject.key,
+          patch: { autopilotMode: request.mode },
+        },
+      },
+    });
+    this.invalidateFactoryReviewPolicy(targetProject.key);
+    const policy = await this.readLocalProjectPolicyStatus(targetProject, request.repositoryKey);
+    return { ok: true, policy };
+  }
+
+  async syncFactoryRefineryAssignmentForFederation(
+    request: FactorySyncRefineryAssignmentRequest,
+  ): Promise<FactorySyncRefineryAssignmentResponse> {
+    const incoming = request.assignment;
+    const repoKey = normalizeCanonicalRepositoryKey(incoming.repositoryKey);
+    if (!repoKey) {
+      throw new Error("Invalid Refinery repositoryKey.");
+    }
+    const config = getExistingDesktopConfigStore();
+    const current = config?.read("factory").refineryAssignments?.[repoKey];
+    const { assignment: winner, changed } = reconcileFactoryRefineryAssignment(current, {
+      ...incoming,
+      repositoryKey: repoKey,
+    });
+    if (changed) {
+      await getDesktopSettingsService().writeConfigPatchTargeted({
+        factory: { refineryAssignment: winner },
+      });
+    }
+    const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey);
+    return {
+      ok: true,
+      accepted: changed,
+      effectiveAssignment: winner,
+      authority,
+    };
+  }
+
+  async syncRefineryAssignmentsToPeer(instanceId: string): Promise<void> {
+    const federation = getExistingDesktopFederationRuntime();
+    if (!federation) return;
+    const peer = federation.connectedPeerTargets().find(
+      (candidate) =>
+        candidate.target.instanceId === instanceId
+        && candidate.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+        && candidate.capabilities.includes("turn_control"),
+    );
+    if (!peer) return;
+    const assignments = getExistingDesktopConfigStore()?.read("factory").refineryAssignments;
+    if (!assignments) return;
+    const entries = Object.values(assignments);
+    if (entries.length === 0) return;
+    const backend = federation.remoteBackend(peer.target);
+    if (!backend.syncFactoryRefineryAssignment) return;
+    await Promise.all(
+      entries.map(async (assignment) => {
+        try {
+          const response = await backend.syncFactoryRefineryAssignment!(
+            { assignment },
+            { deadlineAt: Date.now() + 4_000 },
+          );
+          if (response.effectiveAssignment) {
+            this.recordPeerFactoryObservation(instanceId, {
+              assignments: [response.effectiveAssignment],
+            });
+            // If peer held a strictly higher epoch, converge locally too!
+            const current = getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[assignment.repositoryKey];
+            const reconciled = reconcileFactoryRefineryAssignment(current, response.effectiveAssignment);
+            if (reconciled.changed) {
+              await getDesktopSettingsService().writeConfigPatchTargeted({
+                factory: { refineryAssignment: reconciled.assignment },
+              });
+            }
+          }
+        } catch {
+          // Non-fatal reconnect catchup error; peer remains fenced on next refresh.
+        }
+      }),
+    );
+  }
+
+  async readFactoryFederationPolicies(
+    request: FactoryReadFederationPoliciesRequest,
+  ): Promise<FactoryReadFederationPoliciesResponse> {
+    const repoKeys = [...new Set(
+      (request.repositoryKeys ?? [])
+        .map((key) => normalizeCanonicalRepositoryKey(key))
+        .filter((key): key is string => Boolean(key)),
+    )].slice(0, 100);
+    if (repoKeys.length === 0) return { repositories: {} };
+
+    const localIdentity = this.localFactoryIdentity();
+    const localPoliciesResponse = await this.readFactoryPeerPoliciesForFederation({
+      repositoryKeys: repoKeys,
+    });
+    const localByRepo = new Map(localPoliciesResponse.policies.map((entry) => [entry.repositoryKey, entry]));
+
+    const federation = getExistingDesktopFederationRuntime();
+    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const visiblePeers = federation && typeof federation.listVisiblePeers === "function"
+      ? federation.listVisiblePeers()
+      : connectedPeers.map((peer) => ({
+        instanceId: peer.target.instanceId,
+        label: peer.shortLabel ?? peer.label,
+        status: "connected" as const,
+        capabilities: peer.capabilities,
+      }));
+    const connectedById = new Map(connectedPeers.map((peer) => [peer.target.instanceId, peer]));
+
+    const peerResponses = federation
+      ? await Promise.all(
+        connectedPeers
+          .filter(
+            (peer) =>
+              peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+              && peer.capabilities.includes("thread_navigation"),
+          )
+          .map(async (peer) => {
+            try {
+              const backend = federation.remoteBackend(peer.target);
+              if (!backend.readFactoryPeerPolicies) return undefined;
+              const response = await backend.readFactoryPeerPolicies(
+                { repositoryKeys: repoKeys },
+                { deadlineAt: Date.now() + 5_000 },
+              );
+              const matchedKeys = response.policies.map((entry) => entry.repositoryKey);
+              const assignments = response.policies
+                .map((entry) => entry.refinery?.assignment)
+                .filter((entry): entry is FactoryRefineryAssignment => Boolean(entry));
+              this.recordPeerFactoryObservation(peer.target.instanceId, {
+                repoKeys: matchedKeys,
+                refineryEligible: response.refineryEligible,
+                isAlwaysOn: Boolean(response.isAlwaysOn),
+                assignments,
+              });
+              return {
+                instanceId: peer.target.instanceId,
+                instanceLabel: peer.shortLabel ?? peer.label,
+                canTogglePolicy: peer.capabilities.includes("turn_control"),
+                response,
+              };
+            } catch (error) {
+              return {
+                instanceId: peer.target.instanceId,
+                instanceLabel: peer.shortLabel ?? peer.label,
+                canTogglePolicy: peer.capabilities.includes("turn_control"),
+                error: error instanceof Error ? error.message : String(error),
+              };
+            }
+          }),
+      )
+      : [];
+
+    const peerResponseById = new Map(
+      peerResponses
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
+        .map((entry) => [entry.instanceId, entry]),
+    );
+
+    const repositories: Record<string, FactoryFederationRepositoryPolicySummary> = {};
+    const localAssignments = getExistingDesktopConfigStore()?.read("factory").refineryAssignments ?? {};
+
+    for (const repoKey of repoKeys) {
+      const localPolicy = localByRepo.get(repoKey);
+      const livePeerOverrides = new Map<string, {
+        hasRepository: "yes" | "no" | "unknown";
+        refineryEligible: boolean;
+        isAlwaysOn?: boolean;
+        observedAssignment?: FactoryRefineryAssignment;
+      }>();
+      const observedAssignments: Array<FactoryRefineryAssignment | undefined> = [localAssignments[repoKey]];
+      const hosts: FactoryFederationHostPolicyEntry[] = [
+        {
+          instanceId: localIdentity.instanceId,
+          instanceLabel: localIdentity.instanceLabel,
+          isLocal: true,
+          status: "connected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: Boolean(localPolicy),
+          refineryEligible: localPoliciesResponse.refineryEligible && Boolean(localPolicy),
+          isAlwaysOn: localIdentity.isAlwaysOn,
+          hasCheckout: Boolean(localPolicy),
+          ...(localPolicy ? {
+            ownerProjectKey: localPolicy.ownerProjectKey,
+            effectiveMode: localPolicy.effectiveMode,
+            localMode: localPolicy.localMode,
+            policySource: localPolicy.policySource,
+            repoPolicyFound: localPolicy.repoPolicyFound,
+            tracked: localPolicy.tracked,
+            refineryRole: localPolicy.refinery?.role,
+            refineryAuthorized: localPolicy.refinery?.authorized,
+            refineryReason: localPolicy.refinery?.reason,
+          } : {}),
+        },
+      ];
+
+      for (const peer of visiblePeers) {
+        if (!peer.instanceId || peer.instanceId === localIdentity.instanceId) continue;
+        const connected = connectedById.get(peer.instanceId);
+        const supportsV2 = peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY);
+        const fetched = peerResponseById.get(peer.instanceId);
+        const fetchedPolicy = fetched && "response" in fetched && fetched.response
+          ? fetched.response.policies.find((entry) => entry.repositoryKey === repoKey)
+          : undefined;
+        const cached = this.factoryPeerObservations.get(peer.instanceId);
+        const peerAssignment = fetchedPolicy?.refinery?.assignment ?? cached?.assignmentsByRepo.get(repoKey);
+        if (peerAssignment) observedAssignments.push(peerAssignment);
+
+        if (fetched && "response" in fetched && fetched.response) {
+          livePeerOverrides.set(peer.instanceId, {
+            hasRepository: fetchedPolicy ? "yes" : "no",
+            refineryEligible: Boolean(fetched.response.refineryEligible && fetchedPolicy),
+            isAlwaysOn: fetched.response.isAlwaysOn,
+            ...(peerAssignment ? { observedAssignment: peerAssignment } : {}),
+          });
+        }
+
+        const hasCheckout = fetched && "response" in fetched && fetched.response
+          ? Boolean(fetchedPolicy)
+          : Boolean(cached?.repoKeys.has(repoKey));
+
+        hosts.push({
+          instanceId: peer.instanceId,
+          instanceLabel: connected?.shortLabel ?? connected?.label ?? peer.label,
+          isLocal: false,
+          status: peer.status,
+          supportsRemotePolicy: supportsV2,
+          canTogglePolicy: Boolean(
+            peer.status === "connected"
+            && supportsV2
+            && hasCheckout
+            && peer.capabilities.includes("turn_control"),
+          ),
+          refineryEligible: Boolean(
+            (fetched && "response" in fetched && fetched.response
+              ? fetched.response.refineryEligible
+              : cached?.refineryEligible ?? true)
+            && hasCheckout,
+          ),
+          isAlwaysOn: fetched && "response" in fetched && fetched.response
+            ? fetched.response.isAlwaysOn
+            : cached?.isAlwaysOn,
+          hasCheckout,
+          ...(fetchedPolicy ? {
+            ownerProjectKey: fetchedPolicy.ownerProjectKey,
+            effectiveMode: fetchedPolicy.effectiveMode,
+            localMode: fetchedPolicy.localMode,
+            policySource: fetchedPolicy.policySource,
+            repoPolicyFound: fetchedPolicy.repoPolicyFound,
+            tracked: fetchedPolicy.tracked,
+            refineryRole: fetchedPolicy.refinery?.role,
+            refineryAuthorized: fetchedPolicy.refinery?.authorized,
+            refineryReason: fetchedPolicy.refinery?.reason,
+          } : {}),
+          ...(fetched && "error" in fetched && fetched.error ? { error: fetched.error } : {}),
+        });
+      }
+
+      const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey, {
+        hasLocalCheckout: Boolean(localPolicy),
+        livePeerOverrides,
+      });
+      const assignment = resolveHighestFactoryRefineryAssignment(observedAssignments);
+
+      // Update local host's resolved Refinery role in the summary with live observations.
+      if (hosts[0]) {
+        hosts[0].refineryRole = authority.role;
+        hosts[0].refineryAuthorized = authority.authorized;
+        hosts[0].refineryReason = authority.reason;
+      }
+
+      repositories[repoKey] = {
+        repositoryKey: repoKey,
+        hosts,
+        ...(assignment ? { assignment } : {}),
+        authority,
+      };
+    }
+
+    return { repositories };
+  }
+
+  async setFactoryPeerAutopilotMode(
+    request: FactoryViewerSetPeerAutopilotModeRequest,
+  ): Promise<FactorySetPeerAutopilotModeResponse> {
+    const repoKey = normalizeCanonicalRepositoryKey(request.repositoryKey);
+    if (!repoKey) {
+      throw new Error("Invalid repositoryKey.");
+    }
+    const { instanceId: localId } = this.localFactoryIdentity();
+    if (!request.instanceId || request.instanceId === localId) {
+      return await this.setFactoryPeerAutopilotModeForFederation({
+        repositoryKey: repoKey,
+        mode: request.mode,
+        ...(request.ownerProjectKey ? { ownerProjectKey: request.ownerProjectKey } : {}),
+      });
+    }
+    const federation = getExistingDesktopFederationRuntime();
+    if (!federation) throw new Error("Federation runtime is unavailable.");
+    const peer = federation.connectedPeerTargets().find(
+      (candidate) => candidate.target.instanceId === request.instanceId,
+    );
+    if (!peer) {
+      throw new Error("The selected machine is offline. Reconnect it to change its Semi-auto mode.");
+    }
+    if (!peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)) {
+      throw new Error(`${peer.shortLabel ?? peer.label} needs an update to support remote Semi-auto policy control.`);
+    }
+    if (!peer.capabilities.includes("turn_control")) {
+      throw new Error(`${peer.shortLabel ?? peer.label} does not grant turn control to this machine.`);
+    }
+    const backend = federation.remoteBackend(peer.target);
+    if (!backend.setFactoryPeerAutopilotMode) {
+      throw new Error(`${peer.shortLabel ?? peer.label} does not support remote Semi-auto policy control.`);
+    }
+    return await backend.setFactoryPeerAutopilotMode({
+      repositoryKey: repoKey,
+      mode: request.mode,
+      ...(request.ownerProjectKey ? { ownerProjectKey: request.ownerProjectKey } : {}),
+    });
+  }
+
+  async setFactoryRefineryHost(
+    request: FactoryViewerSetRefineryHostRequest,
+  ): Promise<FactoryViewerSetRefineryHostResponse> {
+    const repoKey = normalizeCanonicalRepositoryKey(request.repositoryKey);
+    if (!repoKey) throw new Error("Invalid repositoryKey for Refinery assignment.");
+    if (request.mode === "pinned" && (!request.hostInstanceId || !request.hostInstanceId.trim())) {
+      throw new Error("Select a host to pin as Refinery.");
+    }
+
+    const { instanceId: localId, instanceLabel: localLabel } = this.localFactoryIdentity();
+    const federation = getExistingDesktopFederationRuntime();
+    const connectedPeers = federation?.connectedPeerTargets() ?? [];
+    const syncablePeers = connectedPeers.filter(
+      (peer) =>
+        peer.capabilities.includes(FACTORY_FEDERATION_V2_CAPABILITY)
+        && peer.capabilities.includes("turn_control"),
+    );
+    const peerById = new Map(syncablePeers.map((peer) => [peer.target.instanceId, peer]));
+
+    // Collect all known epochs across local config + cached peer observations.
+    const knownAssignments: Array<FactoryRefineryAssignment | undefined> = [
+      getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[repoKey],
+    ];
+    for (const obs of this.factoryPeerObservations.values()) {
+      knownAssignments.push(obs.assignmentsByRepo.get(repoKey));
+    }
+    const epoch = nextFactoryRefineryEpoch(knownAssignments);
+    const targetId = request.mode === "pinned" ? request.hostInstanceId!.trim() : undefined;
+    const targetLabel = targetId
+      ? (targetId === localId
+        ? localLabel
+        : (peerById.get(targetId)?.shortLabel ?? peerById.get(targetId)?.label ?? request.hostLabel?.trim() ?? targetId))
+      : undefined;
+
+    const assignment: FactoryRefineryAssignment = {
+      repositoryKey: repoKey,
+      mode: request.mode,
+      epoch,
+      updatedAt: Date.now(),
+      updatedByInstanceId: localId,
+      ...(targetId ? { hostInstanceId: targetId } : {}),
+      ...(targetLabel ? { hostLabel: targetLabel } : {}),
+    };
+
+    // Two-phase demote-first handoff:
+    // 1. Demote all non-target connected peers first (plus persist locally if local is NOT the new target).
+    // 2. Promote the new target host last so two hosts never overlap as primary.
+    const { demoteFirst, promoteLast } = planFactoryRefineryHandoffOrder({
+      targetHostInstanceId: targetId,
+      connectedPeerIds: syncablePeers.map((peer) => peer.target.instanceId),
+    });
+
+    const syncedPeerIds: string[] = [];
+    const failedPeers: Array<{ instanceId: string; instanceLabel: string; error: string }> = [];
+
+    const syncOnePeer = async (peerId: string) => {
+      const peer = peerById.get(peerId);
+      if (!peer || !federation) return;
+      try {
+        const backend = federation.remoteBackend(peer.target);
+        if (!backend.syncFactoryRefineryAssignment) return;
+        const response = await backend.syncFactoryRefineryAssignment(
+          { assignment },
+          { deadlineAt: Date.now() + 5_000 },
+        );
+        syncedPeerIds.push(peerId);
+        this.recordPeerFactoryObservation(peerId, {
+          assignments: [response.effectiveAssignment],
+        });
+      } catch (error) {
+        failedPeers.push({
+          instanceId: peerId,
+          instanceLabel: peer.shortLabel ?? peer.label,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+
+    // Phase 1: demote non-targets (including local if local is being demoted).
+    const localIsTarget = targetId === localId;
+    if (!localIsTarget) {
+      await getDesktopSettingsService().writeConfigPatchTargeted({
+        factory: { refineryAssignment: assignment },
+      });
+    }
+    await Promise.all(demoteFirst.map(syncOnePeer));
+
+    // Phase 2: promote target host (remote or local).
+    await Promise.all(promoteLast.map(syncOnePeer));
+    if (localIsTarget) {
+      await getDesktopSettingsService().writeConfigPatchTargeted({
+        factory: { refineryAssignment: assignment },
+      });
+    }
+
+    const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey);
+    return {
+      ok: true,
+      assignment,
+      authority,
+      syncedPeerIds,
+      failedPeers,
+    };
   }
 
   getForgeCiClient(): ForgeCiClient {
@@ -12132,6 +13071,7 @@ class DesktopAppServerService {
     this.prReviewOfferCoordinator = undefined;
     this.pendingFactoryReviewCoverageNotifications.clear();
     this.factoryReviewCoverageRuntime = undefined;
+    this.factoryPeerObservations.clear();
     this.prStatusWatchCoordinator = undefined;
     this.sandboxerPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();

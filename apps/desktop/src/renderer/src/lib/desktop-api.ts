@@ -1709,6 +1709,15 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
   readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
   saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
+  readFactoryFederationPolicies?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesResponse>;
+  setFactoryPeerAutopilotMode?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetPeerAutopilotModeRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactorySetPeerAutopilotModeResponse>;
+  setFactoryRefineryHost?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse>;
   factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   openFactoryThread?: (reference: string) => Promise<void>;

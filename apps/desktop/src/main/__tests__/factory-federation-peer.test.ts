@@ -8,14 +8,23 @@ import {
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
+  buildRemoteFactoryProjectKey,
+  isFactoryProjectKey,
+  isRemoteFactoryProjectKey,
   mergeFactoryPullRequestStates,
   mergeViewerAndPeerPrStates,
+  parseRemoteFactoryProjectKey,
   stripAuthoritativePeerThreadsFromPrState,
 } from "@pwragent/shared/factory-federation";
 import type {
   FactoryLinkedThreadSummary,
   FactoryLocalPullRequestState,
+  FactoryProjectOption,
 } from "@pwragent/shared/factory-projection";
+import {
+  FACTORY_FEDERATION_V2_CAPABILITY,
+  type FactoryRefineryAssignment,
+} from "@pwragent/shared/factory-refinery";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import {
   FACTORY_FEDERATION_CAPABILITY,
@@ -24,13 +33,24 @@ import {
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import {
   matchOwnerProjectsByRepositoryKeys,
+  mergeLocalAndPeerFactoryProjects,
   remapPeerLocalItemsForViewer,
   stampPeerPrStateForViewer,
   validateFactoryPeerLocalItemsRequest,
+  validateFactoryPeerPoliciesRequest,
+  validateFactoryPeerProjectsRequest,
   validateFactoryPeerPrStatesRequest,
   validateFactoryRemoteAdvanceStepRequest,
   validateFactoryRemoteOpenPrRequest,
+  validateFactorySetPeerAutopilotModeRequest,
+  validateFactorySyncRefineryAssignmentRequest,
 } from "../factory/factory-federation-peer";
+import {
+  factoryProjectSettingsEdit,
+  factoryRefineryAssignmentEdit,
+  readFactoryProjectSettings,
+  readFactoryRefineryAssignments,
+} from "../settings/factory-project-policy";
 import {
   normalizeFactoryLocalProjectKey,
   openFactoryLocalPullRequest,
@@ -164,8 +184,9 @@ const prStateArb: fc.Arbitrary<FactoryLocalPullRequestState> = fc.record({
 
 describe("factory-federation-peer", () => {
   describe("capability & containment contracts", () => {
-    it("advertises factory_federation_v1 and enforces fail-closed capabilities & containment", () => {
+    it("advertises factory_federation_v1 and factory_federation_v2 and enforces fail-closed capabilities & containment", () => {
       expect(FEDERATION_CAPABILITIES).toContain(FACTORY_FEDERATION_CAPABILITY);
+      expect(FEDERATION_CAPABILITIES).toContain(FACTORY_FEDERATION_V2_CAPABILITY);
 
       expect(FEDERATION_BACKEND_METHOD_CAPABILITIES[FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems])
         .toBe("thread_navigation");
@@ -175,11 +196,23 @@ describe("factory-federation-peer", () => {
         .toBe("turn_control");
       expect(FEDERATION_BACKEND_METHOD_CAPABILITIES[FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest])
         .toBe("turn_control");
+      expect(FEDERATION_BACKEND_METHOD_CAPABILITIES[FEDERATION_BACKEND_METHODS.listFactoryPeerProjects])
+        .toBe("thread_navigation");
+      expect(FEDERATION_BACKEND_METHOD_CAPABILITIES[FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies])
+        .toBe("thread_navigation");
+      expect(FEDERATION_BACKEND_METHOD_CAPABILITIES[FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode])
+        .toBe("turn_control");
+      expect(FEDERATION_BACKEND_METHOD_CAPABILITIES[FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment])
+        .toBe("turn_control");
 
       expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]).toBe("deny");
       expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]).toBe("deny");
       expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]).toBe("deny");
       expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]).toBe("deny");
+      expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.listFactoryPeerProjects]).toBe("deny");
+      expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]).toBe("deny");
+      expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]).toBe("deny");
+      expect(FEDERATION_BACKEND_CONTAINED_DECISIONS[FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment]).toBe("deny");
     });
   });
 
@@ -658,7 +691,7 @@ describe("factory-federation-peer", () => {
       const untrackedKey = "directory:/Users/m2max/sidebar/PwrAgnt";
       const service = appServerService as unknown as {
         resolveFactoryProject: (key: string) => Promise<unknown>;
-        listFactoryProjects: (includePinned?: boolean) => Promise<Array<{
+        listLocalFactoryProjects: (includePinned?: boolean) => Promise<Array<{
           key: string;
           label: string;
           path: string;
@@ -686,7 +719,7 @@ describe("factory-federation-peer", () => {
       // Simulate an untracked sidebar project: resolveFactoryProject returns undefined
       // because trackedFactoryPath rejects untracked projects.
       vi.spyOn(service, "resolveFactoryProject").mockResolvedValue(undefined);
-      vi.spyOn(service, "listFactoryProjects").mockResolvedValue([
+      vi.spyOn(service, "listLocalFactoryProjects").mockResolvedValue([
         {
           key: untrackedKey,
           label: "PwrAgnt",
@@ -838,6 +871,433 @@ describe("factory-federation-peer", () => {
       expect(result.prNumber).toBe(5220);
       expect(attachPullRequest).toHaveBeenCalledTimes(1);
       expect(clearWorkflowRun).toHaveBeenCalledWith("codex", "thr-wave");
+    });
+  });
+
+  describe("factory_federation_v2: remote-only projects, peer Semi-auto policies, and Singleton Refinery", () => {
+    it("parses and validates remote-only repo: project keys strictly", () => {
+      const key = buildRemoteFactoryProjectKey({ owner: "PwrDrvr", repository: "PwrAgent" });
+      expect(key).toBe("repo:github.com/pwrdrvr/pwragent");
+      expect(isRemoteFactoryProjectKey(key)).toBe(true);
+      expect(isFactoryProjectKey(key)).toBe(true);
+      expect(isFactoryProjectKey("directory:/Users/test/repo")).toBe(true);
+      expect(isRemoteFactoryProjectKey("directory:/Users/test/repo")).toBe(false);
+      expect(parseRemoteFactoryProjectKey("repo:gitlab.com/pwrdrvr/pwragent")).toBeUndefined();
+      expect(parseRemoteFactoryProjectKey("repo:github.com/pwrdrvr/bad repo")).toBeUndefined();
+      expect(parseRemoteFactoryProjectKey("repo:github.com/only-owner")).toBeUndefined();
+    });
+
+    it("merges local and remote-only peer projects without duplicates and preserves offline tracked remote repos", () => {
+      const localProjects: FactoryProjectOption[] = [
+        {
+          key: "directory:/Users/viewer/src/PwrAgnt",
+          label: "PwrAgnt",
+          path: "/Users/viewer/src/PwrAgnt",
+          tracked: true,
+          origin: { owner: "pwrdrvr", repository: "PwrAgent" },
+          repositoryKey: "github.com/pwrdrvr/pwragent",
+        },
+      ];
+
+      const merged = mergeLocalAndPeerFactoryProjects({
+        localProjects,
+        peerBuckets: [
+          {
+            instanceId: "m2-max",
+            instanceLabel: "M2 Max",
+            status: "connected",
+            projects: [
+              {
+                repositoryKey: "github.com/pwrdrvr/pwragent",
+                ownerProjectKey: "directory:/Users/m2max/src/PwrAgnt",
+                label: "PwrAgnt",
+                origin: { owner: "pwrdrvr", repository: "PwrAgent" },
+                tracked: true,
+                recentThreadCount: 3,
+                lastActivityAt: 1_790_000_000_200,
+              },
+              {
+                repositoryKey: "github.com/pwrdrvr/outpost-only",
+                ownerProjectKey: "directory:/Users/m2max/src/outpost-only",
+                label: "outpost-only",
+                origin: { owner: "pwrdrvr", repository: "outpost-only" },
+                tracked: true,
+                recentThreadCount: 2,
+                lastActivityAt: 1_790_000_000_500,
+              },
+            ],
+          },
+          {
+            instanceId: "linux-outpost",
+            instanceLabel: "Linux Outpost",
+            status: "connected",
+            projects: [
+              {
+                repositoryKey: "github.com/pwrdrvr/outpost-only",
+                ownerProjectKey: "directory:/srv/repos/outpost-only",
+                label: "outpost-only",
+                origin: { owner: "pwrdrvr", repository: "outpost-only" },
+                tracked: false,
+                recentThreadCount: 5,
+                lastActivityAt: 1_790_000_000_900,
+              },
+            ],
+          },
+        ],
+        tracking: {
+          "repo:github.com/pwrdrvr/offline-repo": true,
+          "repo:github.com/pwrdrvr/outpost-only": false,
+          // Stale tracked repo: key for a repo that now has a local checkout must NOT duplicate it.
+          "repo:github.com/pwrdrvr/pwragent": true,
+        },
+      });
+
+      // Local checkout is enriched with peer metadata and NOT duplicated as a repo: row.
+      const localRow = merged.find((p) => p.key === "directory:/Users/viewer/src/PwrAgnt");
+      expect(localRow?.peers).toHaveLength(1);
+      expect(localRow?.peers?.[0]?.instanceId).toBe("m2-max");
+      expect(merged.some((p) => p.key === "repo:github.com/pwrdrvr/pwragent")).toBe(false);
+
+      // Remote-only repo deduplicated across 2 peers, aggregating activity.
+      const remoteRow = merged.find((p) => p.key === "repo:github.com/pwrdrvr/outpost-only");
+      expect(remoteRow).toBeDefined();
+      expect(remoteRow?.remoteOnly).toBe(true);
+      expect(remoteRow?.path).toBe("");
+      expect(remoteRow?.tracked).toBe(false);
+      expect(remoteRow?.peers?.map((p) => p.instanceId)).toEqual(["linux-outpost", "m2-max"]);
+      expect(remoteRow?.recentThreadCount).toBe(7);
+      expect(remoteRow?.lastActivityAt).toBe(1_790_000_000_900);
+
+      // Offline tracked remote-only repo stays visible so the user can view GitHub PRs or untrack it.
+      const offlineRow = merged.find((p) => p.key === "repo:github.com/pwrdrvr/offline-repo");
+      expect(offlineRow).toMatchObject({
+        key: "repo:github.com/pwrdrvr/offline-repo",
+        label: "offline-repo",
+        path: "",
+        tracked: true,
+        remoteOnly: true,
+        origin: { owner: "pwrdrvr", repository: "offline-repo" },
+        repositoryKey: "github.com/pwrdrvr/offline-repo",
+      });
+    });
+
+    it("property: mergeLocalAndPeerFactoryProjects never emits duplicate project keys or path-bearing remoteOnly rows", () => {
+      const repoArb = fc.constantFrom(
+        { owner: "pwrdrvr", repository: "alpha" },
+        { owner: "pwrdrvr", repository: "beta" },
+        { owner: "acme", repository: "gamma" },
+      );
+      fc.assert(
+        fc.property(
+          fc.array(
+            fc.record({
+              repo: repoArb,
+              tracked: fc.boolean(),
+            }),
+            { maxLength: 3 },
+          ),
+          fc.array(
+            fc.record({
+              instanceId: fc.constantFrom("peer-1", "peer-2", "peer-3"),
+              repo: repoArb,
+              recentThreadCount: fc.integer({ min: 0, max: 5 }),
+            }),
+            { maxLength: 6 },
+          ),
+          (localSpecs, peerSpecs) => {
+            const localProjects: FactoryProjectOption[] = localSpecs.map((spec, idx) => ({
+              key: `directory:/src/${spec.repo.repository}-${idx}`,
+              label: spec.repo.repository,
+              path: `/src/${spec.repo.repository}-${idx}`,
+              tracked: spec.tracked,
+              origin: spec.repo,
+              repositoryKey: `github.com/${spec.repo.owner}/${spec.repo.repository}`.toLowerCase(),
+            }));
+            const grouped = new Map<string, typeof peerSpecs>();
+            for (const spec of peerSpecs) {
+              const bucket = grouped.get(spec.instanceId) ?? [];
+              bucket.push(spec);
+              grouped.set(spec.instanceId, bucket);
+            }
+            const merged = mergeLocalAndPeerFactoryProjects({
+              localProjects,
+              peerBuckets: [...grouped.entries()].map(([instanceId, list]) => ({
+                instanceId,
+                instanceLabel: instanceId,
+                status: "connected",
+                projects: list.map((s) => ({
+                  repositoryKey: `github.com/${s.repo.owner}/${s.repo.repository}`.toLowerCase(),
+                  ownerProjectKey: `directory:/remote/${s.repo.repository}`,
+                  label: s.repo.repository,
+                  origin: s.repo,
+                  tracked: true,
+                  recentThreadCount: s.recentThreadCount,
+                })),
+              })),
+              tracking: {},
+            });
+            const keys = merged.map((p) => p.key);
+            expect(new Set(keys).size).toBe(keys.length);
+            const localRepoKeys = new Set(localProjects.map((p) => p.repositoryKey));
+            for (const row of merged) {
+              if (row.remoteOnly) {
+                expect(row.path).toBe("");
+                expect(isRemoteFactoryProjectKey(row.key)).toBe(true);
+                expect(localRepoKeys.has(row.repositoryKey)).toBe(false);
+              }
+            }
+          },
+        ),
+        { numRuns: 80 },
+      );
+    });
+
+    it("validates v2 wire payloads strictly and rejects recursive targets, enforce mode, and invalid assignments", () => {
+      expect(() =>
+        validateFactoryPeerProjectsRequest({ instanceId: "other" }),
+      ).toThrow(/recursive/i);
+      expect(() =>
+        validateFactoryPeerPoliciesRequest({
+          repositoryKeys: ["github.com/pwrdrvr/pwragent"],
+          federationTarget: { scope: "remote", instanceId: "other" },
+        }),
+      ).toThrow(/recursive/i);
+      expect(() =>
+        validateFactorySetPeerAutopilotModeRequest({
+          repositoryKey: "github.com/pwrdrvr/pwragent",
+          mode: "enforce",
+        }),
+      ).toThrow(/off.*observe.*semi_auto/i);
+      expect(() =>
+        validateFactorySetPeerAutopilotModeRequest({
+          repositoryKey: "github.com/pwrdrvr/pwragent",
+          mode: "semi_auto",
+          instanceId: "other",
+        }),
+      ).toThrow(/recursive/i);
+      expect(() =>
+        validateFactorySyncRefineryAssignmentRequest({
+          assignment: {
+            repositoryKey: "github.com/pwrdrvr/pwragent",
+            mode: "pinned",
+            epoch: 2,
+            updatedAt: Date.now(),
+          },
+        }),
+      ).toThrow(/hostInstanceId/i);
+      expect(() =>
+        validateFactorySyncRefineryAssignmentRequest({
+          assignment: {
+            repositoryKey: "github.com/pwrdrvr/pwragent",
+            mode: "auto",
+            epoch: -1,
+            updatedAt: Date.now(),
+          },
+        }),
+      ).toThrow(/epoch/i);
+      expect(
+        validateFactoryPeerProjectsRequest({ includeUntracked: false }),
+      ).toEqual({ includeUntracked: false });
+      expect(
+        validateFactorySetPeerAutopilotModeRequest({
+          repositoryKey: "https://github.com/PwrDrvr/PwrAgent.git",
+          mode: "semi_auto",
+        }),
+      ).toEqual({
+        repositoryKey: "github.com/pwrdrvr/pwragent",
+        mode: "semi_auto",
+      });
+    });
+
+    it("routes all four factory_federation_v2 RPCs through FederationRouter and blocks read-only mutations", async () => {
+      const router = new FederationRouter({
+        localInstanceId: "m2-max",
+        methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      });
+      const rpc = new FederationRpcEndpoint({
+        localInstanceId: "viewer-mac",
+        remoteInstanceId: "m2-max",
+        sendEnvelope: (envelope) => {
+          void router.routeEnvelope({ envelope, sourcePeerId: "viewer-mac" });
+        },
+      });
+      router.registerConnection({
+        peerId: "viewer-mac",
+        capabilities: [
+          "thread_navigation",
+          "turn_control",
+          FACTORY_FEDERATION_CAPABILITY,
+          FACTORY_FEDERATION_V2_CAPABILITY,
+        ],
+        sendEnvelope: (envelope) => {
+          rpc.receiveEnvelope(envelope);
+        },
+      });
+
+      const assignment: FactoryRefineryAssignment = {
+        repositoryKey: "github.com/pwrdrvr/pwragent",
+        mode: "pinned",
+        hostInstanceId: "m2-max",
+        hostLabel: "M2 Max",
+        epoch: 4,
+        updatedAt: 1_790_000_000_000,
+      };
+
+      const listFactoryPeerProjects = vi.fn(async () => ({
+        projects: [
+          {
+            repositoryKey: "github.com/pwrdrvr/pwragent",
+            ownerProjectKey: "directory:/Users/m2max/repos/PwrAgnt",
+            label: "PwrAgnt",
+            origin: { owner: "pwrdrvr", repository: "PwrAgent" },
+            tracked: true,
+          },
+        ],
+      }));
+      const readFactoryPeerPolicies = vi.fn(async () => ({
+        instanceId: "m2-max",
+        instanceLabel: "M2 Max",
+        isAlwaysOn: false,
+        policies: [
+          {
+            repositoryKey: "github.com/pwrdrvr/pwragent",
+            ownerProjectKey: "directory:/Users/m2max/repos/PwrAgnt",
+            tracked: true,
+            effectiveMode: "semi_auto" as const,
+            localMode: "semi_auto" as const,
+            policySource: "local" as const,
+            repoPolicyFound: false,
+            refineryEligible: true,
+          },
+        ],
+        refineryAssignments: [assignment],
+      }));
+      const setFactoryPeerAutopilotMode = vi.fn(async () => ({
+        ok: true as const,
+        policy: {
+          repositoryKey: "github.com/pwrdrvr/pwragent",
+          ownerProjectKey: "directory:/Users/m2max/repos/PwrAgnt",
+          tracked: true,
+          effectiveMode: "observe" as const,
+          localMode: "observe" as const,
+          policySource: "local" as const,
+          repoPolicyFound: false,
+          refineryEligible: true,
+        },
+      }));
+      const syncFactoryRefineryAssignment = vi.fn(async () => ({
+        ok: true as const,
+        accepted: true,
+        effectiveAssignment: assignment,
+        authority: {
+          repositoryKey: "github.com/pwrdrvr/pwragent",
+          authorized: true,
+          role: "primary" as const,
+          reason: "pinned_local" as const,
+          mode: "pinned" as const,
+          epoch: 4,
+          activeHostInstanceId: "m2-max",
+          activeHostLabel: "M2 Max",
+          detail: "M2 Max is the pinned Refinery host.",
+        },
+      }));
+
+      registerFederationBackendHandlers({
+        router,
+        backend: {
+          listFactoryPeerProjects,
+          readFactoryPeerPolicies,
+          setFactoryPeerAutopilotMode,
+          syncFactoryRefineryAssignment,
+        } as unknown as FederationBackendOperations,
+      });
+
+      const client = new FederationRemoteBackendClient(rpc);
+      const listed = await client.listFactoryPeerProjects({ includeUntracked: true });
+      expect(listed.projects).toHaveLength(1);
+
+      const policies = await client.readFactoryPeerPolicies({
+        repositoryKeys: ["https://github.com/PwrDrvr/PwrAgent.git"],
+      });
+      expect(readFactoryPeerPolicies).toHaveBeenCalledWith({
+        repositoryKeys: ["github.com/pwrdrvr/pwragent"],
+      });
+      expect(policies.policies[0]?.effectiveMode).toBe("semi_auto");
+
+      const updated = await client.setFactoryPeerAutopilotMode({
+        repositoryKey: "github.com/pwrdrvr/pwragent",
+        mode: "observe",
+      });
+      expect(updated.policy.effectiveMode).toBe("observe");
+
+      const synced = await client.syncFactoryRefineryAssignment({ assignment });
+      expect(synced.accepted).toBe(true);
+      expect(synced.authority.authorized).toBe(true);
+
+      // Read-only peer (no turn_control) can read projects & policies, but is DENIED mutations.
+      const readOnlyRpc = new FederationRpcEndpoint({
+        localInstanceId: "readonly-viewer",
+        remoteInstanceId: "m2-max",
+        sendEnvelope: (envelope) => {
+          void router.routeEnvelope({ envelope, sourcePeerId: "readonly-viewer" });
+        },
+      });
+      router.registerConnection({
+        peerId: "readonly-viewer",
+        capabilities: [
+          "thread_navigation",
+          FACTORY_FEDERATION_CAPABILITY,
+          FACTORY_FEDERATION_V2_CAPABILITY,
+        ],
+        sendEnvelope: (envelope) => {
+          readOnlyRpc.receiveEnvelope(envelope);
+        },
+      });
+      const readOnlyClient = new FederationRemoteBackendClient(readOnlyRpc);
+      expect((await readOnlyClient.listFactoryPeerProjects({})).projects).toHaveLength(1);
+      expect((await readOnlyClient.readFactoryPeerPolicies({ repositoryKeys: ["github.com/pwrdrvr/pwragent"] })).policies).toHaveLength(1);
+      await expect(
+        readOnlyClient.setFactoryPeerAutopilotMode({
+          repositoryKey: "github.com/pwrdrvr/pwragent",
+          mode: "off",
+        }),
+      ).rejects.toThrow(/capability|turn_control|denied|permission/i);
+      await expect(
+        readOnlyClient.syncFactoryRefineryAssignment({ assignment }),
+      ).rejects.toThrow(/capability|turn_control|denied|permission/i);
+    });
+
+    it("round-trips remote repo: tracking and [[factory.refinery]] assignments in config.toml data", () => {
+      const remoteKey = "repo:github.com/pwrdrvr/outpost-only";
+      const projectsEdit = factoryProjectSettingsEdit(
+        undefined,
+        remoteKey,
+        { autopilotMode: "observe" },
+        true,
+      );
+      const readProjects = readFactoryProjectSettings(projectsEdit.value);
+      expect(readProjects.tracking?.[remoteKey]).toBe(true);
+      expect(readProjects.projectPolicies?.[remoteKey]?.autopilotMode).toBe("observe");
+
+      const refineryEdit = factoryRefineryAssignmentEdit(undefined, {
+        repositoryKey: "github.com/PwrDrvr/PwrAgent",
+        mode: "pinned",
+        hostInstanceId: "outpost-1",
+        hostLabel: "Linux Outpost",
+        epoch: 3,
+        updatedAt: 1_790_000_000_000,
+        updatedByInstanceId: "viewer-1",
+      });
+      const readRefinery = readFactoryRefineryAssignments(refineryEdit.value);
+      expect(readRefinery?.["github.com/pwrdrvr/pwragent"]).toEqual({
+        repositoryKey: "github.com/pwrdrvr/pwragent",
+        mode: "pinned",
+        hostInstanceId: "outpost-1",
+        hostLabel: "Linux Outpost",
+        epoch: 3,
+        updatedAt: 1_790_000_000_000,
+        updatedByInstanceId: "viewer-1",
+      });
     });
   });
 });

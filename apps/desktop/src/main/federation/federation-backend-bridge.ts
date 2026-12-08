@@ -84,9 +84,19 @@ import {
   THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE,
 } from "../app-server/thread-git-actions-federation";
 import type {
+  FactoryPeerProjectsRequest,
+  FactoryPeerProjectsResponse,
   FactoryPeerPrStatesRequest,
   FactoryPeerPrStatesResponse,
 } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryPeerPoliciesRequest,
+  FactoryPeerPoliciesResponse,
+  FactorySetPeerAutopilotModeRequest,
+  FactorySetPeerAutopilotModeResponse,
+  FactorySyncRefineryAssignmentRequest,
+  FactorySyncRefineryAssignmentResponse,
+} from "@pwragent/shared/factory-refinery";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
@@ -97,9 +107,13 @@ import type {
 } from "@pwragent/shared/factory-workflow";
 import {
   validateFactoryPeerLocalItemsRequest,
+  validateFactoryPeerPoliciesRequest,
+  validateFactoryPeerProjectsRequest,
   validateFactoryPeerPrStatesRequest,
   validateFactoryRemoteAdvanceStepRequest,
   validateFactoryRemoteOpenPrRequest,
+  validateFactorySetPeerAutopilotModeRequest,
+  validateFactorySyncRefineryAssignmentRequest,
 } from "../factory/factory-federation-peer";
 import type {
   CommitAndPushThreadRequest,
@@ -1459,6 +1473,23 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FactoryOpenLocalPrResultPayload>;
+  /** Federated Factory v2 RPCs (`factory_federation_v2`). */
+  listFactoryPeerProjects?(
+    request?: FactoryPeerProjectsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerProjectsResponse>;
+  readFactoryPeerPolicies?(
+    request: FactoryPeerPoliciesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPoliciesResponse>;
+  setFactoryPeerAutopilotMode?(
+    request: FactorySetPeerAutopilotModeRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySetPeerAutopilotModeResponse>;
+  syncFactoryRefineryAssignment?(
+    request: FactorySyncRefineryAssignmentRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySyncRefineryAssignmentResponse>;
 };
 
 export function registerFederationBackendHandlers(params: {
@@ -2943,6 +2974,42 @@ export function registerFederationBackendHandlers(params: {
       async (envelope) =>
         await params.backend.openFactoryLocalPullRequest!(
           validateFactoryRemoteOpenPrRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.listFactoryPeerProjects) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.listFactoryPeerProjects,
+      async (envelope) =>
+        await params.backend.listFactoryPeerProjects!(
+          validateFactoryPeerProjectsRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.readFactoryPeerPolicies) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies,
+      async (envelope) =>
+        await params.backend.readFactoryPeerPolicies!(
+          validateFactoryPeerPoliciesRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.setFactoryPeerAutopilotMode) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode,
+      async (envelope) =>
+        await params.backend.setFactoryPeerAutopilotMode!(
+          validateFactorySetPeerAutopilotModeRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.syncFactoryRefineryAssignment) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
+      async (envelope) =>
+        await params.backend.syncFactoryRefineryAssignment!(
+          validateFactorySyncRefineryAssignmentRequest(envelope.params),
         ),
     );
   }
@@ -4753,6 +4820,58 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       method: FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest,
       params: request,
       timeoutMs: 120_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async listFactoryPeerProjects(
+    request: FactoryPeerProjectsRequest = { includeUntracked: true },
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerProjectsResponse> {
+    return await this.rpc.request<FactoryPeerProjectsResponse>({
+      method: FEDERATION_BACKEND_METHODS.listFactoryPeerProjects,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerPolicies(
+    request: FactoryPeerPoliciesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPoliciesResponse> {
+    return await this.rpc.request<FactoryPeerPoliciesResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies,
+      params: request,
+      timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async setFactoryPeerAutopilotMode(
+    request: FactorySetPeerAutopilotModeRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySetPeerAutopilotModeResponse> {
+    return await this.rpc.request<FactorySetPeerAutopilotModeResponse>({
+      method: FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async syncFactoryRefineryAssignment(
+    request: FactorySyncRefineryAssignmentRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactorySyncRefineryAssignmentResponse> {
+    return await this.rpc.request<FactorySyncRefineryAssignmentResponse>({
+      method: FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
+      params: request,
+      timeoutMs: 10_000,
       ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
       ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });
