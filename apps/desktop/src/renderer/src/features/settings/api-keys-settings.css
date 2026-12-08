@@ -208,9 +208,14 @@
 
 /* Shared Add / Edit / Rotate / Delete API key modal dialogs.
    Must sit above the Settings full-window overlay (z-index: 120) and below
-   Select popovers (z-index: 10000). */
+   the Windows/Linux titlebar (130), tooltips/notices (140), and Select
+   popovers (150). */
 .api-key-modal-overlay {
-  z-index: 200;
+  z-index: 125;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .api-key-modal-overlay {
+  top: var(--win-titlebar-h);
 }
 
 .api-key-modal {

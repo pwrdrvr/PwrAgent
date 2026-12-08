@@ -15613,7 +15613,9 @@ button.stack-display__thread,
 
 .codex-config-warning-banner {
   position: fixed;
-  z-index: 82;
+  /* App-level warnings must stay visible over full-window surfaces such as
+     Settings and Automations (120), matching `.app-toast-stack` (140). */
+  z-index: 140;
   top: 16px;
   right: 16px;
   display: grid;
@@ -15631,6 +15633,10 @@ button.stack-display__thread,
   box-shadow: var(--shadow-popover);
   animation: app-update-banner-enter 160ms ease-out;
   -webkit-app-region: no-drag;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .codex-config-warning-banner {
+  top: calc(var(--win-titlebar-h) + 16px);
 }
 
 .codex-config-warning-banner__content {
@@ -26992,7 +26998,9 @@ button.stack-display__thread,
 
 .settings-confirm-modal {
   position: fixed;
-  z-index: 120;
+  /* Clear full-window Settings/Automations (120) when portalled to body while
+     staying below the strip titlebar (130), notices (140), and Select (150). */
+  z-index: 125;
   inset: 0;
   display: flex;
   align-items: center;
@@ -27000,6 +27008,10 @@ button.stack-display__thread,
   padding: 24px;
   background: var(--scrim-strong);
   isolation: isolate;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .settings-confirm-modal {
+  top: var(--win-titlebar-h);
 }
 
 .settings-confirm-dialog {
@@ -60805,7 +60817,9 @@ button.composer__subthread-source-parent:hover {
 
 .full-access-warning-modal {
   position: fixed;
-  z-index: 110;
+  /* Clear full-window Settings/Automations (120) and handoff dialogs (100)
+     while staying below the strip titlebar (130), notices (140), and Select (150). */
+  z-index: 125;
   inset: 0;
   display: flex;
   align-items: center;
@@ -60813,6 +60827,10 @@ button.composer__subthread-source-parent:hover {
   padding: 24px;
   background: var(--scrim-strong);
   isolation: isolate;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .full-access-warning-modal {
+  top: var(--win-titlebar-h);
 }
 
 .full-access-warning-dialog {
@@ -64821,10 +64839,18 @@ select.composer__review-input {
     overflow: auto;
   }
 
-  .app-shell {
+  /* Only stack the shell vertically when the sidebar is actually shown.
+     Focused / secondary windows with `data-sidebar-hidden="true"` have no
+     sidebar to stack above `<main>`, so keeping the full-height flex shell
+     prevents `.thread-view__primary` from collapsing to intrinsic content
+     height and clipping the pinned `.context-rail` tabs. */
+  .app-shell:not([data-sidebar-hidden="true"]) {
     height: auto;
     overflow: visible;
     grid-template-columns: 1fr;
+    /* Sidebar is stacked vertically rather than beside `<main>`, so reclaim
+       its horizontal footprint for `--context-rail-effective`. */
+    --sidebar-reserve: 0px;
   }
 
   .sidebar {
@@ -64834,7 +64860,7 @@ select.composer__review-input {
     border-bottom: 1px solid var(--border-subtle);
   }
 
-  .app-main {
+  .app-shell:not([data-sidebar-hidden="true"]) > .app-main {
     display: block;
     overflow: visible;
     padding: 20px 16px 24px;
@@ -64842,8 +64868,12 @@ select.composer__review-input {
 
   .app-shell__settings-layer {
     position: fixed;
-    overflow: auto;
-    padding: 20px 16px 24px;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  :root:is([data-platform="win32"], [data-platform="linux"]) .app-shell__settings-layer {
+    top: var(--win-titlebar-h);
   }
 
   .thread-header__title {
@@ -65236,11 +65266,18 @@ select.composer__review-input {
 .get-started-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  /* Replay Get Started can open while Settings or Automations (120) is active;
+     stay above those full-window layers and below the strip titlebar (130),
+     notices (140), and Select popovers (150). */
+  z-index: 125;
   display: flex;
   align-items: center;
   justify-content: center;
   -webkit-app-region: no-drag;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .get-started-overlay {
+  top: var(--win-titlebar-h);
 }
 /* Focused as a whole on open, ahead of its first control. Its ring would
    outline the entire window. */
@@ -65732,11 +65769,15 @@ select.composer__review-input {
 .onboarding-wizard-overlay {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 125;
   display: flex;
   align-items: center;
   justify-content: center;
   -webkit-app-region: no-drag;
+}
+
+:root:is([data-platform="win32"], [data-platform="linux"]) .onboarding-wizard-overlay {
+  top: var(--win-titlebar-h);
 }
 /* Focused as a whole on open, ahead of its first control (Close
    onboarding). Its ring would outline the entire window. */
