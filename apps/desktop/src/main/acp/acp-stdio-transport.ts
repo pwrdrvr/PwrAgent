@@ -94,6 +94,7 @@ export type AcpStdioJsonRpcTransportOptions = {
  * and its `bin` holds the operator's other tools too.
  */
 function relocatableGitRoot(entry: string): string | undefined {
+  if (!entry.trim()) return undefined;
   const resolved = path.resolve(entry);
   const root = path.basename(resolved) === "bin"
     ? path.dirname(resolved)
