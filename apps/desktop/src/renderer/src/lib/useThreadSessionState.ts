@@ -7582,6 +7582,29 @@ function assistantMessageEntryFromCompletedItem(params: {
   };
 }
 
+/**
+ * Projects a completed live assistant-message notification (plus any main-materialized
+ * `rendererImageParts`) into a transcript message entry.
+ */
+export function projectCompletedAssistantMessageEntry(params: {
+  itemParams: AppServerNotification["params"];
+  rendererImageParts?: AppServerThreadImagePart[];
+  turn: AppServerThreadTurnMetadata | undefined;
+}): AppServerThreadMessageEntry | undefined {
+  const entry = assistantMessageEntryFromCompletedItem({
+    hasRendererImages: Boolean(params.rendererImageParts?.length),
+    itemParams: params.itemParams,
+    turn: params.turn,
+  });
+  if (entry && params.rendererImageParts?.length) {
+    entry.parts = [
+      ...(entry.text ? [{ type: "text" as const, text: entry.text }] : []),
+      ...params.rendererImageParts,
+    ];
+  }
+  return entry;
+}
+
 function isTransientTaskMonitorItem(
   item: Record<string, unknown> | undefined,
 ): boolean {
@@ -10418,19 +10441,11 @@ export function useThreadSessionState(params: {
           const browserDraft = typeof item?.id === "string" ? current.browserCompletionDrafts?.get(item.id) : undefined;
           const assistantMessageEntry = !retainTranscript || transientTaskMonitorItem
             ? undefined
-            : assistantMessageEntryFromCompletedItem({
-                hasRendererImages: Boolean(event.rendererImageParts?.length),
+            : projectCompletedAssistantMessageEntry({
                 itemParams: event.notification.params,
+                rendererImageParts: event.rendererImageParts,
                 turn: assistantTurn,
               });
-          if (assistantMessageEntry && event.rendererImageParts?.length) {
-            assistantMessageEntry.parts = [
-              ...(assistantMessageEntry.text
-                ? [{ type: "text" as const, text: assistantMessageEntry.text }]
-                : []),
-              ...event.rendererImageParts,
-            ];
-          }
           const taskMonitorUsageEntry = item && !transientTaskMonitorItem
             ? buildTaskMonitorUsageActivityEntry({
                 id: `${item.id ?? event.notification.params.turnId ?? "monitor"}:usage`,
