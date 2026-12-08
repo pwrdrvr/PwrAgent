@@ -3,6 +3,8 @@ import {
   createNavigationDiagnosticView, navigationDiagnosticOrigin, navigationDiagnosticPageShape, navigationListingDiagnostics,
   type NavigationSeenDecision, type NavigationSeenReason,
 } from "./navigation-listing-diagnostics";
+import { BoundaryTripwireError } from "@pwragent/shared/boundary-tripwire";
+import { observeNavigationPageAcceptance } from "./navigation-stale-read-tripwire";
 import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
@@ -83,6 +85,8 @@ export type NavigationWindowResource = {
   restoredFromCache?: boolean;
   /** Latest publication extends a previously accepted immutable owner generation. */
   extendedFromCursor?: boolean;
+  /** Sanitized diagnostic trigger that produced the latest accepted page. */
+  lastAcceptedTrigger?: string;
 };
 export type NavigationWindowQueriesState = {
   resources: ReadonlyMap<string, NavigationWindowResource>;
@@ -602,10 +606,24 @@ export class NavigationWindowQueries {
     this.ownerProofBytes -= proof.bytes;
   }
 
-  private acceptState(resource: Resource, { state, ownerProof }: RetainableState, extendedFromCursor: boolean): void {
-    const previous = resource.value.state.page;
+  private acceptState(
+    resource: Resource,
+    { state, ownerProof }: RetainableState,
+    extendedFromCursor: boolean,
+    lastAcceptedTrigger?: string,
+  ): void {
+    const previousValue = resource.value;
+    const previous = previousValue.state.page;
     const bytes = this.activePageBytes + this.pageBytes(state.page) - this.pageBytes(previous);
     if (bytes > MAX_RETAINED_BYTES) throw new Error("Navigation retained-page budget reached. Collapse a directory or change lens to release pages.");
+    const nextValue: NavigationWindowResource = {
+      ...previousValue,
+      state,
+      restoredFromCache: false,
+      extendedFromCursor,
+      ...(lastAcceptedTrigger ? { lastAcceptedTrigger } : {}),
+    };
+    observeNavigationPageAcceptance(previousValue, nextValue);
     if (state.page !== previous) this.deleteOwnerProof(previous);
     const spare = this.trimRetained(bytes, ownerProof ? ownerProof.bytes - ownerProof.gitBytes : 0);
     if (ownerProof?.gitBytes && ownerProof.bytes > spare) {
@@ -616,7 +634,7 @@ export class NavigationWindowQueries {
       this.ownerProofBytes += ownerProof.bytes;
     }
     this.activePageBytes = bytes;
-    resource.value = { ...resource.value, state, restoredFromCache: false, extendedFromCursor };
+    resource.value = nextValue;
   }
 
   private withoutGitProof(proof: OwnerPageProof): OwnerPageProof | undefined {
@@ -1648,6 +1666,7 @@ export class NavigationWindowQueries {
     const promise = Promise.resolve().then(async () => {
       let acquired = false;
       let placementEpoch = 0;
+      let acceptedTrigger: string | undefined;
       // A published range can fold several IPC pages together. Correlate its
       // decision with the last contributing reply, without keeping a reply list.
       let lastReply: ReplyDiagnostic | undefined;
@@ -1663,7 +1682,7 @@ export class NavigationWindowQueries {
           const presentation = retainUnprovenNavigationRows(before, next.state);
           if (presentation !== next.state) next = { state: presentation };
         }
-        this.acceptState(resource, next, Boolean(cursor));
+        this.acceptState(resource, next, Boolean(cursor), acceptedTrigger);
         const page = resource.value.state.page;
         // A reveal can find a newly started root at offset zero. Keep that
         // page following the head when later starts move the revealed row down.
@@ -1721,6 +1740,9 @@ export class NavigationWindowQueries {
         const diagnostic = { ...this.diagnostic, origin: navigationDiagnosticOrigin(), logical: ++this.nextLogical, attempt: 0,
           cause: continuation ? "continuation" as const : explicitAnchor || fromStart ? "rebaseline" as const : resource.diagnosticCause ?? reason ?? "refresh",
           invalidations: resource.diagnosticInvalidations ?? 0, trigger: resource.diagnosticTrigger, caller: resource.diagnosticCaller };
+        acceptedTrigger = safeNavigationDiagnosticTrigger(diagnostic.trigger)
+          ?? safeNavigationDiagnosticTrigger(diagnostic.caller)
+          ?? "navigation/refresh";
         const batch = resource.diagnosticBatch;
         const refreshBatch = resource.diagnosticRefreshBatch;
         resource.diagnosticBatch = undefined;
@@ -2043,6 +2065,7 @@ export class NavigationWindowQueries {
             next = applyContinuation(next, continuationPage, nextCursor);
             nextReply = lastReply;
           } catch (error) {
+            if (error instanceof BoundaryTripwireError) throw error;
             if (!this.isCurrent(resource) || resource.value.state.pendingSequence !== started.pendingSequence) return;
             if (error === RESUME_BUDGET_REACHED) break;
             if (directoryHeadRead && !page.rangeStart) {
@@ -2076,6 +2099,7 @@ export class NavigationWindowQueries {
         resource.prAttachmentsUncertain = false;
       } catch (error) {
         if (error === READ_OVERTAKEN) return;
+        if (error instanceof BoundaryTripwireError) throw error;
         if (explicitLoadMore && navigationLoadedRows(resource.value.state) <= restoringBeforeRead) {
           resource.expandedRows = previousExpandedRows;
         }

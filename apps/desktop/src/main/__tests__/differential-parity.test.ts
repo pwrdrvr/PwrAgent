@@ -6,8 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createElement } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { extractThreadReplayFromReadResult } from "@pwragent/owner-core/codex-app-server/client";
+import { mainBoundaryTripwire } from "@pwragent/shared/boundary-tripwire";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   FederationCapability,
@@ -38,6 +39,7 @@ import {
 } from "../transcript-images";
 import { ThreadMarkdown } from "../../renderer/src/features/thread-detail/ThreadMarkdown";
 import { buildLiveToolDetails } from "../../renderer/src/features/thread-detail/live-transcript-activity";
+import { rendererBoundaryTripwire } from "../../renderer/src/lib/boundary-tripwire";
 import { projectCompletedAssistantMessageEntry } from "../../renderer/src/lib/useThreadSessionState";
 import {
   compareParityRecords,
@@ -326,95 +328,111 @@ describe("differential parity: Axis 1 (Local Viewer vs. Federated Viewer)", () =
     "gateway-sequenced",
   ];
 
+  beforeEach(() => {
+    mainBoundaryTripwire.clear();
+    rendererBoundaryTripwire.clear();
+  });
+
+  afterEach(() => {
+    mainBoundaryTripwire.clear();
+    rendererBoundaryTripwire.clear();
+  });
+
   it.each(topologies)(
     "preserves 0-diff vertical parity from owner main into jsdom <ThreadMarkdown> over %s",
     async (topology) => {
-      const fixture = await createTempImageFixture();
-      const markdownText = `Preview:\n\n![Captured shot](${fixture.imageFileUrl})`;
-      const materializedEvent = await materializeTranscriptImageEventForRenderer(
-        {
-          backend: "codex",
-          notification: {
-            method: "item/completed",
-            params: {
-              threadId: "thread-1",
-              turnId: "turn-1",
-              item: { id: "msg-1", type: "agentMessage", text: markdownText },
+      await mainBoundaryTripwire.withStrict(() =>
+        rendererBoundaryTripwire.withStrict(async () => {
+          const fixture = await createTempImageFixture();
+          const markdownText = `Preview:\n\n![Captured shot](${fixture.imageFileUrl})`;
+          const materializedEvent = await materializeTranscriptImageEventForRenderer(
+            {
+              backend: "codex",
+              notification: {
+                method: "item/completed",
+                params: {
+                  threadId: "thread-1",
+                  turnId: "turn-1",
+                  item: { id: "msg-1", type: "agentMessage", text: markdownText },
+                },
+              },
             },
-          },
-        },
-        { resolveRoot: () => fixture.cacheRoot },
-        { approvedLocalImageRoots: [fixture.root] },
-      );
-      const usageEvent: AgentEvent = {
-        backend: "codex",
-        usagePricingAt: 1_770_000_000_123,
-        notification: {
-          method: "thread/tokenUsage/updated",
-          params: {
-            threadId: "thread-1",
-            turnId: "turn-1",
-            tokenUsage: {
-              last: { inputTokens: 100, outputTokens: 25, totalTokens: 125 },
+            { resolveRoot: () => fixture.cacheRoot },
+            { approvedLocalImageRoots: [fixture.root] },
+          );
+          const usageEvent: AgentEvent = {
+            backend: "codex",
+            usagePricingAt: 1_770_000_000_123,
+            notification: {
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: "thread-1",
+                turnId: "turn-1",
+                tokenUsage: {
+                  last: { inputTokens: 100, outputTokens: 25, totalTokens: 125 },
+                },
+              },
             },
-          },
-        },
-      };
+          };
 
-      const localMessage = projectThreadDisplayEvent(materializedEvent);
-      const localUsage = projectThreadDisplayEvent(usageEvent);
-      const [federatedMessage, federatedUsage] = deliverThroughFederationRuntime(
-        [materializedEvent, usageEvent],
-        topology,
-      );
+          const localMessage = projectThreadDisplayEvent(materializedEvent);
+          const localUsage = projectThreadDisplayEvent(usageEvent);
+          const [federatedMessage, federatedUsage] = deliverThroughFederationRuntime(
+            [materializedEvent, usageEvent],
+            topology,
+          );
 
-      const localDom = renderMarkdownImageParity(markdownText, localMessage.rendererImageParts, {
-        transport: "local-file",
-      });
-      const federatedDom = renderMarkdownImageParity(
-        markdownText,
-        federatedMessage!.rendererImageParts,
-        { transport: "federated", ownerInstanceId: OWNER_ID },
-      );
+          const localDom = renderMarkdownImageParity(markdownText, localMessage.rendererImageParts, {
+            transport: "local-file",
+          });
+          const federatedDom = renderMarkdownImageParity(
+            markdownText,
+            federatedMessage!.rendererImageParts,
+            { transport: "federated", ownerInstanceId: OWNER_ID },
+          );
 
-      const diffs = [
-        ...compareParityRecords({
-          scenario: `message:${topology}`,
-          leftLabel: "local",
-          rightLabel: "federated",
-          left: {
-            payload: normalizeEventForParity(localMessage, { transport: "local-file" }),
-            values: localDom,
-          },
-          right: {
-            payload: normalizeEventForParity(federatedMessage!, {
-              transport: "federated",
-              ownerInstanceId: OWNER_ID,
+          const diffs = [
+            ...compareParityRecords({
+              scenario: `message:${topology}`,
+              leftLabel: "local",
+              rightLabel: "federated",
+              left: {
+                payload: normalizeEventForParity(localMessage, { transport: "local-file" }),
+                values: localDom,
+              },
+              right: {
+                payload: normalizeEventForParity(federatedMessage!, {
+                  transport: "federated",
+                  ownerInstanceId: OWNER_ID,
+                }),
+                values: federatedDom,
+              },
             }),
-            values: federatedDom,
-          },
-        }),
-        ...compareParityRecords({
-          scenario: `usage:${topology}`,
-          leftLabel: "local",
-          rightLabel: "federated",
-          left: {
-            payload: normalizeEventForParity(localUsage, { transport: "local-file" }),
-            values: { usagePricingAt: localUsage.usagePricingAt },
-          },
-          right: {
-            payload: normalizeEventForParity(federatedUsage!, {
-              transport: "federated",
-              ownerInstanceId: OWNER_ID,
+            ...compareParityRecords({
+              scenario: `usage:${topology}`,
+              leftLabel: "local",
+              rightLabel: "federated",
+              left: {
+                payload: normalizeEventForParity(localUsage, { transport: "local-file" }),
+                values: { usagePricingAt: localUsage.usagePricingAt },
+              },
+              right: {
+                payload: normalizeEventForParity(federatedUsage!, {
+                  transport: "federated",
+                  ownerInstanceId: OWNER_ID,
+                }),
+                values: { usagePricingAt: federatedUsage!.usagePricingAt },
+              },
             }),
-            values: { usagePricingAt: federatedUsage!.usagePricingAt },
-          },
-        }),
-      ];
+          ];
 
-      expect(localDom.imgCount).toBe(1);
-      expect(localDom.imageLiteralCount).toBe(0);
-      expect(diffs).toEqual([]);
+          expect(localDom.imgCount).toBe(1);
+          expect(localDom.imageLiteralCount).toBe(0);
+          expect(diffs).toEqual([]);
+          expect(mainBoundaryTripwire.snapshot().total).toBe(0);
+          expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
+        }),
+      );
     },
   );
 
@@ -745,79 +763,81 @@ describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread
   it.each(cases)(
     "matches hydrated readThread with 0 diffs for live $name through production gate, replay normalizer, and projection",
     async (testCase) => {
-      const fixture = await createTempImageFixture();
-      const deps = { resolveRoot: () => fixture.cacheRoot };
-      const options = { approvedLocalImageRoots: [fixture.root] };
+      await mainBoundaryTripwire.withStrict(async () => {
+        const fixture = await createTempImageFixture();
+        const deps = { resolveRoot: () => fixture.cacheRoot };
+        const options = { approvedLocalImageRoots: [fixture.root] };
 
-      const rawItem = testCase.makeRawItem(fixture);
-      const rawEvent: AgentEvent = {
-        backend: "codex",
-        notification: {
-          method: "item/completed",
-          params: {
-            threadId: testCase.threadId,
-            turnId: testCase.turnId,
-            item: rawItem as { id: string; type: string },
-          },
-        },
-      };
-
-      // Hydrated path: run the real Codex `thread/read` replay normalizer on the exact
-      // same raw item, then materialize transcript images for the renderer.
-      const replayResponse: AppServerReadThreadResponse = {
-        backend: "codex",
-        threadId: testCase.threadId,
-        fetchedAt: 0,
-        replay: extractThreadReplayFromReadResult(
-          {
-            thread: {
-              id: testCase.threadId,
-              turns: [{ id: testCase.turnId, status: "completed", items: [rawItem] }],
+        const rawItem = testCase.makeRawItem(fixture);
+        const rawEvent: AgentEvent = {
+          backend: "codex",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: testCase.threadId,
+              turnId: testCase.turnId,
+              item: rawItem as { id: string; type: string },
             },
           },
-          { threadId: testCase.threadId },
-        ),
-      };
-      const hydrated = await materializeTranscriptImageUrlsForRenderer(
-        replayResponse,
-        deps,
-        options,
-      );
+        };
 
-      // Live path: must pass through production `shouldMaterializeLiveTranscriptImageEvent`
-      // gate before calling `materializeTranscriptImageEventForRenderer`.
-      expect(shouldMaterializeLiveTranscriptImageEvent(rawEvent)).toBe(true);
-      const liveEvent = shouldMaterializeLiveTranscriptImageEvent(rawEvent)
-        ? await materializeTranscriptImageEventForRenderer(rawEvent, deps, options)
-        : rawEvent;
+        // Hydrated path: run the real Codex `thread/read` replay normalizer on the exact
+        // same raw item, then materialize transcript images for the renderer.
+        const replayResponse: AppServerReadThreadResponse = {
+          backend: "codex",
+          threadId: testCase.threadId,
+          fetchedAt: 0,
+          replay: extractThreadReplayFromReadResult(
+            {
+              thread: {
+                id: testCase.threadId,
+                turns: [{ id: testCase.turnId, status: "completed", items: [rawItem] }],
+              },
+            },
+            { threadId: testCase.threadId },
+          ),
+        };
+        const hydrated = await materializeTranscriptImageUrlsForRenderer(
+          replayResponse,
+          deps,
+          options,
+        );
 
-      const liveSummary = summarizeEntryImages(projectLiveEntry(testCase, liveEvent));
-      const hydratedSummary = summarizeEntryImages(hydrated.replay.entries[0]);
+        // Live path: must pass through production `shouldMaterializeLiveTranscriptImageEvent`
+        // gate before calling `materializeTranscriptImageEventForRenderer`.
+        expect(shouldMaterializeLiveTranscriptImageEvent(rawEvent)).toBe(true);
+        const liveEvent = shouldMaterializeLiveTranscriptImageEvent(rawEvent)
+          ? await materializeTranscriptImageEventForRenderer(rawEvent, deps, options)
+          : rawEvent;
 
-      expect(
-        compareParityRecords({
-          scenario: `live-vs-hydrated:${testCase.name}`,
+        const liveSummary = summarizeEntryImages(projectLiveEntry(testCase, liveEvent));
+        const hydratedSummary = summarizeEntryImages(hydrated.replay.entries[0]);
+
+        expect(
+          compareParityRecords({
+            scenario: `live-vs-hydrated:${testCase.name}`,
+            leftLabel: "live",
+            rightLabel: "hydrated",
+            left: { payload: liveSummary, values: liveSummary },
+            right: { payload: hydratedSummary, values: hydratedSummary },
+          }),
+        ).toEqual([]);
+        expect(liveSummary.present).toBe(true);
+        expect(liveSummary.images).toHaveLength(1);
+        expect(liveSummary.images[0]!.isLocalProtocol).toBe(true);
+        expect(liveSummary.images[0]!.hasDimensions).toBe(testCase.expectDimensions ?? true);
+
+        // Guardrail: skipping live materialization must produce a non-empty diff.
+        const unmaterializedLive = summarizeEntryImages(projectLiveEntry(testCase, rawEvent));
+        const regressionDiffs = compareParityRecords({
+          scenario: `unmaterialized:${testCase.name}`,
           leftLabel: "live",
           rightLabel: "hydrated",
-          left: { payload: liveSummary, values: liveSummary },
+          left: { payload: unmaterializedLive, values: unmaterializedLive },
           right: { payload: hydratedSummary, values: hydratedSummary },
-        }),
-      ).toEqual([]);
-      expect(liveSummary.present).toBe(true);
-      expect(liveSummary.images).toHaveLength(1);
-      expect(liveSummary.images[0]!.isLocalProtocol).toBe(true);
-      expect(liveSummary.images[0]!.hasDimensions).toBe(testCase.expectDimensions ?? true);
-
-      // Guardrail: skipping live materialization must produce a non-empty diff.
-      const unmaterializedLive = summarizeEntryImages(projectLiveEntry(testCase, rawEvent));
-      const regressionDiffs = compareParityRecords({
-        scenario: `unmaterialized:${testCase.name}`,
-        leftLabel: "live",
-        rightLabel: "hydrated",
-        left: { payload: unmaterializedLive, values: unmaterializedLive },
-        right: { payload: hydratedSummary, values: hydratedSummary },
+        });
+        expect(regressionDiffs.length).toBeGreaterThan(0);
       });
-      expect(regressionDiffs.length).toBeGreaterThan(0);
     },
   );
 });
