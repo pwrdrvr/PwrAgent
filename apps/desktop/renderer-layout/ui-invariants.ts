@@ -41,6 +41,8 @@ export type ScrollAnchorSnapshot = {
   distanceFromBottom: number;
   anchorKey: string | null;
   anchorViewportTop: number | null;
+  preferredAnchorKey: string | null;
+  preferredAnchorViewportTop: number | null;
 };
 
 const INTERACTIVE_SELECTOR = [
@@ -170,29 +172,42 @@ export function checkNoHorizontalOverflow(
     if (box.width < 1 || box.height < 1) continue;
     checkedControls += 1;
 
-    const surfaceEscape = horizontalOverflowPx(box, surfaceBounds);
-    if (surfaceEscape > tolerance) {
-      violations.push({
-        invariant: "control-clipped",
-        surface: options.surface,
-        target: describeElement(control),
-        detail: `Control escapes ${options.surface} horizontal bounds by ${surfaceEscape.toFixed(1)}px`,
-        measured: {
-          controlLeft: Number(box.left.toFixed(1)),
-          controlRight: Number(box.right.toFixed(1)),
-          surfaceLeft: Number(surfaceBounds.left.toFixed(1)),
-          surfaceRight: Number(surfaceBounds.right.toFixed(1)),
-          escapePx: Number(surfaceEscape.toFixed(1)),
-        },
-      });
-      continue;
+    // Walk ancestors first so controls inside an intentionally horizontally-scrollable
+    // container (e.g., `.thread-markdown__table-wrap`, `pre`) are exempt from outer
+    // `surfaceBounds` clipping while still checking inner clipping ancestors.
+    let exemptScrollAncestor: Element | null = null;
+    if (options.allowHorizontalScrollSelector) {
+      for (let parent = control.parentElement; parent && parent !== root.parentElement; parent = parent.parentElement) {
+        if (parent.matches(options.allowHorizontalScrollSelector)) {
+          exemptScrollAncestor = parent;
+          break;
+        }
+      }
     }
 
-    for (let parent = control.parentElement; parent && parent !== root.parentElement; parent = parent.parentElement) {
-      if (!clipsHorizontally(parent)) continue;
-      if (options.allowHorizontalScrollSelector && parent.matches(options.allowHorizontalScrollSelector)) {
-        break;
+    if (!exemptScrollAncestor) {
+      const surfaceEscape = horizontalOverflowPx(box, surfaceBounds);
+      if (surfaceEscape > tolerance) {
+        violations.push({
+          invariant: "control-clipped",
+          surface: options.surface,
+          target: describeElement(control),
+          detail: `Control escapes ${options.surface} horizontal bounds by ${surfaceEscape.toFixed(1)}px`,
+          measured: {
+            controlLeft: Number(box.left.toFixed(1)),
+            controlRight: Number(box.right.toFixed(1)),
+            surfaceLeft: Number(surfaceBounds.left.toFixed(1)),
+            surfaceRight: Number(surfaceBounds.right.toFixed(1)),
+            escapePx: Number(surfaceEscape.toFixed(1)),
+          },
+        });
+        continue;
       }
+    }
+
+    const stopAt = exemptScrollAncestor ?? root.parentElement;
+    for (let parent = control.parentElement; parent && parent !== stopAt; parent = parent.parentElement) {
+      if (!clipsHorizontally(parent)) continue;
       const clipEscape = horizontalOverflowPx(box, clippingHorizontalEdges(parent));
       if (clipEscape > tolerance) {
         violations.push({
@@ -257,8 +272,19 @@ export function checkInteractiveHitTests(
 
     const cx = Math.min(Math.max(rect.left + rect.width / 2, minX + 1), maxX - 1);
     const cy = Math.min(Math.max(rect.top + rect.height / 2, minY + 1), maxY - 1);
-    const insetX = Math.min(3, rect.width / 4);
-    const insetY = Math.min(3, rect.height / 4);
+    const computedStyle = getComputedStyle(control);
+    const cornerRadius = Math.min(
+      Math.max(
+        Number.parseFloat(computedStyle.borderTopLeftRadius) || 0,
+        Number.parseFloat(computedStyle.borderBottomRightRadius) || 0,
+      ),
+      rect.width / 2,
+      rect.height / 2,
+    );
+    // Enter the painted interior past a rounded corner's 45° arc (r * (1 - 1/sqrt(2)) ≈ 0.293r).
+    const radiusInset = Math.ceil(cornerRadius * 0.35) + 1;
+    const insetX = Math.min(Math.max(3, radiusInset), rect.width / 3);
+    const insetY = Math.min(Math.max(3, radiusInset), rect.height / 3);
     const probes: Array<{ label: string; x: number; y: number }> = [{ label: "center", x: cx, y: cy }];
     if (options.probeCorners && rect.width >= 10 && rect.height >= 10) {
       probes.push(
@@ -271,7 +297,13 @@ export function checkInteractiveHitTests(
     for (const probe of probes) {
       if (probe.x < minX || probe.x > maxX || probe.y < minY || probe.y > maxY) continue;
       const hit = document.elementFromPoint(probe.x, probe.y);
-      const hitMatches = hit !== null && (control.contains(hit) || hit.contains(control));
+      // `control.contains(hit)` is reflexive (`hit === control` is true) and
+      // accepts child icons/labels inside `control`, while rejecting ancestor
+      // wrappers or overlays that occlude `control`.
+      const hitMatches = hit !== null && (
+        control.contains(hit)
+        || (hit instanceof HTMLLabelElement && hit.control === control)
+      );
       if (!hitMatches) {
         violations.push({
           invariant: "interactive-hit-test",
@@ -430,17 +462,22 @@ export function captureScrollAnchor(
   scroller: HTMLElement,
   itemSelector: string,
   keyAttribute: string,
+  preferredKey?: string | null,
 ): ScrollAnchorSnapshot {
   const scrollerRect = scroller.getBoundingClientRect();
   let anchorKey: string | null = null;
   let anchorViewportTop: number | null = null;
+  let preferredAnchorViewportTop: number | null = null;
 
   for (const item of scroller.querySelectorAll<HTMLElement>(itemSelector)) {
     const rect = item.getBoundingClientRect();
-    if (rect.bottom > scrollerRect.top + 4 && rect.top < scrollerRect.bottom - 4) {
-      anchorKey = item.getAttribute(keyAttribute);
+    const key = item.getAttribute(keyAttribute);
+    if (preferredKey && key === preferredKey) {
+      preferredAnchorViewportTop = Number((rect.top - scrollerRect.top).toFixed(2));
+    }
+    if (anchorKey === null && rect.bottom > scrollerRect.top + 4 && rect.top < scrollerRect.bottom - 4) {
+      anchorKey = key;
       anchorViewportTop = Number((rect.top - scrollerRect.top).toFixed(2));
-      break;
     }
   }
 
@@ -451,6 +488,8 @@ export function captureScrollAnchor(
     distanceFromBottom: Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop),
     anchorKey,
     anchorViewportTop,
+    preferredAnchorKey: preferredKey ?? null,
+    preferredAnchorViewportTop,
   };
 }
 
@@ -478,25 +517,41 @@ export function checkScrollAnchorStability(
       },
     });
   }
-  if (
-    before.anchorKey !== null
-    && after.anchorKey === before.anchorKey
-    && before.anchorViewportTop !== null
-    && after.anchorViewportTop !== null
-  ) {
-    const anchorDelta = Math.abs(after.anchorViewportTop - before.anchorViewportTop);
-    if (anchorDelta > tolerance) {
+  if (before.anchorKey !== null) {
+    if (after.anchorKey !== before.anchorKey) {
+      const shiftedPx = before.anchorViewportTop !== null && after.preferredAnchorViewportTop !== null
+        ? Number(Math.abs(after.preferredAnchorViewportTop - before.anchorViewportTop).toFixed(1))
+        : null;
       violations.push({
         invariant: "scroll-anchor-stability",
         surface: options.surface,
         target: before.anchorKey,
-        detail: `Anchored row "${before.anchorKey}" shifted by ${anchorDelta.toFixed(1)}px during live append`,
+        detail: shiftedPx !== null
+          ? `Anchored row "${before.anchorKey}" shifted by ${shiftedPx}px and was replaced at the top of the viewport by "${after.anchorKey ?? "<none>"}"`
+          : `Anchored row "${before.anchorKey}" disappeared from the viewport and was replaced by "${after.anchorKey ?? "<none>"}"`,
         measured: {
+          beforeAnchorKey: before.anchorKey,
+          afterAnchorKey: after.anchorKey,
           beforeTop: before.anchorViewportTop,
-          afterTop: after.anchorViewportTop,
-          deltaPx: Number(anchorDelta.toFixed(1)),
+          afterPreferredTop: after.preferredAnchorViewportTop,
+          deltaPx: shiftedPx,
         },
       });
+    } else if (before.anchorViewportTop !== null && after.anchorViewportTop !== null) {
+      const anchorDelta = Math.abs(after.anchorViewportTop - before.anchorViewportTop);
+      if (anchorDelta > tolerance) {
+        violations.push({
+          invariant: "scroll-anchor-stability",
+          surface: options.surface,
+          target: before.anchorKey,
+          detail: `Anchored row "${before.anchorKey}" shifted by ${anchorDelta.toFixed(1)}px during live append`,
+          measured: {
+            beforeTop: before.anchorViewportTop,
+            afterTop: after.anchorViewportTop,
+            deltaPx: Number(anchorDelta.toFixed(1)),
+          },
+        });
+      }
     }
   }
   return violations;
@@ -548,6 +603,10 @@ export function checkLayoutBoxPreserved(
 
 /**
  * Law 7 — Focus-ring containment & non-clipping (#5166).
+ *
+ * Requires genuine keyboard `:focus-visible` modality (caller should trigger
+ * keyboard focus via Playwright `page.keyboard` before calling) so CSS
+ * `:focus-visible` outlines actually paint and cannot silently collapse to 0.
  */
 export function checkFocusRingContainment(
   element: HTMLElement,
@@ -556,57 +615,99 @@ export function checkFocusRingContainment(
     surface: string;
     nextSiblingBarrier?: Element | null;
     tolerancePx?: number;
+    alreadyFocused?: boolean;
+    requireFocusVisible?: boolean;
+    requireOutline?: boolean;
   },
 ): InvariantViolation[] {
   const tolerance = options.tolerancePx ?? 1;
+  const requireFocusVisible = options.requireFocusVisible ?? true;
+  const requireOutline = options.requireOutline ?? true;
   const violations: InvariantViolation[] = [];
 
-  element.focus({ preventScroll: true, ...({ focusVisible: true } as FocusOptions) });
-  const style = getComputedStyle(element);
-  const outlineWidth = style.outlineStyle === "none" ? 0 : Number.parseFloat(style.outlineWidth) || 0;
-  const outlineOffset = style.outlineStyle === "none" ? 0 : Number.parseFloat(style.outlineOffset) || 0;
-  const ringOutset = Math.max(0, outlineWidth + outlineOffset);
-
-  const rect = element.getBoundingClientRect();
-  const clip = clipRoot.getBoundingClientRect();
-  const ringTop = rect.top - ringOutset;
-  const ringBottom = rect.bottom + ringOutset;
-  const ringLeft = rect.left - ringOutset;
-  const ringRight = rect.right + ringOutset;
-
-  if (
-    ringTop < clip.top - tolerance
-    || ringBottom > clip.bottom + tolerance
-    || ringLeft < clip.left - tolerance
-    || ringRight > clip.right + tolerance
-  ) {
-    violations.push({
-      invariant: "focus-ring-containment",
-      surface: options.surface,
-      target: describeElement(element),
-      detail: `Focus ring [${ringLeft.toFixed(1)}, ${ringTop.toFixed(1)}, ${ringRight.toFixed(1)}, ${ringBottom.toFixed(1)}] escapes clip [${clip.left.toFixed(1)}, ${clip.top.toFixed(1)}, ${clip.right.toFixed(1)}, ${clip.bottom.toFixed(1)}]`,
-      measured: { ringOutset },
-    });
+  if (!options.alreadyFocused) {
+    element.focus({ preventScroll: true });
   }
-
-  if (options.nextSiblingBarrier) {
-    const barrierRect = options.nextSiblingBarrier.getBoundingClientRect();
-    if (ringBottom > barrierRect.top + tolerance) {
+  try {
+    if (requireFocusVisible && !element.matches(":focus-visible")) {
       violations.push({
         invariant: "focus-ring-containment",
         surface: options.surface,
         target: describeElement(element),
-        detail: `Focus ring bottom (${ringBottom.toFixed(1)}px) extends into adjacent barrier ${describeElement(options.nextSiblingBarrier)} (top=${barrierRect.top.toFixed(1)}px)`,
+        detail: "Element did not match :focus-visible; enter keyboard focus modality before measuring focus-ring containment",
         measured: {
-          ringBottom: Number(ringBottom.toFixed(1)),
-          barrierTop: Number(barrierRect.top.toFixed(1)),
-          ringOutset,
+          isActiveElement: document.activeElement === element,
+          matchesFocusVisible: false,
         },
       });
+      return violations;
+    }
+
+    const style = getComputedStyle(element);
+    if (requireOutline && style.outlineStyle === "none") {
+      violations.push({
+        invariant: "focus-ring-containment",
+        surface: options.surface,
+        target: describeElement(element),
+        detail: "Element has outline-style: none while :focus-visible; no focus ring is painted",
+        measured: {
+          outlineStyle: style.outlineStyle,
+          outlineWidth: style.outlineWidth,
+          outlineOffset: style.outlineOffset,
+        },
+      });
+      return violations;
+    }
+
+    const outlineWidth = style.outlineStyle === "none" ? 0 : Number.parseFloat(style.outlineWidth) || 0;
+    const outlineOffset = style.outlineStyle === "none" ? 0 : Number.parseFloat(style.outlineOffset) || 0;
+    const ringOutset = Math.max(0, outlineWidth + outlineOffset);
+
+    const rect = element.getBoundingClientRect();
+    const clip = clipRoot.getBoundingClientRect();
+    const ringTop = rect.top - ringOutset;
+    const ringBottom = rect.bottom + ringOutset;
+    const ringLeft = rect.left - ringOutset;
+    const ringRight = rect.right + ringOutset;
+
+    if (
+      ringTop < clip.top - tolerance
+      || ringBottom > clip.bottom + tolerance
+      || ringLeft < clip.left - tolerance
+      || ringRight > clip.right + tolerance
+    ) {
+      violations.push({
+        invariant: "focus-ring-containment",
+        surface: options.surface,
+        target: describeElement(element),
+        detail: `Focus ring [${ringLeft.toFixed(1)}, ${ringTop.toFixed(1)}, ${ringRight.toFixed(1)}, ${ringBottom.toFixed(1)}] escapes clip [${clip.left.toFixed(1)}, ${clip.top.toFixed(1)}, ${clip.right.toFixed(1)}, ${clip.bottom.toFixed(1)}]`,
+        measured: { ringOutset, outlineWidth, outlineOffset },
+      });
+    }
+
+    if (options.nextSiblingBarrier) {
+      const barrierRect = options.nextSiblingBarrier.getBoundingClientRect();
+      if (ringBottom > barrierRect.top + tolerance) {
+        violations.push({
+          invariant: "focus-ring-containment",
+          surface: options.surface,
+          target: describeElement(element),
+          detail: `Focus ring bottom (${ringBottom.toFixed(1)}px) extends into adjacent barrier ${describeElement(options.nextSiblingBarrier)} (top=${barrierRect.top.toFixed(1)}px)`,
+          measured: {
+            ringBottom: Number(ringBottom.toFixed(1)),
+            barrierTop: Number(barrierRect.top.toFixed(1)),
+            ringOutset,
+            outlineWidth,
+            outlineOffset,
+          },
+        });
+      }
+    }
+  } finally {
+    if (!options.alreadyFocused) {
+      element.blur();
     }
   }
-
-  element.blur();
   return violations;
 }
 

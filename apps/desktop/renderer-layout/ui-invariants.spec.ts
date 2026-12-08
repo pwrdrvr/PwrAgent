@@ -44,7 +44,10 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         await page.evaluate((cfg) => window.uiInvariantsWorkbench!.mount(cfg), config);
         expect(pageErrors, "no uncaught page errors during mount").toEqual([]);
 
-        // Scroll mid-transcript so both sticky headers and the jump-to-latest button are exercised.
+        // Expand a work-phase group and scroll mid-transcript so both sticky headers
+        // and the jump-to-latest floating button are genuinely exercised.
+        await page.evaluate(() => window.uiInvariantsWorkbench!.scrollTranscriptToFraction(0.35));
+        await page.getByRole("button", { name: "Previous work" }).first().click();
         await page.evaluate(() => window.uiInvariantsWorkbench!.scrollTranscriptToFraction(0.35));
 
         const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkAllSurfaceInvariants());
@@ -52,6 +55,8 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         expect(result.stats.checkedControls, "checked interactive controls").toBeGreaterThan(6);
         expect(result.stats.hitTestedControls, "hit-tested visible controls").toBeGreaterThan(4);
         expect(result.stats.hiddenActionRowsChecked, "checked opacity-0 hover-reveal action rows").toBeGreaterThan(0);
+        expect(result.stats.stickyHeadersChecked, "checked expanded sticky headers").toBeGreaterThan(0);
+        expect(result.stats.floatingChromeChecked, "checked floating jump-to-latest button").toBeGreaterThan(0);
         expect(result.violations, `Violations at ${viewport.label}`).toEqual([]);
       });
     }
@@ -128,6 +133,84 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         await expect(trigger).toBeFocused();
       });
     }
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Law 7 focus-ring containment and Copy hit-test hold under an expanded work group (#5166), and horizontal-scroll exemptions work", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+
+    await page.setViewportSize({ width: 1200, height: 840 });
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    await page.evaluate(() => window.uiInvariantsWorkbench!.mount({ composerMode: "thread" }));
+
+    // Verify allowHorizontalScrollSelector exempts controls inside horizontally scrollable containers.
+    const exemption = await page.evaluate(() => window.uiInvariantsWorkbench!.verifyHorizontalScrollExemption());
+    expect(exemption.withExemptionCheckedControls).toBe(1);
+    expect(exemption.withExemptionViolations).toEqual([]);
+    expect(exemption.withoutExemptionViolations.some((v) => v.invariant === "control-clipped")).toBe(true);
+
+    // Pick a mounted user row whose following sibling is a "Previous work" group and expand that group.
+    const targetEntryId = await page.evaluate(async () => {
+      const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+      scroller.scrollTop = Math.round((scroller.scrollHeight - scroller.clientHeight) * 0.45);
+      scroller.dispatchEvent(new Event("scroll"));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      for (const item of scroller.querySelectorAll<HTMLElement>("[data-entry-id^=\"user-\"]")) {
+        const next = item.nextElementSibling;
+        const toggle = next?.querySelector<HTMLButtonElement>("button.transcript-work-phase-group__toggle");
+        if (toggle) {
+          toggle.click();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          item.scrollIntoView({ block: "center" });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return item.getAttribute("data-entry-id");
+        }
+      }
+      return null;
+    });
+    expect(targetEntryId, "found a mounted user entry above an expanded work group").not.toBeNull();
+
+    // Activate genuine Chromium keyboard focus modality before focusing the Copy button.
+    const copyButton = page.locator(
+      `[data-entry-id="${targetEntryId!}"] .transcript-message__controls > button[aria-label="Copy message"]`,
+    );
+    await page.keyboard.press("Tab");
+    await copyButton.focus();
+    await expect(copyButton).toBeFocused();
+
+    const clean = await page.evaluate(
+      (entryId) => window.uiInvariantsWorkbench!.checkCopyButtonUnderExpandedActivity(entryId),
+      targetEntryId!,
+    );
+    expect(clean.found).toBe(true);
+    expect(clean.hitChecked).toBe(1);
+    expect(clean.matchesFocusVisible, "keyboard modality triggered real :focus-visible").toBe(true);
+    expect(clean.violations).toEqual([]);
+
+    // Inject #5166 focus-ring bleed mutation (outline-offset: 2px) -> must trigger focus-ring-containment.
+    await page.evaluate(() => window.uiInvariantsWorkbench!.setFault("focus-ring-bleeds-into-next-row"));
+    const bleed = await page.evaluate(
+      (entryId) => window.uiInvariantsWorkbench!.checkCopyButtonUnderExpandedActivity(entryId),
+      targetEntryId!,
+    );
+    expect(
+      bleed.violations.some((v) => v.invariant === "focus-ring-containment"),
+      `Expected focus-ring-containment violation, got: ${JSON.stringify(bleed.violations)}`,
+    ).toBe(true);
+
+    // Inject #5166 sticky ::before hit occlusion -> must trigger interactive-hit-test.
+    await page.evaluate(() => window.uiInvariantsWorkbench!.setFault("sticky-before-clips-copy"));
+    const occluded = await page.evaluate(
+      (entryId) => window.uiInvariantsWorkbench!.checkCopyButtonUnderExpandedActivity(entryId),
+      targetEntryId!,
+    );
+    expect(
+      occluded.violations.some((v) => v.invariant === "interactive-hit-test"),
+      `Expected interactive-hit-test violation, got: ${JSON.stringify(occluded.violations)}`,
+    ).toBe(true);
+
     expect(pageErrors).toEqual([]);
   });
 
@@ -272,11 +355,44 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
           hitAtJumpCenter: document.elementFromPoint(afterJump.left + afterJump.width / 2, afterJump.top + afterJump.height / 2)?.className ?? null,
         };
       });
+      expect(aligned.ok, "aligned expanded sticky header with jump-to-latest button").toBe(true);
+      const cleanBeforeFault = await page.evaluate(() => window.uiInvariantsWorkbench!.checkAllSurfaceInvariants());
+      expect(cleanBeforeFault.stats.stickyHeadersChecked, "clean baseline checked sticky headers").toBeGreaterThan(0);
+      expect(cleanBeforeFault.stats.floatingChromeChecked, "clean baseline checked floating chrome").toBeGreaterThan(0);
+      expect(cleanBeforeFault.violations, "clean aligned sticky-header baseline has zero violations").toEqual([]);
+
       await injectFault("z-index-jump-occlusion");
       const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkAllSurfaceInvariants());
       expect(
         result.violations.some((v) => v.invariant === "sticky-non-occlusion"),
         `Expected sticky-non-occlusion violation (aligned=${JSON.stringify(aligned)}), got: ${JSON.stringify(result.violations)}`,
+      ).toBe(true);
+    });
+
+    // Mutation 6: anchored row shifts/disappears while scrollTop stays unchanged.
+    await test.step("catches anchored row disappearing without scrollTop change", async () => {
+      await mountClean();
+      const before = await page.evaluate(() => window.uiInvariantsWorkbench!.scrollTranscriptToFraction(0.3));
+      await injectFault("anchor-shift-without-scroll-change");
+      await page.evaluate(() => window.uiInvariantsWorkbench!.appendLiveMessage(100));
+      const check = await page.evaluate(
+        (snap) => window.uiInvariantsWorkbench!.checkTranscriptAnchorDelta(snap),
+        before,
+      );
+      expect(
+        check.violations.some((v) => v.invariant === "scroll-anchor-stability"),
+        `Expected scroll-anchor-stability violation when anchor row changed, got: ${JSON.stringify(check.violations)}`,
+      ).toBe(true);
+    });
+
+    // Mutation 7: ancestor overlay occluding child controls must fail checkInteractiveHitTests.
+    await test.step("catches ancestor overlay occluding interactive controls", async () => {
+      await mountClean();
+      await injectFault("ancestor-occludes-control");
+      const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkAllSurfaceInvariants());
+      expect(
+        result.violations.some((v) => v.invariant === "interactive-hit-test"),
+        `Expected interactive-hit-test violation for ancestor occlusion, got: ${JSON.stringify(result.violations)}`,
       ).toBe(true);
     });
   });

@@ -45,15 +45,41 @@ function describeNode(node: Element): string {
   return `${tag}${role ? `[role="${role}"]` : ""}${testId ? `[data-testid="${testId}"]` : ""}${label ? `[aria-label="${label.slice(0, 40)}"]` : ""}`;
 }
 
-function normalizeAccessibleText(raw: string): string {
-  return raw
+function normalizeAccessibleWords(raw: string): string[] {
+  const normalized = raw
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
     .replace(/[^\p{L}\p{N}\s]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
+  return normalized ? normalized.split(" ") : [];
 }
 
+function isContiguousWordSubsequence(haystack: readonly string[], needle: readonly string[]): boolean {
+  if (needle.length === 0) return true;
+  if (needle.length > haystack.length) return false;
+  for (let start = 0; start <= haystack.length - needle.length; start += 1) {
+    let matches = true;
+    for (let offset = 0; offset < needle.length; offset += 1) {
+      if (haystack[start + offset] !== needle[offset]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return true;
+  }
+  return false;
+}
+
+/**
+ * Matches axe-core's WCAG 2.5.3 visible-text extraction:
+ * - Joins text nodes with `""` (no synthetic spaces between adjacent elements,
+ *   so `<span>Pinned</span><span>1</span>` reads as `"Pinned1"`).
+ * - Includes visible `aria-hidden="true"` text (sighted speech-input users
+ *   still see count badges and labels rendered inside `aria-hidden` spans).
+ * - Skips non-rendered / visually-hidden elements (`hidden`, `.sr-only`,
+ *   `svg`, `style`, `script`, or inline `display: none` / `visibility: hidden`).
+ */
 function visibleTextOf(element: Element): string {
   const parts: string[] = [];
   const walk = (node: Node) => {
@@ -63,9 +89,11 @@ function visibleTextOf(element: Element): string {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as Element;
-    if (el.getAttribute("aria-hidden") === "true") return;
     if (el.hasAttribute("hidden")) return;
     if (el.classList.contains("sr-only")) return;
+    if (el instanceof HTMLElement && (el.style.display === "none" || el.style.visibility === "hidden")) {
+      return;
+    }
     const tag = el.tagName.toLowerCase();
     if (tag === "svg" || tag === "style" || tag === "script") return;
     for (const child of el.childNodes) {
@@ -73,7 +101,7 @@ function visibleTextOf(element: Element): string {
     }
   };
   walk(element);
-  return parts.join(" ");
+  return parts.join("");
 }
 
 function accessibleNameOf(element: Element): string | null {
@@ -107,14 +135,14 @@ export function checkLabelContentNameMatch(container: Element): InteractionViola
     const explicitName = accessibleNameOf(control);
     if (!explicitName) continue;
     const visibleRaw = visibleTextOf(control);
-    const visibleNorm = normalizeAccessibleText(visibleRaw);
-    if (!visibleNorm) continue;
-    const nameNorm = normalizeAccessibleText(explicitName);
-    if (!nameNorm.includes(visibleNorm)) {
+    const visibleWords = normalizeAccessibleWords(visibleRaw);
+    if (visibleWords.length === 0) continue;
+    const nameWords = normalizeAccessibleWords(explicitName);
+    if (!isContiguousWordSubsequence(nameWords, visibleWords)) {
       violations.push({
         invariant: "label-content-name-mismatch",
         target: describeNode(control),
-        detail: `Visible label "${visibleRaw.trim()}" is not contained in accessible name "${explicitName.trim()}"`,
+        detail: `Visible label "${visibleRaw.trim()}" (${visibleWords.join(" ")}) is not a contiguous whole-word run in accessible name "${explicitName.trim()}" (${nameWords.join(" ")})`,
       });
     }
   }

@@ -137,6 +137,24 @@ describe("Vitest/jsdom reusable UI interaction invariants", () => {
     expect(mismatchViolations).toHaveLength(1);
     expect(mismatchViolations[0]!.invariant).toBe("label-content-name-mismatch");
 
+    // 1b. Adjacent spans without whitespace ("Pinned1") must not falsely match "Pinned 1".
+    const joinedSpansHost = document.createElement("div");
+    joinedSpansHost.innerHTML = "<button type=\"button\" aria-label=\"Pinned 1\"><span>Pinned</span><span>1</span></button>";
+    expect(checkLabelContentNameMatch(joinedSpansHost)).toHaveLength(1);
+
+    // 1c. Visible aria-hidden="true" text (e.g. count badge) is still visible to speech users.
+    const ariaHiddenTextHost = document.createElement("div");
+    ariaHiddenTextHost.innerHTML = "<button type=\"button\" aria-label=\"Pinned\"><span>Pinned</span> <span aria-hidden=\"true\">3</span></button>";
+    expect(checkLabelContentNameMatch(ariaHiddenTextHost)).toHaveLength(1);
+
+    // 1d. Whole-word sequence matching prevents substring false passes ("pin" in "spinning", "1" in "10").
+    const partialWordHost = document.createElement("div");
+    partialWordHost.innerHTML = [
+      "<button type=\"button\" aria-label=\"Spinning\">Pin</button>",
+      "<button type=\"button\" aria-label=\"Items 10\">1</button>",
+    ].join("");
+    expect(checkLabelContentNameMatch(partialWordHost)).toHaveLength(2);
+
     // 2. Reproduces nested interactive control.
     const nestedHost = document.createElement("div");
     nestedHost.innerHTML = "<div role=\"button\">Row <button type=\"button\">Pin</button></div>";

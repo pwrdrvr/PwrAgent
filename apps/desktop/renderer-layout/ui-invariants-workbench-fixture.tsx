@@ -49,8 +49,11 @@ export type FaultInjectionKind =
   | "narrow-column-overflow"
   | "composer-input-collapse"
   | "scroll-jump-on-append"
+  | "anchor-shift-without-scroll-change"
   | "hidden-actions-intercept-pointer"
-  | "sticky-before-clips-copy";
+  | "sticky-before-clips-copy"
+  | "focus-ring-bleeds-into-next-row"
+  | "ancestor-occludes-control";
 
 const NOW = 1_795_700_000_000;
 const REPOSITORY = "github.com/example/pwragent-workbench";
@@ -356,14 +359,17 @@ function WorkbenchApp({
   );
 }
 
-const root = createRoot(document.getElementById("root")!);
-let currentConfig: WorkbenchConfig = {
+const DEFAULT_CONFIG: WorkbenchConfig = {
   theme: "dark",
   density: "compact",
   sidebarWidth: 260,
+  sidebarHidden: false,
   lens: "directories",
   composerMode: "launchpad",
 };
+
+const root = createRoot(document.getElementById("root")!);
+let currentConfig: WorkbenchConfig = { ...DEFAULT_CONFIG };
 let currentEntries: AppServerThreadEntry[] = buildInitialTranscriptEntries();
 let currentActiveTurnId: string | undefined = "turn-live";
 let currentFault: FaultInjectionKind = "none";
@@ -378,7 +384,10 @@ function applyFaultStyle(fault: FaultInjectionKind): void {
   }
   if (fault === "none") return;
 
-  const cssByFault: Record<Exclude<FaultInjectionKind, "none" | "scroll-jump-on-append">, string> = {
+  const cssByFault: Record<
+    Exclude<FaultInjectionKind, "none" | "scroll-jump-on-append" | "anchor-shift-without-scroll-change">,
+    string
+  > = {
     // Reproduces #5117: sticky expanded work-phase/activity header outranks jump-to-latest button.
     "z-index-jump-occlusion": `
       .transcript-list__scroll-bottom { z-index: 2 !important; }
@@ -398,13 +407,38 @@ function applyFaultStyle(fault: FaultInjectionKind): void {
     "hidden-actions-intercept-pointer": `
       .transcript-message__answer-actions { position: sticky !important; bottom: 0 !important; opacity: 0 !important; pointer-events: auto !important; }
     `,
-    // Reproduces #5166: resting sticky activity ::before reaches up into prior row's Copy.
+    // Reproduces #5166 (paint/hit occlusion): expanded work-phase header ::before reaches up into prior row's Copy.
     "sticky-before-clips-copy": `
-      .transcript-activity__header::before { top: -24px !important; bottom: 0 !important; pointer-events: auto !important; z-index: 20 !important; }
+      .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__header { position: relative !important; z-index: 20 !important; }
+      .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__header::before {
+        content: "" !important;
+        position: absolute !important;
+        top: -28px !important;
+        left: 0 !important;
+        right: 0 !important;
+        bottom: 0 !important;
+        pointer-events: auto !important;
+        z-index: 20 !important;
+      }
+    `,
+    // Reproduces #5166 (focus ring bleed): outset focus ring extends 4px into the next entry.
+    "focus-ring-bleeds-into-next-row": `
+      .transcript-message__controls > .transcript-copy-button:focus-visible { outline-offset: 2px !important; }
+    `,
+    // Reproduces ancestor occlusion: parent `.composer__box::after` covers child controls.
+    "ancestor-occludes-control": `
+      .composer__box { position: relative !important; }
+      .composer__box::after {
+        content: "" !important;
+        position: absolute !important;
+        inset: 0 !important;
+        z-index: 50 !important;
+        pointer-events: auto !important;
+      }
     `,
   };
 
-  if (fault === "scroll-jump-on-append") return;
+  if (fault === "scroll-jump-on-append" || fault === "anchor-shift-without-scroll-change") return;
   faultStyleEl = document.createElement("style");
   faultStyleEl.dataset.uiInvariantFault = fault;
   faultStyleEl.textContent = cssByFault[fault];
@@ -431,7 +465,8 @@ function renderWorkbench(resetTree = false): void {
 const workbenchApi = {
   async mount(config: Partial<WorkbenchConfig> = {}) {
     applyFaultStyle("none");
-    currentConfig = { ...currentConfig, ...config };
+    // Always reset from immutable DEFAULT_CONFIG so prior steps never leak state.
+    currentConfig = { ...DEFAULT_CONFIG, ...config };
     currentEntries = buildInitialTranscriptEntries();
     currentActiveTurnId = "turn-live";
     renderWorkbench(true);
@@ -452,6 +487,14 @@ const workbenchApi = {
       phase: index % 2 === 0 ? "final" : undefined,
       text: `Live streamed message #${index}\n\nAdditional lines that grow the bottom of the transcript while the operator reads earlier context.`,
     };
+    if (currentFault === "anchor-shift-without-scroll-change") {
+      // Simulates virtualization trimming earlier entries without compensating scrollTop:
+      // scrollTop stays equal while the anchored row shifts/disappears from view.
+      currentEntries = [...currentEntries.slice(4), nextEntry];
+      renderWorkbench(false);
+      await nextFrames(2);
+      return;
+    }
     currentEntries = recordTranscriptAppend(currentEntries, [...currentEntries, nextEntry]);
     renderWorkbench(false);
     await nextFrames(2);
@@ -471,9 +514,9 @@ const workbenchApi = {
     return captureScrollAnchor(scroller, "[data-entry-id]", "data-entry-id");
   },
 
-  captureTranscriptAnchor(): ScrollAnchorSnapshot {
+  captureTranscriptAnchor(preferredKey?: string | null): ScrollAnchorSnapshot {
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
-    return captureScrollAnchor(scroller, "[data-entry-id]", "data-entry-id");
+    return captureScrollAnchor(scroller, "[data-entry-id]", "data-entry-id", preferredKey);
   },
 
   checkAllSurfaceInvariants() {
@@ -552,7 +595,7 @@ const workbenchApi = {
   },
 
   checkTranscriptAnchorDelta(before: ScrollAnchorSnapshot) {
-    const after = this.captureTranscriptAnchor();
+    const after = this.captureTranscriptAnchor(before.anchorKey);
     return {
       before,
       after,
@@ -560,29 +603,88 @@ const workbenchApi = {
     };
   },
 
-  checkCopyButtonUnderExpandedActivity(): { violations: InvariantViolation[]; checked: boolean } {
+  /**
+   * Verifies Law 2 (hit-test) and Law 7 (focus-ring containment) on a user
+   * message's Copy button directly above an expanded work-phase group (#5166).
+   * Expects the caller to have keyboard-focused the Copy button first so
+   * `:focus-visible` is genuinely active in Chromium.
+   */
+  async checkCopyButtonUnderExpandedActivity(entryId: string): Promise<{
+    violations: InvariantViolation[];
+    hitChecked: number;
+    matchesFocusVisible: boolean;
+    found: boolean;
+  }> {
+    await nextFrames(2);
+    await Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined)));
     const transcript = document.querySelector<HTMLElement>("[data-surface=\"transcript\"]")!;
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
-    const userEntry = scroller.querySelector<HTMLElement>("[data-entry-id=\"user-0\"]")
-      ?? scroller.querySelector<HTMLElement>(".transcript-entry--user");
-    if (!userEntry) return { violations: [], checked: false };
-    const copyButton = userEntry.querySelector<HTMLElement>("button[aria-label*=\"Copy\"]");
-    if (!copyButton) return { violations: [], checked: false };
-    const nextEntry = userEntry.nextElementSibling;
-    const hitResult = checkInteractiveHitTests(userEntry, {
+    const userItem = scroller.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(entryId)}"]`);
+    if (!userItem) {
+      return { violations: [], hitChecked: 0, matchesFocusVisible: false, found: false };
+    }
+    const copyButton = userItem.querySelector<HTMLElement>(".transcript-message__controls > button[aria-label=\"Copy message\"]");
+    if (!copyButton) {
+      return { violations: [], hitChecked: 0, matchesFocusVisible: false, found: false };
+    }
+    const nextEntry = userItem.nextElementSibling;
+    const hitResult = checkInteractiveHitTests(userItem, {
       surface: "transcript-user-actions",
-      selector: "button[aria-label*=\"Copy\"]",
+      selector: ".transcript-message__controls > button[aria-label=\"Copy message\"]",
       clipElement: scroller,
       probeCorners: true,
     });
     const focusViolations = checkFocusRingContainment(copyButton, transcript, {
       surface: "transcript-user-actions",
       nextSiblingBarrier: nextEntry,
+      alreadyFocused: true,
+      requireFocusVisible: true,
+      requireOutline: true,
     });
     return {
-      checked: true,
+      found: true,
+      hitChecked: hitResult.checked,
+      matchesFocusVisible: copyButton.matches(":focus-visible"),
       violations: [...hitResult.violations, ...focusViolations],
     };
+  },
+
+  /**
+   * Verifies that `allowHorizontalScrollSelector` exempts controls inside an
+   * intentionally horizontally scrollable container from `surfaceBounds` checks
+   * while still flagging controls outside that container.
+   */
+  verifyHorizontalScrollExemption() {
+    const host = document.createElement("div");
+    host.style.cssText = "position:fixed;left:0;top:0;width:240px;height:120px;overflow:hidden;z-index:9999;background:#000;";
+    const scrollWrap = document.createElement("div");
+    scrollWrap.className = "thread-markdown__table-wrap";
+    scrollWrap.style.cssText = "width:220px;overflow-x:auto;";
+    const wideInner = document.createElement("div");
+    wideInner.style.cssText = "width:480px;display:flex;justify-content:flex-end;";
+    const exemptedButton = document.createElement("button");
+    exemptedButton.type = "button";
+    exemptedButton.textContent = "Copy table cell";
+    wideInner.append(exemptedButton);
+    scrollWrap.append(wideInner);
+    host.append(scrollWrap);
+    document.body.append(host);
+    try {
+      const withExemption = checkNoHorizontalOverflow(host, {
+        surface: "scroll-exemption-probe",
+        allowHorizontalScrollSelector: ".thread-markdown__table-wrap",
+      });
+      const withoutExemption = checkNoHorizontalOverflow(host, {
+        surface: "scroll-exemption-probe",
+      });
+      return {
+        withExemptionViolations: withExemption.violations,
+        withExemptionCheckedControls: withExemption.checkedControls,
+        withoutExemptionViolations: withoutExemption.violations,
+      };
+    } finally {
+      host.remove();
+    }
   },
 
   checkPopoverBounds(selector: string, expectedBox?: RectSnapshot) {
