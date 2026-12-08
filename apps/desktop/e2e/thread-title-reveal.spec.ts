@@ -545,7 +545,7 @@ test("quick jump reveals a hidden child before restoring a hidden sidebar", asyn
       .getByRole("textbox", { name: "Jump to thread" })
       .fill("Hidden linked child thread");
     await jumpDialog
-      .getByRole("option", { name: /Hidden linked child thread/ })
+      .getByRole("row", { name: /Hidden linked child thread/ })
       .click();
 
     await expect(
