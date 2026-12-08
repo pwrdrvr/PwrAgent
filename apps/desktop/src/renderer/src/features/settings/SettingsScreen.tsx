@@ -106,6 +106,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -599,13 +600,15 @@ export function SettingsScreen(props: {
       cancelled = true;
     };
   }, [desktopApi, searching]);
-  const searchItems = searching
-    ? buildSettingsSearchCorpus({
-        snapshot,
-        acpEntries: acpCatalog.entries,
-        connections: searchConnections,
-      })
-    : [];
+  // Built once per change to what it reads, not on every render a typed
+  // query brings (a keystroke, a probe landing).
+  const acpEntries = acpCatalog.entries;
+  const searchItems = useMemo(
+    () => searching
+      ? buildSettingsSearchCorpus({ snapshot, acpEntries, connections: searchConnections })
+      : [],
+    [acpEntries, searchConnections, searching, snapshot],
+  );
   const { results: searchResults, total: searchTotal } = searchSettings(searchItems, searchQuery);
   const searchList = useSettingsSearchListState(searchResults);
   const [openedSearchId, setOpenedSearchId] = useState<string>();

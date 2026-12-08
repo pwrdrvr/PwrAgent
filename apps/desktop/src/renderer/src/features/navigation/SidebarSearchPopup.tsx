@@ -26,6 +26,7 @@ import { JumpPaletteRowTime, JumpPaletteThreadRow } from "./JumpPaletteThreadRow
 import { JUMP_MAX_RESULTS, useThreadJumpSearch } from "./useThreadJumpSearch";
 import { useJumpPaletteSettings, type JumpPaletteSettingsSource } from "./useJumpPaletteSettings";
 import type { SettingsSearchItem } from "../settings/settings-search";
+import { assembleJumpPaletteRows, jumpResultKey, type JumpResult } from "./jump-palette-rows";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
@@ -38,21 +39,6 @@ function foreignProjectPlatform(path: string | undefined, platform: string | und
   if (platform !== "win32" && windowsPath) return "Windows";
   if (platform === "win32" && !windowsPath && path.startsWith("/")) return "Unix";
   return undefined;
-}
-
-type JumpResult = { kind: "project"; directory: NavigationDirectoryView }
-  | { kind: "thread"; thread: NavigationThreadSummary }
-  | { kind: "setting"; item: SettingsSearchItem }
-  /** Every Settings match, in Settings search: the row after the first few. */
-  | { kind: "settings-all"; total: number };
-
-function jumpResultKey(row: JumpResult): string {
-  switch (row.kind) {
-    case "project": return `project:${row.directory.key}`;
-    case "thread": return threadSummaryIdentityKey(row.thread);
-    case "setting": return `setting:${row.item.id}`;
-    case "settings-all": return "settings-all";
-  }
 }
 
 type SidebarSearchPopupProps = {
@@ -213,17 +199,17 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
     () => rankedProjects.filter(({ exact }) => mention || exact).map(({ directory }) => directory),
     [mention, rankedProjects],
   );
-  // Held back while the owner search may still add threads and none have
-  // arrived. A thread outside the loaded rows (any thread the current lens
-  // does not hold) is found only by that search, so until it answers the
-  // trailing projects would be the first rows, and the ones Enter opens.
-  const holdTrailingProjects = results.length === 0 && ownerSearch.loading;
-  const trailingProjects = useMemo(
-    () => mention || holdTrailingProjects ? []
+  // Projects matched by part of the query. `assembleJumpPaletteRows` holds
+  // them, and the Settings rows, back while the owner search may still add
+  // threads and none have arrived. A thread outside the loaded rows (any
+  // thread the current lens does not hold) is found only by that search, so
+  // until it answers they would be the first rows, and the ones Enter opens.
+  const partialProjects = useMemo(
+    () => mention ? []
       : rankedProjects.filter(({ exact }) => !exact).map(({ directory }) => directory),
-    [holdTrailingProjects, mention, rankedProjects],
+    [mention, rankedProjects],
   );
-  const projectCount = leadProjects.length + trailingProjects.length;
+  const holdTrailingProjects = results.length === 0 && ownerSearch.loading;
 
   // Settings answer a typed query that is not narrowing to a project. They
   // follow the threads and projects, so like the trailing projects they wait
@@ -235,26 +221,18 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
     query: settingsQuery,
     desktopApi: getDesktopApi(),
   });
-  const settingRows = useMemo((): JumpResult[] => {
-    if (holdTrailingProjects || settingsSearch.results.length === 0) return [];
-    return [
-      ...settingsSearch.results.map((item): JumpResult => ({ kind: "setting", item })),
-      ...(settingsSearch.total > settingsSearch.results.length
-        ? [{ kind: "settings-all", total: settingsSearch.total } as const]
-        : []),
-    ];
-  }, [holdTrailingProjects, settingsSearch]);
-
-  const combinedRows = useMemo(
-    (): JumpResult[] => [
-      ...leadProjects.map((directory): JumpResult => ({ kind: "project", directory })),
-      ...results.map((thread): JumpResult => ({ kind: "thread", thread })),
-      ...trailingProjects.map((directory): JumpResult => ({ kind: "project", directory })),
-      ...settingRows,
-      ...remoteRows.map((thread): JumpResult => ({ kind: "thread", thread })),
-    ],
-    [leadProjects, results, trailingProjects, settingRows, remoteRows],
+  const { rows: combinedRows, trailingProjects, settingRows } = useMemo(
+    () => assembleJumpPaletteRows({
+      leadProjects,
+      threads: results,
+      trailingProjects: partialProjects,
+      settings: settingsSearch,
+      remoteThreads: remoteRows,
+      threadSearchPending: ownerSearch.loading,
+    }),
+    [leadProjects, results, partialProjects, settingsSearch, remoteRows, ownerSearch.loading],
   );
+  const projectCount = leadProjects.length + trailingProjects.length;
   // The "every match" row is a way into Settings search, not a result.
   const resultCount = combinedRows.length - (settingRows.at(-1)?.kind === "settings-all" ? 1 : 0);
 
@@ -724,7 +702,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
           <div className="jump-palette__empty">
             <p role="status">{mention
               ? projectSearch.state?.error ? "Projects unavailable" : "No matching projects"
-              : props.settings
+              : settingsQuery
                 ? props.onJumpToProject ? "No threads, projects, or settings match" : "No threads or settings match"
                 : props.onJumpToProject ? "No threads or projects match" : "No threads match"}</p>
             {canSearchAll ? (
