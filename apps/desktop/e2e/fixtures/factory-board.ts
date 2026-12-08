@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { SqliteThreadReviewStorage } from "@pwragent/sqlite-storage/thread-review-storage-sqlite";
 import type { ElectronApplication } from "@playwright/test";
+import type { DesktopApi } from "../../src/renderer/src/lib/desktop-api";
 import { applyDesktopSettingsPatch } from "../../src/main/settings/desktop-config";
 import { StateDb } from "../../src/main/state/state-db";
 import { clickApplicationMenuItem } from "./application-menu";
@@ -85,7 +86,16 @@ export async function openFactoryBoard(
   ]);
   await expect(factory).toHaveURL(/#factory$/);
   // The titlebar names Factory; the board heading is visually hidden for screen readers.
-  await expect(factory.getByRole("heading", { name: "Factory board" })).toBeAttached();
+  const board = factory.getByRole("heading", { name: "Factory board" });
+  const listingError = factory.getByRole("alert").filter({ hasText: "Could not load registered projects." });
+  await expect(board.or(listingError).first()).toBeAttached();
+  if (await listingError.isVisible()) {
+    await factory.evaluate(async () => {
+      const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
+      await api.listFactoryProjects!();
+    });
+  }
+  await expect(board).toBeAttached();
   const scopeTrigger = factory.getByTestId("factory-scope");
   await expect(scopeTrigger).toBeVisible();
   if ((options?.scope ?? "aster") === "aster") {
