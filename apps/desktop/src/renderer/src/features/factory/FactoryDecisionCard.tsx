@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   BanIcon,
   CheckIcon,
@@ -118,10 +118,56 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
   } = props;
 
   const [methodMenuOpen, setMethodMenuOpen] = useState(false);
+  const [methodMenuAlignEnd, setMethodMenuAlignEnd] = useState(false);
+  const [methodMenuAbove, setMethodMenuAbove] = useState(false);
   const methodTriggerRef = useRef<HTMLButtonElement>(null);
   const methodMenuRef = useRef<HTMLDivElement>(null);
 
   const closeMethodMenu = useCallback(() => setMethodMenuOpen(false), []);
+
+  useLayoutEffect(() => {
+    if (!methodMenuOpen) {
+      setMethodMenuAlignEnd(false);
+      setMethodMenuAbove(false);
+      return;
+    }
+    const triggerEl = methodTriggerRef.current;
+    const menuEl = methodMenuRef.current;
+    if (!triggerEl || !menuEl) return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuRect = menuEl.getBoundingClientRect();
+    let clipLeft = 0;
+    let clipRight = window.innerWidth;
+    let clipTop = 0;
+    let clipBottom = window.innerHeight;
+    for (let anc = triggerEl.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+      const style = getComputedStyle(anc);
+      const clipsX = style.overflowX === "auto" || style.overflowX === "scroll" || style.overflowX === "hidden" || style.overflowX === "clip";
+      const clipsY = style.overflowY === "auto" || style.overflowY === "scroll" || style.overflowY === "hidden" || style.overflowY === "clip";
+      if (clipsX || clipsY) {
+        const rect = anc.getBoundingClientRect();
+        if (clipsX) {
+          const innerLeft = rect.left + anc.clientLeft;
+          const innerRight = anc.clientWidth > 0 ? innerLeft + anc.clientWidth : rect.right;
+          clipLeft = Math.max(clipLeft, innerLeft);
+          clipRight = Math.min(clipRight, innerRight);
+        }
+        if (clipsY) {
+          const innerTop = rect.top + anc.clientTop;
+          const innerBottom = anc.clientHeight > 0 ? innerTop + anc.clientHeight : rect.bottom;
+          clipTop = Math.max(clipTop, innerTop);
+          clipBottom = Math.min(clipBottom, innerBottom);
+        }
+      }
+      if (style.position === "fixed") break;
+    }
+    const spaceRight = clipRight - triggerRect.left;
+    const spaceLeft = triggerRect.right - clipLeft;
+    setMethodMenuAlignEnd(spaceRight < menuRect.width + 4 && spaceLeft > spaceRight);
+    const spaceBelow = clipBottom - triggerRect.bottom - 4;
+    const spaceAbove = triggerRect.top - clipTop - 4;
+    setMethodMenuAbove(spaceBelow < menuRect.height + 4 && spaceAbove > spaceBelow);
+  }, [methodMenuOpen]);
 
   useMenuNavigation({
     open: methodMenuOpen,
@@ -639,6 +685,8 @@ export function FactoryDecisionCard(props: FactoryDecisionCardProps) {
               <div
                 ref={methodMenuRef}
                 className="factory-method-menu"
+                data-align={methodMenuAlignEnd ? "end" : "start"}
+                data-placement={methodMenuAbove ? "above" : "below"}
                 role="menu"
                 aria-label="Merge method"
                 tabIndex={-1}

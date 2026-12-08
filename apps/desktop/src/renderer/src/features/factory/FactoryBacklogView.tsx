@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   threadTodoBlockingItems,
   type ThreadTodo,
@@ -29,6 +29,7 @@ import {
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
@@ -64,6 +65,16 @@ export interface UnifiedBacklogRow {
   externalUrl?: string;
 }
 
+function findVerticalClipAncestor(element: HTMLElement): HTMLElement | null {
+  for (let anc = element.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+    const overflowY = getComputedStyle(anc).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll" || overflowY === "hidden" || overflowY === "clip") {
+      return anc;
+    }
+  }
+  return element.closest<HTMLElement>(".factory-backlog");
+}
+
 function BacklogRowMenu(props: {
   row: UnifiedBacklogRow;
   onPromote?: () => void;
@@ -73,15 +84,43 @@ function BacklogRowMenu(props: {
 }) {
   const { row, onPromote, onDismiss, onOpenThread, onOpenExternal } = props;
   const [open, setOpen] = useState(false);
+  const [openAbove, setOpenAbove] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback(() => setOpen(false), []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setOpenAbove(false);
+      return;
+    }
+    const triggerEl = triggerRef.current;
+    const menuEl = menuRef.current;
+    if (!triggerEl || !menuEl) return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuHeight = menuEl.getBoundingClientRect().height;
+    const clipHost = findVerticalClipAncestor(triggerEl);
+    const hostRect = clipHost?.getBoundingClientRect();
+    const hostInnerTop = hostRect && clipHost ? hostRect.top + clipHost.clientTop : 0;
+    const hostInnerBottom = hostRect && clipHost
+      ? (clipHost.clientHeight > 0 ? hostInnerTop + clipHost.clientHeight : hostRect.bottom)
+      : window.innerHeight;
+    const clipTop = Math.max(0, hostInnerTop);
+    const clipBottom = Math.min(window.innerHeight, hostInnerBottom);
+    const spaceBelow = clipBottom - triggerRect.bottom - 4;
+    const spaceAbove = triggerRect.top - clipTop - 4;
+    setOpenAbove(spaceBelow < menuHeight + 4 && spaceAbove > spaceBelow);
+  }, [open]);
 
   useMenuNavigation({
     open,
     menuRef,
     triggerRef,
-    onClose: () => setOpen(false),
+    onClose: closeMenu,
   });
+  // `useMenuNavigation` owns the keyboard only. A press on the trigger is
+  // left to its toggle; one anywhere else closes the menu.
+  useDismissOnOutsidePointer(open, menuRef, closeMenu, triggerRef);
 
   if (!onPromote && !onDismiss && !onOpenThread && !onOpenExternal) return null;
 
@@ -99,7 +138,13 @@ function BacklogRowMenu(props: {
         <MoreHorizontalIcon size={15} />
       </button>
       {open ? (
-        <div ref={menuRef} className="factory-brow-menu" role="menu" tabIndex={-1}>
+        <div
+          ref={menuRef}
+          className="factory-brow-menu"
+          data-placement={openAbove ? "above" : "below"}
+          role="menu"
+          tabIndex={-1}
+        >
           {onPromote ? (
             <button
               type="button"
@@ -765,10 +810,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       {deliveryLoopSnapshot ? (
         <section className="factory-loop-card" aria-label="Delivery loop" data-testid="factory-delivery-loop">
           <div className="factory-loop-card__head">
-            <h3>
+            <h2>
               Delivery loop
               {deliveryLoopProject ? <span className="factory-loop-card__proj"> · {deliveryLoopProject.label}</span> : null}
-            </h3>
+            </h2>
             <div className="factory-loop-card__enroll">
               <button
                 type="button"
@@ -981,7 +1026,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
       <div className="factory-backlog__intake-head">
         <div className="factory-backlog__intake-title">
-          <h3>Intake</h3>
+          <h2>Intake</h2>
           <span className="factory-num">{visibleRows.length}</span>
         </div>
         <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Backlog source">

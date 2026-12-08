@@ -1,7 +1,8 @@
-import { useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useRef, useState, type MutableRefObject } from "react";
 import type { FactoryQueueDecision } from "@pwragent/shared/factory-proof";
 import { BranchIcon, CheckIcon, ClockIcon, MergeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { formatRelativeTime } from "../navigation/thread-time";
 import {
   effectiveQueueRuntimeEntry,
@@ -239,13 +240,17 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   const [draftsOpen, setDraftsOpen] = useState(false);
   const draftsTriggerRef = useRef<HTMLButtonElement>(null);
   const draftsPopoverRef = useRef<HTMLDivElement>(null);
+  const closeDrafts = useCallback(() => setDraftsOpen(false), []);
 
   useDismissableLayer({
     open: draftsOpen,
     surfaceRef: draftsPopoverRef,
     triggerRef: draftsTriggerRef,
-    onDismiss: () => setDraftsOpen(false),
+    onDismiss: closeDrafts,
   });
+  // `useDismissableLayer` owns Escape only. A press on the trigger is left
+  // to its toggle; one anywhere else closes the popover.
+  useDismissOnOutsidePointer(draftsOpen, draftsPopoverRef, closeDrafts, draftsTriggerRef);
 
   const { ready, needs, prePr, activeBackgroundCount, draftItems, draftCount } = partition;
   const snoozeNow = Date.now();

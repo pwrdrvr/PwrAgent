@@ -5668,7 +5668,8 @@
   align-items: center;
   gap: 6px;
   height: 28px;
-  max-width: 300px;
+  min-width: 0;
+  max-width: min(300px, 100%);
   padding: 0 8px 0 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
@@ -5677,6 +5678,10 @@
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.factory-scope-trigger svg {
+  flex: none;
 }
 
 .factory-scope-trigger__hint {
@@ -5870,6 +5875,7 @@
 .factory-segmented {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 2px;
   height: 30px;
   padding: 2px;
@@ -6818,6 +6824,16 @@
   gap: 2px;
 }
 
+.factory-method-menu[data-align="end"] {
+  left: auto;
+  right: 0;
+}
+
+.factory-method-menu[data-placement="above"] {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
 .factory-method-menu button {
   height: 28px;
   padding: 0 10px;
@@ -7014,6 +7030,11 @@
   box-shadow: var(--shadow-popover);
   display: grid;
   gap: 2px;
+}
+
+.factory-brow-menu[data-placement="above"] {
+  top: auto;
+  bottom: calc(100% + 4px);
 }
 
 .factory-brow-menu button {
@@ -7400,6 +7421,26 @@
   .factory-split {
     --factory-rail-w: 320px;
   }
+
+  .factory-freshness {
+    display: none;
+  }
+}
+
+@container (max-width: 880px) {
+  .factory-viewbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    height: auto;
+    min-height: var(--factory-viewbar-h);
+    padding: 6px 12px;
+    gap: 6px 8px;
+  }
+
+  .factory-viewbar > .factory-segmented {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: start;
+  }
 }
 
 @container (max-width: 760px) {
@@ -7411,12 +7452,9 @@
 
 @container (max-width: 640px) {
   .factory-freshness,
-  .factory-titlebar-spend {
+  .factory-titlebar-spend,
+  .factory-scope-trigger__hint {
     display: none;
-  }
-
-  .factory-viewbar {
-    grid-template-columns: auto minmax(0, 1fr) auto;
   }
 
   .factory-proof__grid {
@@ -7763,6 +7801,7 @@
 
 .factory-scope-menu--v31 {
   width: 380px;
+  max-width: calc(100vw - 24px);
   max-height: min(620px, calc(100vh - 104px));
   padding: 0;
 }
@@ -8162,6 +8201,7 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.factory-loop-card__head h2,
 .factory-loop-card__head h3 {
   margin: 0;
   color: var(--text-primary);
@@ -8371,6 +8411,7 @@
   gap: 8px;
 }
 
+.factory-backlog__intake-title h2,
 .factory-backlog__intake-title h3 {
   margin: 0;
   color: var(--text-primary);
