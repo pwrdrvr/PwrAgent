@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect } from "vitest";
 
@@ -34,7 +35,6 @@ export function expectProcessFanoutBudget(params: {
   const budgetPath = params.budgetFile
     ? path.join(import.meta.dirname, params.budgetFile)
     : BUDGETS_PATH;
-  const { budgets, source } = readBudgets(budgetPath);
   const sortedCounts = sortCounts(params.counts);
   const measured: BudgetEntry = {
     counts: sortedCounts,
@@ -42,12 +42,15 @@ export function expectProcessFanoutBudget(params: {
   };
 
   if (process.env.UPDATE_PROCESS_FANOUT_BUDGETS === "1") {
-    writeFileSync(
-      budgetPath,
-      recordBudget(source, budgets, params.scenario, measured),
-    );
+    withBudgetFileLock(budgetPath, () => {
+      const { budgets, source } = readBudgets(budgetPath);
+      const next = recordBudget(source, budgets, params.scenario, measured);
+      writeFileAtomically(budgetPath, next);
+    });
     return;
   }
+
+  const { budgets } = readBudgets(budgetPath);
 
   const budget = budgets[params.scenario];
   if (!budget) {
@@ -109,13 +112,83 @@ function describeCounts(counts: ProcessFanoutCounts): string {
     .join(", ");
 }
 
-function readBudgets(budgetPath = BUDGETS_PATH): { budgets: BudgetFile; source: string } {
-  try {
-    const source = readFileSync(budgetPath, "utf8");
-    return { budgets: JSON.parse(source) as BudgetFile, source };
-  } catch {
-    return { budgets: {}, source: "{}\n" };
+const LOCK_STALE_MS = 10_000;
+const LOCK_TIMEOUT_MS = 10_000;
+const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepMs(ms: number): void {
+  Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, ms);
+}
+
+function withBudgetFileLock<T>(budgetPath: string, fn: () => T): T {
+  const lockPath = `${budgetPath}.lock`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw error;
+      try {
+        const stats = statSync(lockPath);
+        if (Date.now() - stats.mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock was released between openSync and statSync/unlinkSync; retry.
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for process-fanout budget lock at ${lockPath}`, { cause: error });
+      }
+      sleepMs(5);
+    }
   }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Best-effort cleanup on lock release.
+    }
+  }
+}
+
+function writeFileAtomically(targetPath: string, content: string): void {
+  const tmpPath = `${targetPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmpPath, content, "utf8");
+    renameSync(tmpPath, targetPath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failures if tmpPath was already moved or never created.
+    }
+    throw error;
+  }
+}
+
+function readBudgets(budgetPath = BUDGETS_PATH): { budgets: BudgetFile; source: string } {
+  let source: string;
+  try {
+    source = readFileSync(budgetPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { budgets: {}, source: "{}\n" };
+    }
+    throw error;
+  }
+  return { budgets: JSON.parse(source) as BudgetFile, source };
 }
 
 function recordBudget(
