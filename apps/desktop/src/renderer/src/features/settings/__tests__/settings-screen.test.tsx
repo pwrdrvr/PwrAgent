@@ -13040,3 +13040,69 @@ describe("SettingsScreen search", () => {
     expect(control.parentElement).toHaveAttribute("data-search-revealed");
   });
 });
+
+describe("SettingsScreen search: states and handoffs", () => {
+  function searchField() {
+    return screen.getByRole("combobox", { name: "Search settings" });
+  }
+
+  it("says to review the messaging safety notice before a messaging setting can open", () => {
+    const snapshot = createSnapshot();
+    snapshot.general.messagingAcknowledgment = { value: null, source: "default" } as typeof snapshot.general.messagingAcknowledgment;
+    render(<SettingsScreen initialSection="about" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
+    fireEvent.change(searchField(), { target: { value: "input debounce" } });
+    const first = within(screen.getByRole("listbox")).getAllByRole("option")[0]!;
+    expect(first).toHaveTextContent("Input debounce");
+    expect(first).toHaveTextContent("Review the messaging safety notice first");
+  });
+
+  it("leaves focus in a dialog over Settings when the Find chord arrives", () => {
+    const { rerender } = render(
+      <SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    const dialog = document.createElement("div");
+    dialog.setAttribute("aria-modal", "true");
+    const inside = document.createElement("button");
+    dialog.append(inside);
+    document.body.append(dialog);
+    inside.focus();
+    rerender(
+      <SettingsScreen initialSection="about" searchFocusRequest={1} settings={createSettingsState()} onClose={() => undefined} />,
+    );
+    expect(inside).toHaveFocus();
+    dialog.remove();
+  });
+
+  it("still scrolls to a card from its nav row after search revealed that card", async () => {
+    const scrolled: Element[] = [];
+    // The card itself, which is what both the nav and a reveal scroll to.
+    const isActivityCard = (element: Element) =>
+      element.matches("section.settings-panel")
+      && element.querySelector("h2")?.textContent === "Recent Federation Activity";
+    const scrollIntoView = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+    try {
+      render(<SettingsScreen initialSection="federation" settings={createSettingsState()} onClose={() => undefined} />);
+      // The card's own result: its nav row is "Activity", which this query
+      // does not match, so the search reveals the card itself.
+      fireEvent.change(searchField(), { target: { value: "recent federation activity" } });
+      const card = within(screen.getByRole("listbox")).getAllByRole("option")[0]!;
+      expect(card).toHaveTextContent(/^Recent Federation Activity/);
+      fireEvent.click(card);
+      await waitFor(() => expect(scrolled.some(isActivityCard)).toBe(true));
+      // Let the reveal's own follow-up alignment frame run before counting.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      scrolled.length = 0;
+      fireEvent.change(searchField(), { target: { value: "" } });
+      const nav = screen.getByRole("navigation", { name: "Settings sections" });
+      fireEvent.click(within(nav).getByRole("button", { name: "Activity" }));
+      await waitFor(() => expect(scrolled.some(isActivityCard)).toBe(true));
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+});

@@ -98,6 +98,8 @@ type SettingsSectionPaneContextValue = {
   /** Open one section without moving focus or the scroll. */
   expandSection: (sectionId: string) => void;
   focusSection: (slug: string) => boolean;
+  /** `focusSection` for a search result: not recorded as a nav request. */
+  revealSection: (slug: string) => boolean;
   paneId: string;
   registerSection: (section: SettingsSectionRegistration) => () => void;
   registeredSections: SettingsSectionRegistration[];
@@ -279,12 +281,18 @@ export function SettingsSectionStack(props: {
     }
   }, [props.paneId, registeredSections]);
 
-  const focusSection = useCallback((requested: string) => {
+  /**
+   * Bring a section into view: expand it, align it under the pane's top, and
+   * focus its header. `asNavRequest` records it as the nav's last request, so
+   * the same `focusSectionId` is not honored twice. A search reveal does not
+   * record one: the nav row for that card must still scroll to it later.
+   */
+  const showSection = useCallback((requested: string, asNavRequest: boolean) => {
     const target = registeredSections.find(
       (entry) => entry.id === `${props.paneId}-${requested}`,
     );
     if (!target) return false;
-    requestedFocusRef.current = requested;
+    if (asNavRequest) requestedFocusRef.current = requested;
     didRestoreFocusRef.current = true;
     rememberSectionVisit(target.id);
     // Through the helper, not setCollapsedSections: the helper is what keeps
@@ -338,6 +346,14 @@ export function SettingsSectionStack(props: {
     target.element.focus({ preventScroll: true });
     return true;
   }, [props.paneId, registeredSections, rememberSectionVisit, updateCollapsedSections]);
+  const focusSection = useCallback(
+    (requested: string) => showSection(requested, true),
+    [showSection],
+  );
+  const revealSection = useCallback(
+    (requested: string) => showSection(requested, false),
+    [showSection],
+  );
 
   // An explicit nav request wins over the remembered section.
   useEffect(() => {
@@ -359,6 +375,7 @@ export function SettingsSectionStack(props: {
       expandSection,
       focusSection,
       paneId: props.paneId,
+      revealSection,
       registerSection,
       registeredSections,
       rememberSectionVisit,
@@ -373,6 +390,7 @@ export function SettingsSectionStack(props: {
       expandSection,
       focusSection,
       props.paneId,
+      revealSection,
       registerSection,
       registeredSections,
       rememberSectionVisit,
@@ -486,13 +504,16 @@ export function SettingsSection(props: {
     expand: () => expandSection?.(sectionId),
     parent: parentScope,
   }), [expandSection, parentScope, sectionId, slug]);
-  const focusSection = pane?.focusSection;
+  const revealSection = pane?.revealSection;
   useSettingsSectionReveal(
     { slug: slug || undefined, title: props.title, group: false },
     sectionRef,
     () => {
+      // `revealSection`, not `focusSection`: that one records the slug as the
+      // nav's last request, and the nav row for this card would then read as
+      // a repeat and stop scrolling to it.
       expandSettingsRevealScopes(parentScope);
-      if (!focusSection?.(slug)) {
+      if (!revealSection?.(slug)) {
         expandSection?.(sectionId);
         sectionRef.current?.scrollIntoView?.({ block: "start" });
         headerRef.current?.focus({ preventScroll: true });

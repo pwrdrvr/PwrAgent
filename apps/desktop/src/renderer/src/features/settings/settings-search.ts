@@ -86,6 +86,12 @@ export type SettingsSearchCorpusInput = {
   /** The pages an index entry on page `*` repeats on: one per agent. */
   agentPages: readonly SettingsSearchPage[];
   requirements: Partial<Record<SettingsSearchRequirement, SettingsSearchRequirementState>>;
+  /**
+   * What a whole section waits on before any of its settings render
+   * (Messaging's safety acknowledgement). It applies to every setting and card
+   * the index holds for that section, ahead of the setting's own requirement.
+   */
+  sectionRequirements?: Partial<Record<SettingsSection, SettingsSearchRequirementState>>;
 };
 
 /**
@@ -133,8 +139,11 @@ export function buildSettingsSearchItems(input: SettingsSearchCorpusInput): Sett
           ? [pages.find((page) => page.sub === entry.page) ?? { sub: entry.page, label: "" }]
           : [undefined];
       for (const page of entryPages) {
-        const requirement = entry.requires ? input.requirements[entry.requires] : undefined;
-        const unavailable = requirement !== undefined && !requirement.available;
+        const requirement = [
+          input.sectionRequirements?.[section.id],
+          entry.requires ? input.requirements[entry.requires] : undefined,
+        ].find((candidate) => candidate !== undefined && !candidate.available);
+        const unavailable = requirement !== undefined;
         const path = [
           section.label,
           ...(page?.label ? [page.label] : []),
@@ -270,6 +279,8 @@ export function settingsSearchLabelParts(
   const tokens = settingsSearchTokens(query).sort((left, right) => right.length - left.length);
   if (tokens.length === 0) return [{ text: label, match: false }];
   const lower = label.toLowerCase();
+  // A letter whose lowercase is longer (İ) would shift every index after it.
+  if (lower.length !== label.length) return [{ text: label, match: false }];
   const marked = new Array<boolean>(label.length).fill(false);
   for (const token of tokens) {
     for (let from = lower.indexOf(token); from !== -1; from = lower.indexOf(token, from + 1)) {

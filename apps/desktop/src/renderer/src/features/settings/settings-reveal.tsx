@@ -32,9 +32,16 @@ export function scrollUnderPinnedHeader(element: HTMLElement) {
  * re-render of the element's own `className` cannot wipe it early.
  */
 export function flashRevealed(element: HTMLElement) {
+  // One timer per element: a second reveal restarts the outline rather than
+  // having the first one's timer clear it early.
+  window.clearTimeout(revealTimers.get(element));
   element.setAttribute("data-search-revealed", "");
-  window.setTimeout(() => element.removeAttribute("data-search-revealed"), REVEAL_HIGHLIGHT_MS);
+  revealTimers.set(element, window.setTimeout(() => {
+    revealTimers.delete(element);
+    element.removeAttribute("data-search-revealed");
+  }, REVEAL_HIGHLIGHT_MS));
 }
+const revealTimers = new WeakMap<HTMLElement, number>();
 
 /** A search result for the open page to bring into view. */
 export type SettingsRevealRequest = SettingsRevealTarget & { id: number };
@@ -111,10 +118,10 @@ const FOCUSABLE = [
   "input:not([disabled]):not([type='hidden'])",
   "textarea:not([disabled])",
   "button:not([disabled])",
-  "[role='switch']",
-  "[role='combobox']",
-  "[role='radio'][tabindex='0']",
-  "[tabindex='0']",
+  "[role='switch']:not([disabled])",
+  "[role='combobox']:not([disabled])",
+  "[role='radio'][tabindex='0']:not([disabled])",
+  "[tabindex='0']:not([disabled])",
 ].join(", ");
 
 /**

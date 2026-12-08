@@ -46,11 +46,22 @@ describe("the Settings search index", () => {
     { kind: "field", label: "Codex path", section: "models", page: "codex" },
     // Every agent's page, from `if (props.focus)`.
     { kind: "field", label: "Max concurrent turns", section: "models", page: "*" },
+    // One agent's page, from `entry.registryId === "…"`, read through a
+    // local (`hasAntigravitySetup`) or written out.
+    { kind: "field", label: "Google account", section: "models", page: "antigravity" },
+    { kind: "field", label: "Install Kimi Code", section: "models", page: "kimi" },
     // The fall-through section of SettingsSectionBody.
     { kind: "section", label: "New thread defaults", section: "models" },
     { kind: "field", label: "Theme", section: "general", sectionSlug: "appearance", keywords: ["dark mode", "light mode", "appearance"] },
   ])("holds $label in $section", (expected) => {
     expect(SETTINGS_SEARCH_INDEX).toContainEqual(expect.objectContaining(expected));
+  });
+
+  it("files an agent's own setup only on that agent's page", () => {
+    const everyAgent = SETTINGS_SEARCH_INDEX.filter((entry) => entry.page === "*").map((entry) => entry.label);
+    for (const label of ["Google account", "Terms & privacy", "Install Kimi Code", "Current Kimi Code required"]) {
+      expect(everyAgent).not.toContain(label);
+    }
   });
 
   it("leaves out settings that only a dialog or the environment editor shows", () => {

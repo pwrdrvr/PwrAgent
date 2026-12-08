@@ -131,6 +131,15 @@ describe("settingsSearchLabelParts", () => {
   });
 });
 
+describe("settingsSearchLabelParts examples", () => {
+  it("leaves a label whose lowercase changes length unmarked rather than shifted", () => {
+    // "İ".toLowerCase() is two code units, which shifted every later index.
+    expect(settingsSearchLabelParts("İstanbul mirror", "mirror")).toEqual([
+      { text: "İstanbul mirror", match: false },
+    ]);
+  });
+});
+
 describe("buildSettingsSearchItems", () => {
   const sections = [
     { id: "models", label: "AI Providers", category: "Agents" },
@@ -206,5 +215,23 @@ describe("buildSettingsSearchItems", () => {
     expect(linear(false).target).toEqual({ section: "plugins" });
     // Unknown until the connections load: no reason rather than a wrong one.
     expect(linear(undefined).unavailableReason).toBeUndefined();
+  });
+
+  it("says what a whole section waits on before any of its settings, ahead of their own", () => {
+    const gated = buildSettingsSearchItems({
+      index,
+      sections: [...sections],
+      pages: () => [],
+      agentPages: [],
+      requirements: { "linear-connection": { available: false, reason: "Connect Linear first", fix: { section: "plugins" } } },
+      sectionRequirements: {
+        plugins: { available: false, reason: "Review the notice first", fix: { section: "plugins", sub: "gate" } },
+      },
+    });
+    const linear = gated.find((item) => item.label.startsWith("Attach images"))!;
+    expect(linear.unavailableReason).toBe("Review the notice first");
+    expect(linear.target).toEqual({ section: "plugins", sub: "gate" });
+    // The page itself stays reachable: it is where the notice is.
+    expect(gated.find((item) => item.label === "Plugins & MCPs")?.unavailableReason).toBeUndefined();
   });
 });

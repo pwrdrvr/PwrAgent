@@ -825,6 +825,15 @@ export function SettingsScreen(props: {
           label: entry.name,
         })),
         requirements: searchRequirements,
+        sectionRequirements: isMessagingAcknowledged(snapshot)
+          ? {}
+          : {
+              messaging: {
+                available: false,
+                reason: "Review the messaging safety notice first",
+                fix: { section: "messaging" },
+              },
+            },
       })
     : [];
   const { results: searchResults, total: searchTotal } = searchSettings(searchItems, searchQuery);
@@ -903,7 +912,8 @@ export function SettingsScreen(props: {
   // ⌘F (the app's Find chord, routed here by App) and `/` focus the search.
   const focusSearch = useCallback(() => {
     const input = searchInputRef.current;
-    if (!input) return;
+    // A dialog over Settings owns the keyboard, whichever key asked.
+    if (!input || document.querySelector("[aria-modal='true']")) return;
     input.focus();
     input.select();
   }, []);
@@ -923,7 +933,6 @@ export function SettingsScreen(props: {
         || event.ctrlKey
         || event.altKey
         || isEditableTarget(event)
-        // A dialog over Settings owns the keyboard.
         || document.querySelector("[aria-modal='true']")
       ) {
         return;
@@ -1233,27 +1242,27 @@ export function SettingsScreen(props: {
             unsaved.provide(
               <GuidedSetupLaunchProvider launch={setGuidedSetup}>
                 <SettingsRevealProvider claim={claimReveal} request={revealRequest}>
-                <SettingsSectionBody
-                  acpAgents={acpCatalog.entries}
-                  skillProfileDirectories={props.skillProfileDirectories}
-                  skillProfileThreads={props.skillProfileThreads}
-                  appearanceController={props.appearanceController}
-                  cachedBackends={props.cachedBackends}
-                  claudeSignIn={props.claudeSignIn}
-                  desktopApi={props.desktopApi}
-                  onForgeStatusChange={reportForgeStatus}
-                  onOpenRoute={openRoute}
-                  onOpenThread={props.onOpenThread}
-                  onShowNotice={props.onShowNotice}
-                  onThreadArchived={props.onThreadArchived}
-                  onProfileCreateRequestHandled={props.onProfileCreateRequestHandled}
-                  profileCreateRequested={props.profileCreateRequested}
-                  profiles={props.profiles}
-                  section={section}
-                  settings={props.settings}
-                  snapshot={snapshot}
-                  sub={route.sub}
-                />
+                  <SettingsSectionBody
+                    acpAgents={acpCatalog.entries}
+                    skillProfileDirectories={props.skillProfileDirectories}
+                    skillProfileThreads={props.skillProfileThreads}
+                    appearanceController={props.appearanceController}
+                    cachedBackends={props.cachedBackends}
+                    claudeSignIn={props.claudeSignIn}
+                    desktopApi={props.desktopApi}
+                    onForgeStatusChange={reportForgeStatus}
+                    onOpenRoute={openRoute}
+                    onOpenThread={props.onOpenThread}
+                    onShowNotice={props.onShowNotice}
+                    onThreadArchived={props.onThreadArchived}
+                    onProfileCreateRequestHandled={props.onProfileCreateRequestHandled}
+                    profileCreateRequested={props.profileCreateRequested}
+                    profiles={props.profiles}
+                    section={section}
+                    settings={props.settings}
+                    snapshot={snapshot}
+                    sub={route.sub}
+                  />
                 </SettingsRevealProvider>
               </GuidedSetupLaunchProvider>,
             )

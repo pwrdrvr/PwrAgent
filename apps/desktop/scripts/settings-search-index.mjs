@@ -347,11 +347,33 @@ export function buildSettingsSearchIndex() {
     if (isPagePane && param && ts.isIdentifier(param)) focusTexts.add(`${param.text}.focus`);
     const isFocus = (expression) => focusTexts.has(unwrap(expression)?.getText() ?? "");
     const isSectionProp = (expression) => isSectionBody && unwrap(expression)?.getText() === "props.section";
+    // An agent card that renders for one agent only says so with its registry
+    // id (`entry.registryId === "kimi"`): that is the agent's page, not every
+    // agent's.
+    const isRegistryId = (expression) => /(^|\.)registryId$/.test(unwrap(expression)?.getText() ?? "");
+
+    // Local constants a condition may name (`hasAntigravitySetup`), so the
+    // condition is read through to what they hold.
+    const localValues = new Map();
+    const collectValues = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        localValues.set(node.name.text, node.initializer);
+      }
+      ts.forEachChild(node, collectValues);
+    };
+    ts.forEachChild(component.fn.body, collectValues);
+    const analyzing = new Set();
 
     /** What a condition says about the branch it guards, true and false. */
     const analyze = (condition) => {
       const value = unwrap(condition);
       if (!value) return [{}, {}];
+      if (ts.isIdentifier(value) && localValues.has(value.text) && !analyzing.has(value.text)) {
+        analyzing.add(value.text);
+        const result = analyze(localValues.get(value.text));
+        analyzing.delete(value.text);
+        return result;
+      }
       if (ts.isPrefixUnaryExpression(value) && value.operator === ts.SyntaxKind.ExclamationToken) {
         const [whenTrue, whenFalse] = analyze(value.operand);
         return [whenFalse, whenTrue];
@@ -360,11 +382,11 @@ export function buildSettingsSearchIndex() {
       if (ts.isBinaryExpression(value)) {
         const operator = value.operatorToken.kind;
         if (operator === ts.SyntaxKind.EqualsEqualsEqualsToken || operator === ts.SyntaxKind.EqualsEqualsToken) {
-          const [subject, other] = isFocus(value.left) || isSectionProp(value.left)
+          const [subject, other] = isFocus(value.left) || isSectionProp(value.left) || isRegistryId(value.left)
             ? [value.left, value.right]
             : [value.right, value.left];
           const literal = literalOf(other);
-          if (literal !== undefined && isFocus(subject)) return [{ page: literal }, {}];
+          if (literal !== undefined && (isFocus(subject) || isRegistryId(subject))) return [{ page: literal }, {}];
           if (literal !== undefined && isSectionProp(subject)) return [{ route: literal }, {}];
           if (isFocus(subject) && unwrap(other)?.getText() === "undefined") return [{ page: "" }, {}];
           return [{}, {}];
@@ -697,11 +719,16 @@ export function buildSettingsSearchIndex() {
 
   const sorted = [...entries.values()].sort((left, right) =>
     sectionIds.indexOf(left.section) - sectionIds.indexOf(right.section)
-    || (left.page ?? "").localeCompare(right.page ?? "")
-    || (left.sectionSlug ?? "").localeCompare(right.sectionSlug ?? "")
+    || compareCodeUnits(left.page ?? "", right.page ?? "")
+    || compareCodeUnits(left.sectionSlug ?? "", right.sectionSlug ?? "")
     || (left.kind === right.kind ? 0 : left.kind === "section" ? -1 : 1)
-    || left.label.localeCompare(right.label));
+    || compareCodeUnits(left.label, right.label));
   return { entries: sorted, problems };
+}
+
+/** Code-unit order, so the index reads the same in every locale. */
+function compareCodeUnits(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function tidy(text) {
