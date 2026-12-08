@@ -1,0 +1,91 @@
+name: macOS archive timeout experiment
+on:
+  push:
+    branches: [experiment/macos-archive-timeout]
+permissions:
+  contents: read
+jobs:
+  test:
+    name: macOS unit tests (lane ${{ matrix.lane }} of 4)
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [4]
+    steps:
+      # Nothing on a CI runner searches the index, but a fresh VM runs 14-19
+      # Spotlight workers at about 20% CPU for the whole lane, on 3 cores.
+      # Turning indexing off halved the median load during the unit run
+      # (16-20 to 7) in run 41734854288; peak load and lane time did not
+      # change. Nothing in the suite uses Spotlight, so a failure here must
+      # not stop the tests.
+      - name: Turn off Spotlight indexing
+        continue-on-error: true
+        timeout-minutes: 2
+        run: sudo mdutil -a -i off
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+
+      # electron-builder compiles build/icon.icon with actool 26. The macos-26
+      # host supplies the matching AssetCatalogAgent runtime; this action
+      # verifies the selected Xcode still has actool 26+. Only the test steps
+      # set DEVELOPER_DIR, so native setup keeps the image toolchain and SDK.
+      - name: Select an Xcode with actool 26
+        id: xcode
+        uses: ./.github/actions/select-xcode-for-actool
+
+      - name: Record runner and Git versions
+        run: |
+          mkdir -p "$RUNNER_TEMP/archive-evidence"
+          node -e 'const os = require("node:os"); const info = { model: os.cpus()[0]?.model, cores: os.availableParallelism(), release: os.release(), node: process.version }; console.log(info); require("node:fs").writeFileSync(process.argv[1], JSON.stringify(info));' "$RUNNER_TEMP/archive-evidence/runner.json"
+          git --version | tee "$RUNNER_TEMP/archive-evidence/git-version.txt"
+
+      - name: Test (unit)
+        id: unit-tests
+        continue-on-error: true
+        env:
+          # Require the icon compile check wherever Vitest assigns its suite.
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+          PWRAGENT_REQUIRE_ACTOOL: "1"
+          PWRAGENT_ARCHIVE_DIAGNOSTICS: ${{ runner.temp }}/archive-evidence/first
+          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+        run: pnpm exec vitest run --config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4 --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json
+
+      - name: Verify the unit slice completed
+        id: unit-completion
+        if: steps.unit-tests.outcome == 'success'
+        run: node scripts/ci/run-retry-failures.mjs unit-verify
+
+      - name: Retry failed unit tests
+        id: unit-retry
+        if: steps.unit-tests.outcome == 'failure'
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+          PWRAGENT_REQUIRE_ACTOOL: "1"
+          PWRAGENT_ARCHIVE_DIAGNOSTICS: ${{ runner.temp }}/archive-evidence/retry
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+
+      - name: Upload unit timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-unit-timings-lane-${{ matrix.lane }}
+          path: |
+            .local/ci/macos-unit-results.json
+            .local/ci/retry/
+            ${{ runner.temp }}/archive-evidence/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
