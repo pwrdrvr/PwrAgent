@@ -3748,6 +3748,7 @@ function isAcceptedAcpImageUri(uri: string): boolean {
     case "federated":
       return parsed.ownerImage !== undefined;
     case "malformed-protocol":
+    case "file":
     case "blob":
     case "other":
       return false;

@@ -152,6 +152,7 @@ function transcriptLocalImagePath(url: string): string | undefined {
       }
     case "federated":
     case "malformed-protocol":
+    case "file":
     case "inline-data":
     case "remote-http":
     case "blob":

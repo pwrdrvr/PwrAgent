@@ -250,6 +250,27 @@ describe("AgentEvent Federation boundary contracts", () => {
       expect((picked as Record<string, unknown>)[key]).toBeUndefined();
     }
   });
+
+  it("drops whitespace, C0, tab/CR/LF, and case-obfuscated protocol and file URLs in sanitizeFederatedRendererImageParts", () => {
+    const localOwnerUrl = toTranscriptImageProtocolUrl("file:///tmp/secret.png");
+    const otherPeerUrl =
+      `pwragent-image://federation/other-peer/${encodeURIComponent(localOwnerUrl)}`;
+    const obfuscated = [
+      ` ${localOwnerUrl}`,
+      `\u0000${localOwnerUrl}`,
+      ` ${otherPeerUrl}`,
+      `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`,
+      `pwr\r\nagent-image://federation/other-peer/${encodeURIComponent(localOwnerUrl)}`,
+      `${localOwnerUrl} `,
+      `pwragent-image://federation/${OWNER_ID}/${encodeURIComponent(` ${localOwnerUrl}`)}`,
+      "file:///etc/passwd",
+      " file:///etc/passwd",
+      "FILE:///etc/passwd",
+      "fi\tle:///etc/passwd",
+    ].map((url) => ({ type: "image" as const, url }));
+
+    expect(sanitizeFederatedRendererImageParts(obfuscated, OWNER_ID)).toEqual([]);
+  });
 });
 
 const THREAD_READ_REQUEST_SCHEMA_ARBITRARY: SchemaArbitrary<FederationThreadReadRequest> = {

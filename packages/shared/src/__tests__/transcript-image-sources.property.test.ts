@@ -105,6 +105,7 @@ function _classifyImageUrlKind(parsed: ParsedTranscriptImageUrl): string {
     case "local-file":
     case "federated":
     case "malformed-protocol":
+    case "file":
     case "inline-data":
     case "remote-http":
     case "blob":
@@ -124,6 +125,7 @@ function _missingVariantFails(parsed: ParsedWithHypotheticalVariant): string {
     case "local-file":
     case "federated":
     case "malformed-protocol":
+    case "file":
     case "inline-data":
     case "remote-http":
     case "blob":
@@ -188,6 +190,12 @@ it("classifies malformed, credentialed, or double-wrapped pwragent-image:// URLs
     `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/owner_only`,
     `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/owner_one/a/extra`,
     `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://user@federation/owner_one/${encodeURIComponent(localUrl)}`,
+    ` ${localUrl}`,
+    `\u0000${validFederated}`,
+    `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/shot.png")}`,
+    `PWR\r\nAGENT-IMAGE://federation/other-peer/${encodeURIComponent(localUrl)}`,
+    `${localUrl} `,
+    `${localUrl}\n`,
   ]) {
     expect(parseTranscriptImageUrl(malformed), malformed).toEqual({
       kind: "malformed-protocol",
@@ -196,12 +204,74 @@ it("classifies malformed, credentialed, or double-wrapped pwragent-image:// URLs
     expect(unwrapTranscriptImageProtocolSourceUrl(malformed), malformed).toBeUndefined();
   }
 
-  // Double-wrapped federation URLs never populate ownerImage.
-  const doubleWrapped =
-    `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/owner_two/${encodeURIComponent(validFederated)}`;
-  const parsedDouble = parseTranscriptImageUrl(doubleWrapped);
-  expect(parsedDouble.kind).toBe("federated");
-  if (parsedDouble.kind === "federated") {
-    expect(parsedDouble.ownerImage).toBeUndefined();
+  // Double-wrapped federation URLs and whitespace-obfuscated inner URLs never populate ownerImage.
+  for (const wrapped of [
+    `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/owner_two/${encodeURIComponent(validFederated)}`,
+    `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/owner_one/${encodeURIComponent(` ${localUrl}`)}`,
+    `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/owner_one/${encodeURIComponent(`pwr\tagent-image://file/shot.png`)}`,
+  ]) {
+    const parsedWrapped = parseTranscriptImageUrl(wrapped);
+    expect(parsedWrapped.kind, wrapped).toBe("federated");
+    if (parsedWrapped.kind === "federated") {
+      expect(parsedWrapped.ownerImage, wrapped).toBeUndefined();
+    }
   }
+});
+
+it("matches WHATWG URL scheme classification under leading C0/space, trailing space, and embedded tab/CR/LF obfuscation", () => {
+  const arbObfuscatedPrefix = fc.constantFrom("", " ", "\u0000", " \t\u0001");
+  const arbObfuscatedSuffix = fc.constantFrom("", " ", "\n", "\r\t");
+  const arbCandidate = fc.oneof(
+    fc.tuple(
+      arbObfuscatedPrefix,
+      fc.constantFrom(
+        "pwragent-image://file/shot.png",
+        "PWRAGENT-IMAGE://file/shot.png",
+        "pwr\tagent-image://file/shot.png",
+        "pwr\r\nagent-image://federation/other/pwragent-image%3A%2F%2Ffile%2Fshot.png",
+        "file:///etc/passwd",
+        "FILE:///etc/passwd",
+        "fi\tle:///etc/passwd",
+        "data:image/svg+xml,<svg/>",
+        "DA\tTA:image/svg+xml,<svg/>",
+        "blob:https://example.test/123",
+        "https://example.test/img.png",
+      ),
+      arbObfuscatedSuffix,
+    ).map(([prefix, body, suffix]) => `${prefix}${body}${suffix}`),
+    imageUrls,
+  );
+
+  fc.assert(
+    fc.property(arbCandidate, (candidate) => {
+      let whatwgProtocol: string | undefined;
+      try {
+        whatwgProtocol = new URL(candidate).protocol;
+      } catch {
+        whatwgProtocol = undefined;
+      }
+      const parsed = parseTranscriptImageUrl(candidate);
+      if (whatwgProtocol === `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`) {
+        expect(["local-file", "federated", "malformed-protocol"]).toContain(parsed.kind);
+        const hasControlObfuscation =
+          candidate.length > 0
+          && (
+            candidate.charCodeAt(0) <= 0x20
+            || candidate.charCodeAt(candidate.length - 1) <= 0x20
+            || /[\t\r\n]/.test(candidate)
+          );
+        if (hasControlObfuscation) {
+          expect(parsed.kind).toBe("malformed-protocol");
+        }
+      } else if (whatwgProtocol === "file:") {
+        expect(parsed.kind).toBe("file");
+      } else if (whatwgProtocol === "data:") {
+        expect(parsed.kind).toBe("inline-data");
+      } else if (whatwgProtocol === "blob:") {
+        expect(parsed.kind).toBe("blob");
+      } else if (whatwgProtocol === "http:" || whatwgProtocol === "https:") {
+        expect(parsed.kind).toBe("remote-http");
+      }
+    }),
+  );
 });

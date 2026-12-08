@@ -541,15 +541,12 @@ export function sanitizeFederatedRendererImageParts(
         }
         break;
       case "malformed-protocol":
+      case "file":
         continue;
       case "inline-data":
       case "remote-http":
       case "blob":
-        break;
       case "other":
-        if (isFileImageUrl(url)) {
-          continue;
-        }
         break;
       default:
         assertNever(parsed, "sanitizeFederatedRendererImageParts");
@@ -959,8 +956,9 @@ async function transcriptImageUrlForMessaging(
     case "federated":
     case "malformed-protocol":
     case "blob":
-      return undefined;
     case "other":
+      return undefined;
+    case "file":
       sourcePath = isFileImageUrl(url) ? localImageLinkPath(url) : undefined;
       break;
     default:
@@ -1992,8 +1990,10 @@ function isMaterializableImageUrl(url: string): boolean {
       return false;
     case "remote-http":
       return isLegacyPwrSnapMediaUrl(url);
+    case "file":
+      return isFileImageUrl(url);
     case "other":
-      return isFileImageUrl(url) || isPwrSnapResourceUri(url);
+      return isPwrSnapResourceUri(url);
     default:
       return assertNever(parsed, "isMaterializableImageUrl");
   }
@@ -2122,6 +2122,7 @@ export async function readTranscriptImageForRenderer(
       };
     }
     case "malformed-protocol":
+    case "file":
     case "inline-data":
     case "remote-http":
     case "blob":

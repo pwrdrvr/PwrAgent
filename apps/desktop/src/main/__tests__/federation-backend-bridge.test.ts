@@ -996,6 +996,52 @@ describe("federation backend bridge", () => {
     await expect(fresh).resolves.toMatchObject({ fetchedAt: 2 });
   });
 
+  it("does not coalesce concurrent transcript reads differing in countsAsActivity, includeAccounting, or readReason", async () => {
+    const pending: Array<(response: AppServerReadThreadResponse) => void> = [];
+    const request = vi.fn(
+      () => new Promise<AppServerReadThreadResponse>((resolve) => { pending.push(resolve); }),
+    );
+    const client = new FederationRemoteBackendClient({ request } as unknown as FederationRpcEndpoint);
+    const base = {
+      backend: "codex" as const,
+      threadId: "card",
+      limit: 10,
+      countsAsActivity: false,
+      includeAccounting: false,
+      readReason: "star-map-card" as const,
+    };
+    const response: AppServerReadThreadResponse = {
+      backend: "codex",
+      threadId: "card",
+      fetchedAt: 1,
+      replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+    };
+
+    const background = client.readThread(base);
+    const interactive = client.readThread({ ...base, countsAsActivity: true });
+    const withAccounting = client.readThread({ ...base, includeAccounting: true });
+    const threadView = client.readThread({ ...base, readReason: "thread-view" });
+    // Viewer routing (`federationTarget`) is stripped from dedup keys and still coalesces.
+    const sameWithTarget = client.readThread({
+      ...base,
+      federationTarget: { scope: "remote", instanceId: "peer-1" },
+    });
+
+    expect(request).toHaveBeenCalledTimes(4);
+    for (const [index, resolve] of pending.entries()) {
+      resolve({ ...response, fetchedAt: index + 1 });
+    }
+    const results = await Promise.all([
+      background,
+      interactive,
+      withAccounting,
+      threadView,
+      sameWithTarget,
+    ]);
+    expect(results[0]).toEqual(results[4]);
+    expect(results.slice(0, 4).map((item) => item.fetchedAt)).toEqual([1, 2, 3, 4]);
+  });
+
   it("prepares start, steer, handoff, and Star Map attachments before remote RPC", async () => {
     const request = vi.fn(async ({ method }: { method: string }) => {
       if (method === FEDERATION_BACKEND_METHODS.startTurn) {

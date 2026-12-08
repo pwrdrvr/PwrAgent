@@ -117,6 +117,7 @@ const federationMock = vi.hoisted(() => {
         _options?: { signal?: AbortSignal },
       ): Promise<{ data: Uint8Array }> => ({ data: new Uint8Array([37, 80, 68, 70, 45]) }),
     ),
+    readThread: vi.fn(),
     readThreadFamilyPricing: vi.fn(),
     archiveThread: vi.fn(async (request: ArchiveThreadRequest) => ({
       backend: request.backend,
@@ -8821,6 +8822,90 @@ describe("app server ipc", () => {
       viewOnly: true,
     });
     expect(getThreadTranscriptImageRoots).not.toHaveBeenCalled();
+  });
+
+  it("forwards includeAccounting, readReason, and countsAsActivity through both local and remote readThread paths", async () => {
+    const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
+    const emptyReplay = {
+      entries: [],
+      messages: [],
+      pagination: {
+        supportsPagination: false,
+        hasPreviousPage: false,
+      },
+    };
+    readThread.mockResolvedValueOnce({
+      backend: "codex",
+      fetchedAt: 1234,
+      threadId: "thread-local-policy",
+      replay: emptyReplay,
+      threadStatus: "idle",
+    } as never);
+    federationMock.remoteBackend.readThread.mockReset().mockResolvedValueOnce({
+      backend: "codex",
+      fetchedAt: 1235,
+      threadId: "thread-remote-policy",
+      replay: emptyReplay,
+      threadStatus: "idle",
+    });
+
+    registerAppServerIpcHandlers();
+
+    await handlers.get(APP_SERVER_READ_THREAD_CHANNEL)?.(
+      {},
+      {
+        backend: "codex",
+        threadId: "thread-local-policy",
+        countsAsActivity: false,
+        readReason: "star-map-card",
+        includeAccounting: false,
+        viewOnly: true,
+        knownRevision: "rev-local",
+        federationTarget: { scope: "local" },
+      },
+    );
+
+    expect(readThread).toHaveBeenCalledWith({
+      backend: "codex",
+      threadId: "thread-local-policy",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+      viewOnly: true,
+    });
+    const localCall = readThread.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(localCall.federationTarget).toBeUndefined();
+    expect(localCall.knownRevision).toBeUndefined();
+
+    const remoteTarget = { scope: "remote" as const, instanceId: "peer-1" };
+    await handlers.get(APP_SERVER_READ_THREAD_CHANNEL)?.(
+      {},
+      {
+        backend: "codex",
+        threadId: "thread-remote-policy",
+        countsAsActivity: false,
+        readReason: "star-map-card",
+        includeAccounting: false,
+        viewOnly: true,
+        knownRevision: "rev-remote",
+        knownPrefixes: [{ count: 1, lastEntryId: "entry-1", hash: "abc" }],
+        federationTarget: remoteTarget,
+      },
+    );
+
+    expect(federationMock.runtime.remoteBackend).toHaveBeenCalledWith(remoteTarget);
+    expect(federationMock.remoteBackend.readThread).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex",
+      threadId: "thread-remote-policy",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+      viewOnly: true,
+      knownRevision: "rev-remote",
+      knownPrefixes: [{ count: 1, lastEntryId: "entry-1", hash: "abc" }],
+    });
+    const remoteCall = federationMock.remoteBackend.readThread.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(remoteCall.federationTarget).toBeUndefined();
   });
 
   it("revalidates a local display page against the viewer's known revision", async () => {

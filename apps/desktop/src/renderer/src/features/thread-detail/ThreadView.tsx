@@ -1,5 +1,8 @@
 import { threadDirectoryPaths } from "@pwragent/shared/path-display";
-import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
+import {
+  assertNever,
+  parseTranscriptImageUrl,
+} from "@pwragent/shared/transcript-image-sources";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ActiveDictationProvider } from "../../../../shared/audio-transcription";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
@@ -5223,24 +5226,11 @@ function useThreadImageGallery({
     props.pendingAssistantMessage, props.transcriptEntries,
   ]);
 
-  const expandedImageParsedUrl = expandedImage
-    ? parseTranscriptImageUrl(expandedImage.url)
-    : undefined;
-  const imageLightbox = expandedImage && expandedGallery && expandedImageParsedUrl ? (
+  const imageLightbox = expandedImage && expandedGallery ? (
     <ImageLightbox
       src={expandedImage.url}
       alt={expandedImage.alt ?? "Expanded image"}
-      interactiveSvg={
-        expandedImageParsedUrl.kind !== "federated"
-        && expandedImageParsedUrl.kind !== "malformed-protocol"
-        && (
-          /\.svg(?:$|[?#])/i.test(expandedImage.sourceUrl ?? expandedImage.url)
-          || (
-            expandedImageParsedUrl.kind === "inline-data"
-            && expandedImageParsedUrl.mimeType === "image/svg+xml"
-          )
-        )
-      }
+      interactiveSvg={isInteractiveSvgLightboxImage(expandedImage)}
       position={expandedGallery.index + 1}
       total={expandedGallery.images.length}
       onClose={() => {
@@ -5629,4 +5619,26 @@ function useThreadEnvironmentSetup({
     setSetupFailureContinuing,
     setSetupFailureContinueError,
   };
+}
+
+function isInteractiveSvgLightboxImage(
+  image: { url: string; sourceUrl?: string },
+): boolean {
+  const parsed = parseTranscriptImageUrl(image.url);
+  switch (parsed.kind) {
+    case "federated":
+    case "malformed-protocol":
+    case "file":
+      return false;
+    case "inline-data":
+      return parsed.mimeType === "image/svg+xml"
+        || /\.svg(?:$|[?#])/i.test(image.sourceUrl ?? image.url);
+    case "local-file":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return /\.svg(?:$|[?#])/i.test(image.sourceUrl ?? image.url);
+    default:
+      return assertNever(parsed, "isInteractiveSvgLightboxImage");
+  }
 }

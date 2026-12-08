@@ -11,6 +11,7 @@ export function isTranscriptImageProtocolUrl(src: string): boolean {
     case "federated":
     case "malformed-protocol":
       return true;
+    case "file":
     case "inline-data":
     case "remote-http":
     case "blob":
@@ -30,6 +31,7 @@ export function supportsRendererTranscriptImageRead(src: string): boolean {
     case "federated":
       return parsed.ownerImage !== undefined;
     case "malformed-protocol":
+    case "file":
     case "inline-data":
     case "remote-http":
     case "blob":
