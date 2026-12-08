@@ -848,4 +848,185 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     });
     expect(deadHello.kind).toBe("unreachable");
   });
+
+  it("claimed session revokes enrollmentId on cancel or restart and expires cleanly after TTL", async () => {
+    let clock = 1_700_000_000_000;
+    const events: string[] = [];
+    const sessions = new FederationPairingSessions({
+      now: () => clock,
+      kdf: FAST_TEST_KDF,
+      onEvent: (event) => events.push(event.kind),
+    });
+
+    const claimCurrent = async (code: string) => {
+      const clientPair = generateKeyPairSync("x25519");
+      const clientPub = rawPublicKey(clientPair.publicKey);
+      const startRes = sessions.handleStart({
+        body: { v: 1, clientEphemeral: clientPub.toString("base64url") },
+        remoteAddress: "100.64.0.2",
+      });
+      expect(startRes.status).toBe(200);
+      const startBody = startRes.body as {
+        sessionId: string;
+        hostEphemeral: string;
+        salt: string;
+        kdf: { N: number; r: number; p: number };
+      };
+      const hostPub = Buffer.from(startBody.hostEphemeral, "base64url");
+      const salt = Buffer.from(startBody.salt, "base64url");
+      const sharedSecret = diffieHellman({
+        privateKey: clientPair.privateKey,
+        publicKey: importNoisePublicKey(hostPub),
+      });
+      const { macKey } = await derivePairingKeys({
+        sharedSecret,
+        normalizedCode: code,
+        salt,
+        sessionId: startBody.sessionId,
+        kdf: startBody.kdf,
+      });
+      const transcript = buildPairingTranscript({
+        version: 1,
+        clientEphemeral: clientPub,
+        hostEphemeral: hostPub,
+        salt,
+        sessionId: startBody.sessionId,
+      });
+      const claimRes = await sessions.handleClaim({
+        body: {
+          v: 1,
+          sessionId: startBody.sessionId,
+          mac: computePairingMac(macKey, "claim", transcript).toString("base64url"),
+        },
+        remoteAddress: "100.64.0.2",
+      });
+      expect(claimRes.status).toBe(200);
+    };
+
+    // 1. Cancel while claimed returns enrollmentId for revocation.
+    const s1 = sessions.start({
+      invite: makeSampleInvite({ expiresAt: clock + 300_000 }),
+      permissionRole: "contained",
+      enrollmentId: "enroll-claimed-1",
+    });
+    await claimCurrent(s1.session.code);
+    expect(sessions.getSnapshot().session?.state).toBe("claimed");
+    const cancelled = sessions.cancel();
+    expect(cancelled).toEqual({
+      cancelled: true,
+      cancelledEnrollmentId: "enroll-claimed-1",
+    });
+
+    // 2. Restart while claimed returns replacedEnrollmentId for revocation.
+    const s2 = sessions.start({
+      invite: makeSampleInvite({ expiresAt: clock + 300_000 }),
+      permissionRole: "contained",
+      enrollmentId: "enroll-claimed-2",
+    });
+    await claimCurrent(s2.session.code);
+    const s3 = sessions.start({
+      invite: makeSampleInvite({ expiresAt: clock + 300_000 }),
+      permissionRole: "full",
+      enrollmentId: "enroll-claimed-3",
+    });
+    expect(s3.replacedEnrollmentId).toBe("enroll-claimed-2");
+
+    // 3. Claimed session expires cleanly when TTL elapses without WebSocket enrollment.
+    await claimCurrent(s3.session.code);
+    expect(sessions.getSnapshot().session?.state).toBe("claimed");
+    clock += 300_001;
+    expect(sessions.getSnapshot().session?.state).toBe("expired");
+    expect(events).toContain("expired");
+    expect(
+      sessions.notifyEnrollmentCompleted({
+        inviteToken: "any",
+        peerId: "pwr_99999999-9999-4999-8999-999999999999" as FederationInstanceId,
+        label: "Late Peer",
+        permissionRole: "full",
+      }),
+    ).toBe(false);
+    sessions.dispose();
+  });
+
+  it("rejects boundary scrypt KDF params (128*N*r == 96 MiB but OpenSSL allocation > 96 MiB) and classifies HTTP 429 as rate-limited", async () => {
+    const hostPair = generateKeyPairSync("x25519");
+    const hostPub = rawPublicKey(hostPair.publicKey).toString("base64url");
+    const salt = randomBytes(16).toString("base64url");
+
+    // Boundary KDF params that previously passed `128 * N * r <= 96 MiB`
+    // (`N=65536, r=12, p=1`) yet exceeded OpenSSL's `128 * r * (N + p + 2)`.
+    const boundaryFetch = async () =>
+      new Response(
+        JSON.stringify({
+          v: 1,
+          sessionId: "hs-boundary",
+          hostEphemeral: hostPub,
+          salt,
+          kdf: { N: 65536, r: 12, p: 1 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const boundaryResult = await runFederationPairingHandshake({
+      baseUrl: "http://127.0.0.1:47830/pwragent-pair",
+      code: "K7M9-P4X2",
+      fetchImpl: boundaryFetch,
+    });
+    expect(boundaryResult).toEqual({ ok: false, errorCode: "wrong-server" });
+
+    // HTTP 429 from /start maps to rate-limited, never wrong-server.
+    const rateLimitedFetch = async () =>
+      new Response(JSON.stringify({ error: "rate-limited" }), {
+        status: 429,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const rateLimitedResult = await runFederationPairingHandshake({
+      baseUrl: "http://127.0.0.1:47830/pwragent-pair",
+      code: "K7M9-P4X2",
+      fetchImpl: rateLimitedFetch,
+    });
+    expect(rateLimitedResult).toEqual({ ok: false, errorCode: "rate-limited" });
+  });
+
+  it("returns HTTP 413 body-too-large cleanly instead of dropping the socket on oversized pairing POST", async () => {
+    const gatewayStore = createMemoryFederationStore();
+    const gatewayIdentity = generateFederationIdentityKeyPair();
+    const gatewayNoise = generateNoiseStaticKeyPair();
+    const gatewayInstanceId =
+      "pwr_33333333-3333-4333-8333-333333333333" as FederationInstanceId;
+    const pairingSessions = new FederationPairingSessions({ kdf: FAST_TEST_KDF });
+    closers.push(async () => pairingSessions.dispose());
+
+    const server = new FederationGatewayWebSocketServer({
+      store: gatewayStore,
+      gatewayInstanceId,
+      gatewayPrivateKeyPem: gatewayIdentity.privateKeyPem,
+      gatewayPublicKeyPem: gatewayIdentity.publicKeyPem,
+      noiseStatic: gatewayNoise,
+      host: "127.0.0.1",
+      port: 0,
+      pairingSessions,
+    });
+    const started = await server.start();
+    closers.push(() => server.stop());
+    const port = started.port;
+
+    pairingSessions.start({
+      invite: makeSampleInvite({ expiresAt: Date.now() + 300_000 }),
+      permissionRole: "contained",
+    });
+
+    const oversizedBody = JSON.stringify({
+      v: 1,
+      clientEphemeral: "A".repeat(4096),
+    });
+    const res = await fetch(`http://127.0.0.1:${port}/pwragent-pair/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedBody,
+    });
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: "body-too-large" });
+  });
 });

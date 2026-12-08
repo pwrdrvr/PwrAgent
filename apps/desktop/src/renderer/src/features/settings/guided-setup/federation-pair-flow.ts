@@ -520,6 +520,16 @@ export function mapJoinClaimError(params: {
         clearCode: true,
         openFallback: false,
       };
+    case "rate-limited":
+      return {
+        field: "footer",
+        tone: "warn",
+        message: `Too many pairing attempts right now on ${name}. Wait a moment and try again.`,
+        focusTarget: "connect",
+        keepAndSelectCode: false,
+        clearCode: false,
+        openFallback: false,
+      };
     case "bad-format":
       return {
         field: "code",
@@ -542,6 +552,19 @@ export function mapJoinClaimError(params: {
         openFallback: false,
       };
   }
+}
+
+/**
+ * Coarse remaining-time label matching the Settings panel's minute / 30 s
+ * refresh cadence so the chip never shows frozen MM:SS seconds.
+ */
+export function formatCoarsePairingRemaining(remainingMs: number): string {
+  const clamped = Math.max(0, remainingMs);
+  if (clamped === 0) return "Expired";
+  if (clamped <= 30_000) return "< 30 s left";
+  if (clamped <= 60_000) return "< 1 min left";
+  const mins = Math.ceil(clamped / 60_000);
+  return `~${mins} min left`;
 }
 
 export function formatClientEndpointRouteLabel(

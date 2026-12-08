@@ -218,6 +218,8 @@ export class FederationPairingService {
     response: CheckFederationRoutesResponse;
   };
   private probeGeneration = 0;
+  private sessionGeneration = 0;
+  private inFlightStarts = 0;
 
   constructor(options: FederationPairingServiceOptions) {
     this.options = options;
@@ -247,16 +249,39 @@ export class FederationPairingService {
   }> {
     const permissionRole: FederationPeerRole =
       params?.permissionRole === "full" ? "full" : "contained";
-    const minted = await this.options.generateInvite({
-      permissionRole,
-      ttlMs: FEDERATION_PAIRING_TTL_MS,
-    });
-    const decoded = decodeFederationInvite(minted.invite);
-    const started = this.sessions.start({
-      invite: decoded,
-      permissionRole,
-      enrollmentId: minted.enrollmentId,
-    });
+    const generation = ++this.sessionGeneration;
+    this.inFlightStarts += 1;
+    let minted: Awaited<ReturnType<FederationPairingServiceOptions["generateInvite"]>>;
+    try {
+      minted = await this.options.generateInvite({
+        permissionRole,
+        ttlMs: FEDERATION_PAIRING_TTL_MS,
+      });
+    } finally {
+      this.inFlightStarts = Math.max(0, this.inFlightStarts - 1);
+    }
+
+    if (this.sessionGeneration !== generation) {
+      if (minted.enrollmentId) {
+        void this.options.revokeEnrollment(minted.enrollmentId).catch(() => undefined);
+      }
+      throw new Error("Pairing was cancelled before the code opened.");
+    }
+
+    let started: ReturnType<FederationPairingSessions["start"]>;
+    try {
+      const decoded = decodeFederationInvite(minted.invite);
+      started = this.sessions.start({
+        invite: decoded,
+        permissionRole,
+        enrollmentId: minted.enrollmentId,
+      });
+    } catch (error) {
+      if (minted.enrollmentId) {
+        void this.options.revokeEnrollment(minted.enrollmentId).catch(() => undefined);
+      }
+      throw error;
+    }
     if (started.replacedEnrollmentId) {
       void this.options.revokeEnrollment(started.replacedEnrollmentId).catch(() => undefined);
     }
@@ -276,17 +301,41 @@ export class FederationPairingService {
     if (!current || current.state !== "open") {
       throw new Error("No open pairing session to update.");
     }
+    const expectedGeneration = this.sessionGeneration;
+    const expectedSessionId = current.id;
     const remainingMs = Math.max(60_000, current.expiresAt - this.now());
     const minted = await this.options.generateInvite({
       permissionRole: params.permissionRole,
       ttlMs: remainingMs,
     });
-    const decoded = decodeFederationInvite(minted.invite);
-    const updated = this.sessions.updateRole({
-      invite: decoded,
-      permissionRole: params.permissionRole,
-      enrollmentId: minted.enrollmentId,
-    });
+
+    const latest = this.sessions.getSnapshot().session;
+    if (
+      this.sessionGeneration !== expectedGeneration
+      || !latest
+      || latest.id !== expectedSessionId
+      || latest.state !== "open"
+    ) {
+      if (minted.enrollmentId) {
+        void this.options.revokeEnrollment(minted.enrollmentId).catch(() => undefined);
+      }
+      throw new Error("No open pairing session to update.");
+    }
+
+    let updated: ReturnType<FederationPairingSessions["updateRole"]>;
+    try {
+      const decoded = decodeFederationInvite(minted.invite);
+      updated = this.sessions.updateRole({
+        invite: decoded,
+        permissionRole: params.permissionRole,
+        enrollmentId: minted.enrollmentId,
+      });
+    } catch (error) {
+      if (minted.enrollmentId) {
+        void this.options.revokeEnrollment(minted.enrollmentId).catch(() => undefined);
+      }
+      throw error;
+    }
     if (updated.replacedEnrollmentId) {
       void this.options.revokeEnrollment(updated.replacedEnrollmentId).catch(() => undefined);
     }
@@ -297,11 +346,13 @@ export class FederationPairingService {
   }
 
   async cancelPairing(): Promise<{ cancelled: boolean }> {
+    const hadInFlightStart = this.inFlightStarts > 0;
+    this.sessionGeneration += 1;
     const result = this.sessions.cancel();
     if (result.cancelledEnrollmentId) {
       void this.options.revokeEnrollment(result.cancelledEnrollmentId).catch(() => undefined);
     }
-    return { cancelled: result.cancelled };
+    return { cancelled: result.cancelled || hadInFlightStart };
   }
 
   readPairing(): {
@@ -713,7 +764,8 @@ export class FederationPairingService {
     const isLoopback = LOOPBACK_HOSTS.has(listenHostLower);
 
     const targets: Array<{ kind: FederationRouteProbeKind; url: string }> = [];
-    if (isWildcard || (!isLoopback && listenHostLower.length > 0)) {
+    const lanIp = firstLanIpv4FromPreview(preview, ts?.tailnetIPv4);
+    if (isWildcard) {
       if (ts?.connected && ts.dnsName) {
         targets.push({
           kind: "direct-dns",
@@ -726,11 +778,54 @@ export class FederationPairingService {
           url: `http://${ts.tailnetIPv4}:${listenPort}/`,
         });
       }
-      const lanIp = firstLanIpv4FromPreview(preview, ts?.tailnetIPv4);
       if (lanIp) {
         targets.push({
           kind: "direct-lan",
           url: `http://${lanIp}:${listenPort}/`,
+        });
+      }
+    } else if (!isLoopback && listenHostLower.length > 0) {
+      const normalizedBindHost =
+        listenHostLower.startsWith("[") && listenHostLower.endsWith("]")
+          ? listenHostLower.slice(1, -1)
+          : listenHostLower;
+      if (
+        ts?.tailnetIPv4
+        && (ts.connected || ts.addressSource === "interface")
+        && normalizedBindHost === ts.tailnetIPv4.toLowerCase()
+      ) {
+        if (ts.connected && ts.dnsName) {
+          targets.push({
+            kind: "direct-dns",
+            url: `http://${ts.dnsName}:${listenPort}/`,
+          });
+        }
+        targets.push({
+          kind: "direct-ipv4",
+          url: `http://${ts.tailnetIPv4}:${listenPort}/`,
+        });
+      } else if (
+        ts?.connected
+        && ts.dnsName
+        && normalizedBindHost === ts.dnsName.toLowerCase()
+      ) {
+        targets.push({
+          kind: "direct-dns",
+          url: `http://${ts.dnsName}:${listenPort}/`,
+        });
+      } else if (lanIp && normalizedBindHost === lanIp.toLowerCase()) {
+        targets.push({
+          kind: "direct-lan",
+          url: `http://${lanIp}:${listenPort}/`,
+        });
+      } else {
+        const formattedHost =
+          normalizedBindHost.includes(":")
+            ? `[${normalizedBindHost}]`
+            : normalizedBindHost;
+        targets.push({
+          kind: "direct-lan",
+          url: `http://${formattedHost}:${listenPort}/`,
         });
       }
     }

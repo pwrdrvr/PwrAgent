@@ -680,7 +680,6 @@ export function JoinInputStep(props: {
           autoCapitalize="characters"
           spellCheck={false}
           inputMode="text"
-          maxLength={12}
           placeholder="XXXX-XXXX"
           value={props.codeValue}
           aria-invalid={props.error?.field === "code" || undefined}
@@ -804,7 +803,9 @@ export function JoinConnectedStep(props: {
 }) {
   const routeLabel = formatClientEndpointRouteLabel(props.endpoint);
   const facts = [routeLabel, props.endpoint].filter(Boolean).join(" · ");
-  const accessLabel = formatRoleLabel(props.permissionRole);
+  const accessLabel = props.permissionRole
+    ? formatRoleLabel(props.permissionRole)
+    : undefined;
 
   return (
     <div className="pair-done">
@@ -814,7 +815,13 @@ export function JoinConnectedStep(props: {
       </h2>
       {facts ? <p className="pair-done__facts">{facts}</p> : null}
       <p className="guided-setup__sub">
-        {props.gatewayLabel} set this computer&apos;s access to <strong>{accessLabel}</strong>. Its threads now appear in your thread list.
+        {accessLabel ? (
+          <>
+            {props.gatewayLabel} set this computer&apos;s access to <strong>{accessLabel}</strong>. Its threads now appear in your thread list.
+          </>
+        ) : (
+          "Its threads now appear in your thread list."
+        )}
       </p>
     </div>
   );
@@ -825,6 +832,7 @@ export function JoinPairedNotConnectedStep(props: {
   foundHostDisplay?: string;
   endpointStatuses?: readonly FederationEndpointStatus[];
   helloReachedHost: boolean;
+  viaFullInvite?: boolean;
 }) {
   const failed = describeFailedEndpoints(props.endpointStatuses);
   return (
@@ -833,19 +841,30 @@ export function JoinPairedNotConnectedStep(props: {
         Paired with {props.gatewayLabel}, not connected yet
       </h2>
       <p className="guided-setup__sub">
-        The code worked and this computer is enrolled. The secure connection hasn&apos;t opened yet; PwrAgent keeps trying each address.
+        {props.viaFullInvite
+          ? "The invite was imported and this computer is enrolled. The secure connection hasn't opened yet; PwrAgent keeps trying each address."
+          : "The code worked and this computer is enrolled. The secure connection hasn't opened yet; PwrAgent keeps trying each address."}
       </p>
       <ul className="pair-progress">
-        <li className="is-done">
-          <span>DONE</span>
-          <span>
-            Found PwrAgent at {props.foundHostDisplay || props.gatewayLabel}
-          </span>
-        </li>
-        <li className="is-done">
-          <span>DONE</span>
-          <span>Code accepted</span>
-        </li>
+        {props.viaFullInvite ? (
+          <li className="is-done">
+            <span>DONE</span>
+            <span>Invite imported</span>
+          </li>
+        ) : (
+          <>
+            <li className="is-done">
+              <span>DONE</span>
+              <span>
+                Found PwrAgent at {props.foundHostDisplay || props.gatewayLabel}
+              </span>
+            </li>
+            <li className="is-done">
+              <span>DONE</span>
+              <span>Code accepted</span>
+            </li>
+          </>
+        )}
         {failed.map((row) => (
           <li key={row.url} className="is-fail">
             <span>FAIL</span>

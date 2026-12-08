@@ -6,7 +6,7 @@ import {
   isLoopbackListenHost,
   tailscaleExampleDnsSuffix,
 } from "./federation-tailscale-view";
-import { formatCountdownMmSs } from "./guided-setup/federation-pair-flow";
+import { formatCoarsePairingRemaining } from "./guided-setup/federation-pair-flow";
 import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
 import { CloudflareSetup } from "./CloudflareSetup";
 import { FederationConnections } from "../federation-activity/FederationConnections";
@@ -658,9 +658,10 @@ export function FederationSettings(props: FederationSettingsProps) {
         ? "Direct over tailnet"
         : undefined;
 
+  const pairingRemainingLabel = formatCoarsePairingRemaining(pairingRemainingMs);
   const pairingChip = activePairingCodeOpen
     ? {
-        label: `Code open · ${formatCountdownMmSs(pairingRemainingMs)}`,
+        label: `Code open · ${pairingRemainingLabel}`,
         kind: "warn" as const,
       }
     : connectedPeerCount > 0
@@ -670,7 +671,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         : { label: "Not paired", kind: "muted" as const };
 
   const hostTaskMeta = activePairingCodeOpen
-    ? `Code ${pairingSession.formattedCode} expires in ${formatCountdownMmSs(pairingRemainingMs)}.`
+    ? `Code ${pairingSession.formattedCode} · ${pairingRemainingLabel}.`
     : federation.mode.value === "disabled"
       ? "Federation is off. You'll choose how other computers reach this one before anything turns on."
       : savedGatewayRouteLabel
@@ -777,8 +778,8 @@ export function FederationSettings(props: FederationSettingsProps) {
                 <p className="pairing-task__meta">
                   {activePairingCodeOpen ? (
                     <>
-                      Code <strong>{pairingSession.formattedCode}</strong> expires
-                      in {formatCountdownMmSs(pairingRemainingMs)}.
+                      Code <strong>{pairingSession.formattedCode}</strong> ·{" "}
+                      {pairingRemainingLabel}.
                     </>
                   ) : (
                     hostTaskMeta

@@ -255,7 +255,9 @@ function isValidKdfParams(value: unknown, minN: number): value is PairingKdfPara
   if (N < minN || N > MAX_CLIENT_KDF_N || (N & (N - 1)) !== 0) return false;
   if (r < 1 || r > MAX_CLIENT_KDF_R) return false;
   if (p < 1 || p > MAX_CLIENT_KDF_P) return false;
-  return 128 * N * r <= SCRYPT_MAXMEM_BYTES;
+  // OpenSSL allocates 128 * r * (N + p + 2) bytes for scrypt; bound the full
+  // formula so boundary parameters cannot trigger a native maxmem rejection.
+  return 128 * r * (N + p + 2) <= SCRYPT_MAXMEM_BYTES;
 }
 
 function sanitizeRemoteAddress(remoteAddress: string | undefined): string | undefined {
@@ -398,7 +400,10 @@ export class FederationPairingSessions {
     }
     const session = this.session;
     if (!session) return;
-    if (session.state === "open" && now >= session.expiresAt) {
+    if (
+      (session.state === "open" || session.state === "claimed")
+      && now >= session.expiresAt
+    ) {
       session.state = "expired";
       this.pendingHandshakes.clear();
       this.clearExpiryTimer();
@@ -441,7 +446,10 @@ export class FederationPairingSessions {
   } {
     this.expireIfNeeded();
     let replacedEnrollmentId: string | undefined;
-    if (this.session && this.session.state === "open") {
+    if (
+      this.session
+      && (this.session.state === "open" || this.session.state === "claimed")
+    ) {
       replacedEnrollmentId = this.session.enrollmentId;
       this.session.state = "cancelled";
       this.emit({
@@ -513,8 +521,7 @@ export class FederationPairingSessions {
     if (!session || (session.state !== "open" && session.state !== "claimed")) {
       return { cancelled: false };
     }
-    const cancelledEnrollmentId =
-      session.state === "open" ? session.enrollmentId : undefined;
+    const cancelledEnrollmentId = session.enrollmentId;
     session.state = "cancelled";
     this.pendingHandshakes.clear();
     this.clearExpiryTimer();
@@ -541,6 +548,7 @@ export class FederationPairingSessions {
     remoteAddress?: string;
     via?: FederationConnectionVia;
   }): boolean {
+    this.expireIfNeeded();
     const session = this.session;
     if (!session) return false;
     if (session.invite.token !== params.inviteToken) return false;
@@ -991,7 +999,8 @@ export type PairingHandshakeClientResult =
         | "version"
         | "wrong-code"
         | "locked"
-        | "expired";
+        | "expired"
+        | "rate-limited";
       attemptsLeft?: number;
       reason?: string;
     };
@@ -1077,6 +1086,9 @@ export async function runFederationPairingHandshake(params: {
     if (startJson?.error === "locked") return { ok: false, errorCode: "locked" };
     return { ok: false, errorCode: "not-open" };
   }
+  if (startRes.response.status === 429) {
+    return { ok: false, errorCode: "rate-limited" };
+  }
   if (startRes.response.status === 400 && startJson?.error === "unsupported-version") {
     return { ok: false, errorCode: "version" };
   }
@@ -1111,13 +1123,19 @@ export async function runFederationPairingHandshake(params: {
     return { ok: false, errorCode: "wrong-server" };
   }
 
-  const { macKey, aesKey } = await derivePairingKeys({
-    sharedSecret,
-    normalizedCode: normalized.normalized,
-    salt,
-    sessionId: startJson.sessionId,
-    kdf: startJson.kdf,
-  });
+  let macKey: Buffer;
+  let aesKey: Buffer;
+  try {
+    ({ macKey, aesKey } = await derivePairingKeys({
+      sharedSecret,
+      normalizedCode: normalized.normalized,
+      salt,
+      sessionId: startJson.sessionId,
+      kdf: startJson.kdf,
+    }));
+  } catch {
+    return { ok: false, errorCode: "wrong-server" };
+  }
 
   const transcript = buildPairingTranscript({
     version: FEDERATION_PAIRING_PROTOCOL_VERSION,
@@ -1156,6 +1174,9 @@ export async function runFederationPairingHandshake(params: {
           ? claimJson.attemptsLeft
           : undefined,
     };
+  }
+  if (claimRes.response.status === 429) {
+    return { ok: false, errorCode: "rate-limited" };
   }
   if (claimRes.response.status === 410) {
     if (claimJson?.error === "locked") return { ok: false, errorCode: "locked" };

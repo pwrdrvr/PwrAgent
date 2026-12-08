@@ -41,11 +41,16 @@ function stripIpcPrefix(error: unknown, fallback: string): string {
   );
 }
 
+const FALLBACK_CONNECT_WAIT_MS = 10_000;
+const FALLBACK_CONNECT_POLL_MS = 250;
+
 export function FederationPairJoinFlow(props: {
   settings: DesktopSettingsState;
   desktopApi?: DesktopApi;
   onClose: () => void;
   onOpenConnectionSection?: () => void;
+  fallbackConnectWaitMs?: number;
+  fallbackConnectPollMs?: number;
 }) {
   const { settings, desktopApi, onClose, onOpenConnectionSection } = props;
   const currentMode = settings.snapshot?.federation.mode.value ?? "disabled";
@@ -83,6 +88,7 @@ export function FederationPairJoinFlow(props: {
     endpoint?: string;
     endpointStatuses?: FederationEndpointStatus[];
     helloReachedHost: boolean;
+    viaFullInvite?: boolean;
   }>();
 
   const activeClaimIdRef = useRef<string | undefined>(undefined);
@@ -201,20 +207,72 @@ export function FederationPairJoinFlow(props: {
 
   const handleImportFallbackInvite = async () => {
     if (!desktopApi?.importFederationInvite || importingInvite) return;
+    const claimId = `invite-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeClaimIdRef.current = claimId;
     setImportingInvite(true);
     setError(undefined);
     try {
       const res = await desktopApi.importFederationInvite({
         invite: fullInviteText.trim(),
       });
+      if (activeClaimIdRef.current !== claimId) return;
+
+      setConnectingStage("connecting");
+      setFoundHostDisplay(res.gatewayUrl);
+      setStep("connecting");
+
+      const waitMs = props.fallbackConnectWaitMs ?? FALLBACK_CONNECT_WAIT_MS;
+      const pollMs = props.fallbackConnectPollMs ?? FALLBACK_CONNECT_POLL_MS;
+      const deadline = Date.now() + waitMs;
+      let resolvedGatewayLabel = res.gatewayInstanceId;
+      let resolvedPermissionRole: FederationPeerRole | undefined;
+      let activeEndpoint: string | undefined;
+      let lastEndpointStatuses: FederationEndpointStatus[] | undefined;
+
+      while (activeClaimIdRef.current === claimId) {
+        const healthRes = await desktopApi.readFederationHealth?.({}).catch(() => undefined);
+        const health = healthRes?.health;
+        if (health) {
+          lastEndpointStatuses = health.gatewayEndpoints;
+          const gatewayPeer = health.peers.find(
+            (peer) => peer.id === res.gatewayInstanceId,
+          );
+          if (gatewayPeer?.label) {
+            resolvedGatewayLabel = gatewayPeer.label;
+          }
+          if (health.memberContainment?.gatewayAssignedRole) {
+            resolvedPermissionRole = health.memberContainment.gatewayAssignedRole;
+          } else if (gatewayPeer?.permissionRole) {
+            resolvedPermissionRole = gatewayPeer.permissionRole;
+          }
+          const active = health.gatewayEndpoints?.find(
+            (entry) => entry.state === "active",
+          );
+          if (active) {
+            activeEndpoint = active.url;
+            break;
+          }
+        }
+        if (Date.now() >= deadline) break;
+        await new Promise<void>((resolve) => setTimeout(resolve, pollMs));
+      }
+
+      if (activeClaimIdRef.current !== claimId) return;
       await settings.refresh();
+      if (activeClaimIdRef.current !== claimId) return;
+
       setConnectedResult({
-        gatewayLabel: res.gatewayInstanceId,
-        endpoint: res.gatewayUrl,
+        gatewayLabel: resolvedGatewayLabel,
+        permissionRole: resolvedPermissionRole,
+        endpoint: activeEndpoint ?? res.gatewayUrl,
+        endpointStatuses: lastEndpointStatuses,
         helloReachedHost: false,
+        viaFullInvite: true,
       });
-      setStep("connected");
+      setStep(activeEndpoint ? "connected" : "paired-not-connected");
     } catch (err) {
+      if (activeClaimIdRef.current !== claimId) return;
+      setStep("input");
       setError({
         field: "fallback",
         tone: "err",
@@ -552,6 +610,7 @@ export function FederationPairJoinFlow(props: {
           foundHostDisplay={foundHostDisplay}
           endpointStatuses={connectedResult.endpointStatuses}
           helloReachedHost={connectedResult.helloReachedHost}
+          viaFullInvite={connectedResult.viaFullInvite}
         />
       ) : null}
     </GuidedSetupFrame>

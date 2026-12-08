@@ -11,6 +11,10 @@ import type { DesktopApi } from "../../../../lib/desktop-api";
 import type { DesktopSettingsState } from "../../useDesktopSettings";
 import { FederationPairHostFlow } from "../FederationPairHostFlow";
 import { FederationPairJoinFlow } from "../FederationPairJoinFlow";
+import {
+  formatCoarsePairingRemaining,
+  mapJoinClaimError,
+} from "../federation-pair-flow";
 
 function makeSettingsState(
   overrides: {
@@ -302,6 +306,11 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
 
     const codeInput = screen.getByLabelText("Pairing code") as HTMLInputElement;
     expect(document.activeElement).toBe(codeInput);
+    expect(codeInput.hasAttribute("maxlength")).toBe(false);
+
+    // Spaced >12-char pastes normalize cleanly without truncation.
+    fireEvent.change(codeInput, { target: { value: "  K 7 M 9 - P 4 X 2  " } });
+    expect(codeInput.value).toBe("K7M9-P4X2");
 
     // Entering ambiguous '0' warns and drops it.
     fireEvent.change(codeInput, { target: { value: "k70m9p4x2" } });
@@ -326,5 +335,146 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
     const fullInviteArea = screen.getByLabelText("Full invite") as HTMLTextAreaElement;
     expect(fullInviteArea.value).toBe("pwragent-federation:eyJ2ZXJzaW9uIjoxfQ");
     expect(screen.getByRole("button", { name: "Import invite" })).toBeTruthy();
+  });
+
+  it("full-invite fallback polls health to report paired-not-connected on failure and real label/role on active connection", async () => {
+    const gatewayId = "pwr_11111111-1111-4111-8111-111111111111";
+
+    // Case 1: WebSocket stays failed -> reports paired-not-connected, not Connected/Contained.
+    const settings1 = makeSettingsState({ mode: "disabled" });
+    const desktopApi1: Partial<DesktopApi> = {
+      listFederationPairCandidates: vi.fn().mockResolvedValue({
+        tailscaleReadable: false,
+        candidates: [],
+        offlineCount: 0,
+        unavailable: { deviceState: "not-installed" },
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: {
+          enabled: true,
+          role: "client",
+          status: "connecting",
+          peers: [],
+          gatewayEndpoints: [
+            {
+              url: "ws://100.64.0.9:47830",
+              state: "failed",
+              lastError: "Connection refused",
+            },
+          ],
+        },
+      }),
+      importFederationInvite: vi.fn().mockResolvedValue({
+        accepted: true,
+        gatewayInstanceId: gatewayId,
+        gatewayUrl: "ws://100.64.0.9:47830",
+        gatewayEndpoints: ["ws://100.64.0.9:47830"],
+      }),
+    };
+
+    const { unmount } = render(
+      <FederationPairJoinFlow
+        settings={settings1}
+        desktopApi={desktopApi1 as DesktopApi}
+        fallbackConnectWaitMs={30}
+        fallbackConnectPollMs={10}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Paste a full invite instead" }));
+    fireEvent.change(screen.getByLabelText("Full invite"), {
+      target: { value: "pwragent-federation:eyJ2ZXJzaW9uIjoxfQ" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Import invite" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: `Paired with ${gatewayId}, not connected yet` }),
+      ).toBeTruthy();
+    });
+    expect(screen.getByText("Invite imported")).toBeTruthy();
+    expect(screen.queryByText(/set this computer's access to Contained/i)).toBeNull();
+    unmount();
+
+    // Case 2: WebSocket becomes active -> reports resolved gateway label and real "Full" access.
+    const settings2 = makeSettingsState({ mode: "disabled" });
+    const desktopApi2: Partial<DesktopApi> = {
+      listFederationPairCandidates: vi.fn().mockResolvedValue({
+        tailscaleReadable: false,
+        candidates: [],
+        offlineCount: 0,
+        unavailable: { deviceState: "not-installed" },
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: {
+          enabled: true,
+          role: "client",
+          status: "connected",
+          memberContainment: {
+            configuredRole: "full",
+            gatewayAssignedRole: "full",
+            effectiveRole: "full",
+          },
+          peers: [
+            {
+              id: gatewayId,
+              label: "Studio Mac",
+              role: "gateway",
+              status: "connected",
+              capabilities: ["thread_navigation"],
+              permissionRole: "full",
+            },
+          ],
+          gatewayEndpoints: [{ url: "ws://100.64.0.9:47830", state: "active" }],
+        },
+      }),
+      importFederationInvite: vi.fn().mockResolvedValue({
+        accepted: true,
+        gatewayInstanceId: gatewayId,
+        gatewayUrl: "ws://100.64.0.9:47830",
+        gatewayEndpoints: ["ws://100.64.0.9:47830"],
+      }),
+    };
+
+    render(
+      <FederationPairJoinFlow
+        settings={settings2}
+        desktopApi={desktopApi2 as DesktopApi}
+        fallbackConnectWaitMs={30}
+        fallbackConnectPollMs={10}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Paste a full invite instead" }));
+    fireEvent.change(screen.getByLabelText("Full invite"), {
+      target: { value: "pwragent-federation:eyJ2ZXJzaW9uIjoxfQ" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Import invite" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: "Connected to Studio Mac" }),
+      ).toBeTruthy();
+    });
+    expect(screen.getByText(/Studio Mac set this computer's access to/i)).toBeTruthy();
+    expect(screen.getByText("Full access")).toBeTruthy();
+  });
+
+  it("maps rate-limited errors to retryable guidance and formats coarse Settings pairing countdowns", () => {
+    const rateLimited = mapJoinClaimError({
+      errorCode: "rate-limited",
+      hostName: "mac-studio",
+    });
+    expect(rateLimited.tone).toBe("warn");
+    expect(rateLimited.message).toMatch(/Too many pairing attempts right now on mac-studio/i);
+    expect(rateLimited.focusTarget).toBe("connect");
+
+    expect(formatCoarsePairingRemaining(287_000)).toBe("~5 min left");
+    expect(formatCoarsePairingRemaining(61_000)).toBe("~2 min left");
+    expect(formatCoarsePairingRemaining(45_000)).toBe("< 1 min left");
+    expect(formatCoarsePairingRemaining(25_000)).toBe("< 30 s left");
+    expect(formatCoarsePairingRemaining(0)).toBe("Expired");
   });
 });

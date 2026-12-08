@@ -482,21 +482,28 @@ function hasCloudflareIngressHeaders(request: http.IncomingMessage): boolean {
 function writePairingHttpResponse(
   response: http.ServerResponse,
   result: PairingHttpResponse,
+  options?: { closeSocketAfterWrite?: boolean },
 ): void {
   const headers: Record<string, string> = {
     "Cache-Control": "no-store",
+    ...(options?.closeSocketAfterWrite ? { Connection: "close" } : {}),
     ...(result.headers ?? {}),
   };
+  const finishSocket = options?.closeSocketAfterWrite
+    ? () => {
+        response.socket?.destroy();
+      }
+    : undefined;
   if (result.body !== undefined) {
     const encoded = JSON.stringify(result.body);
     headers["Content-Type"] = "application/json; charset=utf-8";
     headers["Content-Length"] = String(Buffer.byteLength(encoded, "utf8"));
     response.writeHead(result.status, headers);
-    response.end(encoded);
+    response.end(encoded, finishSocket);
     return;
   }
   response.writeHead(result.status, headers);
-  response.end();
+  response.end(finishSocket);
 }
 
 function readPairingJsonBody(
@@ -524,8 +531,10 @@ function readPairingJsonBody(
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       total += buf.length;
       if (total > PAIRING_MAX_BODY_BYTES) {
+        // Stop buffering without destroying the underlying socket so the HTTP
+        // 413 response can flush cleanly before closing the connection.
+        request.pause();
         finish({ ok: false, status: 413 });
-        request.destroy();
         return;
       }
       chunks.push(buf);
@@ -787,10 +796,14 @@ export class FederationGatewayWebSocketServer {
     const parsed = await readPairingJsonBody(request);
     if (response.writableEnded || response.destroyed) return;
     if (!parsed.ok) {
-      writePairingHttpResponse(response, {
-        status: parsed.status,
-        body: { error: parsed.status === 413 ? "body-too-large" : "invalid-request" },
-      });
+      writePairingHttpResponse(
+        response,
+        {
+          status: parsed.status,
+          body: { error: parsed.status === 413 ? "body-too-large" : "invalid-request" },
+        },
+        { closeSocketAfterWrite: parsed.status === 413 },
+      );
       return;
     }
     const remoteAddress = request.socket.remoteAddress;

@@ -466,4 +466,170 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
     expect(classifyRouteProbeFailure(new Error("connect ECONNREFUSED 127.0.0.1:47830"))).toBe("refused");
     expect(classifyRouteProbeFailure(new Error("unexpected socket drop"))).toBe("error");
   });
+
+  it("prevents zombie pairing sessions and revokes orphaned enrollment tokens across startPairing/updatePairing/cancelPairing races", async () => {
+    const revoked: string[] = [];
+    let inviteSeq = 0;
+    const pendingMints: Array<{
+      enrollmentId: string;
+      resolve: (value: { invite: string; expiresAt: number; enrollmentId: string }) => void;
+    }> = [];
+
+    const service = new FederationPairingService({
+      generateInvite: async () => {
+        inviteSeq += 1;
+        const enrollmentId = `enroll-race-${inviteSeq}`;
+        return new Promise((resolve) => {
+          pendingMints.push({ enrollmentId, resolve });
+        });
+      },
+      revokeEnrollment: async (id) => {
+        revoked.push(id);
+      },
+      importInvite: async () => ({
+        accepted: true,
+        gatewayInstanceId:
+          "pwr_11111111-1111-4111-8111-111111111111" as FederationInstanceId,
+        gatewayUrl: "ws://100.64.0.9:47830",
+        gatewayEndpoints: ["ws://100.64.0.9:47830"],
+      }),
+      readHealth: async () => makeBaseHealth(),
+      readTailscaleStatus: async () => ({ status: makeRunningTailscaleStatus() }),
+      listOnlineTailscalePeers: async () => ({
+        ok: false,
+        deviceState: "not-installed",
+      }),
+      readListenConfig: () => ({
+        mode: "gateway",
+        listenHost: "0.0.0.0",
+        listenPort: 47830,
+      }),
+      getGatewaySecurityProbes: () => undefined,
+      fetchImpl: vi.fn(),
+    });
+
+    // Race 1: cancelPairing lands while startPairing awaits generateInvite.
+    const start1 = service.startPairing({ permissionRole: "contained" });
+    expect(pendingMints).toHaveLength(1);
+    const cancelRes = await service.cancelPairing();
+    expect(cancelRes).toEqual({ cancelled: true });
+    pendingMints[0]!.resolve({
+      invite: encodeFederationInvite(makeInvitePayload()),
+      expiresAt: Date.now() + 300_000,
+      enrollmentId: pendingMints[0]!.enrollmentId,
+    });
+    await expect(start1).rejects.toThrow(/cancelled/i);
+    expect(service.readPairing().session).toBeNull();
+    expect(revoked).toContain("enroll-race-1");
+
+    // Race 2: a fresh startPairing overtakes an in-flight updatePairing; the
+    // stale update must not overwrite the new session and must revoke its mint.
+    const start2 = service.startPairing({ permissionRole: "contained" });
+    pendingMints[1]!.resolve({
+      invite: encodeFederationInvite(makeInvitePayload()),
+      expiresAt: Date.now() + 300_000,
+      enrollmentId: pendingMints[1]!.enrollmentId,
+    });
+    await start2;
+
+    const staleUpdate = service.updatePairing({ permissionRole: "full" });
+    expect(pendingMints).toHaveLength(3);
+
+    const start3 = service.startPairing({ permissionRole: "contained" });
+    expect(pendingMints).toHaveLength(4);
+    pendingMints[3]!.resolve({
+      invite: encodeFederationInvite(makeInvitePayload()),
+      expiresAt: Date.now() + 300_000,
+      enrollmentId: pendingMints[3]!.enrollmentId,
+    });
+    const activeAfterRestart = await start3;
+
+    pendingMints[2]!.resolve({
+      invite: encodeFederationInvite(makeInvitePayload()),
+      expiresAt: Date.now() + 300_000,
+      enrollmentId: pendingMints[2]!.enrollmentId,
+    });
+    await expect(staleUpdate).rejects.toThrow(/No open pairing session/i);
+    expect(service.readPairing().session?.id).toBe(activeAfterRestart.session.id);
+    expect(service.readPairing().session?.permissionRole).toBe("contained");
+    expect(revoked).toContain("enroll-race-2");
+    expect(revoked).toContain("enroll-race-3");
+    service.sessions.dispose();
+  });
+
+  it("checkRoutes only probes the bound interface when listenHost is a specific non-wildcard IP", async () => {
+    const probes = new CloudflareOriginProbes();
+    const probedLanUrls: string[] = [];
+
+    const makeService = (listenHost: string, bucket: string[]) =>
+      new FederationPairingService({
+        generateInvite: async () => ({
+          invite: encodeFederationInvite(makeInvitePayload()),
+          expiresAt: Date.now() + 300_000,
+          enrollmentId: "e-1",
+        }),
+        revokeEnrollment: async () => undefined,
+        importInvite: async () => ({
+          accepted: true,
+          gatewayInstanceId:
+            "pwr_11111111-1111-4111-8111-111111111111" as FederationInstanceId,
+          gatewayUrl: `ws://${listenHost}:47830`,
+          gatewayEndpoints: [`ws://${listenHost}:47830`],
+        }),
+        readHealth: async () =>
+          makeBaseHealth({ listenUrl: `ws://${listenHost}:47830` }),
+        readTailscaleStatus: async () => ({
+          status: {
+            ...makeRunningTailscaleStatus(),
+            serveConfigured: false,
+            funnelConfigured: false,
+            serve: { state: "off", funnel: false },
+          },
+          advertisedEndpointsPreview: [
+            "ws://100.64.0.9:47830",
+            "ws://192.168.1.42:47830",
+          ],
+        }),
+        listOnlineTailscalePeers: async () => ({
+          ok: false,
+          deviceState: "not-installed",
+        }),
+        readListenConfig: () => ({
+          mode: "gateway",
+          listenHost,
+          listenPort: 47830,
+        }),
+        getGatewaySecurityProbes: () => probes,
+        fetchImpl: async (url, init) => {
+          bucket.push(url);
+          const headerId =
+            (init?.headers as Record<string, string> | undefined)?.[
+              "X-PwrAgent-Security-Probe"
+            ];
+          const proof = probes.observe({
+            headers: { "x-pwragent-security-probe": headerId },
+          } as unknown as IncomingMessage);
+          return new Response(null, {
+            status: 204,
+            headers: proof ? { "X-PwrAgent-Probe-Proof": proof } : {},
+          });
+        },
+      });
+
+    // LAN-only bind: must only probe 192.168.1.42, never unbound Tailscale IPv4/DNS.
+    const lanRes = await makeService("192.168.1.42", probedLanUrls).checkRoutes();
+    expect(probedLanUrls).toEqual(["http://192.168.1.42:47830/"]);
+    expect(lanRes.results.map((r) => [r.kind, r.status])).toEqual([
+      ["direct-lan", "verified"],
+    ]);
+
+    // Tailscale-IPv4-only bind: must not probe unbound LAN IP 192.168.1.42.
+    const probedTsUrls: string[] = [];
+    const tsRes = await makeService("100.64.0.9", probedTsUrls).checkRoutes();
+    expect(probedTsUrls).toEqual([
+      "http://mac-studio.tail4f2a.ts.net:47830/",
+      "http://100.64.0.9:47830/",
+    ]);
+    expect(tsRes.results.every((r) => r.status === "verified")).toBe(true);
+  });
 });

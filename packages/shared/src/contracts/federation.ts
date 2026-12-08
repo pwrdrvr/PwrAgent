@@ -1126,6 +1126,7 @@ export type FederationPairClaimErrorCode =
   | "wrong-code"
   | "locked"
   | "expired"
+  | "rate-limited"
   | "bad-format"
   | "enroll-failed";
 
