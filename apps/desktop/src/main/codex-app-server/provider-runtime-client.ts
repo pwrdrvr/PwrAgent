@@ -40,6 +40,8 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   recoverInvalidPersistedResponseMessageIds: "thread",
   onRealtimeEvent: "subscribe",
   onRealtimeDisconnect: "subscribe",
+  startDirectorWorker: "primary",
+  isDirectorWorker: "primary",
   startRealtime: "thread",
   stopRealtime: "threadId",
   appendRealtimeText: "threadId",

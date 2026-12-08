@@ -85,7 +85,7 @@ export function buildPwrAgentStarMapToolDefinitions(
       }
       const response = await handler({
         operation,
-        context: { caller: { backend: context.backend, threadId: context.threadId } },
+        context: { caller: { backend: context.backend, threadId: context.threadId, turnId: context.turnId } },
         args: parsed.args,
       } as PwrAgentStarMapRequest);
       return starMapResponseToAgentToolResult(response);
@@ -105,7 +105,7 @@ function descriptionForOperation(
         "Focus the operator's PwrAgent window on a thread, only when the user asks to open, show, or go to it.",
         "It raises the window and replaces the thread the user is working in.",
         "It does not read a thread or make one available to you: use read_thread, get_thread_status, or search_threads.",
-        "Voice manager only. Pass instanceId for a peer's thread.",
+        "Active Director voice turns only. Pass instanceId for a peer's thread.",
       ].join(" ");
     case "read_star_map_view":
       return [

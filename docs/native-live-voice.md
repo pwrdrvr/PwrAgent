@@ -42,20 +42,23 @@ example requests: summarize the threads that need attention, start a thread in
 a project on another machine, tell the thread on screen to do something, or ask
 what a thread on another machine is doing.
 
-Director voice talks to the **Voice manager** thread, which is a Codex thread
-that PwrAgent creates once and remembers. Like the Star Map manager, it is an
-ordinary thread in a PwrAgent-owned workspace (`voice-manager` in the profile).
-PwrAgent rewrites its `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `QWEN.md`
-whenever the thread opens. If the remembered thread was archived, PwrAgent
-makes a new one. Main gives the director prompt only to that thread.
+Each Director call starts a fresh private Codex App Server worker with
+`thread/start`, `ephemeral: true`. The owner creates it only after it admits
+the call from a local main or Factory window. The worker lives in memory,
+receives Director instructions and its dynamic tools at creation, and stays
+outside thread lists, Attention counts, search, history, notifications, and
+Federation. Ordinary thread commands refuse its ID. User work started or
+steered by the worker keeps its own thread and lifecycle.
 
-Director voice starts without Codex's startup context
-(`includeStartupContext: false`). That context summarizes the thread's recent
-turns for the realtime model. On the Voice manager, the last turn is the
-operator's previous request, and the realtime model answered it again as soon
-as the session opened. The rest of the context maps the manager's empty
-workspace. Thread voice keeps the context, because there it describes the
-coding work the operator wants to discuss.
+The worker starts with `includeStartupContext: false` and carries no prior
+call's transcript or task across calls. Thread voice continues to include the
+selected coding thread's startup context.
+
+On the first Director start that finds the old saved Voice manager idle,
+PwrAgent clears the saved manager identity. Its history, workspace, archive
+state, and any work the operator did there remain accessible in the ordinary
+thread. An active legacy manager can finish and is checked again on a later
+Director start.
 
 Director voice does its work through the PwrAgent dynamic tools. It uses
 `list_attention_threads` to summarize what needs the operator on every
@@ -65,16 +68,14 @@ machine. It uses `send_message_to_thread` and `steer_thread` to direct it, and
 `stop_thread` only after the operator confirms. It starts every new
 thread, local or remote, with `list_federation_instances`,
 `list_instance_projects`, and `create_instance_thread`, and takes a named
-provider and model from the backends `list_instance_projects` reports. It never
-uses `handoff_task`: that tool can ask the operator to trust a directory, and
-the question would wait on the Voice manager thread, which the operator does
-not read. The Voice manager runs with Token Miser off. Its turns are short tool
-chains whose results it needs at once, so paging output out only adds round
-trips while the operator waits for a spoken answer. The realtime model delegates to the Voice manager's Codex turn. That
-turn calls the tools, so thread and tool policies and federation RBAC apply as
-usual.
+provider and model from the backends `list_instance_projects` reports.
+Codex starts each delegated turn on this call's private worker. The owner
+checks the worker, the active turn, and the Director tool catalog before
+dispatch. Ordinary tool permissions and Federation RBAC still apply to
+operations on real work threads. Token Miser is disabled for the worker's
+short tool chains.
 
-To resolve "this thread", the Voice manager calls `read_operator_focus`. This
+To resolve "this thread", the worker calls `read_operator_focus`. This
 is a star map family tool and needs the same `tools.thread_inspection`
 permission. It returns what the operator's local main window shows: the view,
 the lens, and the selected thread with its backend, id, title, and instance.
@@ -104,21 +105,10 @@ window), mounts a peer thread through the existing remote-thread pin API when
 needed, and selects the thread view. It never sends a focus command to the
 peer machine's graphical interface.
 
-Only the Voice manager may call it. Every other thread can discover the tool,
-but a call returns `forbidden` before anything moves, because the window
-raise and the selection change land on the operator mid-task. A coding thread
-once opened an unrelated, unpinned peer thread twice while looking for that
-peer's terminal. The tool is not a way to read a thread or make one
-available to a model, and its description says so: other threads use
-`read_thread`, `get_thread_status`, or `search_threads`, and give the operator
-a `threadLink` to open. The policy fails closed: a call with no caller, or
-with no policy wired, is refused.
-
-Existing Codex manager threads receive added tools through the negotiated
-`dynamicToolsResumeField: "dynamicTools"` catalog-refresh capability. Older
-runtimes keep the tools registered when a thread was created. On those
-runtimes, update Codex or end director voice, archive the old Voice manager,
-and start director voice again to create a manager with the current catalog.
+Only an active turn on the owning Director worker may call it. Every other
+caller is refused before the window moves. The tool remains discoverable
+by ordinary threads, which can use `read_thread`, `get_thread_status`, or
+`search_threads` and give the operator a `threadLink`.
 
 The tool reports success only when the targeted main window's published focus
 matches the requested backend, thread and owner in the thread view. Dispatch
@@ -185,11 +175,11 @@ session's length. The state reads **Ended after the reply** or **Voice ended**,
 and End becomes **Start again** in the same place. The microphone and camera
 toggles leave the header. Starting again clears the old transcript.
 
-The panel also shows any question that the Voice manager's turn is waiting on.
-A tool can ask the operator something on the thread it runs in, and nobody
-reads the Voice manager thread. A questionnaire, such as a directory to trust,
-is answered in the panel. An approval offers **Open Voice manager** instead.
-A question still pending from an earlier session appears when the panel opens.
+The panel shows the current worker's approvals, questionnaires, and input
+requests, including ones that arrive after the audio stops. The owner routes
+answers by window and session, and keeps requests private to the panel.
+The same execution mode and approval policy apply as for an ordinary Codex
+turn started from the launchpad.
 
 Director voice continues across navigation. While it runs, the composer
 **Voice** toggle is unavailable and its tooltip explains why.
@@ -315,6 +305,15 @@ startup waits for the startup RPC to settle, then stops the accepted session
 before admitting a replacement. Failed stop RPCs retain ownership and offer a
 retry instead of allowing a potentially overlapping session.
 
+After a stop receipt or confirmed realtime closure, the Director worker
+drains its turn and pending requests before the owner admits another call.
+The owner checks App Server status to reconcile a missing terminal event,
+then calls `thread/unsubscribe`. The worker's thread-local unload delay is
+zero. Confirmed App Server disconnection also ends ownership and cancels
+pending questions. Window teardown cancels questions the operator can no
+longer answer. Worker teardown sends no interrupt to a coding turn, and work
+already sent to another thread continues there.
+
 The window owns the voice controller. The composer and the director panel
 subscribe to its state. A thread change or composer unmount stops thread voice's
 local media immediately. Director voice is not tied to a composer. If backend stop fails,
@@ -354,27 +353,16 @@ in the current App Server process. PwrAgent compares the serialized catalog,
 workspace, environment and input policy, then awaits `thread/settings/update`
 for the effective model, effort, service tier, approval and sandbox settings.
 `thread/start` does not carry an effort field, so creation alone is insufficient
-proof of the selected effort. The fresh director's generic discovery catalog
-is sufficient; eager director tools optimize latency but do not add authority.
+proof of the selected effort. Owned realtime handoffs retain admitted catalog
+proof for another session on the same ordinary thread and App Server process.
+An App Server reset, an unowned turn, thread closure, catalog refresh, or
+local turn/review mutation revokes that proof. Ordinary idle threads with
+unknown or drifted ownership require verified refresh. Active coding threads
+keep their existing catalog.
 
-Owned realtime handoffs retain admitted catalog proof for another voice
-session in the same process. An App Server reset, an unowned coding turn,
-thread closure, catalog refresh, or local turn/review mutation revokes it.
-Revocation precedes resume, even if settings or inference later fail.
-
-The remembered Voice manager uses ordinary `thread/resume` on stock Codex
-when current-process proof is unavailable. Codex restores the tools registered
-at creation; PwrAgent awaits current model, effort, service tier, workspace,
-approval and sandbox settings before opening voice. This preserves the
-manager's thread and history across app restarts. With discovery enabled,
-the registered `tool_search` bootstrap returns current PwrAgent definitions;
-tool dispatch still checks live turn ownership and current permissions.
-Resume does not replace the persisted catalog or establish proof that it
-equals the current catalog. New wire tools or changed schemas can still need
-a supported managed runtime's refresh extension. A manager with a custom
-execution environment, or any other idle thread with unknown/drifted catalog
-ownership, retains the verified-refresh requirement. Active coding threads
-keep their existing catalog ownership path.
+The Director worker starts with the current allowed catalog and launchpad
+approval settings in its own `thread/start`. It never needs a thread resume
+or a managed-runtime tool-refresh extension.
 
 A separate local stock 0.160.0 process acknowledged an ephemeral
 `thread/start` with a contrived dynamic tool and a subsequent
@@ -396,9 +384,10 @@ isolation, active-thread catalog inheritance, idle-thread refresh, cross-window
 ownership, duplicate starts, stop during startup, startup/service failure,
 backend loss, permission gating/denial, late capture results, establishment
 expiry, stale events, local audio cleanup and failed-stop retries. They also
-cover the mode prompts, the director gate, the Voice manager's identity,
-`read_operator_focus`, focus and open-manager sender checks, receipts, mute,
-and director voice surviving navigation.
+cover the mode prompts, sender checks, concurrent starts, legacy identity
+migration, failed-stop retry, approvals during drain, lost terminal events,
+stale events after retirement, `read_operator_focus`, and Director surviving
+navigation.
 
 Run the feature and affected backend suites from the repository root:
 
@@ -412,16 +401,20 @@ pnpm lint:boundaries
 pnpm --filter @pwragent/desktop build
 ```
 
-A short live probe used the existing authenticated managed App Server, an
-isolated ephemeral thread and synthetic generic speech. WebRTC connected;
-nonzero audio energy and packets arrived; user/assistant transcript events
-arrived; Codex delegated a coding turn, invoked the existing
-`pwragent.get_thread_status` schema/router, received a successful protocol-backed
-result, and completed its turn. A second controlled probe stopped voice while
-the coding tool response was pending: protocol status remained `active`, and
-the coding turn completed after its successful tool response. No physical
-microphone, unrelated account or
-credit purchase was used. Raw probe logs/audio remain ignored under `.local/`.
+Live probes on stock Codex 0.174.0 and managed 0.171.0-pwragent.4
+used each runtime's existing authentication and synthetic audio. The
+protocol and production App Server client both negotiated WebRTC, started a
+coding handoff, and serviced a synthetic PwrAgent dynamic tool. Audio stop
+was acknowledged while the tool response was pending. The coding turn
+completed once it received the response. Both runtimes then unloaded the
+worker, and a second call started with a new worker ID. Direct protocol
+reads confirmed that retired worker IDs were unreadable and that neither
+active nor archived thread listings contained them.
+
+The one-time legacy identity migration measured one SQLite commit and
+8,240 WAL bytes, about 0.008 MB per upgraded profile. Subsequent Director
+starts made zero further commits for the identity.
+
 A headless browser preview also exercised the actual voice component with
 contrived transcript data and synthetic tracks: zero initial capture, one opted-in
 capture, text append, then session stop.
@@ -431,7 +424,7 @@ production latency. Physical-microphone, signed-package and headed Electron
 validation remain separate from the synthetic protocol/browser checks. The
 current implementation uses the default input/output device and default voice;
 it does not add a voice/device picker, voice in federation windows,
-reconnection, session resumption, or short-lived planner threads. Director voice
+reconnection or session resumption. Director voice
 reaches other machines only through the federated thread tools. A connection loss ends voice and
 requires a new explicit start.
 
@@ -748,10 +741,9 @@ adaptation still need live evaluation by the operator.
 
 ### Camera awareness in the live conversation
 
-The Voice manager is the reasoning/tool backend for Director. GPT-Live handles
-camera observations in the live conversation; those observations are not part
-of the manager's spoken transcript. A manager answer about whether camera
-cues arrived therefore does not establish what GPT-Live received.
+GPT-Live handles camera observations in the live conversation. A Director
+worker answer about camera cues describes the coding turn's context.
+Camera-awareness questions stay with GPT-Live.
 
 Director now delegates requests that need backend capabilities or careful
 reasoning, and answers camera-awareness questions from its own current-session

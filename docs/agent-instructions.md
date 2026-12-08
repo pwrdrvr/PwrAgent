@@ -172,12 +172,15 @@ The reply text is not used: it is prose that can change between releases.
 
 ## Agents whose workspace holds the instructions
 
-The Star Map and Voice managers own their working directory and keep their
-persona there in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `QWEN.md`. Their
+The Star Map manager and legacy Voice manager own their working directory
+and keep their persona there in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `QWEN.md`. Their
 `agent` metadata carries `instructionsDelivery: "workspace-file"`, and
 `providerDeliveredAgentInstructions` returns nothing for it. Each backend
 therefore delivers a manager's persona once, from the file. See
 [star-map-manager.md](star-map-manager.md#how-the-manager-gets-its-instructions).
+
+The private Director voice worker receives `developerInstructions` once on
+its ephemeral Codex `thread/start`.
 
 Only an Agent that owns its working directory may use a workspace file. An
 Agent working in a repository never has files written into that repository.

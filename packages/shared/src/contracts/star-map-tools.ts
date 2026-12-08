@@ -500,6 +500,7 @@ export type PwrAgentStarMapContext = {
   caller?: {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
+    turnId?: string;
   };
 };
 

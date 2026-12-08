@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 const log = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn() }));
 vi.mock("../log", () => ({ getMainLogger: () => log }));
-import { NATIVE_VOICE_PROMPTS, NativeVoiceSessionManager } from "../codex-app-server/native-voice-session";
+import { NATIVE_VOICE_PROMPTS, NativeVoiceSessionManager, type DirectorVoiceBackend } from "../codex-app-server/native-voice-session";
 import {
   describeNativeVoiceAction,
   supportsNativeVoice,
@@ -27,12 +27,16 @@ function fixture() {
     onToolCall: (listener) => { toolCalls.add(listener); return () => { toolCalls.delete(listener); }; },
   };
   const acquire = vi.fn(async () => backend);
-  const manager = new NativeVoiceSessionManager(acquire);
+  const director: DirectorVoiceBackend = {
+    ...backend, threadId: "fixture-thread", retire: vi.fn(async () => {}),
+    respond: vi.fn(), abandonRequests: vi.fn(),
+  };
+  const manager = new NativeVoiceSessionManager(acquire, async () => director);
   const emit = vi.fn();
   const request = { threadId: "fixture-thread", sessionId: "fixture-session", sdp: "v=0\r\nfixture" };
   const send = (event: NativeVoiceNotification) => { for (const listener of events) listener(event); };
   const call = (toolCall: NativeVoiceToolCall) => { for (const listener of toolCalls) listener(toolCall); };
-  return { backend, acquire, manager, emit, request, events, disconnects, toolCalls, send, call };
+  return { backend, director, acquire, manager, emit, request, events, disconnects, toolCalls, send, call };
 }
 
 describe("native voice ownership", () => {
@@ -89,7 +93,7 @@ describe("native voice ownership", () => {
 
   it("submits camera status even before a confident frame and invalidates observations on opt-out", async () => {
     const f = fixture();
-    await f.manager.start(1, { ...f.request, mode: "director" }, f.emit);
+    await f.manager.start(1, { sessionId: f.request.sessionId, sdp: f.request.sdp, mode: "director" }, f.emit);
     await expect(f.manager.setCamera(2, f.request.sessionId, true)).rejects.toThrow("No voice session");
     await expect(f.manager.setCamera(1, "old-session", true)).rejects.toThrow("No voice session");
     expect(f.backend.text).not.toHaveBeenCalled();
@@ -237,7 +241,7 @@ describe("native voice ownership", () => {
     expect(thread.backend.start).toHaveBeenCalledWith(expect.objectContaining({ prompt: NATIVE_VOICE_PROMPTS.thread, includeStartupContext: true }));
     await thread.manager.stopOwner(1);
     const director = fixture();
-    await director.manager.start(1, { ...director.request, mode: "director" }, director.emit);
+    await director.manager.start(1, { sessionId: director.request.sessionId, sdp: director.request.sdp, mode: "director" }, director.emit);
     // Startup context replays the Voice manager's last request, which the
     // realtime model then answers again before the operator says anything.
     expect(director.backend.start).toHaveBeenCalledWith(expect.objectContaining({ prompt: NATIVE_VOICE_PROMPTS.director, includeStartupContext: false }));
@@ -252,7 +256,7 @@ describe("native voice ownership", () => {
 
   it("tells the Director backend to begin lookups with the tool and keeps automatic handoffs", async () => {
     const director = fixture();
-    await director.manager.start(1, { ...director.request, mode: "director" }, director.emit);
+    await director.manager.start(1, { sessionId: director.request.sessionId, sdp: director.request.sdp, mode: "director" }, director.emit);
     // The Voice manager's progress messages can become another spoken acknowledgment.
     // Set its session policy on the backend, where the lookup runs.
     expect(director.backend.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -437,4 +441,68 @@ describe("native voice receipt details", () => {
     expect(parsed.read.messages.at(-1)!.text.startsWith("39:")).toBe(true);
     expect(parsed.receiptOmittedItems).toBe(40 - parsed.read.messages.length);
   });
+});
+
+it("acquires one private worker per admitted Director call and never uses its supplied thread ID", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 5 }), async (starts) => {
+    const f = fixture();
+    const acquireDirector = vi.fn(async () => ({ ...f.director, threadId: "private-worker" }));
+    const manager = new NativeVoiceSessionManager(f.acquire, acquireDirector);
+    const { sessionId, sdp } = f.request;
+    const request = { sessionId, sdp, mode: "director" as const };
+    const results = await Promise.allSettled(Array.from({ length: starts }, (_, owner) =>
+      manager.start(owner, request, f.emit)));
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(f.acquire).not.toHaveBeenCalled();
+    expect(acquireDirector).toHaveBeenCalledOnce();
+    expect(f.backend.start).toHaveBeenCalledWith(expect.objectContaining({ threadId: "private-worker" }));
+    await manager.stop(0, request);
+  }), { numRuns: 5 });
+});
+
+it.each(["retry", "disconnect"] as const)("keeps the worker and requests after failed stop until %s and drain", async (recovery) => {
+  const f = fixture();
+  const { sessionId, sdp } = f.request;
+  const request = { sessionId, sdp, mode: "director" as const };
+  const drained = deferred<void>();
+  vi.mocked(f.director.retire).mockReturnValueOnce(drained.promise);
+  vi.mocked(f.backend.stop).mockRejectedValueOnce(new Error("No stop receipt"));
+  await f.manager.start(1, request, f.emit);
+  await expect(f.manager.stop(1, request)).rejects.toThrow("No stop receipt");
+  expect(f.director.retire).not.toHaveBeenCalled();
+  await expect(f.manager.start(2, request, f.emit)).rejects.toThrow("already open");
+  const response = { sessionId, requestId: "pending", response: { decision: "accept" } };
+  f.manager.respond(1, response);
+  expect(f.director.respond).toHaveBeenCalledExactlyOnceWith(response);
+  if (recovery === "disconnect") for (const disconnect of f.disconnects) disconnect();
+  const stopping = f.manager.stop(1, request);
+  await vi.waitFor(() => expect(f.director.retire).toHaveBeenCalledOnce());
+  expect(f.backend.release).not.toHaveBeenCalled();
+  expect(f.backend.stop).toHaveBeenCalledTimes(recovery === "retry" ? 2 : 1);
+  drained.resolve(undefined);
+  await stopping;
+  expect(f.manager.active).toBe(false);
+  expect(f.backend.release).toHaveBeenCalledOnce();
+  expect(() => f.manager.respond(1, response)).toThrow("belongs to this window");
+});
+
+it("fences an old disconnect after a replacement Director session starts", async () => {
+  const f = fixture();
+  const acquire = vi.fn()
+    .mockResolvedValueOnce({ ...f.director, threadId: "first-worker" })
+    .mockResolvedValueOnce({ ...f.director, threadId: "second-worker" });
+  const manager = new NativeVoiceSessionManager(f.acquire, acquire);
+  const { sessionId, sdp } = f.request;
+  const request = { sessionId, sdp, mode: "director" as const };
+  await manager.start(1, request, f.emit);
+  const staleDisconnect = [...f.disconnects][0]!;
+  staleDisconnect();
+  await manager.stop(1, request);
+  await manager.start(1, request, f.emit);
+  staleDisconnect();
+  expect(manager.allowsMicrophone(1)).toBe(true);
+  expect(f.director.retire).toHaveBeenCalledOnce();
+  expect(f.backend.start).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "second-worker" }));
+  await manager.stop(1, request);
+  expect(f.backend.stop).toHaveBeenCalledExactlyOnceWith("second-worker");
 });

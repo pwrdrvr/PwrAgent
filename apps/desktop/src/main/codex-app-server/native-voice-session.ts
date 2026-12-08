@@ -1,5 +1,5 @@
 import { cameraCueText, type VoiceCameraCue } from "../../shared/native-voice-camera";
-import type { NativeVoiceEvent, NativeVoiceStart, NativeVoiceTarget, NativeVoiceText } from "../../shared/native-voice";
+import type { NativeVoiceEvent, NativeVoiceResponse, NativeVoiceStart, NativeVoiceTarget, NativeVoiceText } from "../../shared/native-voice";
 import { getMainLogger } from "../log";
 import { describeNativeVoiceAction, type NativeVoiceBackend, type NativeVoiceNotification } from "./native-voice-protocol";
 import { cameraStatusText, DIRECTOR_BACKEND_INSTRUCTIONS, NATIVE_VOICE_PROMPTS, typedMessageParts } from "./native-voice-prompts";
@@ -8,13 +8,25 @@ export { NATIVE_VOICE_PROMPTS } from "./native-voice-prompts";
 
 const log = getMainLogger("pwragent:native-voice");
 
-type EventPayload<T = NativeVoiceEvent> = T extends NativeVoiceEvent ? Omit<T, "sessionId"> : never;
+export type NativeVoiceEventPayload<T = NativeVoiceEvent> = T extends NativeVoiceEvent ? Omit<T, "sessionId"> : never;
+
+export type DirectorVoiceBackend = NativeVoiceBackend & {
+  threadId: string;
+  retire: () => Promise<void>;
+  respond: (request: NativeVoiceResponse) => void;
+  abandonRequests: () => void;
+};
 
 type Session = {
   owner: number;
   request: NativeVoiceStart;
   emit: (event: NativeVoiceEvent) => void;
   backend?: NativeVoiceBackend;
+  director?: DirectorVoiceBackend;
+  threadId?: string;
+  realtimeClosed?: boolean;
+  startSent?: boolean;
+  ownerGone?: boolean;
   off: Array<() => void>;
   cancelled: boolean;
   cameraEnabled?: boolean;
@@ -32,7 +44,10 @@ type Session = {
 export class NativeVoiceSessionManager {
   private session?: Session;
 
-  constructor(private readonly acquire: (threadId: string) => Promise<NativeVoiceBackend>) {}
+  constructor(
+    private readonly acquire: (threadId: string) => Promise<NativeVoiceBackend>,
+    private readonly acquireDirector?: (emit: (event: NativeVoiceEventPayload) => void) => Promise<DirectorVoiceBackend>,
+  ) {}
 
   start(owner: number, request: NativeVoiceStart, emit: Session["emit"]): Promise<void> {
     if (this.session) return Promise.reject(new Error("A voice session is already open. Stop it before starting another."));
@@ -45,25 +60,34 @@ export class NativeVoiceSessionManager {
   private async establish(session: Session): Promise<void> {
     try {
       const mode = session.request.mode ?? "thread";
-      const backend = await this.acquire(session.request.threadId);
-      session.backend = backend;
+      if (session.request.mode === "director") {
+        if (!this.acquireDirector) throw new Error("Director voice is unavailable.");
+        session.director = await this.acquireDirector((event) => this.emit(session, event));
+        session.backend = session.director;
+        session.threadId = session.director.threadId;
+        if (session.ownerGone) session.director.abandonRequests();
+      } else {
+        session.threadId = session.request.threadId;
+        session.backend = await this.acquire(session.threadId);
+      }
+      const { backend } = session;
       if (session.cancelled) return;
       session.off.push(backend.onEvent((event) => this.onEvent(session, event)));
       const offToolCall = backend.onToolCall?.((call) => {
-        if (call.threadId !== session.request.threadId || session.cancelled) return;
+        if (call.threadId !== session.threadId) return;
         this.emit(session, { type: "action", ...describeNativeVoiceAction(call) });
       });
       if (offToolCall) session.off.push(offToolCall);
       session.off.push(backend.onDisconnect(() => {
+        if (this.session !== session) return;
         session.disconnected = true;
-        if (session.cancelled) this.release(session);
-        else {
-          this.emit(session, { type: "error", message: "Voice backend disconnected." });
-          void this.stop(session.owner, session.request, "backend-disconnected").catch(() => undefined);
-        }
+        session.director?.abandonRequests();
+        this.emit(session, { type: "closed", reason: "Voice backend disconnected." });
+        void this.stop(session.owner, session.request, "backend-disconnected").catch(() => undefined);
       }));
+      session.startSent = true;
       await backend.start({
-        threadId: session.request.threadId,
+        threadId: session.threadId!,
         realtimeSessionId: session.request.sessionId,
         version: "v3",
         outputModality: "audio",
@@ -73,15 +97,10 @@ export class NativeVoiceSessionManager {
         ...(mode === "director" ? { realtimeStartInstructions: DIRECTOR_BACKEND_INSTRUCTIONS } : {}),
         flushTranscriptTailOnSessionEnd: false,
         prompt: NATIVE_VOICE_PROMPTS[mode],
-        // Codex's startup context summarizes the thread's recent turns. The
-        // Voice manager's last turn is the operator's previous request, and
-        // the realtime model answers it again the moment the session opens.
-        // Its machine map scans the manager's empty workspace, so the
-        // director loses nothing.
         includeStartupContext: mode === "thread",
       });
       session.established = true;
-      log.info("native voice session started", { threadId: session.request.threadId, mode });
+      log.info("native voice session started", { threadId: session.threadId, mode });
     } catch (error) {
       this.emit(session, { type: "error", message: error instanceof Error ? error.message : "Voice startup failed." });
       // Do not await stop here: stop waits for this startup promise to settle.
@@ -90,14 +109,25 @@ export class NativeVoiceSessionManager {
     }
   }
 
-  private emit(session: Session, event: EventPayload): void {
-    if (this.session === session && !session.cancelled) {
-      session.emit({ ...event, sessionId: session.request.sessionId } as NativeVoiceEvent);
+  private emit(session: Session, event: NativeVoiceEventPayload): void {
+    if (this.session === session && !session.ownerGone
+      && (!session.cancelled || event.type === "closed"
+        || (session.director && (event.type === "request" || event.type === "draining" || event.type === "action")))) {
+      const sessionId = session.request.sessionId;
+      if (event.type === "request" && event.request) {
+        // The approval renderer uses the session token as its local identity.
+        session.emit({ ...event, sessionId, request: {
+          ...event.request, params: { ...event.request.params, threadId: sessionId },
+        } });
+      } else {
+        session.emit({ ...event, sessionId } as NativeVoiceEvent);
+      }
     }
   }
 
   private onEvent(session: Session, event: NativeVoiceNotification): void {
-    if (event.params.threadId !== session.request.threadId || session.cancelled) return;
+    if (this.session !== session || event.params.threadId !== session.threadId
+      || (session.cancelled && event.method !== "thread/realtime/closed")) return;
     switch (event.method) {
       case "thread/realtime/sdp":
         this.emit(session, { type: "sdp", sdp: event.params.sdp });
@@ -112,11 +142,12 @@ export class NativeVoiceSessionManager {
         this.emit(session, { type: "transcript", role: event.params.role, text: event.params.text, done: true });
         break;
       case "thread/realtime/error":
-        log.warn("native voice realtime error", { threadId: session.request.threadId, message: event.params.message.slice(0, 500) });
+        log.warn("native voice realtime error", { threadId: session.threadId, message: event.params.message.slice(0, 500) });
         this.emit(session, { type: "error", message: event.params.message });
         void this.stop(session.owner, session.request, "realtime-error").catch(() => undefined);
         break;
       case "thread/realtime/closed":
+        if (session.director) session.realtimeClosed = true;
         this.emit(session, { type: "closed", reason: event.params.reason ?? undefined });
         void this.stop(session.owner, session.request, `realtime-closed:${(event.params.reason ?? "none").slice(0, 80)}`).catch(() => undefined);
         break;
@@ -138,10 +169,19 @@ export class NativeVoiceSessionManager {
         // A late start response must be followed by stop before admitting a
         // replacement session on the same thread (SDP carries no session id).
         await session.start.catch(() => undefined);
-        if (!session.disconnected) await session.backend?.stop(session.request.threadId);
+        if (!session.realtimeClosed && !session.disconnected && session.startSent && session.threadId) {
+          await session.backend?.stop(session.threadId).catch((error: unknown) => {
+            if (!session.realtimeClosed && !session.disconnected) throw error;
+          });
+          session.realtimeClosed = true;
+        }
+        if (session.director) {
+          this.emit(session, { type: "draining" });
+          await session.director.retire();
+        }
         // The record that the billed realtime session ended.
         log.info("native voice session stopped", {
-          threadId: session.request.threadId,
+          threadId: session.threadId,
           cause: session.stopCause,
           established: session.established === true,
           disconnected: session.disconnected === true,
@@ -151,7 +191,6 @@ export class NativeVoiceSessionManager {
         // Keep ownership when the service could still be live. A retry or a
         // backend disconnect can release it; a second session cannot race it.
         session.stop = undefined;
-        if (session.disconnected) this.release(session);
         throw error;
       }
     })();
@@ -164,7 +203,15 @@ export class NativeVoiceSessionManager {
     for (const off of session.off.splice(0)) off();
     session.backend?.release();
     if (this.session === session) this.session = undefined;
-    session.emit({ type: "closed", sessionId: session.request.sessionId });
+    if (!session.ownerGone) session.emit({ type: "closed", sessionId: session.request.sessionId });
+  }
+
+  respond(owner: number, request: NativeVoiceResponse): void {
+    const session = this.session;
+    if (session?.owner !== owner || session.request.sessionId !== request.sessionId || !session.director) {
+      throw new Error("No Director voice request belongs to this window.");
+    }
+    session.director.respond(request);
   }
 
   allowsMicrophone(owner: number): boolean {
@@ -184,7 +231,7 @@ export class NativeVoiceSessionManager {
     const revision = session.cameraRevision = (session.cameraRevision ?? 0) + 1;
     try {
       if (!session.backend) throw new Error("Camera status has no live voice backend.");
-      await session.backend.text(session.request.threadId, cameraStatusText(enabled), "developer");
+      await session.backend.text(session.threadId!, cameraStatusText(enabled), "developer");
     } catch (error) {
       // An old enable failure must not revoke a later enable or a new session.
       if (enabled && session.cameraRevision === revision) session.cameraEnabled = false;
@@ -202,7 +249,10 @@ export class NativeVoiceSessionManager {
 
   stopOwner(owner: number, cause = "unspecified"): Promise<void> {
     const session = this.session;
-    return session?.owner === owner ? this.stop(owner, session.request, cause) : Promise.resolve();
+    if (session?.owner !== owner) return Promise.resolve();
+    session.ownerGone = true;
+    session.director?.abandonRequests();
+    return this.stop(owner, session.request, cause);
   }
 
   async cameraCue(owner: number, request: VoiceCameraCue): Promise<void> {
@@ -211,9 +261,9 @@ export class NativeVoiceSessionManager {
       throw new Error("Enable the camera in this voice session first.");
     }
     if (!session.backend) throw new Error("Camera cue has no live voice backend.");
-    const route = { threadId: session.request.threadId, sessionId: request.sessionId, cue: request.cue };
+    const route = { threadId: session.threadId, sessionId: request.sessionId, cue: request.cue };
     try {
-      await session.backend.text(session.request.threadId, cameraCueText(request.cue), "developer");
+      await session.backend.text(session.threadId!, cameraCueText(request.cue), "developer");
       log.info("camera cue appendText accepted by Codex", route);
     } catch (error) {
       log.warn("camera cue appendText failed", route);
@@ -233,11 +283,11 @@ export class NativeVoiceSessionManager {
     try {
       // In order: the voice reads numbered parts as one message.
       for (const part of typedMessageParts(request.text)) {
-        await backend.text(session.request.threadId, part);
+        await backend.text(session.threadId!, part);
       }
     } catch (error) {
       log.warn("typed voice message was not accepted", {
-        threadId: session.request.threadId,
+        threadId: session.threadId,
         length: request.text.length,
         error: error instanceof Error ? error.message.slice(0, 300) : "unknown",
       });

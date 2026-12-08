@@ -48,7 +48,7 @@ function voiceFixture() {
     }),
     stopNativeVoice: vi.fn(async () => {}), sendNativeVoiceText: vi.fn(async () => {}),
     onNativeVoiceEvent: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    openVoiceManager: vi.fn(async () => ({ status: "ready" as const, threadId: "sample-voice-manager", created: false })),
+    respondToNativeVoice: vi.fn(async () => {}),
     onAgentEvent: (listener) => { agentListeners.add(listener); return () => { agentListeners.delete(listener); }; },
   };
   const owner = getWindowNativeVoiceController(api);
@@ -291,7 +291,7 @@ it("keeps director voice through navigation and shows what its tools did", async
   render(<DirectorVoicePanel api={f.api} focus={{ id: "sample-first-thread", source: "codex", title: "Sample first thread" }} />);
   await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
   await waitFor(() => expect(f.owner.getView().status).toBe("listening"));
-  expect(vi.mocked(f.api.startNativeVoice).mock.calls[0][0]).toMatchObject({ threadId: "sample-voice-manager", mode: "director" });
+  expect(vi.mocked(f.api.startNativeVoice).mock.calls[0][0]).toMatchObject({ mode: "director" });
   expect(directorPanel()).toHaveTextContent("Looking at: Sample first thread");
 
   // The composer's toggle cannot start a second session, and leaving the
@@ -481,111 +481,64 @@ it("keeps an ended director panel until the operator closes it", async () => {
   expect(directorPanel()).toBeNull();
 });
 
-it("reports a Voice manager that cannot be opened instead of starting voice", async () => {
+it("reports a Director worker startup failure without acquiring the microphone", async () => {
   const f = voiceFixture();
-  vi.mocked(f.api.openVoiceManager!).mockResolvedValueOnce({ status: "failed", error: "Sample manager failure." });
+  vi.mocked(f.api.startNativeVoice).mockRejectedValueOnce(new Error("Sample worker failure."));
   render(<><DirectorVoicePanel api={f.api} /><Notices api={f.api} /></>);
   await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
-  await waitFor(() => expect(noticeCard("native-voice-error")).toHaveTextContent("Sample manager failure."));
-  expect(directorPanel()).toBeNull();
-  expect(f.api.startNativeVoice).not.toHaveBeenCalled();
+  await waitFor(() => expect(noticeCard("native-voice-error")).toHaveTextContent("Sample worker failure."));
   expect(f.capture).not.toHaveBeenCalled();
 });
 
-function agentEvents() {
-  const listeners = new Set<(event: AgentEvent) => void>();
-  const submitServerRequest = vi.fn(async () => ({ backend: "codex" as const, threadId: "sample-voice-manager", requestId: "sample-request" }));
-  return {
-    submitServerRequest,
-    desktopApi: {
-      onAgentEvent: (listener: (event: AgentEvent) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-      submitServerRequest,
-    } as never,
-    emit: (event: AgentEvent) => { act(() => { for (const listener of listeners) listener(event); }); },
-  };
-}
-
-const trustQuestion = (threadId: string) => ({
-  backend: "codex",
-  notification: {
-    method: "item/tool/requestUserInput",
+it("answers session-scoped input while the Director worker drains", async () => {
+  const f = voiceFixture();
+  render(<DirectorVoicePanel api={f.api} />);
+  await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
+  const { sessionId } = vi.mocked(f.api.startNativeVoice).mock.calls[0][0];
+  let finish!: () => void;
+  vi.mocked(f.api.stopNativeVoice).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: "End director voice" }));
+  const request = {
+    method: "item/tool/requestUserInput" as const,
     params: {
-      threadId, turnId: "sample-turn", requestId: "sample-request",
+      threadId: "private-worker", turnId: "sample-turn", requestId: "sample-request",
       questions: [{
         id: "sample-question", header: "Trust directory", question: "Trust /sample/project?",
         isOther: false, isSecret: false,
         options: [{ label: "Trust directory", description: "Trust it." }, { label: "Cancel handoff", description: "Do not." }],
       }],
     },
-  },
-}) as unknown as AgentEvent;
-
-// Nobody reads the Voice manager thread. A question a tool asks there (here
-// handoff_task's directory trust) used to wait, unseen, until voice ended.
-it("answers the Voice manager's question from the director panel", async () => {
-  const f = voiceFixture();
-  const events = agentEvents();
-  render(<DirectorVoicePanel api={f.api} desktopApi={events.desktopApi} />);
-  await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
-  await waitFor(() => expect(f.owner.getView().status).toBe("listening"));
-
-  // Another thread's question is not the director's.
-  events.emit(trustQuestion("sample-other-thread"));
+  };
+  f.emit({ sessionId: "old-session", type: "request", request });
   expect(screen.queryByRole("group", { name: "Director voice is waiting on you" })).toBeNull();
-
-  events.emit(trustQuestion("sample-voice-manager"));
-  const request = screen.getByRole("group", { name: "Director voice is waiting on you" });
-  expect(request).toHaveTextContent("Trust /sample/project?");
+  f.emit({ sessionId, type: "request", request });
+  expect(screen.getByRole("group", { name: "Director voice is waiting on you" })).toHaveTextContent("Trust /sample/project?");
   fireEvent.click(screen.getByRole("button", { name: /Trust directory/ }));
-  await waitFor(() => expect(events.submitServerRequest).toHaveBeenCalledWith({
-    backend: "codex", threadId: "sample-voice-manager", turnId: "sample-turn", requestId: "sample-request",
-    response: { answers: { "sample-question": { answers: ["Trust directory"] } } },
+  await waitFor(() => expect(f.api.respondToNativeVoice).toHaveBeenCalledWith({
+    sessionId, requestId: "sample-request", response: { answers: { "sample-question": { answers: ["Trust directory"] } } },
   }));
-  await waitFor(() => expect(screen.queryByRole("group", { name: "Director voice is waiting on you" })).toBeNull());
-});
-
-// A question can outlive the session that raised it: the turn is still
-// blocked when director voice starts again.
-it("shows a Voice manager question that was already pending when voice opened", async () => {
-  const f = voiceFixture();
-  const events = agentEvents();
-  const pending = trustQuestion("sample-voice-manager").notification;
-  const readThread = vi.fn(async () => ({ pendingRequest: pending }));
-  render(<DirectorVoicePanel api={f.api} desktopApi={{ ...(events.desktopApi as object), readThread } as never} />);
-  await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
-  await waitFor(() => expect(screen.getByRole("group", { name: "Director voice is waiting on you" }))
-    .toHaveTextContent("Trust /sample/project?"));
-  expect(readThread).toHaveBeenCalledWith({ backend: "codex", threadId: "sample-voice-manager", includeTurns: false, limit: 1 });
-});
-
-it("drops a Voice manager question that was answered elsewhere", async () => {
-  const f = voiceFixture();
-  const events = agentEvents();
-  render(<DirectorVoicePanel api={f.api} desktopApi={events.desktopApi} />);
-  await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
-  await waitFor(() => expect(f.owner.getView().status).toBe("listening"));
-  events.emit(trustQuestion("sample-voice-manager"));
-  expect(screen.getByRole("group", { name: "Director voice is waiting on you" })).toBeInTheDocument();
-  events.emit({
-    backend: "codex",
-    notification: { method: "serverRequest/resolved", params: { threadId: "sample-voice-manager", requestId: "sample-request" } },
-  } as unknown as AgentEvent);
+  f.emit({ sessionId, type: "request" });
   expect(screen.queryByRole("group", { name: "Director voice is waiting on you" })).toBeNull();
+  await act(async () => finish());
 });
 
-it("offers the Voice manager thread for an approval the panel cannot show", async () => {
+it("shows the normal approval actions in the Director panel", async () => {
   const f = voiceFixture();
-  const events = agentEvents();
-  const onOpenThread = vi.fn();
-  render(<DirectorVoicePanel api={f.api} desktopApi={events.desktopApi} onOpenThread={onOpenThread} />);
+  render(<DirectorVoicePanel api={f.api} />);
   await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
-  await waitFor(() => expect(f.owner.getView().status).toBe("listening"));
-  events.emit({
-    backend: "codex",
-    notification: { method: "item/commandExecution/requestApproval", params: { threadId: "sample-voice-manager", requestId: "sample-approval" } },
-  } as unknown as AgentEvent);
-  fireEvent.click(screen.getByRole("button", { name: "Open Voice manager" }));
-  expect(onOpenThread).toHaveBeenCalledWith("sample-voice-manager");
+  const { sessionId } = vi.mocked(f.api.startNativeVoice).mock.calls[0][0];
+  f.emit({
+    sessionId,
+    type: "request",
+    request: {
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "private-worker", requestId: "sample-approval", command: "pwd", availableDecisions: ["accept", "decline"] },
+    },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Approve once" }));
+  await waitFor(() => expect(f.api.respondToNativeVoice).toHaveBeenCalledWith({
+    sessionId, requestId: "sample-approval", response: { decision: "accept" },
+  }));
 });
 
 it("resizes the director panel from its grip and remembers the size", async () => {
@@ -661,7 +614,7 @@ it("routes the mic to director voice where thread voice cannot open", async () =
   expect(toggle).toHaveAttribute("data-tooltip", expect.stringContaining("new thread"));
   fireEvent.click(toggle);
   await waitFor(() => expect(f.owner.getView().status).toBe("listening"));
-  expect(vi.mocked(f.api.startNativeVoice).mock.calls[0][0]).toMatchObject({ threadId: "sample-voice-manager", mode: "director" });
+  expect(vi.mocked(f.api.startNativeVoice).mock.calls[0][0]).toMatchObject({ mode: "director" });
   expect(toggle).toHaveAttribute("aria-pressed", "true");
 });
 

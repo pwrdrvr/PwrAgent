@@ -9,7 +9,7 @@ import type { ThreadStartResponse } from "@pwrdrvr/codex-app-server-protocol/v2"
 import { expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import { NativeVoiceSessionManager } from "../src/main/codex-app-server/native-voice-session";
-import { openVoiceManagerThread } from "../src/main/native-voice/voice-manager-thread";
+import { VOICE_MANAGER_AGENT_INSTRUCTIONS } from "../src/main/native-voice/voice-manager-thread";
 
 // From the repository root, set PWRAGENT_VOICE_PROBE_CODEX to the absolute
 // path of a Codex 0.174.0 binary and run:
@@ -18,7 +18,7 @@ import { openVoiceManagerThread } from "../src/main/native-voice/voice-manager-t
 const codex = process.env.PWRAGENT_VOICE_PROBE_CODEX;
 if (!codex) throw new Error("Set PWRAGENT_VOICE_PROBE_CODEX to a Codex binary");
 
-it("delivers the current workspace policy to the first delegated lookup after an upgrade", async () => {
+it("delivers the current policy to a private worker after an upgrade", async () => {
   const root = await mkdtemp(join(tmpdir(), "voice-manager-reopen-"));
   const workspace = join(root, "manager");
   const requests: string[] = [];
@@ -137,27 +137,28 @@ type = "conversational"
     await original.close();
 
     const reopened = await launch();
-    // Director opens its manager and refreshes the workspace before acquiring
-    // the Codex session, which resumes the remembered thread.
-    expect(await openVoiceManagerThread({
-      workspaceDir: () => workspace,
-      listThreadIds: async () => new Set([threadId]),
-      overlayStore: {
-        getVoiceManagerThread: () => ({ backend: "codex", threadId }),
-        getThreadOverlayState: async () => ({ tokenMiserEnabled: false }),
-      } as never,
-    })).toEqual({ status: "ready", threadId, created: false });
-    await reopened.request("thread/resume", { threadId, cwd: workspace, excludeTurns: true });
-    const session = new NativeVoiceSessionManager(async () => ({
-      start: async (params) => { await reopened.request("thread/realtime/start", params); },
-      stop: async () => { await reopened.request("thread/realtime/stop", { threadId }); },
-      text: async () => {}, release: () => {}, onEvent: () => () => {}, onDisconnect: () => () => {},
-    }));
-    const voice = { threadId, sessionId: "reopened", mode: "director" as const, sdp: transport.sdp };
+    const session = new NativeVoiceSessionManager(async () => { throw new Error("Unexpected Thread voice"); }, async () => {
+      const { thread: worker } = await reopened.request("thread/start", {
+        cwd: workspace, ephemeral: true,
+        developerInstructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        config: { thread_unload_delay_secs: 0 },
+      }) as ThreadStartResponse;
+      expect(worker.id).not.toBe(threadId);
+      expect(worker.ephemeral).toBe(true);
+      return {
+        threadId: worker.id,
+        start: async (params) => { await reopened.request("thread/realtime/start", params); },
+        stop: async () => { await reopened.request("thread/realtime/stop", { threadId: worker.id }); },
+        retire: async () => { await reopened.request("thread/unsubscribe", { threadId: worker.id }); },
+        respond: () => {}, abandonRequests: () => {},
+        text: async () => {}, release: () => {}, onEvent: () => () => {}, onDisconnect: () => () => {},
+      };
+    });
+    const voice = { sessionId: "reopened", mode: "director" as const, sdp: transport.sdp };
     await lookup(reopened, () => session.start(1, voice, () => {}));
     await session.stop(1, voice);
 
-    // The test's oracle is the model-facing Responses input for the resumed turn.
+    // The test's oracle is the model-facing Responses input for the first private turn.
     const policy = "Do not send a preamble, acknowledgment, or progress message.";
     expect(requests).toHaveLength(2);
     expect(requests[0]?.includes(policy), "legacy model request").toBe(false);

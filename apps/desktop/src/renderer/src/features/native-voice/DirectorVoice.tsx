@@ -1,7 +1,8 @@
 import { cameraCueLabel, VoiceCameraButton, VoiceCameraDock } from "./VoiceCameraButton";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
-import { type AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { AppServerMcpElicitationRequestNotification, AppServerPendingRequestNotification, AppServerToolRequestUserInputNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import { buildPendingRequestActions, buildPendingRequestApprovalContext } from "@pwragent/shared/pending-request-response";
 import {
   type NavigationLaunchpadDraft,
   type NavigationThreadSummary,
@@ -11,18 +12,20 @@ import {
   type OperatorFocusSnapshot,
   type OperatorFocusView,
 } from "@pwragent/shared/contracts/star-map-tools";
-import type { NativeVoiceApi, NativeVoiceStopCause } from "../../../../shared/native-voice";
+import type { NativeVoiceApi, NativeVoiceResponse, NativeVoiceStopCause } from "../../../../shared/native-voice";
 import { CloseIcon, CopyIcon, MicIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { formatPrimaryAccel, isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
 import { useFloatingPanelRect, type FloatingPanelLimits } from "../../lib/useFloatingPanelRect";
 import { tooltipHandlers, useViewportTooltip } from "../../lib/useViewportTooltip";
+import { PendingApprovalCard } from "../thread-detail/PendingApprovalCard";
+import { PendingMcpInteraction } from "../thread-detail/PendingMcpInteraction";
+import { buildMcpElicitationResponse, createMcpElicitationState } from "../thread-detail/mcp-elicitation";
 import { PendingQuestionnaire } from "../thread-detail/PendingQuestionnaire";
 import {
   buildQuestionnaireResponse,
   createQuestionnaireState,
-  type PendingQuestionnaireState,
 } from "../thread-detail/questionnaire";
 import {
   getWindowNativeVoiceController,
@@ -51,10 +54,8 @@ export function isDirectorVoiceShortcut(event: KeyboardEvent): boolean {
   return event.code === "Space" && event.shiftKey && !event.altKey && isPlatformPrimaryAccel(event);
 }
 
-let pendingOpen: Promise<void> | undefined;
-
 /**
- * Start director voice on the Voice manager thread, or end it. Ending thread
+ * Start or end Director voice. Ending thread
  * voice is left to its own controls: the shortcut must not silently end a
  * conversation the operator started somewhere else.
  */
@@ -68,20 +69,7 @@ export function toggleDirectorVoice(
   if (isVoiceActive(view)) {
     return view.mode === "director" && view.status !== "stopping" ? controller.stop(cause) : Promise.resolve();
   }
-  if (pendingOpen) return pendingOpen;
-  pendingOpen = (async () => {
-    try {
-      const opened = await api.openVoiceManager?.();
-      if (!opened || opened.status === "failed") {
-        controller.reportError(opened?.error ?? "Director voice is not available in this window.", "director");
-        return;
-      }
-      await controller.start(opened.threadId, "director");
-    } finally {
-      pendingOpen = undefined;
-    }
-  })();
-  return pendingOpen;
+  return api.respondToNativeVoice ? controller.start(undefined, "director") : Promise.resolve();
 }
 
 /** The masthead mic: the always-visible "voice is on" indicator, in every lens. */
@@ -176,7 +164,7 @@ export function DirectorVoiceButton({ api }: { api: NativeVoiceApi }) {
 /** Registers the director shortcut for this window. */
 export function useDirectorVoiceShortcut(api: NativeVoiceApi | undefined): void {
   useEffect(() => {
-    if (!api?.openVoiceManager) return;
+    if (!api?.respondToNativeVoice) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || !isDirectorVoiceShortcut(event)) return;
       event.preventDefault();
@@ -264,136 +252,53 @@ export function useOperatorFocusPublisher(api: NativeVoiceApi | undefined, focus
   }, [api]);
 }
 
-/**
- * A question the Voice manager's turn is waiting on. Nobody reads that thread,
- * so a tool that asks the operator something there (a directory to trust, an
- * approval) would otherwise wait until the session ends. A questionnaire is
- * answered in place; anything else offers the thread itself.
- */
-export type VoiceManagerRequest =
-  | { kind: "questions"; state: PendingQuestionnaireState }
-  | { kind: "other"; requestId: string; method: string };
-
-const OTHER_REQUEST_METHODS = new Set([
-  "turn/requestApproval",
-  "review/requestApproval",
-  "item/commandExecution/requestApproval",
-  "item/fileChange/requestApproval",
-  "mcpServer/elicitation/request",
-]);
-
-export function voiceManagerRequestFrom(
-  event: AgentEvent,
-  threadId: string,
-): VoiceManagerRequest | "resolved" | undefined {
-  const notification = event.notification as { method: string; params: Record<string, unknown> };
-  if (event.backend !== "codex" || notification.params.threadId !== threadId) return undefined;
-  const requestId = notification.params.requestId;
-  if (typeof requestId !== "string") return undefined;
-  if (notification.method === "serverRequest/resolved") return "resolved";
-  if (notification.method === "item/tool/requestUserInput" && Array.isArray(notification.params.questions)) {
-    const state = createQuestionnaireState(event.notification as Parameters<typeof createQuestionnaireState>[0]);
-    return state ? { kind: "questions", state } : undefined;
-  }
-  return OTHER_REQUEST_METHODS.has(notification.method)
-    ? { kind: "other", requestId, method: notification.method }
-    : undefined;
-}
-
-function requestIdOf(request: VoiceManagerRequest): string {
-  return request.kind === "questions" ? request.state.requestId : request.requestId;
-}
-
-/**
- * The Voice manager's pending question: whatever main still holds when the
- * panel opens (a question can outlive the voice session that raised it), then
- * live requests and resolutions. A live event always wins over the read.
- */
-function useVoiceManagerRequest(
-  desktopApi: Pick<DesktopApi, "onAgentEvent" | "readThread"> | undefined,
-  threadId: string,
-) {
-  const [request, setRequest] = useState<VoiceManagerRequest>();
-  useEffect(() => {
-    if (!desktopApi?.onAgentEvent) return;
-    let live = false;
-    const off = desktopApi.onAgentEvent((event) => {
-      const next = voiceManagerRequestFrom(event, threadId);
-      if (next === "resolved") {
-        live = true;
-        const resolvedId = (event.notification.params as { requestId: string }).requestId;
-        setRequest((current) => current && requestIdOf(current) === resolvedId ? undefined : current);
-      } else if (next) {
-        live = true;
-        setRequest(next);
-      }
-    });
-    void desktopApi.readThread?.({ backend: "codex", threadId, includeTurns: false, limit: 1 })
-      .then((response) => {
-        if (live || !response.pendingRequest) return;
-        const pending = voiceManagerRequestFrom(
-          { backend: "codex", notification: response.pendingRequest } as AgentEvent,
-          threadId,
-        );
-        if (pending && pending !== "resolved") setRequest(pending);
-      })
-      .catch(() => undefined);
-    return off;
-  }, [desktopApi, threadId]);
-  return [request, setRequest] as const;
-}
-
-function VoiceManagerRequestCard({ desktopApi, onOpenThread, request, setRequest, threadId }: {
-  desktopApi?: Pick<DesktopApi, "submitServerRequest">;
-  onOpenThread?: (threadId: string) => void;
-  request: VoiceManagerRequest;
-  setRequest: (request: VoiceManagerRequest | undefined) => void;
-  threadId: string;
+function DirectorRequestCard({ controller, request, sessionId }: {
+  controller: NativeVoiceController;
+  request: AppServerPendingRequestNotification;
+  sessionId: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  if (request.kind === "other") {
-    return (
-      <div className="director-voice-panel__request" role="group" aria-label="Director voice is waiting on you">
-        <p className="director-voice-panel__request-title">Waiting on you</p>
-        <p className="director-voice-panel__request-text">The Voice manager needs an approval it cannot show here.</p>
-        {onOpenThread ? (
-          <button className="button button--primary" type="button" onClick={() => onOpenThread(threadId)}>
-            Open Voice manager
-          </button>
-        ) : null}
-      </div>
-    );
-  }
+  const [questions, setQuestions] = useState(() => request.method === "item/tool/requestUserInput" && Array.isArray(request.params.questions)
+    ? createQuestionnaireState(request as AppServerToolRequestUserInputNotification) : undefined);
+  const [elicitation, setElicitation] = useState(() => request.method === "mcpServer/elicitation/request"
+    ? createMcpElicitationState(request as AppServerMcpElicitationRequestNotification) : undefined);
+  const respond = async (response: NativeVoiceResponse["response"]) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await controller.respondToDirectorRequest(sessionId, request.params.requestId, response);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className="director-voice-panel__request" role="group" aria-label="Director voice is waiting on you">
-      <PendingQuestionnaire
-        busy={busy}
-        state={request.state}
-        onChange={(state) => setRequest({ kind: "questions", state })}
-        onSubmit={async (state) => {
-          if (!desktopApi?.submitServerRequest) {
-            setError("This window cannot answer the Voice manager.");
-            return;
-          }
-          setBusy(true);
-          setError(undefined);
-          try {
-            await desktopApi.submitServerRequest({
-              backend: "codex",
-              threadId,
-              turnId: state.turnId,
-              requestId: state.requestId,
-              response: buildQuestionnaireResponse(state),
-            });
-            setRequest(undefined);
-          } catch (submitError) {
-            setError(submitError instanceof Error ? submitError.message : String(submitError));
-          } finally {
-            setBusy(false);
-          }
-        }}
-      />
+      {questions ? (
+        <PendingQuestionnaire
+          busy={busy}
+          state={questions}
+          onChange={setQuestions}
+          onSubmit={(state) => respond(buildQuestionnaireResponse(state))}
+        />
+      ) : elicitation ? (
+        <PendingMcpInteraction
+          busy={busy}
+          state={elicitation}
+          onChange={setElicitation}
+          onSubmit={(state, action) => respond(buildMcpElicitationResponse(state, action))}
+        />
+      ) : (
+        <PendingApprovalCard
+          actions={buildPendingRequestActions(request)}
+          busy={busy}
+          context={buildPendingRequestApprovalContext(request)}
+          request={request}
+          onRespond={(action) => respond(action.response)}
+        />
+      )}
       {error ? <p className="director-voice-panel__request-error" role="alert">{error}</p> : null}
     </div>
   );
@@ -404,11 +309,10 @@ const PANEL_EDGE = 16;
 
 type DirectorVoicePanelProps = {
   api: NativeVoiceApi;
-  desktopApi?: Pick<DesktopApi, "copyText" | "onAgentEvent" | "readThread" | "submitServerRequest">;
+  desktopApi?: Pick<DesktopApi, "copyText">;
   focus?: DirectorFocusThread;
   launchpad?: Pick<NavigationLaunchpadDraft, "directoryLabel">;
   factoryFocus?: OperatorFocusFactory;
-  onOpenThread?: (threadId: string) => void;
 };
 
 /**
@@ -432,7 +336,7 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
   const [shown, setShown] = useState<ShownDirectorVoice>();
   const closing = useRef(false);
   useEffect(() => controller.subscribe((next) => {
-    const live = next.mode === "director" && isVoiceActive(next) && next.threadId !== undefined;
+    const live = next.mode === "director" && isVoiceActive(next) && next.sessionId !== undefined;
     if (live) {
       setShown({ view: next });
       return;
@@ -445,7 +349,7 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
       if (current.endedAt !== undefined) {
         // A cue receipt can settle after the session ended; the kept
         // transcript takes the settled state rather than "sending…".
-        return next.mode === "director" && next.threadId === current.view.threadId
+        return next.mode === "director" && next.sessionId === current.view.sessionId
           && next.cameraCues !== undefined && next.cameraCues !== current.view.cameraCues
           ? { ...current, view: { ...current.view, cameraCues: next.cameraCues } }
           : current;
@@ -455,7 +359,7 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
       return closed ? undefined : { view: current.view, endedAt };
     });
   }), [controller]);
-  if (!shown?.view.threadId) return null;
+  if (!shown?.view.sessionId) return null;
   return (
     <OpenDirectorVoicePanel
       {...props}
@@ -474,7 +378,7 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
       onEnd={() => {
         if (view.status !== "stopping") void controller.stop("end-button");
       }}
-      threadId={shown.view.threadId}
+      sessionId={shown.view.sessionId}
       view={shown.endedAt === undefined ? shown.view : { ...shown.view, status: "idle", muted: false }}
     />
   );
@@ -501,6 +405,7 @@ function DirectorVoiceState({ action, controller, ended, view }: {
   const muted = !ended && view.status === "listening" && view.muted;
   const label = ended
     ? view.endedAfterAway ? "Ended while you were away" : view.endedAfterReply ? "Ended after the reply" : "Voice ended"
+    : view.status === "stopping" && view.audioEndedAt ? "Finishing Director request…"
     : live ? "Microphone live" : muted ? "Muted" : voiceStateLabel(view);
   return (
     <p
@@ -526,7 +431,7 @@ function DirectorVoiceState({ action, controller, ended, view }: {
 const PANEL_TOOLTIP_CLASS = "viewport-tooltip director-voice-panel__tooltip";
 
 function OpenDirectorVoicePanel({
-  api, controller, desktopApi, endedAt, factoryFocus, focus, launchpad, onClose, onEnd, onOpenThread, otherVoiceActive, threadId, view,
+  api, controller, desktopApi, endedAt, factoryFocus, focus, launchpad, onClose, onEnd, otherVoiceActive, sessionId, view,
 }: DirectorVoicePanelProps & {
   controller: NativeVoiceController;
   endedAt?: number;
@@ -534,10 +439,10 @@ function OpenDirectorVoicePanel({
   /** Ends the session and keeps the panel, with its transcript. */
   onEnd: () => void;
   otherVoiceActive: boolean;
-  threadId: string;
+  sessionId: string;
   view: VoiceView;
 }) {
-  const [request, setRequest] = useVoiceManagerRequest(desktopApi, threadId);
+  const request = view.pendingRequest;
   const tooltip = useViewportTooltip({ className: PANEL_TOOLTIP_CLASS });
   const { rect, moveHandleProps, resizeHandleProps } = useFloatingPanelRect({
     storageKey: "pwragent:director-voice-panel",
@@ -575,7 +480,7 @@ function OpenDirectorVoicePanel({
     >
       <header className="director-voice-panel__head" {...moveHandleProps}>
         <p className="director-voice-panel__title">Director voice</p>
-        <VoiceElapsed since={view.liveSince} until={endedAt} />
+        <VoiceElapsed since={view.liveSince} until={view.audioEndedAt ?? endedAt} />
         <div className="director-voice-panel__actions">
           {!ended ? <VoiceMicToggle controller={controller} tooltipClassName={PANEL_TOOLTIP_CLASS} view={view} /> : null}
           {!ended ? <VoiceCameraButton controller={controller} tooltipClassName={PANEL_TOOLTIP_CLASS} view={view} /> : null}
@@ -647,13 +552,12 @@ function OpenDirectorVoicePanel({
         view={view}
       />
       {looking ? <p className="director-voice-panel__focus">{looking}</p> : null}
-      {request ? (
-        <VoiceManagerRequestCard
-          desktopApi={desktopApi}
-          onOpenThread={onOpenThread}
+      {!ended && request ? (
+        <DirectorRequestCard
+          key={`${sessionId}:${request.params.requestId}`}
+          controller={controller}
           request={request}
-          setRequest={setRequest}
-          threadId={threadId}
+          sessionId={sessionId}
         />
       ) : null}
       <div className="director-voice-panel__feed">

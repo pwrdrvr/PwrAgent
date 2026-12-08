@@ -1,5 +1,5 @@
 import { CAMERA_SAMPLE_GAP_MS, CameraCueFilter, openVoiceCamera, type CameraCapture, type CameraGestureCue } from "./voice-camera";
-import type { NativeVoiceAction, NativeVoiceApi, NativeVoiceEvent, NativeVoiceMode, NativeVoiceStopCause } from "../../../../shared/native-voice";
+import type { NativeVoiceAction, NativeVoiceApi, NativeVoiceEvent, NativeVoiceMode, NativeVoiceResponse, NativeVoiceStopCause } from "../../../../shared/native-voice";
 import {
   CAMERA_GESTURES, CAMERA_HEAD_CUES, VOICE_CAMERA_CONVERSATION_LIMITS,
   type CameraCue, type VoiceCameraConversationLine, type VoiceCameraObservation,
@@ -7,7 +7,7 @@ import {
 
 export type VoiceCameraDiagnostics = {
   sessionId: string;
-  threadId: string;
+  threadId?: string;
   startedAt: number;
   observations: number;
   staleObservations: number;
@@ -57,6 +57,8 @@ export type VoiceView = {
   error?: string;
   /** Which kind of session this is, and the thread it talks through. Kept while stopping. */
   mode?: NativeVoiceMode;
+  sessionId?: string;
+  pendingRequest?: Extract<NativeVoiceEvent, { type: "request" }>["request"];
   threadId?: string;
   /** The operator muted their microphone; the session stays open. */
   muted: boolean;
@@ -70,6 +72,7 @@ export type VoiceView = {
   endedAfterAway?: boolean;
   /** When the session went live, for the elapsed-time label. Billing runs from here. */
   liveSince?: number;
+  audioEndedAt?: number;
   /** The last session ended itself: muted, with its reply finished. */
   endedAfterReply?: boolean;
   transcript: VoiceTranscriptRow[];
@@ -270,8 +273,8 @@ export class NativeVoiceController {
    * turns that start after this are seen as events, and a running one must
    * not let a muted session end before it reports.
    */
-  async start(threadId: string, mode: NativeVoiceMode = "thread", options: { turnActive?: boolean } = {}): Promise<void> {
-    if (this.resources) return;
+  async start(threadId: string | undefined, mode: NativeVoiceMode = "thread", options: { turnActive?: boolean } = {}): Promise<void> {
+    if (this.resources || (mode === "thread" && !threadId)) return;
     const resources: Resources = {
       id: this.platform.id(), started: false, accepted: false, activating: false, cancelled: false,
       turnActive: options.turnActive === true,
@@ -279,10 +282,10 @@ export class NativeVoiceController {
     this.resources = resources;
     this.openRows.clear();
     this.publish({
-      status: "checking", error: undefined, mode, threadId, muted: false,
-      liveSince: undefined, endedAfterReply: undefined, endedAfterAway: undefined, camera: undefined, cameraWarming: undefined, cameraCue: undefined, cameraError: undefined, cameraOffered: undefined, cameraDiagnostics: undefined, transcript: [], actions: [], cameraCues: [],
+      status: "checking", error: undefined, mode, threadId, muted: false, sessionId: resources.id, pendingRequest: undefined,
+      liveSince: undefined, audioEndedAt: undefined, endedAfterReply: undefined, endedAfterAway: undefined, camera: undefined, cameraWarming: undefined, cameraCue: undefined, cameraError: undefined, cameraOffered: undefined, cameraDiagnostics: undefined, transcript: [], actions: [], cameraCues: [],
     });
-    this.watchTurns(resources, threadId);
+    if (mode === "thread" && threadId) this.watchTurns(resources, threadId);
     try {
       const capability = await this.api.nativeVoiceCapability();
       if (!this.current(resources)) return;
@@ -313,7 +316,20 @@ export class NativeVoiceController {
         }
       };
       resources.off = this.api.onNativeVoiceEvent((event) => {
-        if (event.sessionId !== resources.id || !this.current(resources)) return;
+        if (event.sessionId !== resources.id || this.resources !== resources) return;
+        if (event.type === "request" && mode === "director") {
+          this.publish({ pendingRequest: event.request });
+          return;
+        }
+        if (event.type === "draining" && mode === "director") {
+          this.publish({ audioEndedAt: this.view.audioEndedAt ?? Date.now() });
+          return;
+        }
+        if (!this.current(resources)) {
+          if (mode === "director" && event.type === "action") this.onEvent(resources, event, transceiver.sender);
+          if (mode === "director" && event.type === "closed" && !resources.stop) void this.stop("backend-closed");
+          return;
+        }
         this.onEvent(resources, event, transceiver.sender);
       });
       resources.timer = setTimeout(() => this.fail(resources, new Error("Voice did not connect within 25 seconds. Check Codex access and try again.")), 25_000);
@@ -322,7 +338,8 @@ export class NativeVoiceController {
       // trickle-ICE RPC in the Codex protocol.
       await this.gatherIce(resources);
       if (!this.current(resources)) return;
-      await this.api.startNativeVoice({ threadId, sessionId: resources.id, sdp: peer.localDescription!.sdp, mode });
+      const offer = { sessionId: resources.id, sdp: peer.localDescription!.sdp };
+      await this.api.startNativeVoice(mode === "director" ? { ...offer, mode } : { ...offer, mode, threadId: threadId! });
       if (!this.current(resources)) return;
       resources.accepted = true;
       await this.activate(resources, transceiver.sender);
@@ -377,6 +394,10 @@ export class NativeVoiceController {
         this.armMutedIdleEnd(resources);
         break;
       }
+      case "turn":
+        resources.turnActive = event.active;
+        this.armMutedIdleEnd(resources);
+        break;
       case "action": {
         const { type: _type, sessionId: _sessionId, ...action } = event;
         this.publish({ actions: [...this.view.actions, { ...action, seq: ++this.seq, at: Date.now() }].slice(-MAX_ACTION_ROWS) });
@@ -437,7 +458,7 @@ export class NativeVoiceController {
     clearTimeout(resources.timer);
     clearTimeout(resources.idleTimer);
     resources.finishIce?.();
-    resources.off?.();
+    if (this.view.mode !== "director") resources.off?.();
     resources.offTurns?.();
     if (resources.peer) {
       resources.peer.ontrack = null;
@@ -462,11 +483,19 @@ export class NativeVoiceController {
       this.publish({ status: "stop-error", error: error instanceof Error ? error.message : "Could not end voice. Try End voice again." });
     }).finally(() => {
       if (stopped) {
+        resources.off?.();
         if (this.resources === resources) this.resources = undefined;
-        if (!preserveError && this.view.status !== "error") this.publish({ status: "idle", muted: false });
+        if (!preserveError && this.view.status !== "error") this.publish({ status: "idle", muted: false, pendingRequest: undefined });
       } else resources.stop = undefined;
     });
     return resources.stop;
+  }
+
+  async respondToDirectorRequest(sessionId: string, requestId: string, response: NativeVoiceResponse["response"]): Promise<void> {
+    if (!this.api.respondToNativeVoice || this.resources?.id !== sessionId || this.view.mode !== "director") {
+      throw new Error("This Director voice request is no longer pending.");
+    }
+    await this.api.respondToNativeVoice({ sessionId, requestId, response });
   }
 
   dismissCameraError(): void { this.publish({ cameraError: undefined }); }
@@ -529,7 +558,7 @@ export class NativeVoiceController {
     const filter = new CameraCueFilter();
     const completed: number[] = [];
     let diagnostics: VoiceCameraDiagnostics = {
-      sessionId: resources.id, threadId: this.view.threadId!, startedAt: Date.now(),
+      sessionId: resources.id, threadId: this.view.threadId, startedAt: Date.now(),
       observations: 0, staleObservations: 0, rateHz: 0, cuesAcknowledged: 0, filter: "Waiting for first decision",
     };
     const debug = (change: Partial<VoiceCameraDiagnostics>) => {
