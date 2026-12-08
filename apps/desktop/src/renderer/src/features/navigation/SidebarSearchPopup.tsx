@@ -229,8 +229,9 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
       settings: settingsSearch,
       remoteThreads: remoteRows,
       threadSearchPending: ownerSearch.loading,
+      peerSearchPending: remoteLoading,
     }),
-    [leadProjects, results, partialProjects, settingsSearch, remoteRows, ownerSearch.loading],
+    [leadProjects, results, partialProjects, settingsSearch, remoteRows, ownerSearch.loading, remoteLoading],
   );
   const projectCount = leadProjects.length + trailingProjects.length;
   // The "every match" row is a way into Settings search, not a result.
@@ -702,7 +703,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
           <div className="jump-palette__empty">
             <p role="status">{mention
               ? projectSearch.state?.error ? "Projects unavailable" : "No matching projects"
-              : settingsQuery
+              : settingsQuery && settingsSearch.total === 0
                 ? props.onJumpToProject ? "No threads, projects, or settings match" : "No threads or settings match"
                 : props.onJumpToProject ? "No threads or projects match" : "No threads match"}</p>
             {canSearchAll ? (

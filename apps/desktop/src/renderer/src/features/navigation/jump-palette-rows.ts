@@ -31,7 +31,9 @@ export function jumpResultKey(row: JumpResult): string {
  *   Settings rows can, and go above them, as the owner's threads do.
  * - Partial projects and Settings wait while the owner's thread search may
  *   still add a thread and none has arrived: until it answers they would be
- *   the first rows.
+ *   the first rows. Settings also wait for the peers' search while nothing
+ *   else is listed, so ↵ cannot open a setting a moment before a peer's
+ *   thread arrives. Once any row leads, a slow peer delays nothing.
  * - Settings show the first few matches, then one row that opens Settings
  *   search with every match.
  */
@@ -41,8 +43,10 @@ export function assembleJumpPaletteRows(input: {
   trailingProjects: readonly NavigationDirectoryView[];
   settings: { results: readonly SettingsSearchItem[]; total: number };
   remoteThreads: readonly NavigationThreadSummary[];
-  /** The thread search may still add a thread. */
+  /** The owner's thread search may still add a thread. */
   threadSearchPending: boolean;
+  /** Other instances may still answer with threads. */
+  peerSearchPending?: boolean;
 }): {
   rows: JumpResult[];
   /** The trailing projects shown, after the hold. */
@@ -52,7 +56,10 @@ export function assembleJumpPaletteRows(input: {
 } {
   const hold = input.threads.length === 0 && input.threadSearchPending;
   const trailingProjects = hold ? [] : input.trailingProjects;
-  const settingRows: JumpResult[] = hold || input.settings.results.length === 0 ? [] : [
+  const nothingElseListed = input.leadProjects.length + input.threads.length
+    + trailingProjects.length + input.remoteThreads.length === 0;
+  const holdSettings = hold || (Boolean(input.peerSearchPending) && nothingElseListed);
+  const settingRows: JumpResult[] = holdSettings || input.settings.results.length === 0 ? [] : [
     ...input.settings.results.map((item): JumpResult => ({ kind: "setting", item })),
     ...(input.settings.total > input.settings.results.length
       ? [{ kind: "settings-all", total: input.settings.total } as const]

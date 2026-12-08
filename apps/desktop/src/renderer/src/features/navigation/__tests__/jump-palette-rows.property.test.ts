@@ -31,9 +31,14 @@ function setting(id: string): SettingsSearchItem {
   return { id, kind: "field", label: id, path: ["General"], target: { section: "general" } };
 }
 
+// Each group is empty half the time: the rules that decide what ↵ opens bite
+// when only one group, Settings above all, has rows. Without the weight a run
+// of 100 rarely reached "only Settings matched" and missed a dropped hold.
 const ids = (prefix: string, max: number) =>
-  fc.uniqueArray(fc.integer({ min: 0, max: 30 }), { maxLength: max })
-    .map((values) => values.map((value) => `${prefix}${value}`));
+  fc.oneof(
+    fc.constant([] as number[]),
+    fc.uniqueArray(fc.integer({ min: 0, max: 30 }), { minLength: 1, maxLength: max }),
+  ).map((values) => values.map((value) => `${prefix}${value}`));
 
 const inputArbitrary = fc.record({
   leadProjects: ids("lead-", 2).map((keys) => keys.map(project)),
@@ -43,6 +48,7 @@ const inputArbitrary = fc.record({
   settingsExtra: fc.nat({ max: 20 }),
   remoteThreads: ids("remote-", 3).map((values) => values.map((id) => thread(id, true))),
   threadSearchPending: fc.boolean(),
+  peerSearchPending: fc.boolean(),
 });
 
 type Input = typeof inputArbitrary extends fc.Arbitrary<infer T> ? T : never;
@@ -58,6 +64,7 @@ function assemble(input: Input) {
     },
     remoteThreads: input.remoteThreads,
     threadSearchPending: input.threadSearchPending,
+    peerSearchPending: input.peerSearchPending,
   });
 }
 
@@ -80,10 +87,12 @@ describe("assembleJumpPaletteRows", () => {
         expect(settingRows).toEqual([]);
         expect(trailingProjects).toEqual([]);
       }
-      // Enter opens a setting only when no thread or project was found.
+      // Enter opens a setting only when no thread or project was found, and
+      // no search, this instance's or a peer's, could still find one.
       const first = rows[0];
       if (first && isSetting(first)) {
         expect(input.threadSearchPending && input.threads.length === 0).toBe(false);
+        expect(input.peerSearchPending).toBe(false);
         expect(input.leadProjects.length + input.threads.length + input.remoteThreads.length).toBe(0);
       }
     }));

@@ -32,7 +32,9 @@ Settings matches" row, which opens Settings searching for the query, where the
 description matches are too. Nothing is listed for an empty query or one
 narrowed with `@project`, and the group waits for the thread search to answer,
 as trailing projects do, so it never becomes the row ↵ opens before a thread
-could. `jump-palette-rows.property.test.ts` states these rules.
+could. While nothing else is listed it also waits for other instances to
+answer; once any row leads, a slow peer delays nothing.
+`jump-palette-rows.property.test.ts` states these rules.
 
 Choosing a result opens Settings at its route with a `SettingsOpenRequest`
 (`useSettingsRouteRequests`), and `SettingsScreen` issues the reveal once the

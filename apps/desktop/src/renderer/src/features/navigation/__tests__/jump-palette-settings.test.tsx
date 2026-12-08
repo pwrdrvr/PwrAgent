@@ -253,7 +253,8 @@ describe("the jump palette's Settings results", () => {
     // "countdown" is only in that setting's description. Settings search finds
     // it; the palette lists nothing, and ↵ searches message content as before.
     await type("countdown");
-    expect(await screen.findByText("No threads or settings match")).toBeInTheDocument();
+    // Settings search does find it, so the palette does not say no setting does.
+    expect(await screen.findByText("No threads match")).toBeInTheDocument();
     expect(screen.queryByRole("grid")).not.toBeInTheDocument();
     fireEvent.keyDown(paletteField(), { key: "Enter" });
     expect(searchAll).toHaveBeenCalledWith("countdown");

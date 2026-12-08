@@ -45,9 +45,11 @@ function loadCorpusModule(): Promise<SettingsSearchCorpusModule> {
 }
 
 /**
- * The palette's Settings results: what Settings search finds for `query`,
- * best first, from the same corpus and with the same requirements. Nothing
- * for an empty query; the palette lists recent threads then.
+ * The palette's Settings results for `query`, from Settings search's corpus,
+ * order and requirements. `results` holds only the first matches the query
+ * names (see `settingsSearchNamesItem`); `total` counts every match Settings
+ * search finds, descriptions included, for the "Show all" row that opens it.
+ * Nothing for an empty query; the palette lists recent threads then.
  */
 export function useJumpPaletteSettings(params: {
   /** Undefined on a surface without Settings results (the Star Map). */
