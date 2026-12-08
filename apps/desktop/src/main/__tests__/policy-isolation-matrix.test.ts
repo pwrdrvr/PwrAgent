@@ -393,7 +393,9 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
         expect(isLocalResourceCheckoutWebContents(win.webContents)).toBe(
           target === undefined && (kind === WINDOW_KIND_MAIN || kind === WINDOW_KIND_RESOURCES),
         );
-        expect(isFactoryWindowWebContents(win.webContents)).toBe(kind === WINDOW_KIND_FACTORY);
+        expect(isFactoryWindowWebContents(win.webContents)).toBe(
+          target === undefined && kind === WINDOW_KIND_FACTORY,
+        );
       }
     }
 

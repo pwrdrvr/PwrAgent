@@ -224,6 +224,20 @@ const registry = {
     _onProgress?: (event: CodexEnvironmentSetupProgressEvent) => void,
   ) => ({ backend: request.backend, threadId: request.threadId })),
   getLatestCodexConfigWarning: vi.fn(() => ({})),
+  readCodexTokenMiserHookConsent: vi.fn(async () => ({
+    id: "consent-1",
+    hooks: [],
+    status: "pending" as const,
+  })),
+  decideCodexTokenMiserHookConsent: vi.fn(async (_id: string, _decision: "approve" | "continue") => ({
+    id: "consent-1",
+    hooks: [],
+    status: "approved" as const,
+  })),
+  listCodexHooks: vi.fn(async () => ({
+    supported: true,
+    data: [],
+  })),
 };
 
 const federationMock = vi.hoisted(() => {
@@ -2179,6 +2193,84 @@ describe("agent ipc", () => {
     expect(federationWindowSend).toHaveBeenCalledTimes(1);
 
     disposeAgentIpcHandlers();
+  });
+
+  it("blocks remote Federation viewers from reading or deciding local Token Miser hook consent and listing Codex hooks", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const {
+      AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+      AGENT_LIST_CODEX_HOOKS_CHANNEL,
+      AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+
+    registry.readCodexTokenMiserHookConsent.mockClear();
+    registry.decideCodexTokenMiserHookConsent.mockClear();
+    registry.listCodexHooks.mockClear();
+    registerAgentIpcHandlers();
+
+    const readConsent = handlers.get(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL)!;
+    const decideConsent = handlers.get(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL)!;
+    const listHooks = handlers.get(AGENT_LIST_CODEX_HOOKS_CHANNEL)!;
+
+    const localEvent = { sender: { id: 1 } };
+    const remoteViaChannelEvent = { sender: { id: 501 } };
+    const remoteViaRegistryEvent = { sender: { id: 502 } };
+    channelSubscriberTargets.set(501, { scope: "remote", instanceId: "peer-channel" });
+    const unregisterRegistry = registerFederationWindowWebContents(502, {
+      scope: "remote",
+      instanceId: "peer-registry",
+    });
+
+    try {
+      // Positive controls: local main window reaches registry methods with exact arguments.
+      await expect(readConsent(localEvent, { revealDeclined: true, includeSettled: false })).resolves.toMatchObject({
+        id: "consent-1",
+        status: "pending",
+      });
+      expect(registry.readCodexTokenMiserHookConsent).toHaveBeenCalledExactlyOnceWith({
+        revealDeclined: true,
+        includeSettled: false,
+      });
+
+      await expect(decideConsent(localEvent, "consent-1", "approve")).resolves.toMatchObject({
+        id: "consent-1",
+        status: "approved",
+      });
+      expect(registry.decideCodexTokenMiserHookConsent).toHaveBeenCalledExactlyOnceWith("consent-1", "approve");
+
+      await expect(listHooks(localEvent, {})).resolves.toEqual({ supported: true, data: [] });
+      expect(registry.listCodexHooks).toHaveBeenCalledTimes(1);
+
+      // Invalid decision payload rejected locally before touching registry.
+      await expect(decideConsent(localEvent, "consent-1", "deny")).rejects.toThrow("Invalid Token Miser hook consent decision.");
+      await expect(decideConsent(localEvent, 123 as unknown as string, "approve")).rejects.toThrow("Invalid Token Miser hook consent decision.");
+      // Explicit remote federationTarget on listCodexHooks rejected.
+      await expect(listHooks(localEvent, {
+        federationTarget: { scope: "remote", instanceId: "peer-explicit" },
+      })).rejects.toThrow("Listing Codex hooks over Federation is not supported yet.");
+
+      registry.readCodexTokenMiserHookConsent.mockClear();
+      registry.decideCodexTokenMiserHookConsent.mockClear();
+      registry.listCodexHooks.mockClear();
+
+      // Remote viewers (registered via window-channels OR federation-window-registry) are blocked fail-closed.
+      for (const remoteEvent of [remoteViaChannelEvent, remoteViaRegistryEvent]) {
+        await expect(readConsent(remoteEvent, { revealDeclined: true, includeSettled: true })).resolves.toBeNull();
+        await expect(decideConsent(remoteEvent, "consent-1", "approve"))
+          .rejects.toThrow("local operator window");
+        await expect(listHooks(remoteEvent, {}))
+          .rejects.toThrow("Listing Codex hooks over Federation is not supported yet.");
+      }
+
+      expect(registry.readCodexTokenMiserHookConsent).not.toHaveBeenCalled();
+      expect(registry.decideCodexTokenMiserHookConsent).not.toHaveBeenCalled();
+      expect(registry.listCodexHooks).not.toHaveBeenCalled();
+    } finally {
+      unregisterRegistry();
+      channelSubscriberTargets.delete(501);
+      disposeAgentIpcHandlers();
+    }
   });
 });
 

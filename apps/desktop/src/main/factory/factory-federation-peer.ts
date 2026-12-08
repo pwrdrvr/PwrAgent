@@ -263,23 +263,29 @@ export function remapPeerLocalItemsForViewer(params: {
   viewerProjectsByRepoKey: ReadonlyMap<string, { projectKey: string; projectLabel: string }>;
 }): FactoryLocalItem[] {
   const { items, instanceId, instanceLabel, peerStatus = "connected", viewerProjectsByRepoKey } = params;
+  const online = peerStatus === "connected";
   const result: FactoryLocalItem[] = [];
   const seenKeys = new Set<string>();
 
   for (const item of items) {
     if (result.length >= FACTORY_PEER_LOCAL_ITEMS_LIMIT) break;
+    if (typeof item.backend !== "string" || !isAppServerBackendKind(item.backend)) continue;
+    const threadId = typeof item.threadId === "string" ? item.threadId.trim() : "";
+    if (!threadId) continue;
     const normalizedRepo = normalizeCanonicalRepositoryKey(item.repositoryKey);
     if (!normalizedRepo) continue;
     const viewerProject = viewerProjectsByRepoKey.get(normalizedRepo);
     if (!viewerProject) continue;
 
     const ownerProjectKey = item.ownerProjectKey ?? item.projectKey;
-    const key: `thread:${string}` = `thread:${instanceId}:${item.backend}:${item.threadId}`;
+    const key: `thread:${string}` = `thread:${instanceId}:${item.backend}:${threadId}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
 
     result.push({
       ...item,
+      threadId,
+      agentRunning: online && item.agentRunning,
       key,
       projectKey: viewerProject.projectKey,
       projectLabel: viewerProject.projectLabel,
@@ -287,7 +293,7 @@ export function remapPeerLocalItemsForViewer(params: {
       ownerProjectKey,
       threadRef: buildThreadUrl({
         backend: item.backend,
-        threadId: item.threadId,
+        threadId,
         instanceId,
       }),
       peer: {

@@ -35,6 +35,7 @@ import {
 import type { ReadQueuedTurnRequest, ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { issueProviderDiscoveryPermit } from "../../settings/provider-discovery-permit";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import {
   federationTargetForChannelSubscriber,
   isLocalMainWindowWebContents,
@@ -1693,19 +1694,35 @@ export function registerAgentIpcHandlers(): void {
     },
   );
 
+  const isRemoteViewerSender = (event: IpcMainInvokeEvent | undefined): boolean => {
+    const sender = event?.sender;
+    return Boolean(
+      sender
+      && (isFederationWindowWebContents(sender)
+        || federationTargetForChannelSubscriber(sender)?.scope === "remote"),
+    );
+  };
+
   ipcMain.removeHandler(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
   ipcMain.handle(
     AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
-    async (_event, options?: ReadCodexTokenMiserHookConsent): Promise<CodexTokenMiserHookConsent | null> =>
-      await registry.readCodexTokenMiserHookConsent({
+    async (event, options?: ReadCodexTokenMiserHookConsent): Promise<CodexTokenMiserHookConsent | null> => {
+      if (isRemoteViewerSender(event)) {
+        return null;
+      }
+      return await registry.readCodexTokenMiserHookConsent({
         revealDeclined: options?.revealDeclined === true,
         includeSettled: options?.includeSettled === true,
-      }),
+      });
+    },
   );
   ipcMain.removeHandler(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL);
   ipcMain.handle(
     AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
-    async (_event, id: string, decision: string): Promise<CodexTokenMiserHookConsent | null> => {
+    async (event, id: string, decision: string): Promise<CodexTokenMiserHookConsent | null> => {
+      if (isRemoteViewerSender(event)) {
+        throw new Error("Token Miser hook consent is available only on this profile's local operator window.");
+      }
       if (typeof id !== "string" || (decision !== "approve" && decision !== "continue")) {
         throw new Error("Invalid Token Miser hook consent decision.");
       }
@@ -1717,12 +1734,13 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_LIST_CODEX_HOOKS_CHANNEL,
     async (
-      _event,
+      event,
       request?: ListCodexHooksRequest,
     ): Promise<ListCodexHooksResponse> => {
       if (
-        request?.federationTarget
-        && isRemoteFederationTarget(request.federationTarget)
+        isRemoteViewerSender(event)
+        || (request?.federationTarget
+          && isRemoteFederationTarget(request.federationTarget))
       ) {
         throw new Error("Listing Codex hooks over Federation is not supported yet.");
       }

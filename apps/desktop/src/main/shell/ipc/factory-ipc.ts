@@ -45,6 +45,7 @@ import {
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { resolveFactoryUiCommand } from "../factory-command-bus";
 import { showFactoryWindow } from "../factory-window";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
 import { requestShowThread } from "../window-show-thread";
@@ -77,8 +78,29 @@ function isTopFrame(event: IpcMainInvokeEvent): boolean {
   return !!event.senderFrame && event.senderFrame === event.sender.mainFrame;
 }
 
+function isLocalMainWindow(event: IpcMainInvokeEvent): boolean {
+  return isTopFrame(event)
+    && !federationTargetForChannelSubscriber(event.sender)
+    && !isFederationWindowWebContents(event.sender)
+    && isLocalMainWindowWebContents(event.sender);
+}
+
+function isLocalFactoryWindow(event: IpcMainInvokeEvent): boolean {
+  return isTopFrame(event)
+    && !federationTargetForChannelSubscriber(event.sender)
+    && !isFederationWindowWebContents(event.sender)
+    && isFactoryWindowWebContents(event.sender);
+}
+
+function isLocalFactoryOperator(event: IpcMainInvokeEvent): boolean {
+  return isTopFrame(event)
+    && !federationTargetForChannelSubscriber(event.sender)
+    && !isFederationWindowWebContents(event.sender)
+    && (isLocalMainWindowWebContents(event.sender) || isFactoryWindowWebContents(event.sender));
+}
+
 function requireFactoryWindow(event: IpcMainInvokeEvent): void {
-  if (!isTopFrame(event) || !isFactoryWindowWebContents(event.sender)) {
+  if (!isLocalFactoryWindow(event)) {
     throw new Error("Open the Factory window in this profile.");
   }
 }
@@ -107,38 +129,35 @@ export function registerFactoryIpcHandlers(
 ): void {
   disposeFactoryIpcHandlers();
   ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
-    if (!isTopFrame(event) || !isLocalMainWindowWebContents(event.sender)) {
+    if (!isLocalMainWindow(event)) {
       throw new Error("Open Factory from the local sidebar.");
     }
     const sourceWindow = BrowserWindow.fromWebContents(event.sender);
     showFactoryWindow({ sourceWindow });
   });
   ipcMain.handle(FACTORY_ADMISSION_CHANNEL, (event, request: unknown) => {
-    if (!isTopFrame(event) || !isLocalMainWindowWebContents(event.sender)) {
+    if (!isLocalMainWindow(event)) {
       throw new Error("Factory admission is available to this profile's local operator.");
     }
     if (!admission) throw new Error("Factory requires an active owner profile.");
     return admission.command(request);
   });
   ipcMain.handle(FACTORY_AUTOPILOT_CHANNEL, (event, request: unknown) => {
-    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
-      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+    if (!isLocalFactoryOperator(event)) {
       throw new Error("Factory Autopilot is available to this profile's local operator.");
     }
     if (!autopilot) throw new Error("Factory Autopilot requires an active owner profile.");
     return autopilot(request);
   });
   ipcMain.handle(FACTORY_DELIVERY_LOOP_CHANNEL, (event, request: unknown) => {
-    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
-      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+    if (!isLocalFactoryOperator(event)) {
       throw new Error("Factory delivery loop is available to this profile's local operator.");
     }
     if (!deliveryLoop) throw new Error("Factory delivery loop requires an active owner profile.");
     return deliveryLoop(request);
   });
   ipcMain.handle(FACTORY_LANDING_CHANNEL, (event, request: unknown) => {
-    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
-      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+    if (!isLocalFactoryOperator(event)) {
       throw new Error("Factory landing is available to this profile's local operator.");
     }
     if (!landing) throw new Error("Factory landing requires an active owner profile.");
@@ -157,8 +176,7 @@ export function registerFactoryIpcHandlers(
     [FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, "saveFactoryWorkflowLibrary"],
   ] as const) {
     ipcMain.handle(channel, (event, request) => {
-      if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
-        || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+      if (!isLocalFactoryOperator(event)) {
         throw new Error("Factory actions require the local operator window.");
       }
       if (!owner[method]) throw new Error("Factory requires an active owner profile.");
@@ -166,24 +184,21 @@ export function registerFactoryIpcHandlers(
     });
   }
   ipcMain.handle(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, (event) => {
-    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
-      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+    if (!isLocalFactoryOperator(event)) {
       throw new Error("Factory actions require the local operator window.");
     }
     if (!owner.readFactoryWorkflowLibrary) return { workflows: [], snippets: [], assignments: {} };
     return owner.readFactoryWorkflowLibrary();
   });
   ipcMain.handle(FACTORY_LIST_SNOOZES_CHANNEL, (event) => {
-    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
-      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+    if (!isLocalFactoryOperator(event)) {
       throw new Error("Factory actions require the local operator window.");
     }
     if (!owner.listFactoryQueueSnoozes) return [];
     return owner.listFactoryQueueSnoozes();
   });
   ipcMain.handle(FACTORY_PROJECT_READ_CHANNEL, (event, request: unknown) => {
-    if (!isTopFrame(event)
-      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+    if (!isLocalFactoryOperator(event)) {
       throw new Error("Factory evidence is available to this profile's local operator.");
     }
     return owner.readFactoryProject(request);
@@ -215,7 +230,7 @@ export function registerFactoryIpcHandlers(
     if (!routed) throw new Error("Open the main PwrAgent window to view this thread.");
   });
   ipcMain.handle(FACTORY_UI_COMMAND_RESULT_CHANNEL, (event, result: unknown) => {
-    if (!isTopFrame(event) || !isFactoryWindowWebContents(event.sender)) return;
+    if (!isLocalFactoryWindow(event)) return;
     if (!isFactoryUiCommandResult(result)) return;
     resolveFactoryUiCommand({ senderId: event.sender.id, result });
   });
