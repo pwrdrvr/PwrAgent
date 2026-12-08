@@ -248,10 +248,17 @@ describe("desktop messaging RBAC store, service, and IPC boundary matrices", () 
       policyVersion: RBAC_POLICY_VERSION,
     });
 
-    // Writing identical policy is a no-op (does not rewrite file needlessly).
-    const beforeMtime = fs.statSync(configPath, { bigint: true }).mtimeNs;
-    writeRbacPolicy(fromToml, storeOptions);
-    expect(fs.statSync(configPath, { bigint: true }).mtimeNs).toBe(beforeMtime);
+    // Writing identical policy is a no-op (does not rewrite or rename the file).
+    const writeSpy = vi.spyOn(fs, "writeFileSync");
+    const renameSpy = vi.spyOn(fs, "renameSync");
+    try {
+      writeRbacPolicy(fromToml, storeOptions);
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(renameSpy).not.toHaveBeenCalled();
+    } finally {
+      writeSpy.mockRestore();
+      renameSpy.mockRestore();
+    }
 
     // 3. TOML row sanitizers drop malformed rows identically to legacy JSON.
     fs.writeFileSync(
