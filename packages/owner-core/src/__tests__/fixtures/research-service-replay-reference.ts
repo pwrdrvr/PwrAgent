@@ -3,7 +3,8 @@
  * projections: every command and every turn or queue observation replays the
  * run's journal with `projectResearchRun`. The service is kept, unchanged
  * apart from its imports, the removed renderer snapshot and deliberate rule
- * changes (ownership after restart and redelivered worker-end observations), as the reference
+ * changes (including ownership after restart, redelivered worker-end observations,
+ * and unconfirmed resume cancellation), as the reference
  * for differential tests: the projection-based service must accept and refuse
  * the same commands and append the same events. Its in-memory storage answers
  * as it did, but replays a journal once per length. Nothing outside tests
@@ -681,7 +682,8 @@ export class ReplayResearchService {
       const resume = this.queuedResumes.get(key);
       if (resume && (!resume.turnId || approach.worker?.turnId !== resume.turnId)) continue;
       if (!resume && this.pendingStarts.has(key)) continue;
-      if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
+      if (approach.state === "starting" && !resume) await this.withdrawResume(id, approach.id, actor);
+      else if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
       else if (approach.state === "pending") {
         this.append(this.requireRun(id), `unstarted:${approach.id}`, actor, { type: "worker", approachId: approach.id, state: "stopped" });
         this.settleItemCancellation(id, approach.id);
@@ -723,7 +725,7 @@ export class ReplayResearchService {
 
   private async stopWorker(id: string, approachId: string, actor: ResearchActor, note?: string): Promise<void> {
     const approach = this.requireApproach(this.requireRun(id), approachId);
-    if (!approach.worker?.turnId) return;
+    if (!approach.worker?.turnId || (approach.state === "unknown" && approach.turnSince === undefined)) return;
     const worker = approach.worker;
     const key = JSON.stringify([id, approachId, worker.turnId]);
     let pending = this.workerStops.get(key);
@@ -885,7 +887,9 @@ export class ReplayResearchService {
       const approach = current.approaches.find((a) => a.worker && sameResearchThread(a.worker, thread) && a.worker.turnId === turnId);
       const key = `${run.id}:${approach?.id}`;
       const queued = this.queuedResumes.get(key);
-      const resuming = queued ? !queued.turnId : approach?.state === "starting" && this.pendingStarts.get(key) === "resume";
+      const resuming = queued ? !queued.turnId
+        : (approach?.state === "starting" && this.pendingStarts.get(key) === "resume")
+          || (approach?.state === "unknown" && approach.turnSince === undefined);
       if (!approach || resuming || ["ended", "stopped", "failed"].includes(approach.state) || this.turnEnded(current, approach.id, turnId)) {
         if (current.status === "stopping") this.finishStopping(current);
         continue;
@@ -990,7 +994,14 @@ export class ReplayResearchService {
     const key = `${id}:${approachId}`;
     const resume = this.queuedResumes.get(key);
     if (!resume) {
-      if (this.requireApproach(this.requireRun(id), approachId).state === "running") await this.stopWorker(id, approachId, actor, note);
+      const run = this.requireRun(id);
+      const approach = this.requireApproach(run, approachId);
+      if (approach.state === "running") await this.stopWorker(id, approachId, actor, note);
+      else if (approach.state === "starting") {
+        this.append(run, `resume-unconfirmed:${approachId}:${run.revision}`, actor, {
+          type: "worker", approachId, state: "unknown", note: "Could not confirm whether the resume message started. Check the worker thread.",
+        });
+      }
       return;
     }
     if (resume.withdrawal) return;
