@@ -1,5 +1,5 @@
-import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
 import type { ThreadInfoCardScenario } from "./thread-info-card-fixture";
 
 /**
@@ -70,11 +70,7 @@ for (const theme of ["dark", "light"]) {
   test(`thread card passes axe with unread to-dos and every Git row: ${theme}`, async ({ page }) => {
     await page.goto(`/thread-info-card.html?theme=${theme}&scenario=longest`);
     await expect(page.getByTestId("card")).toBeVisible();
-    const results = await new AxeBuilder({ page })
-      .include("[data-testid=card]")
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
-      .analyze();
+    const results = await runAxeAudit(page, "[data-testid=card]");
     expect(results.violations.map((violation) => violation.id)).toEqual([]);
   });
 }
@@ -88,11 +84,7 @@ test("thread card keeps WCAG 2.5.3 Label in Name while folder and branch rows sh
     const button = card.locator(`button[data-fact=${fact}]`);
     await button.click();
     await expect(button).toContainText("Copied");
-    const results = await new AxeBuilder({ page })
-      .include("[data-testid=card]")
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
-      .analyze();
+    const results = await runAxeAudit(page, "[data-testid=card]");
     expect(
       results.violations.map((violation) => violation.id),
       `axe violations during ${fact} Copied state`,
@@ -156,11 +148,7 @@ for (const viewportHeight of [460, 520]) {
     expect(expanded.scrollHeight).toBeGreaterThan(expanded.scrollClientHeight);
     expect(expanded.scrollTabIndex).toBe("0");
 
-    const axeResults = await new AxeBuilder({ page })
-      .include(".sidebar-thread-card")
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
-      .analyze();
+    const axeResults = await runAxeAudit(page, ".sidebar-thread-card");
     expect(
       axeResults.violations.map((violation) => violation.id),
       `axe violations while overflowing at ${viewportHeight}px`,

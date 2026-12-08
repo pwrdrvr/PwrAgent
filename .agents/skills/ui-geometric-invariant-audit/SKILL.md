@@ -54,12 +54,21 @@ Reuse the existing helpers instead of writing ad-hoc `page.evaluate` blocks. Che
 6. **Critical layout box preservation (`checkLayoutBoxPreserved`):** key editors/panes never collapse to `0×0` across same-frame sibling mounts/unmounts (e.g., Chromium size-container regressions).
 7. **Focus-ring containment (`checkFocusRingContainment`):** `:focus-visible` outline stays inside its clip container and never bleeds into an adjacent sticky barrier.
 8. **Popover bounds, dismissal, & focus restoration (`checkPopoverViewportBounds` + `checkPopoverDismissalContract`):** popovers stay in viewport, hold stable geometry while filtering, dismiss on outside `pointerdown` and `Escape`, and return focus to the trigger.
-9. **Fast PR-time accessibility (`AxeBuilder` + `checkLabelContentNameMatch` + `checkNoNestedInteractive`):** run WCAG 2.2 AA plus `["label-content-name-mismatch", "landmark-main-is-top-level", "landmark-no-duplicate-main", "landmark-unique"]` in both `dark` and `light` themes on the real rendered workbench.
+9. **Fast PR-time accessibility (`runAxeAudit` + `checkLabelContentNameMatch` + `checkNoNestedInteractive`):** run WCAG 2.2 AA and the extra name, ARIA role, and landmark rules in both `dark` and `light` themes on the real rendered workbench.
 10. **Priority truncation monotonicity:** primary identity (file name, PR `#1234`, thread title) stays readable until secondary metadata (folder path, repo prefix) yields.
 
 Living exemplars:
 - Chromium workbench & spec: [ui-invariants-workbench-fixture.tsx](../../../apps/desktop/renderer-layout/ui-invariants-workbench-fixture.tsx), [ui-invariants.spec.ts](../../../apps/desktop/renderer-layout/ui-invariants.spec.ts)
 - Vitest/jsdom interaction spec: [ui-interaction-invariants.test.tsx](../../../apps/desktop/src/renderer/src/test/__tests__/ui-interaction-invariants.test.tsx)
+
+### Run axe in two passes
+
+Use [`runAxeAudit`](../../../apps/desktop/renderer-layout/axe-audit.ts) to scan the same surface with two fresh builders, sequentially.
+
+1. Use `.withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])` to include `target-size`.
+2. Use `.withRules([...])` for `label-content-name-mismatch`, `aria-allowed-role`, `landmark-main-is-top-level`, `landmark-no-duplicate-main`, and `landmark-unique`. Apply the same include selector to both passes.
+
+Never chain `.options(...)` after `.withTags(...)`. It replaces the options object, discards the tag filter, and silently drops `target-size` from the scan. Both `.withTags(...)` and `.withRules(...)` set `runOnly`, so each needs its own builder. Assert that `target-size` and every requested extra rule appear in their respective results, counting passes, violations, incomplete checks, and inapplicable rules. An inapplicable result means the rule found no matching elements in the scanned surface.
 
 ## 4. Prove non-vacuity, mutation kill power, and zero flakiness
 
