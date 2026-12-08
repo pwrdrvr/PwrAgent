@@ -58,8 +58,11 @@ const INTERACTIVE_SELECTOR = [
   "[role=\"radio\"]",
   "[role=\"combobox\"]",
   "[role=\"switch\"]",
+  "[role=\"slider\"]",
   "[role=\"tab\"]",
   "[role=\"menuitem\"]",
+  "[role=\"menuitemcheckbox\"]",
+  "[role=\"menuitemradio\"]",
   "[role=\"option\"]",
 ].join(", ");
 
@@ -282,10 +285,16 @@ export function checkInteractiveHitTests(
     const cx = Math.min(Math.max(rect.left + rect.width / 2, minX + 1), maxX - 1);
     const cy = Math.min(Math.max(rect.top + rect.height / 2, minY + 1), maxY - 1);
     const computedStyle = getComputedStyle(control);
+    const parentStyle = control.parentElement ? getComputedStyle(control.parentElement) : null;
+    const parentClips = parentStyle !== null
+      && (parentStyle.overflowX === "hidden" || parentStyle.overflowX === "clip"
+        || parentStyle.overflowY === "hidden" || parentStyle.overflowY === "clip");
     const cornerRadius = Math.min(
       Math.max(
         Number.parseFloat(computedStyle.borderTopLeftRadius) || 0,
         Number.parseFloat(computedStyle.borderBottomRightRadius) || 0,
+        parentClips ? (Number.parseFloat(parentStyle.borderTopLeftRadius) || 0) : 0,
+        parentClips ? (Number.parseFloat(parentStyle.borderBottomRightRadius) || 0) : 0,
       ),
       rect.width / 2,
       rect.height / 2,
