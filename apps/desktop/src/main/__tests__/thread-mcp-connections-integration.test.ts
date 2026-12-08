@@ -3,8 +3,8 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   createKimiAcpRegistry,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import type { AcpMcpRegistrationSource } from "../acp/acp-client";
 import {
   describe,

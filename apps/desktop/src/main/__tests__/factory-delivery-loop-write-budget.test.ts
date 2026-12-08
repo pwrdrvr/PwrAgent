@@ -162,6 +162,46 @@ it("batches live delivery loop tick transitions and skips unchanged config or id
   });
 });
 
+it("commits once per Linear team change and once per reset to repo defaults", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-team-reset-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    now: () => ++clock,
+  });
+  const projectKey = "directory:/example/team-reset-budget";
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+  await runtime.command({ action: "set_trackers", projectKey, enabledTrackers: ["local"], redMainEnabled: true });
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // 1. Team change (1 commit); the same team again writes nothing (0 commits).
+    await runtime.command({ action: "set_linear_team", projectKey, linearTeamKey: "LAB" });
+    await runtime.command({ action: "set_linear_team", projectKey, linearTeamKey: "LAB" });
+    // 2. Reset clears both stored choices in one save (1 commit); a repeat writes nothing (0 commits).
+    await runtime.command({ action: "set_trackers", projectKey, enabledTrackers: null, redMainEnabled: null });
+    await runtime.command({ action: "set_trackers", projectKey, enabledTrackers: null, redMainEnabled: null });
+  });
+
+  expect(writes.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-team-change-and-reset",
+    note: "One commit for a Linear team change and one for clearing stored tracker and red-main choices; zero commits when either repeats unchanged.",
+    writes,
+  });
+});
+
 it("scopes live-tick SQLite diff reads and writes strictly to mutated issues (O(K) not O(N))", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-scaling-"));
   const db = StateDb.open(path.join(dir, "state.db"));

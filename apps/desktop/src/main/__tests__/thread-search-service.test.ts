@@ -9,6 +9,17 @@ import { ThreadSearchService } from "../thread-search/thread-search-service";
 import { ThreadSearchStore } from "../storage/thread-search-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
+const { searchLogInfo } = vi.hoisted(() => ({ searchLogInfo: vi.fn() }));
+vi.mock("../log", async (importOriginal) => {
+  const log = await importOriginal<typeof import("../log")>();
+  return {
+    ...log,
+    getMainLogger: (scope: string) => scope === "pwragent:thread-search"
+      ? { ...log.getMainLogger(scope), info: searchLogInfo }
+      : log.getMainLogger(scope),
+  };
+});
+
 let stateDb: StateDb;
 
 beforeEach(() => {
@@ -20,6 +31,45 @@ afterEach(() => {
 });
 
 describe("ThreadSearchService", () => {
+  it("keeps each quoted alternative intact in metadata and transcripts", async () => {
+    const service = buildService([
+      threadSummary({ id: "title", title: "ad hoc" }),
+      threadSummary({ id: "transcript", title: "Other topic" }),
+    ], "white oak");
+    const query = '"ad hoc" OR "white oak"';
+    expect((await service.search({ query, contentMode: "metadata" })).results.map(({ threadId }) => threadId))
+      .toEqual(["title"]);
+    const content = await service.search({ query, contentMode: "available" });
+    expect(content.results.map(({ threadId }) => threadId).sort()).toEqual(["title", "transcript"]);
+    expect(content.results.find(({ threadId }) => threadId === "transcript")?.snippets)
+      .toContainEqual(expect.objectContaining({ scope: "provider_content", text: "white oak" }));
+  });
+
+  it("selects no transcript candidates for a project-only query", async () => {
+    const store = new ThreadSearchStore(stateDb);
+    const lookup = vi.spyOn(store, "search");
+    const read = vi.fn(async () => readThreadResponse("No search terms"));
+    const service = new ThreadSearchService(store, async () => [
+      threadSummary({ projectKey: "/workspace/Orchard" }),
+    ], new ProviderTranscriptThreadSearchAdapter(read));
+    const result = await service.search({ query: "@orchard", contentMode: "available" });
+    expect(result.results.map(({ threadId }) => threadId)).toEqual(["thread"]);
+    expect(read).not.toHaveBeenCalled();
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("can find a prerequisite by its single-digit PR number without matching a longer number", async () => {
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => [
+      threadSummary({ id: "other", title: "More recent work", updatedAt: 2000 }),
+      threadSummary({ id: "owner", title: "Prerequisite work", updatedAt: 1000 }),
+    ], new ProviderTranscriptThreadSearchAdapter(async ({ threadId }) =>
+      readThreadResponse(threadId === "owner" ? "Follow up on PR #9." : "Follow up on PR #90.")));
+    const request = { query: "#9", limit: 1 } as const;
+    expect((await service.search({ ...request, contentMode: "metadata" })).results).toEqual([]);
+    const fallback = await service.search({ ...request, contentMode: "available" });
+    expect(fallback.results.map(({ threadId }) => threadId)).toEqual(["owner"]);
+  });
+
   it("keeps quoted phrases together in metadata search", async () => {
     const service = buildService([
       threadSummary({ id: "phrase", title: "An ad hoc task" }),
@@ -217,6 +267,41 @@ describe("ThreadSearchService", () => {
     expect(response.unavailableScopes).not.toContainEqual(
       expect.objectContaining({ scope: "provider_content", reason: "unsupported" }),
     );
+  });
+
+  it("finds a title without reading transcripts and keeps transcript-only matches opt-in for metadata callers", async () => {
+    const threads = [
+      threadSummary({ id: "title", title: "Orchard willow", updatedAt: 1000 }),
+      threadSummary({ id: "transcript", title: "Project notes", updatedAt: 2000 }),
+    ];
+    const read = vi.fn(async ({ threadId }: { threadId: string }) =>
+      readThreadResponse(threadId === "transcript" ? "Orchard willow" : "Different topic"));
+    const service = new ThreadSearchService(new ThreadSearchStore(stateDb), async () => threads,
+      new ProviderTranscriptThreadSearchAdapter(read));
+
+    const metadata = await service.search({ query: "orchard willow", contentMode: "metadata" },
+      undefined, { caller: "search_threads", callId: "title-lookup" });
+    expect(metadata.results.map(({ threadId }) => threadId)).toEqual(["title"]);
+    expect(metadata.searchedScopes).toEqual(["metadata", "projection"]);
+    expect(read).not.toHaveBeenCalled();
+    expect(searchLogInfo).toHaveBeenLastCalledWith("local thread search completed", {
+      callerReason: "search_threads", callId: "title-lookup", backend: "all", contentMode: "metadata",
+      durationMs: expect.any(Number), contentMs: expect.any(Number),
+      candidates: 0, transcriptReads: 0, readsByBackend: {}, providerErrors: 0, results: 1,
+    });
+
+    for (const contentMode of ["available", "required"] as const) {
+      read.mockClear();
+      const result = await service.search({ query: "orchard willow", contentMode },
+        undefined, { caller: "search_threads", callId: "content-lookup" });
+      expect(result.results.map(({ threadId }) => threadId)).toEqual(["transcript", "title"]);
+      expect(read.mock.calls.map(([{ threadId }]) => threadId)).toEqual(["title", "transcript"]);
+      expect(searchLogInfo).toHaveBeenLastCalledWith("local thread search completed", {
+        callerReason: "search_threads", callId: "content-lookup", backend: "all", contentMode,
+        durationMs: expect.any(Number), contentMs: expect.any(Number),
+        candidates: 2, transcriptReads: 2, readsByBackend: { codex: 2 }, providerErrors: 0, results: 2,
+      });
+    }
   });
 });
 

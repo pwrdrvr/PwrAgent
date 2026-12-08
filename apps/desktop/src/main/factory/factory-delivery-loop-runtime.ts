@@ -273,6 +273,7 @@ export interface FactoryDeliveryLoopRuntimeOptions {
 }
 
 export interface FactoryDeliveryLoopRuntime {
+  enrollDryRun(args: { projectKey: string; linearTeamKey?: string; linearProjectId?: string }): Promise<FactoryDeliveryLoopConfig>;
   command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot>;
   evaluateTick(input: {
     projectKey: string;
@@ -310,6 +311,7 @@ function toStoredDeliveryLoopConfig(
   next: FactoryDeliveryLoopConfig,
   stored: FactoryDeliveryLoopConfig | undefined,
   explicit: ReadonlySet<PolicyDerivedDeliveryLoopKey>,
+  cleared: ReadonlySet<PolicyDerivedDeliveryLoopKey> = new Set(),
 ): FactoryDeliveryLoopConfig {
   const persisted: FactoryDeliveryLoopConfig = {
     ...next,
@@ -319,7 +321,7 @@ function toStoredDeliveryLoopConfig(
     releaseLabel: stored?.releaseLabel ?? defaultFactoryDeliveryLoopConfig(next.projectKey, { now: 0 }).releaseLabel,
   };
   for (const key of POLICY_DERIVED_DELIVERY_LOOP_KEYS) {
-    if (explicit.has(key) || stored?.[key] !== undefined) continue;
+    if (!cleared.has(key) && (explicit.has(key) || stored?.[key] !== undefined)) continue;
     delete persisted[key];
   }
   return persisted;
@@ -329,15 +331,21 @@ function resolveDeliveryLoopConfigSources(
   stored: FactoryDeliveryLoopConfig | undefined,
   policy: FactoryPolicy | undefined,
 ): FactoryDeliveryLoopConfigSources {
+  // Where each setting comes from once the stored profile choice is cleared.
+  const trackersFallback = policy?.intake.trackers !== undefined
+    ? (policy.intake.trackersSource ?? "repo")
+    : "default";
+  const redMainFallback = policy?.intake.redMainSource ?? "default";
+  const trackersStored = stored?.enabledTrackers !== undefined;
+  const redMainStored = stored?.redMainEnabled !== undefined;
+  const overridesRepo = {
+    trackers: trackersStored && trackersFallback === "repo",
+    redMain: redMainStored && redMainFallback === "repo",
+  };
   return {
-    trackers: stored?.enabledTrackers !== undefined
-      ? "profile"
-      : policy?.intake.trackers !== undefined
-        ? (policy.intake.trackersSource ?? "repo")
-        : "default",
-    redMain: stored?.redMainEnabled !== undefined
-      ? "profile"
-      : policy?.intake.redMainSource ?? "default",
+    trackers: trackersStored ? "profile" : trackersFallback,
+    redMain: redMainStored ? "profile" : redMainFallback,
+    ...(overridesRepo.trackers || overridesRepo.redMain ? { overridesRepo } : {}),
   };
 }
 
@@ -986,11 +994,22 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
       return {
         action: "set_trackers",
         projectKey,
-        ...(input.enabledTrackers !== undefined
-          ? { enabledTrackers: parseEnabledTrackers(input.enabledTrackers) }
+        ...(input.enabledTrackers === null
+          ? { enabledTrackers: null }
+          : input.enabledTrackers !== undefined
+            ? { enabledTrackers: parseEnabledTrackers(input.enabledTrackers) }
+            : {}),
+        ...(input.redMainEnabled === null || typeof input.redMainEnabled === "boolean"
+          ? { redMainEnabled: input.redMainEnabled }
           : {}),
-        ...(typeof input.redMainEnabled === "boolean" ? { redMainEnabled: input.redMainEnabled } : {}),
       };
+    case "set_linear_team": {
+      const linearTeamKey = optionalText(input.linearTeamKey, 64);
+      if (!linearTeamKey) {
+        throw new Error("set_linear_team requires a 'linearTeamKey' field.");
+      }
+      return { action: "set_linear_team", projectKey, linearTeamKey };
+    }
     case "set_enrolled":
       if (typeof input.enrolled !== "boolean") {
         throw new Error("set_enrolled requires a boolean 'enrolled' field.");
@@ -1606,6 +1625,7 @@ export function createFactoryDeliveryLoopRuntime(
     githubConnected?: boolean;
     availableTrackers?: FactoryDeliveryLoopTrackerAvailability;
     policy?: FactoryPolicy;
+    policyTeamKey?: string;
   }> {
     const stored = store.readConfig(projectKey);
     const parsedPolicy = await options.readRepoPolicy?.(projectKey);
@@ -1613,6 +1633,42 @@ export function createFactoryDeliveryLoopRuntime(
     const policyTeamKey = linearTeamKeyHint
       ?? policy?.intake.linearTeam
       ?? await options.readLinearTeamKey?.(projectKey);
+    const { config, configSources } = mergeStoredConfig(projectKey, stored, policy, policyTeamKey);
+    const effectiveTeamKey = config.linearTeamKey;
+    if (options.checkTrackerAvailability) {
+      const availableTrackers = await options.checkTrackerAvailability({
+        projectKey,
+        config,
+        signal: abortController.signal,
+      });
+      return {
+        config,
+        ...(stored ? { stored } : {}),
+        configSources,
+        linearConnected: availableTrackers.linear,
+        githubConnected: availableTrackers.github,
+        availableTrackers,
+        ...(policy ? { policy } : {}),
+        ...(policyTeamKey ? { policyTeamKey } : {}),
+      };
+    }
+    return {
+      config,
+      ...(stored ? { stored } : {}),
+      configSources,
+      linearConnected: Boolean(effectiveTeamKey || stored?.enrolled),
+      ...(policy ? { policy } : {}),
+      ...(policyTeamKey ? { policyTeamKey } : {}),
+    };
+  }
+
+  /** Merges policy defaults into the stored config. Synchronous, so a caller can merge a fresh read. */
+  function mergeStoredConfig(
+    projectKey: string,
+    stored: FactoryDeliveryLoopConfig | undefined,
+    policy: FactoryPolicy | undefined,
+    policyTeamKey: string | undefined,
+  ): { config: FactoryDeliveryLoopConfig; configSources: FactoryDeliveryLoopConfigSources } {
     const effectiveTeamKey = stored?.linearTeamKey ?? policyTeamKey;
     const policyTrackers = policy?.intake.trackers !== undefined
       ? normalizeEnabledTrackers(policy.intake.trackers)
@@ -1650,29 +1706,7 @@ export function createFactoryDeliveryLoopRuntime(
           ? { specNeededThreshold: policy.triage.specNeededThreshold }
           : {}),
       };
-    if (options.checkTrackerAvailability) {
-      const availableTrackers = await options.checkTrackerAvailability({
-        projectKey,
-        config,
-        signal: abortController.signal,
-      });
-      return {
-        config,
-        ...(stored ? { stored } : {}),
-        configSources,
-        linearConnected: availableTrackers.linear,
-        githubConnected: availableTrackers.github,
-        availableTrackers,
-        ...(policy ? { policy } : {}),
-      };
-    }
-    return {
-      config,
-      ...(stored ? { stored } : {}),
-      configSources,
-      linearConnected: Boolean(effectiveTeamKey || stored?.enrolled),
-      ...(policy ? { policy } : {}),
-    };
+    return { config, configSources };
   }
 
   function requireLease(): void {
@@ -2358,6 +2392,35 @@ export function createFactoryDeliveryLoopRuntime(
     abortController.abort();
   }
 
+  function enrollmentChanged(projectKey: string, enrolled: boolean): void {
+    lastScheduledAtByProject.delete(projectKey);
+    if (schedulerTimer && enrolled) {
+      void runScheduledSweep().catch((error) => options.onSchedulerError?.(projectKey, error));
+    }
+  }
+
+  async function enrollDryRun({ projectKey, linearTeamKey, linearProjectId }: {
+    projectKey: string; linearTeamKey?: string; linearProjectId?: string;
+  }): Promise<FactoryDeliveryLoopConfig> {
+    requireLease();
+    const policyTeam = linearTeamKey ?? await options.readLinearTeamKey?.(projectKey);
+    requireLease();
+    const result = store.updateConfig(projectKey, (current) => {
+      if (current?.mode === "live" || (current?.enrolled
+        && (!linearTeamKey || linearTeamKey === current.linearTeamKey)
+        && (!linearProjectId || linearProjectId === current.linearProjectId))) return current;
+      const team = linearTeamKey ?? current?.linearTeamKey ?? policyTeam;
+      return {
+        ...(current ?? defaultFactoryDeliveryLoopConfig(projectKey)), enrolled: true, mode: "dry_run",
+        ...(team ? { linearTeamKey: team } : {}),
+        ...(linearProjectId ? { linearProjectId } : {}),
+        updatedAt: now(),
+      };
+    });
+    if (result.changed) enrollmentChanged(projectKey, true);
+    return result.config;
+  }
+
   async function command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot> {
     const cmd = parseCommand(rawRequest);
 
@@ -2436,19 +2499,26 @@ export function createFactoryDeliveryLoopRuntime(
 
     requireLease();
     const {
-      config: current,
-      stored: storedConfig,
       linearConnected,
       githubConnected,
       availableTrackers,
       policy: currentPolicy,
+      policyTeamKey,
     } = await resolveConfig(
       cmd.projectKey,
       cmd.action === "enroll" ? cmd.linearTeamKey : undefined,
     );
+    requireLease();
+    // Re-read after the awaits: from here to the save is synchronous, so the
+    // command applies to the latest row. Merging the read taken before the
+    // awaits would let this save erase a write that landed in between, such
+    // as another command or an agent's enrollDryRun.
+    const storedConfig = store.readConfig(cmd.projectKey);
+    const { config: current } = mergeStoredConfig(cmd.projectKey, storedConfig, currentPolicy, policyTeamKey);
     const updatedAt = now();
     let nextConfig: FactoryDeliveryLoopConfig = current;
     const explicitPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
+    const clearedPolicyKeys = new Set<PolicyDerivedDeliveryLoopKey>();
 
     switch (cmd.action) {
       case "enroll":
@@ -2465,17 +2535,38 @@ export function createFactoryDeliveryLoopRuntime(
           updatedAt,
         };
         break;
-      case "set_trackers":
-        if (cmd.enabledTrackers !== undefined) explicitPolicyKeys.add("enabledTrackers");
-        if (cmd.redMainEnabled !== undefined) explicitPolicyKeys.add("redMainEnabled");
-        nextConfig = {
-          ...current,
-          ...(cmd.enabledTrackers !== undefined
-            ? { enabledTrackers: normalizeEnabledTrackers(cmd.enabledTrackers) }
-            : {}),
-          ...(cmd.redMainEnabled !== undefined ? { redMainEnabled: cmd.redMainEnabled } : {}),
-          updatedAt,
-        };
+      case "set_trackers": {
+        nextConfig = { ...current, updatedAt };
+        if (cmd.enabledTrackers === null) {
+          // Clear the profile choice: the effective value falls back to the
+          // repo `.pwragent/FACTORY.md` (or config.toml) policy, else default.
+          clearedPolicyKeys.add("enabledTrackers");
+          const policyTrackers = currentPolicy?.intake.trackers !== undefined
+            ? normalizeEnabledTrackers(currentPolicy.intake.trackers)
+            : undefined;
+          delete nextConfig.enabledTrackers;
+          if (policyTrackers !== undefined) nextConfig.enabledTrackers = policyTrackers;
+        } else if (cmd.enabledTrackers !== undefined) {
+          explicitPolicyKeys.add("enabledTrackers");
+          nextConfig.enabledTrackers = normalizeEnabledTrackers(cmd.enabledTrackers);
+        }
+        if (cmd.redMainEnabled === null) {
+          clearedPolicyKeys.add("redMainEnabled");
+          delete nextConfig.redMainEnabled;
+          if (currentPolicy?.intake.redMain !== undefined) {
+            nextConfig.redMainEnabled = currentPolicy.intake.redMain;
+          }
+        } else if (cmd.redMainEnabled !== undefined) {
+          explicitPolicyKeys.add("redMainEnabled");
+          nextConfig.redMainEnabled = cmd.redMainEnabled;
+        }
+        lastSyncedIssuesByProject.delete(cmd.projectKey);
+        break;
+      }
+      case "set_linear_team":
+        explicitPolicyKeys.add("linearTeamKey");
+        // Unlike enroll, a team change never touches enrollment or mode.
+        nextConfig = { ...current, linearTeamKey: cmd.linearTeamKey, updatedAt };
         lastSyncedIssuesByProject.delete(cmd.projectKey);
         break;
       case "set_enrolled":
@@ -2694,17 +2785,22 @@ export function createFactoryDeliveryLoopRuntime(
       && cmd.action !== "transition_local_item"
       && cmd.action !== "record_operator_reply"
     ) {
-      const persisted = toStoredDeliveryLoopConfig(nextConfig, storedConfig, explicitPolicyKeys);
+      const persisted = toStoredDeliveryLoopConfig(
+        nextConfig,
+        storedConfig,
+        explicitPolicyKeys,
+        clearedPolicyKeys,
+      );
       store.saveConfig(persisted);
       nextSources = resolveDeliveryLoopConfigSources(persisted, currentPolicy);
     }
-    if (cmd.action === "enroll" || cmd.action === "set_enrolled" || cmd.action === "set_mode") {
-      lastScheduledAtByProject.delete(cmd.projectKey);
-      if (schedulerTimer && nextConfig.enrolled) {
-        void runScheduledSweep().catch((error) => {
-          options.onSchedulerError?.(cmd.projectKey, error);
-        });
-      }
+    if (
+      cmd.action === "enroll"
+      || cmd.action === "set_enrolled"
+      || cmd.action === "set_mode"
+      || cmd.action === "set_linear_team"
+    ) {
+      enrollmentChanged(cmd.projectKey, nextConfig.enrolled);
     }
     const storedIssues = store.listIssues(cmd.projectKey);
     const baseIssues = nextConfig.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
@@ -2730,6 +2826,7 @@ export function createFactoryDeliveryLoopRuntime(
 
   return {
     command,
+    enrollDryRun,
     evaluateTick: evaluateTickInternal,
     start,
     stop,

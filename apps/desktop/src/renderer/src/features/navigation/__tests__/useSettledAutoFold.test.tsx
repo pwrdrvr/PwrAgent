@@ -230,6 +230,21 @@ it("counts rows scrolled under the stuck divider as out of view, and holds the r
   expect(projectB.getBoundingClientRect().top).toBe(before);
 });
 
+it("counts rows under the selected thread's bottom dock as out of view", () => {
+  // The dock sits at the list's bottom edge and the region reserves its
+  // strip there. Rows only in that strip are hidden behind the card, so the
+  // section is left alone and folds.
+  layout.settledTop = 400 - 30;
+  const region = document.createElement("div");
+  region.className = "sidebar__scroll-region has-selected-thread-dock-bottom";
+  region.style.setProperty("--selected-thread-dock-reserve", "58px");
+  document.body.append(region);
+  render(<Harness />, { container: region });
+  advance(SETTLED_AUTO_FOLD_MS + SETTLED_AUTO_FOLD_SAMPLE_MS);
+  expect(folded()).toBe(true);
+  region.remove();
+});
+
 it("counts rows under a project header at the list's top as out of view (Chromium search)", () => {
   // The section's divider has scrolled away; its last 2px sit under the
   // header stuck at the top. They counted as in view and it never folded.

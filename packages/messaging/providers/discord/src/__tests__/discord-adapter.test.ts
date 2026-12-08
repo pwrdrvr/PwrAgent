@@ -180,6 +180,7 @@ describe("discord adapter", () => {
       "monitor",
       "schedule",
       "scheduled",
+      "p",
       "help",
     ]);
   });

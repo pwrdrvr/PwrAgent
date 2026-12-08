@@ -71,13 +71,16 @@ export function ResourceInspector(props: {
   onIntent: (intent: ResourceInspectorIntent) => void;
   onOpenThread: (thread: ResourceThreadRef) => void;
   /** The snapshot viewer's instance: its own threads are local links. */
+  missingResourceId?: string;
   localInstanceId?: string;
 }): ReactElement {
   const item = props.item;
   if (!item) {
     return (
       <aside aria-label="Resource detail" className="resources-inspector resources-inspector--empty">
-        <p>Select a resource to see its holder, queue and instructions.</p>
+        <p>{props.missingResourceId
+          ? <>This window’s resource list does not include <code>{props.missingResourceId}</code>.</>
+          : "Select a resource to see its holder, queue and instructions."}</p>
       </aside>
     );
   }

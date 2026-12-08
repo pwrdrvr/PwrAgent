@@ -73,6 +73,10 @@ import {
   type ThreadExecutionMode,
   type WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  SetThreadSettledRequest,
+  SetThreadSettledResponse,
+} from "@pwragent/shared/contracts/thread-settle";
 import {
   type MarkThreadSeenRequest,
   type MarkThreadSeenResponse,
@@ -487,6 +491,7 @@ export type BackendClient = {
    * which restart at an idle boundary instead.
    */
   rolloverAppServer?(params: { selection: number }): Promise<CodexAppServerRolloverOutcome>;
+  readAppServerGenerationStatus?(): { current: number };
   checkAppServerHealth?(settingsOverride?: CodexAppServerRecycleSettings): Promise<void>;
   maybeRecycleIdleAppServer?(params: {
     settings: CodexAppServerRecycleSettings;
@@ -1352,6 +1357,10 @@ export type AgentThreadActions = {
   setThreadParent?: (
     request: SetThreadParentRequest,
   ) => Promise<SetThreadParentResponse>;
+  /** Settles or unsettles a thread through the owner's own path. */
+  setThreadSettled?: (
+    request: SetThreadSettledRequest,
+  ) => Promise<SetThreadSettledResponse>;
 };
 
 /** The app-level Thread maintenance service, injected so the registry never

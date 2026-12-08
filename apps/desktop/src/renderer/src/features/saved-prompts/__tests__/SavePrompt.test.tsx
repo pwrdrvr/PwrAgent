@@ -1,0 +1,137 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SavedPrompt, SavedPromptSaveRequest } from "@pwragent/shared/saved-prompts";
+import { pressEscape, tabEscapes } from "../../../test/tab-walk";
+import { SavePromptButton, SavePromptHost, suggestSavedPromptName } from "../SavePrompt";
+
+const TEXT = "Use [$pwragent-scaling-audit](/skills/a/SKILL.md) and [$model-based-bug-hunt](/skills/b/SKILL.md) to fix it.";
+
+function renderHost(existing: SavedPrompt[] = [], withProject = true) {
+  const project = withProject ? { label: "repo", path: "/repo" } : undefined;
+  const listSavedPrompts = vi.fn(async () => ({ prompts: existing }));
+  const saveSavedPrompt = vi.fn(async (request: SavedPromptSaveRequest): Promise<SavedPrompt> => ({
+    id: "personal:/prompts/x.md",
+    name: request.name,
+    body: request.body,
+    source: "personal",
+    filePath: "/prompts/x.md",
+  }));
+  render(
+    <SavePromptHost desktopApi={{ listSavedPrompts, saveSavedPrompt }} project={project}>
+      <SavePromptButton text={TEXT} />
+    </SavePromptHost>,
+  );
+  return { listSavedPrompts, saveSavedPrompt };
+}
+
+async function openDialog() {
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Save as prompt" }));
+  });
+  return screen.getByRole("dialog", { name: "Save as prompt" });
+}
+
+describe("Save as prompt", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("names a prompt from its first words, skipping chip syntax", () => {
+    expect(suggestSavedPromptName(TEXT)).toBe("use-pwragent-scaling-audit-and-model-based-bug-hunt");
+    expect(suggestSavedPromptName("!!!")).toBe("prompt");
+  });
+
+  it("saves the message's text for this project by default", async () => {
+    const { saveSavedPrompt } = renderHost();
+    await openDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Scaling Hunt" } });
+    expect(screen.getByText("Type /scaling-hunt in the composer, or / then → to browse your prompts.")).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save prompt" }));
+    });
+    expect(saveSavedPrompt).toHaveBeenCalledWith({ name: "scaling-hunt", body: TEXT, projectPath: "/repo" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("replaces the prompt this scope already has under that name", async () => {
+    const existing: SavedPrompt = {
+      id: "personal:/prompts/hunt.md",
+      name: "hunt",
+      body: "old",
+      source: "personal",
+      projectPath: "/repo",
+      filePath: "/prompts/hunt.md",
+    };
+    const { saveSavedPrompt } = renderHost([existing]);
+    await openDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "hunt" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Replace prompt" })).toBeInTheDocument());
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Replace prompt" }));
+    });
+    expect(saveSavedPrompt).toHaveBeenCalledWith(expect.objectContaining({ id: existing.id, name: "hunt" }));
+  });
+
+  it("keeps Save off until it knows which prompts the name could replace", async () => {
+    let finishListing: (value: { prompts: SavedPrompt[] }) => void = () => undefined;
+    const listSavedPrompts = vi.fn(() => new Promise<{ prompts: SavedPrompt[] }>((resolve) => { finishListing = resolve; }));
+    const saveSavedPrompt = vi.fn(async (request: SavedPromptSaveRequest): Promise<SavedPrompt> => ({
+      id: "personal:/prompts/x.md", name: request.name, body: request.body, source: "personal", filePath: "/prompts/x.md",
+    }));
+    render(
+      <SavePromptHost desktopApi={{ listSavedPrompts, saveSavedPrompt }} project={{ label: "repo", path: "/repo" }}>
+        <SavePromptButton text={TEXT} />
+      </SavePromptHost>,
+    );
+    await openDialog();
+    expect(screen.getByRole("button", { name: "Save prompt" })).toBeDisabled();
+    await act(async () => {
+      finishListing({ prompts: [] });
+    });
+    expect(screen.getByRole("button", { name: "Save prompt" })).toBeEnabled();
+  });
+
+  it("replaces a hand-edited prompt whose project path ends in a separator", async () => {
+    const existing: SavedPrompt = {
+      id: "personal:/prompts/hunt.md",
+      name: "hunt",
+      body: "old",
+      source: "personal",
+      projectPath: "/repo/",
+      filePath: "/prompts/hunt.md",
+    };
+    renderHost([existing]);
+    await openDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "hunt" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Replace prompt" })).toBeInTheDocument());
+  });
+
+  it("offers only All projects for a thread without a project", async () => {
+    const { saveSavedPrompt } = renderHost([], false);
+    await openDialog();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save prompt" }));
+    });
+    expect(saveSavedPrompt).toHaveBeenCalledWith({ name: "use-pwragent-scaling-audit-and-model-based-bug-hunt", body: TEXT });
+  });
+
+  it("traps Tab and closes on Escape", async () => {
+    renderHost();
+    const dialog = await openDialog();
+    expect(tabEscapes(dialog)).toEqual({ forward: [], backward: [] });
+    act(() => {
+      pressEscape();
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows no button where saving is unavailable", () => {
+    render(
+      <SavePromptHost>
+        <SavePromptButton text={TEXT} />
+      </SavePromptHost>,
+    );
+    expect(screen.queryByRole("button", { name: "Save as prompt" })).not.toBeInTheDocument();
+  });
+});

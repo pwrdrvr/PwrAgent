@@ -111,6 +111,7 @@ const TELEGRAM_COMMAND_DESCRIPTIONS: Record<MessagingCommandVerb, string> = {
   monitor: "Monitor recent PwrAgent threads",
   schedule: "Schedule a message for this thread",
   scheduled: "List or manage scheduled messages",
+  p: "Send a saved prompt to this thread",
   help: "Show available PwrAgent commands",
 };
 

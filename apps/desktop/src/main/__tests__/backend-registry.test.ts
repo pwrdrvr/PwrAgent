@@ -1,6 +1,7 @@
 import {
   jeepStickerPageFixture,
   desktopNotificationServiceMock,
+  mainLoggerMock,
   requestShowThreadMock,
   pwragentDynamicTools,
   expectPwragentDynamicTools,
@@ -31,8 +32,9 @@ import {
   emitStartedTurn,
   discoverCodexBackendForTest,
   rememberCollapsedDirectoryWithPinnedThread,
+  createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
-import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { registryModules } from "../app-server/backend-registry-wiring";
 import fc from "fast-check";
 import { FEDERATION_BACKEND_METHODS, FEDERATION_BACKEND_METHOD_CAPABILITIES, registerFederationBackendHandlers, type FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
@@ -2440,14 +2442,14 @@ describe("DesktopBackendRegistry", () => {
         },
       },
     });
-    const ensureInstalled = vi.fn();
-    const ensurePluginSource = vi.fn();
     const resolveRuntime = vi.fn();
     const startBridge = vi.fn(async () => undefined);
     const closeBridge = vi.fn(async () => undefined);
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
     });
     const internals = registry as unknown as {
       prepareTokenMiserRuntime: () => Promise<void>;
@@ -2456,20 +2458,12 @@ describe("DesktopBackendRegistry", () => {
         start(): Promise<unknown>;
         close(): Promise<void>;
       };
-      tokenMiserPluginManager?: {
-        ensureInstalled: typeof ensureInstalled;
-        ensurePluginSource: typeof ensurePluginSource;
-      };
       resolveTokenMiserCodexRuntimeFn?: typeof resolveRuntime;
     };
     internals.tokenMiserStore = { flushAll: vi.fn(async () => {}) } as unknown as TokenMiserStore;
     internals.tokenMiserHookBridge = {
       start: startBridge,
       close: closeBridge,
-    };
-    internals.tokenMiserPluginManager = {
-      ensureInstalled,
-      ensurePluginSource,
     };
     internals.resolveTokenMiserCodexRuntimeFn = resolveRuntime;
 
@@ -2478,8 +2472,6 @@ describe("DesktopBackendRegistry", () => {
 
       expect(startBridge).toHaveBeenCalledOnce();
       expect(resolveRuntime).not.toHaveBeenCalled();
-      expect(ensureInstalled).not.toHaveBeenCalled();
-      expect(ensurePluginSource).not.toHaveBeenCalled();
     } finally {
       await registry.close();
     }
@@ -2517,12 +2509,12 @@ describe("DesktopBackendRegistry", () => {
         },
       },
     });
-    const ensureInstalled = vi.fn();
-    const ensurePluginSource = vi.fn();
     const resolveRuntime = vi.fn();
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
       resolveManagedTokenMiserActivationRequired: () => true,
     });
     const internals = registry as unknown as {
@@ -2533,20 +2525,12 @@ describe("DesktopBackendRegistry", () => {
         start(): Promise<unknown>;
         close(): Promise<void>;
       };
-      tokenMiserPluginManager?: {
-        ensureInstalled: typeof ensureInstalled;
-        ensurePluginSource: typeof ensurePluginSource;
-      };
       resolveTokenMiserCodexRuntimeFn?: typeof resolveRuntime;
     };
     internals.tokenMiserStore = { flushAll: vi.fn(async () => {}) } as unknown as TokenMiserStore;
     internals.tokenMiserHookBridge = {
       start: vi.fn(async () => undefined),
       close: vi.fn(async () => undefined),
-    };
-    internals.tokenMiserPluginManager = {
-      ensureInstalled,
-      ensurePluginSource,
     };
     internals.resolveTokenMiserCodexRuntimeFn = resolveRuntime;
 
@@ -2557,8 +2541,6 @@ describe("DesktopBackendRegistry", () => {
         "Running Codex runtime lacks the complete Token Miser activation and deferred-completion capability contract.",
       );
       expect(resolveRuntime).not.toHaveBeenCalled();
-      expect(ensureInstalled).not.toHaveBeenCalled();
-      expect(ensurePluginSource).not.toHaveBeenCalled();
     } finally {
       await registry.close();
     }
@@ -9481,6 +9463,41 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.lastStartThreadParams).not.toHaveProperty("worktreeBase");
 
     await registry.close();
+  });
+
+  it("does not log a worktree prepared by the launchpad as a local start", async () => {
+    const directoryPath = "/repo/app";
+    const directoryKey = `directory:${directoryPath}`;
+    const worktreePath = "/repo/app/.worktrees/child/app";
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}),
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: {
+        prepareLaunchpadWorkspace: vi.fn(async () => ({
+          cwd: worktreePath, repositoryPath: directoryPath, workMode: "worktree",
+        })),
+        recordCodexWorktreeOwnerThread: vi.fn(async () => {}),
+      } as never,
+    });
+    mainLoggerMock.info.mockClear();
+    try {
+      const created = await registry.materializeDirectoryLaunchpad({
+        directoryKey,
+        launchpad: {
+          directoryKey, directoryKind: "directory", directoryLabel: "app", directoryPath,
+          backend: "codex", executionMode: "default", prompt: "", workMode: "worktree",
+          createdAt: 1_000, updatedAt: 2_000,
+        },
+      });
+      expect(created.linkedDirectory).toMatchObject({
+        kind: "worktree", worktreePath: expectedDir(worktreePath),
+      });
+      const startLog = mainLoggerMock.info.mock.calls.find(([message]) => message === "startThread");
+      expect(startLog?.[1]).toMatchObject({ cwd: worktreePath });
+      expect(startLog?.[1]).not.toHaveProperty("resolvedWorkMode");
+    } finally {
+      await registry.close();
+    }
   });
 
   it("cancels a pending startup when close requests shutdown", async () => {

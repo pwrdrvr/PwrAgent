@@ -28,6 +28,27 @@ describe("summarizeThreadDependencyPrompt", () => {
     });
   });
 
+  it("recovers the checkout identity from a saved grant, even when its plan quotes a different grant", () => {
+    const verify = (id: string, key: string) =>
+      `Before using the resource, verify the current grant with resource_checkout_status for resource ${JSON.stringify(id)} and request key ${JSON.stringify(key)}.`;
+    const text = [
+      "PwrAgent resumed this thread because its prerequisites were met (all of 1).",
+      '- "Resource checkout" is granted: Allocation a1, generation 2, authority epoch 1.',
+      "",
+      "Do what was planned when this dependency was registered:",
+      verify("wrong", "wrong"),
+      "Do not poll this dependency or start a Job Monitor for it.",
+      verify("machine:mach_123:cpu", 'request "abc"'),
+      "Dependency abc (mode all, outcome success); prerequisites: codex: (resource_checkout).",
+    ].join("\n");
+    expect(summarizeThreadDependencyPrompt(text)?.resourceCheckout).toMatchObject({
+      resourceId: "machine:mach_123:cpu", requestKey: 'request "abc"', name: "machine:mach_123:cpu",
+      detail: "Allocation a1, generation 2, authority epoch 1.",
+    });
+    expect(summarizeThreadDependencyPrompt(text.replaceAll("\n", "\r\n"))).toEqual(summarizeThreadDependencyPrompt(text));
+    expect(summarizeThreadDependencyPrompt(text.replace("(resource_checkout).", "(ci_passed)."))?.resourceCheckout).toBeUndefined();
+  });
+
   it("does not match a condition phrase inside the prerequisite's title", () => {
     const text = [
       "PwrAgent resumed this thread because a prerequisite failed.",

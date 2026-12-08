@@ -1474,3 +1474,106 @@ it("keeps one PR burst bounded across 36 open project collections and preserves 
     expect(result.current.selectedThreadKey).toBe("codex:selection");
   } finally { unmount(); }
 });
+
+it.each([
+  { scenario: "a stale Codex child count and unread cookie", backend: "codex", children: 12, staleChildren: 11, unread: true, partial: false },
+  { scenario: "a stale Claude child count", backend: "claude", children: 5, staleChildren: 6, unread: false, partial: false },
+  { scenario: "seven provisional projects", backend: "codex", children: 12, staleChildren: 11, unread: true, partial: true },
+  { scenario: "a same-revision count from an unscoped exact row", backend: "claude", children: 5, staleChildren: 6, unread: false, partial: false, sameObservation: true },
+] as const)("keeps committed sidebar membership stable against $scenario",
+async (scenario) => {
+  const { backend, children, staleChildren, unread, partial } = scenario;
+  const sameObservation = "sameObservation" in scenario;
+  const f = fixture();
+  const query = f.read.getMockImplementation()!;
+  const project = { key: "directory:/project", kind: "directory" as const, label: "Project", path: "/project",
+    counts, unpinnedRootCount: 2, pinnedRootCount: 0, launchpadPresent: false };
+  const ghosts = Array.from({ length: 7 }, (_, i) => ({ ...project, key: `directory:/ghost-${i}`, path: `/ghost-${i}` }));
+  const parent = { ...row("parent"), source: backend, ref: { backend, threadId: "parent" }, ordinaryChildCount: children, inbox: { inInbox: unread } };
+  const selected = row("selected");
+  let phase: "initial" | "incomplete" | "changed" = "initial";
+  const head = (rows: NavigationRow[]) => rows.map((thread) => ({
+    row: thread, placement: { kind: "root" as const }, orderKey: thread.id,
+  }));
+  f.read.mockImplementation(async (request) => {
+    const page = await query(request);
+    const base = { ...page, complete: true, nextCursor: undefined, observation: phase === "changed" ? 102 : 101 };
+    switch (request.query.kind) {
+      case "directory-index":
+        return { ...base, directories: partial && phase === "incomplete" ? [project, ...ghosts] : [project],
+          coverage: { state: partial && phase === "incomplete" ? "checking" : "complete" } };
+      case "directory":
+        return { ...base, entries: request.query.roots === "pinned" ? [] : head(phase === "changed"
+          ? [{ ...parent, ordinaryChildCount: staleChildren, inbox: { inInbox: !unread } }]
+          : [parent, selected]) };
+      case "exact":
+        return !partial && request.query.identities.some(({ threadId }) => threadId === parent.id)
+          ? { ...base, observation: sameObservation ? base.observation : 100,
+              entries: head([{ ...parent, ordinaryChildCount: staleChildren,
+                inbox: { inInbox: sameObservation && phase !== "changed" ? unread : !unread } }]),
+              selectionDirectory: sameObservation ? project : ghosts[0] }
+          : { ...base, entries: [] };
+      default:
+        return { ...base, entries: [] };
+    }
+  });
+  const frames: Array<{ keys: string[]; children: number | undefined; unread: boolean | undefined }> = [];
+  const { result, unmount } = renderHook(() => {
+    const navigation = useThreadNavigation(f.api);
+    useLayoutEffect(() => {
+      const projected = navigation.loadedRows?.threadRows.get(`${backend}:parent`);
+      frames.push({ keys: navigation.directories.map(({ key }) => key), children: projected?.ordinaryChildCount, unread: projected?.inbox.inInbox });
+    });
+    return navigation;
+  });
+  const stable = { keys: [project.key], children, unread };
+  try {
+    await waitFor(() => expect(result.current.directories.map(({ key }) => key)).toEqual([project.key]));
+    act(() => {
+      result.current.setBrowseMode("directories");
+      result.current.directoryDisclosure.setExpandedByKey({ [project.key]: true });
+    });
+    await waitFor(() => expect(frames.at(-1)).toEqual(stable));
+    frames.length = 0;
+    act(() => result.current.selectThread(parent));
+    await waitFor(() => expect(result.current.pagedNavigation.resources.get("selected-context")?.state.page).toBeDefined());
+    phase = "incomplete";
+    await act(async () => { await result.current.refresh(); });
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames.filter((frame) => JSON.stringify(frame) !== JSON.stringify(stable))).toEqual([]);
+
+    phase = "changed";
+    await act(async () => { await result.current.refresh(); });
+    expect(frames.at(-1)).toEqual({ keys: [project.key], children: staleChildren, unread: !unread });
+    expect(result.current.threads.some(({ id }) => id === selected.id)).toBe(false);
+  } finally { unmount(); }
+});
+
+it("shows healthy provider updates while retaining unproven rows and reporting degraded coverage", async () => {
+  const f = fixture();
+  const read = f.read.getMockImplementation()!;
+  const retained = { ...row("retained"), source: "claude" as const, ref: { backend: "claude" as const, threadId: "retained" } };
+  let phase: "complete" | "degraded" | "recovered" = "complete";
+  f.read.mockImplementation(async (request) => {
+    const page = await read(request);
+    const healthy = { ...row("healthy"), title: phase === "complete" ? "Before" : "Renamed" };
+    const threads = phase === "complete" ? [healthy, retained] : [healthy, row("new")];
+    const listing = request.query.kind === "lens" && request.query.roots !== "pinned";
+    return { ...page, complete: true, nextCursor: undefined,
+      coverage: phase === "degraded" ? { state: "degraded", failedProviders: 1 } : { state: "complete" },
+      entries: listing ? threads.map((row) => ({ row, placement: { kind: "root" }, orderKey: row.id })) : [] };
+  });
+  const { result, unmount } = renderHook(() => useThreadNavigation(f.api));
+  const rows = () => result.current.threads.map(({ id, title }) => [id, title]).sort();
+  try {
+    await waitFor(() => expect(rows()).toEqual([["healthy", "Before"], ["retained", "retained"]]));
+    phase = "degraded";
+    await act(async () => { await result.current.refresh(); });
+    expect(rows()).toEqual([["healthy", "Renamed"], ["new", "new"], ["retained", "retained"]]);
+    expect(result.current.providerRefresh).toEqual({ state: "degraded", failedProviders: 1 });
+    phase = "recovered";
+    await act(async () => { await result.current.refresh(); });
+    expect(rows()).toEqual([["healthy", "Renamed"], ["new", "new"]]);
+    expect(result.current.providerRefresh?.state).toBe("ready");
+  } finally { unmount(); }
+});

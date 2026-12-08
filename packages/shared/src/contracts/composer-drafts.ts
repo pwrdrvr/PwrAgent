@@ -1,4 +1,6 @@
-import type { AppServerBackendKind, ThreadIdentifier } from "./normalized-app-server";
+import type { AppServerBackendKind, AppServerReviewTarget, ThreadIdentifier } from "./normalized-app-server";
+import type { ModelSettingsRecent, ReviewAfterAction, ReviewRunMode } from "./agent";
+import type { ClaudeCodeReviewLevel } from "../review-command";
 import type { FederationTarget } from "./federation";
 import type {
   NavigationLaunchpadFileAttachment,
@@ -54,6 +56,22 @@ export type ComposerDraftSkillToken = {
   prChipModifiers?: string[];
 };
 
+/** A viewer-local send waiting on Token Miser. Consent IDs and hashes are kept by the owner. */
+export type ComposerTokenMiserSend =
+  | { kind: "turn" }
+  | {
+    kind: "review";
+    command: {
+      cwd?: string;
+      displayText: string;
+      runMode?: ReviewRunMode;
+      afterReview?: ReviewAfterAction;
+      codeReviewLevel?: ClaudeCodeReviewLevel;
+      target: AppServerReviewTarget;
+      reviewer?: ModelSettingsRecent;
+    };
+  };
+
 export type ComposerDraftSnapshotRecord = {
   threadOwner?: ComposerThreadOwner;
   scopeKey: string;
@@ -63,6 +81,7 @@ export type ComposerDraftSnapshotRecord = {
   directoryKey?: string;
   directoryPath?: string;
   text: string;
+  tokenMiserSend?: ComposerTokenMiserSend;
   /** Legacy launchpad import; hydrate serialized mention Markdown once in the viewer. */
   textFormat?: "canonical-markdown";
   editorDocument?: ComposerDraftJsonValue;
@@ -117,6 +136,28 @@ export type ListComposerDraftRecoveryCandidatesRequest = {
 
 export type ListComposerDraftRecoveryCandidatesResponse = {
   candidates: ComposerDraftRecoveryCandidate[];
+};
+
+/**
+ * Messages the operator sent, newest first, from the recovery journal that
+ * already keeps them. A read: nothing new is written for it.
+ */
+export type ListSentComposerDraftsRequest = {
+  /** At most this many distinct messages (text and chips). */
+  limit?: number;
+  /**
+   * Only messages sent in these threads and launchpad directories: one
+   * project's. The scan reads past other projects' messages, so a busy
+   * project never crowds a quiet one out of its own list.
+   */
+  scope?: {
+    threads: { backend: string; threadId: string }[];
+    directoryKeys: string[];
+  };
+};
+
+export type ListSentComposerDraftsResponse = {
+  drafts: ComposerDraftSnapshotRecord[];
 };
 
 export type ListComposerDraftLatestRequest = {

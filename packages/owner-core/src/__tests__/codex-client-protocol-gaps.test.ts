@@ -218,6 +218,42 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
     await client.close();
   });
 
+  it.each([
+    ["reply", "fork"], ["review", "fork"], ["reply", "new thread"], ["review", "new thread"],
+  ] as const)("applies hook config for the first %s on a %s without resuming a new thread", async (action, origin) => {
+    const thread = { id: "thread-fixture", cwd: "/repo" };
+    const { client, requests } = createFakeCodexClient((method) => {
+      if (method === "thread/fork" || method === "thread/start" || method === "thread/resume") return { thread };
+      if (method === "hooks/list") {
+        return { data: [{ cwd: "/repo", hooks: [{ key: "owned", enabled: false, handlerType: "command" }] }] };
+      }
+      if (method === "thread/unsubscribe") return { status: "notSubscribed" };
+      if (method === "review/start") return { reviewThreadId: thread.id, turn: { id: "review-1" } };
+      if (method === "turn/start") return { turn: { id: "turn-1" } };
+      return {};
+    });
+    try {
+      if (origin === "fork") await client.forkThread({ threadId: "source" });
+      else await client.startThread({ cwd: thread.cwd });
+      const config = { "hooks.state": { owned: { enabled: true } } };
+      if (action === "review") {
+        await client.startReview({ threadId: thread.id, target: { type: "uncommittedChanges" }, config });
+      } else {
+        await client.startTurn({ threadId: thread.id, input: [{ type: "text", text: "Continue" }], config });
+      }
+      const work = action === "review" ? "review/start" : "turn/start";
+      const lifecycle = requests.filter(({ method }) => ["hooks/list", "thread/unsubscribe", "thread/resume", work].includes(method));
+      if (origin === "fork") {
+        expect(lifecycle.map(({ method }) => method)).toEqual(["hooks/list", "thread/unsubscribe", "thread/resume", work]);
+        expect(lifecycle[2]?.params).toMatchObject({ threadId: thread.id, config });
+      } else {
+        expect(lifecycle.map(({ method }) => method)).toEqual([work]);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   it("supports mid-thread fork parameters and rejects mutually exclusive lastTurnId + beforeTurnId", async () => {
     const { client, requests } = createFakeCodexClient((method) => {
       if (method === "thread/fork") {

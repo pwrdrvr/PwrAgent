@@ -114,9 +114,8 @@ async function compareSequence(ops: readonly { kind: string; id: string; on: boo
       f.overlays.set(id, overlay);
       if (kind === "reconnect") {
         provider.threadStatus = on ? "active" : "idle";
-        const done = f.completion();
         f.emit({ method: "navigation/providerThreads/refreshed", params: { failedProviders: 0, backend: "codex" } });
-        await done;
+        await settledOwner(f.live);
       } else if (kind === "archive") {
         if (on) f.archived.add(id);
         else f.archived.delete(id);
@@ -1100,4 +1099,371 @@ it("refreshes every thread named in a batched thread/settled/updated event", asy
     expect(after.threads.find((row) => row.id === "a")?.settledAt).toBe(1_000);
     expect(after.threads.find((row) => row.id === "b")?.settledAt).toBe(1_000);
   } finally { f.close(); }
+});
+
+it("keeps every mounted page stable and avoids reads after an unchanged inventory reconciliation", async () => {
+  // The oracle owns these project members; rediscovery has no membership authority to change them.
+  const sizes = process.env.SIDEBAR_TRAYS?.split(",").map(Number) ?? [4];
+  const counts: number[] = [];
+  for (const trays of sizes) {
+    const f = fixture();
+    const store = new NavigationQueryStore();
+    const read = vi.fn((request: NavigationQueryRequest) => store.readPage({
+      scopeKey: "sidebar", request, incremental: true, loadIndex: () => f.live.read(),
+    }));
+    const window = new NavigationWindowQueries({ getNavigationQueryPage: read });
+    let replacement: Promise<void> | undefined;
+    f.notified.mockImplementation(() => {
+      window.invalidate(undefined, undefined, { backend: "codex", notification: {
+        method: "navigation/invalidated", params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
+      } });
+      replacement = window.refresh(undefined, undefined, true);
+    });
+    try {
+      const demand = new Map<string, NavigationQueryRequest>();
+      for (let i = 0; i < trays; i++) {
+        const id = `parent-${i}`;
+        f.providers.set(id, { ...f.providers.get("a")!, id });
+        const child = `child-${i}`;
+        f.providers.set(child, { ...f.providers.get("a")!, id: child });
+        f.overlays.set(child, { parentThreadId: id, parentThreadBackend: "codex", inbox: { inInbox: true } });
+        demand.set(id, { protocol: 2, consumer: "main-sidebar", query: { kind: "children",
+          parent: { backend: "codex", threadId: id }, directoryKey: "directory:/project" } });
+      }
+      demand.set("directory-index", { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } });
+      window.setDemand(demand);
+      await window.refresh();
+      const verify = () => {
+        const resources = window.getSnapshot().resources;
+        expect(resources.get("directory-index")?.state.page?.directories?.map(({ key }) => key)).toEqual(["directory:/project"]);
+        for (let i = 0; i < trays; i++) {
+          const page = resources.get(`parent-${i}`)?.state.page;
+          expect(page?.entries.map(({ row, placement }) => [row.id, row.inbox.inInbox, placement])).toEqual([
+            [`child-${i}`, true, { kind: "child", parent: { backend: "codex", threadId: `parent-${i}` } }],
+          ]);
+        }
+      };
+      verify();
+      const unsubscribe = window.subscribe(verify);
+      read.mockClear();
+      try {
+        f.emit({ method: "navigation/providerThreads/refreshed", params: { backend: "codex", failedProviders: 0 } });
+        await settledOwner(f.live);
+        await replacement;
+        if (process.env.SIDEBAR_TRAYS) console.log("sidebar reconciliation", { trays, reads: read.mock.calls.length });
+        counts.push(read.mock.calls.length);
+      } finally { unsubscribe(); }
+    } finally { window.dispose(); f.close(); }
+  }
+  expect(counts).toEqual(sizes.map(() => 0));
+});
+
+it("withdraws a provider listing overtaken by a newer discovery boundary", async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const initial = await f.live.read();
+    f.archived.add("b");
+    f.block(gate.promise);
+    f.emit({ method: "navigation/providerThreads/refreshed", params: { backend: "codex", failedProviders: 0 } });
+    expect(await f.live.read()).toBe(initial);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    f.archived.delete("b");
+    f.emit({ method: "navigation/providerThreads/refreshed", params: { backend: "codex", failedProviders: 0 } });
+    const publications: string[][] = [];
+    f.notified.mockImplementation(() => {
+      publications.push(f.live.publishedRow({ backend: "codex", threadId: "b" }) ? ["b"] : []);
+    });
+    gate.resolve();
+    expect((await settledOwner(f.live)).threads.map(({ id }) => id)).toContain("b");
+    expect(publications.every((ids) => ids.includes("b"))).toBe(true);
+  } finally { gate.resolve(); f.close(); }
+});
+
+it("does not publish an unchanged viewer projection when Federation revalidates the same mounts", async () => {
+  const f = fixture();
+  const prepared = Promise.withResolvers<void>();
+  let next = Promise.resolve();
+  try {
+    const owner = await f.live.read();
+    const ref = buildFederatedThreadRef({ backend: "claude", threadId: "mount", instanceId: "peer" });
+    let pin: NavigationThreadSummary = { ...owner.threads[0]!, id: "mount", source: "claude",
+      federation: { ref, instanceLabel: "Peer" } };
+    const viewer = { source: {}, appendsPins: true as const, prepare: async () => {
+      await next;
+      return (index: typeof owner) => appendViewerNavigationPins(index, [pin]);
+    } };
+    const before = await f.live.viewer(owner, viewer, "1");
+    next = prepared.promise;
+    f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: "second" } });
+    expect(await f.live.viewer(owner, viewer, "1")).toBe(before);
+    prepared.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.notified).not.toHaveBeenCalled();
+    expect((await f.live.viewer(owner, viewer, "1")).threads.map(({ id }) => id)).toEqual(["a", "b", "c", "d", "mount"]);
+
+    pin = { ...pin, inbox: { inInbox: true } };
+    const changed = f.completion();
+    f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: "third" } });
+    await f.live.viewer(owner, viewer, "1");
+    await changed;
+    const after = await f.live.viewer(owner, viewer, "1");
+    expect(after.threads.find(({ id }) => id === "mount")?.inbox.inInbox).toBe(true);
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(undefined, { localOnly: true });
+  } finally { prepared.resolve(); f.close(); }
+});
+
+const membershipOperations = fc.array(fc.constantFrom(
+  "turn-start", "turn-end", "attach-a", "attach-c", "detach", "pin", "unpin", "read", "unread", "rediscover",
+), { minLength: 5, maxLength: 16 });
+
+it("agrees with an independent membership oracle through interleaved sidebar reads", async () => {
+  await fc.assert(fc.asyncProperty(membershipOperations, async (operations) => {
+    const f = fixture();
+    const store = new NavigationQueryStore();
+    const ref = (threadId: string) => ({ backend: "codex" as const, threadId });
+    const project = "directory:/project";
+    const queries = new Map<string, NavigationQueryRequest["query"]>([
+      ["projects", { kind: "directory-index" }],
+      ["pinned", { kind: "directory", directoryKey: project, roots: "pinned" }],
+      ["unpinned", { kind: "directory", directoryKey: project, roots: "unpinned" }],
+      ...["a", "c"].map((id) => [id, { kind: "children", directoryKey: project, parent: ref(id) }] as const),
+    ]);
+    let pause: { entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+    const window = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+      const page = await store.readPage({ incremental: true, scopeKey: "viewer", request, loadIndex: () => f.live.read() });
+      if (pause && request.query.kind === "children" && request.query.parent.threadId === "a") {
+        const held = pause;
+        pause = undefined;
+        held.entered.resolve();
+        await held.release.promise;
+      }
+      return page;
+    } });
+    let parent: "a" | "c" | undefined;
+    let pinned = false;
+    let unread = false;
+    let running = false;
+    const projectRow = (id: string) => ({ id, children: Number(parent === id), unread: id === "b" && unread });
+    const oracle = () => ({
+      projects: [project],
+      pinned: pinned ? [projectRow("a")] : [],
+      unpinned: ["a", "b", "c", "d"].filter((id) => !(id === "a" && pinned) && !(id === "b" && parent)).map(projectRow),
+      a: parent === "a" ? [{ id: "b", parent, unread }] : [],
+      c: parent === "c" ? [{ id: "b", parent, unread }] : [],
+    });
+    const committed = () => Object.fromEntries([...window.getSnapshot().resources].map(([id, { state }]) =>
+      [id, id === "projects" ? state.page?.directories?.map(({ key }) => key)
+        : state.page?.entries.map(({ row, placement }) => id === "a" || id === "c"
+          ? { id: row.id, parent: placement.kind === "child" ? placement.parent.threadId : undefined, unread: row.inbox.inInbox }
+          : { id: row.id, children: row.ordinaryChildCount, unread: row.inbox.inInbox }).sort((left, right) => left.id.localeCompare(right.id))]));
+    try {
+      window.setDemand(new Map([...queries].map(([id, query]) => [id, { protocol: 2, consumer: "main-sidebar", query }])));
+      await window.refresh();
+      expect(committed()).toEqual(oracle());
+      for (const operation of operations) {
+        if ((operation === "turn-end" && !running) || (operation === "turn-start" && running)) continue;
+        const before = oracle();
+        const frames: ReturnType<typeof committed>[] = [];
+        const unsubscribe = window.subscribe(() => frames.push(committed()));
+        const held = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+        pause = held;
+        const outdated = window.refresh("a");
+        try {
+          await held.entered.promise;
+          let notification: AgentEvent["notification"];
+          if (operation === "turn-start" || operation === "turn-end") {
+            running = operation === "turn-start";
+            notification = running ? { method: "turn/started", params: { threadId: "a", turn: { id: "turn" } } }
+              : { method: "turn/completed", params: { threadId: "a", turnId: "turn", turn: { id: "turn", status: "completed", output: [] } } };
+          } else if (operation === "rediscover") {
+            notification = { method: "navigation/providerThreads/refreshed", params: { backend: "codex", failedProviders: 0 } };
+          } else if (operation === "pin" || operation === "unpin") {
+            pinned = operation === "pin";
+            f.overlays.set("a", { pinnedRank: pinned ? "1024" : undefined });
+            notification = pinned ? { method: "thread/pin/added", params: { threadId: "a", pinnedRank: "1024" } }
+              : { method: "thread/pin/removed", params: { threadId: "a" } };
+          } else {
+            if (operation === "read" || operation === "unread") {
+              unread = operation === "unread";
+              notification = { method: "navigation/thread/seen", params: { threadId: "b" } };
+            } else {
+              parent = operation === "attach-a" ? "a" : operation === "attach-c" ? "c" : undefined;
+              notification = parent ? { method: "thread/parent/set", params: { threadId: "b", parentThreadId: parent } }
+                : { method: "thread/parent/cleared", params: { threadId: "b" } };
+            }
+            f.overlays.set("b", { parentThreadId: parent, inbox: { inInbox: unread } });
+          }
+          f.emit(notification);
+          window.invalidate(undefined, undefined, { backend: "codex", notification });
+          const owner = await settledOwner(f.live);
+          const child = owner.threads.find(({ id }) => id === "b");
+          expect([child?.parentThreadId, child?.inbox.inInbox]).toEqual([parent, unread]);
+        } finally {
+          held.release.resolve();
+          await outdated;
+        }
+        try { await window.refresh(); } finally { unsubscribe(); }
+        const expected = oracle();
+        for (const key of Object.keys(expected) as Array<keyof typeof expected>) {
+          // A genuine change can reach separate collections at different times.
+          // Once a collection advances, a late response cannot reverse it.
+          let accepted = before[key];
+          for (const frame of frames) {
+            if (JSON.stringify(frame[key]) === JSON.stringify(expected[key])) accepted = expected[key];
+            expect(frame[key], `${operation} in ${key}`).toEqual(accepted);
+          }
+        }
+        expect(committed()).toEqual(expected);
+      }
+    } finally { window.dispose(); f.close(); }
+  }), { numRuns: 5 });
+});
+
+it("keeps a late viewer preparation from reviving a mount removed during its read", async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const owner = await f.live.read();
+    const ref = buildFederatedThreadRef({ backend: "codex", threadId: "remote", instanceId: "peer" });
+    const pin = { ...owner.threads[0]!, id: "remote", federation: { ref, instanceLabel: "Peer" } };
+    let mounted = true;
+    const viewer = { source: {}, appendsPins: true as const, prepare: async () => {
+      const captured = mounted;
+      if (captured) await gate.promise;
+      return (index: typeof owner) => captured ? appendViewerNavigationPins(index, [pin]) : index;
+    } };
+    const pending = f.live.viewer(owner, viewer, "1");
+    mounted = false;
+    f.emit({ method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } });
+    const fresh = await f.live.viewer(owner, viewer, "2");
+    expect(fresh.threads.map(({ id }) => id)).toEqual(["a", "b", "c", "d"]);
+    gate.resolve();
+    expect((await pending).threads.map(({ id }) => id)).toEqual(["a", "b", "c", "d"]);
+  } finally { gate.resolve(); f.close(); }
+});
+
+it("keeps owner pages ordered when a peer renames a mounted thread after its snooze wakes", async () => {
+  const f = fixture();
+  const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+  try {
+    const owner = await f.live.read();
+    const ref = buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer" });
+    let pin: NavigationThreadSummary = { ...owner.threads[0]!, id: "mount", snoozedUntil: 10_010,
+      federation: { ref, instanceLabel: "Peer" } };
+    const viewer = { source: {}, appendsPins: true as const,
+      prepare: async () => (index: typeof owner) => appendViewerNavigationPins(index, [pin]) };
+    const store = new NavigationQueryStore();
+    const read = async () => store.readPage({ incremental: true, scopeKey: "viewer",
+      request: { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+        query: { kind: "exact", identities: [{ backend: "codex", threadId: pin.id, ownerInstanceId: "peer" }] } },
+      loadIndex: () => f.live.viewer(owner, viewer, "1"),
+    });
+    const sleeping = await read();
+    now.mockReturnValue(10_010);
+    const awake = await read();
+    expect(awake.observation!).toBeGreaterThan(sleeping.observation!);
+    pin = { ...pin, title: "Renamed on peer" };
+    f.emit({ method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } });
+    const renamed = await read();
+    expect(renamed.entries[0]?.row.title).toBe(pin.title);
+    expect(renamed.observation!).toBeGreaterThan(awake.observation!);
+  } finally { now.mockRestore(); f.close(); }
+});
+
+const mountedWakeSteps = ["wake", "wake-with-local-rename", "local-rename", "peer-rename", "peer-reconnect"] as const;
+
+async function replayMountedWake(steps: readonly typeof mountedWakeSteps[number][]) {
+  const f = fixture();
+  let time = 10_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => time);
+  const join = f.join.getMockImplementation()!;
+  f.join.mockImplementationOnce(async (...args) => ({ ...await join(...args), evaluatedAt: time }));
+  try {
+    const owner = await f.live.read();
+    const ref = buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "peer" });
+    const deadline = 10_010;
+    let pin: NavigationThreadSummary = { ...owner.threads[0]!, id: "mount", snoozedUntil: deadline, inbox: { inInbox: true },
+      federation: { ref, instanceLabel: "Peer" } };
+    const viewer = { source: {}, appendsPins: true as const,
+      prepare: async () => (index: typeof owner) => appendViewerNavigationPins(index, [pin]) };
+    const store = new NavigationQueryStore();
+    const read = (snapshot: typeof owner) => store.readPage({ incremental: true, scopeKey: "viewer",
+      request: { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+        query: { kind: "exact", identities: [{ backend: "codex", threadId: pin.id, ownerInstanceId: "peer" }] } },
+      loadIndex: () => f.live.viewer(snapshot, viewer, "1") });
+    let observation = (await read(owner)).observation!;
+    for (const [i, step] of steps.entries()) {
+      if (step === "wake" || step === "wake-with-local-rename") time = deadline;
+      if (step === "local-rename" || step === "wake-with-local-rename") {
+        f.emit({ method: "thread/name/updated", params: { threadId: "a", threadName: `Local ${i}` } });
+      }
+      if (step === "peer-rename") {
+        pin = { ...pin, title: `Peer ${i}` };
+        f.emit({ method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } });
+      }
+      const snapshot = await settledOwner(f.live);
+      if (step === "peer-reconnect") {
+        const previousTitle = pin.title;
+        pin = { ...pin, title: `Reconnected ${i}` };
+        const complete = f.completion();
+        f.emit({ method: "federation/eventStream/changed", params: { instanceId: "peer", epoch: String(i) } });
+        const retained = await read(snapshot);
+        expect(retained.entries[0]?.row.title).toBe(previousTitle);
+        expect(retained.counts.unread).toBe(Number(time >= deadline));
+        await complete;
+      }
+      const page = await read(snapshot);
+      expect({ step, unread: page.counts.unread, title: page.entries[0]?.row.title })
+        .toEqual({ step, unread: Number(time >= deadline), title: pin.title });
+      expect(page.observation!).toBeGreaterThanOrEqual(observation);
+      observation = page.observation!;
+    }
+  } finally { clock.mockRestore(); f.close(); }
+}
+
+it("does not put an awake mount back to sleep when a local row is patched", () =>
+  replayMountedWake(["local-rename", "wake", "local-rename"]));
+
+it("keeps a mounted wake visible through a stale-served peer reconnect", () =>
+  replayMountedWake(["wake", "peer-reconnect"]));
+
+it("keeps mounted wake visibility through interleaved local and peer publications", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...mountedWakeSteps), { minLength: 5, maxLength: 16 }),
+    replayMountedWake), { numRuns: 5 });
+});
+
+it("checks snooze deadlines across repeated viewer reads without rescanning a published inventory", async () => {
+  const sizes = process.env.SIDEBAR_SNOOZE_SIZES?.split(",").map(Number) ?? [16];
+  const clock = vi.spyOn(Date, "now");
+  const f = fixture();
+  try {
+    const owner = await f.live.read();
+    const checks: { rows: number; visits: number }[] = [];
+    for (const size of sizes) {
+      const start = 10_000;
+      const deadline = start + 100;
+      clock.mockReturnValue(start);
+      let visits = 0;
+      const rows = Array.from({ length: size }, (_, position) => ({ ...owner.threads[0]!, id: `row-${position}`,
+        snoozedUntil: position === size - 1 ? deadline : undefined }));
+      const index = { ...owner, evaluatedAt: start, threads: new Proxy(rows, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) visits++;
+          return Reflect.get(target, key, receiver);
+        },
+      }) };
+      const viewer = { source: {}, prepare: async () => (snapshot: typeof owner) => snapshot };
+      await f.live.viewer(index, viewer, "1");
+      for (let tick = 1; tick < 17; tick++) {
+        clock.mockReturnValue(start + tick);
+        await f.live.viewer(index, viewer, "1");
+      }
+      if (process.env.SIDEBAR_SNOOZE_SIZES) console.log("snooze deadline checks", { rows: size, reads: 16, visits });
+      checks.push({ rows: size, visits });
+      clock.mockReturnValue(deadline);
+      expect((await f.live.viewer(index, viewer, "1")).evaluatedAt).toBe(deadline);
+    }
+    expect(checks.filter(({ visits, rows }) => visits > rows)).toEqual([]);
+  } finally { clock.mockRestore(); f.close(); }
 });

@@ -382,6 +382,8 @@ export const AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL = "agent:list-background-te
 export const AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL = "agent:terminate-background-terminal";
 export const AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL = "agent:approve-guardian-denied-action";
 export const AGENT_LIST_CODEX_HOOKS_CHANNEL = "agent:list-codex-hooks";
+export const AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL = "agent:read-token-miser-hook-consent";
+export const AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL = "agent:decide-token-miser-hook-consent";
 export const AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:stop-codex-environment-action";
 export const AGENT_SET_CODEX_THREAD_ENVIRONMENT_CHANNEL =
@@ -880,6 +882,7 @@ export const COMPOSER_DRAFT_CLEAR_CHANNEL = "composer-draft:clear";
 export const COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL =
   "composer-draft:list-candidates";
 export const COMPOSER_DRAFT_LIST_LATEST_CHANNEL = "composer-draft:list-latest";
+export const COMPOSER_DRAFT_LIST_SENT_CHANNEL = "composer-draft:list-sent";
 export const RENDERER_ERROR_REPORT_CHANNEL = "renderer:error-report";
 export const IMAGE_UPLOAD_FALLBACK_CHANNEL = "image-upload:fallback";
 export const TRANSCRIPT_IMAGE_READ_CHANNEL = "transcript-image:read";
@@ -1195,6 +1198,13 @@ export const USAGE_ACTIVITY_OPEN_THREAD_CHANNEL = "usage-activity:openThreadInMa
 export const KEYBINDINGS_READ_CHANNEL = "keybindings:read";
 export const KEYBINDINGS_WRITE_CHANNEL = "keybindings:write";
 export const KEYBINDINGS_CHANGED_CHANNEL = "keybindings:changed";
+
+// Saved prompts (see @pwragent/shared/saved-prompts). `list` reads the
+// operator's prompts for a project plus the project's `.agents/prompts`;
+// `save` writes one of the operator's own.
+export const SAVED_PROMPTS_LIST_CHANNEL = "saved-prompts:list";
+export const SAVED_PROMPTS_SAVE_CHANNEL = "saved-prompts:save";
+export const SAVED_PROMPTS_DELETE_CHANNEL = "saved-prompts:delete";
 
 export const INTEGRATED_TERMINAL_RENAME_CHANNEL = "integrated-terminal:rename";
 

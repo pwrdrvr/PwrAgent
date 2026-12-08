@@ -55,12 +55,19 @@ import type { BackendModelCatalogCallerReason } from "./backend-model-catalog";
 import type { ThreadRenameOptions } from "@pwragent/owner-core/thread-naming-lifecycle";
 import type { StackWorktreeStart, WorktreeBaseSource } from "./git-directory-service";
 
+export type RegistryThreadSearchOrigin = {
+  caller: "search_threads" | "thread-search";
+  callId?: string;
+};
+
 /**
  * A registry read. Renderer and federation reads rebuild the request field
  * by field, so neither can set `preserveAutomaticArchive`; main-process
  * callers and the local Outpost CLI's `show` can.
  */
 export type RegistryReadThreadRequest = AppServerReadThreadRequest & {
+  /** Host-side attribution for a transcript search read. */
+  searchOrigin?: RegistryThreadSearchOrigin;
   /**
    * A background evaluation read, such as a Continue After prerequisite or
    * idle check, is not use of the thread. It leaves a pending automatic

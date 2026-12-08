@@ -419,7 +419,7 @@ export function isPinnableDirectoryKind(
  * every project the user had ever configured look permanently half-drafted, and
  * the marker survived Cancel because the stamp is persisted.
  */
-function hasPendingLaunchpadState(directory: NavigationDirectorySummary): boolean {
+export function hasPendingLaunchpadState(directory: NavigationDirectorySummary): boolean {
   const launchpad = directory.launchpad;
   if (!launchpad) {
     return false;

@@ -81,7 +81,10 @@ export type ComposerErrorDismissalRegistry = {
   /**
    * Prunes stale dismissals for `scopeKey` only: entries whose message cleared
    * or changed (or whose occurrence bumped) forget their dismissal so a fresh
-   * error with the same text can show again. Other scopes stay untouched.
+   * error with the same text can show again. Reconcile the changed scope when
+   * its entries update, even if it is inactive. Sources that only deliver the
+   * latest snapshot must identify each fresh error by its occurrence. When an
+   * unchanged error gains an occurrence, remember it with the dismissal.
    */
   reconcile: (scopeKey: string, entries: readonly ComposerErrorDismissalTarget[]) => void;
   dismiss: (scopeKey: string, entry: ComposerErrorDismissalTarget) => void;
@@ -92,8 +95,21 @@ export function composerErrorDismissalSignature(entry: ComposerErrorDismissalTar
   return JSON.stringify([entry.occurrence ?? 0, entry.message]);
 }
 
+type DismissedComposerError = { message: string; occurrence?: number };
+
+function matchesDismissal(
+  dismissed: DismissedComposerError | undefined,
+  entry: ComposerErrorDismissalTarget,
+): boolean {
+  return dismissed !== undefined
+    && dismissed.message === entry.message
+    && (dismissed.occurrence === undefined
+      || entry.occurrence === undefined
+      || dismissed.occurrence === entry.occurrence);
+}
+
 export function createComposerErrorDismissalRegistry(): ComposerErrorDismissalRegistry {
-  const dismissedByScope = new Map<string, Map<string, string>>();
+  const dismissedByScope = new Map<string, Map<string, DismissedComposerError>>();
 
   const reconcile = (
     scopeKey: string,
@@ -105,10 +121,12 @@ export function createComposerErrorDismissalRegistry(): ComposerErrorDismissalRe
     for (const entry of entries) {
       if (entry.message) activeById.set(entry.id, entry);
     }
-    for (const [entryId, dismissedSignature] of scopeDismissals) {
+    for (const [entryId, dismissed] of scopeDismissals) {
       const current = activeById.get(entryId);
-      if (!current || composerErrorDismissalSignature(current) !== dismissedSignature) {
+      if (!current || !matchesDismissal(dismissed, current)) {
         scopeDismissals.delete(entryId);
+      } else if (dismissed.occurrence === undefined && current.occurrence !== undefined) {
+        scopeDismissals.set(entryId, { ...dismissed, occurrence: current.occurrence });
       }
     }
     if (scopeDismissals.size === 0) {
@@ -123,13 +141,11 @@ export function createComposerErrorDismissalRegistry(): ComposerErrorDismissalRe
       scopeDismissals = new Map();
       dismissedByScope.set(scopeKey, scopeDismissals);
     }
-    scopeDismissals.set(entry.id, composerErrorDismissalSignature(entry));
+    scopeDismissals.set(entry.id, { message: entry.message, occurrence: entry.occurrence });
   };
 
-  const isDismissed = (scopeKey: string, entry: ComposerErrorDismissalTarget): boolean => {
-    if (!entry.message) return false;
-    return dismissedByScope.get(scopeKey)?.get(entry.id) === composerErrorDismissalSignature(entry);
-  };
+  const isDismissed = (scopeKey: string, entry: ComposerErrorDismissalTarget): boolean =>
+    matchesDismissal(dismissedByScope.get(scopeKey)?.get(entry.id), entry);
 
   return { reconcile, dismiss, isDismissed };
 }

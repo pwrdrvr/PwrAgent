@@ -1,6 +1,7 @@
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
+import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
 import { ThreadPullRequestLookup } from "./thread-pull-request-lookup";
@@ -3184,7 +3185,8 @@ class DesktopAppServerService {
     const storedRepositories = options.inventoryDemand
       ? threads.map((thread) => thread.prs?.length ? readStoredPrimaryThreadRepository(thread) : undefined)
       : undefined;
-    const primaryRepoKeys = await Promise.all(threads.map((thread, index) => {
+    const resolvePrimaryRepo = (thread: NavigationThreadSummary, index: number) => {
+      if (options.isCurrent?.() === false) return undefined;
       if (!thread.prs?.length && (options.inventoryDemand || !options.resolveUnattached)) return undefined;
       const key = buildThreadIdentityKey(thread.source, thread.id);
       const previous = this.attachedPrsByThreadKey.get(key)?.workspace;
@@ -3211,7 +3213,19 @@ class DesktopAppServerService {
               demand, ...(workspaceChanged ? { fresh: true } : { inventoryConfig }),
             }))
         : stored.key;
-    }));
+    };
+    let primaryRepoKeys: Array<string | undefined>;
+    if (options.inventoryDemand) {
+      // Keep a bounded number of checkout reads in the priority queue even
+      // when the owner lists thousands of attached threads at startup.
+      primaryRepoKeys = [];
+      const reads = new IterableMapper(threads.entries(), async ([index, thread]) => ({
+        key: await resolvePrimaryRepo(thread, index),
+      }), { concurrency: 32, maxUnread: 32 });
+      for await (const { key } of reads) primaryRepoKeys.push(key);
+    } else {
+      primaryRepoKeys = await Promise.all(threads.map(resolvePrimaryRepo));
+    }
     const liveThreadKeys = new Set<string>();
     const candidates: Array<{ backend: AppServerBackendKind; threadId: string; prKeys: string[] }> = [];
     for (const [index, thread] of threads.entries()) {
@@ -3298,16 +3312,19 @@ class DesktopAppServerService {
     backend: AppServerBackendKind;
     threadId: string;
   }, demand?: PrMetadataDemand, overlay?: ThreadOverlayState, fresh = false) {
-    const summary = getDesktopBackendRegistry().getCachedThreadSummary(params)
+    const registry = getDesktopBackendRegistry();
+    const summary = registry.getCachedNavigationThread?.(params)
+      ?? registry.getCachedThreadSummary?.(params)
       ?? this.attachedPrsByThreadKey.get(buildThreadIdentityKey(params.backend, params.threadId))?.workspace;
-    if (!summary) return undefined;
     overlay ??= await this.getOverlayStore().getThreadOverlayState(params);
+    const linkedDirectories = mergeThreadLinkedDirectories([
+      ...(summary?.linkedDirectories ?? []),
+      ...(overlay?.extraLinkedDirectories ?? []),
+    ]);
+    if (!summary && linkedDirectories.length === 0) return undefined;
     const workspace = {
-      gitOriginUrl: summary.gitOriginUrl,
-      linkedDirectories: mergeThreadLinkedDirectories([
-        ...summary.linkedDirectories,
-        ...(overlay?.extraLinkedDirectories ?? []),
-      ]),
+      gitOriginUrl: summary?.gitOriginUrl,
+      linkedDirectories,
     };
     let sampleOrder: number | undefined;
     const key = await resolvePrimaryThreadRepoKey(workspace, undefined, demand ? {
@@ -4007,7 +4024,7 @@ class DesktopAppServerService {
       this.parkedPrWorkspaceKeys.delete(key);
     }
     if (["navigation/providerThreads/refreshed", "thread/started", "thread/archived", "thread/unarchived",
-      "thread/settled/updated", "thread/pin/added", "thread/snooze/updated",
+      "thread/settled/updated", "thread/lock/updated", "thread/pin/added", "thread/snooze/updated",
       "navigation/threadDirectories/updated", "navigation/directory/removed", "thread/parent/set", "thread/parent/cleared",
       "thread/branch/updated"].includes(event.notification.method)) {
       if (this.ownerNavigationActive) void this.refreshOwnerNavigationMetadata().catch((error) => {
@@ -4843,8 +4860,8 @@ class DesktopAppServerService {
           readOverlays: (backend, threadIds) =>
             this.getOverlayStore().getThreadOverlayStates({ backend, threadIds }),
           cachedThreadMeta: (identity) => {
-            const cached = registry?.getCachedThreadSummary(identity);
-            const info = registry?.getThreadInfo(identity);
+            const cached = registry?.getCachedNavigationThread?.(identity) ?? registry?.getCachedThreadSummary?.(identity);
+            const info = registry?.getThreadInfo?.(identity);
             const rawTitle = (cached?.titleSource !== "fallback" ? cached?.title : undefined)
               ?? (info?.titleSource !== "fallback" ? info?.title : undefined);
             const title = rawTitle?.trim() || undefined;

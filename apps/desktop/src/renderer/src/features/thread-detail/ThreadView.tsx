@@ -200,6 +200,7 @@ import type { MastheadActionsProps } from "../chrome/MastheadActions";
 import { transcriptWindowIn } from "./transcript-window-navigation";
 import { ThreadFindBar } from "./ThreadFindBar";
 import { TranscriptReviewActionContext } from "./TranscriptReviewActionContext";
+import { SavePromptHost } from "../saved-prompts/SavePrompt";
 import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
 import {
   ThreadHeader,
@@ -1308,6 +1309,21 @@ function findTranscriptTurnEntryIndex(
 
 const NO_THREAD_TODOS: ThreadTodo[] = [];
 
+function useTranscriptLinkSource(thread: NavigationThreadSummary | undefined, target: FederationTarget | undefined, ownerLabel?: string) {
+  const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
+  const instanceLabel = thread?.federation?.instanceLabel ?? ownerLabel;
+  const backend = thread?.source;
+  return useMemo(() => backend && instanceId ? { backend, instanceId, instanceLabel } : undefined, [backend, instanceId, instanceLabel]);
+}
+
+/** The project Save as prompt offers: the thread's linked repository checkout. */
+function savePromptProject(
+  thread: { linkedDirectories?: readonly { label: string; path: string }[] } | undefined,
+): { label: string; path: string } | undefined {
+  const directory = thread?.linkedDirectories?.[0];
+  return directory?.path ? { label: directory.label || directory.path, path: directory.path } : undefined;
+}
+
 export function ThreadView(props: ThreadViewProps) {
   const incrementalMarkdownRenderer = useIncrementalMarkdownRenderer();
   const [launchpadMachineSlot, setLaunchpadMachineSlot] = useState<HTMLSpanElement | null>(null);
@@ -1520,10 +1536,6 @@ export function ThreadView(props: ThreadViewProps) {
           ?? NO_THREAD_TODOS,
       }
     : undefined;
-  const transcriptThreadLinkInstanceId =
-    transcriptThreadLinkTarget && isRemoteFederationTarget(transcriptThreadLinkTarget)
-      ? transcriptThreadLinkTarget.instanceId
-      : undefined;
   const launchedTodos = useThreadLaunchedTodos({
     desktopApi: props.desktopApi,
     thread: selectedThread
@@ -1537,16 +1549,7 @@ export function ThreadView(props: ThreadViewProps) {
       : undefined,
     threadKey: threadTodoKey,
   });
-  const transcriptThreadLinkBackend = selectedThread?.source;
-  const transcriptThreadLinkSource = useMemo(
-    () => transcriptThreadLinkBackend && transcriptThreadLinkInstanceId
-      ? {
-          backend: transcriptThreadLinkBackend,
-          instanceId: transcriptThreadLinkInstanceId,
-        }
-      : undefined,
-    [transcriptThreadLinkBackend, transcriptThreadLinkInstanceId],
-  );
+  const transcriptThreadLinkSource = useTranscriptLinkSource(selectedThread, transcriptThreadLinkTarget, props.activeFederationOwnerLabel);
   const celestialIcons = useCelestialIcons({ desktopApi: props.desktopApi });
   // Owning instance's identity mark: remote threads show their instance's
   // icon, local threads (and the local viewer) show the local icon.
@@ -3649,6 +3652,7 @@ export function ThreadView(props: ThreadViewProps) {
             <TranscriptReviewActionContext.Provider
               value={selectedThread && !selectedThread.lock ? runReviewAgain : undefined}
             >
+            <SavePromptHost desktopApi={props.desktopApi} project={savePromptProject(selectedThread)}>
             <TranscriptList
               entries={visibleTranscriptEntries}
               onOpenArtifactsInDetails={showArtifactsInDetails}
@@ -3761,6 +3765,7 @@ export function ThreadView(props: ThreadViewProps) {
               {...transcriptControls}
               onViewportChange={props.onTranscriptViewportChange}
             />
+            </SavePromptHost>
             </TranscriptReviewActionContext.Provider>
             </TranscriptTerminalActionContext.Provider>
             {pendingRequestError ? (

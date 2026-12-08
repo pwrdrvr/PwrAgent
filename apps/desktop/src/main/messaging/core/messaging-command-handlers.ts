@@ -7,6 +7,7 @@ import { isBareClaudeCodeReviewCommand, parseReviewCommand } from "../../../shar
 import { parseMessagingSchedule, resolveScheduledAction, scheduledActionDisplayId } from "./messaging-scheduled-actions.js";
 import { messageOriginForInboundEvent, scheduledActionFailureMessage, parseDefaultAgentScopeKind, normalizeMonitorCommandAction, type MonitorCommandAction, readStringValue } from "./messaging-command-helpers";
 import type { MessagingCommandContext } from "./messaging-command-context";
+import { resolveSavedPromptCommand, type SavedPromptCommandResult } from "@pwragent/shared/saved-prompts";
 
 export class MessagingCommandHandlers {
   constructor(private readonly context: MessagingCommandContext) {}
@@ -62,6 +63,10 @@ export class MessagingCommandHandlers {
     }
     if (verb === "continue") {
       await this.continueClaudeThreadInNewSession(event);
+      return;
+    }
+    if (verb === "p") {
+      await this.handleSavedPromptCommand(event);
       return;
     }
     if (verb === "status") {
@@ -420,6 +425,83 @@ export class MessagingCommandHandlers {
         text,
       },
     });
+  }
+
+  /**
+   * `/p <name> [more text]`: send a saved prompt to the bound thread, as if
+   * its text (then the extra text) had been typed. The prompts are this
+   * machine's, for the bound thread's project, as the composer offers them;
+   * a remote thread's repository prompts live on its owner and are skipped.
+   * A prompt with `{{fields}}` is not sent: there is no editor here to fill
+   * them in.
+   */
+  private async handleSavedPromptCommand(event: MessagingInboundCommandEvent): Promise<void> {
+    const binding = await this.context.store.findActiveBindingForChannel(event.channel);
+    if (!binding) {
+      await this.presentThreadCommandNeedsBinding(event);
+      return;
+    }
+    if (
+      binding.targetKind === "agent_thread"
+      && !await this.context.host().shouldHandleAmbientSharedMessage({ ...event, kind: "text", text: event.rawText }, binding)
+    ) {
+      return;
+    }
+    const fail = async (title: string, body: string) => {
+      await this.context.host().deliver(buildErrorIntent({
+        id: this.context.host().newIntentId("saved-prompt-command"),
+        createdAt: this.context.now(),
+        title,
+        body,
+        recoverable: true,
+      }), binding, event);
+    };
+    const listSavedPrompts = this.context.backend.listSavedPrompts;
+    if (!listSavedPrompts) {
+      await fail("Saved prompts are unavailable", "This PwrAgent cannot read saved prompts.");
+      return;
+    }
+    let result: SavedPromptCommandResult;
+    try {
+      const projectPath = await this.context.host().readSavedPromptProject(binding).catch(() => undefined);
+      const { prompts } = await listSavedPrompts({
+        ...(projectPath ? { projectPath } : {}),
+        includeRepository: !federationTargetForBinding(binding),
+      });
+      const [name, ...rest] = event.args;
+      result = resolveSavedPromptCommand(prompts, name, rest.join(" "));
+    } catch (error) {
+      await fail("Could not read saved prompts", error instanceof Error ? error.message : String(error));
+      return;
+    }
+    if (result.kind === "expanded") {
+      await this.context.host().admitTurnInput({ binding, event: { ...event, kind: "text", text: result.text } });
+      return;
+    }
+    const names = (list: readonly string[]) => list.map((each) => `/p ${each}`).join("\n");
+    if (result.kind === "has-fields") {
+      await fail(
+        `/p ${result.prompt.name} has fields to fill in`,
+        `Fill in ${result.fields.map((field) => `{{${field}}}`).join(", ")} in the PwrAgent composer, or send the text yourself.`,
+      );
+      return;
+    }
+    if (result.kind === "not-found") {
+      await fail(
+        `No saved prompt named ${result.name}`,
+        result.suggestions.length ? `Saved prompts here:\n${names(result.suggestions)}` : "There are no saved prompts for this thread's project.",
+      );
+      return;
+    }
+    await this.context.host().deliver(buildConfirmationIntent({
+      id: this.context.host().newIntentId("saved-prompt-list"),
+      capabilityProfile: this.context.capabilityProfile,
+      createdAt: this.context.now(),
+      title: "Saved prompts",
+      body: result.names.length
+        ? `Send one with /p <name>, adding any text after the name.\n\n${names(result.names)}`
+        : "There are no saved prompts for this thread's project. Save one from a message or draft in PwrAgent.",
+    }), binding, event);
   }
 
   private async presentThreadCommandNeedsBinding(

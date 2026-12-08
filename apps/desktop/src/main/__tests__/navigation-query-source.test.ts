@@ -432,7 +432,7 @@ it.each(["unchanged", "saved", "directory", "overlay", "claim write", "snooze ex
       expect(verified.entries[0]?.row.pinnedRank).toBe(change === "overlay" ? "fixture" : undefined);
       if (change === "claim write") expect(verified.entries[0]?.row.prAutoDispatchActive).toBe(true);
       if (change === "snooze expiry") expect(verified.entries[0]?.row.inbox.inInbox).toBe(true);
-      expect(joins).toHaveBeenCalledTimes(change === "unchanged" || change === "saved" ? 1 : 2);
+      expect(joins).toHaveBeenCalledTimes(change === "unchanged" || change === "saved" ? 1 : change === "concurrent discovery" ? 3 : 2);
 
       if (change === "unchanged") {
         await loadSidebarNavigationQueryIndex({ registry: source.registry, callerReason: "remove-navigation-directory", requireVerifiedDirectories: true });
@@ -440,7 +440,7 @@ it.each(["unchanged", "saved", "directory", "overlay", "claim write", "snooze ex
         expect(checkout).toHaveBeenLastCalledWith([nested], expect.objectContaining({ fresh: true, verified: true }));
         expect(joins).toHaveBeenCalledTimes(2);
       }
-      if (change === "concurrent discovery") await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(2));
+      if (change === "concurrent discovery") expect(notify).toHaveBeenCalledOnce();
     } finally {
       release.resolve();
       clock.mockRestore();
@@ -1763,6 +1763,39 @@ it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mou
   await settle();
   expect((await page.verify([[moved]]))[0]).toEqual([]);
   expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(1);
+});
+
+it("retries an inconclusive sidebar checkout proof on the next demand after the backoff", async () => {
+  const { registry } = createSource();
+  const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 1,
+    url: "https://github.com/fixture/project/pull/1", state: "passing", linkedDirectoryPaths: ["/fixture"] };
+  let validations = 0;
+  registry.canonicalizeNavigationPullRequests = async (rows, demand, checkout) => {
+    if (checkout === false) return rows;
+    if (++validations === 1) {
+      demand?.onInconclusive?.();
+      return rows;
+    }
+    return [];
+  };
+  const now = Date.now();
+  using clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const page = navigationPullRequestProjection({ kind: "directory", registry, backgroundValidation: true });
+  const read = () => page.verify([[pr]]);
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await read();
+  await settle();
+  expect(await read()).toEqual([[pr]]);
+  clock.mockReturnValue(now + 2_999);
+  expect(await read()).toEqual([[pr]]);
+  await settle();
+  expect(validations).toBe(1);
+
+  clock.mockReturnValue(now + 3_000);
+  await read();
+  await settle();
+  expect(await read()).toEqual([[]]);
+  expect(validations).toBe(2);
 });
 
 it.each([0, 1])("notifies both rows when row %i revalidates a shared checkout verdict", async (initiator) => {

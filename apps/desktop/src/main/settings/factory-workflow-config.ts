@@ -6,7 +6,9 @@ import {
   MAX_FACTORY_WORKFLOW_BADGE_LENGTH,
   MAX_FACTORY_WORKFLOW_NAME_LENGTH,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH,
+  allFactoryWorkflows,
   normalizeWorkflowSteps,
+  resolvePromptSnippet,
   type FactoryProjectWorkflowAssignment,
   type FactoryPromptSnippet,
   type FactoryPromptSnippetScope,
@@ -186,6 +188,31 @@ export function readFactoryWorkflowLibrary(factoryTable: Record<string, TomlValu
   }
 
   return { workflows, snippets, assignments };
+}
+
+/** Edit one project's assignment against the file being saved, leaving other owners' rows intact. */
+export function factoryProjectWorkflowEdits(
+  factoryTable: Record<string, TomlValue> | undefined,
+  projectKey: string,
+  assignment: FactoryProjectWorkflowAssignment,
+): TomlEdit[] {
+  const library = readFactoryWorkflowLibrary(factoryTable);
+  const preset = allFactoryWorkflows(library.workflows).find((workflow) => workflow.id === assignment.workflowId);
+  const override = assignment.override;
+  if (!preset || (override && (preset.revision !== override.basedOnRevision
+    || override.steps.some((step) => step.snippetId && !resolvePromptSnippet(step.snippetId, projectKey, library.snippets))))) {
+    throw new Error("The workflow preset or snippets changed. Inspect project setup again.");
+  }
+  const project: TomlRow = { project_key: projectKey, workflow: assignment.workflowId };
+  if (override) project.workflow_override_revision = override.basedOnRevision;
+  return [
+    { op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key",
+      replaceRowsWhere: { field: "project_key", equals: projectKey, ownedFields: ["workflow_override_revision", "workflow"] },
+      value: [project] },
+    { op: "setTableArray", path: ["factory", "workflow_steps"], identityKey: "step_key",
+      replaceRowsWhere: { field: "owner", equals: projectKey },
+      value: override?.steps.map((step, index) => serializeStepRow(projectKey, index + 1, step)) ?? [] },
+  ];
 }
 
 /**

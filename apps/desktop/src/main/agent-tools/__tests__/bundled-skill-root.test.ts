@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import fc from "fast-check";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   bundledSkillRootAliases,
@@ -54,6 +55,7 @@ describe("bundled skill root", () => {
   it("writes every file of every Codex skill, with scripts executable", async () => {
     const root = path.join(tempRoot(), "skills", "bundled");
     await expect(materializeBundledSkills(root)).resolves.toBe(root);
+    expect(readFileSync(path.join(root, "factory-project-setup", "SKILL.md"), "utf8")).toContain("configure_factory_project_workflow");
     for (const skill of PWRAGENT_CODEX_SKILLS) {
       for (const file of skill.files) {
         const target = path.join(root, skill.name, ...file.path.split("/"));
@@ -63,6 +65,19 @@ describe("bundled skill root", () => {
       }
     }
     expect(PWRAGENT_CODEX_SKILLS.flatMap((skill) => skill.files).some((file) => file.executable)).toBe(true);
+  });
+
+  it("ships a setup example the default-branch policy parser can apply", () => {
+    const skill = PWRAGENT_CODEX_SKILLS.find((entry) => entry.name === "factory-project-setup");
+    const example = /```markdown\n([\s\S]*?)\n```/u.exec(skill?.body ?? "")?.[1];
+    expect(example).toBeDefined();
+    const { policy, warnings } = parseFactoryPolicy(example, { ref: "refs/remotes/origin/trunk", commitOid: "a".repeat(40), found: true });
+    expect(warnings).toEqual([]);
+    expect(policy.verify.commands).toEqual(["pnpm test", "pnpm lint"]);
+    expect(policy.workflow?.steps.map(({ kind, gate }) => [kind, gate])).toEqual([
+      ["commit", "auto"], ["review", "pause"], ["open_pr", "ask"],
+    ]);
+    expect(policy.instructionsMarkdown).toContain("summarize the review findings");
   });
 
   it("removes what an earlier release shipped, keeps unchanged files, and touches nothing outside the root", async () => {

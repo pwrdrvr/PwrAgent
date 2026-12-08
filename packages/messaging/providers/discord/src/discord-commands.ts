@@ -175,6 +175,21 @@ const DISCORD_COMMAND_DEFINITIONS: Array<
   },
   {
     contexts: COMMAND_CONTEXTS,
+    description: "Send a saved prompt to the bound PwrAgent thread.",
+    integration_types: COMMAND_INTEGRATION_TYPES,
+    name: "p",
+    options: [
+      {
+        description: "Prompt name, then any text to add, such as: review focus on auth",
+        name: "args",
+        required: false,
+        type: ApplicationCommandOptionType.String,
+      },
+    ],
+    type: ApplicationCommandType.ChatInput,
+  },
+  {
+    contexts: COMMAND_CONTEXTS,
     description: "Show available PwrAgent commands and how to invoke them.",
     integration_types: COMMAND_INTEGRATION_TYPES,
     name: "help",

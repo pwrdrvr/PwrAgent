@@ -482,8 +482,9 @@ the newer fields. Set `includeRemote: false` on these tools or
 
 `search_threads` also includes metadata matches from connected Federation
 instances by default, while preserving its richer local transcript, semantic,
-Agent, model, and directory filters as local-only capabilities. Pass
-`instanceId` to search one connected instance, or `includeRemote: false` for a
+Agent, model, and directory filters as local-only capabilities. Set
+`contentMode: "metadata"` for title or routing lookups to skip local transcript
+reads. Pass `instanceId` to search one connected instance, or `includeRemote: false` for a
 strictly local search. Supported backend, project, archive, and update-time
 filters run on each instance before the global page limit; merged local and
 remote pages report the combined total and whether more matches were truncated.

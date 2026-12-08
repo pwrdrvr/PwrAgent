@@ -245,6 +245,21 @@ describe("native voice ownership", () => {
     expect(NATIVE_VOICE_PROMPTS.director).toContain("including on follow-ups");
     expect(NATIVE_VOICE_PROMPTS.director).toContain("idle selection stays current");
     expect(NATIVE_VOICE_PROMPTS.director).toContain("no PR or to-do was identified");
+    expect(NATIVE_VOICE_PROMPTS.director).toContain("never paraphrase future-tense plans or intent in the past tense");
+    expect(NATIVE_VOICE_PROMPTS.thread).toContain("never paraphrase future-tense plans or intent in the past tense");
+    await director.manager.stopOwner(1);
+  });
+
+  it("tells the Director backend to begin lookups with the tool and keeps automatic handoffs", async () => {
+    const director = fixture();
+    await director.manager.start(1, { ...director.request, mode: "director" }, director.emit);
+    // The Voice manager's progress messages can become another spoken acknowledgment.
+    // Set its session policy on the backend, where the lookup runs.
+    expect(director.backend.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      clientManagedHandoffs: false,
+      realtimeStartInstructions: expect.stringContaining("Start delegated lookups by calling the required tools directly."),
+    }));
+    expect(vi.mocked(director.backend.start).mock.calls[0]?.[0].delegationAckFiller).toBeUndefined();
     await director.manager.stopOwner(1);
   });
 

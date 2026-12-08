@@ -17,8 +17,10 @@ import {
   OPENAI_DECISIONS_RATES_MICROS_PER_MILLION,
 } from "@pwragent/shared/openai-decisions";
 import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Select, type SelectOption } from "../../components/Select";
+import type { CodexTokenMiserHookConsent } from "@pwragent/shared/contracts/agent";
+import { TokenMiserHookConsentCard } from "../composer/TokenMiserHookConsentCard";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ModelSettingsPicker } from "../composer/ModelSettingsPicker";
 import { splitEffortChoices } from "../composer/model-settings-picker-model";
@@ -356,7 +358,76 @@ function summarizerOptions(helperName: string): SelectOption<TokenMiserSummarize
  * across Codex, Claude and Antigravity threads without requiring a managed
  * Codex build, together with the decision model and helper summarizer.
  */
+function TokenMiserHookApprovalSettings(props: { api: DesktopApi; openOnLoad: boolean }) {
+  const [summary, setSummary] = useState<CodexTokenMiserHookConsent | null>(null);
+  const [review, setReview] = useState<CodexTokenMiserHookConsent | null>(null);
+  const [checking, setChecking] = useState(true);
+  const { api, openOnLoad } = props;
+  useEffect(() => {
+    let active = true;
+    void api.readCodexTokenMiserHookConsent?.({ includeSettled: true })
+      .then((value) => {
+        if (!active) return;
+        setSummary(value);
+        if (openOnLoad && value?.status === "needsApproval") setReview(value);
+      })
+      .catch(() => undefined)
+      .finally(() => { if (active) setChecking(false); });
+    return () => { active = false; };
+  }, [api, openOnLoad]);
+
+  const open = async () => {
+    setChecking(true);
+    try {
+      const current = await api.readCodexTokenMiserHookConsent?.({ revealDeclined: true, includeSettled: true });
+      if (current) setReview(current);
+    } catch {
+      setSummary(null);
+    } finally {
+      setChecking(false);
+    }
+  };
+  const modified = summary?.hooks.some((hook) => hook.trustStatus === "modified");
+  const status = summary?.status === "approved" ? "Approved"
+    : summary?.status === "declined" ? "Declined"
+    : summary?.status === "needsApproval" ? modified ? "Changed since approval" : "Needs approval"
+    : checking ? "Checking…" : "Waiting for Codex";
+
+  return (
+    <>
+      <SettingsField
+        label="Codex hook approval"
+        sub="Applies to future PwrAgent Codex runs on this computer."
+        source="PwrAgent · Codex session configuration"
+        control={
+          <span className="settings-token-miser-hooks__status">
+            <span className={summary?.status === "approved" ? "settings-card__chip settings-card__chip--ok" : "settings-card__chip"}>{status}</span>
+            <button className={summary?.status === "needsApproval" ? "button button--primary" : "button button--ghost"} type="button" disabled={checking} onClick={() => void open()}>
+              {summary ? "Review hooks" : "Check again"}
+            </button>
+          </span>
+        }
+      />
+      {review ? (
+        <div className="settings-token-miser-hooks__review">
+          <TokenMiserHookConsentCard
+            consent={review}
+            onDismiss={() => setReview(null)}
+            onDecide={async (decision) => {
+              const next = await api.decideCodexTokenMiserHookConsent!(review.id, decision);
+              setReview(next);
+              setSummary(next ?? await api.readCodexTokenMiserHookConsent!({ includeSettled: true }));
+              return next;
+            }}
+          />
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function TokenMiserV2Settings(props: {
+  desktopApi?: DesktopApi;
   saving: boolean;
   snapshot: DesktopSettingsSnapshot;
   backends: readonly BackendSummary[];
@@ -370,6 +441,7 @@ export function TokenMiserV2Settings(props: {
   const defaultEnabled = experimental.tokenMiserDefaultEnabled ?? DEFAULT_TOKEN_MISER_DEFAULT_ENABLED;
   const captureSupported = props.snapshot.runtime.tokenMiser?.boundedCommandsSupported === true;
   const captureEnabled = captureSupported && boundedCommands.value;
+  const [openHookReviewOnEnable, setOpenHookReviewOnEnable] = useState(false);
   const helperModels = props.snapshot.models.helperModels ?? { helpers: {} };
   const { gate, summarizer, earlier } = tokenMiserModelChoices(experimental);
   const gateStatus = gate.value === "none" ? undefined : decisionProviderStatus(gate.value, props.snapshot);
@@ -397,8 +469,14 @@ export function TokenMiserV2Settings(props: {
             : "Needs macOS or Linux. This machine cannot capture command output."}
           help="Off: commands print into the thread as they always have. Does not switch Codex to a managed build."
           source={sourceBadge(boundedCommands)}
-          onChange={(enabled) => props.onWriteConfig({ experimental: { tokenMiserBoundedCommands: enabled } })}
+          onChange={(enabled) => {
+            setOpenHookReviewOnEnable(enabled);
+            return props.onWriteConfig({ experimental: { tokenMiserBoundedCommands: enabled } });
+          }}
         />
+        {captureEnabled && props.desktopApi?.readCodexTokenMiserHookConsent ? (
+          <TokenMiserHookApprovalSettings api={props.desktopApi} openOnLoad={openHookReviewOnEnable} />
+        ) : null}
         <SettingsField
           label="What the agent gets"
           sub="After the command finishes, a digest of about 1.4 KB plus a handle. The agent reads exact lines with the handle for up to five minutes."

@@ -1,3 +1,4 @@
+import { TranscriptResourceChip } from "../resources/TranscriptResourceChip";
 import { assistantTextStream, type AssistantTextStream } from "../../lib/assistant-text-stream";
 import { PendingMessageBody, pendingMessagePosition } from "./usePendingMarkdownPreview";
 import { useTranscriptDisclosure } from "./transcript-disclosure-state";
@@ -42,6 +43,7 @@ import type { LinearPasteLayout } from "@pwragent/shared/linear-paste";
 import type { StackNotice, ThreadCorrespondenceState } from "@pwragent/shared/contracts/thread-system-messages";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import { HistoryIcon } from "../../icons/HistoryIcon";
+import { SavePromptButton } from "../saved-prompts/SavePrompt";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import {
@@ -85,6 +87,8 @@ type TranscriptMessageProps = {
     DesktopApi,
     | "copyText"
     | "copyRichText"
+    | "openResourceCheckoutsWindow"
+    | "readResourceCheckouts"
     | "openApplication"
     | "openMarkdownFileViewer"
     | "openPath"
@@ -184,7 +188,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   const dependencyPrompt = useMemo(
     () => origin?.kind === "pwragent" && origin.dependencyId
       ? summarizeThreadDependencyPrompt(props.message.text ?? "")
-        ?? { summary: firstPreviewLine(props.message.text ?? "") ?? "Continue after" }
+        ?? { summary: firstPreviewLine(props.message.text ?? "") ?? "Continue after", resourceCheckout: undefined }
       : undefined,
     [origin?.dependencyId, origin?.kind, props.message.text],
   );
@@ -419,6 +423,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     sourceThreadLink?: ResolvedThreadLink;
     summary: string;
     summaryIsQuote?: boolean;
+    resourceChip?: ReactNode;
     threadTitle?: string;
   }) => (
     <article
@@ -450,6 +455,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           />
           <span className="transcript-monitor-result__label">{params.summary}</span>
         </button>
+        {params.resourceChip}
         {params.chip ? (
           <RailStatusChip alert={params.chip.alert} tone={params.chip.tone}>
             {params.chip.label}
@@ -499,7 +505,16 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
         ? { label: failed ? "Not started:" : "Next:", text: dependencyPrompt.plan }
         : undefined,
       sourceThreadLink,
-      summary: dependencyPrompt.summary,
+      summary: dependencyPrompt.resourceCheckout ? failed ? "Checkout verification failed" : "Checkout granted" : dependencyPrompt.summary,
+      resourceChip: dependencyPrompt.resourceCheckout ? <TranscriptResourceChip
+        threadId={props.parentThreadId}
+        backend={props.parentThreadBackend}
+        ownerLabel={props.threadLinkSource?.instanceLabel ?? props.threadLinkSource?.instanceId ?? readRendererFederationTarget()?.instanceId}
+        failed={failed}
+        message={props.message}
+        checkout={dependencyPrompt.resourceCheckout}
+        api={props.threadLinkSource || readRendererFederationTarget() ? undefined : props.desktopApi}
+      /> : undefined,
     });
   }
 
@@ -1763,6 +1778,8 @@ function renderOutsideControls(params: {
         <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
       ) : null}
       {renderMessageButtons(params)}
+      {/* A combined delivery is several senders' messages, not one prompt. */}
+      {params.message.origin?.deliveredMessages?.length ? null : <SavePromptButton text={params.text} />}
     </span>
   );
 }

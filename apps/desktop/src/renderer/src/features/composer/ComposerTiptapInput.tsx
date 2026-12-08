@@ -2531,6 +2531,17 @@ function getPositionAtDraftIndex(
   return getPositionAtDocumentDraftIndex(editor.state.doc, draftIndex, mode);
 }
 
+/** A draft range as editor positions; a collapsed range is a caret. */
+function getDraftRangePositions(
+  editor: NonNullable<ReturnType<typeof useEditor>>,
+  start: number,
+  end: number,
+  mode: TiptapReadMode,
+): number | { from: number; to: number } {
+  const from = getPositionAtDraftIndex(editor, start, mode);
+  return end === start ? from : { from, to: getPositionAtDraftIndex(editor, end, mode) };
+}
+
 function getSkillSummary(attrs: Record<string, unknown>): AppServerSkillSummary {
   const name = typeof attrs.name === "string" ? attrs.name : String(attrs.id ?? "skill");
   const origin = readSkillOrigin(attrs.origin);
@@ -3312,6 +3323,8 @@ export const ComposerTiptapInput = forwardRef<
   const referenceSelectionKeyRef = useRef("");
   const pendingExternalSignatureRef = useRef<string | undefined>(undefined);
   const pendingSelectionIndexRef = useRef<number | undefined>(undefined);
+  // The far end of a pending selection: a saved prompt selects its first {{field}}.
+  const pendingSelectionEndRef = useRef<number | undefined>(undefined);
   const appliedSelectionRequestIdRef = useRef<string | undefined>(undefined);
   const deletedSingleSkillRef = useRef<DeletedSingleSkillState | undefined>(
     undefined,
@@ -4096,11 +4109,11 @@ export const ComposerTiptapInput = forwardRef<
     });
     Object.defineProperty(editorDom, "setSelectionRange", {
       configurable: true,
-      value: (start: number) => {
+      value: (start: number, end = start) => {
         selectionIndexRef.current = start;
         try {
           editor.commands.setTextSelection(
-            getPositionAtDraftIndex(editor, start, readMode),
+            getDraftRangePositions(editor, start, end, readMode),
           );
         } catch {
           // jsdom does not implement the layout APIs ProseMirror uses when
@@ -4223,10 +4236,12 @@ export const ComposerTiptapInput = forwardRef<
 
     if (pendingSelectionIndexRef.current !== undefined) {
       const nextSelectionIndex = pendingSelectionIndexRef.current;
+      const nextSelectionEnd = pendingSelectionEndRef.current ?? nextSelectionIndex;
       pendingSelectionIndexRef.current = undefined;
+      pendingSelectionEndRef.current = undefined;
       selectionIndexRef.current = nextSelectionIndex;
       editor.commands.setTextSelection(
-        getPositionAtDraftIndex(editor, nextSelectionIndex, readMode),
+        getDraftRangePositions(editor, nextSelectionIndex, nextSelectionEnd, readMode),
       );
     } else {
       applySelectionRequest(editor, props.selectionRequest);
@@ -4446,7 +4461,7 @@ export const ComposerTiptapInput = forwardRef<
     get value() {
       return editor ? readTiptapContent(editor, readMode).value : props.value;
     },
-    setSelectionRange: (start: number) => {
+    setSelectionRange: (start: number, end = start) => {
       if (!editor) {
         return;
       }
@@ -4454,11 +4469,12 @@ export const ComposerTiptapInput = forwardRef<
       if (getContentSignature(current) !== propsSignature) {
         pendingExternalSignatureRef.current = propsSignature;
         pendingSelectionIndexRef.current = start;
+        pendingSelectionEndRef.current = end;
         selectionIndexRef.current = start;
         return;
       }
       selectionIndexRef.current = start;
-      editor.commands.setTextSelection(getPositionAtDraftIndex(editor, start, readMode));
+      editor.commands.setTextSelection(getDraftRangePositions(editor, start, end, readMode));
     },
   }));
 

@@ -20,9 +20,15 @@ if (process.argv[2] === "sandbox") {
   else process.exit(result.code);
   await new Promise(() => {});
 }
-log({ startup: process.argv.slice(2) });
+if (process.argv[2] === "plugin") {
+  assert.deepEqual(process.argv.slice(3), ["list", "--json"]);
+  console.log(JSON.stringify({ installed: [], available: [] }));
+  process.exit(0);
+}
 const launch = process.argv.slice(2);
-assert.equal(launch.shift(), "app-server");
+assert.equal(launch[0], "app-server");
+log({ startup: launch });
+launch.shift();
 // The owner launches with the operator's approval setting. With approvals
 // off nothing may ask; otherwise each request carries its mode's policy.
 let launchApprovalPolicy;

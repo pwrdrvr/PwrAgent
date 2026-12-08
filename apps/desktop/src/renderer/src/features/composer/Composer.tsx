@@ -1,3 +1,4 @@
+import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import {
@@ -138,12 +139,14 @@ import {
   memo,
   type ReactNode,
   type ClipboardEvent,
+  type Dispatch,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type Ref,
   type RefObject,
   type SetStateAction,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -494,6 +497,7 @@ import {
   createQueuedTurnId,
   getNextReleasableQueuedTurn,
   hasComposerDraftContent,
+  reconcileComposerTokenMiserSend,
   useComposerDraftStore,
   type ComposerDraftSnapshot,
   type ComposerDraftStore,
@@ -520,6 +524,16 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
+import {
+  composerSavePromptProject,
+  slashCommandMatchesText,
+  type SlashCommandSuggestion,
+} from "./slash-command-suggestions";
+import { SavePromptHost, TranscriptSavePromptContext } from "../saved-prompts/SavePrompt";
+import { SlashPickerEmptyTab, SlashPickerTabs } from "./SlashPickerTabs";
+import { SLASH_PICKER_LISTBOX_LABELS, slashPickerKeyAction } from "./slash-picker-tabs";
+import { useSlashPickerSources } from "./useSlashPickerSources";
+import { firstPromptField } from "./prompt-fields";
 import {
   ComposerDictationButton,
   ComposerDictationFeedback,
@@ -1135,17 +1149,6 @@ type ModelOption = NonNullable<
   NonNullable<BackendSummary["launchpadOptions"]>["models"]
 >[number];
 
-type SlashCommandSuggestion = {
-  aliases?: string[];
-  argumentHint?: string;
-  description: string;
-  id: string;
-  insertText: string;
-  label: string;
-  skill?: AppServerSkillSummary;
-  source: "provider" | "pwragent";
-  sourceLabel: string;
-};
 
 type ReviewTargetChoice = AppServerReviewTarget["type"];
 
@@ -1313,17 +1316,6 @@ function providerCommandToSlashSuggestion(
     source: "provider",
     sourceLabel,
   };
-}
-
-function slashCommandMatchesText(
-  command: SlashCommandSuggestion,
-  normalizedText: string,
-  match: "exact" | "prefix",
-): boolean {
-  const matches = (name: string): boolean => match === "exact"
-    ? name.toLowerCase() === normalizedText
-    : name.toLowerCase().startsWith(normalizedText);
-  return matches(command.label) || (command.aliases ?? []).some((alias) => matches(`/${alias}`));
 }
 
 const REVIEW_TARGET_OPTIONS: Array<{
@@ -2309,6 +2301,8 @@ function ComposerThreadOptionsMenu(props: {
   mcpConnectionCount?: number;
   onAgentThreadChange?: (agentThread: boolean) => void;
   onAgentPresets?: () => void;
+  /** The draft as canonical Markdown, offered to Save draft as prompt. */
+  draftText?: string;
   onShowMcpInventory?: () => void;
   /** Whose own MCP config the inventory row opens. */
   mcpInventoryAgent?: "codex" | "claude";
@@ -2339,6 +2333,7 @@ function ComposerThreadOptionsMenu(props: {
   renderFoldedItems?: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const savePrompt = useContext(TranscriptSavePromptContext);
   const [requestedJobMonitorCreation, setRequestedJobMonitorCreation] = useState<boolean>();
   const [failedJobMonitorCreation, setFailedJobMonitorCreation] = useState<boolean>();
   const [jobMonitorEnabledDuringTurn, setJobMonitorEnabledDuringTurn] = useState<string>();
@@ -2580,6 +2575,12 @@ function ComposerThreadOptionsMenu(props: {
             <button className="composer-dropdown__option" disabled={props.disabled} role="menuitem" type="button"
               onClick={() => { hideMenuTooltip(); setOpen(false); props.onAgentPresets?.(); }}>
               Start from preset…
+            </button>
+          ) : null}
+          {savePrompt && props.draftText?.trim() ? (
+            <button className="composer-dropdown__option" role="menuitem" type="button"
+              onClick={() => { hideMenuTooltip(); setOpen(false); savePrompt(props.draftText!); }}>
+              Save draft as prompt…
             </button>
           ) : null}
           {props.onJobMonitorCreationChange ? (
@@ -3399,7 +3400,12 @@ function ComposerApplicationButton(props: {
 
 export const Composer = memo(function Composer(props: ComposerProps) {
   const view = useComposerController(props);
-  return <ComposerView render={view} />;
+  // Save draft as prompt (thread options) opens its dialog through this host.
+  return (
+    <SavePromptHost desktopApi={props.desktopApi} project={composerSavePromptProject(props)}>
+      <ComposerView render={view} />
+    </SavePromptHost>
+  );
 });
 
 function useScopedComposerError<Meta = undefined>(scopeKey: string) {
@@ -3428,6 +3434,98 @@ function useScopedComposerError<Meta = undefined>(scopeKey: string) {
     setError,
     clearError,
   };
+}
+
+function useComposerAutocompleteEffects({
+  skillQuery, slashQuery, directoryQuery, directoryKey, threadId,
+  rawHashReferenceQuery, federatedHashSearchSettled, localHashSearchSettled, hashOptionCount,
+  draft, autocompleteKey, dismissedAutocompleteKey, setActiveSkillIndex, setSelectedSlashId,
+  setActiveDirectoryRefIndex, setColdHashAnchors, setDismissedAutocompleteKey,
+}: {
+  skillQuery: string | undefined;
+  slashQuery: string | undefined;
+  directoryQuery: string | undefined;
+  directoryKey: string | undefined;
+  threadId: string | undefined;
+  rawHashReferenceQuery: string | undefined;
+  federatedHashSearchSettled: boolean;
+  localHashSearchSettled: boolean;
+  hashOptionCount: number;
+  draft: string;
+  autocompleteKey: string | undefined;
+  dismissedAutocompleteKey: string | undefined;
+  setActiveSkillIndex: Dispatch<SetStateAction<number>>;
+  setSelectedSlashId: Dispatch<SetStateAction<string | undefined>>;
+  setActiveDirectoryRefIndex: Dispatch<SetStateAction<number>>;
+  setColdHashAnchors: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  setDismissedAutocompleteKey: Dispatch<SetStateAction<string | undefined>>;
+}): void {
+  useEffect(() => {
+    setActiveSkillIndex(0);
+  }, [skillQuery, directoryKey, threadId, setActiveSkillIndex]);
+
+  useEffect(() => {
+    setSelectedSlashId(undefined);
+  }, [slashQuery, directoryKey, threadId, setSelectedSlashId]);
+
+  useEffect(() => {
+    setActiveDirectoryRefIndex(0);
+  }, [directoryQuery, directoryKey, threadId, setActiveDirectoryRefIndex]);
+
+  // Retire a `#` that has run long with nothing to show. Matching is
+  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
+  // past the threshold is terminal for this anchor, not a lull — every
+  // longer query is a subset of one that already matched nothing.
+  useEffect(() => {
+    if (
+      rawHashReferenceQuery === undefined
+      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
+      // A slow peer must not retire a live anchor: "empty" only counts
+      // once the federated search has answered for this exact query,
+      // otherwise the anchor dies a beat before the remote rows land.
+      || !federatedHashSearchSettled
+      || !localHashSearchSettled
+      || hashOptionCount > 0
+    ) {
+      return;
+    }
+
+    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
+    setColdHashAnchors((current) =>
+      current.has(key) ? current : new Set(current).add(key),
+    );
+  }, [
+    federatedHashSearchSettled,
+    localHashSearchSettled,
+    hashOptionCount,
+    rawHashReferenceQuery,
+    setColdHashAnchors,
+  ]);
+
+  // Cold anchors belong to one composing session. Forget them when the
+  // draft empties (sent or cleared) or the composer switches threads, so
+  // a run that matched nothing an hour ago cannot suppress a `#` against
+  // a thread list that has moved on since.
+  useEffect(() => {
+    if (draft.trim().length > 0) {
+      return;
+    }
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [draft, setColdHashAnchors]);
+
+  useEffect(() => {
+    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
+  }, [directoryKey, threadId, setColdHashAnchors]);
+
+  useEffect(() => {
+    if (!dismissedAutocompleteKey) {
+      return;
+    }
+
+    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
+      setDismissedAutocompleteKey(undefined);
+    }
+  }, [autocompleteKey, dismissedAutocompleteKey, setDismissedAutocompleteKey]);
 }
 
 function useComposerController(props: ComposerProps) {
@@ -5034,7 +5132,8 @@ function useComposerController(props: ComposerProps) {
 
     // Shared with the store's draft-presence tracking, so "the composer is
     // empty" and "this thread has no draft" can never diverge.
-    if (!hasComposerDraftContent(state)) {
+    const current = reconcileComposerTokenMiserSend(draftStore.get(scopeKey), state);
+    if (!hasComposerDraftContent(current)) {
       const previous = latestDraftSnapshotRef.current;
       if (
         previous.scopeKey === scopeKey &&
@@ -6345,31 +6444,17 @@ function useComposerController(props: ComposerProps) {
     supportsForkCommand,
     supportsSubthreadCommand,
   ]);
-  const filteredSlashCommands = useMemo(() => {
-    if (!slashTrigger) {
-      return [];
-    }
-
-    const query = slashTrigger.query.toLowerCase();
-    const typed = `/${query}`;
-    const exact: SlashCommandSuggestion[] = [];
-    const prefixes: SlashCommandSuggestion[] = [];
-    const descriptions: SlashCommandSuggestion[] = [];
-    for (const command of slashCommandSuggestions) {
-      if (slashCommandMatchesText(command, typed, "exact")) {
-        exact.push(command);
-      } else if (slashCommandMatchesText(command, typed, "prefix")) {
-        prefixes.push(command);
-      } else if (command.description.toLowerCase().includes(query)) {
-        descriptions.push(command);
-      }
-    }
-    return [...exact, ...prefixes, ...descriptions];
-  }, [slashCommandSuggestions, slashTrigger?.query]);
-  const selectedSlashIndex = selectedSlashId === undefined
-    ? -1
-    : filteredSlashCommands.findIndex((command) => command.id === selectedSlashId);
-  const activeSlashIndex = Math.max(0, selectedSlashIndex);
+  const slashPicker = useSlashPickerSources(
+    slashCommandSuggestions,
+    slashTrigger?.query,
+    selectedSlashId,
+    props,
+    filesystemFederationTarget?.scope === "remote",
+    draft,
+  );
+  const filteredSlashCommands = slashPicker.options;
+  const selectedSlashIndex = slashPicker.selectedIndex;
+  const activeSlashIndex = slashPicker.activeIndex;
   const filteredDirectoryRefs = useMemo(() => {
     if (!directoryRefTrigger) {
       return [];
@@ -6433,6 +6518,7 @@ function useComposerController(props: ComposerProps) {
     skillListboxId,
     skillTrigger: trigger,
     slashCount: filteredSlashCommands.length,
+    slashAvailableCount: slashPicker.availableCount,
     slashListboxId,
     slashTrigger,
   });
@@ -6911,7 +6997,7 @@ function useComposerController(props: ComposerProps) {
   useEffect(() => {
     return () => {
       const latest = latestDraftSnapshotRef.current;
-      if (hasReviewPlaceholderRef.current) {
+      if (hasReviewPlaceholderRef.current && draftStore.get(latest.scopeKey)?.tokenMiserSend?.kind !== "review") {
         discardReviewPlaceholder(latest.scopeKey, latest.snapshot);
         return;
       }
@@ -6981,7 +7067,7 @@ function useComposerController(props: ComposerProps) {
       }
       saveComposerDraftSnapshot(composerScopeKey, previousSnapshot);
       persistLaunchpadDraftSnapshot(composerScopeKey, previousSnapshot);
-    } else if (hasReviewPlaceholder) {
+    } else if (hasReviewPlaceholder && draftStore.get(previousScopeKey)?.tokenMiserSend?.kind !== "review") {
       discardReviewPlaceholder(previousScopeKey, previousSnapshot);
     } else {
       flushComposerDraftSnapshot(previousScopeKey, previousSnapshot);
@@ -7100,71 +7186,25 @@ function useComposerController(props: ComposerProps) {
     rewoundPromptShownRef.current = Boolean(saved.rewoundPrompt);
   }, [composerScopeKey, draftStore, draftStoreHydrationVersion]);
 
-  useEffect(() => {
-    setActiveSkillIndex(0);
-  }, [trigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setSelectedSlashId(undefined);
-  }, [slashTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    setActiveDirectoryRefIndex(0);
-  }, [directoryRefTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
-
-  // Retire a `#` that has run long with nothing to show. Matching is
-  // monotonic (see HASH_ANCHOR_COLD_QUERY_LENGTH), so an empty result set
-  // past the threshold is terminal for this anchor, not a lull — every
-  // longer query is a subset of one that already matched nothing.
-  useEffect(() => {
-    if (
-      rawHashReferenceQuery === undefined
-      || rawHashReferenceQuery.length < HASH_ANCHOR_COLD_QUERY_LENGTH
-      // A slow peer must not retire a live anchor: "empty" only counts
-      // once the federated search has answered for this exact query,
-      // otherwise the anchor dies a beat before the remote rows land.
-      || !federatedHashSearchSettled
-      || !localHashSearchSettled
-      || filteredHashReferenceOptions.length > 0
-    ) {
-      return;
-    }
-
-    const key = hashReferenceAnchorKey(rawHashReferenceQuery);
-    setColdHashAnchors((current) =>
-      current.has(key) ? current : new Set(current).add(key),
-    );
-  }, [
+  useComposerAutocompleteEffects({
+    skillQuery: trigger?.query,
+    slashQuery: slashTrigger?.query,
+    directoryQuery: directoryRefTrigger?.query,
+    directoryKey: props.launchpad?.directoryKey,
+    threadId: props.thread?.id,
+    rawHashReferenceQuery,
     federatedHashSearchSettled,
     localHashSearchSettled,
-    filteredHashReferenceOptions.length,
-    rawHashReferenceQuery,
-  ]);
-
-  // Cold anchors belong to one composing session. Forget them when the
-  // draft empties (sent or cleared) or the composer switches threads, so
-  // a run that matched nothing an hour ago cannot suppress a `#` against
-  // a thread list that has moved on since.
-  useEffect(() => {
-    if (draft.trim().length > 0) {
-      return;
-    }
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [draft]);
-
-  useEffect(() => {
-    setColdHashAnchors((current) => (current.size === 0 ? current : new Set()));
-  }, [props.launchpad?.directoryKey, props.thread?.id]);
-
-  useEffect(() => {
-    if (!dismissedAutocompleteKey) {
-      return;
-    }
-
-    if (!autocompleteKey || autocompleteKey !== dismissedAutocompleteKey) {
-      setDismissedAutocompleteKey(undefined);
-    }
-  }, [autocompleteKey, dismissedAutocompleteKey]);
+    hashOptionCount: filteredHashReferenceOptions.length,
+    draft,
+    autocompleteKey,
+    dismissedAutocompleteKey,
+    setActiveSkillIndex,
+    setSelectedSlashId,
+    setActiveDirectoryRefIndex,
+    setColdHashAnchors,
+    setDismissedAutocompleteKey,
+  });
 
   useEffect(() => {
     deletedSkillTokenHistoryRef.current = [];
@@ -7801,6 +7841,25 @@ function useComposerController(props: ComposerProps) {
     props.onUpdateLaunchpad,
   ]);
 
+  const { confirmSend: confirmTokenMiserSend, sendHeld: tokenMiserSendHeld, card: tokenMiserConsentCard } =
+    useTokenMiserComposerConsent(
+      props, composerScopeKey, filesystemFederationTarget, latestDraftSnapshotRef, draftStore, isLiveComposerScope,
+      (send, release) => {
+        if (props.disabled || props.composerCovered || shouldQueueThreadSubmit()
+            || props.launchpadMaterializing || sendingRef.current
+            || turnPayloadPreparationInFlightRef.current || sendPreparationRef.current) {
+          setSendError("Wait for the current work to finish before sending this draft.");
+          return;
+        }
+        if (!release()) return;
+        if (send.kind === "review") {
+          void submitReviewCommand(send.command, { tokenMiserDecisionMade: true });
+        } else {
+          void submitTurnRef.current("default", { tokenMiserDecisionMade: true });
+        }
+      },
+    );
+
   const submitReviewCommand = async (reviewCommand: {
     cwd?: string;
     displayText: string;
@@ -7812,7 +7871,9 @@ function useComposerController(props: ComposerProps) {
   }, options?: {
     queueClaimed?: boolean;
     queued?: QueuedTurnDraft;
+    tokenMiserDecisionMade?: boolean;
   }): Promise<void> => {
+    if (!options?.queued && !options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     const submissionKey = reviewSubmissionKey(reviewCommand);
     if (
       sendingRef.current &&
@@ -7862,6 +7923,41 @@ function useComposerController(props: ComposerProps) {
     }
 
     setSendError(undefined);
+    // Claude Code reviews its own thread, so it names no reviewer.
+    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
+    const reviewerResolved = Boolean(reviewCommand.reviewer || options?.tokenMiserDecisionMade);
+    const pickedReviewer = claudeCodeReview
+      ? undefined
+      : reviewerResolved ? reviewCommand.reviewer : reviewConfig?.reviewer;
+    // A thread whose provider cannot review sends the row's default reviewer;
+    // omitting it would ask the thread's own provider to review.
+    const submittedReviewer =
+      pickedReviewer
+      ?? (!reviewerResolved && reviewerSelection.fallback && reviewerSelection.backend
+        ? { backend: reviewerSelection.backend }
+        : undefined);
+    // Queued and held reviewers carry resolved values; only the live panel
+    // needs its chips resolved against the picked provider's catalog.
+    const submittedModel = reviewerResolved
+      ? reviewCommand.reviewer?.model
+      : reviewerSelection.model?.id;
+    const submittedReasoningEffort = reviewerResolved
+      ? reviewCommand.reviewer?.reasoningEffort
+      : reviewerSelection.reasoningEffort;
+    const hookDecision = options?.queued || options?.tokenMiserDecisionMade
+      ? undefined : confirmTokenMiserSend({
+        kind: "review",
+        command: {
+          ...reviewCommand,
+          reviewer: submittedReviewer ? {
+            ...submittedReviewer,
+            model: submittedModel,
+            reasoningEffort: submittedReasoningEffort,
+          } : undefined,
+        },
+      });
+    if (hookDecision && !await hookDecision) return;
+
     const submission = { key: submissionKey, scopeKey: composerScopeKey };
     inFlightReviewSubmissionRef.current = submission;
     const clearReviewSubmission = () => {
@@ -7930,30 +8026,6 @@ function useComposerController(props: ComposerProps) {
     const submittedSnapshot = latestDraftSnapshotRef.current.snapshot;
     const submittedReviewRequestId = reviewConfig?.reviewRequestId ?? props.reviewRequest?.id;
     const submittedReviewConfig = reviewConfig;
-    // A released queued review carries its own reviewer: the panel is long
-    // closed by then, so reviewConfig is empty and would silently downgrade the
-    // review to the thread's provider. Otherwise take the live panel state,
-    // captured before it clears below.
-    // Claude Code reviews its own thread, so it names no reviewer.
-    const claudeCodeReview = reviewCommand.runMode === "claude-code-review";
-    const pickedReviewer = claudeCodeReview
-      ? undefined
-      : reviewCommand.reviewer ?? reviewConfig?.reviewer;
-    // A thread whose provider cannot review sends the row's default reviewer;
-    // omitting it would ask the thread's own provider to review.
-    const submittedReviewer =
-      pickedReviewer
-      ?? (reviewerSelection.fallback && reviewerSelection.backend
-        ? { backend: reviewerSelection.backend }
-        : undefined);
-    // A queued reviewer already carries resolved values; only the live panel
-    // needs its chips resolved against the picked provider's catalog.
-    const submittedModel = reviewCommand.reviewer
-      ? reviewCommand.reviewer.model
-      : reviewerSelection.model?.id;
-    const submittedReasoningEffort = reviewCommand.reviewer
-      ? reviewCommand.reviewer.reasoningEffort
-      : reviewerSelection.reasoningEffort;
     if (!options?.queued) {
       resetComposerDraftAndState(submittedScopeKey);
       setReviewConfig(undefined);
@@ -10390,8 +10462,9 @@ function useComposerController(props: ComposerProps) {
 
   const submitTurn = async (
     mode: "default" | "steer" | "interrupt" = "default",
-    options?: { restoreComposerFocus?: boolean },
+    options?: { restoreComposerFocus?: boolean; tokenMiserDecisionMade?: boolean },
   ): Promise<void> => {
+    if (!options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     // A slash command is not a message: it runs as typed and leaves dictation
     // alone, so a transcript is never appended to the command.
     const submitsCommand = (inputRef.current?.value ?? draft).trimStart().startsWith("/");
@@ -10684,6 +10757,10 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
+    if (props.disabled || !hasLiveComposerContent()) return;
+    const hookDecision = options?.tokenMiserDecisionMade ? undefined : confirmTokenMiserSend({ kind: "turn" });
+    if (hookDecision && !await hookDecision) return;
+
     // Unarmed schedule ("send now" on an edited scheduled message) — clear the
     // pending time so the toggle doesn't reappear after the immediate send.
     setScheduledDraftSendAt(undefined);
@@ -10899,8 +10976,66 @@ function useComposerController(props: ComposerProps) {
     });
   };
 
+  /**
+   * Put a saved prompt's or recent message's canonical text where the
+   * typed `/query` was. Text after the
+   * query stays, chips included. The prompt's own chips come back through
+   * the same hydration a restored draft uses, so a `$skill` saved in one
+   * worktree finds the same skill in another by name. Nothing is sent.
+   */
+  const applySavedPrompt = (body: string, hasFields: boolean): void => {
+    if (!inputRef.current) return;
+    const selectionStart = Math.min(inputRef.current.selectionStart ?? draft.length, draft.length);
+    const selectionEnd = Math.min(inputRef.current.selectionEnd ?? selectionStart, draft.length);
+    const trigger = findSlashCommandTrigger(draft, selectionStart);
+    if (!trigger) return;
+    const afterStart = Math.max(trigger.end, selectionEnd);
+    const after = draft.slice(afterStart);
+    const canonicalAfter = serializeDraftWithSkillTokens(
+      after,
+      skillTokens
+        .filter((token) => token.index >= afterStart)
+        .map((token) => ({ ...token, index: token.index - afterStart })),
+    );
+    const canonicalNext = `${body}${canonicalAfter && !/^\s/.test(canonicalAfter) ? " " : ""}${canonicalAfter}`;
+    const hydrated = hydrateComposerDraft(canonicalNext, props.skills, threadLinks, pullRequestLinks);
+    const caret = hydrated.draft.length - after.length;
+    // A saved prompt's first {{field}} is selected, so typing fills it in.
+    // A recent message is what was sent; its braces are text.
+    const field = hasFields ? firstPromptField(hydrated.draft, 0, caret) : undefined;
+    slashPicker.fields.picked(field !== undefined);
+    pendingProgrammaticComposerChangeRef.current = {
+      expectedDraft: hydrated.draft,
+      expectedSkillTokensSignature: getComposerSkillTokensSignature(hydrated.skillTokens),
+      staleDraft: draft,
+      staleSkillTokensSignature: getComposerSkillTokensSignature(skillTokens),
+    };
+    // A prompt that itself starts with a command (`/code-review …`) would
+    // reopen the picker around the inserted text.
+    const lingeringTrigger = findSlashCommandTrigger(hydrated.draft, caret);
+    flushSync(() => {
+      setComposerDraftFromCanonical(canonicalNext);
+      setSelectedSlashId(undefined);
+      setDismissedAutocompleteKey(
+        lingeringTrigger
+          ? `slash:${lingeringTrigger.start}:${lingeringTrigger.end}:/${lingeringTrigger.query}`
+          : undefined,
+      );
+    });
+    requestAnimationFrame(() => {
+      if (inputRef.current?.value !== hydrated.draft) return;
+      inputRef.current.focus();
+      inputRef.current.setSelectionRange(field?.start ?? caret, field?.end ?? caret);
+    });
+  };
+
   const applySlashCommand = (command: SlashCommandSuggestion): void => {
     if (!inputRef.current) {
+      return;
+    }
+
+    if (command.promptBody !== undefined) {
+      applySavedPrompt(command.promptBody, command.savedPrompt !== undefined);
       return;
     }
 
@@ -13122,6 +13257,9 @@ function useComposerController(props: ComposerProps) {
         localHandoffStrategy === "fresh-from-base" && !freshBaseRef.trim());
 
     const immediateSlashAction = (command: SlashCommandSuggestion): (() => void) | undefined => {
+      // A saved prompt only fills the draft, whatever its name: one called
+      // `compact` must not compact the thread, which is matched by name.
+      if (command.promptBody !== undefined) return undefined;
       if (runOpensReviewPanel(command)) {
         return enterReviewComposer;
       }
@@ -13474,6 +13612,30 @@ function useComposerController(props: ComposerProps) {
         return;
       }
 
+      // The `/` picker's arrows switch tabs before anything else reads them,
+      // and an empty tab keeps Enter from sending the bare `/`.
+      if (autocompleteKind === "slash") {
+        const action = slashPickerKeyAction({
+          event,
+          query: slashTrigger?.query ?? "",
+          atEnd: (inputRef.current?.selectionEnd ?? draft.length)
+            >= (inputRef.current?.value ?? draft).length,
+          tab: slashPicker.tab,
+          tabHasOptions: hasAutocompleteOptions,
+        });
+        if (action) {
+          event.preventDefault();
+          if (action.type === "switch") {
+            slashPicker.setChosenTab(action.tab);
+            setSelectedSlashId(undefined);
+          }
+          return;
+        }
+      }
+
+      // A picked prompt's {{fields}}: Tab and Shift+Tab move between them.
+      if (!autocompleteKind && inputRef.current && slashPicker.fields.claimKey(event, inputRef.current)) return;
+
       // An open autocomplete keeps Enter and Escape for its own options.
       if (
         event.key === "Enter" && !event.shiftKey && !event.altKey && !hasAutocompleteOptions
@@ -13698,6 +13860,7 @@ function useComposerController(props: ComposerProps) {
         message: props.thread?.agentChange?.error
           ? formatAgentChangeStatus(props.thread.agentChange)
           : undefined,
+        occurrence: props.thread?.agentChange?.requestedAt,
       },
       {
         id: "open-application",
@@ -14492,6 +14655,8 @@ function useComposerController(props: ComposerProps) {
         onLevel={dictation.onLevel}
       />
 
+      {tokenMiserConsentCard}
+
       {/* Last in the band, nearest the input it describes. Hidden once the
           launchpad is submitted: the starting thread is no longer a draft
           to detach. */}
@@ -15277,67 +15442,81 @@ function useComposerController(props: ComposerProps) {
         </div>
       ) : autocompleteKind === "slash" ? (
         <div
-          className={`composer__autocomplete composer__autocomplete--${autocompleteLayout.placement}`}
+          className={`composer__autocomplete composer__autocomplete--slash composer__autocomplete--${autocompleteLayout.placement}`}
           ref={autocompleteListRef}
-          role="listbox"
-          aria-label="Commands"
-          id={slashListboxId}
           style={{ maxHeight: autocompleteLayout.maxHeight }}
         >
-          {filteredSlashCommands.map((command, index) => (
-            <button
-              key={command.id}
-              id={`${slashListboxId}-option-${index}`}
-              ref={(node) => {
-                autocompleteOptionRefs.current[index] = node;
-              }}
-              aria-describedby={command.skill ? skillOriginCard.describedBy(command.skill) : undefined}
-              aria-keyshortcuts={command.skill ? "Shift+F10" : undefined}
-              aria-selected={index === activeSlashIndex}
-              className={`composer__autocomplete-option${index === activeSlashIndex ? " is-active" : ""}`}
-              role="option"
-              tabIndex={index === activeSlashIndex ? 0 : -1}
-              type="button"
-              onMouseDown={(event) => {
-                event.preventDefault();
-                applySlashCommand(command);
-              }}
-              onClick={() => {
-                applySlashCommand(command);
-              }}
-              onFocus={() => {
-                setSelectedSlashId(command.id);
-              }}
-              onKeyDown={handleAutocompleteKeyDown}
-            >
-              <span className="composer__autocomplete-title">
-                <HighlightedAutocompleteLabel
-                  label={command.label}
-                  query={slashTrigger ? `/${slashTrigger.query}` : "/"}
-                />
-                {command.argumentHint ? (
-                  <span className="composer__autocomplete-argument-hint">
-                    {command.argumentHint}
-                  </span>
-                ) : null}
-                {command.skill?.origin ? (
-                  <SkillOriginChip
-                    origin={command.skill.origin}
-                    {...skillOriginCard.chipHandlers(command.skill)}
+          <SlashPickerTabs
+            activeTab={slashPicker.tab}
+            counts={slashPicker.counts}
+            listboxId={slashListboxId}
+            onChoose={(tab) => {
+              slashPicker.setChosenTab(tab);
+              setSelectedSlashId(undefined);
+            }}
+          />
+          {filteredSlashCommands.length === 0 ? <SlashPickerEmptyTab tab={slashPicker.tab} /> : null}
+          <div
+            className="composer__skill-picker-options"
+            role="listbox"
+            aria-label={SLASH_PICKER_LISTBOX_LABELS[slashPicker.tab]}
+            id={slashListboxId}
+          >
+            {filteredSlashCommands.map((command, index) => (
+              <button
+                key={command.id}
+                id={`${slashListboxId}-option-${index}`}
+                ref={(node) => {
+                  autocompleteOptionRefs.current[index] = node;
+                }}
+                aria-describedby={command.skill ? skillOriginCard.describedBy(command.skill) : undefined}
+                aria-keyshortcuts={command.skill ? "Shift+F10" : undefined}
+                aria-selected={index === activeSlashIndex}
+                className={`composer__autocomplete-option${index === activeSlashIndex ? " is-active" : ""}`}
+                role="option"
+                tabIndex={index === activeSlashIndex ? 0 : -1}
+                type="button"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  applySlashCommand(command);
+                }}
+                onClick={() => {
+                  applySlashCommand(command);
+                }}
+                onFocus={() => {
+                  setSelectedSlashId(command.id);
+                }}
+                onKeyDown={handleAutocompleteKeyDown}
+              >
+                <span className="composer__autocomplete-title">
+                  <HighlightedAutocompleteLabel
+                    label={command.label}
+                    query={slashTrigger ? `/${slashTrigger.query}` : "/"}
                   />
-                ) : (
-                  <span
-                    className={`composer__autocomplete-source composer__autocomplete-source--${command.source}`}
-                  >
-                    {command.sourceLabel}
-                  </span>
-                )}
-              </span>
-              <span className="composer__autocomplete-meta">
-                {command.description}
-              </span>
-            </button>
-          ))}
+                  {command.argumentHint ? (
+                    <span className="composer__autocomplete-argument-hint">
+                      {command.argumentHint}
+                    </span>
+                  ) : null}
+                  {command.skill?.origin ? (
+                    <SkillOriginChip
+                      origin={command.skill.origin}
+                      {...skillOriginCard.chipHandlers(command.skill)}
+                    />
+                  ) : (
+                    <span
+                      className={`composer__autocomplete-source composer__autocomplete-source--${command.source}`}
+                    >
+                      {command.sourceLabel}
+                    </span>
+                  )}
+                </span>
+                <span className="composer__autocomplete-meta">
+                  {command.description}
+                </span>
+              </button>
+            ))}
+          </div>
         </div>
       ) : autocompleteKind === "directories" ? (
         <div
@@ -16924,6 +17103,7 @@ function useComposerController(props: ComposerProps) {
             key={composerScopeKey}
             triggerRef={threadOptionsTriggerRef}
             renderFoldedItems={renderFoldedComposerItems}
+            draftText={canonicalDraft}
             agentThread={props.thread?.agentChange && !props.thread.agentChange.error
               ? props.thread.agentChange.enabled
               : Boolean(props.launchpad?.agent ?? props.thread?.agent)}
@@ -17987,8 +18167,12 @@ function useComposerController(props: ComposerProps) {
 
           {renderComposerAutocomplete()}
         </div>
-        {renderComposerDirectoryReferences()}
         </fieldset>
+        {/* Outside the fieldset, which must keep the input wrap as its only
+            child: in Chromium, the row arriving there in the same frame as
+            an `@` pick left the input with no box. See `.composer__input-wrap`
+            in app.css. The row holds no controls to disable. */}
+        {renderComposerDirectoryReferences()}
         {renderComposerFooter()}
         </div>
         <fieldset className="composer__pending-controls" disabled={preparingSend}>

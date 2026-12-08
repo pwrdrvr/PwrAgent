@@ -21,11 +21,13 @@ import {
   type DockExtent,
 } from "./selected-thread-dock";
 import {
+  BOTTOM_DOCK_CLASS,
   THREAD_DOCK_DRAG_LIFT_EVENT,
   TOP_DOCK_CLASS,
   TOP_DOCK_RESERVE_CHANGE_EVENT,
-  TOP_DOCK_RESERVE_PROPERTY as RESERVE_PROPERTY,
+  DOCK_RESERVE_PROPERTY as RESERVE_PROPERTY,
   TOP_DOCK_RESERVE_SAMPLE_EVENT,
+  bottomDockReserve,
   clearTopDockReserve,
   topDockReserve,
 } from "./selected-thread-dock-reserve";
@@ -43,7 +45,7 @@ const TARGET_MEMBERS = ".thread-row-shell, .thread-row, .directory-row, .directo
 const DOCK_MEMBERS = ".selected-thread-dock, .selected-thread-dock-band";
 const LANE = ".sidebar-list--dense";
 const LANE_CONTENT = ".thread-row-shell > .thread-row, .directory-row__header";
-// The top dock's band: the card, 6px of plate above it and 6px below.
+// The dock's band: the card, 6px of plate above it and 6px below.
 const DOCK_PLATE_PX = 6;
 // The card's height before it has been drawn once: two lines at the default
 // density. The first layout pass after it mounts replaces this.
@@ -53,7 +55,7 @@ type DockState = {
   edge: DockEdge;
   /** From the region's top to the list's top edge, for the top dock. */
   top: number;
-  /** From the band's bottom edge (above a stuck Unpinned divider) to the region's, for the bottom dock. */
+  /** From the list's bottom edge to the region's, for the bottom dock. */
   bottom: number;
   /** The lane's reserved scrollbar gutter, which rows stay clear of. */
   gutter: number;
@@ -123,6 +125,28 @@ function unreservedStickyExtent(element: Element, listTop: number, reserve: numb
   return { top, bottom: top + (extent.bottom - extent.top) };
 }
 
+/**
+ * Where a divider stuck to the bottom of the list would be without the lift
+ * the bottom dock gives it. A box stuck to the bottom sits at
+ * max(start of its section, min(its normal-flow top, edge - inset - height)).
+ * The lift only raises the last term, so putting it back is
+ * max(lifted top, min(flow top, unlifted edge - inset - height)).
+ */
+function unliftedStickyExtent(element: Element, stickyEdge: number, lift: number, zoom: number): DockExtent {
+  const extent = extentOf(element);
+  const height = extent.bottom - extent.top;
+  if (lift === 0 || height <= 0) return extent;
+  // The divider's origin marker sits at its normal-flow top.
+  const origin = element.previousElementSibling;
+  if (!origin?.classList.contains("directory-row__thread-divider-origin")) return extent;
+  // The computed inset already includes the lift.
+  const inset = Number.parseFloat(getComputedStyle(element).bottom);
+  if (!Number.isFinite(inset)) return extent;
+  const flowTop = origin.getBoundingClientRect().top;
+  const top = Math.max(extent.top, Math.min(flowTop, stickyEdge - inset * zoom + lift - height));
+  return { top, bottom: top + height };
+}
+
 function threadRows(region: HTMLElement, threadKey: string): HTMLElement[] {
   const key = CSS.escape(threadKey);
   return [...region.querySelectorAll<HTMLElement>(
@@ -187,6 +211,7 @@ function measure(
   holders: Holders,
   elements: DockElements,
   reserve: number,
+  bottomReserve: number,
   revealPending: boolean,
 ): { state?: DockState; row?: HTMLElement } | undefined {
   // A drag reads the list's edges for auto-scroll and drop targets.
@@ -240,13 +265,24 @@ function measure(
   // there and covers the pinned rows running under it. Read it only when a
   // target is near that edge, for the same reasons as the top.
   const listBottom = view.bottom;
-  let bandBottom: number | undefined;
+  let bandBottom = listBottom;
   if (!(held[0] && isProjectSection(held[0]))
     && extents.some((extent) => extent.bottom > listBottom - STICKY_REACH_PX)
     && !(view.height > STICKY_REACH_PX && extents.every((extent) => extent.top >= listBottom))) {
-    bandBottom = stuckBandBottom(listBottom, stickyMembers(lane, elements).dividers, extentOf);
+    // Resolve the dividers without the lift they take from a bottom dock,
+    // as the top resolves its headers without the reserve.
+    const zoom = lane.currentCSSZoom ?? 1;
+    const lift = bottomReserve * zoom;
+    // Where a bottom-stuck box's inset is measured from: the scrollport's
+    // bottom (above a bottom border or horizontal scrollbar), less the lane's
+    // end pad, which Chromium keeps sticky boxes above.
+    const endPad = lift > 0 ? Number.parseFloat(getComputedStyle(lane).paddingBottom) || 0 : 0;
+    const stickyEdge = listBottom
+      - (lane.offsetHeight - lane.clientTop - lane.clientHeight + endPad) * zoom;
+    bandBottom = stuckBandBottom(listBottom, stickyMembers(lane, elements).dividers,
+      lift > 0 ? (element) => unliftedStickyExtent(element, stickyEdge, lift, zoom) : extentOf);
   }
-  const band = { top: bandTop, bottom: bandBottom ?? listBottom };
+  const band = { top: bandTop, bottom: bandBottom };
   const placement = selectedThreadDockPlacement(extents, band);
   const holder = placement ? held[placement.index] : held[0];
   // A row in view speaks for itself, and so does what holds a hidden row: a
@@ -263,11 +299,6 @@ function measure(
     return undefined;
   }
   const edge = placement?.edge ?? "bottom";
-  // The bottom dock sits above that divider, so the control that opens and
-  // closes the rest of the project stays in reach.
-  const dockBottom = edge === "bottom"
-    ? bandBottom ?? stuckBandBottom(listBottom, stickyMembers(lane, elements).dividers, extentOf)
-    : listBottom;
   const row = placement && held.length === 0 ? rows[placement.index] : undefined;
   const regionBox = region.getBoundingClientRect();
   return {
@@ -278,7 +309,9 @@ function measure(
       // header. Under them it moved whenever one of them did: down as a
       // Unpinned divider stuck, then up a pixel at a time as it left.
       top: view.top - regionBox.top,
-      bottom: regionBox.bottom - dockBottom,
+      // The bottom dock mirrors it at the list's bottom edge, below every
+      // stuck divider, which rise to make room.
+      bottom: regionBox.bottom - listBottom,
       gutter: lane.offsetWidth - lane.clientWidth,
       directoryKey: (row ?? holder)?.closest<HTMLElement>("[data-thread-directory-key]")
         ?.dataset.threadDirectoryKey
@@ -515,7 +548,8 @@ function sameDock(a: DockState | undefined, b: DockState | undefined): boolean {
  *
  * At the top it sits above the stuck project header, which moves down to
  * make room: the dock's place is then the list's own edge, and no header
- * arriving or leaving under it can move it.
+ * arriving or leaving under it can move it. At the bottom it sits below the
+ * stuck section dividers, which move up to make room, for the same reason.
  *
  * A thread with no row in the list docks too: one inside a collapsed parent
  * or a closed project, or one the lens does not list. It then stands in for
@@ -549,7 +583,7 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
     const reserved = reservedRegionRef.current;
     const reserveBefore = region ? topDockReserve(region) : 0;
     if (reserved && reserved !== region) {
-      reserved.classList.remove(TOP_DOCK_CLASS);
+      reserved.classList.remove(TOP_DOCK_CLASS, BOTTOM_DOCK_CLASS);
       reserved.style.removeProperty(RESERVE_PROPERTY);
       reservedRegionRef.current = undefined;
     }
@@ -559,17 +593,20 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
     const cardHeight = measuredHeight
       ?? measuredCardHeightRef.current
       ?? (cardRef.current?.offsetHeight || DOCK_HEIGHT_GUESS_PX);
-    const reserve = edge === "top"
-      ? cardHeight + 2 * DOCK_PLATE_PX
-      : 0;
-    if (region && reserve > 0) {
+    const reserve = edge ? cardHeight + 2 * DOCK_PLATE_PX : 0;
+    if (region && edge && reserve > 0) {
       const value = `${reserve}px`;
       if (region.style.getPropertyValue(RESERVE_PROPERTY) !== value) {
         region.style.setProperty(RESERVE_PROPERTY, value);
       }
-      if (!region.classList.contains(TOP_DOCK_CLASS)) region.classList.add(TOP_DOCK_CLASS);
+      const [edgeClass, otherClass] = edge === "top"
+        ? [TOP_DOCK_CLASS, BOTTOM_DOCK_CLASS]
+        : [BOTTOM_DOCK_CLASS, TOP_DOCK_CLASS];
+      if (!region.classList.contains(edgeClass)) region.classList.add(edgeClass);
+      if (region.classList.contains(otherClass)) region.classList.remove(otherClass);
       reservedRegionRef.current = region;
     } else if (region && reserved === region) {
+      region.classList.remove(BOTTOM_DOCK_CLASS);
       clearTopDockReserve(region);
       return;
     }
@@ -585,7 +622,7 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
       ? measure(region, lane, threadKey, {
         ancestorThreadKeys: ancestorsKey ? ancestorsKey.split("\n") : [],
         directoryKeys: directoriesKey ? directoriesKey.split("\n") : [],
-      }, elements, topDockReserve(region), revealPending)
+      }, elements, topDockReserve(region), bottomDockReserve(region), revealPending)
       : undefined;
     const next = measured?.state;
     rowRef.current = next ? measured?.row : undefined;
@@ -629,7 +666,7 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
           if (measuredHeight !== undefined && measuredHeight > 0) {
             measuredCardHeightRef.current = measuredHeight;
           }
-          if (dockRef.current?.edge === "top") updateReserve("top", measuredHeight);
+          if (dockRef.current) updateReserve(dockRef.current.edge, measuredHeight);
         }) }
         : undefined;
     } else if (layout && layout.sync !== sync) {
@@ -656,7 +693,7 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
     reservedRegionRef.current = undefined;
     if (!reserved) return;
     const hadReserve = topDockReserve(reserved) > 0;
-    reserved.classList.remove(TOP_DOCK_CLASS);
+    reserved.classList.remove(TOP_DOCK_CLASS, BOTTOM_DOCK_CLASS);
     reserved.style.removeProperty(RESERVE_PROPERTY);
     if (hadReserve) reserved.dispatchEvent(new Event(TOP_DOCK_RESERVE_CHANGE_EVENT));
   }, []);
@@ -670,15 +707,16 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
   // a label that leaves any of it out fails WCAG 2.5.3 Label in Name.
   return (
     <>
-    {dock.edge === "top" ? (
-      // The list's rows pass under the dock; this keeps them out of sight
-      // in the strip the stuck headers have moved down from.
-      <span
-        aria-hidden="true"
-        className="selected-thread-dock-band"
-        style={{ "--selected-thread-dock-top": `${dock.top}px` } as CSSProperties}
-      />
-    ) : null}
+    {/* The list's rows pass under the dock; this keeps them out of sight
+        in the strip the stuck headers or dividers have moved away from. */}
+    <span
+      aria-hidden="true"
+      className={`selected-thread-dock-band selected-thread-dock-band--${dock.edge}`}
+      style={{
+        "--selected-thread-dock-top": `${dock.top}px`,
+        "--selected-thread-dock-bottom": `${dock.bottom}px`,
+      } as CSSProperties}
+    />
     <button
       ref={cardRef}
       className={`selected-thread-dock selected-thread-dock--${dock.edge}`}

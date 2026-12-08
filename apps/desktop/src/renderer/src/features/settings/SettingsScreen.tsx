@@ -32,6 +32,7 @@ import { isMessagingAcknowledged } from "./guided-setup/messaging-acknowledgment
 import { MessagingSafetyGate } from "./guided-setup/MessagingSafetyGate";
 import { AboutSettings } from "./AboutSettings";
 import { KeyboardSettings } from "./KeyboardSettings";
+import { SavedPromptsSettings } from "../saved-prompts/SavedPromptsSettings";
 import { AccessControlSettings } from "./AccessControlSettings";
 import { ExperimentalSettings } from "./ExperimentalSettings";
 import { FederationSettings } from "./FederationSettings";
@@ -98,6 +99,7 @@ import { AgentPresetsSettings } from "./AgentPresetsSettings";
 export type SettingsSection =
   | "general"
   | "keyboard"
+  | "saved-prompts"
   | "updates"
   | "git"
   | "experimental"
@@ -121,6 +123,7 @@ export type SettingsSection =
 const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "general", label: "General" },
   { id: "keyboard", label: "Keyboard" },
+  { id: "saved-prompts", label: "Saved Prompts" },
   { id: "updates", label: "Updates" },
   { id: "applications", label: "Applications" },
   { id: "plugins", label: "Plugins" },
@@ -161,7 +164,7 @@ const SETTINGS_NAV_CATEGORIES = [
   {
     id: "app",
     label: "App",
-    sections: ["general", "keyboard", "updates", "applications", "profiles"],
+    sections: ["general", "keyboard", "saved-prompts", "updates", "applications", "profiles"],
   },
   { id: "agents", label: "Agents", sections: ["models", "plugins", "agent-presets", "pricing"] },
   {
@@ -1090,6 +1093,10 @@ function SettingsSectionBody(props: {
 
   if (props.section === "keyboard") {
     return <KeyboardSettings desktopApi={props.desktopApi} />;
+  }
+
+  if (props.section === "saved-prompts") {
+    return <SavedPromptsSettings desktopApi={props.desktopApi} />;
   }
 
   if (props.section === "updates") {

@@ -57,7 +57,7 @@ import {
   buildLaunchpadComposerScopeKey,
   buildStartingLaunchpadComposerScopeKey,
 } from "../features/composer/launchpad-composer-scope";
-import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueryPage, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { loadedThreadRows, loadedDirectoryRows, indexLoadedThreadRows, indexLoadedDirectoryRows, type NavigationLoadedRows, type NavigationPresentedThread, type NavigationDirectoryView as NavigationDirectorySummary } from "./navigation-loaded-rows";
 import {
   NavigationOptimisticOverlay,
@@ -166,6 +166,7 @@ import {
   navigationIdentityFromThreadKey,
   navigationIdentityKey,
   navigationPageErrorKind,
+  navigationPagePredates,
   navigationSelectionAuthorizesComposer,
   navigationThreadSelectionKey,
 } from "./navigation-query-state";
@@ -4503,7 +4504,7 @@ export function useThreadNavigation(
     : undefined, [coverageState, failedProviders]);
   const threadLensesEmpty = ownerIndexPage?.counts.total === 0 && ownerIndexPage.coverage.state !== "checking";
   const shownBrowseMode: BrowseMode = threadLensesEmpty ? "directories" : browseMode;
-  const [acceptedPages, setAcceptedPages] = useState(() => new Map<string, unknown>());
+  const [acceptedPages, setAcceptedPages] = useState(() => new Map<string, NavigationQueryPage>());
   // Each resource's read when a command or event last patched a directory
   // row. A page from a read that began no later predates that patch.
   const directoryPatchReadsRef = useRef(new Map<string, ReadonlyMap<string, { request: unknown; sequence: number }>>());
@@ -4591,9 +4592,11 @@ export function useThreadNavigation(
       // Keep the eligible descriptor itself: a fresh index and an older
       // selection page can land together. Eligibility of the index must not
       // admit the selection page's pre-command pin or disclosure fields.
+      const directoryIndexPage = pages.get("directory-index");
       const changedDirectoryFields = new Map(changedPages.flatMap(([id, page]) => {
         const state = boundedNavigation.resources.get(id)?.state;
         if (!state || state.stale || !federationTargetsEqual(state.request.federationTarget, rendererFederationTarget)) return [];
+        if (directoryIndexPage && navigationPagePredates(page, directoryIndexPage)) return [];
         return [...page.directories ?? [], ...page.selectionDirectory ? [page.selectionDirectory] : []]
           .filter((directory) => {
             const patched = directoryPatchReadsRef.current.get(directory.key)?.get(id);
@@ -4603,6 +4606,26 @@ export function useThreadNavigation(
           .map((directory) => [directory.key, directory] as const);
       }));
       const pendingDirectoryPins = new Set(pendingDirectoryPinsRef.current.keys());
+      // A late exact, lens or tray reply can still be current for its own
+      // query. Keep its membership but do not use older shared row metadata.
+      const observations = new Map<string, NavigationQueryPage>();
+      const projectChildCounts = new Map<string, { page: NavigationQueryPage; count: number }>();
+      for (const [id, page] of pages) {
+        if (page.observation === undefined || page.coverage.state !== "complete") continue;
+        const request = boundedNavigation.resources.get(id)?.state.request;
+        const prefix = request?.federationTarget?.scope === "remote" ? "owner:" : "local:";
+        const query = request?.query;
+        const projectScope = browseMode === "directories" && (query?.kind === "directory"
+          || (query?.kind === "children" && query.directoryKey !== undefined));
+        for (const { row } of page.entries) {
+          const key = prefix + threadSummaryIdentityKey(row);
+          const previous = observations.get(key);
+          if (!previous || navigationPagePredates(previous, page)) observations.set(key, page);
+          if (!projectScope) continue;
+          const scoped = projectChildCounts.get(key);
+          if (!scoped || navigationPagePredates(scoped.page, page)) projectChildCounts.set(key, { page, count: row.ordinaryChildCount });
+        }
+      }
       const retainedKeys = new Set([
         ...[...pages.values(), ...boundedNavigation.selectionAncestry ? [boundedNavigation.selectionAncestry] : []]
           .flatMap((page) => page.entries.map(({ row }) => threadSummaryIdentityKey(row))),
@@ -4684,10 +4707,17 @@ export function useThreadNavigation(
             ...(resource.state.request.query.kind === "exact"
               ? resource.state.request.query.identities.map((ref) => navigationThreadSelectionKey(ref)) : []),
           ]));
-        for (const [id, page] of orderedPages) for (const { row, placement, siblingOrder } of page.entries) {
+        const heldEntries = new Map(orderedPages.flatMap(([id, page]) => page.coverage.state === "degraded"
+          ? [[id, new Set(acceptedPages.get(id)?.entries)] as const] : []));
+        for (const [id, page] of orderedPages) for (const entry of page.entries) {
+          const { row, placement, siblingOrder } = entry;
           const key = threadSummaryIdentityKey(row);
           const ownerPage = boundedNavigation.resources.get(id)?.state.request.federationTarget?.scope === "remote";
           const previous = threadRows.get(key);
+          if (previous && heldEntries.get(id)?.has(entry)) continue;
+          const observationKey = (ownerPage ? "owner:" : "local:") + key;
+          const latest = observations.get(observationKey);
+          if (latest && navigationPagePredates(page, latest)) continue;
           // Restoring a selection or lens reuses its cached range while a
           // fresh read runs. That range supplies membership, not newer row
           // metadata: it must not roll a live PR chip back to an old status.
@@ -4700,6 +4730,13 @@ export function useThreadNavigation(
                 viewerChildCount: row.viewerChildCount,
                 ordinaryChildCount: (previous.ownerOrdinaryChildCount ?? 0) + (row.viewerChildCount ?? 0) } : row
             : row;
+          const scoped = projectChildCounts.get(observationKey);
+          if (scoped && page.ownerEpoch === scoped.page.ownerEpoch && page.observation === scoped.page.observation
+            && boundedNavigation.resources.get(id)?.state.request.query.kind === "exact"
+            && (!row.ref.ownerInstanceId || currentOwner)) {
+            // Exact rows can count children outside the disclosed project.
+            presentedRow = { ...presentedRow, ordinaryChildCount: scoped.count };
+          }
           // Exact batches turn over when selection or loaded membership
           // changes. Their last accepted sibling positions are row metadata:
           // retain them with the admitted row, not with the transport lease.

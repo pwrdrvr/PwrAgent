@@ -39,6 +39,7 @@ describe("messaging interface package", () => {
       "monitor",
       "schedule",
       "scheduled",
+      "p",
       "help",
     ]);
     expect(MESSAGING_HELP_ACTION_COMMANDS.map((command) => command.verb)).toEqual([

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
-import { topDockReserve } from "./selected-thread-dock-reserve";
+import { bottomDockReserve, topDockReserve } from "./selected-thread-dock-reserve";
 import {
   SETTLED_AUTO_FOLD_SAMPLE_MS,
   SETTLED_AUTO_FOLD_SCROLL_QUIET_MS,
@@ -216,7 +216,10 @@ function rowsExtent(section: SettledSectionElements): { top: number; bottom: num
 
 function sectionInView(section: SettledSectionElements, list: HTMLElement, listRect: DOMRect): boolean {
   const extent = rowsExtent(section);
-  return extent !== null && extent.bottom > visibleTop(section, list, listRect) && extent.top < listRect.bottom;
+  // The selected thread's bottom dock covers its reserve at the list's
+  // bottom edge, as the top dock does at the top.
+  return extent !== null && extent.bottom > visibleTop(section, list, listRect)
+    && extent.top < listRect.bottom - bottomDockReserve(list);
 }
 
 /** Focus on the divider or on anything from the first row through the last. */

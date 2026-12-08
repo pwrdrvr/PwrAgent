@@ -310,8 +310,8 @@ export function useTodoDispatchTarget(params: {
       // The owner inherits the raising thread's exact speed unless the
       // operator changed it; another machine always hears it.
       ...(speed && (!onOwner || speed.changed) ? { speed: speed.speed } : {}),
-      // Another machine's project preset must not replace what the chip says.
-      ...(!onOwner || workMode !== defaultWorkMode ? { workMode } : {}),
+      // The owner's proposal can change between rendering the chip and starting.
+      workMode,
       ...(placement.send ? { placement: placement.send } : {}),
       ...(environmentSelected ? { environment: environmentSelected } : {}),
     }),

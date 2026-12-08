@@ -82,7 +82,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   agent_memory: "memory index notes progress lessons already reported past attempts durable",
   notify_operator: "notify notification alert remind reminder ping tell operator user human attention toast desktop banner message later blocked approval finished done render complete scheduled at time cancel list",
   schedule_follow_up: "schedule later remind reminder wake timer time delay follow up check back again in minutes hours tomorrow sleep wait until cron loop one-shot survive restart cancel list",
-  mutate_thread: "close closing archive restore rename pin lock unlock park freeze model fast priority mode settings",
+  mutate_thread: "close closing archive restore rename pin lock unlock settle settled supersede park freeze model fast priority mode settings",
   rename_current_thread: "rename name title this thread conversation self",
   mark_project_read: "bulk batch clear dismiss unread read project folder directory repository all",
   // A single-thread archive stays with mutate_thread; these cover bulk cleanup.
@@ -114,6 +114,8 @@ const SEARCH_ALIASES: Record<string, string> = {
   decisions_delete: "decision decisions remove retire",
   decisions_batch_results: "decision decisions batch results answers read page progress status background failed skipped",
   decisions_batch_cancel: "decision decisions batch cancel stop abort background",
+  read_factory_project_setup: "factory project setup workflows policy presets skills gates tracker readiness enrollment caps",
+  configure_factory_project_workflow: "set up factory project workflows assign preset steps gates enroll dry run",
   read_factory_state: "factory board lanes projects todos backlog pr pull requests queue status",
   read_factory_pr_evidence: "factory pr evidence checks ci reviews staleness logic diff rebase docs tests federated thread",
   focus_factory_item: "factory window focus show open switch project mode board backlog brief prepare todos walkthrough policy pr drawer next item queue",

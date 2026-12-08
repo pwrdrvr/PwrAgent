@@ -388,7 +388,10 @@ describe("StdioJsonRpcTransport", () => {
       await transport.connect();
 
       const expectedPath = [bundledToolsDirectory, originalPath].join(path.delimiter);
-      expect(resolveArgs).toHaveBeenCalledWith({ PATH: expectedPath });
+      expect(resolveArgs).toHaveBeenCalledWith(
+        { PATH: expectedPath },
+        path.join(externalRuntimeDirectory, "codex"),
+      );
       expect(spawnMock).toHaveBeenCalledWith(
         path.join(externalRuntimeDirectory, "codex"),
         [

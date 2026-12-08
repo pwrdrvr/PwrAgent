@@ -134,6 +134,11 @@ async function scanRepoSkillDirectory(
   return entries;
 }
 
+export async function readFactoryRepoSkills(projectPath: string): Promise<FactoryProjectSkillCatalogEntry[]> {
+  const roots = [".agents/skills", ".claude/skills"];
+  return (await Promise.all(roots.map((root) => scanRepoSkillDirectory(projectPath, root)))).flat();
+}
+
 export interface FactoryProjectSkillsPorts {
   listBackendSkills: (backend: AppServerBackendKind, cwd: string) => Promise<AppServerSkillSummary[]>;
   configuredHarnesses: () => AppServerBackendKind[];
@@ -147,9 +152,8 @@ export async function collectFactoryProjectSkills(
   const configuredHarnesses = ports.configuredHarnesses();
   const entries: FactoryProjectSkillCatalogEntry[] = [];
 
-  const [agentsSkills, claudeSkills, ...backendResults] = await Promise.all([
-    scanRepoSkillDirectory(projectPath, ".agents/skills"),
-    scanRepoSkillDirectory(projectPath, ".claude/skills"),
+  const [repoSkills, ...backendResults] = await Promise.all([
+    readFactoryRepoSkills(projectPath),
     ...configuredHarnesses.map(async (harness) => {
       try {
         const list = await Promise.race([
@@ -165,7 +169,7 @@ export async function collectFactoryProjectSkills(
     }),
   ]);
 
-  entries.push(...agentsSkills, ...claudeSkills);
+  entries.push(...repoSkills);
   for (const { harness, list } of backendResults) {
     for (const skill of list) {
       const { displayPath, origin } = classifySkillOrigin(skill, projectPath);
@@ -522,12 +526,24 @@ export async function collectFactoryLocalItems(
     const hasOpenPr = ports.hasOpenPullRequest
       ? ports.hasOpenPullRequest({ backend: thread.source, threadId: thread.id }, thread)
       : threadHasOpenPr(thread);
+    const federationTarget = thread.federation?.ref.target;
+    const isRemote = federationTarget?.scope === "remote";
+    const remoteInstanceId = federationTarget?.scope === "remote" ? federationTarget.instanceId : undefined;
+    const peerOnline = !isRemote || !thread.federation?.peerStatus || thread.federation.peerStatus === "connected";
+    const agentRunning = peerOnline && (
+      (!isRemote && ports.hasActiveTurn({ backend: thread.source, threadId: thread.id }))
+      || thread.threadStatus === "active"
+      || thread.hasActiveSubAgent === true
+      || thread.hasBackgroundTasks === true
+    );
 
     const eligible = isFactoryLocalThread(
       {
         projectKey,
         archivedAt: thread.archivedAt,
         settledAt: thread.settledAt,
+        locked: thread.lock !== undefined,
+        agentRunning,
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
         gitWorkingState: thread.gitWorkingState,
@@ -535,9 +551,6 @@ export async function collectFactoryLocalItems(
       trackedSet,
     );
     if (!eligible || !projectKey || !primaryDir) continue;
-    const federationTarget = thread.federation?.ref.target;
-    const isRemote = federationTarget?.scope === "remote";
-    const remoteInstanceId = federationTarget?.scope === "remote" ? federationTarget.instanceId : undefined;
     eligibleThreads.push({ thread, projectKey, primaryDir, isRemote, remoteInstanceId });
   }
 
@@ -587,25 +600,25 @@ export async function collectFactoryLocalItems(
       ports.readRepoWorkflow?.(projectKey),
     );
     const autopilotMode = ports.readProjectAutopilotMode(projectKey);
-    const gitState = thread.gitWorkingState!;
+    const gitState = thread.gitWorkingState;
     const branch = primaryDir.gitBranch?.trim() || undefined;
     const detached = !branch || branch === "HEAD";
-    const baseBranch = gitState.baseBranch?.trim() || "main";
+    const baseBranch = gitState?.baseBranch?.trim() || "main";
     const headOid = !isRemote
       ? headOidByPath.get(primaryDir.path)
-      : (gitState.baseTipCommit && gitState.baseAheadCommitCount === 0
+      : (gitState?.baseTipCommit && gitState.baseAheadCommitCount === 0
         ? gitState.baseTipCommit
         : review.headOid);
 
     const gitSummary: FactoryLocalGitSummary = {
-      dirtyFiles: gitState.dirtyFiles,
-      dirtyAdditions: gitState.dirtyAdditions,
-      dirtyDeletions: gitState.dirtyDeletions,
-      untrackedFiles: gitState.untrackedFiles,
-      unpushedCommits: gitState.unpushedCommits,
-      ...(gitState.baseAheadCommitCount !== undefined ? { baseAheadCommitCount: gitState.baseAheadCommitCount } : {}),
-      ...(gitState.baseBehindCommitCount !== undefined ? { baseBehindCommitCount: gitState.baseBehindCommitCount } : {}),
-      ...(gitState.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
+      dirtyFiles: gitState?.dirtyFiles ?? 0,
+      dirtyAdditions: gitState?.dirtyAdditions ?? 0,
+      dirtyDeletions: gitState?.dirtyDeletions ?? 0,
+      untrackedFiles: gitState?.untrackedFiles ?? 0,
+      unpushedCommits: gitState?.unpushedCommits ?? 0,
+      ...(gitState?.baseAheadCommitCount !== undefined ? { baseAheadCommitCount: gitState.baseAheadCommitCount } : {}),
+      ...(gitState?.baseBehindCommitCount !== undefined ? { baseBehindCommitCount: gitState.baseBehindCommitCount } : {}),
+      ...(gitState?.isBehindBase !== undefined ? { isBehindBase: gitState.isBehindBase } : {}),
     };
 
     // Pure in-memory reconciliation on read (0 SQLite writes; event-driven settlement persists).

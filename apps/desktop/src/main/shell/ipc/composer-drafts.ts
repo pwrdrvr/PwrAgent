@@ -6,6 +6,8 @@ import type {
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   RecordComposerDraftHistoryRequest,
   RecordComposerDraftHistoryResponse,
   SaveComposerDraftRequest,
@@ -15,6 +17,7 @@ import {
   COMPOSER_DRAFT_CLEAR_CHANNEL,
   COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL,
   COMPOSER_DRAFT_LIST_LATEST_CHANNEL,
+  COMPOSER_DRAFT_LIST_SENT_CHANNEL,
   COMPOSER_DRAFT_RECORD_HISTORY_CHANNEL,
   COMPOSER_DRAFT_SAVE_CHANNEL,
 } from "../../../shared/ipc";
@@ -23,6 +26,7 @@ import {
   clearComposerDraft,
   listComposerDraftLatest,
   listComposerDraftRecoveryCandidates,
+  listSentComposerDrafts,
   recordComposerDraftHistory,
   saveComposerDraft,
 } from "../../composer-drafts/composer-draft-service";
@@ -81,6 +85,14 @@ export function registerComposerDraftIpcHandlers(): void {
       return listComposerDraftLatest(request);
     },
   );
+
+  ipcMain.removeHandler(COMPOSER_DRAFT_LIST_SENT_CHANNEL);
+  ipcMain.handle(
+    COMPOSER_DRAFT_LIST_SENT_CHANNEL,
+    async (_event, request?: ListSentComposerDraftsRequest): Promise<ListSentComposerDraftsResponse> => {
+      return listSentComposerDrafts(request);
+    },
+  );
 }
 
 export function disposeComposerDraftIpcHandlers(): void {
@@ -90,6 +102,7 @@ export function disposeComposerDraftIpcHandlers(): void {
     COMPOSER_DRAFT_CLEAR_CHANNEL,
     COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL,
     COMPOSER_DRAFT_LIST_LATEST_CHANNEL,
+    COMPOSER_DRAFT_LIST_SENT_CHANNEL,
   ]) {
     ipcMain.removeHandler(channel);
   }

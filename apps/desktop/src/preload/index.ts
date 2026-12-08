@@ -122,6 +122,8 @@ import {
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
   AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
   AGENT_LIST_CODEX_HOOKS_CHANNEL,
+  AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
+  AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
 } from "../shared/ipc";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
@@ -253,7 +255,17 @@ import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
   KEYBINDINGS_WRITE_CHANNEL,
+  SAVED_PROMPTS_DELETE_CHANNEL,
+  SAVED_PROMPTS_LIST_CHANNEL,
+  SAVED_PROMPTS_SAVE_CHANNEL,
 } from "../shared/ipc";
+import type {
+  SavedPrompt,
+  SavedPromptDeleteRequest,
+  SavedPromptSaveRequest,
+  SavedPromptsListRequest,
+  SavedPromptsListResult,
+} from "@pwragent/shared/saved-prompts";
 import type {
   KeybindingWriteRequest,
   KeybindingsSnapshot,
@@ -413,6 +425,8 @@ import type {
   ApproveGuardianDeniedActionRequest,
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
+  CodexTokenMiserHookConsent,
+  ReadCodexTokenMiserHookConsent,
   ListCodexHooksResponse,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -879,6 +893,8 @@ import type {
   ClearComposerDraftRequest,
   ClearComposerDraftResponse,
   ListComposerDraftLatestRequest,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
@@ -1313,6 +1329,7 @@ import {
   COMPOSER_DRAFT_CLEAR_CHANNEL,
   COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL,
   COMPOSER_DRAFT_LIST_LATEST_CHANNEL,
+  COMPOSER_DRAFT_LIST_SENT_CHANNEL,
   COMPOSER_DRAFT_RECORD_HISTORY_CHANNEL,
   COMPOSER_DRAFT_SAVE_CHANNEL,
   NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL,
@@ -2625,6 +2642,16 @@ const desktopApi = Object.freeze({
     request: KeybindingWriteRequest,
   ): Promise<KeybindingsSnapshot> =>
     await ipcRenderer.invoke(KEYBINDINGS_WRITE_CHANNEL, request),
+  listSavedPrompts: async (
+    request: SavedPromptsListRequest,
+  ): Promise<SavedPromptsListResult> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_LIST_CHANNEL, request),
+  saveSavedPrompt: async (
+    request: SavedPromptSaveRequest,
+  ): Promise<SavedPrompt> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_SAVE_CHANNEL, request),
+  deleteSavedPrompt: async (request: SavedPromptDeleteRequest): Promise<void> =>
+    await ipcRenderer.invoke(SAVED_PROMPTS_DELETE_CHANNEL, request),
   onKeybindingsChanged: (
     callback: (snapshot: KeybindingsSnapshot) => void,
   ): (() => void) => {
@@ -3563,6 +3590,15 @@ const desktopApi = Object.freeze({
     request: ApproveGuardianDeniedActionRequest,
   ): Promise<ApproveGuardianDeniedActionResponse> =>
     await ipcRenderer.invoke(AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL, request),
+  readCodexTokenMiserHookConsent: async (
+    options?: ReadCodexTokenMiserHookConsent,
+  ): Promise<CodexTokenMiserHookConsent | null> =>
+    await ipcRenderer.invoke(AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL, options),
+  decideCodexTokenMiserHookConsent: async (
+    id: string,
+    decision: "approve" | "continue",
+  ): Promise<CodexTokenMiserHookConsent | null> =>
+    await ipcRenderer.invoke(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL, id, decision),
   listCodexHooks: async (
     request?: ListCodexHooksRequest,
   ): Promise<ListCodexHooksResponse> =>
@@ -4028,6 +4064,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_CANDIDATES_CHANNEL, request),
   listComposerDraftLatest: async (request?: ListComposerDraftLatestRequest): Promise<ListComposerDraftLatestResponse> =>
     await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_LATEST_CHANNEL, request),
+  listSentComposerDrafts: async (request?: ListSentComposerDraftsRequest): Promise<ListSentComposerDraftsResponse> =>
+    await ipcRenderer.invoke(COMPOSER_DRAFT_LIST_SENT_CHANNEL, request),
   pickDirectoryFromDisk: async (): Promise<PickDirectoryFromDiskResponse> =>
     await ipcRenderer.invoke(NAVIGATION_PICK_DIRECTORY_FROM_DISK_CHANNEL),
   pickFileFromDisk: async (): Promise<PickFileFromDiskResponse> =>

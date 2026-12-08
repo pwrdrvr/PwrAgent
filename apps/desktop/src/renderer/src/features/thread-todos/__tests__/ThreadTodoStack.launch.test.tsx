@@ -5,6 +5,7 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { ThreadTodoStack } from "../ThreadTodoStack";
+import { TodoDispatchProvider } from "../TodoDispatchProvider";
 import { THREAD_TODO_LAUNCH_DISMISS_MS } from "../ThreadTodoLaunchTray";
 import { resetThreadTodoLaunchesForTests } from "../thread-todo-launches";
 import type { ThreadTodoRunHooks, ThreadTodoRunOptions, ThreadTodosView } from "../thread-todos-view";
@@ -85,6 +86,52 @@ function shownCard(container: HTMLElement): { title: string; position?: string }
 function tray(): HTMLElement {
   return screen.getByRole("region", { name: "Started to-dos" });
 }
+
+function replayWorkspaceStarts(changedProposals: readonly [boolean, boolean], startSecondFirst: boolean) {
+  const sourceCwd = "/worktrees/parent/repo";
+  const cards = ["1", "2"].map((id) => card(id, {
+    cwd: sourceCwd,
+    action: { type: "start_thread", prompt: `Do ${id}`, workMode: "worktree" },
+  }));
+  const checkouts: string[] = [];
+  const view = createView(cards, {
+    run: (entry, options, hooks) => {
+      // Model the owner reading a newer proposal before applying the request's override.
+      const currentProposal = changedProposals[Number(entry.id) - 1] ? "local" : "worktree";
+      checkouts.push((options?.workMode ?? currentProposal) === "worktree"
+        ? `/worktrees/child-${entry.id}/repo` : sourceCwd);
+      hooks?.onBegin?.();
+      return new Promise(() => {});
+    },
+  });
+  const rendered = render(
+    <TodoDispatchProvider backends={[]} todos={cards}>
+      <ThreadTodoStack threadKey={THREAD_KEY} todos={cards} view={view} />
+    </TodoDispatchProvider>,
+  );
+  try {
+    if (startSecondFirst) fireEvent.click(screen.getByRole("button", { name: "Next to-do" }));
+    for (const entry of startSecondFirst ? [...cards].reverse() : cards) {
+      expect(shownCard(rendered.container)?.title).toBe(entry.title);
+      expect(screen.getByRole("button", { name: "Where the new thread works: New worktree" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+    }
+    expect(checkouts).toEqual(startSecondFirst
+      ? ["/worktrees/child-2/repo", "/worktrees/child-1/repo"]
+      : ["/worktrees/child-1/repo", "/worktrees/child-2/repo"]);
+  } finally {
+    rendered.unmount();
+    resetThreadTodoLaunchesForTests();
+  }
+}
+
+it("isolates two overlapping starts when both cards still display New worktree after the owner edits them", () => {
+  replayWorkspaceStarts([true, true], false);
+});
+
+it("isolates the second card when it starts first and only its proposal changed on the owner", () => {
+  replayWorkspaceStarts([false, true], true);
+});
 
 describe("ThreadTodoStack deck position", () => {
   // The broken rule: the deck remembered its card by id only, so when that

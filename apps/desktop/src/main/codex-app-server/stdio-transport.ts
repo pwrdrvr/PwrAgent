@@ -86,7 +86,7 @@ export type StdioJsonRpcTransportOptions = {
 
   args?: string[];
   env?: NodeJS.ProcessEnv;
-  resolveArgs?: (env: NodeJS.ProcessEnv) => Promise<string[]> | string[];
+  resolveArgs?: (env: NodeJS.ProcessEnv, command: string) => Promise<string[]> | string[];
   resolveCommand?: (params: {
     command: string;
     env: NodeJS.ProcessEnv;
@@ -224,10 +224,6 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
         ...(this.options.platform ? { platform: this.options.platform } : {}),
       },
     );
-    const args = this.options.resolveArgs
-      ? await this.options.resolveArgs(env)
-      : this.options.args ?? [];
-    this.assertCurrentGeneration(generation);
     const commandEnv = buildPwrAgentChildProcessEnv(env);
     const command = await (
       this.options.resolveCommand ?? resolveCodexCommand
@@ -235,6 +231,10 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
       command: this.options.command,
       env: commandEnv,
     });
+    this.assertCurrentGeneration(generation);
+    const args = this.options.resolveArgs
+      ? await this.options.resolveArgs(env, command.command)
+      : this.options.args ?? [];
     this.assertCurrentGeneration(generation);
     const childEnv = buildPwrAgentChildProcessEnv(commandEnv);
     // A `.ps1` can still reach us from config or a stale cache, and routing a

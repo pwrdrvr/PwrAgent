@@ -9,7 +9,7 @@ import { classifyVoiceCamera, clefRequestsInFlight, judgeVoiceCameraRepeat } fro
 import { SystemOneRejected, type SystemOneTarget } from "../../decision/system-one";
 import { decisionCameraCueAvailability } from "@pwragent/shared/decision-models";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
-import { ipcMain, type WebContents } from "electron";
+import { BrowserWindow, ipcMain, type WebContents } from "electron";
 import type { MediaPermissionRules } from "../permission-policy";
 import {
   NATIVE_VOICE_CAPABILITY_CHANNEL, NATIVE_VOICE_START_CHANNEL,
@@ -21,7 +21,11 @@ import {
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { NativeVoiceSessionManager } from "../../codex-app-server/native-voice-session";
 import { isVoiceManagerThread, openVoiceManagerThread } from "../../native-voice/voice-manager-thread";
-import { isOperatorFocusSnapshot, publishOperatorFocus } from "../native-voice/operator-focus-registry";
+import {
+  isOperatorFocusSnapshot,
+  publishOperatorFocus,
+  recordOperatorWindowFocus,
+} from "../native-voice/operator-focus-registry";
 import { isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
 import { allowsDictationMicrophone, dictationActive } from "./audio-transcription";
 
@@ -99,6 +103,23 @@ export const nativeVoiceMediaRules: MediaPermissionRules = {
       ? sessions.allowsMicrophone(contents.id) || allowsDictationMicrophone(contents.id)
       : details.mediaTypes[0] === "video" && sessions.allowsCamera(contents.id))),
 };
+function operatorWindowKind(sender: WebContents): "main" | "factory" | undefined {
+  if (isFactoryWindowWebContents(sender)) return "factory";
+  if (isLocalMainWindowWebContents(sender)) return "main";
+  return undefined;
+}
+
+function isSenderWindowFocused(sender: WebContents): boolean {
+  try {
+    const window = typeof BrowserWindow?.fromWebContents === "function"
+      ? BrowserWindow.fromWebContents(sender)
+      : null;
+    return Boolean(window && !window.isDestroyed() && window.isFocused());
+  } catch {
+    return false;
+  }
+}
+
 export function registerNativeVoiceIpcHandlers(): void {
   ipcMain.handle(NATIVE_VOICE_CAPABILITY_CHANNEL, async () => {
     const availability = cameraCueAvailability();
@@ -121,6 +142,10 @@ export function registerNativeVoiceIpcHandlers(): void {
     if (request.mode === "director" && !isVoiceManagerThread(request.threadId)) {
       throw new Error("Director voice runs only on the Voice manager thread.");
     }
+    const startKind = operatorWindowKind(event.sender);
+    if (request.mode === "director" && startKind) {
+      recordOperatorWindowFocus(event.sender, startKind);
+    }
     observeOwner(event.sender);
     await sessions.start(event.sender.id, request, (notification) => {
       if (notification.type === "closed") abortCamera(event.sender.id, notification.sessionId);
@@ -129,9 +154,11 @@ export function registerNativeVoiceIpcHandlers(): void {
   });
   ipcMain.handle(NATIVE_VOICE_OPEN_MANAGER_CHANNEL, async (event) => {
     // Local only: director voice reaches peers through its tools.
-    if (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender)) {
+    const kind = operatorWindowKind(event.sender);
+    if (!kind) {
       return { status: "failed", error: "Director voice is available from a local main or Factory window." };
     }
+    recordOperatorWindowFocus(event.sender, kind);
     return await openVoiceManagerThread();
   });
   ipcMain.handle(OPERATOR_FOCUS_PUBLISH_CHANNEL, async (event, focus: unknown) => {
@@ -143,7 +170,12 @@ export function registerNativeVoiceIpcHandlers(): void {
     } else if (!isLocalMainWindowWebContents(event.sender)) {
       return;
     }
-    publishOperatorFocus({ focus, webContents: event.sender });
+    publishOperatorFocus({
+      focus,
+      webContents: event.sender,
+      focused: isSenderWindowFocused(event.sender),
+      kind: focus.view === "factory" ? "factory" : "main",
+    });
   });
   ipcMain.handle(NATIVE_VOICE_STOP_CHANNEL, async (event, request: NativeVoiceStop) => {
     validTarget(request);
@@ -285,6 +317,8 @@ export function registerNativeVoiceIpcHandlers(): void {
   ipcMain.handle(NATIVE_VOICE_TEXT_CHANNEL, async (event, request: NativeVoiceText) => {
     validTarget(request);
     if (typeof request.text !== "string" || !request.text.trim() || request.text.length > 8000) throw new Error("Invalid voice text.");
+    const kind = operatorWindowKind(event.sender);
+    if (kind) recordOperatorWindowFocus(event.sender, kind);
     await sessions.text(event.sender.id, request);
   });
 }

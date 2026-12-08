@@ -6141,11 +6141,27 @@ textarea,
 .selected-thread-dock-band {
   position: absolute;
   z-index: 7;
-  top: var(--selected-thread-dock-top, 0px);
   right: var(--sidebar-lane-inset);
   left: var(--sidebar-lane-inset);
   height: var(--selected-thread-dock-reserve, 0px);
   background: var(--bg-sidebar);
+}
+
+.selected-thread-dock-band--top {
+  top: var(--selected-thread-dock-top, 0px);
+}
+
+/* The bottom dock is the mirror image: it sits at the list's bottom edge,
+   below the stuck section dividers, and while it is up the region carries
+   `.has-selected-thread-dock-bottom`, which lifts every divider stuck to the
+   bottom by the same reserve. The dock then never moves as Unpinned,
+   Snoozed, and Settled dividers arrive at or leave the bottom edge. */
+.selected-thread-dock-band--bottom {
+  bottom: var(--selected-thread-dock-bottom, 0px);
+}
+
+.sidebar__scroll-region.has-selected-thread-dock-bottom {
+  --selected-thread-dock-lift: var(--selected-thread-dock-reserve, 0px);
 }
 
 .sidebar__scroll-region.has-selected-thread-dock-top .directory-row__header,
@@ -6501,7 +6517,14 @@ textarea,
   background: var(--accent);
 }
 
-.project-index__item:hover {
+/* The row stays lit while the pointer is on its "+", its "+" has the
+   keyboard, or its machine menu is open. `:where` keeps this at the weight
+   of a plain `:hover`, so the selection's tint still wins. */
+:where(
+  .project-index__list > li:hover,
+  .project-index__list > li:has(> .project-index__launch :focus-visible),
+  .project-index__list > li:has(> .project-index__launch [aria-expanded="true"])
+) > .project-index__item {
   background: var(--bg-panel-hover);
   color: var(--text-primary);
 }
@@ -6542,6 +6565,111 @@ textarea,
   flex: none;
   align-items: center;
   color: var(--text-muted);
+}
+
+/* The name's own "+", as its project header has: hover a name and the
+   header's split button rises over its right end. "+" opens the project's
+   launchpad on this machine; the chevron is the machine menu, there only
+   when peers are connected. A project set up only on a peer has the one
+   "+", which is the machine menu.
+
+   It covers the turn marks the way the header's cluster covers its counts,
+   on the row's own colour with a short fade so a long name runs under it
+   instead of being cut by an edge. The span lets the pointer through, so
+   the fade and any gap still jump to the project; only the buttons take
+   it, and only while they show. */
+.project-index__launch {
+  display: flex;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  align-items: center;
+  padding: 0 2px 0 12px;
+  border-radius: 0 6px 6px 0;
+  background: linear-gradient(to right, transparent, var(--bg-panel-hover) 10px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.project-index__list > li:has(> .project-index__item.is-selected) > .project-index__launch {
+  background: linear-gradient(to right, transparent, var(--bg-row-active) 10px);
+}
+
+.project-index__list > li:hover > .project-index__launch,
+.project-index__launch:has(:focus-visible),
+.project-index__launch:has([aria-expanded="true"]) {
+  opacity: 1;
+}
+
+.project-index__list > li:hover > .project-index__launch button,
+.project-index__launch:has(:focus-visible) button,
+.project-index__launch:has([aria-expanded="true"]) button {
+  pointer-events: auto;
+}
+
+/* A held name or a moving seam is not a moment to start a thread. The drag
+   has no pointer capture, so `:hover` follows the pointer over the other
+   names: hide every row's pair while any name is held. */
+.project-index__list:has(> li.is-pointer-dragging) .project-index__launch,
+.is-project-index-resizing .project-index__launch {
+  opacity: 0;
+}
+
+.project-index__list:has(> li.is-pointer-dragging) .project-index__launch button,
+.is-project-index-resizing .project-index__launch button {
+  pointer-events: none;
+}
+
+.project-index__launch-button,
+.project-index__launch-targets {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  appearance: none;
+}
+
+.project-index__launch-button {
+  width: 20px;
+}
+
+.project-index__launch-targets {
+  width: 14px;
+}
+
+/* As the header's pair: hovering either half warms both glyphs, and the
+   half under the pointer takes the pill. */
+.project-index__launch--split:hover .project-index__launch-button,
+.project-index__launch--split:hover .project-index__launch-targets {
+  color: var(--accent);
+}
+
+.project-index__launch .project-index__launch-button:hover,
+.project-index__launch .project-index__launch-targets:hover,
+.project-index__launch .project-index__launch-button:focus-visible,
+.project-index__launch .project-index__launch-targets:focus-visible,
+.project-index__launch [aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.project-index__launch .project-index__launch-button:focus-visible,
+.project-index__launch .project-index__launch-targets:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* An unsent launchpad draft tints the "+", as on the header. */
+.project-index__launch-button.has-draft {
+  color: var(--accent-bright);
 }
 
 /* Names drag to reorder the pins (`ProjectIndex`), with the folder drag's
@@ -12085,8 +12213,11 @@ button.stack-display__thread,
   padding-bottom: var(--directory-list-end-pad);
   /* Tab into a pinned row at the bottom edge and the browser scrolls it
      only as far as the edge, behind that stuck divider (its 24px
-     min-height), focus ring and all. Native focus scrolling honours this. */
-  scroll-padding-bottom: 24px;
+     min-height), focus ring and all. Native focus scrolling honours this.
+     While the selected thread docks at the bottom, the dividers rise by
+     its reserve and the card fills the strip below, so focus clears that
+     too, as `--directory-focus-stuck-dock` does at the top. */
+  scroll-padding-bottom: calc(24px + var(--selected-thread-dock-lift, 0px));
 }
 
 .directory-row {
@@ -12975,11 +13106,11 @@ button.stack-display__thread,
      the rows' own layers (the sub-thread toggle is z 4). The top offset is
      the header's measured height, published on the section by
      DirectoriesList; 24px is the summary's floor, for the first frame.
-     The selected thread's bottom dock sits above the stuck divider
-     (`stuckBandBottom`). */
+     The selected thread's bottom dock sits below the stuck divider, which
+     sticks higher by `--selected-thread-dock-lift` while it is up. */
   position: sticky;
   top: var(--directory-row-header-height);
-  bottom: calc(-1 * var(--directory-list-end-pad, 0px));
+  bottom: calc(var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
   z-index: 5;
   /* Opaque and as wide as the header: out to the section edges over the
      lane's 8px insets (`.directory-row__threads`), so a selected row's
@@ -12997,15 +13128,15 @@ button.stack-display__thread,
    show through. */
 .directory-row__threads--snoozed .directory-row__thread-divider[data-section="unpinned"],
 .directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
-  bottom: calc(24px - var(--directory-list-end-pad, 0px));
+  bottom: calc(24px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
 .directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
-  bottom: calc(48px - var(--directory-list-end-pad, 0px));
+  bottom: calc(48px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
 .directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="snoozed"] {
-  bottom: calc(24px - var(--directory-list-end-pad, 0px));
+  bottom: calc(24px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
 /* Snoozed and Settled have no `.directory-row__pin-drop-boundary` above them,
@@ -13046,11 +13177,11 @@ button.stack-display__thread,
 /* Focus scrolling must clear every stacked bottom band. */
 .directory-list:has(.directory-row__threads--snoozed),
 .directory-list:has(.directory-row__threads--settled) {
-  scroll-padding-bottom: 48px;
+  scroll-padding-bottom: calc(48px + var(--selected-thread-dock-lift, 0px));
 }
 
 .directory-list:has(.directory-row__threads--snoozed.directory-row__threads--settled) {
-  scroll-padding-bottom: 72px;
+  scroll-padding-bottom: calc(72px + var(--selected-thread-dock-lift, 0px));
 }
 
 :root:not([data-native-drag-active]) .directory-row__thread-divider:hover:not(:disabled) {
@@ -18678,6 +18809,112 @@ button.stack-display__thread,
 
 .settings-confirm-dialog[tabindex="-1"]:focus {
   outline: none;
+}
+
+/* Save as prompt, from a message on your side of the transcript. */
+.settings-confirm-dialog.save-prompt-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+}
+
+.save-prompt-dialog__field {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-confirm-dialog p.save-prompt-dialog__hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+
+.settings-input.save-prompt-dialog__body {
+  height: auto;
+  min-height: 120px;
+  padding-block: 8px;
+  resize: vertical;
+}
+
+/* Settings › Saved Prompts: one row per prompt, Edit and Delete on yours. */
+.saved-prompts-settings__rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.saved-prompts-settings__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 44px;
+  padding: 7px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.saved-prompts-settings__row:last-child {
+  border-bottom: 0;
+}
+
+.saved-prompts-settings__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.saved-prompts-settings__name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.saved-prompts-settings__summary {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saved-prompts-settings__badge {
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.saved-prompts-settings__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.saved-prompts-settings__readonly {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.saved-prompts-settings__path {
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+}
+
+.saved-prompts-settings__errors {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .agent-preset-dialog .select-trigger.settings-select {
@@ -43996,6 +44233,13 @@ div.composer-error-row__toggle {
   line-height: 1.4;
 }
 
+.transcript-request__hook-command {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .transcript-request__fact-mono {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -52812,6 +53056,14 @@ button.details-row {
    empty-state floor was decorative. Reintroduce a real textarea with
    its own measured height contract if the composer ever swaps back. */
 
+/* The wrap is a size container for the review panel's narrow layouts, and it
+   sits in a `<fieldset>` (`composer__pending-controls`). Chromium 152 and 153
+   drop the layout boxes of a size container's children in a fieldset when,
+   in one frame, the fieldset gains or loses a child while something inside
+   the container is removed and its text changes. Picking another project
+   from `@` did all three while the Referenced folders row lived in that
+   fieldset, and the editor vanished from the box. Keep the wrap the
+   fieldset's only child. See `renderer-layout/composer-input-box.spec.ts`. */
 .composer__input-wrap {
   position: relative;
   min-width: 0;
@@ -60597,6 +60849,64 @@ button.stepped-bar__tick:focus-visible {
   cursor: default;
 }
 
+/* The `/` picker: a tab strip (Commands, Prompts) over its own scroller,
+   laid out like the skills picker so the strip never scrolls away. */
+.composer__autocomplete--slash {
+  overflow: hidden;
+}
+
+.composer__slash-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 12px;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.composer__slash-tablist {
+  display: flex;
+  gap: 4px;
+}
+
+.composer__slash-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.composer__slash-tab:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.composer__slash-tab.is-active {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.composer__slash-tab-count {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.composer__slash-tabs-hint {
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .skill-profile-editor {
   padding: 12px;
 }
@@ -61003,6 +61313,16 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete-source--pwragent {
   border-color: var(--border-strong);
   color: var(--text-primary);
+}
+
+/* A Recent row's age is a time, not a source: plain and as written, so
+   "4m ago" never reads as "4M". */
+.composer__autocomplete-source--recent {
+  border-color: transparent;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  text-transform: none;
 }
 
 /* Provider badges take the base treatment — outline-only, no fill. They
@@ -71376,6 +71696,18 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 /* Token Miser (v2): the two worked examples, then one model pill per
    thread type under the excerpt picker. */
+.settings-token-miser-hooks__status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-token-miser-hooks__review {
+  grid-column: 1 / -1;
+  padding: 0 16px 12px;
+}
+
 .settings-token-miser__examples {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));

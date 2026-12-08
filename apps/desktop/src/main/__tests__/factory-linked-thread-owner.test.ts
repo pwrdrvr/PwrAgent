@@ -181,8 +181,10 @@ it("keeps inventory links when a command returns a snapshot for an older reposit
 
 it("snoozes only the runs linked to the selected thread before the snooze clears settlement", async () => {
   const overlay = getDesktopOverlayStore();
-  const selected = { backend: "codex", threadId: "snooze-a-selected" } as const;
-  const alternate = { backend: "codex", threadId: "snooze-b-alternate" } as const;
+  // Higher threadId wins ties once both threads are in the same snoozed tier,
+  // while snoozed alternate outranks settled selected before the snooze runs.
+  const selected = { backend: "codex", threadId: "snooze-z-selected" } as const;
+  const alternate = { backend: "codex", threadId: "snooze-a-alternate" } as const;
   const urls = [10, 11, 12].map((number) => `https://github.com/northwind/aster/pull/${number}`);
   const prs = urls.map((url, index) => pr(url, index + 10));
   const runtime = owner.factoryAutopilot!;
@@ -192,6 +194,7 @@ it("snoozes only the runs linked to the selected thread before the snooze clears
     await overlay.setThreadPullRequests({ ...selected, prs });
     await overlay.setThreadPullRequests({ ...alternate, prs: [prs[1]!] });
     overlay.setThreadsSettled({ threads: [selected], settled: true, at: Date.now() });
+    overlay.setThreadsSnoozed({ threads: [alternate], snoozedUntil: Date.now() + 7_200_000, at: Date.now() });
     const before = await runtime.command({
       action: "sync_inventory", projectKey, repository, repositoryId: repository,
       pullRequests: prs.map(({ url, number }) => ({ prNumber: number, title: `PR ${number}`, url })),

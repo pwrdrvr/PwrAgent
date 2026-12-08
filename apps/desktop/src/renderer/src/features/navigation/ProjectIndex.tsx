@@ -12,7 +12,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
-import { PauseIcon, PinIcon } from "../../icons";
+import { ChevronDownIcon, NewThreadIcon, PauseIcon, PinIcon } from "../../icons";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
 import {
   resolveDirectoryDrop,
@@ -55,6 +55,15 @@ export type ProjectIndexEntry = {
   pinned?: boolean;
   /** Can be pinned, so it can be dragged. */
   movable?: boolean;
+  /**
+   * Where its "+" starts a thread, as its header's does: `local` opens its
+   * launchpad here (with the machine menu beside it while peers are
+   * connected), `remote` is set up only on a peer, so the "+" is that menu.
+   * Absent: no "+", as the header has none.
+   */
+  launch?: "local" | "remote";
+  /** Its launchpad holds an unsent draft, which tints the "+". */
+  launchpadDraft?: boolean;
 };
 
 /** How long typed letters keep building one typeahead query. */
@@ -302,6 +311,15 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
     leave: (target: HTMLElement) => void;
     hide: () => void;
   };
+  /** A `local` project's "+": open its launchpad here. Absent: no "+". */
+  onNewThread?: (key: string) => void;
+  /**
+   * The machine menu, hung from `anchor`. Absent with no peers connected,
+   * which leaves a `local` "+" alone and a `remote` project without one.
+   */
+  onOpenMachineMenu?: (key: string, anchor: HTMLElement) => void;
+  /** The project whose machine menu this index opened and is still open. */
+  machineMenuKey?: string;
 }): ReactElement {
   const { scrollRegionRef, spy: spyEnabled } = props;
   const tooltip = useViewportTooltip({ className: "viewport-tooltip", placement: "beside" });
@@ -484,9 +502,25 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>): void => {
     const target = event.target as HTMLElement;
-    const at = keys.indexOf(target.dataset["projectKey"] ?? "");
+    // A name's "+" and chevron sit beside it, off the Tab order: → reaches
+    // them from the name, ← walks back, and ↑/↓ keep walking names.
+    const launchKey = target.dataset["projectLaunchKey"];
+    const at = keys.indexOf(target.dataset["projectKey"] ?? launchKey ?? "");
     if (at === -1) return;
-    const direction = props.onMoveProject && props.projects[at]?.pinned
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      const controls = launchControls(target);
+      const from = launchKey === undefined ? -1 : controls.indexOf(target as HTMLButtonElement);
+      const to = from + (event.key === "ArrowRight" ? 1 : -1);
+      if (to === -1 && launchKey !== undefined) {
+        event.preventDefault();
+        focusAt(at);
+      } else if (to >= 0 && to < controls.length) {
+        event.preventDefault();
+        controls[to]!.focus();
+      }
+      return;
+    }
+    const direction = launchKey === undefined && props.onMoveProject && props.projects[at]?.pinned
       ? matchMoveHotkey(event)
       : null;
     if (direction !== null) {
@@ -658,6 +692,70 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
 
   const inView = new Set(spy.inView);
 
+  // The header's "+" and machine chevron, on the name. A machine button stops
+  // its click: the sidebar closes its machine menu on any window click, and
+  // would close the one this click opened. The local "+" lets its click
+  // through, so it closes a machine menu that is open, as the header's does.
+  const renderLaunch = (project: ProjectIndexEntry): ReactElement | null => {
+    const onNewThread = props.onNewThread;
+    const onOpenMachineMenu = props.onOpenMachineMenu;
+    const local = project.launch === "local" && onNewThread !== undefined;
+    const remote = project.launch === "remote" && onOpenMachineMenu !== undefined;
+    if (!local && !remote) return null;
+    const machineMenuOpen = props.machineMenuKey === project.key;
+    const machineButton = (glyph: ReactElement, className: string): ReactElement => (
+      <button
+        type="button"
+        className={`${className} tooltip-target`}
+        data-project-launch-key={project.key}
+        data-tooltip="New thread on another machine"
+        aria-label={`Pick a machine for a thread in ${project.label}`}
+        aria-haspopup="menu"
+        aria-expanded={machineMenuOpen}
+        tabIndex={-1}
+        onClick={(event) => {
+          event.stopPropagation();
+          tooltip.hide();
+          props.projectCard?.hide();
+          onOpenMachineMenu?.(project.key, event.currentTarget);
+        }}
+      >
+        {glyph}
+      </button>
+    );
+    if (remote) {
+      // Only a peer has it, so the one "+" is the machine menu.
+      return (
+        <span className="project-index__launch">
+          {machineButton(<NewThreadIcon size={14} />, "project-index__launch-button")}
+        </span>
+      );
+    }
+    const split = onOpenMachineMenu !== undefined;
+    return (
+      <span className={`project-index__launch${split ? " project-index__launch--split" : ""}`}>
+        <button
+          type="button"
+          className={`project-index__launch-button${project.launchpadDraft ? " has-draft" : ""} tooltip-target`}
+          data-project-launch-key={project.key}
+          data-tooltip="New thread"
+          aria-label={`Start a thread in ${project.label}`}
+          tabIndex={-1}
+          onClick={() => {
+            tooltip.hide();
+            props.projectCard?.hide();
+            onNewThread?.(project.key);
+          }}
+        >
+          <NewThreadIcon size={14} />
+        </button>
+        {split
+          ? machineButton(<ChevronDownIcon size={12} strokeWidth={2} />, "project-index__launch-targets")
+          : null}
+      </span>
+    );
+  };
+
   return (
     <div className="project-index-pane">
       <nav
@@ -774,6 +872,7 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
                     </span>
                   ) : null}
                 </button>
+                {renderLaunch(project)}
               </li>
             );
             // The hairline where the pins end: a mark for the eye and the
@@ -813,6 +912,12 @@ export const ProjectIndex = memo(function ProjectIndex(props: {
     </div>
   );
 });
+
+/** The "+" and chevron beside a name or one of them, in order. */
+function launchControls(from: HTMLElement): HTMLButtonElement[] {
+  const row = from.closest("li");
+  return row ? [...row.querySelectorAll<HTMLButtonElement>(":scope > .project-index__launch > button")] : [];
+}
 
 /** Compared, never interpolated into a selector: keys carry whatever a path
  *  does. */

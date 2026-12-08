@@ -167,6 +167,7 @@ export function ExperimentalSettings(props: {
       </SettingsSection>
 
       <TokenMiserV2Settings
+        desktopApi={props.desktopApi}
         saving={props.saving}
         snapshot={props.snapshot}
         backends={props.backends ?? []}

@@ -1,4 +1,11 @@
 import type { PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
+import type {
+  SavedPrompt,
+  SavedPromptDeleteRequest,
+  SavedPromptSaveRequest,
+  SavedPromptsListRequest,
+  SavedPromptsListResult,
+} from "@pwragent/shared/saved-prompts";
 import { subscribeToDecodedAgentEvents } from "@pwragent/shared/agent-event-subscription";
 import type {
   FactoryMergeRequest, FactoryPullRequestAction, FactoryProjectsBatchRequest,
@@ -383,6 +390,8 @@ import type {
   ApproveGuardianDeniedActionRequest,
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
+  CodexTokenMiserHookConsent,
+  ReadCodexTokenMiserHookConsent,
   ListCodexHooksResponse,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -900,6 +909,8 @@ import type {
   ClearComposerDraftRequest,
   ClearComposerDraftResponse,
   ListComposerDraftLatestRequest,
+  ListSentComposerDraftsRequest,
+  ListSentComposerDraftsResponse,
   ListComposerDraftLatestResponse,
   ListComposerDraftRecoveryCandidatesRequest,
   ListComposerDraftRecoveryCandidatesResponse,
@@ -1805,6 +1816,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   approveGuardianDeniedAction?: (
     request: ApproveGuardianDeniedActionRequest,
   ) => Promise<ApproveGuardianDeniedActionResponse>;
+  readCodexTokenMiserHookConsent?: (options?: ReadCodexTokenMiserHookConsent) => Promise<CodexTokenMiserHookConsent | null>;
+  decideCodexTokenMiserHookConsent?: (
+    id: string,
+    decision: "approve" | "continue",
+  ) => Promise<CodexTokenMiserHookConsent | null>;
   listCodexHooks?: (
     request?: ListCodexHooksRequest,
   ) => Promise<ListCodexHooksResponse>;
@@ -2370,6 +2386,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: ListComposerDraftRecoveryCandidatesRequest,
   ) => Promise<ListComposerDraftRecoveryCandidatesResponse>;
   listComposerDraftLatest?: (request?: ListComposerDraftLatestRequest) => Promise<ListComposerDraftLatestResponse>;
+  /** Messages sent from any composer, newest first, for the `/` picker's Recent tab. */
+  listSentComposerDrafts?: (request?: ListSentComposerDraftsRequest) => Promise<ListSentComposerDraftsResponse>;
   /**
    * Project-directory picker (issue #223): two-step flow so the renderer
    * can show inline validation errors. `pickDirectoryFromDisk` opens the
@@ -2668,6 +2686,18 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   writeKeybindings?: (
     request: KeybindingWriteRequest,
   ) => Promise<KeybindingsSnapshot>;
+  /**
+   * Saved prompts for the composer's `/` picker: the operator's own, from
+   * `~/.pwragent/prompts/`, and the project's `.agents/prompts/`.
+   */
+  listSavedPrompts?: (
+    request: SavedPromptsListRequest,
+  ) => Promise<SavedPromptsListResult>;
+  saveSavedPrompt?: (
+    request: SavedPromptSaveRequest,
+  ) => Promise<SavedPrompt>;
+  /** Deletes one of the operator's own prompts; a repository's never. */
+  deleteSavedPrompt?: (request: SavedPromptDeleteRequest) => Promise<void>;
   /** Main → renderer push when the file changes, from any profile's window. */
   onKeybindingsChanged?: (
     callback: (snapshot: KeybindingsSnapshot) => void,

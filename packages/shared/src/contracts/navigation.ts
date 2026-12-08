@@ -101,6 +101,8 @@ export const AGENT_PERSONA_INSTRUCTIONS_LINE_GUIDANCE = 200;
 export type ThreadAgentChangeStatus = {
   enabled: boolean;
   error?: string;
+  /** Owner request time, used to distinguish repeated failures with identical text. */
+  requestedAt?: number;
 };
 
 /**
@@ -3125,6 +3127,8 @@ export type NavigationQueryPage = {
   generation: string;
   ownerEpoch: string;
   countsRevision: string;
+  /** Serving process's input observation, comparable only within ownerEpoch. */
+  observation?: number;
   coverage: NavigationQueryCoverage;
   counts: NavigationCounts;
   /** Exact item count for the queried collection, distinct from thread facet counts. */

@@ -179,7 +179,7 @@ import {
 } from "@pwragent/shared/messaging-contact-labels";
 import { DEFAULT_PASTED_IMAGE_MAX_PATCHES } from "../../shared/image-normalization";
 import { factoryProjectSettingsEdit, readFactoryProjectSettings } from "./factory-project-policy";
-import { factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
+import { factoryProjectWorkflowEdits, factoryWorkflowLibraryEdits, readFactoryWorkflowLibrary } from "./factory-workflow-config";
 import { resolveActiveProfilePath } from "../profile";
 import {
   ACP_AGENTS_ANTIGRAVITY_CLI_PATH_ENV,
@@ -2575,6 +2575,13 @@ export function desktopSettingsPatchToEdits(
   const projectTracking = patch.factory?.projectTracking;
   const workflowLibrary = patch.factory?.workflowLibrary;
   let updatedProjects = currentTables.factory?.projects;
+  const projectWorkflow = patch.factory?.projectWorkflow;
+  if (projectWorkflow && (workflowLibrary || projectPolicy || projectTracking)) {
+    throw new Error("Save a project workflow assignment separately from other Factory project edits.");
+  }
+  if (projectWorkflow) {
+    edits.push(...factoryProjectWorkflowEdits(currentTables.factory, projectWorkflow.projectKey, projectWorkflow.assignment));
+  }
   if (projectPolicy || projectTracking) {
     const policyEdit = projectPolicy && factoryProjectSettingsEdit(updatedProjects, projectPolicy.projectKey, projectPolicy.patch);
     if (projectTracking) {

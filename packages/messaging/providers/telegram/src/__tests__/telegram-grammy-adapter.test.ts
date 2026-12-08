@@ -1198,6 +1198,10 @@ describe("TelegramAdapter callback persistence", () => {
         description: "List or manage scheduled messages",
       },
       {
+        command: "p",
+        description: "Send a saved prompt to this thread",
+      },
+      {
         command: "help",
         description: "Show available PwrAgent commands",
       },

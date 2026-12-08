@@ -1,4 +1,8 @@
 {
+  "factory-delivery-loop-team-change-and-reset": {"commits": 2, "note": "One commit for a Linear team change and one for clearing stored tracker and red-main choices; zero commits when either repeats unchanged.", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
+  "factory-project-setup-assign": {"commits": 1, "note": "Persist one project assignment and its steps in the durable config revision", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
+  "factory-project-setup-enroll": {"commits": 1, "note": "First explicit dry-run enrollment", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
+  "factory-project-setup-read": {"commits": 0, "note": "Inspect default-branch policy, profile and delivery-loop configuration", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "factory-work-item-dag-tracker-sync-idempotent": {"commits": 3, "note": "One commit each for initial Linear sync, initial GitHub sync, and one blocker completion unblocking three nodes; zero commits across 10 unchanged tracker replays.", "observedWalBytes": 86552, "rowsChanged": 24, "statements": 24},
   "factory-work-item-dag-plan-and-claim-lifecycle": {"commits": 4, "note": "One commit each for 5-node atomic plan creation, atomic ClaimNext, prerequisite completion unblocking transitive child, and blocker failure cascading; zero commits for rejected cycle.", "observedWalBytes": 61832, "rowsChanged": 17, "statements": 17},
   "factory-work-item-dag-idle-and-reads": {"commits": 0, "note": "Zero SQLite commits across 10 repeated ready-front reads, snapshots, empty ClaimNext calls, and unchanged node/tracker syncs.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

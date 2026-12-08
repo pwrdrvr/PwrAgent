@@ -1,20 +1,26 @@
 /**
- * The strip the selected thread's dock takes at the top of the list.
+ * The strip the selected thread's dock takes at the edge of the list.
  *
  * While the dock is at the top, every header that sticks to the top of the
  * list sticks lower by this reserve (see `.has-selected-thread-dock-top` in
  * app.css). Anything that places a project at the top of the list has to
  * place it under the dock, at the reserve, or its own stuck header slides
- * down over the project's first rows. `SelectedThreadDock` sets the value;
- * a sidebar pointer drag releases it before the first hit test.
+ * down over the project's first rows. At the bottom it is the mirror image:
+ * every divider that sticks to the bottom of the list sticks higher by the
+ * same reserve (`.has-selected-thread-dock-bottom`), so the dock keeps the
+ * list's own edge and the stuck dividers stack above it. `SelectedThreadDock`
+ * sets the value; a sidebar pointer drag releases it before the first hit
+ * test.
  */
 
 import { SIDEBAR_REGION } from "./reveal-selected-thread-row";
 
 /** On the lane region while the dock is at the top. */
 export const TOP_DOCK_CLASS = "has-selected-thread-dock-top";
+/** On the lane region while the dock is at the bottom. */
+export const BOTTOM_DOCK_CLASS = "has-selected-thread-dock-bottom";
 /** On the lane region: the card plus its plate, in px. */
-export const TOP_DOCK_RESERVE_PROPERTY = "--selected-thread-dock-reserve";
+export const DOCK_RESERVE_PROPERTY = "--selected-thread-dock-reserve";
 /**
  * Dispatched on the lane region, synchronously, whenever the reserve the
  * headers stick under changes: the dock arriving at the top, leaving it, or
@@ -32,14 +38,23 @@ export function topDockRegionOf(element: Element): HTMLElement | null {
   return element.closest<HTMLElement>(SIDEBAR_REGION);
 }
 
-/** How far below the list's top edge the stuck headers start, in px. */
-export function topDockReserve(element: Element): number {
+function dockReserve(element: Element, edgeClass: string): number {
   const region = topDockRegionOf(element);
-  if (!region?.classList.contains(TOP_DOCK_CLASS)) {
+  if (!region?.classList.contains(edgeClass)) {
     return 0;
   }
-  const reserve = Number.parseFloat(region.style.getPropertyValue(TOP_DOCK_RESERVE_PROPERTY));
+  const reserve = Number.parseFloat(region.style.getPropertyValue(DOCK_RESERVE_PROPERTY));
   return Number.isFinite(reserve) && reserve > 0 ? reserve : 0;
+}
+
+/** How far below the list's top edge the stuck headers start, in px. */
+export function topDockReserve(element: Element): number {
+  return dockReserve(element, TOP_DOCK_CLASS);
+}
+
+/** How far above the list's bottom edge the stuck dividers end, in px. */
+export function bottomDockReserve(element: Element): number {
+  return dockReserve(element, BOTTOM_DOCK_CLASS);
 }
 
 /** Release the sticky inset without reading layout. */
@@ -52,6 +67,7 @@ export function clearTopDockReserve(region: HTMLElement): void {
 export function dismissThreadDockForDrag(source: HTMLElement): void {
   const region = topDockRegionOf(source);
   if (!region) return;
+  region.classList.remove(BOTTOM_DOCK_CLASS);
   clearTopDockReserve(region);
   region.dispatchEvent(new Event(THREAD_DOCK_DRAG_LIFT_EVENT));
 }

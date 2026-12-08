@@ -1,4 +1,8 @@
 import {
+  FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES,
+  MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
+} from "@pwragent/shared/factory-workflow";
+import {
   FACTORY_ADVANCE_DIRECTIONS,
   FACTORY_MERGE_METHODS,
   PWRAGENT_FACTORY_OPERATION_NAMES,
@@ -53,7 +57,54 @@ export function buildPwrAgentFactoryToolRouter(
   );
 }
 
+// The catalog is built synchronously for every owner. Keep its wire schema
+// available without loading the setup-only runtime validator.
+const setupProjectKey = { type: "string", minLength: 11, maxLength: 2048, format: "starts_with", pattern: "^directory:.*" };
+const setupInputSchema = {
+  $schema: "https://json-schema.org/draft/2020-12/schema",
+  type: "object",
+  additionalProperties: false,
+  required: ["projectKey"],
+  properties: { projectKey: setupProjectKey },
+};
+const stepId = { type: "string", minLength: 1, maxLength: 128 };
+const configureInputSchema = {
+  ...setupInputSchema,
+  required: ["projectKey", "action"],
+  properties: {
+    projectKey: setupProjectKey,
+    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run"] },
+    workflowId: stepId,
+    steps: {
+      type: "array", minItems: 1, maxItems: 128,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "kind", "label", "gate"],
+        properties: {
+          id: stepId,
+          kind: { type: "string", enum: FACTORY_WORKFLOW_STEP_KINDS },
+          label: { type: "string", minLength: 1, maxLength: MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH },
+          gate: { type: "string", enum: FACTORY_WORKFLOW_GATES },
+          badge: { type: "string", maxLength: MAX_FACTORY_WORKFLOW_BADGE_LENGTH },
+          enabled: { type: "boolean" },
+          when: { type: "string", enum: ["always", "logic"] },
+          text: { type: "string", maxLength: MAX_FACTORY_PROMPT_TEXT_LENGTH },
+          snippetId: stepId,
+          autoCommitIdleMin: { anyOf: [{ type: "integer", minimum: 5, maximum: 60 }, { type: "null" }] },
+          resolveFindings: { type: "boolean" },
+          fixRounds: { type: "integer", minimum: 1, maximum: 3 },
+          draft: { type: "boolean" },
+        },
+      },
+    },
+    linearTeamKey: { ...stepId, maxLength: 64 },
+    linearProjectId: stepId,
+  },
+};
+
 const READ_ONLY_OPERATIONS = new Set<PwrAgentFactoryOperationName>([
+  "read_factory_project_setup",
   "read_factory_state",
   "read_factory_pr_evidence",
   "assess_factory_pr",
@@ -77,7 +128,7 @@ export function buildPwrAgentFactoryToolDefinitions(
           message: PWRAGENT_FACTORY_UNAVAILABLE_MESSAGE,
         });
       }
-      const parsed = parseArgs(operation, args);
+      const parsed = await parseArgs(operation, args);
       if ("error" in parsed) {
         return agentToolFailure({
           code: "invalid_arguments",
@@ -97,6 +148,10 @@ export function buildPwrAgentFactoryToolDefinitions(
 
 function descriptionForOperation(operation: PwrAgentFactoryOperationName): string {
   switch (operation) {
+    case "read_factory_project_setup":
+      return "Inspect the local project's default-branch Factory policy, workflows, skills, delivery loop and tracker readiness.";
+    case "configure_factory_project_workflow":
+      return "Assign a profile workflow by workflowId with optional replacement steps, or enroll the project in dry_run. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
       return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and current Factory focus.";
     case "read_factory_pr_evidence":
@@ -116,6 +171,10 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
 
 function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Record<string, unknown> {
   switch (operation) {
+    case "read_factory_project_setup":
+      return setupInputSchema;
+    case "configure_factory_project_workflow":
+      return configureInputSchema;
     case "read_factory_state":
       return {
         type: "object",
@@ -270,14 +329,21 @@ function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly strin
   return undefined;
 }
 
-function parseArgs(
+async function parseArgs(
   operation: PwrAgentFactoryOperationName,
   raw: Record<string, unknown>,
-): { args: Record<string, unknown> } | { error: string } {
+): Promise<{ args: Record<string, unknown> } | { error: string }> {
   const obj = asObject(raw);
   if (!obj) return { error: "Tool arguments must be an object." };
 
   switch (operation) {
+    case "read_factory_project_setup":
+    case "configure_factory_project_workflow": {
+      const { setupRead, configureFactoryProjectWorkflowSchema } = await import("./factory-project-setup-validation");
+      const schema = operation === "read_factory_project_setup" ? setupRead : configureFactoryProjectWorkflowSchema;
+      const result = schema.safeParse(obj);
+      return result.success ? { args: result.data } : { error: result.error.message };
+    }
     case "read_factory_state": {
       const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "includeTodos", "includeBacklog", "refresh", "limit"]);
       if (unknown) return { error: unknown };

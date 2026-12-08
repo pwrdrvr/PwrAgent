@@ -13,4 +13,4 @@ on.
 
 Operator walkthroughs live in the docs.pwragent.ai repo (`providers/slack`).
 This folder is the contributor source of truth for scopes, events, and the
-ten `pwragent_*` slash commands.
+twelve `pwragent_*` slash commands.

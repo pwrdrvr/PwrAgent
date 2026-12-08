@@ -25,6 +25,7 @@ import { navigationWiggleTripwire } from "../navigation-wiggle-tripwire";
 type SidebarDomFrame = {
   frameIndex: number;
   source: "commit" | "mutation";
+  directoryKeys: string[];
   visibleThreadKeys: string[];
   pinnedThreadKeys: string[];
   unpinnedThreadKeys: string[];
@@ -104,6 +105,7 @@ function captureSidebarDomFrame(
   return {
     frameIndex,
     source,
+    directoryKeys: [...root.querySelectorAll<HTMLElement>("[data-directory-key]")].map((node) => node.dataset.directoryKey!),
     visibleThreadKeys,
     pinnedThreadKeys,
     unpinnedThreadKeys,
@@ -668,6 +670,85 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
     cleanup();
     navigationWiggleTripwire.clear();
     vi.restoreAllMocks();
+  });
+
+  it.each(["reaction removal", "turn start"] as const)("keeps an expanded project and its two siblings committed during %s", async (operation) => {
+    const parent = makeThread("parent", { title: "Project parent", inbox: { inInbox: true }, subthreadsCollapsed: false });
+    const child = (id: string) => makeThread(id, { title: id, parentThreadId: parent.id, parentThreadBackend: "codex", reactions: ["🔥"] });
+    const sibling = child("sibling");
+    const other = child("other");
+    const directory = makeDirectory();
+    const harness = createControllableNavigationHarness({ threads: [parent, sibling, other], directories: [directory] });
+    const read = harness.api.getNavigationQueryPage!;
+    let checking = false;
+    const provisionalReads: NavigationQueryRequest["query"]["kind"][] = [];
+    harness.api.getNavigationQueryPage = async (request) => {
+      const provisional = checking;
+      const page = await read(request);
+      if (!provisional) return page;
+      const kind = request.query.kind;
+      if (kind !== "directory-index" && kind !== "children") return page;
+      provisionalReads.push(kind);
+      const directories = kind === "directory-index" && page.directories?.length ? [
+        ...page.directories,
+        ...Array.from({ length: 7 }, (_, i) => ({ ...page.directories![0]!, key: `provisional:${i}`, label: `Provisional ${i}` })),
+      ] : page.directories;
+      return { ...page, coverage: { state: "checking" }, directories, entries: kind === "children" ? [] : page.entries };
+    };
+    const view = mountObservedSidebar({ api: harness.api, initialBrowseMode: "directories" });
+    try {
+      await view.init();
+      fireEvent.click(await screen.findByText("Repo"));
+      await screen.findByText("sibling");
+      await screen.findByText("other");
+      const parentKey = threadSummaryIdentityKey(parent);
+      const children = [threadSummaryIdentityKey(sibling), threadSummaryIdentityKey(other)].sort();
+      const membership = (frame: SidebarDomFrame) => ({
+        directories: frame.directoryKeys,
+        rows: [...frame.visibleThreadKeys].sort(),
+        children: [...(frame.childTrays[parentKey] ?? [])].sort(),
+        unread: frame.unreadThreadKeys,
+      });
+      const expected = { directories: [directory.key], rows: [...children, parentKey].sort(), children, unread: [parentKey] };
+      await waitFor(() => expect(membership(view.frames.at(-1)!)).toEqual(expected));
+      view.resetFrames();
+
+      harness.holdPages((request) => request.query.kind === "directory-index" || request.query.kind === "children");
+      let staleRead!: Promise<void>;
+      act(() => { staleRead = view.nav.refresh(); });
+      await waitFor(() => expect(harness.heldPages.length).toBeGreaterThan(0));
+      checking = true;
+      await act(async () => {
+        if (operation === "reaction removal") {
+          await view.nav.setThreadReaction(sibling, "🔥", false);
+          harness.emitEvent({ backend: "codex", notification: {
+            method: "thread/reactions/updated", params: { threadId: sibling.id, reactions: [] },
+          } });
+        } else {
+          harness.setThreads((threads) => threads.map((thread) => thread.id === sibling.id
+            ? { ...thread, threadStatus: "active" } : thread));
+          harness.emitEvent({ backend: "codex", notification: { method: "turn/started", params: {
+            threadId: sibling.id, turn: { id: "turn" },
+          } } });
+        }
+        harness.unholdPages();
+        harness.releaseAllPages();
+        await staleRead;
+        await view.nav.refresh();
+      });
+      expect(provisionalReads).toEqual(expect.arrayContaining(["directory-index", "children"]));
+
+      checking = false;
+      await act(async () => { await view.nav.refresh(); });
+      expect(distinctTransitions(view.frames, membership)).toEqual([expected]);
+      const rendered = view.nav.threads.find(({ id }) => id === sibling.id);
+      if (operation === "reaction removal") expect(rendered?.reactions ?? []).toEqual([]);
+      else expect(rendered?.threadStatus).toBe("active");
+      expect(navigationWiggleTripwire.snapshot().total).toBe(0);
+    } finally {
+      harness.releaseAllPages();
+      view.unmount();
+    }
   });
 
   it("emoji-click remove on reaction-filtered lens does not resurrect row when an in-flight/queued page lands", async () => {

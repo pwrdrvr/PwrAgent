@@ -152,6 +152,13 @@ const CANONICAL_COMMAND_BASES: readonly CanonicalCommandBase[] = [
     autoCompleteHint: "[send | cancel | edit] [id] [time] [message]",
   },
   {
+    base: "p",
+    displayNameSuffix: "Saved Prompt",
+    description: "Send a saved prompt to the bound PwrAgent thread.",
+    autoCompleteDesc: "Send a saved prompt to the bound PwrAgent thread.",
+    autoCompleteHint: "[name] [more text]",
+  },
+  {
     base: "help",
     displayNameSuffix: "Help",
     description: "Show available PwrAgent commands and how to invoke them.",

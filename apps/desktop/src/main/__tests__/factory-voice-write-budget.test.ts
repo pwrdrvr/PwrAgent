@@ -1,10 +1,16 @@
 import { EventEmitter } from "node:events";
-import { rm } from "node:fs/promises";
+import path from "node:path";
+import { rm, writeFile } from "node:fs/promises";
 import type { WebContents } from "electron";
 import { afterEach, expect, it } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
-import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { defaultFactoryPolicy, parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
+import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
+import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
+import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
+import { handleFactoryProjectSetup, type FactoryProjectSetupPorts } from "../factory/factory-agent-tools-service";
+import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryConditionalMergeCoordinator } from "../factory/factory-conditional-merge-coordinator";
 import {
   publishOperatorFocus,
@@ -181,4 +187,125 @@ it("keeps durable conditional merge gate writes bounded with zero commits on unc
     writes,
     note: "Arming conditional merge gate, turn completion, 5 unchanged pending observations (0 commits), and CI-failure abort with Decision card",
   });
+});
+
+it("inspects project setup without writes and enrolls once in dry run", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-setup-");
+  const db = StateDb.open(dbPath);
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  const loop = createFactoryDeliveryLoopRuntime({ store, leaseHeld: () => true });
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    loop.stop();
+    db.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const policy = parseFactoryPolicy([
+    "---", "autopilot: {mode: enforce, daily_spend_usd: 500, preferred_backend: codex}",
+    "triage: {sensitive_forces_human: false, spec_needed_threshold: 0.75}",
+    "seats: {agent_approval_counts: true}", "intake: {linear_team: TEAM}",
+    "workflow:", "  name: Shared", "  steps: [{id: commit, kind: commit}]", "---", "Review changes.",
+  ].join("\n"), { ref: "refs/remotes/origin/trunk", commitOid: BASE_SHA, found: true });
+  const configPath = path.join(tempDir, "config.toml");
+  await writeFile(configPath, "");
+  const settings = new DesktopConfigStore({ configPath, storage: new DurableConfigSnapshotStore(db) });
+  const other = new DesktopConfigStore({ configPath });
+  cleanups.push(() => { settings.dispose(); other.dispose(); });
+  const library = () => settings.read("factory").workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
+  const ports: FactoryProjectSetupPorts = {
+    readRegisteredPolicy: async () => policy,
+    readLibrary: library,
+    saveAssignment: async (projectKey, assignment) => {
+      await settings.write({ factory: { projectWorkflow: { projectKey, assignment } } }, ["factory"]);
+      return library();
+    },
+    listSkills: async () => [],
+    linearDiscovery: () => "ready",
+    readLoopConfig: (key) => store.readConfig(key),
+    enroll: (args) => loop.enrollDryRun(args),
+  };
+  const inspect = () => handleFactoryProjectSetup(ports, { operation: "read_factory_project_setup", context: {}, args: { projectKey: PROJECT_KEY } });
+  const enroll = () => handleFactoryProjectSetup(ports, { operation: "configure_factory_project_workflow", context: {},
+    args: { action: "enroll_dry_run", projectKey: PROJECT_KEY, linearTeamKey: "TEAM" } });
+  const { writes } = await measureSqliteWrites(async () => {
+    expect(await inspect()).toMatchObject({ ok: true, data: {
+      policy: { status: "present", ref: "refs/remotes/origin/trunk", seats: { agentApprovalCounts: false },
+        triage: { sensitiveForcesHuman: false, specNeededThreshold: 0.75 }, preferredBackend: "codex" },
+      workflow: { workflowName: "Shared" }, profileWorkflow: { workflowId: "pr-early" },
+      tracker: { ready: true, linearTeamKey: "TEAM" }, deliveryLoop: { enrolled: false, mode: "dry_run" },
+    } });
+  });
+  expect(writes.commits).toBe(0);
+  expectSqliteWriteBudget({ scenario: "factory-project-setup-read", writes, note: "Inspect default-branch policy, profile and delivery-loop configuration" });
+
+  const enrolled = await measureSqliteWrites(async () => {
+    const [first, second] = await Promise.all([enroll(), enroll()]);
+    expect(first).toEqual(second);
+    expect(first).toMatchObject({ ok: true, data: { deliveryLoop: { enrolled: true, mode: "dry_run" } } });
+  });
+  expect(enrolled.writes.commits).toBe(1);
+  expectSqliteWriteBudget({ scenario: "factory-project-setup-enroll", writes: enrolled.writes, note: "First explicit dry-run enrollment" });
+
+  const repeated = await measureSqliteWrites(async () => {
+    const receipts = await Promise.all([enroll(), enroll()]);
+    expect(receipts[0]).toEqual(receipts[1]);
+  });
+  expect(repeated.writes.commits).toBe(0);
+
+  const otherKey = "directory:/other";
+  await other.write({ factory: { workflowLibrary: { workflows: [],
+    snippets: [{ id: "shared", name: "Current", text: "Current", scope: "profile", revision: 1 }],
+    assignments: { [otherKey]: { workflowId: "pr-late" } },
+  } } }, ["factory"]);
+  const assigned = await measureSqliteWrites(async () => {
+    const result = await handleFactoryProjectSetup(ports, {
+      operation: "configure_factory_project_workflow", context: {},
+      args: { action: "assign_workflow", projectKey: PROJECT_KEY, workflowId: "pr-late",
+        steps: [{ id: "review", kind: "review", label: "Local review", gate: "pause" }] },
+    });
+    expect(result).toMatchObject({ ok: true, data: {
+      profileWorkflow: { workflowId: "pr-late", steps: expect.arrayContaining([expect.objectContaining({ id: "review", gate: "pause" })]) },
+      workflow: { source: "repo", workflowName: "Shared" },
+    } });
+  });
+  expect(library()).toMatchObject({ snippets: [{ id: "shared" }], assignments: { [otherKey]: { workflowId: "pr-late" } } });
+  expect(assigned.writes.commits).toBe(1);
+  expectSqliteWriteBudget({ scenario: "factory-project-setup-assign", writes: assigned.writes, note: "Persist one project assignment and its steps in the durable config revision" });
+  const inherited = await handleFactoryProjectSetup(ports, {
+    operation: "configure_factory_project_workflow", context: {},
+    args: { action: "assign_workflow", projectKey: PROJECT_KEY, workflowId: "pr-early" },
+  });
+  expect(inherited.ok).toBe(true);
+  expect(library().assignments[PROJECT_KEY]).toEqual({ workflowId: "pr-early" });
+  const current = store.readConfig(PROJECT_KEY)!;
+  store.saveConfig({ ...current, mode: "live" });
+  const live = await measureSqliteWrites(async () => {
+    expect(await enroll()).toMatchObject({ ok: false, error: { code: "policy_blocked" } });
+    expect(store.readConfig(PROJECT_KEY)?.mode).toBe("live");
+  });
+  expect(live.writes.commits).toBe(0);
+});
+
+it.each(["dry_run", "live"] as const)("observes concurrent %s enrollment after policy lookup", async (mode) => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  const team = Promise.withResolvers<string>();
+  const lookup = Promise.withResolvers<void>();
+  const loop = createFactoryDeliveryLoopRuntime({ store, leaseHeld: () => true, readLinearTeamKey: async () => {
+    lookup.resolve();
+    return team.promise;
+  } });
+  cleanups.push(() => { loop.stop(); db.close(); });
+  const pending = loop.enrollDryRun({ projectKey: PROJECT_KEY });
+  await lookup.promise;
+  const operator = await loop.command({ action: "enroll", projectKey: PROJECT_KEY, linearTeamKey: "OPERATOR" });
+  const expected = { ...operator.config, mode };
+  store.saveConfig(expected);
+  team.resolve("POLICY");
+  expect(await pending).toEqual(expected);
+  expect(store.readConfig(PROJECT_KEY)).toEqual(expected);
 });

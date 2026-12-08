@@ -89,7 +89,12 @@ import {
   parseCodexPreToolUsePayload,
   TokenMiserHookBridge,
 } from "../token-miser/token-miser-hook-bridge";
-import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
+import {
+  CODEX_TOKEN_MISER_INTERPRETER_ENV,
+  codexTokenMiserHookLaunchArgs,
+  legacyCodexTokenMiserDisableArgs,
+  listLegacyCodexTokenMiserPlugins,
+} from "../token-miser/token-miser-codex-hooks";
 import {
   serializeToolResponse,
   TOKEN_MISER_DIAGNOSTICS_DIRNAME,
@@ -232,7 +237,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   let automaticCommandTokenMiser: RegistryDependencies["automaticCommandTokenMiser"];
   let tokenMiserHookBridge: RegistryDependencies["tokenMiserHookBridge"];
   let tokenMiserCodeModeReducerDescriptorPath: RegistryDependencies["tokenMiserCodeModeReducerDescriptorPath"];
-  let tokenMiserPluginManager: RegistryDependencies["tokenMiserPluginManager"];
   let acpAvailableCommandsStore: RegistryDependencies["acpAvailableCommandsStore"];
   let mcpGatewayTools: RegistryDependencies["mcpGatewayTools"];
   let pdfToolMcpServer: RegistryDependencies["pdfToolMcpServer"];
@@ -644,10 +648,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       : typeof settingsService?.resolveCodexSpawnEnv === "function"
       ? settingsService.resolveCodexSpawnEnv()
       : undefined;
-  const codexSpawnEnv = withTokenMiserBridgeDescriptorEnv(
-    codexEnv,
-    tokenMiserBridgeDescriptorPath,
-  );
+  const attachTokenMiserBridge = (env: NodeJS.ProcessEnv | undefined) =>
+    tokenMiserBridgeDescriptorPath
+      ? {
+          ...withTokenMiserBridgeDescriptorEnv(env, tokenMiserBridgeDescriptorPath),
+          [CODEX_TOKEN_MISER_INTERPRETER_ENV]: process.execPath,
+        }
+      : env;
+  const codexSpawnEnv = attachTokenMiserBridge(codexEnv);
   resolveCodexRuntimeCommandFn =
     options?.resolveCodexRuntimeCommand
     ?? (settingsService
@@ -658,21 +666,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             return selected;
           }
       : undefined);
-  resolveTokenMiserCodexRuntimeFn = settingsService && resolveHostSpawnEnvFn
-    ? async () => {
-        const [resolvedCommand, resolvedEnv] = await Promise.all([
-          settingsService.resolveCodexCommand(),
-          resolveHostSpawnEnvFn(),
-        ]);
-        return {
-          codexCommand: resolvedCommand.command,
-          codexEnv: resolvedEnv,
-        };
-      }
-    : async () => ({
-        codexCommand: codexCommand ?? "codex",
-        codexEnv: codexEnv ?? await resolveHostSpawnEnv(),
-      });
+  if (tokenMiserStateDir && settingsService && resolveHostSpawnEnvFn) {
+    resolveTokenMiserCodexRuntimeFn = async () => {
+      const [resolvedCommand, resolvedEnv] = await Promise.all([
+        settingsService.resolveCodexCommand(),
+        resolveHostSpawnEnvFn(),
+      ]);
+      return {
+        codexCommand: resolvedCommand.command,
+        codexEnv: resolvedEnv,
+      };
+    };
+  }
   codexEnvironmentCommandEnv = codexEnv;
   codexEnvironmentCommandRunner = options?.codexEnvironmentCommandRunner;
   codexEnvironmentHydrationStore =
@@ -703,13 +708,26 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       portableDiscovery: provider?.toolDiscovery === "portable",
       connectionObserver: codexObserver,
       env: codexSpawnEnv,
-      resolveArgs: async (env) => {
+      resolveArgs: async (env, command) => {
+        const configOverrides = settingsService?.resolveCodexConfigOverrides?.() ?? [];
         const args = buildCodexClientArgs(
             env,
-            settingsService?.resolveCodexConfigOverrides?.() ?? [],
+            configOverrides,
             settingsService?.resolveCodexModelProviders?.() ?? [],
             getOwnerHostServices().runtimePolicy,
           );
+        if (tokenMiserStateDir) {
+          const legacy = await listLegacyCodexTokenMiserPlugins({ command, env }).catch(() => []);
+          args.push(...legacyCodexTokenMiserDisableArgs(legacy));
+          const hooksOverridden = configOverrides.some((override) =>
+            /^hooks(?:\s*=|\.(?:state|PreToolUse|PostToolUse)(?:\s*=|\.))/.test(override));
+          const automatic = process.platform !== "win32" && resolveTokenMiserBoundedCommands();
+          const legacyFallback = process.platform !== "win32" && resolveTokenMiserEnabledFn()
+            && !resolveManagedTokenMiserActivationRequiredFn();
+          if (!hooksOverridden && (automatic || legacyFallback)) {
+            args.push(...codexTokenMiserHookLaunchArgs(automatic));
+          }
+        }
         if (!provider) return args;
         await cleanup;
         resources ??= ports.codexModelProviderCatalog.resolveRuntimeProvider(provider).then((configured) =>
@@ -741,14 +759,11 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           }
         : undefined,
       resolveEnv: settingsService && resolveHostSpawnEnvFn
-        ? async () => withTokenMiserBridgeDescriptorEnv(
-            {
-              ...await resolveHostSpawnEnvFn(),
-              // Model provider keys go to the App Server alone.
-              ...await settingsService.resolveCodexModelProviderEnv?.(),
-            },
-            tokenMiserBridgeDescriptorPath,
-          )
+        ? async () => attachTokenMiserBridge({
+            ...await resolveHostSpawnEnvFn(),
+            // Model provider keys go to the App Server alone.
+            ...await settingsService.resolveCodexModelProviderEnv?.(),
+          })!
         : undefined,
       resolveModelProviderIds: () => new Set(
         (settingsService?.resolveCodexModelProviders?.() ?? []).map((provider) => provider.id),
@@ -1092,12 +1107,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     });
     tokenMiserCodeModeReducerDescriptorPath =
       tokenMiserHookBridge.codeModeReducerDescriptorPath;
-    tokenMiserPluginManager = new TokenMiserPluginManager({
-      stateDir: tokenMiserStateDir,
-      profileName: resolveActiveProfileName(),
-      executablePath: process.execPath,
-      hookEntryPath: resolveMainEntryPath("token-miser-hook.js", __dirname),
-    });
   }
   if (!automaticCommandTokenMiser && tokenMiserStore) {
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
@@ -1538,9 +1547,28 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     : undefined;
   initialize.push(() => {
     if (ports.configStore) {
+      const codexHooksRequested = () => process.platform !== "win32" && tokenMiserStateDir
+        ? resolveTokenMiserBoundedCommands()
+          ? "automatic" : resolveTokenMiserEnabledFn() && !resolveManagedTokenMiserActivationRequiredFn()
+            ? "postOnly" : "off"
+        : "off";
+      let lastCodexHooksRequested = codexHooksRequested();
       ports.unsubscribers.push(
         ports.configStore.subscribe(["experimental"], () => {
           ports.tokenMiserDiagnostics?.isEnabled();
+          const requested = codexHooksRequested();
+          if (requested !== lastCodexHooksRequested) {
+            lastCodexHooksRequested = requested;
+            // New captures consult the live settings. Keep the owner bridge
+            // available for PostToolUse and reducer acknowledgments from
+            // commands already running on a draining generation.
+            ports.codexRuntimeRestartPending = true;
+            void ports.requestCodexRuntimeSwitch().catch((error) => {
+              backendRegistryLog.warn("Could not apply the Codex Token Miser setting", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          }
         }),
       );
   
@@ -2265,7 +2293,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     tokenMiserHookBridge,
     tokenMiserCodeModeReducerDescriptorPath,
     tokenMiserStateDir,
-    tokenMiserPluginManager,
     acpWorktreeRepositoryResolver,
     acpAvailableCommandsStore,
     acpAvailableCommandProbeBudgetMs,

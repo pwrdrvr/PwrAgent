@@ -1114,4 +1114,106 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       projectKey: pwrAgntProject.key,
     });
   });
+
+  it("offers Reset to repo defaults only while a profile choice overrides FACTORY.md, and clears just those settings", async () => {
+    const onCommand = vi.fn(async () => true);
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: false,
+      githubConnected: true,
+      availableTrackers: { local: true, github: true, linear: false },
+      configSources: {
+        trackers: "profile",
+        redMain: "repo",
+        overridesRepo: { trackers: true, redMain: false },
+      },
+      liveExecutionAvailable: false,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key),
+        enrolled: true,
+        enabledTrackers: ["local", "github"],
+        redMainEnabled: true,
+      },
+      issues: [],
+    };
+    const renderWith = (next: FactoryDeliveryLoopSnapshot) => (
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={next}
+        onDeliveryLoopCommand={onCommand}
+        onOpenThread={() => undefined}
+      />
+    );
+    const view = render(renderWith(snapshot));
+
+    const loopCard = screen.getByTestId("factory-delivery-loop");
+    expect(within(loopCard).getByText("Saved to this profile")).toBeVisible();
+    await act(async () => {
+      fireEvent.click(within(loopCard).getByRole("button", { name: "Reset to repo defaults" }));
+    });
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "set_trackers",
+      projectKey: pwrAgntProject.key,
+      enabledTrackers: null,
+    });
+
+    // Saved to this profile, but FACTORY.md declares nothing to go back to: no reset.
+    view.rerender(renderWith({ ...snapshot, configSources: { trackers: "profile", redMain: "profile" } }));
+    expect(within(loopCard).getByText("Saved to this profile")).toBeVisible();
+    expect(within(loopCard).queryByRole("button", { name: "Reset to repo defaults" })).toBeNull();
+
+    // Already following FACTORY.md: no reset.
+    view.rerender(renderWith({ ...snapshot, configSources: { trackers: "repo", redMain: "repo" } }));
+    expect(within(loopCard).queryByRole("button", { name: "Reset to repo defaults" })).toBeNull();
+  });
+
+  it("changing the Linear team on a Live loop sends set_linear_team, never enroll", async () => {
+    const onCommand = vi.fn(async () => true);
+    const onChangeLinearTeam = vi.fn();
+    const snapshot: FactoryDeliveryLoopSnapshot = {
+      projectKey: pwrAgntProject.key,
+      linearConnected: true,
+      githubConnected: true,
+      availableTrackers: { local: true, github: true, linear: true },
+      configSources: { trackers: "default", redMain: "default" },
+      liveExecutionAvailable: true,
+      config: {
+        ...defaultFactoryDeliveryLoopConfig(pwrAgntProject.key, { linearTeamKey: "PWR" }),
+        enrolled: true,
+        mode: "live",
+      },
+      issues: [],
+    };
+    render(
+      <FactoryBacklogView
+        scope={pwrAgntProject.key}
+        projects={[pwrAgntProject]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={pwrAgntProject}
+        deliveryLoopSnapshot={snapshot}
+        onDeliveryLoopCommand={onCommand}
+        onChangeLinearTeam={onChangeLinearTeam}
+        onOpenThread={() => undefined}
+      />,
+    );
+
+    const loopCard = screen.getByTestId("factory-delivery-loop");
+    const teamInput = within(loopCard).getByRole("textbox", { name: "Linear team" });
+    await act(async () => {
+      fireEvent.change(teamInput, { target: { value: "lab" } });
+      fireEvent.keyDown(teamInput, { key: "Enter" });
+    });
+    expect(onChangeLinearTeam).toHaveBeenCalledWith("LAB");
+    expect(onCommand).toHaveBeenCalledWith({
+      action: "set_linear_team",
+      projectKey: pwrAgntProject.key,
+      linearTeamKey: "LAB",
+    });
+    expect(onCommand).not.toHaveBeenCalledWith(expect.objectContaining({ action: "enroll" }));
+  });
 });

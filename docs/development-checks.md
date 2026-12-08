@@ -136,6 +136,13 @@ in-memory IPC bridge that records the PTY grid and emits terminal events.
   as far as its rows overflow, fades only the edges with rows past them,
   and that a live transcript scrolls only past six lines. Set `MBT_RUNS` to
   widen the generated search.
+- The composer input model builds the thread composer's box in the shape
+  `renderComposerView` renders. Each step applies one frame of changes: the
+  `@` picker, draft edits, the Referenced folders row, the hidden-skill note,
+  and Review taking the input's place. It runs two fixed regressions and five
+  generated cases, and checks that the input keeps its box, its one-line
+  floor and every draft line, and that the review panel keeps its box. Set
+  `MBT_RUNS` to widen the search.
 
 Set `PWRAGENT_TERMINAL_LAYOUT_SEARCH=1` to also run five generated terminal
 sequences of at most five transitions with a fresh seed. A failure identifies
