@@ -163,7 +163,8 @@ import { useTranscriptWindow } from "./useTranscriptWindow";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import {
-  describeRemotePeerOffline,
+  resolveThreadViewOfflineNotices,
+  type RemotePeerOfflineNotice,
   type RemotePeerOfflineState,
 } from "../../lib/federation-peer-offline";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
@@ -3183,33 +3184,13 @@ export function ThreadView(props: ThreadViewProps) {
         (backend) => backend.kind === composerLaunchpad.backend
       )
     : undefined;
-  const launchpadMachineOffline = composerLaunchpad
-    ? describeLaunchpadMachineOffline(props.launchpadMachine)
-    : undefined;
-  const remoteComposerOffline = props.remotePeerOffline
-    ? composerLaunchpad
-      ? props.remotePeerOffline.federationStopped
-        ? describeRemotePeerOffline({
-            ...props.remotePeerOffline,
-            surface: "launchpad",
-          })
-        : launchpadMachineOffline
-          ? { label: "Disconnected", message: launchpadMachineOffline }
-          : describeRemotePeerOffline({
-              ...props.remotePeerOffline,
-              surface: "launchpad",
-            })
-      : describeRemotePeerOffline({
-          ...props.remotePeerOffline,
-          surface: "thread",
-        })
-    : undefined;
-  const remoteWindowOfflineNotice = props.remotePeerOffline
-    ? describeRemotePeerOffline({
-        ...props.remotePeerOffline,
-        surface: "window",
-      })
-    : undefined;
+  const offlineNotices = resolveThreadViewOfflineNotices(
+    props,
+    Boolean(composerLaunchpad),
+    launchpadBackend,
+    selectedThreadBackend,
+    composerLaunchpad ? describeLaunchpadMachineOffline(props.launchpadMachine) : undefined,
+  );
   const selectedLaunchpadCodexEnvironment =
     composerLaunchpad?.codexEnvironmentOptions?.find(
       (environment) => environment.id === composerLaunchpad.codexEnvironmentId,
@@ -3435,24 +3416,9 @@ export function ThreadView(props: ThreadViewProps) {
         draftStore={props.composerDraftStore}
         directory={props.selectedDirectory}
         directories={props.directories}
-        disabled={
-          composerLaunchpad
-            ? props.launchpadConfigurationReady === false
-              || !launchpadBackend?.available
-              || launchpadMachineOffline !== undefined
-              || Boolean(props.remotePeerOffline)
-            : props.composerDisabled
-        }
+        {...offlineNotices.composerProps}
         threadConfigurationReady={composerLaunchpad ? undefined : props.threadConfigurationReady}
         threadConfigurationPreview={composerLaunchpad ? undefined : props.threadConfigurationPreview}
-        unavailableLabel={remoteComposerOffline?.label}
-        unavailableReason={
-          remoteComposerOffline?.message
-            ?? (composerLaunchpad
-              ? launchpadMachineOffline ?? launchpadBackend?.unavailableReason
-              : selectedThreadBackend?.unavailableReason)
-        }
-        unavailableTone={remoteComposerOffline ? "warning" : undefined}
         environmentSetup={
           composerLaunchpad
             ? launchpadEnvironmentSetup
@@ -4013,22 +3979,12 @@ export function ThreadView(props: ThreadViewProps) {
             under it. */}
         {emptyView && props.emptyContent ? (
           <div key="empty" className="thread-empty-state thread-empty-state--setup">
-            {remoteWindowOfflineNotice ? (
-              <div className="thread-peer-offline-notice" role="status">
-                <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
-                <span>{remoteWindowOfflineNotice.message}</span>
-              </div>
-            ) : null}
+            <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
             {props.emptyContent}
           </div>
         ) : emptyView ? (
           <div key="empty" className="thread-empty-state">
-            {remoteWindowOfflineNotice ? (
-              <div className="thread-peer-offline-notice" role="status">
-                <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
-                <span>{remoteWindowOfflineNotice.message}</span>
-              </div>
-            ) : null}
+            <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
             <div className="thread-empty-state__content">
               <p className="eyebrow">Thread detail</p>
               <h2>Select a thread</h2>
@@ -4067,11 +4023,8 @@ export function ThreadView(props: ThreadViewProps) {
                   onAction={props.onControlTurnRecovery}
                 />
               ) : null}
-              {composerReplacedByRecovery && remoteWindowOfflineNotice ? (
-                <div className="thread-peer-offline-notice" role="status">
-                  <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
-                  <span>{remoteWindowOfflineNotice.message}</span>
-                </div>
+              {composerReplacedByRecovery ? (
+                <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
               ) : null}
               {composerSlotElement}
               {threadLock ? (
@@ -4505,6 +4458,16 @@ function renderThreadViewHeader({
       titleRename={props.titleRename}
       rewind={rewind}
     />
+  );
+}
+
+function RemotePeerOfflineBanner(props: { notice?: RemotePeerOfflineNotice }) {
+  if (!props.notice) return null;
+  return (
+    <div className="thread-peer-offline-notice" role="status">
+      <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
+      <span>{props.notice.message}</span>
+    </div>
   );
 }
 

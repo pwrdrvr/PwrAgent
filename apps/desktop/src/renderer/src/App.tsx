@@ -204,10 +204,7 @@ import {
   readRendererFederationTarget,
 } from "./lib/federation-window";
 import { useFederationPeerConnectivity } from "./lib/useFederationPeerConnectivity";
-import {
-  isFederationRuntimeStopped,
-  type RemotePeerOfflineState,
-} from "./lib/federation-peer-offline";
+import { resolveRemotePeerOfflineState } from "./lib/federation-peer-offline";
 import { useFederationHealth } from "./lib/useFederationHealth";
 import { useFederationThreadEventSubscriptions } from "./lib/useFederationThreadEventSubscriptions";
 import { useRecentRemoteThreads } from "./lib/useRecentRemoteThreads";
@@ -1979,19 +1976,10 @@ function DesktopAppShell(props: {
     activeFederationTarget
     && (!peerConnectivity.ready || !peerConnectivity.connected),
   );
-  const federationStopped = isFederationRuntimeStopped({
-    healthEnabled: liveFederationHealth?.enabled,
-    peerUnavailableReason: peerConnectivity.unavailableReason,
-  });
-  const remotePeerOffline = useMemo<RemotePeerOfflineState | undefined>(
-    () =>
-      !peerConnectivity.connected
-        ? {
-            ownerLabel: activeFederationOwnerLabel,
-            federationStopped,
-          }
-        : undefined,
-    [activeFederationOwnerLabel, federationStopped, peerConnectivity.connected],
+  const remotePeerOffline = useRemotePeerOfflineState(
+    peerConnectivity,
+    liveFederationHealth?.enabled,
+    activeFederationOwnerLabel,
   );
   const applications = useDesktopApplications({
     desktopApi,
@@ -5484,6 +5472,28 @@ function useShellHostMachines(
     desktopApi,
   );
   return { localMachine, threadMachine, providerHost };
+}
+
+function useRemotePeerOfflineState(
+  peerConnectivity: ReturnType<typeof useFederationPeerConnectivity>,
+  healthEnabled: boolean | undefined,
+  ownerLabel: string | undefined,
+) {
+  return useMemo(
+    () =>
+      resolveRemotePeerOfflineState({
+        connected: peerConnectivity.connected,
+        healthEnabled,
+        ownerLabel,
+        peerUnavailableReason: peerConnectivity.unavailableReason,
+      }),
+    [
+      healthEnabled,
+      ownerLabel,
+      peerConnectivity.connected,
+      peerConnectivity.unavailableReason,
+    ],
+  );
 }
 
 function resolveThreadMachine(
