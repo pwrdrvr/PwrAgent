@@ -1,0 +1,10 @@
+{
+  "factory-fleet-pr-status-100x": {"counts": {"coldForgeRequests":100,"sharedBucketConsumed":0,"warmForgeRequests":0}, "note": "100 Factory GitHub projects: cold batch read + warm cached batch read (within 256-repo cache)"},
+  "factory-fleet-pr-status-10x": {"counts": {"coldForgeRequests":10,"sharedBucketConsumed":0,"warmForgeRequests":0}, "note": "10 Factory GitHub projects: cold batch read + warm cached batch read"},
+  "directory-status-hydration-100x": {"counts": {"bundledHeadCalls":100,"coldGitSpawns":900,"peakConcurrency":24,"warmGitSpawns":0}, "note": "100 tracked directories via readDirectoryStatusEntries + bundled head probe: 2 concurrent cold waves + 1 warm wave"},
+  "directory-status-hydration-10x": {"counts": {"bundledHeadCalls":10,"coldGitSpawns":90,"peakConcurrency":24,"warmGitSpawns":0}, "note": "10 tracked directories via readDirectoryStatusEntries + bundled head probe: 2 concurrent cold waves + 1 warm wave"},
+  "federation-event-fanout-100x": {"counts": {"baselineFullFrames":100,"boundaryTripwires":0,"updateDeltaFrames":5,"updateFullFallbacks":0,"updatePatchChanges":10}, "note": "100 federated threads (12 subAgents each): baseline encodes + 5 sequential working-set delta updates"},
+  "federation-event-fanout-10x": {"counts": {"baselineFullFrames":10,"boundaryTripwires":0,"updateDeltaFrames":5,"updateFullFallbacks":0,"updatePatchChanges":10}, "note": "10 federated threads (12 subAgents each): baseline encodes + 5 sequential working-set delta updates"},
+  "pr-metadata-discovery-100x": {"counts": {"coldGitSpawns":166,"peakConcurrency":8,"warmGitSpawns":0}, "note": "100 checkouts (34 broken, 66 valid): 3 concurrent cold sweeps + 2 warm sweeps"},
+  "pr-metadata-discovery-10x": {"counts": {"coldGitSpawns":16,"peakConcurrency":8,"warmGitSpawns":0}, "note": "10 checkouts (4 broken, 6 valid): 3 concurrent cold sweeps + 2 warm sweeps"}
+}

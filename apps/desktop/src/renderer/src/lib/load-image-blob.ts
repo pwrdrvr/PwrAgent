@@ -1,11 +1,12 @@
 import {
   assertNever,
   parseTranscriptImageUrl,
+  type ParsedTranscriptImageUrl,
 } from "@pwragent/shared/transcript-image-sources";
+import { rendererBoundaryTripwire } from "./boundary-tripwire";
 import { getDesktopApi } from "./desktop-api";
 
-export function isTranscriptImageProtocolUrl(src: string): boolean {
-  const parsed = parseTranscriptImageUrl(src);
+function isTranscriptImageProtocolKind(parsed: ParsedTranscriptImageUrl): boolean {
   switch (parsed.kind) {
     case "local-file":
     case "federated":
@@ -18,8 +19,12 @@ export function isTranscriptImageProtocolUrl(src: string): boolean {
     case "other":
       return false;
     default:
-      return assertNever(parsed, "isTranscriptImageProtocolUrl");
+      return assertNever(parsed, "isTranscriptImageProtocolKind");
   }
+}
+
+export function isTranscriptImageProtocolUrl(src: string): boolean {
+  return isTranscriptImageProtocolKind(parseTranscriptImageUrl(src));
 }
 
 /** Local and federated transcript protocol images support scoped main-process reads. */
@@ -48,7 +53,9 @@ export async function loadImageBlob(src: string, signal?: AbortSignal): Promise<
     throw new DOMException("Image load aborted", "AbortError");
   }
   const readTranscriptImage = getDesktopApi()?.readTranscriptImage;
-  if (isTranscriptImageProtocolUrl(src) && readTranscriptImage) {
+  const parsed = parseTranscriptImageUrl(src);
+  const isProtocolUrl = isTranscriptImageProtocolKind(parsed);
+  if (isProtocolUrl && readTranscriptImage) {
     const image = await readTranscriptImage(src);
     if (signal?.aborted) throw new DOMException("Image load aborted", "AbortError");
     const binary = atob(image.dataBase64);
@@ -57,6 +64,14 @@ export async function loadImageBlob(src: string, signal?: AbortSignal): Promise<
       bytes[index] = binary.charCodeAt(index);
     }
     return new Blob([bytes], { type: image.mimeType });
+  }
+  if (isProtocolUrl) {
+    rendererBoundaryTripwire.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: parsed.kind === "malformed-protocol" ? "malformed-protocol-url" : "missing-ipc-bridge",
+      detailCode: parsed.kind,
+    });
   }
 
   const response = signal ? await fetch(src, { signal }) : await fetch(src);

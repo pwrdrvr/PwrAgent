@@ -25,6 +25,7 @@ import {
   memo,
   useCallback,
   useContext,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -48,7 +49,9 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { AppIcon } from "../../components/AppIcon";
 import { CloseIcon, FileIcon, FolderIcon, PopoutIcon } from "../../icons";
+import { rendererBoundaryTripwire } from "../../lib/boundary-tripwire";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isTranscriptImageProtocolUrl } from "../../lib/load-image-blob";
 import { parseInstanceReferenceUrl } from "../../lib/instance-references";
 import { InstanceChip } from "../federation/InstanceGlyph";
 import { decodeMarkdownDestination } from "../../lib/directory-references";
@@ -934,7 +937,8 @@ const markdownComponents: Components = {
     const { desktopApi, readSource, imagePartsByPath, openImage } = useContext(MarkdownRenderContext)!;
     const insideLink = useContext(MarkdownLinkContext);
     const altText = typeof imageProps.alt === "string" ? imageProps.alt : "";
-    const href = windowsMarkdownDestinationFromSource(sourceForNode(readSource().markdownText, imageProps.node))
+    const rawSource = sourceForNode(readSource().markdownText, imageProps.node);
+    const href = windowsMarkdownDestinationFromSource(rawSource)
       ?? (typeof imageProps.src === "string" ? imageProps.src : "");
 
     // An image the author placed renders where they placed it, a table cell
@@ -942,6 +946,21 @@ const markdownComponents: Components = {
     // the message's strip leaves it out.
     const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
     useRegisterPlacedImage(imagePart ? markdownImagePathFromHref(href) : undefined);
+    const literalFallback = imagePart
+      ? undefined
+      : classifyMarkdownImageLiteralFallback(href, rawSource, imagePartsByPath);
+    const fallbackReason = literalFallback?.reason;
+    const fallbackCount = literalFallback?.count;
+    const fallbackKey = literalFallback?.key;
+    useEffect(() => {
+      if (!fallbackReason) return;
+      rendererBoundaryTripwire.record({
+        kind: "markdown-image-literal-fallback",
+        surface: "renderer",
+        reason: fallbackReason,
+        ...(fallbackCount !== undefined ? { count: fallbackCount } : {}),
+      });
+    }, [fallbackReason, fallbackCount, fallbackKey]);
     if (imagePart && insideLink) {
       // The link owns the click: a lightbox button inside it would open the
       // lightbox and follow the link at once.
@@ -2423,6 +2442,47 @@ function findMarkdownLinkedImagePart(
   }
   const targetPath = markdownImagePathFromHref(href);
   return targetPath ? imagePartsByPath.get(targetPath) : undefined;
+}
+
+const MATERIALIZED_IMAGE_EXTENSION_PATTERN = /\.(?:avif|bmp|gif|jpe?g|png|svg|webp)$/i;
+
+type MarkdownImageLiteralFallbackSignal = {
+  reason: "protocol-url-unmatched" | "materialized-path-unmatched";
+  count?: number;
+  key: string;
+};
+
+function classifyMarkdownImageLiteralFallback(
+  href: string,
+  rawSource: string | undefined,
+  imagePartsByPath: ReadonlyMap<string, AppServerThreadImagePart> | undefined,
+): MarkdownImageLiteralFallbackSignal | undefined {
+  const rawDestination = rawSource ? extractInlineMarkdownDestination(rawSource) : undefined;
+  const candidateHref = href || rawDestination || "";
+  if (isTranscriptImageProtocolUrl(candidateHref)) {
+    return {
+      reason: "protocol-url-unmatched",
+      key: candidateHref,
+    };
+  }
+  if (!imagePartsByPath || imagePartsByPath.size === 0) {
+    return undefined;
+  }
+  const candidatePath = markdownImagePathFromHref(candidateHref);
+  if (!candidatePath || !MATERIALIZED_IMAGE_EXTENSION_PATTERN.test(candidatePath)) {
+    return undefined;
+  }
+  const candidateName = fileNameFromPath(candidatePath).toLowerCase();
+  for (const materializedPath of imagePartsByPath.keys()) {
+    if (fileNameFromPath(materializedPath).toLowerCase() === candidateName) {
+      return {
+        reason: "materialized-path-unmatched",
+        count: imagePartsByPath.size,
+        key: candidatePath,
+      };
+    }
+  }
+  return undefined;
 }
 
 function fileNameFromPath(filePath: string): string {

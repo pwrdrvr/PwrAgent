@@ -1,3 +1,7 @@
+import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireRegistry,
+} from "@pwragent/shared/boundary-tripwire";
 import { PlanStepStream, type PlanStreamFrame } from "@pwragent/shared/plan-step-stream";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 
@@ -56,10 +60,46 @@ const FEDERATED_AGENT_EVENT_KEYS = (
     AGENT_EVENT_FEDERATION_POLICY[key] === "federated",
 );
 
+const FEDERATION_STREAM_FRAME_KEYS = {
+  ownerFlushed: true,
+  stream: true,
+  accountingPatch: true,
+  planRevision: true,
+  planSplice: true,
+} as const satisfies Record<Exclude<keyof FederationStreamPayload, keyof AgentEvent>, true>;
+
+const KNOWN_FEDERATED_EVENT_AND_FRAME_KEYS = new Set<string>([
+  ...Object.keys(AGENT_EVENT_FEDERATION_POLICY),
+  ...Object.keys(FEDERATION_STREAM_FRAME_KEYS),
+]);
+
+/**
+ * Flags runtime keys on an `AgentEvent` or `FederationStreamPayload` that are
+ * absent from `AGENT_EVENT_FEDERATION_POLICY` (e.g. dynamic casts or peer
+ * schema skew) without allocating on the happy path.
+ */
+export function observeFederatedAgentEventKeys(
+  event: Partial<AgentEvent> & Record<string, unknown>,
+  registry: BoundaryTripwireRegistry = mainBoundaryTripwire,
+): void {
+  for (const key in event) {
+    if (!Object.hasOwn(event, key) || event[key] === undefined) continue;
+    if (!KNOWN_FEDERATED_EVENT_AND_FRAME_KEYS.has(key)) {
+      registry.record({
+        kind: "federated-agent-event-key-drift",
+        surface: "main",
+        reason: "unclassified-event-key",
+        detailCode: key,
+      });
+    }
+  }
+}
+
 /** Copies every owner-authored metadata field allowed across Federation hops. */
 export function pickFederatedAgentEventFields(
   event: Partial<AgentEvent>,
 ): Pick<AgentEvent, FederatedAgentEventKey> {
+  observeFederatedAgentEventKeys(event as Partial<AgentEvent> & Record<string, unknown>);
   const picked: Pick<AgentEvent, FederatedAgentEventKey> = {};
   for (const key of FEDERATED_AGENT_EVENT_KEYS) {
     const value = event[key];

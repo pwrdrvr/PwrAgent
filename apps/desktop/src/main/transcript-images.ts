@@ -1,3 +1,4 @@
+import { mainBoundaryTripwire } from "@pwragent/shared/boundary-tripwire";
 import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
 import {
   assertNever,
@@ -682,6 +683,15 @@ export function sanitizeFederatedRendererImageParts(
     if (part) {
       sanitized.push(part);
     }
+  }
+  const droppedCount = value.length - sanitized.length;
+  if (droppedCount > 0) {
+    mainBoundaryTripwire.record({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "sanitized-entries-dropped",
+      count: droppedCount,
+    });
   }
   return sanitized;
 }

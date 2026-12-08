@@ -1,0 +1,152 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { expect } from "vitest";
+
+/**
+ * Checked-in process-launch and fanout budgets, asserted per scenario.
+ *
+ * Mirrors `sqlite-write-budget.ts`: deterministic integer counters (Git child
+ * process spawns, forge API requests, IPC/Federation event fanout, peak
+ * concurrency) are recorded in a single-line JSON entry per scenario.
+ *
+ * Deviation fails in BOTH directions so regressions fail immediately and
+ * improvements prompt a deliberate budget update. Run with
+ * `UPDATE_PROCESS_FANOUT_BUDGETS=1` to record intentional changes as a single
+ * reviewable diff line in `process-fanout-budgets.json`.
+ */
+const BUDGETS_PATH = path.join(import.meta.dirname, "process-fanout-budgets.json");
+
+export type ProcessFanoutCounts = Record<string, number>;
+
+type BudgetEntry = {
+  counts: ProcessFanoutCounts;
+  note: string;
+};
+
+type BudgetFile = Record<string, BudgetEntry>;
+
+export function expectProcessFanoutBudget(params: {
+  scenario: string;
+  note: string;
+  counts: ProcessFanoutCounts;
+  budgetFile?: string;
+}): void {
+  const budgetPath = params.budgetFile
+    ? path.join(import.meta.dirname, params.budgetFile)
+    : BUDGETS_PATH;
+  const { budgets, source } = readBudgets(budgetPath);
+  const sortedCounts = sortCounts(params.counts);
+  const measured: BudgetEntry = {
+    counts: sortedCounts,
+    note: params.note,
+  };
+
+  if (process.env.UPDATE_PROCESS_FANOUT_BUDGETS === "1") {
+    writeFileSync(
+      budgetPath,
+      recordBudget(source, budgets, params.scenario, measured),
+    );
+    return;
+  }
+
+  const budget = budgets[params.scenario];
+  if (!budget) {
+    throw new Error(
+      `No process/fanout budget recorded for "${params.scenario}".\n`
+        + `Measured ${describeCounts(sortedCounts)}.\n`
+        + "Record it with UPDATE_PROCESS_FANOUT_BUDGETS=1 and commit the result.",
+    );
+  }
+
+  expect(
+    sortedCounts,
+    `process/fanout budget "${params.scenario}" changed.\n`
+      + `  budget:   ${describeCounts(budget.counts)}\n`
+      + `  measured: ${describeCounts(sortedCounts)}\n`
+      + "If this is intended, re-record with UPDATE_PROCESS_FANOUT_BUDGETS=1 and\n"
+      + "explain the change in the commit message. If it is not, you have added\n"
+      + "process spawns or fanout to a measured topology.",
+  ).toEqual(budget.counts);
+}
+
+/**
+ * Verifies asymptotic scaling between a small (e.g. 10x) and large (e.g. 100x)
+ * synthetic topology so O(N^2) regressions fail loudly with an explicit growth
+ * factor even before inspecting individual scenario budgets.
+ */
+export function expectSubquadraticScaling(params: {
+  name: string;
+  smallN: number;
+  largeN: number;
+  smallCount: number;
+  largeCount: number;
+  maxRatio: number;
+}): void {
+  if (params.smallCount === 0) {
+    expect(
+      params.largeCount,
+      `${params.name}: expected O(1)=0 work at N=${params.largeN} (was 0 at N=${params.smallN}), got ${params.largeCount}`,
+    ).toBe(0);
+    return;
+  }
+  const ratio = params.largeCount / params.smallCount;
+  expect(
+    ratio,
+    `${params.name}: work grew ${ratio.toFixed(2)}x from N=${params.smallN} (${params.smallCount}) `
+      + `to N=${params.largeN} (${params.largeCount}), exceeding maxRatio=${params.maxRatio}x`,
+  ).toBeLessThanOrEqual(params.maxRatio);
+}
+
+function sortCounts(counts: ProcessFanoutCounts): ProcessFanoutCounts {
+  return Object.fromEntries(
+    Object.entries(counts).sort(([left], [right]) => left.localeCompare(right)),
+  );
+}
+
+function describeCounts(counts: ProcessFanoutCounts): string {
+  return Object.entries(counts)
+    .map(([key, value]) => `${key}=${value}`)
+    .join(", ");
+}
+
+function readBudgets(budgetPath = BUDGETS_PATH): { budgets: BudgetFile; source: string } {
+  try {
+    const source = readFileSync(budgetPath, "utf8");
+    return { budgets: JSON.parse(source) as BudgetFile, source };
+  } catch {
+    return { budgets: {}, source: "{}\n" };
+  }
+}
+
+function recordBudget(
+  source: string,
+  budgets: BudgetFile,
+  scenario: string,
+  measured: BudgetEntry,
+): string {
+  const countsJson = JSON.stringify(measured.counts);
+  const entry = `${JSON.stringify(scenario)}: {"counts": ${countsJson}, "note": ${JSON.stringify(measured.note)}}`;
+  let depth = 0;
+  let key: string | undefined;
+  let start = 0;
+  for (const token of source.matchAll(/"(?:[^"\\]|\\.)*"|[{}]/g)) {
+    if (token[0] === "{") {
+      depth += 1;
+    } else if (token[0] === "}") {
+      depth -= 1;
+      if (depth === 1 && key === scenario) {
+        return source.slice(0, start) + entry + source.slice(token.index + 1);
+      }
+    } else if (depth === 1) {
+      key = JSON.parse(token[0]) as string;
+      start = token.index;
+    }
+  }
+
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const opening = source.indexOf("{") + 1;
+  const suffix = source.slice(opening);
+  return source.slice(0, opening) + newline + "  " + entry
+    + (Object.keys(budgets).length ? "," : "")
+    + (suffix.startsWith(newline) ? "" : newline) + suffix;
+}
