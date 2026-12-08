@@ -107,11 +107,13 @@ class BuildArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "suffix-free"):
             artifact.preflight_promotion("v1.2.3-beta.1", read)
 
-    def test_operator_smoke_uses_release_metadata_and_prerelease_build_bytes(self):
+    def smoke_linux(self, name, arch, *, fallback=False):
         tag = "v1.2.3-beta.1"
-        name = "PwrAgent-1.2.3-beta.1-linux-arm64.deb"
         self.run.update(head_branch=tag, head_repository=dict(full_name="pwrdrvr/PwrAgent"))
-        self.archive["name"] = "linux-packages-arm64"
+        self.archive["name"] = f"linux-packages-{arch}"
+        self.archive["expired"] = fallback
+        assembled = dict(id=21, name="release-publish-artifacts", expired=False)
+        macos = dict(id=22, name="desktop-release-artifacts", expired=False)
         asset = dict(name=name, state="uploaded", digest=f"sha256:{self.sha}",
                      size=len(self.payload),
                      browser_download_url=f"https://github.com/pwrdrvr/PwrAgent/releases/download/{tag}/{name}")
@@ -119,19 +121,49 @@ class BuildArtifactTests(unittest.TestCase):
         def read(endpoint):
             if endpoint == f"repos/pwrdrvr/PwrAgent/releases/tags/{tag}":
                 return dict(tag_name=tag, draft=False, assets=[asset])
+            if "/artifacts" in endpoint:
+                return dict(artifacts=[macos, self.archive, assembled])
             return self.read(endpoint)
 
         def download(repo, selected, target):
             self.assertEqual(repo, "pwrdrvr/PwrAgent")
-            self.assertEqual(selected, self.archive)
+            self.assertEqual(selected, assembled if fallback else self.archive)
             with zipfile.ZipFile(target, "w") as bundle:
                 bundle.writestr(name, self.payload)
 
-        self.assertEqual(artifact.smoke_asset(tag, name, self.target, read, download), "build-artifact")
+        return lambda: artifact.smoke_asset(tag, name, self.target, read, download), asset
+
+    def test_operator_smoke_routes_published_linux_packages_and_aliases(self):
+        versioned_arches = {
+            "x64": {"deb": "amd64", "rpm": "x86_64", "pacman": "x64", "tar.gz": "x64"},
+            "arm64": {"deb": "arm64", "rpm": "aarch64", "pacman": "aarch64", "tar.gz": "arm64"},
+        }
+        for arch, formats in versioned_arches.items():
+            for extension, versioned_arch in formats.items():
+                for name in (f"PwrAgent-1.2.3-beta.1-linux-{versioned_arch}.{extension}",
+                             f"PwrAgent-linux-{arch}.{extension}"):
+                    with self.subTest(name=name):
+                        self.target.unlink(missing_ok=True)
+                        smoke, _ = self.smoke_linux(name, arch)
+                        self.assertEqual(smoke(), "build-artifact")
+                        self.assertEqual(self.target.read_bytes(), self.payload)
+
+    def test_operator_smoke_uses_assembled_archive_if_linux_platform_artifact_expired(self):
+        smoke, _ = self.smoke_linux("PwrAgent-linux-x64.deb", "x64", fallback=True)
+        self.assertEqual(smoke(), "build-artifact")
+
+    def test_operator_smoke_requires_a_successful_build_even_with_matching_output(self):
+        smoke, asset = self.smoke_linux("PwrAgent-1.2.3-beta.1-linux-arm64.deb", "arm64")
+        self.target.write_bytes(self.payload)
+        self.run["conclusion"] = None
+        with self.assertRaisesRegex(ValueError, "No retained successful release build artifact"):
+            smoke()
+        self.run["conclusion"] = "success"
+        self.assertEqual(smoke(), "build-artifact")
         self.assertEqual(self.target.read_bytes(), self.payload)
         asset["digest"] = f"sha256:{'0' * 64}"
         with self.assertRaisesRegex(ValueError, "digest/size mismatch"):
-            artifact.smoke_asset(tag, name, self.target, read, download)
+            smoke()
 
     def test_wrong_bytes_duplicate_and_traversal_members_never_promote(self):
         archive = self.target.with_suffix(".zip")

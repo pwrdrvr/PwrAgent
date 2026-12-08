@@ -62,7 +62,9 @@ Inspect the script's terminal report:
 python3 .agents/skills/release-download-stats/scripts/release_download_stats.py beta.22 beta.21 beta.20
 ```
 
-Save all installer and updater asset counts as a timestamped JSON snapshot:
+Save a timestamped JSON snapshot of ZIP assets, DMG aliases and versioned DMGs,
+and Windows setup EXE aliases and versioned installers. For Linux package
+counts, inspect their individual Release asset metadata.
 
 ```bash
 mkdir -p .local/release-download-stats

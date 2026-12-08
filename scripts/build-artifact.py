@@ -25,7 +25,14 @@ REPOSITORIES = {
 PWRAGENT_REPO = "pwrdrvr/PwrAgent"
 STABLE_TAG = r"v\d+\.\d+\.\d+"
 PWRAGENT_TAG = STABLE_TAG + r"(?:-(?:alpha|beta|prerelease|rc)\.\d+)?"
-ASSET_NAME = r"[A-Za-z0-9.-]+"
+ASSET_NAME = r"[A-Za-z0-9._-]+"
+LINUX_BUILD_ARCH = {
+    "x64": "x64",
+    "amd64": "x64",
+    "x86_64": "x64",
+    "arm64": "arm64",
+    "aarch64": "arm64",
+}
 
 
 def api(endpoint):
@@ -83,9 +90,13 @@ def select_artifact(repo, tag, name, read=api):
     # Older PwrAgent Windows artifacts had seven-day retention; its assembled
     # publication artifact also contains the exact signed installers/checksums.
     if repo == PWRAGENT_REPO:
-        linux = re.fullmatch(r"PwrAgent-.+-linux-(x64|arm64)\.(?:deb|rpm|pacman|tar\.gz)", name)
+        linux = re.fullmatch(
+            rf"PwrAgent(?:-{re.escape(tag[1:])})?-linux-({'|'.join(LINUX_BUILD_ARCH)})"
+            r"\.(?:deb|rpm|pacman|tar\.gz)",
+            name,
+        )
         if linux:
-            names = [f"linux-packages-{linux[1]}"]
+            names = [f"linux-packages-{LINUX_BUILD_ARCH[linux[1]]}"]
         names.append("release-publish-artifacts")
     for run_id, artifacts in release_builds(repo, tag, sha, read):
         for artifact_name in names:
@@ -163,7 +174,7 @@ def download_archive(repo, artifact, target):
     shutil.copyfile(archive, target)
 
 
-def acquire(url, sha256, size, target, read=api, download=download_archive):
+def acquire(url, sha256, size, target, read=api, download=download_archive, *, reuse_output=True):
     match = re.fullmatch(r"https://github.com/(pwrdrvr/(?:PwrGit|PwrSnap|PwrAgent))/releases/download/"
                          rf"({PWRAGENT_TAG})/({ASSET_NAME})", url)
     if not match or not re.fullmatch(r"[a-f0-9]{64}", sha256) or size <= 0:
@@ -172,7 +183,7 @@ def acquire(url, sha256, size, target, read=api, download=download_archive):
     if repo != PWRAGENT_REPO and not re.fullmatch(STABLE_TAG, tag):
         raise ValueError("Expected a stable release tag")
     target = Path(target)
-    if target.exists():
+    if reuse_output and target.exists():
         verify(target, sha256, size)
         return "restored"
     selected = select_artifact(repo, tag, name, read)
@@ -205,7 +216,7 @@ def smoke_asset(tag, name, output, read=api, download=download_archive):
     digest = asset.get("digest") or ""
     if asset["browser_download_url"] != expected_url or not digest.startswith("sha256:"):
         raise ValueError(f"Missing expected release URL or SHA-256 digest for {name}")
-    return acquire(expected_url, digest[7:], asset["size"], output, read, download)
+    return acquire(expected_url, digest[7:], asset["size"], output, read, download, reuse_output=False)
 
 
 def main():
