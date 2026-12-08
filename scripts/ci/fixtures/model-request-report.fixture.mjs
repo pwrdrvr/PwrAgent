@@ -57,3 +57,110 @@ export const splitMcpResult = (...sizes) => {
     toolUse: legacy.toolUse.map((row) => ({ ...row, title: { ...noTitle } })),
   };
 };
+
+export const hydrationResult = ({
+  baseSha = null,
+  acpDecoded = 42_000,
+  acpGzip = 12_400,
+  acpActivity = 0,
+  codexDecoded = 28_000,
+  codexGzip = 8_200,
+  revisitDecoded = 420,
+  revisitGzip = 260,
+  revisitEntries = 0,
+} = {}) => ({
+  version: 1,
+  baseSha,
+  fixture: {
+    turns: 5,
+    entries: 110,
+    rawDecodedBytes: 1_277_695,
+    rawGzipBytes: 392_997,
+  },
+  scenarios: [
+    {
+      id: "acp-initial",
+      label: "ACP initial",
+      backends: ["acp:antigravity"],
+      observed: {
+        decodedBytes: acpDecoded, gzipBytes: acpGzip, entriesSent: 110,
+        activityDetailsBytes: acpActivity, reasoningBodyBytes: 0,
+      },
+      ceilings: {
+        decodedBytes: 60_000, gzipBytes: 16_000, entriesSent: 110,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      deferrals: { activities: 18, reasonings: 6 },
+    },
+    {
+      id: "codex-initial",
+      label: "Codex initial",
+      backends: ["codex"],
+      observed: {
+        decodedBytes: codexDecoded, gzipBytes: codexGzip, entriesSent: 110,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      ceilings: {
+        decodedBytes: 40_000, gzipBytes: 12_000, entriesSent: 110,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      deferrals: { activities: 0, reasonings: 0 },
+    },
+    {
+      id: "revisit-stable",
+      label: "Revisit stable",
+      backends: ["acp:antigravity", "codex"],
+      observed: {
+        decodedBytes: revisitDecoded, gzipBytes: revisitGzip, entriesSent: revisitEntries,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      ceilings: {
+        decodedBytes: 1_024, gzipBytes: 512, entriesSent: 0,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      deferrals: { activities: 0, reasonings: 0 },
+    },
+    {
+      id: "revisit-plus-one",
+      label: "Revisit +1 turn",
+      backends: ["acp:antigravity"],
+      observed: {
+        decodedBytes: 5_100, gzipBytes: 1_800, entriesSent: 12,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      ceilings: {
+        decodedBytes: 8_192, gzipBytes: 3_072, entriesSent: 20,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      deferrals: { activities: 2, reasonings: 1 },
+    },
+    {
+      id: "revisit-metadata-only",
+      label: "Revisit metadata-only",
+      backends: ["acp:antigravity"],
+      observed: {
+        decodedBytes: 610, gzipBytes: 310, entriesSent: 0,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      ceilings: {
+        decodedBytes: 1_024, gzipBytes: 512, entriesSent: 0,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      deferrals: { activities: 0, reasonings: 0 },
+    },
+    {
+      id: "revisit-active-turn-settle",
+      label: "Revisit active-turn settle",
+      backends: ["acp:antigravity"],
+      observed: {
+        decodedBytes: 6_200, gzipBytes: 2_100, entriesSent: 14,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      ceilings: {
+        decodedBytes: 10_240, gzipBytes: 4_096, entriesSent: 25,
+        activityDetailsBytes: 0, reasoningBodyBytes: 0,
+      },
+      deferrals: { activities: 3, reasonings: 1 },
+    },
+  ],
+});

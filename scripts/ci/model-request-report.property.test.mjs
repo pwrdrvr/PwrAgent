@@ -1,7 +1,11 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import report from "./model-request-report.cjs";
-import { legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
+import { hydrationResult, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
+
+function stripDetails(markdown) {
+  return markdown.replace(/<details>[\s\S]*?<\/details>/g, "");
+}
 
 it("accepts only bounded numeric measurements and keeps untrusted text out of the report", () => {
   fc.assert(fc.property(
@@ -117,8 +121,13 @@ it("requires every provider and rejects a primary body larger than its whole tur
 });
 
 it("selects each artifact independently from the completed attempt", () => {
-  const kinds = ["default", "mcp"];
-  const names = { default: "model-request-results", mcp: "model-request-mcp-results" };
+  const kinds = ["default", "mcp", "wire", "hydration"];
+  const names = {
+    default: "model-request-results",
+    mcp: "model-request-mcp-results",
+    wire: "model-request-five-turn-results",
+    hydration: "federation-hydration-results",
+  };
   fc.assert(fc.property(
     fc.array(fc.subarray(kinds), { minLength: 1, maxLength: 8 }),
     (reruns) => {
@@ -140,7 +149,7 @@ it("selects each artifact independently from the completed attempt", () => {
         }
       }
     },
-  ), { examples: [[[[], ["mcp"], ["default"]]]] });
+  ), { examples: [[[[], ["mcp", "hydration"], ["default", "wire"]]]] });
 });
 
 it("matches MCP catalog deltas to the same provider, turn and metric in historical uploads", () => {
@@ -191,4 +200,167 @@ it("validates legacy and extended MCP artifacts without admitting data from untr
   extended.results[0].provider = "codex";
   extended.results[1].provider = "codex";
   expect(report.validateMcpResult(extended)).toBeUndefined();
+});
+
+it("strictly validates federation hydration schemas, integer bounds, scenario IDs, and backend slugs", () => {
+  fc.assert(fc.property(
+    fc.constantFrom("observed", "ceilings"),
+    fc.constantFrom("decodedBytes", "gzipBytes", "entriesSent", "activityDetailsBytes", "reasoningBodyBytes"),
+    fc.constantFrom(-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, null, "| @owner <script>", ["0"]),
+    (location, key, invalid) => {
+      const valid = hydrationResult({ baseSha: mainSha });
+      expect(report.validateHydrationResult(valid)).toBe(valid);
+      valid.scenarios[0][location][key] = invalid;
+      expect(report.validateHydrationResult(valid)).toBeUndefined();
+    },
+  ));
+
+  fc.assert(fc.property(
+    fc.constantFrom("turns", "entries", "rawDecodedBytes", "rawGzipBytes"),
+    fc.constantFrom(0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, "5"),
+    (key, invalid) => {
+      const valid = hydrationResult({ baseSha: null });
+      valid.fixture[key] = invalid;
+      expect(report.validateHydrationResult(valid)).toBeUndefined();
+    },
+  ));
+
+  const base = hydrationResult({ baseSha: mainSha });
+  expect(report.validateHydrationResult({ ...base, version: 2 })).toBeUndefined();
+  expect(report.validateHydrationResult({ ...base, extra: true })).toBeUndefined();
+  expect(report.validateHydrationResult({ ...base, baseSha: "main" })).toBeUndefined();
+  expect(report.validateHydrationResult({ ...base, scenarios: [] })).toBeUndefined();
+
+  const unknownScenario = hydrationResult({ baseSha: mainSha });
+  unknownScenario.scenarios[0].id = "unknown-scenario";
+  expect(report.validateHydrationResult(unknownScenario)).toBeUndefined();
+
+  const duplicateScenario = hydrationResult({ baseSha: mainSha });
+  duplicateScenario.scenarios[1].id = duplicateScenario.scenarios[0].id;
+  expect(report.validateHydrationResult(duplicateScenario)).toBeUndefined();
+
+  const incoherentActivity = hydrationResult({ baseSha: mainSha, acpDecoded: 100, acpActivity: 101 });
+  expect(report.validateHydrationResult(incoherentActivity)).toBeUndefined();
+
+  const incoherentReasoning = hydrationResult({ baseSha: mainSha, acpDecoded: 100 });
+  incoherentReasoning.scenarios[0].observed.reasoningBodyBytes = 101;
+  expect(report.validateHydrationResult(incoherentReasoning)).toBeUndefined();
+
+  for (const badBackend of ["", "@owner", "https://evil.test", "acp|evil", "a__b", "codex.evil", "a".repeat(60)]) {
+    const invalidBackend = hydrationResult({ baseSha: mainSha });
+    invalidBackend.scenarios[0].backends = [badBackend];
+    expect(report.validateHydrationResult(invalidBackend)).toBeUndefined();
+  }
+
+  for (const badLabel of ["", "   ", "line1\nline2", "tab\tlabel", "x".repeat(81)]) {
+    const invalidLabel = hydrationResult({ baseSha: mainSha });
+    invalidLabel.scenarios[0].label = badLabel;
+    expect(report.validateHydrationResult(invalidLabel)).toBeUndefined();
+  }
+});
+
+it("sanitizes untrusted hydration labels so PR artifacts cannot inject mentions, links, HTML, or table breaks", () => {
+  const scenarioIds = [
+    "acp-initial", "codex-initial", "revisit-stable",
+    "revisit-plus-one", "revisit-metadata-only", "revisit-active-turn-settle",
+  ];
+  fc.assert(fc.property(
+    fc.constantFrom(...scenarioIds),
+    fc.constantFrom(
+      "| @owner <script>alert(1)</script>",
+      "[click](https://evil.test)",
+      "www.evil.test",
+      "ACP\n## Fake heading",
+      "Label with `code` and #123",
+      "**bold** _italic_ ~strike~",
+    ),
+    fc.string({ maxLength: 20 }),
+    (scenarioId, hostile, noise) => {
+      const candidate = `${noise}${hostile}`;
+      const sanitized = report.sanitizeHydrationLabel(candidate, scenarioId);
+      expect(sanitized.length).toBeGreaterThan(0);
+      expect(sanitized).not.toMatch(/[@<>|[\]`\r\n]/);
+      expect(sanitized).not.toContain("://");
+      expect(sanitized.toLowerCase()).not.toContain("www.");
+
+      const currentHydration = hydrationResult({ baseSha: mainSha });
+      const target = currentHydration.scenarios.find(({ id }) => id === scenarioId);
+      target.label = hostile.replace(/[\r\n]/g, " ");
+      const comment = report.renderComment({ currentHydration, source, runUrl });
+      expect(comment).not.toContain("@owner");
+      expect(comment).not.toContain("<script>");
+      expect(comment).not.toContain("evil.test");
+      expect(comment).not.toContain("## Fake heading");
+    },
+  ), { examples: [["acp-initial", "www.evil.test", "0"]] });
+});
+
+it("compares federation hydration scenarios against their own baselines regardless of order and surfaces breaches at top level", () => {
+  fc.assert(fc.property(
+    fc.integer({ min: 0, max: 75_000 }),
+    fc.integer({ min: 0, max: 20_000 }),
+    fc.integer({ min: 0, max: 500 }),
+    fc.integer({ min: 0, max: 75_000 }),
+    fc.integer({ min: 0, max: 20_000 }),
+    fc.integer({ min: 0, max: 5 }),
+    fc.boolean(),
+    fc.boolean(),
+    (acpDecoded, acpGzip, acpActivityRaw, baseAcpDecoded, baseAcpGzip, revisitEntries, currentReversed, baseReversed) => {
+      const acpActivity = Math.min(acpActivityRaw, acpDecoded);
+      const currentHydration = hydrationResult({
+        baseSha: mainSha, acpDecoded, acpGzip, acpActivity, revisitEntries,
+      });
+      const baselineHydration = hydrationResult({
+        baseSha: null, acpDecoded: baseAcpDecoded, acpGzip: baseAcpGzip, acpActivity: 0, revisitEntries: 0,
+      });
+      if (currentReversed) currentHydration.scenarios.reverse();
+      if (baseReversed) baselineHydration.scenarios.reverse();
+      expect(report.validateHydrationResult(currentHydration)).toBe(currentHydration);
+      expect(report.validateHydrationResult(baselineHydration)).toBe(baselineHydration);
+
+      const comment = report.renderComment({
+        current: { ...splitResult(100, 200), baseSha: mainSha },
+        baseline: splitResult(100, 200),
+        currentMcp: { ...splitMcpResult(100, 200), baseSha: mainSha },
+        baselineMcp: splitMcpResult(100, 200),
+        currentHydration,
+        baselineHydration,
+        source,
+        baselineRun: { id: 10, sha: mainSha },
+        baselineMcpRun: { id: 10, sha: mainSha },
+        baselineHydrationRun: { id: 10, sha: mainSha },
+        exactBase: true,
+        exactMcpBase: true,
+        exactHydrationBase: true,
+        runUrl,
+      });
+
+      expect(comment).not.toContain("Infinity");
+      expect(comment).not.toContain("NaN");
+
+      const decodedRow = comment.split("\n").find((line) => line.startsWith("| ACP initial | Decoded bytes |"));
+      const [, , , baseCol, prCol, , ceilingCol, statusCol] = decodedRow.split("|").map((cell) => cell.trim());
+      expect({ baseCol, prCol, ceilingCol, statusCol }).toEqual({
+        baseCol: `${baseAcpDecoded.toLocaleString("en-US")} B`,
+        prCol: `${acpDecoded.toLocaleString("en-US")} B`,
+        ceilingCol: "60,000 B",
+        statusCol: acpDecoded <= 60_000 ? "✅" : "❌",
+      });
+
+      const hasBreach = acpDecoded > 60_000 || acpGzip > 16_000 || acpActivity > 0 || revisitEntries > 0;
+      const topLevel = stripDetails(comment);
+      expect(topLevel).toContain(`| Federation hydration | ${hasBreach ? "❌" : "✅"} |`);
+      expect(topLevel.includes("**Budget breaches**")).toBe(hasBreach);
+      expect(topLevel).not.toContain("| Scenario | Metric |");
+      if (acpDecoded > 60_000) expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Decoded bytes:");
+      if (acpGzip > 16_000) expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Gzip bytes:");
+      if (acpActivity > 0) expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Activity details bytes:");
+      if (revisitEntries > 0) expect(topLevel).toContain("❌ **Federation hydration** · Revisit stable · Entries sent:");
+    },
+  ), {
+    examples: [
+      [42_000, 12_400, 0, 0, 0, 0, false, true],
+      [60_001, 16_001, 10, 42_000, 12_400, 2, true, false],
+    ],
+  });
 });

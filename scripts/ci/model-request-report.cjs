@@ -9,6 +9,8 @@ const MCP_ARTIFACT = "model-request-mcp-results";
 const MCP_RESULT = "model-request-mcp-result.json";
 const WIRE_ARTIFACT = "model-request-five-turn-results";
 const WIRE_RESULT = "model-request-five-turn.jsonl";
+const HYDRATION_ARTIFACT = "federation-hydration-results";
+const HYDRATION_RESULT = "federation-hydration-result.json";
 const MARKER = "<!-- pwragent-model-request -->";
 const MAX_ARTIFACT_BYTES = 16 * 1024;
 const DEFAULT_TITLE_SPLIT_VERSION = 3;
@@ -69,6 +71,29 @@ const WIRE_PROVIDERS = {
   "acp:grok": "Grok Build",
 };
 const WIRE_REQUEST_KEYS = ["bytes", "requestCeiling", "nativeBytes", "pwragentBytes", "toolBytes", "toolCeiling"];
+const HYDRATION_SCENARIOS = {
+  "acp-initial": "ACP initial",
+  "codex-initial": "Codex initial",
+  "revisit-stable": "Revisit stable",
+  "revisit-plus-one": "Revisit +1 turn",
+  "revisit-metadata-only": "Revisit metadata-only",
+  "revisit-active-turn-settle": "Revisit active-turn settle",
+};
+const HYDRATION_FIXTURE_KEYS = ["turns", "entries", "rawDecodedBytes", "rawGzipBytes"];
+const HYDRATION_METRICS = {
+  decodedBytes: "Decoded bytes",
+  gzipBytes: "Gzip bytes",
+  entriesSent: "Entries sent",
+  activityDetailsBytes: "Activity details bytes",
+  reasoningBodyBytes: "Reasoning body bytes",
+};
+const HYDRATION_METRIC_KEYS = Object.keys(HYDRATION_METRICS);
+const HYDRATION_DEFERRAL_KEYS = ["activities", "reasonings"];
+const MAX_HYDRATION_LABEL_LENGTH = 80;
+const MAX_HYDRATION_BACKENDS = 16;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const SAFE_HYDRATION_LABEL = /^[A-Za-z0-9][A-Za-z0-9 .,:;+()/·–—'-]{0,79}$/;
+const SAFE_HYDRATION_BACKEND = /^[a-z0-9][a-z0-9:_-]{0,47}$/i;
 
 function hasKeys(value, keys) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -79,9 +104,9 @@ function validBaseSha(value) {
   return value === null || (typeof value === "string" && GIT_SHA.test(value));
 }
 
-function validMetrics(value, keys = METRIC_KEYS) {
+function validMetrics(value, keys = METRIC_KEYS, min = 1) {
   return hasKeys(value, keys)
-    && keys.every((key) => Number.isSafeInteger(value[key]) && value[key] > 0);
+    && keys.every((key) => Number.isSafeInteger(value[key]) && value[key] >= min);
 }
 
 function validTitleTraffic(value) {
@@ -186,9 +211,71 @@ function validateWireResult(rows) {
   return Array.isArray(rows) && rows.length > 0 && validRows(rows, WIRE_PROVIDERS, validRow, false) ? rows : undefined;
 }
 
+function sanitizeHydrationLabel(label, scenarioId) {
+  const fallback = Object.hasOwn(HYDRATION_SCENARIOS, scenarioId) ? HYDRATION_SCENARIOS[scenarioId] : "Scenario";
+  if (typeof label !== "string") return fallback;
+  const collapsed = label.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!collapsed || collapsed.length > MAX_HYDRATION_LABEL_LENGTH
+    || collapsed.includes("://") || /www\./i.test(collapsed)
+    || !SAFE_HYDRATION_LABEL.test(collapsed)) {
+    return fallback;
+  }
+  return collapsed;
+}
+
+function formatHydrationBackends(backends) {
+  if (!Array.isArray(backends) || !backends.length) return "—";
+  const labels = [];
+  for (const backend of backends) {
+    if (typeof backend !== "string" || !SAFE_HYDRATION_BACKEND.test(backend) || backend.includes("__")) continue;
+    if (Object.hasOwn(WIRE_PROVIDERS, backend)) {
+      labels.push(WIRE_PROVIDERS[backend]);
+    } else if (backend === "acp") {
+      labels.push("ACP");
+    } else {
+      labels.push(backend);
+    }
+  }
+  return labels.length ? labels.join(", ") : "—";
+}
+
+function validateHydrationResult(result) {
+  if (!hasKeys(result, ["version", "baseSha", "fixture", "scenarios"])
+    || result.version !== 1
+    || !validBaseSha(result.baseSha)
+    || !validMetrics(result.fixture, HYDRATION_FIXTURE_KEYS, 1)
+    || !Array.isArray(result.scenarios)
+    || result.scenarios.length === 0
+    || result.scenarios.length > Object.keys(HYDRATION_SCENARIOS).length) {
+    return undefined;
+  }
+  const seen = new Set();
+  for (const row of result.scenarios) {
+    if (!hasKeys(row, ["id", "label", "backends", "observed", "ceilings", "deferrals"])
+      || typeof row.id !== "string" || !Object.hasOwn(HYDRATION_SCENARIOS, row.id) || seen.has(row.id)
+      || typeof row.label !== "string" || !row.label.trim()
+      || row.label.length > MAX_HYDRATION_LABEL_LENGTH || CONTROL_CHARS.test(row.label)
+      || !Array.isArray(row.backends) || row.backends.length === 0 || row.backends.length > MAX_HYDRATION_BACKENDS
+      || new Set(row.backends).size !== row.backends.length
+      || !row.backends.every((backend) => typeof backend === "string"
+        && SAFE_HYDRATION_BACKEND.test(backend) && !backend.includes("__"))
+      || !validMetrics(row.observed, HYDRATION_METRIC_KEYS, 0)
+      || !validMetrics(row.ceilings, HYDRATION_METRIC_KEYS, 0)
+      || !validMetrics(row.deferrals, HYDRATION_DEFERRAL_KEYS, 0)
+      || row.observed.activityDetailsBytes > row.observed.decodedBytes
+      || row.observed.reasoningBodyBytes > row.observed.decodedBytes) {
+      return undefined;
+    }
+    seen.add(row.id);
+  }
+  return result;
+}
+
 function artifactName(kind) {
   if (kind === "wire") return WIRE_ARTIFACT;
-  return kind === "mcp" ? MCP_ARTIFACT : ARTIFACT;
+  if (kind === "mcp") return MCP_ARTIFACT;
+  if (kind === "hydration") return HYDRATION_ARTIFACT;
+  return ARTIFACT;
 }
 
 function testedMergeBase(cwd = process.cwd()) {
@@ -202,7 +289,10 @@ function testedMergeBase(cwd = process.cwd()) {
 }
 
 function readArtifact(data, kind = "default") {
-  const member = kind === "wire" ? WIRE_RESULT : kind === "mcp" ? MCP_RESULT : RESULT;
+  const member = kind === "wire" ? WIRE_RESULT
+    : kind === "mcp" ? MCP_RESULT
+    : kind === "hydration" ? HYDRATION_RESULT
+    : RESULT;
   const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : data;
   if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ARTIFACT_BYTES) return undefined;
   const directory = mkdtempSync(join(tmpdir(), "model-request-report-"));
@@ -215,6 +305,7 @@ function readArtifact(data, kind = "default") {
     });
     if (result.status !== 0 || result.error) return undefined;
     if (kind === "wire") return validateWireResult(result.stdout.trim().split("\n").map((line) => JSON.parse(line)));
+    if (kind === "hydration") return validateHydrationResult(JSON.parse(result.stdout));
     return (kind === "mcp" ? validateMcpResult : validateResult)(JSON.parse(result.stdout));
   } catch {
     return undefined;
@@ -223,10 +314,20 @@ function readArtifact(data, kind = "default") {
   }
 }
 
+function isCountMetric(metric) {
+  return metric === "calls" || metric.endsWith("Calls") || metric === "entriesSent" || metric === "entries";
+}
+
 function format(value, metric) {
-  if (metric === "calls" || metric.endsWith("Calls")) return String(value);
+  if (isCountMetric(metric)) return String(value);
   if (value < 1024) return `${value} B`;
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(2)} MiB`;
   return `${(value / 1024).toFixed(1)} KiB`;
+}
+
+function formatMetricValue(amount, key, exactBytes = false) {
+  return exactBytes && key.toLowerCase().endsWith("bytes")
+    ? `${amount.toLocaleString("en-US")} B` : format(amount, key);
 }
 
 function impact(current, baseline, metric) {
@@ -234,24 +335,64 @@ function impact(current, baseline, metric) {
   const change = current - baseline;
   if (change === 0) return "0";
   const sign = change > 0 ? "+" : "−";
-  return `${sign}${format(Math.abs(change), metric)} (${sign}${(Math.abs(change) / baseline * 100).toFixed(1)}%)`;
+  const magnitude = `${sign}${format(Math.abs(change), metric)}`;
+  return baseline === 0
+    ? magnitude
+    : `${magnitude} (${sign}${(Math.abs(change) / baseline * 100).toFixed(1)}%)`;
 }
 
-function renderTable(rows, baselineRows, metrics, { exactBytes = false, flagIncreases = false, incomparable = [] } = {}) {
-  const historical = new Map(baselineRows.map(({ provider, observed }) => [provider, observed]));
+function formatBreachPair(value, limit, key, exactBytes = false) {
+  const formattedValue = formatMetricValue(value, key, exactBytes);
+  const formattedLimit = formatMetricValue(limit, key, exactBytes);
+  if (!exactBytes && formattedValue === formattedLimit && key.toLowerCase().endsWith("bytes")) {
+    return `${value.toLocaleString("en-US")} B > ${limit.toLocaleString("en-US")} B`;
+  }
+  return `${formattedValue} > ${formattedLimit}`;
+}
+
+function renderTable(rows, baselineRows, metrics, {
+  exactBytes = false, flagIncreases = false, incomparable = [], subjectColumn = "Provider", rowKey = "provider",
+} = {}) {
+  const historical = new Map(baselineRows.map((row) => [row[rowKey], row.observed]));
   return [
-    "| Provider | Metric | Main baseline | This PR | Impact | PR ceiling | Status |",
+    `| ${subjectColumn} | Metric | Main baseline | This PR | Impact | PR ceiling | Status |`,
     "| --- | --- | ---: | ---: | ---: | ---: | :---: |",
-    ...rows.flatMap(({ provider, name, observed, ceilings }) => Object.entries(metrics).map(([key, label]) => {
-      const value = observed[key];
-      const base = incomparable.includes(key) ? undefined : historical.get(provider)?.[key];
-      const limit = ceilings[key];
-      const display = (amount) => exactBytes && key.toLowerCase().endsWith("bytes")
-        ? `${amount.toLocaleString("en-US")} B` : format(amount, key);
+    ...rows.flatMap((row) => Object.entries(metrics).map(([key, label]) => {
+      const value = row.observed[key];
+      const base = incomparable.includes(key) ? undefined : historical.get(row[rowKey])?.[key];
+      const limit = row.ceilings[key];
+      const display = (amount) => formatMetricValue(amount, key, exactBytes);
       const delta = impact(value, base, key);
-      return `| ${name} | ${label} | ${base === undefined ? "—" : display(base)} | ${display(value)} | ${flagIncreases && value > base ? `**${delta}**` : delta} | ${display(limit)} | ${value <= limit ? "✅" : "❌"} |`;
+      return `| ${row.name} | ${label} | ${base === undefined ? "—" : display(base)} | ${display(value)} | ${flagIncreases && value > base ? `**${delta}**` : delta} | ${display(limit)} | ${value <= limit ? "✅" : "❌"} |`;
     })),
   ];
+}
+
+function collectRowAlerts(suite, rows, baselineRows, metrics, {
+  exactBytes = false, incomparable = [], rowKey = "provider",
+} = {}) {
+  const historical = new Map(baselineRows.map((row) => [row[rowKey], row.observed]));
+  const breaches = [];
+  const increases = [];
+  for (const row of rows) {
+    const rowIncreases = [];
+    for (const [key, label] of Object.entries(metrics)) {
+      const value = row.observed[key];
+      const base = incomparable.includes(key) ? undefined : historical.get(row[rowKey])?.[key];
+      const limit = row.ceilings[key];
+      if (value > limit) {
+        const delta = impact(value, base, key);
+        const deltaNote = base === undefined ? "" : ` · Δ ${delta}`;
+        breaches.push(`- ❌ **${suite}** · ${row.name} · ${label}: ${formatBreachPair(value, limit, key, exactBytes)}${deltaNote}`);
+      } else if (base !== undefined && value > base) {
+        rowIncreases.push(`${label} ${impact(value, base, key)}`);
+      }
+    }
+    if (rowIncreases.length) {
+      increases.push(`- **${suite}** · ${row.name}: ${rowIncreases.join(", ")}`);
+    }
+  }
+  return { breaches, increases };
 }
 
 function catalogTableRow(row) {
@@ -264,14 +405,87 @@ function differentTitleAccounting(current, baseline, version) {
   return baseline && (current.version >= version) !== (baseline.version >= version);
 }
 
-function addMcpReport(lines, current, baseline) {
-  const options = { exactBytes: true, flagIncreases: true };
-  lines.push("### 240 configured MCP tools", "");
+function buildDefaultSection(current, baseline, exactBase, runUrl, source) {
   if (!current) {
-    lines.push("> This CI attempt has no usable 240-tool measurement.", "");
-    return;
+    return {
+      summaryRow: "| Default requests | ⚠️ | No usable measurement |",
+      breaches: [],
+      increases: [],
+      ceilingChanges: [],
+      warnings: [`⚠️ [CI](${runUrl(source.id)}) did not produce a usable default model request measurement.`],
+      details: [],
+    };
   }
-  if (!baseline) lines.push("> The selected main run has no usable 240-tool measurement. Deltas are unavailable.", "");
+  const measurements = new Map(current.results.map((row) => [row.provider, row]));
+  const baselineMeasurements = new Map(baseline?.results.map((row) => [row.provider, row]));
+  const providers = Object.entries(PROVIDERS);
+  const summary = current.version >= DEFAULT_TITLE_SPLIT_VERSION ? CONVERSATION_SUMMARY_METRICS : SUMMARY_METRICS;
+  const incomparable = differentTitleAccounting(current, baseline, DEFAULT_TITLE_SPLIT_VERSION) ? TURN_TOTAL_KEYS : [];
+  const rows = providers.map(([provider, name]) => ({ ...measurements.get(provider), name }));
+  const historical = baseline?.results ?? [];
+  const allMetrics = { ...summary, ...DETAIL_METRICS };
+  const { breaches, increases } = collectRowAlerts("Default", rows, historical, allMetrics, { incomparable });
+  const warnings = [];
+  if (!baseline) {
+    warnings.push("> A successful, usable default `main` baseline is unavailable. CI still checks the PR ceilings.");
+  } else if (!exactBase) {
+    warnings.push("> Deltas use the latest available successful `main` measurement. The exact base has no usable measurement.");
+  }
+  const ceilingChanges = [];
+  if (baseline) {
+    for (const [provider, name] of providers) {
+      const previous = baselineMeasurements.get(provider).ceilings;
+      const next = measurements.get(provider).ceilings;
+      for (const key of METRIC_KEYS) {
+        if (!incomparable.includes(key) && previous[key] !== next[key]) {
+          ceilingChanges.push(`- ${name} · ${summary[key] ?? DETAIL_METRICS[key]} from ${format(previous[key], key)} to ${format(next[key], key)}`);
+        }
+      }
+    }
+  }
+  const status = breaches.length ? "❌" : "✅";
+  const summaryText = breaches.length
+    ? `${rows.length} routes · exceeded one or more ceilings (${breaches.length})`
+    : `${rows.length} routes stayed within their ceilings`;
+  const details = [
+    "<details>",
+    `<summary>Default outbound model requests (${rows.length} routes · ${breaches.length ? `❌ ${breaches.length} ${breaches.length === 1 ? "breach" : "breaches"}` : "✅ within ceilings"})</summary>`,
+    "",
+    ...renderTable(rows, historical, summary, { incomparable }),
+    "",
+    "#### Primary request, input and history, instructions, and tools",
+    "",
+    ...renderTable(rows, historical, DETAIL_METRICS),
+    "",
+    "</details>",
+  ];
+  return {
+    summaryRow: `| Default requests | ${status} | ${summaryText} |`,
+    breaches,
+    increases,
+    ceilingChanges,
+    warnings,
+    details,
+  };
+}
+
+function buildMcpSection(current, baseline, { exactMcpBase, baselineRun, baselineMcpRun, exactBase } = {}) {
+  const warnings = [];
+  if (baselineMcpRun && !exactMcpBase && (!baselineRun || baselineRun.id !== baselineMcpRun.id || exactBase)) {
+    warnings.push("> MCP deltas use a recent successful `main` measurement. The tested base has no usable MCP measurement or is unavailable.");
+  }
+  if (!current) {
+    warnings.push("> This CI attempt has no usable 240-tool measurement.");
+    return {
+      summaryRow: "| MCP (240 tools and tool use) | ⚠️ | No usable 240-tool measurement |",
+      breaches: [],
+      increases: [],
+      warnings,
+      details: [],
+    };
+  }
+  const options = { exactBytes: true, flagIncreases: true };
+  if (!baseline) warnings.push("> The selected main run has no usable 240-tool measurement. Deltas are unavailable.");
   const split = current.version >= MCP_TITLE_SPLIT_VERSION;
   const accountingChanged = differentTitleAccounting(current, baseline, MCP_TITLE_SPLIT_VERSION);
   const catalogMetrics = split ? { ...LARGE_METRICS, ...CONVERSATION_SUMMARY_METRICS } : LARGE_METRICS;
@@ -281,40 +495,58 @@ function addMcpReport(lines, current, baseline) {
   const historicalCatalogs = new Set(baseline?.results.map(({ provider }) => provider));
   const missingCatalogs = Object.entries(PROVIDERS).filter(([provider]) => !availableCatalogs.has(provider));
   if (missingCatalogs.length) {
-    lines.push(`> This CI attempt has no 240-tool measurement for ${missingCatalogs.map(([, name]) => name).join(", ")}.`, "");
+    warnings.push(`> This CI attempt has no 240-tool measurement for ${missingCatalogs.map(([, name]) => name).join(", ")}.`);
   }
   const missingCatalogBaselines = results.filter(({ provider }) => !historicalCatalogs.has(provider));
   if (baseline && missingCatalogBaselines.length) {
-    lines.push(`> The selected main run has no 240-tool measurement for ${missingCatalogBaselines.map(({ name }) => name).join(", ")}.`, "");
+    warnings.push(`> The selected main run has no 240-tool measurement for ${missingCatalogBaselines.map(({ name }) => name).join(", ")}.`);
   }
+
   const catalogs = [...results, ...(current.thirdParty ? [catalogTableRow(current.thirdParty)] : [])];
-  const violations = catalogs.filter(({ observed, ceilings }) => Object.keys(LARGE_METRICS)
-    .some((key) => observed[key] > ceilings[key]));
-  if (violations.length) lines.push(`❌ Budget exceeded by ${violations.map(({ name }) => name).join(", ")}.`, "");
-  if (results.length) lines.push(...renderTable(results, baseline?.results.map(catalogTableRow) ?? [], catalogMetrics, catalogOptions), "");
-  if (current.antigravityNative) {
-    lines.push("> Antigravity uses native stdio and is expected to advertise a subset of fixture schemas up front.", "");
-  }
+  const historicalCatalogRows = [
+    ...(baseline?.results.map(catalogTableRow) ?? []),
+    ...(baseline?.thirdParty ? [catalogTableRow(baseline.thirdParty)] : []),
+  ];
+  const catalogAlerts = collectRowAlerts("240 MCP tools", catalogs, historicalCatalogRows, catalogMetrics, catalogOptions);
+  const breaches = [...catalogAlerts.breaches];
+  const increases = [...catalogAlerts.increases];
+
   for (const { provider, name, fullSchemasAdvertised } of catalogs) {
     const native = provider === ANTIGRAVITY && current.antigravityNative;
     if (provider === ANTIGRAVITY && current.version === 1 && fullSchemasAdvertised.some(Boolean)) {
-      lines.push("> The historical Antigravity artifact recorded eager schemas with an unknown expected route.", "");
+      warnings.push("> The historical Antigravity artifact recorded eager schemas with an unknown expected route.");
       continue;
     }
     for (const [index, advertised] of fullSchemasAdvertised.entries()) {
-      if (advertised && !native) lines.push(`❌ ${name} advertised full fixture schemas on the ${index ? "follow-up" : "first turn"}.`, "");
-      if (!advertised && native) lines.push(`❌ ${name} native stdio exposed no fixture schemas on the ${index ? "follow-up" : "first turn"}.`, "");
+      if (advertised && !native) {
+        breaches.push(`- ❌ ${name} advertised full fixture schemas on the ${index ? "follow-up" : "first turn"}.`);
+      }
+      if (!advertised && native) {
+        breaches.push(`- ❌ ${name} native stdio exposed no fixture schemas on the ${index ? "follow-up" : "first turn"}.`);
+      }
     }
   }
-  lines.push("#### Codex with Kimi K3", "");
+
+  const details = ["### 240 configured MCP tools", ""];
+  if (results.length) {
+    details.push(...renderTable(results, baseline?.results.map(catalogTableRow) ?? [], catalogMetrics, catalogOptions), "");
+  }
+  if (current.antigravityNative) {
+    details.push("> Antigravity uses native stdio and is expected to advertise a subset of fixture schemas up front.", "");
+  }
+  details.push("#### Codex with Kimi K3", "");
   if (current.thirdParty) {
-    if (!baseline?.thirdParty) lines.push("> The selected main run has no Kimi K3 measurement. Deltas are unavailable.", "");
-    lines.push(...renderTable([catalogTableRow(current.thirdParty)],
+    if (!baseline?.thirdParty) warnings.push("> The selected main run has no Kimi K3 measurement. Deltas are unavailable.");
+    details.push(...renderTable([catalogTableRow(current.thirdParty)],
       baseline?.thirdParty ? [catalogTableRow(baseline.thirdParty)] : [], catalogMetrics, catalogOptions), "");
   } else {
-    lines.push("> This CI attempt has no Kimi K3 measurement.", "");
+    warnings.push("> This CI attempt has no Kimi K3 measurement.");
+    details.push("> This CI attempt has no Kimi K3 measurement.", "");
   }
-  lines.push("### Scripted MCP tool use", "");
+
+  details.push("### Scripted MCP tool use", "");
+  let toolUseCount = 0;
+  let hasMissingCases = missingCatalogs.length > 0 || !current.thirdParty;
   if (current.toolUse?.length) {
     const available = new Map(current.toolUse.map((row) => [row.provider, row]));
     const historical = new Map(baseline?.toolUse?.map((row) => [row.provider, row]));
@@ -322,12 +554,17 @@ function addMcpReport(lines, current, baseline) {
       && Boolean(current.antigravityNative) !== Boolean(baseline?.antigravityNative);
     const missing = Object.entries(TOOL_USE_PROVIDERS).filter(([provider]) => !available.has(provider));
     const missingBaseline = Object.entries(TOOL_USE_PROVIDERS).filter(([provider]) => available.has(provider) && !historical.has(provider));
-    if (missing.length) lines.push(`> This CI attempt has no tool-use measurement for ${missing.map(([, name]) => name).join(", ")}.`, "");
+    if (missing.length) {
+      hasMissingCases = true;
+      warnings.push(`> This CI attempt has no tool-use measurement for ${missing.map(([, name]) => name).join(", ")}.`);
+    }
     if (routeChanged) {
       historical.delete(ANTIGRAVITY);
-      lines.push("> Antigravity used a different MCP route from the selected main run. Scripted tool-use deltas are unavailable for that case.", "");
+      warnings.push("> Antigravity used a different MCP route from the selected main run. Scripted tool-use deltas are unavailable for that case.");
     }
-    if (missingBaseline.length) lines.push(`> The selected main run has no tool-use measurement for ${missingBaseline.map(([, name]) => name).join(", ")}. Deltas are unavailable for those cases.`, "");
+    if (missingBaseline.length) {
+      warnings.push(`> The selected main run has no tool-use measurement for ${missingBaseline.map(([, name]) => name).join(", ")}. Deltas are unavailable for those cases.`);
+    }
     if ((current.version >= 4) !== (baseline?.version >= 4)) {
       const affected = [KIMI, ...(!current.antigravityNative ? [ANTIGRAVITY] : [])]
         .filter((provider) => available.has(provider) && historical.has(provider));
@@ -336,50 +573,222 @@ function addMcpReport(lines, current, baseline) {
         historical.set(provider, { ...row, observed: { ...row.observed, toolBytes: undefined } });
       }
       if (affected.length) {
-        lines.push(`> Peak tool definition deltas for ${affected.map((provider) => TOOL_USE_PROVIDERS[provider]).join(", ")} require matching discovery accounting.`, "");
+        warnings.push(`> Peak tool definition deltas for ${affected.map((provider) => TOOL_USE_PROVIDERS[provider]).join(", ")} require matching discovery accounting.`);
       }
     }
     const toolUseMetrics = split ? { ...TOOL_USE_METRICS, bytes: "Total conversation bytes", calls: "Total conversation calls" }
       : TOOL_USE_METRICS;
-    lines.push(...renderTable(Object.entries(TOOL_USE_PROVIDERS).flatMap(([provider, name]) =>
-      available.has(provider) ? [{ ...available.get(provider), name }] : []),
-    [...historical.values()], toolUseMetrics, { ...options, incomparable: accountingChanged ? ["bytes", "calls"] : [] }), "",
-    "Continuations count requests carrying tool results. Peak tool definition bytes include schema-bearing discovery results in the conversation requests.", "");
+    const toolUseRows = Object.entries(TOOL_USE_PROVIDERS).flatMap(([provider, name]) =>
+      available.has(provider) ? [{ ...available.get(provider), name }] : []);
+    toolUseCount = toolUseRows.length;
+    const toolUseOptions = { ...options, incomparable: accountingChanged ? ["bytes", "calls"] : [] };
+    const toolUseAlerts = collectRowAlerts("Scripted MCP tool use", toolUseRows, [...historical.values()], toolUseMetrics, toolUseOptions);
+    breaches.push(...toolUseAlerts.breaches);
+    increases.push(...toolUseAlerts.increases);
+    details.push(
+      ...renderTable(toolUseRows, [...historical.values()], toolUseMetrics, toolUseOptions),
+      "",
+      "Continuations count requests carrying tool results. Peak tool definition bytes include schema-bearing discovery results in the conversation requests.",
+    );
   } else {
-    lines.push("> This CI attempt has no scripted tool-use measurements.", "");
+    hasMissingCases = true;
+    warnings.push("> This CI attempt has no scripted tool-use measurements.");
+    details.push("> This CI attempt has no scripted tool-use measurements.");
   }
+
+  const status = breaches.length ? "❌" : hasMissingCases ? "⚠️" : "✅";
+  const coverage = `${catalogs.length} ${catalogs.length === 1 ? "catalog" : "catalogs"}, ${toolUseCount} tool-use`;
+  const statusDetail = breaches.length
+    ? `${breaches.length} ${breaches.length === 1 ? "breach" : "breaches"}`
+    : hasMissingCases ? "within ceilings (partial coverage)" : "within ceilings";
+  const disclosure = [
+    "<details>",
+    `<summary>240 configured MCP tools and scripted tool use (${coverage} · ${status} ${statusDetail})</summary>`,
+    "",
+    ...details,
+    "",
+    "</details>",
+  ];
+  return {
+    summaryRow: `| MCP (240 tools and tool use) | ${status} | ${coverage} · ${statusDetail} |`,
+    breaches,
+    increases,
+    warnings,
+    details: disclosure,
+  };
 }
 
-function addDefaultReport(lines, current, baseline, exactBase) {
-  const measurements = new Map(current.results.map((row) => [row.provider, row]));
-  const baselineMeasurements = new Map(baseline?.results.map((row) => [row.provider, row]));
-  const providers = Object.entries(PROVIDERS);
-  const summary = current.version >= DEFAULT_TITLE_SPLIT_VERSION ? CONVERSATION_SUMMARY_METRICS : SUMMARY_METRICS;
-  const incomparable = differentTitleAccounting(current, baseline, DEFAULT_TITLE_SPLIT_VERSION) ? TURN_TOTAL_KEYS : [];
-  const withinBudget = current.results.every(({ observed, ceilings }) =>
-    METRIC_KEYS.every((key) => observed[key] <= ceilings[key]));
-  lines.push(withinBudget
-    ? "✅ Default outbound model requests stayed within their ceilings."
-    : "❌ Default outbound model requests exceeded one or more ceilings.", "");
-  if (!baseline) {
-    lines.push("> A successful, usable default `main` baseline is unavailable. CI still checks the PR ceilings.", "");
-  } else if (!exactBase) {
-    lines.push("> Deltas use the latest available successful `main` measurement. The exact base has no usable measurement.", "");
+function buildWireSection(rows) {
+  const formatBytes = (value) => value.toLocaleString("en-US");
+  const byProvider = new Map(rows.map((row) => [row.provider, row.requests]));
+  const table = [
+    "### Five-turn model requests",
+    "",
+    "| Route | First request | First native tools | First PwrAgent tools | A search result | Follow-up | B search result | Reuse result | Peak tool bytes | Tool ceiling | Budgets |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+  ];
+  const missing = [];
+  const breaches = [];
+  let presentCount = 0;
+  for (const [provider, label] of Object.entries(WIRE_PROVIDERS)) {
+    const requests = byProvider.get(provider);
+    if (!requests) {
+      missing.push(label);
+      continue;
+    }
+    presentCount += 1;
+    const first = requests[0];
+    const peakTools = Math.max(...requests.map(({ toolBytes }) => toolBytes));
+    const cells = [first.bytes, first.nativeBytes, first.pwragentBytes, requests[2].bytes, requests[4].bytes,
+      requests[6].bytes, requests[9].bytes, peakTools, first.toolCeiling];
+    const requestBreaches = requests.filter((row) => row.bytes > row.requestCeiling);
+    const toolBreach = peakTools > first.toolCeiling;
+    const withinBudget = requestBreaches.length === 0 && !toolBreach;
+    table.push(`| ${label} | ${cells.map(formatBytes).join(" | ")} | ${withinBudget ? "✅" : "❌"} |`);
+    if (!withinBudget) {
+      const reasons = [];
+      if (requestBreaches.length) {
+        const worst = requestBreaches.reduce((best, row) => (row.bytes - row.requestCeiling > best.bytes - best.requestCeiling ? row : best));
+        reasons.push(`request body ${formatBytes(worst.bytes)} B > ${formatBytes(worst.requestCeiling)} B`);
+      }
+      if (toolBreach) {
+        reasons.push(`peak tools ${formatBytes(peakTools)} B > ${formatBytes(first.toolCeiling)} B`);
+      }
+      breaches.push(`- ❌ **Five-turn wire** · ${label}: ${reasons.join(", ")}`);
+    }
   }
-  const rows = providers.map(([provider, name]) => ({ ...measurements.get(provider), name }));
-  const historical = baseline?.results ?? [];
-  lines.push(...renderTable(rows, historical, summary, { incomparable }), "", "<details>",
-    "<summary>Primary request, input and history, instructions, and tools</summary>", "",
-    ...renderTable(rows, historical, DETAIL_METRICS), "", "</details>", "");
-  if (baseline) {
-    const changes = providers.flatMap(([provider, name]) => {
-      const previous = baselineMeasurements.get(provider).ceilings;
-      const next = measurements.get(provider).ceilings;
-      return METRIC_KEYS.filter((key) => !incomparable.includes(key) && previous[key] !== next[key]).map((key) =>
-        `- ${name} · ${summary[key] ?? DETAIL_METRICS[key]} from ${format(previous[key], key)} to ${format(next[key], key)}`);
+  table.push("", "Sizes are serialized bytes. Search and reuse columns show the model request after the tool result. Peak tool bytes include schema-bearing discovery results. Each request has its own body ceiling in the CI benchmark summary.");
+  const warnings = missing.length
+    ? [`> No five-turn measurement for ${missing.join(", ")} in this attempt.`]
+    : [];
+  const totalRoutes = Object.keys(WIRE_PROVIDERS).length;
+  const status = breaches.length ? "❌" : missing.length ? "⚠️" : "✅";
+  const statusDetail = breaches.length
+    ? `${breaches.length} ${breaches.length === 1 ? "route" : "routes"} exceeded ceiling`
+    : missing.length ? "within ceilings (partial coverage)" : "within ceilings";
+  const details = [
+    "<details>",
+    `<summary>Five-turn model requests (${presentCount}/${totalRoutes} routes · ${status} ${statusDetail})</summary>`,
+    "",
+    ...table,
+    "",
+    "</details>",
+  ];
+  return {
+    summaryRow: `| Five-turn wire | ${status} | ${presentCount}/${totalRoutes} routes · ${statusDetail} |`,
+    breaches,
+    warnings,
+    details,
+  };
+}
+
+function buildHydrationSection(current, baseline, {
+  exactHydrationBase, baselineRun, baselineHydrationRun, exactBase,
+} = {}) {
+  const byId = new Map(current.scenarios.map((row) => [row.id, row]));
+  const baselineById = new Map(baseline?.scenarios.map((row) => [row.id, row]));
+  const orderedRows = [];
+  const missingScenarios = [];
+  for (const [id, fallbackLabel] of Object.entries(HYDRATION_SCENARIOS)) {
+    const row = byId.get(id);
+    if (!row) {
+      missingScenarios.push(fallbackLabel);
+      continue;
+    }
+    orderedRows.push({
+      ...row,
+      name: sanitizeHydrationLabel(row.label, id),
+      backendDisplay: formatHydrationBackends(row.backends),
     });
-    if (changes.length) lines.push("**Ceiling changes**", "", ...changes, "");
   }
+  const historicalRows = baseline ? baseline.scenarios.map((row) => ({
+    ...row,
+    name: sanitizeHydrationLabel(row.label, row.id),
+  })) : [];
+
+  const { breaches, increases } = collectRowAlerts("Federation hydration", orderedRows, historicalRows, HYDRATION_METRICS, {
+    exactBytes: false, rowKey: "id",
+  });
+  const ceilingChanges = [];
+  if (baseline) {
+    for (const row of orderedRows) {
+      const baseRow = baselineById.get(row.id);
+      if (!baseRow) continue;
+      for (const key of HYDRATION_METRIC_KEYS) {
+        if (baseRow.ceilings[key] !== row.ceilings[key]) {
+          ceilingChanges.push(`- Federation hydration · ${row.name} · ${HYDRATION_METRICS[key]} from ${format(baseRow.ceilings[key], key)} to ${format(row.ceilings[key], key)}`);
+        }
+      }
+    }
+  }
+
+  const warnings = [];
+  if (!baseline) {
+    warnings.push("> No `main` Federation hydration baseline is available yet. Deltas will appear once `main` uploads one.");
+  } else if (baselineHydrationRun && !exactHydrationBase && (!baselineRun || baselineRun.id !== baselineHydrationRun.id || exactBase)) {
+    warnings.push("> Federation hydration deltas use a recent successful `main` measurement. The exact base has no usable hydration measurement.");
+  }
+  if (missingScenarios.length) {
+    warnings.push(`> This CI attempt has no Federation hydration measurement for ${missingScenarios.join(", ")}.`);
+  }
+  if (baseline) {
+    const missingBaselines = orderedRows.filter(({ id }) => !baselineById.has(id)).map(({ name }) => name);
+    if (missingBaselines.length) {
+      warnings.push(`> The selected main run has no Federation hydration measurement for ${missingBaselines.join(", ")}.`);
+    }
+  }
+
+  const overviewRows = orderedRows.map((row) => {
+    const base = baselineById.get(row.id)?.observed;
+    const within = HYDRATION_METRIC_KEYS.every((key) => row.observed[key] <= row.ceilings[key]);
+    const cell = (key) => {
+      const delta = base ? impact(row.observed[key], base[key], key) : "—";
+      const val = format(row.observed[key], key);
+      const cap = format(row.ceilings[key], key);
+      return `${val} / ${cap}${base ? ` · ${delta}` : ""}`;
+    };
+    const deferrals = `${row.deferrals.activities} act, ${row.deferrals.reasonings} rsn`;
+    return `| ${row.name} | ${row.backendDisplay} | ${cell("decodedBytes")} | ${cell("gzipBytes")} | ${cell("entriesSent")} | ${deferrals} | ${within ? "✅" : "❌"} |`;
+  });
+
+  const maxDecoded = orderedRows.length ? Math.max(...orderedRows.map(({ observed }) => observed.decodedBytes)) : 0;
+  const maxGzip = orderedRows.length ? Math.max(...orderedRows.map(({ observed }) => observed.gzipBytes)) : 0;
+  const status = breaches.length ? "❌" : missingScenarios.length ? "⚠️" : "✅";
+  const fixtureLabel = `raw ${format(current.fixture.rawDecodedBytes, "bytes")} (${format(current.fixture.rawGzipBytes, "bytes")} gz)`;
+  const statusDetail = breaches.length
+    ? `${breaches.length} ${breaches.length === 1 ? "breach" : "breaches"}`
+    : missingScenarios.length ? "within ceilings (partial coverage)" : "within ceilings";
+  const summaryText = `${orderedRows.length} ${orderedRows.length === 1 ? "scenario" : "scenarios"} · ${fixtureLabel} → peak ${format(maxDecoded, "bytes")} (${format(maxGzip, "bytes")} gz) · ${statusDetail}`;
+
+  const details = [
+    "<details>",
+    `<summary>Federation transcript hydration (${orderedRows.length} ${orderedRows.length === 1 ? "scenario" : "scenarios"} · ${status} ${statusDetail})</summary>`,
+    "",
+    "### Federation transcript hydration",
+    "",
+    `Fixture: ${current.fixture.turns} turns, ${current.fixture.entries} entries · raw ${format(current.fixture.rawDecodedBytes, "bytes")} decoded (${format(current.fixture.rawGzipBytes, "bytes")} gzip)`,
+    "",
+    "| Scenario | Backends | Decoded / ceiling | Gzip / ceiling | Entries / ceiling | Deferrals | Status |",
+    "| --- | --- | ---: | ---: | ---: | ---: | :---: |",
+    ...overviewRows,
+    "",
+    "#### Detailed hydration metrics vs main",
+    "",
+    ...renderTable(orderedRows, historicalRows, HYDRATION_METRICS, {
+      exactBytes: true, flagIncreases: true, subjectColumn: "Scenario", rowKey: "id",
+    }),
+    "",
+    "</details>",
+  ];
+
+  return {
+    summaryRow: `| Federation hydration | ${status} | ${summaryText} |`,
+    breaches,
+    increases,
+    ceilingChanges,
+    warnings,
+    details,
+  };
 }
 
 function titleTrafficRows(defaultResult, mcpResult) {
@@ -416,10 +825,26 @@ function addTitleReport(lines, current, currentMcp, baseline, baselineMcp) {
     }), "", "</details>", "");
 }
 
+function formatBaselines({ baselineRun, baselineMcpRun, baselineHydrationRun }, runUrl) {
+  const baselineLink = ({ id, sha }) => `[\`${sha.slice(0, 7)}\`](${runUrl(id)})`;
+  const runs = [
+    ["Default", baselineRun],
+    ["MCP", baselineMcpRun],
+    ["Hydration", baselineHydrationRun],
+  ].filter(([, run]) => Boolean(run));
+  if (!runs.length) return "Baseline unavailable";
+  const uniqueIds = new Set(runs.map(([, run]) => run.id));
+  if (uniqueIds.size === 1) return `Baseline ${baselineLink(runs[0][1])}`;
+  return runs.map(([label, run]) => `${label} baseline ${baselineLink(run)}`).join(" · ");
+}
+
 function renderComment({
-  current, currentMcp, currentWire, baseline, baselineMcp, source, baselineRun, baselineMcpRun, exactBase, exactMcpBase, runUrl,
+  current, currentMcp, currentWire, currentHydration,
+  baseline, baselineMcp, baselineHydration,
+  source, baselineRun, baselineMcpRun, baselineHydrationRun,
+  exactBase, exactMcpBase, exactHydrationBase, runUrl,
 }) {
-  const hasMeasurement = current || currentMcp || currentWire;
+  const hasMeasurement = Boolean(current || currentMcp || currentWire || currentHydration);
   const stamp = `<!-- model-request-run ${source.sha} ${source.number} ${source.attempt} ${hasMeasurement ? "result" : "missing"} -->`;
   const lines = [MARKER, stamp, "## Model request impact", ""];
   const sourceLink = `[\`${source.sha.slice(0, 7)}\`](${runUrl(source.id)})`;
@@ -428,63 +853,77 @@ function renderComment({
     return lines.join("\n");
   }
 
-  if (currentWire) {
-    lines.push(...renderWireTable(currentWire), "");
+  const defaultSection = buildDefaultSection(current, baseline, exactBase, runUrl, source);
+  const mcpSection = buildMcpSection(currentMcp, baselineMcp, { exactMcpBase, baselineRun, baselineMcpRun, exactBase });
+  const wireSection = currentWire ? buildWireSection(currentWire) : null;
+  const hydrationSection = currentHydration
+    ? buildHydrationSection(currentHydration, baselineHydration, { exactHydrationBase, baselineRun, baselineHydrationRun, exactBase })
+    : null;
+
+  const sections = [defaultSection, mcpSection, wireSection, hydrationSection].filter(Boolean);
+
+  lines.push("| Suite | Status | Summary |", "| --- | :---: | --- |");
+  for (const section of sections) {
+    lines.push(section.summaryRow);
   }
+  lines.push("");
+
+  const breaches = sections.flatMap((section) => section.breaches);
+  if (breaches.length) {
+    lines.push("**Budget breaches**", "", ...breaches, "");
+  }
+
+  const increases = sections.flatMap((section) => section.increases ?? []);
+  if (increases.length) {
+    lines.push("**Increases vs main**", "", ...increases, "");
+  }
+
+  const ceilingChanges = sections.flatMap((section) => section.ceilingChanges ?? []);
+  if (ceilingChanges.length) {
+    lines.push("**Ceiling changes**", "", ...ceilingChanges, "");
+  }
+
   const missingSplitComparisons = [
     ["default", current, baseline, DEFAULT_TITLE_SPLIT_VERSION],
     ["MCP", currentMcp, baselineMcp, MCP_TITLE_SPLIT_VERSION],
   ].filter(([, artifact, base, version]) => artifact && differentTitleAccounting(artifact, base, version))
     .map(([name]) => name);
-  if (missingSplitComparisons.length) {
-    lines.push(`> Total-byte, call, and title comparisons are unavailable for ${missingSplitComparisons.join(" and ")} measurements. Historical totals combine both.`, "");
+  const warnings = [
+    ...(missingSplitComparisons.length
+      ? [`> Total-byte, call, and title comparisons are unavailable for ${missingSplitComparisons.join(" and ")} measurements. Historical totals combine both.`]
+      : []),
+    ...sections.flatMap((section) => section.warnings),
+  ];
+  if (warnings.length) {
+    lines.push(...warnings, "");
   }
-  if (current) {
-    addDefaultReport(lines, current, baseline, exactBase);
-  } else {
-    lines.push(`⚠️ [CI](${runUrl(source.id)}) did not produce a usable default model request measurement.`, "");
+
+  for (const section of sections) {
+    if (section.details.length) lines.push(...section.details, "");
   }
-  if (baselineMcpRun && !exactMcpBase && (!baselineRun || baselineRun.id !== baselineMcpRun.id || exactBase)) {
-    lines.push("> MCP deltas use a recent successful `main` measurement. The tested base has no usable MCP measurement or is unavailable.", "");
-  }
-  addMcpReport(lines, currentMcp, baselineMcp);
   addTitleReport(lines, current, currentMcp, baseline, baselineMcp);
+
   const legacy = (current && current.version < DEFAULT_TITLE_SPLIT_VERSION) || (currentMcp && currentMcp.version < MCP_TITLE_SPLIT_VERSION);
-  lines.push("Real agent processes sent these HTTP request bodies to local fake model endpoints. "
-    + (legacy ? "Legacy totals include PwrAgent and native title generation. " : "")
-    + "Conversation totals include continuations. First turn and follow-up breakdowns measure JSON fields in the primary conversation request. Bold deltas mark increases in the MCP tables.", "");
-  if (currentMcp) lines.push(`The \`${MCP_ARTIFACT}-attempt-${source.attempt}\` artifact is in the [CI run](${runUrl(source.id)}).`, "");
-  const baselineLink = ({ id, sha }) => `[\`${sha.slice(0, 7)}\`](${runUrl(id)})`;
-  const baselines = baselineRun && baselineMcpRun && baselineRun.id !== baselineMcpRun.id
-    ? `Default baseline ${baselineLink(baselineRun)} · MCP baseline ${baselineLink(baselineMcpRun)}`
-    : `Baseline ${baselineRun || baselineMcpRun ? baselineLink(baselineRun ?? baselineMcpRun) : "unavailable"}`;
+  const artifactNotes = [
+    ...(currentMcp ? [`\`${MCP_ARTIFACT}-attempt-${source.attempt}\``] : []),
+    ...(currentHydration ? [`\`${HYDRATION_ARTIFACT}-attempt-${source.attempt}\``] : []),
+  ];
+  lines.push(
+    "<details>",
+    "<summary>Methodology</summary>",
+    "",
+    "Real agent processes sent these HTTP request bodies to local fake model endpoints. "
+      + (legacy ? "Legacy totals include PwrAgent and native title generation. " : "")
+      + "Conversation totals include continuations. First turn and follow-up breakdowns measure JSON fields in the primary conversation request. Bold deltas mark increases in the MCP and hydration tables.",
+    ...(artifactNotes.length ? ["", `Artifacts in the [CI run](${runUrl(source.id)}): ${artifactNotes.join(", ")}.`] : []),
+    "",
+    "</details>",
+    "",
+  );
+
+  const baselines = formatBaselines({ baselineRun, baselineMcpRun, baselineHydrationRun }, runUrl);
   lines.push(`${baselines} · PR ${sourceLink} · CI attempt ${source.attempt} · ${source.conclusion}`);
   return lines.join("\n");
-}
-
-function renderWireTable(rows) {
-  const formatBytes = (value) => value.toLocaleString("en-US");
-  const byProvider = new Map(rows.map((row) => [row.provider, row.requests]));
-  const table = ["### Five-turn model requests", "",
-    "| Route | First request | First native tools | First PwrAgent tools | A search result | Follow-up | B search result | Reuse result | Peak tool bytes | Tool ceiling | Budgets |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
-  ];
-  const missing = [];
-  for (const [provider, label] of Object.entries(WIRE_PROVIDERS)) {
-    const requests = byProvider.get(provider);
-    if (!requests) {
-      missing.push(label);
-      continue;
-    }
-    const first = requests[0];
-    const cells = [first.bytes, first.nativeBytes, first.pwragentBytes, requests[2].bytes, requests[4].bytes,
-      requests[6].bytes, requests[9].bytes, Math.max(...requests.map(({ toolBytes }) => toolBytes)), first.toolCeiling];
-    const withinBudget = requests.every((row) => row.bytes <= row.requestCeiling && row.toolBytes <= row.toolCeiling);
-    table.push(`| ${label} | ${cells.map(formatBytes).join(" | ")} | ${withinBudget ? "✅" : "❌"} |`);
-  }
-  table.push("", "Sizes are serialized bytes. Search and reuse columns show the model request after the tool result. Peak tool bytes include schema-bearing discovery results. Each request has its own body ceiling in the CI benchmark summary.");
-  if (missing.length) table.push("", `No five-turn measurement for ${missing.join(", ")} in this attempt.`);
-  return table;
 }
 
 function matchesPull(pull, source, repositoryId) {
@@ -537,8 +976,8 @@ async function downloadMeasurement(github, repo, run, core, kind = "default") {
   }
 }
 
-async function findBaseline(github, repo, source, current, currentMcp, core) {
-  const baseSha = current?.baseSha ?? currentMcp?.baseSha;
+async function findBaseline(github, repo, source, current, currentMcp, currentHydration, core) {
+  const baseSha = current?.baseSha ?? currentMcp?.baseSha ?? currentHydration?.baseSha;
   const runs = async (filters) => {
     const { data } = await github.rest.actions.listWorkflowRuns({
       ...repo, workflow_id: source.workflow_id, branch: "main", event: "push",
@@ -553,9 +992,10 @@ async function findBaseline(github, repo, source, current, currentMcp, core) {
   const candidates = new Map([...exactRuns, ...recentRuns].map((run) => [run.id, run]));
   const comparison = {};
   for (const run of candidates.values()) {
-    const [baseline, baselineMcp] = await Promise.all([
+    const [baseline, baselineMcp, baselineHydration] = await Promise.all([
       current && !comparison.baseline ? downloadMeasurement(github, repo, run, core) : undefined,
       currentMcp && !comparison.baselineMcp ? downloadMeasurement(github, repo, run, core, "mcp") : undefined,
+      currentHydration && !comparison.baselineHydration ? downloadMeasurement(github, repo, run, core, "hydration") : undefined,
     ]);
     const selected = { id: run.id, sha: run.head_sha };
     const exact = run.head_sha === baseSha;
@@ -565,7 +1005,14 @@ async function findBaseline(github, repo, source, current, currentMcp, core) {
     if (baselineMcp && baselineMcp.baseSha == null) {
       Object.assign(comparison, { baselineMcp, baselineMcpRun: selected, exactMcpBase: exact });
     }
-    if ((!current || comparison.baseline) && (!currentMcp || comparison.baselineMcp)) break;
+    if (baselineHydration?.baseSha === null) {
+      Object.assign(comparison, { baselineHydration, baselineHydrationRun: selected, exactHydrationBase: exact });
+    }
+    if ((!current || comparison.baseline)
+      && (!currentMcp || comparison.baselineMcp)
+      && (!currentHydration || comparison.baselineHydration)) {
+      break;
+    }
   }
   return comparison;
 }
@@ -575,21 +1022,28 @@ async function publish({ github, context, core }) {
   const matchedPull = await findPull(github, context, run);
   if (!matchedPull) return core.info("No unique current pull request matches this CI run.");
   const pullNumber = matchedPull.number;
-  const [measurement, mcpMeasurement, currentWire] = await Promise.all([
+  const [measurement, mcpMeasurement, currentWire, hydrationMeasurement] = await Promise.all([
     downloadMeasurement(github, context.repo, run, core),
     downloadMeasurement(github, context.repo, run, core, "mcp"),
     downloadMeasurement(github, context.repo, run, core, "wire"),
+    downloadMeasurement(github, context.repo, run, core, "hydration"),
   ]);
   const current = measurement?.baseSha ? measurement : undefined;
   const currentMcp = mcpMeasurement?.baseSha === null ? undefined : mcpMeasurement;
+  const currentHydration = hydrationMeasurement?.baseSha ? hydrationMeasurement : undefined;
   const testedBases = (currentWire ?? []).flatMap(({ testedBase }) => testedBase ? [testedBase] : []);
-  const testedShas = [current?.baseSha, currentMcp?.baseSha, ...testedBases.map(({ sha }) => sha)].filter(Boolean);
+  const testedShas = [
+    current?.baseSha,
+    currentMcp?.baseSha,
+    currentHydration?.baseSha,
+    ...testedBases.map(({ sha }) => sha),
+  ].filter(Boolean);
   const matchesTestedBase = (pull) => run.pull_requests?.length === 1 || (
     testedShas.length > 0 && new Set(testedShas).size === 1
     && (testedBases.length > 0 ? testedBases.every(({ ref }) => ref === pull.base.ref) : testedShas[0] === pull.base.sha)
   );
   if (!matchesTestedBase(matchedPull)) return core.info("An unassociated run must identify the base tested for this pull request.");
-  const hasMeasurement = current || currentMcp || currentWire;
+  const hasMeasurement = Boolean(current || currentMcp || currentWire || currentHydration);
   if (!hasMeasurement && run.conclusion === "success") {
     return core.info("This successful CI attempt has no usable model request measurement.");
   }
@@ -605,8 +1059,10 @@ async function publish({ github, context, core }) {
     return core.info("The comment already has a newer or more complete measurement for this head.");
   }
 
-  const comparison = current || currentMcp ? await findBaseline(github, context.repo, run, current, currentMcp, core) : {};
-  const body = renderComment({ current, currentMcp, currentWire, source, runUrl, ...comparison });
+  const comparison = current || currentMcp || currentHydration
+    ? await findBaseline(github, context.repo, run, current, currentMcp, currentHydration, core)
+    : {};
+  const body = renderComment({ current, currentMcp, currentWire, currentHydration, source, runUrl, ...comparison });
   const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
   if (!matchesPull(pull, run, context.payload.repository.id) || pull.base.ref !== matchedPull.base.ref || !matchesTestedBase(pull)) {
     return core.info("The pull request no longer matches this CI run.");
@@ -618,4 +1074,15 @@ async function publish({ github, context, core }) {
   }
 }
 
-module.exports = { findAttemptArtifact, publish, readArtifact, renderComment, testedMergeBase, validateMcpResult, validateResult, validateWireResult };
+module.exports = {
+  findAttemptArtifact,
+  publish,
+  readArtifact,
+  renderComment,
+  sanitizeHydrationLabel,
+  testedMergeBase,
+  validateHydrationResult,
+  validateMcpResult,
+  validateResult,
+  validateWireResult,
+};
