@@ -126,7 +126,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "saved-prompts", label: "Saved Prompts" },
   { id: "updates", label: "Updates" },
   { id: "applications", label: "Applications" },
-  { id: "plugins", label: "Plugins" },
+  { id: "plugins", label: "Plugins & MCPs" },
   { id: "agent-presets", label: "Agent Presets" },
   { id: "profiles", label: "Profiles" },
   { id: "models", label: "AI Providers" },
@@ -219,11 +219,11 @@ const SETTINGS_NAV_GROUPS = new Set<SettingsSection>([
  * that sometimes goes nowhere reads as broken.
  */
 const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string }> = [
+  { sub: "pairing", label: "Pairing" },
   { sub: "configuration", label: "Configuration" },
   { sub: "tailscale", label: "Tailscale" },
   { sub: "capabilities", label: "Capabilities" },
   { sub: "encryption", label: "Encryption" },
-  { sub: "invites", label: "Invites" },
   { sub: "connection", label: "Connection" },
   { sub: "instances", label: "Instances" },
   { sub: "activity", label: "Activity" },
@@ -1054,6 +1054,7 @@ export function SettingsScreen(props: {
           acpAgents={acpCatalog.entries}
           cachedBackends={props.cachedBackends}
           onClose={() => setGuidedSetup(undefined)}
+          onFocusFederationSection={(sub) => openRoute("federation", sub)}
         />
       ) : null}
     </section>
@@ -1553,7 +1554,7 @@ function SettingsSectionBody(props: {
       <FederationSettings
         desktopApi={props.desktopApi}
         focusSectionId={props.sub}
-        onOpenInvites={() => props.onOpenRoute("federation", "invites")}
+        onOpenInvites={() => props.onOpenRoute("federation", "pairing")}
         saving={props.settings.saving}
         snapshot={props.snapshot}
         onClearSecret={props.settings.clearSecret}

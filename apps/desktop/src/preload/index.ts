@@ -904,10 +904,26 @@ import type {
   SaveComposerDraftResponse,
 } from "@pwragent/shared/contracts/composer-drafts";
 import type {
+  CancelFederationPairingRequest,
+  CancelFederationPairingResponse,
+  CheckFederationRoutesRequest,
+  CheckFederationRoutesResponse,
+  ClaimFederationPairingRequest,
+  ClaimFederationPairingResponse,
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  FederationPairClaimProgressEvent,
+  FederationPairingEvent,
+  ListFederationPairCandidatesRequest,
+  ListFederationPairCandidatesResponse,
   OpenFederationTailscaleLinkRequest,
   OpenFederationTailscaleLinkResponse,
+  ReadFederationPairingRequest,
+  ReadFederationPairingResponse,
+  StartFederationPairingRequest,
+  StartFederationPairingResponse,
+  UpdateFederationPairingRequest,
+  UpdateFederationPairingResponse,
   GenerateFederationInviteRequest,
   GenerateFederationInviteResponse,
   ImportFederationInviteRequest,
@@ -1327,6 +1343,15 @@ import {
   FEDERATION_TAILSCALE_CONFIGURE_CHANNEL,
   FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL,
   FEDERATION_TAILSCALE_STATUS_CHANNEL,
+  FEDERATION_PAIRING_START_CHANNEL,
+  FEDERATION_PAIRING_UPDATE_CHANNEL,
+  FEDERATION_PAIRING_CANCEL_CHANNEL,
+  FEDERATION_PAIRING_READ_CHANNEL,
+  FEDERATION_PAIRING_EVENT_CHANNEL,
+  FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_CHECK_ROUTES_CHANNEL,
   FEDERATION_CLOUDFLARE_SETUP_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   COMPOSER_DRAFT_CLEAR_CHANNEL,
@@ -2366,6 +2391,58 @@ const desktopApi = Object.freeze({
     request: OpenFederationTailscaleLinkRequest,
   ): Promise<OpenFederationTailscaleLinkResponse> =>
     await ipcRenderer.invoke(FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL, request),
+  startFederationPairing: async (
+    request?: StartFederationPairingRequest,
+  ): Promise<StartFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_START_CHANNEL, request),
+  updateFederationPairing: async (
+    request: UpdateFederationPairingRequest,
+  ): Promise<UpdateFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_UPDATE_CHANNEL, request),
+  cancelFederationPairing: async (
+    request?: CancelFederationPairingRequest,
+  ): Promise<CancelFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_CANCEL_CHANNEL, request),
+  readFederationPairing: async (
+    request?: ReadFederationPairingRequest,
+  ): Promise<ReadFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_READ_CHANNEL, request),
+  listFederationPairCandidates: async (
+    request?: ListFederationPairCandidatesRequest,
+  ): Promise<ListFederationPairCandidatesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL, request),
+  claimFederationPairing: async (
+    request: ClaimFederationPairingRequest,
+  ): Promise<ClaimFederationPairingResponse> =>
+    await ipcRenderer.invoke(FEDERATION_PAIRING_CLAIM_CHANNEL, request),
+  checkFederationRoutes: async (
+    request?: CheckFederationRoutesRequest,
+  ): Promise<CheckFederationRoutesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_CHECK_ROUTES_CHANNEL, request),
+  onFederationPairingEvent: (
+    callback: (event: FederationPairingEvent) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairingEvent,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_EVENT_CHANNEL, listener);
+    };
+  },
+  onFederationPairClaimProgress: (
+    callback: (event: FederationPairClaimProgressEvent) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairClaimProgressEvent,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
+    };
+  },
   setCelestialIcon: async (
     request: SetCelestialIconRequest,
   ): Promise<SetCelestialIconResponse> =>

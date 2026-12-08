@@ -76,7 +76,7 @@ export type SandboxerPrCleanupOptions = {
     threadId: string;
     signal: AbortSignal;
   }) => Promise<SandboxerCleanupTransport>;
-  /** The operator's switch for that connection in Settings → Plugins → MCPs. */
+  /** The operator's switch for that connection in Settings → Plugins & MCPs. */
   isEnabled: (connectionId: string) => boolean;
   onReport?: (report: SandboxCleanupReport) => void;
   now?: () => number;
@@ -181,7 +181,7 @@ export class SandboxerPrCleanupService {
       if (!this.options.isEnabled(connectionId)) {
         changed = true;
         report.entries.push(...records.map((record) => entry(record, "skipped",
-          "Automatic cleanup is off in Settings → Plugins → MCPs; left in place.")));
+          "Automatic cleanup is off in Settings → Plugins & MCPs; left in place.")));
         continue;
       }
       if (

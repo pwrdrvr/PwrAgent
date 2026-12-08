@@ -397,6 +397,7 @@ test("rejects a local file on a remote Star Map chat card", async () => {
       .getByRole("navigation", { name: "Settings sections" })
       .getByRole("button", { name: "Federation", exact: true })
       .click();
+    await app.window.getByText("Full invites", { exact: true }).click();
     await app.window.getByLabel("Import invite").fill(gateway.invite);
     await app.window.getByRole("button", { name: "Import invite" }).click();
     await gateway.waitForConnection(30_000);

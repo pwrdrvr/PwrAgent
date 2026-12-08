@@ -1455,7 +1455,7 @@ export class ThreadMcpConnections {
             serverUrl: connection.serverUrl,
             setupState: setup.state,
             nextStep:
-              `Registered, but not yet usable. A person has to authorize ${connection.displayName} in Settings → Plugins; PwrAgent cannot complete the OAuth consent on its own. After that it can be selected per thread under MCP access.`,
+              `Registered, but not yet usable. A person has to authorize ${connection.displayName} in Settings → Plugins & MCPs; PwrAgent cannot complete the OAuth consent on its own. After that it can be selected per thread under MCP access.`,
           },
         };
       }

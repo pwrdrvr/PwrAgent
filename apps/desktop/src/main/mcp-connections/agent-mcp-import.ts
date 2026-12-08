@@ -846,7 +846,7 @@ function buildCopyCreateRequestForEntry(
   if (match.draft.kind === "remote") {
     if (isGithubMcpServerUrl(match.draft.serverUrl)) {
       throw new Error(
-        "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins instead.",
+        "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins & MCPs instead.",
       );
     }
     if (!isSupportedPwrAgentRemoteUrl(match.draft.serverUrl, platform)) {

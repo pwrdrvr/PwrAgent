@@ -273,6 +273,28 @@ export function isListenerReachableByTailscaleServe(
   return host === "127.0.0.1" || host === "0.0.0.0";
 }
 
+export type TailscaleOnlinePeer = {
+  hostName: string;
+  dnsName?: string;
+  ipv4?: string;
+  os?: string;
+};
+
+export type TailscaleOnlinePeersResult =
+  | {
+      ok: true;
+      tailnetName?: string;
+      magicDnsSuffix?: string;
+      peers: TailscaleOnlinePeer[];
+      offlineCount: number;
+    }
+  | {
+      ok: false;
+      deviceState: FederationTailscaleDeviceState;
+      diagnosticCode?: FederationTailscaleDiagnosticCode;
+      appVariant?: FederationTailscaleAppVariant;
+    };
+
 export class FederationTailscaleService {
   private readonly env: NodeJS.ProcessEnv;
   private readonly rawPlatform: NodeJS.Platform;
@@ -286,6 +308,7 @@ export class FederationTailscaleService {
   private readonly clearPublicUrlIfMatching?: FederationTailscaleServiceOptions["clearPublicUrlIfMatching"];
   private readonly now: () => Date;
   private readonly inFlightStatusReads = new Map<string, Promise<FederationTailscaleStatus>>();
+  private inFlightPeersRead?: Promise<TailscaleOnlinePeersResult>;
 
   constructor(options: FederationTailscaleServiceOptions = {}) {
     this.env = options.env ?? process.env;
@@ -714,6 +737,135 @@ export class FederationTailscaleService {
     return {
       status,
       gatewayUrl: status.gatewayUrl,
+    };
+  }
+
+  /**
+   * Reads online tailnet peers on demand (joining pairing flow only).
+   * Never shares the `--peers=false` status read path, never persists or logs
+   * peer records, and exposes only HostName, DNSName, CGNAT IPv4, and OS.
+   */
+  async listOnlinePeers(): Promise<TailscaleOnlinePeersResult> {
+    if (this.inFlightPeersRead) {
+      return await this.inFlightPeersRead;
+    }
+    const pending = this.listOnlinePeersUncached().finally(() => {
+      if (this.inFlightPeersRead === pending) {
+        this.inFlightPeersRead = undefined;
+      }
+    });
+    this.inFlightPeersRead = pending;
+    return await pending;
+  }
+
+  private async listOnlinePeersUncached(): Promise<TailscaleOnlinePeersResult> {
+    const interfaceAddresses = this.collectInterfaceAddresses();
+    const interfaceFallback = collectTailscaleInterfaceAddresses(interfaceAddresses);
+    const hasInterfaceAddress = Boolean(interfaceFallback.ipv4 || interfaceFallback.ipv6);
+    const [discovered, appVariant] = await Promise.all([
+      this.discoverCommand(),
+      this.detectAppVariant(),
+    ]);
+    if (!discovered) {
+      return {
+        ok: false,
+        deviceState: hasInterfaceAddress ? "cli-blocked" : "not-installed",
+        diagnosticCode: "cli-not-found",
+        ...(appVariant ? { appVariant } : {}),
+      };
+    }
+
+    let statusJson: Record<string, unknown>;
+    try {
+      const result = await this.runCommand(discovered.command, ["status", "--json"]);
+      const parsed = tryParseJsonObject(result.stdout);
+      if (!parsed) {
+        const code = classifyTailscaleOutput({
+          output: `${result.stdout}\n${result.stderr}`,
+          platform: this.platform,
+          command: "status",
+          exitCodeZeroUnparseable: true,
+        });
+        return {
+          ok: false,
+          deviceState: deviceStateForDiagnostic(code, hasInterfaceAddress),
+          diagnosticCode: code,
+          ...(appVariant ? { appVariant } : {}),
+        };
+      }
+      statusJson = parsed;
+    } catch (error) {
+      const failure = extractExecFailure(error);
+      const code = classifyTailscaleOutput({
+        output: `${failure.stdout}\n${failure.stderr}\n${failure.message}`,
+        platform: this.platform,
+        command: "status",
+        timedOut: failure.timedOut,
+      });
+      return {
+        ok: false,
+        deviceState: deviceStateForDiagnostic(code, hasInterfaceAddress),
+        diagnosticCode: code,
+        ...(appVariant ? { appVariant } : {}),
+      };
+    }
+
+    const self = readObject(statusJson.Self);
+    const currentTailnet = readObject(statusJson.CurrentTailnet);
+    const backendState = readString(statusJson.BackendState);
+    const deviceState = mapBackendState(backendState, self?.Online === true);
+    if (deviceState !== "running") {
+      return {
+        ok: false,
+        deviceState,
+        ...(appVariant ? { appVariant } : {}),
+      };
+    }
+
+    const selfDns = readString(self?.DNSName)?.replace(/\.$/, "");
+    const tailnetName =
+      readString(currentTailnet?.Name)
+      ?? readString(currentTailnet?.MagicDNSSuffix)
+      ?? readString(statusJson.MagicDNSSuffix);
+    const magicDnsSuffix =
+      readMagicDnsSuffix(currentTailnet?.MagicDNSSuffix)
+      ?? readMagicDnsSuffix(statusJson.MagicDNSSuffix)
+      ?? deriveMagicDnsSuffixFromDnsName(selfDns);
+
+    const peerMap = readObject(statusJson.Peer);
+    const peers: TailscaleOnlinePeer[] = [];
+    let offlineCount = 0;
+    if (peerMap) {
+      for (const rawPeer of Object.values(peerMap)) {
+        const peer = readObject(rawPeer);
+        if (!peer) continue;
+        if (peer.Online !== true) {
+          offlineCount += 1;
+          continue;
+        }
+        const dnsName = readString(peer.DNSName)?.replace(/\.$/, "");
+        const hostName =
+          readString(peer.HostName)
+          ?? (dnsName ? dnsName.split(".")[0] : undefined);
+        const ips = readStringArray(peer.TailscaleIPs);
+        const ipv4 = ips.find((entry) => isCarrierGradeNat(entry));
+        if (!hostName && !dnsName && !ipv4) continue;
+        const os = readString(peer.OS);
+        peers.push({
+          hostName: hostName ?? dnsName ?? ipv4!,
+          ...(dnsName ? { dnsName } : {}),
+          ...(ipv4 ? { ipv4 } : {}),
+          ...(os ? { os } : {}),
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      ...(tailnetName ? { tailnetName } : {}),
+      ...(magicDnsSuffix ? { magicDnsSuffix } : {}),
+      peers,
+      offlineCount,
     };
   }
 
