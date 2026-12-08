@@ -11307,6 +11307,15 @@ button.stack-display__thread,
   overflow-y: auto;
 }
 
+.sidebar-thread-card__scroll:focus {
+  outline: none;
+}
+
+.sidebar-thread-card__scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .thread-info-card__eyebrow {
   display: flex;
   align-items: center;

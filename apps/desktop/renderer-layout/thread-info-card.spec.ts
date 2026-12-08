@@ -131,6 +131,7 @@ for (const viewportHeight of [460, 520]) {
         cardLeft: cardRect.left,
         scrollHeight: scroll?.scrollHeight ?? 0,
         scrollClientHeight: scroll?.clientHeight ?? 0,
+        scrollTabIndex: scroll?.getAttribute("tabindex"),
       };
     });
 
@@ -141,6 +142,9 @@ for (const viewportHeight of [460, 520]) {
     expect(before.bridgeWidth).toBeGreaterThan(0);
     expect(before.bridgeHeight).toBeGreaterThan(0);
     expect(before.bridgeLeft).toBeLessThan(before.cardLeft);
+    expect(before.scrollTabIndex).toBe(
+      before.scrollHeight > before.scrollClientHeight + 1 ? "0" : null,
+    );
 
     await card.locator(".sidebar-thread-card__settle-caret").click();
     await expect(card.getByTestId("thread-card-snooze-choices")).toBeVisible();
@@ -150,6 +154,21 @@ for (const viewportHeight of [460, 520]) {
     expect(expanded.cardBottom).toBeLessThanOrEqual(expanded.viewportHeight - 12 + 0.5);
     expect(expanded.cardOverflowY).toBe("visible");
     expect(expanded.scrollHeight).toBeGreaterThan(expanded.scrollClientHeight);
+    expect(expanded.scrollTabIndex).toBe("0");
+
+    const axeResults = await new AxeBuilder({ page })
+      .include(".sidebar-thread-card")
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
+      .analyze();
+    expect(
+      axeResults.violations.map((violation) => violation.id),
+      `axe violations while overflowing at ${viewportHeight}px`,
+    ).toEqual([]);
+    expect(
+      axeResults.incomplete.filter((item) => item.id === "scrollable-region-focusable"),
+      `axe incomplete scrollable-region-focusable while overflowing at ${viewportHeight}px`,
+    ).toEqual([]);
 
     // Scrolling the card's inner body keeps the card open and brings the bottom
     // action row cleanly inside the clamped card box.
