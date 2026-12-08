@@ -545,7 +545,7 @@ export function FactoryWorkflowSection(props: {
                       <>
                         <button
                           type="button"
-                          className="factory-icon-btn"
+                          className="factory-icon-btn factory-icon-btn--compact"
                           aria-label={`Move ${step.label} up`}
                           disabled={index <= 1}
                           onClick={() => moveStep(index, -1)}
@@ -554,7 +554,7 @@ export function FactoryWorkflowSection(props: {
                         </button>
                         <button
                           type="button"
-                          className="factory-icon-btn"
+                          className="factory-icon-btn factory-icon-btn--compact"
                           aria-label={`Move ${step.label} down`}
                           disabled={index >= resolved.steps.length - 1}
                           onClick={() => moveStep(index, 1)}
@@ -573,7 +573,7 @@ export function FactoryWorkflowSection(props: {
                     {step.kind === "prompt" ? (
                       <button
                         type="button"
-                        className="factory-icon-btn"
+                        className="factory-icon-btn factory-icon-btn--compact"
                         aria-label={`Remove ${step.label}`}
                         onClick={() => removePromptStep(index)}
                       >
