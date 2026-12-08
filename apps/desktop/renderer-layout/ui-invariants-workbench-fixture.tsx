@@ -2,6 +2,7 @@ import { useRef, useState, type CSSProperties } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type {
   NavigationDirectorySummary,
   NavigationLaunchpadDraft,
@@ -12,9 +13,12 @@ import type { DesktopAppearanceDensity } from "@pwragent/shared/contracts/settin
 import "../src/renderer/src/styles/fonts.css";
 import "../src/renderer/src/styles/app.css";
 import { Composer } from "../src/renderer/src/features/composer/Composer";
+import { ComposerDictationFeedback } from "../src/renderer/src/features/composer/ComposerDictationFeedback";
 import { ThreadRowDensityContext } from "../src/renderer/src/features/navigation/thread-row-density";
+import { McpAccessPanel } from "../src/renderer/src/features/thread-detail/McpAccessPanel";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
 import { useTranscriptWindow } from "../src/renderer/src/features/thread-detail/useTranscriptWindow";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { threadSummaryIdentityKey } from "../src/renderer/src/lib/federated-thread-events";
 import { recordTranscriptAppend } from "../src/renderer/src/lib/transcript-append";
 import { FixtureSidebar } from "../src/renderer/src/test/navigation-presentation-fixture";
@@ -41,6 +45,9 @@ export type WorkbenchConfig = {
   sidebarHidden?: boolean;
   lens: "directories" | "inbox" | "attention";
   composerMode: "thread" | "launchpad";
+  composerReviewOpen?: boolean;
+  composerMcpPanelOpen?: boolean;
+  composerDictationPreview?: boolean;
 };
 
 export type FaultInjectionKind =
@@ -83,7 +90,138 @@ const CODEX_BACKEND: BackendSummary = {
     { mode: "default", label: "Default Access", available: true, isDefault: true },
     { mode: "full-access", label: "Full Access", available: true },
   ],
+  launchpadOptions: {
+    models: [
+      {
+        id: "gpt-5.4",
+        label: "GPT-5.4",
+        current: true,
+        reasoningEfforts: ["low", "medium", "high"],
+        defaultReasoningEffort: "medium",
+        supportsReasoning: true,
+        supportsFast: true,
+      },
+      {
+        id: "gpt-5.4-mini",
+        label: "GPT-5.4 Mini",
+        reasoningEfforts: ["low", "medium"],
+        defaultReasoningEffort: "low",
+        supportsReasoning: true,
+      },
+    ],
+    reasoningEfforts: ["low", "medium", "high"],
+    supportsFastMode: true,
+  },
 };
+
+const CLAUDE_BACKEND: BackendSummary = {
+  kind: "claude",
+  label: "Claude",
+  available: true,
+  methods: [],
+  capabilities: {
+    listThreads: true,
+    createThread: true,
+    resumeThread: true,
+    renameThread: false,
+    readThread: true,
+    startTurn: true,
+    interruptTurn: true,
+    steerTurn: false,
+    transcriptPagination: true,
+    toolUse: false,
+    approvalRequests: true,
+    multiDirectoryThreads: true,
+  },
+  executionModes: [
+    { mode: "default", label: "Default Access", available: true, isDefault: true },
+    { mode: "full-access", label: "Full Access", available: true },
+  ],
+  launchpadOptions: {
+    models: [
+      {
+        id: "claude-sonnet-4-6",
+        label: "Claude Sonnet 4.6",
+        current: true,
+        reasoningEfforts: ["medium", "high"],
+        defaultReasoningEffort: "medium",
+        supportsReasoning: true,
+      },
+    ],
+    reasoningEfforts: ["medium", "high"],
+  },
+};
+
+const WORKBENCH_MCP_CONNECTIONS: McpConnectionStatus[] = [
+  {
+    id: "linear-workspace",
+    displayName: "Linear Issue Tracker (Engineering Workspace)",
+    serverUrl: "https://mcp.linear.app/sse",
+    authMode: "oauth",
+    kind: "remote",
+    enabled: true,
+    configured: true,
+    state: "ready",
+    createdAt: NOW - 86_400_000,
+    updatedAt: NOW - 60_000,
+  },
+  {
+    id: "github-enterprise",
+    displayName: "GitHub Enterprise Pull Requests & Actions",
+    serverUrl: "https://mcp.github.example.com/v1/streamable-http",
+    authMode: "oauth",
+    kind: "remote",
+    enabled: true,
+    configured: true,
+    state: "reauthorization_required",
+    detail: "OAuth token expired — sign in again to inspect pull requests.",
+    createdAt: NOW - 86_400_000,
+    updatedAt: NOW - 60_000,
+  },
+  {
+    id: "datadog-observability",
+    displayName: "Datadog Logs & APM",
+    serverUrl: "https://mcp.datadoghq.example.com",
+    authMode: "api_key",
+    kind: "remote",
+    enabled: false,
+    configured: true,
+    state: "disconnected",
+    createdAt: NOW - 86_400_000,
+    updatedAt: NOW - 60_000,
+  },
+];
+
+const WORKBENCH_DESKTOP_API = {
+  listMcpConnections: async () => ({ connections: WORKBENCH_MCP_CONNECTIONS }),
+  getNavigationQueryPage: async () => ({
+    directories: [
+      {
+        key: `directory:${PROJECT_PATH}`,
+        kind: "directory",
+        label: "PwrAgent",
+        path: PROJECT_PATH,
+        needsAttentionCount: 1,
+        latestUpdatedAt: NOW,
+        directoryThreadsCollapsed: false,
+        settledCollapsed: true,
+        totalThreadCount: 16,
+      },
+      {
+        key: `directory:${OTHER_PROJECT_PATH}`,
+        kind: "directory",
+        label: "Docs site",
+        path: OTHER_PROJECT_PATH,
+        needsAttentionCount: 0,
+        latestUpdatedAt: NOW - 120_000,
+        directoryThreadsCollapsed: false,
+        settledCollapsed: true,
+        totalThreadCount: 0,
+      },
+    ],
+    rows: [],
+  }),
+} as unknown as DesktopApi;
 
 function buildSidebarFixtures(): {
   directories: NavigationDirectorySummary[];
@@ -263,16 +401,40 @@ function WorkbenchApp({
     backend: "codex",
     executionMode: "default",
     workMode: "local",
+    model: "gpt-5.4",
+    reasoningEffort: "medium",
     prompt: "Check layout stability across viewport widths.",
     createdAt: NOW,
     updatedAt: NOW,
-    codexEnvironmentOptions: [{
-      id: "default-env",
-      name: "Default environment",
-      sourcePath: `${PROJECT_PATH}/.codex/environments/environment.toml`,
-      actions: [],
-    }],
+    codexEnvironmentId: "default-env",
+    codexEnvironmentActionId: "dev",
+    codexEnvironmentOptions: [
+      {
+        id: "default-env",
+        name: "Default environment",
+        sourcePath: `${PROJECT_PATH}/.codex/environments/environment.toml`,
+        actions: [
+          { id: "dev", name: "Start dev server", command: "pnpm dev" },
+          { id: "test", name: "Run tests", command: "pnpm test" },
+        ],
+      },
+      {
+        id: "ci-shell",
+        name: "CI shell",
+        sourcePath: `${PROJECT_PATH}/.codex/environments/ci.toml`,
+        actions: [
+          { id: "lint", name: "Run lint", command: "pnpm lint:oxlint" },
+        ],
+      },
+    ],
   });
+  const [mcpSelection, setMcpSelection] = useState({
+    connectionIds: ["linear-workspace"],
+    providerServersEnabled: true,
+  });
+  const [mcpPanelOpen, setMcpPanelOpen] = useState(Boolean(config.composerMcpPanelOpen));
+  const [reviewRequestId] = useState(() => (config.composerReviewOpen ? 1 : undefined));
+  const [reviewHandled, setReviewHandled] = useState(false);
   const win = useTranscriptWindow({
     entries,
     onLoadOlder: async () => undefined,
@@ -292,7 +454,7 @@ function WorkbenchApp({
       <div data-surface="sidebar" style={{ display: "contents" }}>
         <ThreadRowDensityContext.Provider value={config.density}>
           <FixtureSidebar
-            backends={[CODEX_BACKEND]}
+            backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
             browseMode={config.lens}
             directories={directories}
             threads={threads}
@@ -326,30 +488,66 @@ function WorkbenchApp({
                   prependAnchorId={win.contiguousStartEntry?.id ?? "user-0"}
                 />
               </div>
+              {mcpPanelOpen ? (
+                <McpAccessPanel
+                  backend="codex"
+                  desktopApi={WORKBENCH_DESKTOP_API}
+                  selection={mcpSelection}
+                  onDismiss={() => setMcpPanelOpen(false)}
+                  onOpenSettings={noop}
+                  onSelectionChange={async (next) => setMcpSelection(next)}
+                />
+              ) : null}
               <div className="thread-view__composer-slot" data-surface="composer">
                 {config.composerMode === "launchpad"
                   ? (
                     <Composer
-                      backends={[CODEX_BACKEND]}
+                      backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
+                      desktopApi={WORKBENCH_DESKTOP_API}
                       directories={directories}
                       directory={directories[0]}
                       launchpad={launchpad}
                       fullAccessRiskWarningDismissed={false}
+                      mcpConnectionCount={mcpSelection.connectionIds.length}
+                      onEditEnvironments={noop}
+                      onSelectDirectoryFromPicker={noop}
+                      onSelectNoDirectoryFromPicker={noop}
+                      onShowMcpAccess={() => setMcpPanelOpen((curr) => !curr)}
                       onUpdateLaunchpad={async (_key, patch) => setLaunchpad((curr) => ({ ...curr, ...patch }))}
                       skills={[]}
                     />
                   )
                   : (
                     <Composer
-                      backends={[CODEX_BACKEND]}
+                      backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
+                      desktopApi={WORKBENCH_DESKTOP_API}
                       directories={directories}
                       directory={directories[0]}
                       thread={selectedThread}
                       threadConfigurationReady={true}
                       fullAccessRiskWarningDismissed={false}
+                      mcpConnectionCount={mcpSelection.connectionIds.length}
+                      onEditEnvironments={noop}
+                      onShowMcpAccess={() => setMcpPanelOpen((curr) => !curr)}
+                      reviewRequest={reviewRequestId && !reviewHandled
+                        ? {
+                            id: reviewRequestId,
+                            threadId: selectedThread.id,
+                            backend: selectedThread.source,
+                          }
+                        : undefined}
+                      onReviewRequestHandled={() => setReviewHandled(true)}
                       skills={[]}
                     />
                   )}
+                {config.composerDictationPreview ? (
+                  <ComposerDictationFeedback
+                    phase="listening"
+                    provider="apple"
+                    text="Checking dictation band contrast, wrapping, and live preview container height across narrow viewports."
+                    onLevel={() => noop}
+                  />
+                ) : null}
               </div>
             </div>
           </div>
@@ -366,6 +564,9 @@ const DEFAULT_CONFIG: WorkbenchConfig = {
   sidebarHidden: false,
   lens: "directories",
   composerMode: "launchpad",
+  composerReviewOpen: false,
+  composerMcpPanelOpen: false,
+  composerDictationPreview: false,
 };
 
 const root = createRoot(document.getElementById("root")!);
@@ -732,6 +933,99 @@ const workbenchApi = {
         surface: "composer-popover",
         expectedBox,
       }),
+    };
+  },
+
+  checkPopoverInvariants(selector: string, surface: string) {
+    const popover = document.querySelector<HTMLElement>(selector);
+    if (!popover) {
+      return {
+        found: false,
+        checkedControls: 0,
+        hitTestedControls: 0,
+        violations: [{
+          invariant: "popover-viewport-bounds" as const,
+          surface,
+          target: selector,
+          detail: `Popover "${selector}" not found in DOM`,
+        }],
+      };
+    }
+    const bounds = checkPopoverViewportBounds(popover, { surface });
+    const overflow = checkNoHorizontalOverflow(popover, { surface });
+    const hits = checkInteractiveHitTests(popover, {
+      surface,
+      clipElement: popover,
+    });
+    return {
+      found: true,
+      checkedControls: overflow.checkedControls,
+      hitTestedControls: hits.checked,
+      violations: [...bounds, ...overflow.violations, ...hits.violations],
+    };
+  },
+
+  checkComposerPanels() {
+    const composer = document.querySelector<HTMLElement>("[data-surface=\"composer\"] > .composer")!;
+    const composerOverflow = checkNoHorizontalOverflow(composer, { surface: "composer" });
+    const composerHits = checkInteractiveHitTests(composer, {
+      surface: "composer",
+      clipElement: composer,
+      probeCorners: true,
+    });
+    const reviewPanel = composer.querySelector<HTMLElement>(".composer__review-config");
+    const mcpPanel = document.querySelector<HTMLElement>(".mcp-access-panel");
+    const dictationBand = document.querySelector<HTMLElement>(".composer__dictation-feedback");
+    const violations: InvariantViolation[] = [
+      ...composerOverflow.violations,
+      ...composerHits.violations,
+    ];
+    const boxSpecs: Array<{ surface: string; selector: string; minWidth: number; minHeight: number }> = [];
+    if (reviewPanel) {
+      boxSpecs.push({ surface: "composer-review", selector: ".composer__review-config", minWidth: 200, minHeight: 120 });
+    } else {
+      boxSpecs.push(
+        { surface: "composer", selector: ".composer__input-wrap", minWidth: 180, minHeight: 36 },
+        { surface: "composer", selector: ".composer-tiptap-input__editor", minWidth: 120, minHeight: 20 },
+      );
+    }
+    if (dictationBand) {
+      boxSpecs.push({ surface: "composer-dictation", selector: ".composer__dictation-feedback", minWidth: 180, minHeight: 24 });
+      violations.push(...checkNoHorizontalOverflow(dictationBand, { surface: "composer-dictation" }).violations);
+    }
+    let mcpGapPx: number | null = null;
+    let mcpHitCount = 0;
+    if (mcpPanel) {
+      boxSpecs.push({ surface: "composer-mcp", selector: ".mcp-access-panel", minWidth: 200, minHeight: 80 });
+      violations.push(...checkNoHorizontalOverflow(mcpPanel, { surface: "composer-mcp" }).violations);
+      const mcpHits = checkInteractiveHitTests(mcpPanel, {
+        surface: "composer-mcp",
+        clipElement: mcpPanel,
+      });
+      mcpHitCount = mcpHits.checked;
+      violations.push(...mcpHits.violations);
+      const mcpRect = mcpPanel.getBoundingClientRect();
+      const composerRect = composer.getBoundingClientRect();
+      mcpGapPx = Number((composerRect.top - mcpRect.bottom).toFixed(1));
+      if (mcpGapPx > 28) {
+        violations.push({
+          invariant: "layout-box-preserved",
+          surface: "composer-mcp",
+          target: ".mcp-access-panel",
+          detail: `Docked MCPs panel floated ${mcpGapPx}px above composer (max 28px)`,
+          measured: { mcpGapPx },
+        });
+      }
+    }
+    violations.push(...checkLayoutBoxPreserved(boxSpecs));
+    return {
+      violations,
+      hasReviewPanel: Boolean(reviewPanel),
+      hasMcpPanel: Boolean(mcpPanel),
+      hasDictationBand: Boolean(dictationBand),
+      mcpGapPx,
+      mcpHitCount,
+      composerHitCount: composerHits.checked,
     };
   },
 };

@@ -96,43 +96,239 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("popover bounds, outside-click dismissal, and Escape focus restoration hold (#5106)", async ({ page }) => {
+  test("composer popovers (Access, Model settings, Project, Environment, Thread options) hold bounds, overflow, hit-tests, dismissal, and focus restoration across 650px and 1200px (#5106, #5153)", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
 
     await page.goto("/ui-invariants-workbench.html");
     await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
 
+    const popovers = [
+      {
+        label: "Access",
+        triggerName: /^Access:/,
+        panelSelector: '[role="dialog"][aria-label="Access"]',
+      },
+      {
+        label: "Model settings",
+        triggerName: /Model settings/i,
+        panelSelector: '[role="dialog"][aria-label="Model settings"]',
+      },
+      {
+        label: "Project",
+        triggerName: /^Project:/,
+        panelSelector: '[role="dialog"][aria-label="Project picker"]',
+      },
+      {
+        label: "Environment",
+        triggerName: /^Environment:/,
+        panelSelector: '.composer-dropdown__menu',
+      },
+      {
+        label: "Thread options",
+        triggerName: /^Thread options/,
+        panelSelector: '[role="menu"][aria-label="Thread options"]',
+      },
+    ];
+
     for (const width of [650, 1200] as const) {
-      await test.step(`Access popover at ${width}px`, async () => {
-        await page.setViewportSize({ width, height: 720 });
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate(
+        (opts) => window.uiInvariantsWorkbench!.mount(opts),
+        { sidebarWidth: width <= 650 ? 210 : 260, sidebarHidden: width <= 650, composerMode: "launchpad" as const },
+      );
+
+      for (const spec of popovers) {
+        await test.step(`${spec.label} popover at ${width}px`, async () => {
+          const trigger = page.getByRole("button", { name: spec.triggerName }).first();
+          const panel = page.locator(spec.panelSelector);
+
+          // 1. Open and check viewport bounds, horizontal overflow, and interactive hit-tests.
+          await trigger.click();
+          await expect(panel).toBeVisible();
+          const check = await page.evaluate(
+            ({ selector, surface }) => window.uiInvariantsWorkbench!.checkPopoverInvariants(selector, surface),
+            { selector: spec.panelSelector, surface: `composer-popover:${spec.label}` },
+          );
+          expect(check.found, `${spec.label} popover found at ${width}px`).toBe(true);
+          expect(check.hitTestedControls, `${spec.label} hit-tested controls at ${width}px`).toBeGreaterThan(0);
+          expect(check.violations, `${spec.label} violations at ${width}px`).toEqual([]);
+
+          if (width === 1200) {
+            const wcag = await new AxeBuilder({ page })
+              .include(spec.panelSelector)
+              .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+              .analyze();
+            const a11ySummary = wcag.violations.map((v) => ({
+              id: v.id,
+              impact: v.impact,
+              targets: v.nodes.map((n) => n.target.join(" ")),
+            }));
+            expect(a11ySummary, `${spec.label} popover WCAG 2.2 AA violations`).toEqual([]);
+          }
+
+          // 2. Outside pointer click dismisses cleanly.
+          await page.mouse.click(20, 20);
+          await expect(panel).toHaveCount(0);
+
+          // 3. Reopen via keyboard and Escape restores focus to trigger.
+          await trigger.focus();
+          await page.keyboard.press("Enter");
+          await expect(panel).toBeVisible();
+          await page.keyboard.press("Escape");
+          await expect(panel).toHaveCount(0);
+          await expect(trigger).toBeFocused();
+        });
+      }
+    }
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("composer state transitions (@ project pick, /review panel, docked MCPs panel, dictation band) hold geometry, hit-tests, and WCAG 2.2 AA (#5182, #5139)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+
+    // 1. Real @ project pick -> Referenced folders row (#5182) across 650px and 1200px.
+    for (const width of [650, 1200] as const) {
+      await test.step(`@ project pick -> Referenced folders row at ${width}px`, async () => {
+        await page.setViewportSize({ width, height: 760 });
         await page.evaluate(
           (opts) => window.uiInvariantsWorkbench!.mount(opts),
           { sidebarWidth: width <= 650 ? 210 : 260, sidebarHidden: width <= 650, composerMode: "launchpad" as const },
         );
+        const composer = page.locator("form.composer");
+        const textbox = composer.getByRole("textbox").first();
+        await textbox.click();
+        await page.keyboard.press("Shift+Enter");
+        await page.keyboard.type("second line @");
+        const projects = composer.getByRole("listbox", { name: "Projects and instances", exact: true });
+        await expect(projects).toBeVisible();
+        const mentionOption = projects.getByRole("option", { name: /Docs site/i }).first();
+        await mentionOption.click();
+        await expect(projects).toBeHidden();
+        await expect(
+          composer.getByRole("group", { name: "Referenced folders", exact: true }),
+        ).toContainText("Docs site");
+        const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkComposerPanels());
+        expect(result.composerHitCount).toBeGreaterThan(2);
+        expect(result.violations, `@ pick violations at ${width}px`).toEqual([]);
+      });
+    }
 
-        const trigger = page.getByRole("button", { name: /^Access:/ });
-        const dialog = page.getByRole("dialog", { name: "Access" });
+    // 2. /review panel, docked MCPs panel (#5139), and dictation band across 650px and 1200px + dark/light axe.
+    const panelMatrix: ReadonlyArray<{
+      label: string;
+      width: number;
+      theme: "dark" | "light";
+      config: Partial<WorkbenchConfig>;
+      expectReview?: boolean;
+      expectMcp?: boolean;
+      expectDictation?: boolean;
+      runAxe?: boolean;
+    }> = [
+      {
+        label: "review panel narrow 650px dark",
+        width: 650,
+        theme: "dark",
+        config: { sidebarWidth: 210, sidebarHidden: true, composerMode: "thread", composerReviewOpen: true },
+        expectReview: true,
+        runAxe: true,
+      },
+      {
+        label: "review panel wide 1200px light",
+        width: 1200,
+        theme: "light",
+        config: { sidebarWidth: 260, sidebarHidden: false, composerMode: "thread", composerReviewOpen: true },
+        expectReview: true,
+        runAxe: true,
+      },
+      {
+        label: "docked MCPs + dictation narrow 650px dark",
+        width: 650,
+        theme: "dark",
+        config: {
+          sidebarWidth: 210,
+          sidebarHidden: true,
+          composerMode: "launchpad",
+          composerMcpPanelOpen: true,
+          composerDictationPreview: true,
+        },
+        expectMcp: true,
+        expectDictation: true,
+        runAxe: true,
+      },
+      {
+        label: "docked MCPs + dictation wide 1200px light",
+        width: 1200,
+        theme: "light",
+        config: {
+          sidebarWidth: 260,
+          sidebarHidden: false,
+          composerMode: "launchpad",
+          composerMcpPanelOpen: true,
+          composerDictationPreview: true,
+        },
+        expectMcp: true,
+        expectDictation: true,
+        runAxe: true,
+      },
+    ];
 
-        // 1. Open and check viewport bounds.
-        await trigger.click();
-        await expect(dialog).toBeVisible();
-        const bounds = await page.evaluate(
-          () => window.uiInvariantsWorkbench!.checkPopoverBounds('[role="dialog"][aria-label="Access"]'),
+    for (const scenario of panelMatrix) {
+      await test.step(scenario.label, async () => {
+        await page.setViewportSize({ width: scenario.width, height: 840 });
+        await page.evaluate(
+          (opts) => window.uiInvariantsWorkbench!.mount(opts),
+          { ...scenario.config, theme: scenario.theme },
         );
-        expect(bounds.violations).toEqual([]);
+        if (scenario.expectReview) {
+          await expect(page.locator(".composer__review-config")).toBeVisible();
+        }
+        if (scenario.expectMcp) {
+          await expect(page.locator(".mcp-access-panel")).toBeVisible();
+          await expect(page.getByText("Linear Issue Tracker (Engineering Workspace)")).toBeVisible();
+        }
+        if (scenario.expectDictation) {
+          await expect(page.locator(".composer__dictation-feedback")).toBeVisible();
+        }
 
-        // 2. Outside pointer click dismisses cleanly.
-        await page.mouse.click(20, 20);
-        await expect(dialog).toHaveCount(0);
+        const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkComposerPanels());
+        if (scenario.expectReview) expect(result.hasReviewPanel).toBe(true);
+        if (scenario.expectMcp) {
+          expect(result.hasMcpPanel).toBe(true);
+          expect(result.mcpHitCount, "hit-tested MCP panel controls").toBeGreaterThan(2);
+        }
+        if (scenario.expectDictation) expect(result.hasDictationBand).toBe(true);
+        expect(result.violations, `Violations in ${scenario.label}`).toEqual([]);
 
-        // 3. Reopen via keyboard and Escape restores focus to trigger.
-        await trigger.focus();
-        await page.keyboard.press("Enter");
-        await expect(dialog).toBeVisible();
-        await page.keyboard.press("Escape");
-        await expect(dialog).toHaveCount(0);
-        await expect(trigger).toBeFocused();
+        if (scenario.runAxe) {
+          const axeScope = scenario.expectMcp
+            ? ".mcp-access-panel, [data-surface=\"composer\"]"
+            : "[data-surface=\"composer\"]";
+          const wcag = await new AxeBuilder({ page })
+            .include(axeScope)
+            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+            .analyze();
+          const summary = wcag.violations.map((v) => ({
+            id: v.id,
+            impact: v.impact,
+            targets: v.nodes.map((n) => n.target.join(" ")),
+          }));
+          expect(summary, `WCAG 2.2 AA violations in ${scenario.label}`).toEqual([]);
+
+          const extra = await new AxeBuilder({ page })
+            .include(axeScope)
+            .withRules(["label-content-name-mismatch"])
+            .analyze();
+          const extraSummary = extra.violations.map((v) => ({
+            id: v.id,
+            targets: v.nodes.map((n) => n.target.join(" ")),
+          }));
+          expect(extraSummary, `label-content-name-mismatch in ${scenario.label}`).toEqual([]);
+        }
       });
     }
     expect(pageErrors).toEqual([]);
@@ -230,13 +426,8 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         await expect(page.locator("aside.sidebar")).toBeVisible();
         await expect(page.locator(".transcript-list__items")).toBeVisible();
         await expect(page.locator(".composer__input-wrap")).toBeVisible();
-        // Exclude `.transcript-message__inline-code` only for the pre-existing
-        // WCAG 2.5.3 `label-content-name-mismatch` finding discovered by this
-        // spike (aria-label="Copy inline code" omits the code text; tracked
-        // separately via a PwrAgent to-do card).
         const wcag = await new AxeBuilder({ page })
           .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-          .exclude(".transcript-message__inline-code")
           .analyze();
         const summary = wcag.violations.map((v) => ({
           id: v.id,
@@ -247,7 +438,6 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
 
         const extra = await new AxeBuilder({ page })
           .withRules(A11Y_EXTRA_RULES)
-          .exclude(".transcript-message__inline-code")
           .analyze();
         const extraSummary = extra.violations.map((v) => ({
           id: v.id,

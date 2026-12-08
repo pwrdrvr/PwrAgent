@@ -2477,6 +2477,11 @@ function ComposerThreadOptionsMenu(props: {
       setRequestedJobMonitorCreation(undefined);
     }
   };
+  const threadOptionsAriaLabel = props.mcpConnectionCount
+    ? `Thread options, ${props.mcpConnectionCount} PwrAgent ${
+        props.mcpConnectionCount === 1 ? "connection" : "connections"
+      }`
+    : "Thread options";
   const threadOptionsTooltip = (props.mcpConnectionCount
     ? `Thread options — ${props.mcpConnectionCount} PwrAgent ${
         props.mcpConnectionCount === 1 ? "connection" : "connections"
@@ -2491,7 +2496,7 @@ function ComposerThreadOptionsMenu(props: {
         aria-describedby={tooltipVisible ? tooltipId : undefined}
         aria-expanded={open}
         aria-haspopup="menu"
-        aria-label="Thread options"
+        aria-label={threadOptionsAriaLabel}
         className={`composer__toggle${
           props.agentThread ? " is-active" : ""
         }`}
