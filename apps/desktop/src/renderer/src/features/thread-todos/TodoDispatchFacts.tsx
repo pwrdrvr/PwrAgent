@@ -155,8 +155,22 @@ export function useTodoDispatchTarget(params: {
     ...(params.localMachine ? { local: params.localMachine } : {}),
   });
   const project = threadTodoActionProject(todo);
-  const chosen = machines.find((entry) => entry.key === choices.machine && entry.available);
-  const machine = chosen && (chosen.key === owner.key || project) ? chosen : owner;
+  const director = action?.directorDestination;
+  const fixedPeer = director && !director.isLocal ? director : undefined;
+  const chosen = machines.find((entry) => entry.available && (fixedPeer
+    ? entry.key === fixedPeer.instanceId || entry.instanceId === fixedPeer.instanceId
+    : entry.key === choices.machine));
+  const machine = fixedPeer ? chosen ?? {
+    key: fixedPeer.instanceId,
+    instanceId: fixedPeer.instanceId,
+    label: fixedPeer.instanceLabel,
+    available: false,
+    dispatchTarget: false,
+    placement: false,
+    placementSibling: false,
+    access: false,
+  } : !director && chosen && (chosen.key === owner.key || project) ? chosen : owner;
+  const offeredMachines = director ? [machine] : machines;
   const onOwner = machine.key === owner.key;
   const machineKeyForCatalog = canConfigureStart ? machine.key : owner.key;
   const machineBackends = useTodoMachineBackends(machineKeyForCatalog);
@@ -216,7 +230,8 @@ export function useTodoDispatchTarget(params: {
 
   const missingProject = !onOwner && environmentState.status === "ready" && !environmentState.response.projectFound;
   const canLoadBackends = context.api?.listBackends !== undefined;
-  const startBlockedReason = legacy || onOwner ? undefined
+  const startBlockedReason = fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
+    : legacy || onOwner ? undefined
     : missingProject
       ? `${machine.label} has no project named ${project?.label ?? "like this one"}.`
     : !model && machineBackendsError
@@ -270,7 +285,7 @@ export function useTodoDispatchTarget(params: {
     legacy,
     owner,
     machine,
-    machines,
+    machines: offeredMachines,
     onOwner,
     ...(machineBackends ? { backends: machineBackends } : {}),
     ...(machineBackendsError ? { backendsError: machineBackendsError } : {}),
@@ -629,13 +644,14 @@ export function TodoDispatchFacts(props: {
   // The same controls in both layouts. Collapsed, an icon and a tooltip
   // name each one instead of the grid's label.
   const compact = !expanded;
-  const machine = target.machines.length > 1 ? (
+  const fixedDestination = todo.action?.type === "start_thread" && todo.action.directorDestination !== undefined;
+  const machine = target.machines.length > 1 || fixedDestination ? (
     <TodoFactMenu
       label="Machine for the new thread"
       value={target.machine.label}
       entries={machineEntries}
       changed={!target.onOwner}
-      disabled={props.disabled}
+      disabled={props.disabled || fixedDestination}
       testId="todo-dispatch-machine"
       {...(compact ? { icon: ServerIcon, tooltip: `Machine: ${target.machine.label}` } : {})}
     />

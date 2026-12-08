@@ -23233,7 +23233,7 @@ export class DesktopBackendRegistry {
       const cwd = resolveActiveProfilePath("director-voice");
       await mkdir(cwd, { recursive: true });
       const allowed = [...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH,
-        "read_factory_project_setup", "configure_factory_project_workflow", "attach_thread_pull_request", "mutate_thread",
+        "read_factory_project_setup", "configure_factory_project_workflow", "attach_thread_pull_request", "mutate_thread", "add_todo",
       ].map((tool) => `${PWRAGENT_TOOL_NAMESPACE}/${tool}`);
       const dynamicTools = filterAdvertisedAgentTools(allowed, await this.buildCodexParentDynamicTools(false, {
         eagerTools: VOICE_MANAGER_EAGER_TOOLS,

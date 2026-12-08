@@ -844,3 +844,22 @@ describe("to-do card access", () => {
     expect(openAccess().textContent).toContain("Starting the thread asks you to confirm it.");
   });
 });
+
+it("shows the saved Director destination and starts on that machine without a picker change", async () => {
+  const todo: ThreadTodo = {
+    ...card, backend: "codex", ownerKind: "project", threadId: "director-todo:fixture",
+    sourceProject: undefined, targetProject: ATLAS,
+    action: {
+      type: "start_thread", prompt: "Preserved spoken request", executionMode: "full-access", placement: "top_level",
+      directorDestination: { instanceId: WIN.instanceId, instanceLabel: WIN.label, isLocal: false },
+    },
+    dispatchDefaults: { thread: { backend: "codex" }, threadExecutionMode: "default" },
+  };
+  const { onRun } = setup({ todo });
+  await settle();
+  const machine = chip("Machine for the new thread") as HTMLButtonElement;
+  expect(machine.textContent).toContain(WIN.label);
+  expect(machine.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+  expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: WIN.instanceId });
+});

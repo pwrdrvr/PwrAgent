@@ -383,6 +383,48 @@ describe("ThreadTodoService", () => {
     });
   });
 
+  it.each([true, false])("keeps a Director proposal after the call and requires the displayed access (local: %s)", async (isLocal) => {
+    const start = vi.fn(async () => ({ backend: "codex" as const, threadId: "started" }));
+    const startOnPeer = vi.fn(async () => ({ backend: "codex" as const, threadId: "remote-started", instanceId: "machine" }));
+    const runners = { mergePullRequest: vi.fn(), startThread: start, startThreadOnInstance: startOnPeer };
+    const service = createService(runners);
+    const { result, writes } = await measureSqliteWrites(() => service.addDirectorAccessProposal({
+      project: SNAP,
+      destination: { instanceId: "machine", instanceLabel: "Studio", isLocal },
+      input: { title: "Run the spoken task" },
+      action: { type: "start_thread", prompt: "Run the spoken task with access.", executionMode: "full-access" },
+    }));
+    expectSqliteWriteBudget({
+      scenario: "director-access-proposal-create",
+      writes,
+      note: "One commit per Director access proposal. The card is owned by its named project and remains available after the call.",
+    });
+    const { todo } = result;
+    const reopened = createService(runners);
+    expect(reopened.list({ status: "open" })).toContainEqual(expect.objectContaining({
+      id: todo.id, ownerKind: "project", targetProject: SNAP,
+    }));
+    expect(reopened.list({ backend: "codex", threadId: "private-worker", status: "open" })).toEqual([]);
+    await expect(reopened.runAction(todo.id)).rejects.toThrow("access changed");
+    await expect(reopened.runAction(todo.id, {
+      seenExecutionMode: "full-access",
+      startOnInstanceId: "wrong-machine",
+    })).rejects.toThrow("named project and machine");
+    await expect(reopened.runAction(todo.id, {
+      messageTarget: { backend: "codex", threadId: "unrelated" },
+    })).rejects.toThrow("named project and machine");
+    expect(start).not.toHaveBeenCalled();
+    expect(startOnPeer).not.toHaveBeenCalled();
+    await expect(reopened.runAction(todo.id, { seenExecutionMode: "full-access" }))
+      .resolves.toMatchObject({ status: "done" });
+    expect(isLocal ? startOnPeer : start).not.toHaveBeenCalled();
+    expect(isLocal ? start : startOnPeer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      project: SNAP, crossProject: true,
+      action: expect.objectContaining({ prompt: "Run the spoken task with access.", executionMode: "full-access" }),
+      ...(isLocal ? { placement: "top_level" } : { instanceId: "machine" }),
+    }));
+  });
+
   it("starts a handoff on a peer and names the peer in the result", async () => {
     const startThread = vi.fn();
     const startThreadOnInstance = vi.fn(async () => ({

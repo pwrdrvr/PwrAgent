@@ -22,6 +22,7 @@ import type {
   PwrAgentFederationContext,
 } from "@pwragent/shared/contracts/federation-tools";
 import type {
+  DirectorTodoDestination,
   RaiseThreadTodoPlanRequest,
   ThreadTodo,
   ThreadTodoMergeMethod,
@@ -48,6 +49,7 @@ import {
   type ResolvedInitialThreadContinueAfter,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
+import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools.js";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getMainLogger } from "../log.js";
@@ -214,6 +216,9 @@ export async function setThreadTodoProject(
 ): Promise<ThreadTodo> {
   const todos = deps.todos ?? getThreadTodoService();
   const todo = todos.get(params.id);
+  if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
+    throw new ThreadTodoError("invalid_arguments", "This Director proposal is for its named project.");
+  }
   if (!threadTodoProjectIsChoosable(todo)) {
     throw new ThreadTodoError("invalid_arguments", todo.action?.type === "add_forge_hands_off_rule"
       ? "A hands-off rule card adds the rule to its own thread's project."
@@ -307,6 +312,39 @@ export type ThreadTodoContinueAfterRegistrar = (params: {
   threadId: string;
   continueAfter: ResolvedInitialThreadContinueAfter;
 }) => Promise<void>;
+
+export async function resolveDirectorTodoProject(
+  federation: PwrAgentFederationHandler,
+  context: PwrAgentFederationContext,
+  instanceId: string,
+  projectKey: string,
+): Promise<{ project: ThreadTodoProject; destination: DirectorTodoDestination; backend?: AppServerBackendKind }> {
+  let cursor: string | undefined;
+  const cursors = new Set<string>();
+  do {
+    const response = await federation({
+      operation: "list_instance_projects",
+      context,
+      args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
+    });
+    if (!response.ok) throw new ThreadTodoError("invalid_arguments", response.error.message);
+    const listed = response.data as ListInstanceProjectsResult;
+    const row = listed.projects.find((project) => project.key === projectKey);
+    if (row && listed.instanceId === instanceId && row.kind === "directory"
+      && row.localAvailability !== "unconfigured" && row.path) {
+      return {
+        project: { key: row.key, label: row.label, path: row.path },
+        destination: { instanceId, instanceLabel: listed.instanceLabel, isLocal: listed.isLocal },
+        backend: row.backend,
+      };
+    }
+    cursor = listed.nextCursor;
+    if (cursor && cursors.has(cursor)) break;
+    if (cursor) cursors.add(cursor);
+    if (row || listed.complete) break;
+  } while (cursor);
+  throw new ThreadTodoError("invalid_arguments", "The named project is unavailable on that machine.");
+}
 
 /**
  * Connects the service to the registry: the agent tools raise cards through
@@ -741,6 +779,26 @@ export function installThreadTodoRuntime(params: {
       });
     },
     add: async (context, rawInput) => {
+      if (registry.isPrivateDirectorWorker(context.backend, context.threadId)) {
+        const action = rawInput.action;
+        if (!federation || !registry.canDirectorOpenThread(context) || !rawInput.instanceId || !rawInput.project
+          || action?.type !== "start_thread" || !action.executionMode || action.continueAfter) {
+          throw new ThreadTodoError("invalid_arguments", "Director can only propose a higher-access start card for an exact project and machine.");
+        }
+        const mode = await registry.resolveAgentCallerExecutionMode(context);
+        if (checkAgentAccessRequest(mode, action)?.code !== "forbidden") {
+          throw new ThreadTodoError("invalid_arguments", "Use the project's normal start path when Director has sufficient access.");
+        }
+        const { project, destination, backend } = await resolveDirectorTodoProject(federation, context, rawInput.instanceId, rawInput.project);
+        if (!registry.canDirectorOpenThread(context)) {
+          throw new ThreadTodoError("conflict", "The Director turn has ended.");
+        }
+        const { continueAfter: _continueAfter, ...proposal } = action;
+        return todos.addDirectorAccessProposal({
+          project, destination, input: rawInput, action: { ...proposal, backend: action.backend ?? backend },
+        });
+      }
+      if (rawInput.instanceId) throw new ThreadTodoError("invalid_arguments", "instanceId is only available for Director access proposals.");
       let input = await settleAddInput(context, rawInput);
       if (input.action?.type === "merge_pull_request" && mergeOfferGate) {
         // A gate that cannot read the PR does not block the card.
@@ -940,10 +998,9 @@ export function createThreadTodoRunners(params: {
     startThread: async ({
       sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, plan,
     }) => {
-      const source = await registry.readThreadHandoffSettings({
-        backend: sourceBackend,
-        threadId: sourceThreadId,
-      });
+      const source = action.directorDestination
+        ? { executionMode: "default" as const }
+        : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
       const sourceSettings = {
         backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort,
       };
@@ -985,7 +1042,16 @@ export function createThreadTodoRunners(params: {
             { backend: sourceBackend, threadId: sourceThreadId },
             source.parentThread,
           );
-      const cwd = await resolveThreadTodoStartCwd({ cwd: requestedCwd, project });
+      const directorProject = action.directorDestination
+        ? (await listLocalProjects()).find((entry) => entry.key === project?.key && entry.kind === "directory"
+            && entry.localAvailability !== "unconfigured" && entry.path)
+        : undefined;
+      if (action.directorDestination && !directorProject?.path) {
+        throw new ThreadTodoError("not_found", "The Director proposal's project is unavailable.");
+      }
+      const cwd = await resolveThreadTodoStartCwd(directorProject?.path
+        ? { cwd: directorProject.path }
+        : { cwd: requestedCwd, project });
       const codexEnvironment = await resolveThreadTodoStartEnvironment({
         requested: environment,
         cwd,
@@ -1071,11 +1137,9 @@ export function createThreadTodoRunners(params: {
         ? await raisePlan(() => plans.raiseHere({ backend: started.backend, threadId: started.threadId }, plan), started)
         : false;
       // The operator sent the card's prompt, so the thread shows where it came from.
-      const messageOrigin = await registry.buildThreadTodoMessageOrigin({
-        backend: sourceBackend,
-        threadId: sourceThreadId,
-        todo,
-      });
+      const messageOrigin: AppServerThreadMessageOrigin = action.directorDestination
+        ? { kind: "agent", operatorApproved: true, threadTodo: todo }
+        : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
       const basePrompt = planned ? withThreadTodoPlanNote(action.prompt) : action.prompt;
       const initialPrompt = action.continueAfter && registerContinueAfter
         ? `${basePrompt.trimEnd()}\n\n${formatInitialContinueAfterPromptNote(action.continueAfter)}`
@@ -1128,10 +1192,9 @@ export function createThreadTodoRunners(params: {
             if (speed === "ultrafast") {
               throw new ThreadTodoError("invalid_arguments", "Ultrafast cannot be requested on another PwrAgent. Choose Standard or Fast.");
             }
-            const source = await registry.readThreadHandoffSettings({
-              backend: sourceBackend,
-              threadId: sourceThreadId,
-            });
+            const source = action.directorDestination
+              ? { executionMode: "default" as const, model: undefined, reasoningEffort: undefined }
+              : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
             const destinationSettings = modelSettings ?? (action.backend
               ? resolveThreadTodoModelSettings({
                   thread: { backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort }, action,
@@ -1172,7 +1235,10 @@ export function createThreadTodoRunners(params: {
             // The peer may file the same checkout under another name, so
             // match by the repository this machine's row says it clones.
             const identity = threadTodoProjectIdentity(project, await localProjects);
-            const counterpart = findPeerThreadTodoProject(identity, candidates);
+            const counterpart = action.directorDestination
+              ? candidates.find((entry) => entry.key === project.key && entry.kind === "directory"
+                  && entry.localAvailability !== "unconfigured")
+              : findPeerThreadTodoProject(identity, candidates);
             if (!counterpart) {
               const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
               throw new Error(repository
@@ -1214,11 +1280,9 @@ export function createThreadTodoRunners(params: {
               action.continueAfter !== undefined
               && registerContinueAfter !== undefined
               && isLocalInstance?.(instanceId) === true;
-            const messageOrigin = await registry.buildThreadTodoMessageOrigin({
-              backend: sourceBackend,
-              threadId: sourceThreadId,
-              todo,
-            });
+            const messageOrigin: AppServerThreadMessageOrigin = action.directorDestination
+              ? { kind: "agent", operatorApproved: true, threadTodo: todo }
+              : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
             const createThread = params.federationWithOrigin?.(messageOrigin) ?? federation;
             const peerBasePrompt = plannable ? withThreadTodoPlanNote(action.prompt) : action.prompt;
             const peerPrompt = willRegisterLocalContinueAfter && action.continueAfter

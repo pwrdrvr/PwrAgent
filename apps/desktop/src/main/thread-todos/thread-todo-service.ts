@@ -1,3 +1,4 @@
+import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
 import { randomUUID } from "node:crypto";
 import type {
   AppServerBackendKind,
@@ -169,6 +170,8 @@ export type AddThreadTodoInput = {
   action?: AddThreadTodoAction;
   /** The project name or path the thread named, resolved by the runtime. */
   project?: string;
+  /** The exact instance for a Director proposal. */
+  instanceId?: string;
 };
 
 /**
@@ -283,6 +286,9 @@ export class ThreadTodoService {
   async withDispatchDefaults(todos: ThreadTodo[]): Promise<ThreadTodo[]> {
     const defaults = new Map<string, Promise<NonNullable<ThreadTodo["dispatchDefaults"]>>>();
     return Promise.all(todos.map(async (todo) => {
+      if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
+        return { ...todo, dispatchDefaults: { thread: { backend: todo.backend }, threadExecutionMode: "default" as const } };
+      }
       if (!threadTodoStartActionForRun(todo.action, { startNewThread: true }) || !this.readDispatchSettings) return todo;
       const key = JSON.stringify([todo.backend, todo.threadId]);
       let pending = defaults.get(key);
@@ -400,6 +406,23 @@ export class ThreadTodoService {
     });
     this.emit(result.todo);
     return result;
+  }
+
+  addDirectorAccessProposal(params: {
+    project: ThreadTodoProject;
+    destination: DirectorTodoDestination;
+    input: AddThreadTodoInput;
+    action: StartThreadAction;
+  }): { todo: ThreadTodo; created: boolean } {
+    const { project, destination, input, action } = params;
+    return this.add({
+      backend: "codex",
+      threadId: DIRECTOR_TODO_OWNER_PREFIX + JSON.stringify([destination.instanceId, project.key]),
+      targetProject: project,
+      // A new call may propose another task. It cannot replace a card an
+      // operator may already be reviewing or have adjusted.
+      input: { ...input, key: undefined, action: { ...action, directorDestination: destination, placement: "top_level" } },
+    });
   }
 
   /** One durable reminder per Factory event, including after dismissal or a process restart. */
@@ -1159,10 +1182,17 @@ export class ThreadTodoService {
     if (!runners) {
       throw new Error("Thread to-do actions are not available.");
     }
-    const startOnInstance = action.type === "start_thread" && options.startOnInstanceId
+    const directorDestination = action.type === "start_thread" ? action.directorDestination : undefined;
+    const dispatchInstanceId = directorDestination
+      ? directorDestination.isLocal ? undefined : directorDestination.instanceId
+      : options.startOnInstanceId;
+    if (directorDestination && (options.messageTarget || (options.startOnInstanceId && options.startOnInstanceId !== dispatchInstanceId))) {
+      throw new ThreadTodoError("invalid_arguments", "Start this Director proposal on its named project and machine.");
+    }
+    const startOnInstance = action.type === "start_thread" && dispatchInstanceId
       ? runners.startThreadOnInstance
       : undefined;
-    if (action.type === "start_thread" && options.startOnInstanceId && !startOnInstance) {
+    if (action.type === "start_thread" && dispatchInstanceId && !startOnInstance) {
       throw new Error("Starting a thread on another PwrAgent is not available.");
     }
     const project = threadTodoActionProject(todo);
@@ -1256,9 +1286,9 @@ export class ThreadTodoService {
       const plan: ThreadTodoPlan | undefined = steps.length > 0
         ? { title: action.title ?? todo.title, items: steps }
         : undefined;
-      const started: Awaited<ReturnType<ThreadTodoActionRunners["startThread"]>> & Pick<ThreadTodoInstanceStartedThread, "notice"> = startOnInstance && options.startOnInstanceId
+      const started: Awaited<ReturnType<ThreadTodoActionRunners["startThread"]>> & Pick<ThreadTodoInstanceStartedThread, "notice"> = startOnInstance && dispatchInstanceId
         ? await startOnInstance({
-            instanceId: options.startOnInstanceId,
+            instanceId: dispatchInstanceId,
             sourceBackend: todo.backend,
             sourceThreadId: todo.threadId,
             project,
@@ -1285,7 +1315,7 @@ export class ThreadTodoService {
             ...(plan ? { plan } : {}),
             ...choices,
           });
-      if (started.dispatchSettings) {
+      if (started.dispatchSettings && !directorDestination) {
         this.store.rememberDispatch(todo.backend, todo.threadId,
           started.dispatchSettings.settings, started.dispatchSettings.source);
       }

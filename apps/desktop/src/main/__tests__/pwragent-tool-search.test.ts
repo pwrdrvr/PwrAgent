@@ -104,7 +104,7 @@ describe("PwrAgent tool discovery", () => {
     expect(forbidden.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     expect(onDemand.filter((name) => VOICE_MANAGER_EAGER_TOOLS.has(name))).toEqual([]);
     // Load project setup and thread replacement tools only on demand.
-    expect(onDemand.sort()).toEqual(["attach_thread_pull_request", "configure_factory_project_workflow", "mutate_thread", "read_factory_project_setup"]);
+    expect(onDemand.sort()).toEqual(["add_todo", "attach_thread_pull_request", "configure_factory_project_workflow", "mutate_thread", "read_factory_project_setup"]);
     // Every eager tool earns its per-turn cost by being one the instructions use.
     expect([...VOICE_MANAGER_EAGER_TOOLS].filter((name) => !used.includes(name))).toEqual([]);
   });

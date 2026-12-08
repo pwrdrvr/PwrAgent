@@ -1,4 +1,5 @@
 {
+  "director-access-proposal-create": {"commits": 1, "note": "One commit per Director access proposal. The card is owned by its named project and remains available after the call.", "observedWalBytes": 20632, "rowsChanged": 1, "statements": 1},
   "director-voice-legacy-identity-migration": {"commits": 1, "note": "One delete on the first idle legacy identity migration. Repeated Director starts make zero further commits.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "factory-delivery-loop-team-change-and-reset": {"commits": 2, "note": "One commit for a Linear team change and one for clearing stored tracker and red-main choices; zero commits when either repeats unchanged.", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "factory-project-setup-assign": {"commits": 1, "note": "Persist one project assignment and its steps in the durable config revision", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},

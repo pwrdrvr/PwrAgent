@@ -75,6 +75,12 @@ dispatch. Ordinary tool permissions and Federation RBAC still apply to
 operations on real work threads. Token Miser is disabled for the worker's
 short tool chains.
 
+When a spoken task needs higher access, Director can propose a Start thread
+card in To-dos. The card keeps the task and exact destination project and
+machine after the call ends. Starting the card uses the usual access
+confirmation, including the check that the stored mode matches what the
+operator saw.
+
 To resolve "this thread", the worker calls `read_operator_focus`. This
 is a star map family tool and needs the same `tools.thread_inspection`
 permission. It returns what the operator's local main window shows: the view,

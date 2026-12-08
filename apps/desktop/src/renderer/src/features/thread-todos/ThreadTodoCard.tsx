@@ -1216,7 +1216,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
       case "start_thread":
       case "send_message": {
         const entries: TodoSplitMenuEntry[] = [];
-        if (canSendMessage && dispatch.api?.getNavigationQueryPage) {
+        if (todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
           entries.push({
             kind: "item", id: "message", label: "Send to thread…", checked: sendingMessage,
             onSelect: () => chooseMessage({ dispatchMode: "message" }),
@@ -1228,7 +1228,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             onSelect: () => chooseMessage({ dispatchMode: "new_thread" }),
           });
         }
-        const doHere = props.onDoHere;
+        const doHere = todo.ownerKind === "project" ? undefined : props.onDoHere;
         const runHere = doHere ? () => completeCard(
           { question: "Send it here anyway?", label: "Do it here", requiresHandler: "do_here" },
           (allowOpenItems) => void doHere(todo, resolveOptions(allowOpenItems)),
