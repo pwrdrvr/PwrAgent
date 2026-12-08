@@ -18,6 +18,7 @@ import { captureHeapSnapshot } from "../diagnostics/manual-heap-snapshot";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { getMainLogger } from "../../log";
 import { resolveActiveProfilePath } from "../../profile";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import { isLocalMainWindowWebContents, subscribersForChannel } from "../window-channels";
 import { DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL, DIAGNOSTICS_STOP_RENDERING_CHANNEL } from "../../../shared/rendering-diagnostics";
 import { captureRenderingDiagnostics, stopRenderingDiagnostics } from "../diagnostics/rendering-capture";
@@ -42,7 +43,9 @@ function broadcastCaptured(result: CaptureHeapSnapshotResult): void {
   for (const webContents of subscribersForChannel(
     DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   )) {
-    webContents.send(DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL, result);
+    if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
+      webContents.send(DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL, result);
+    }
   }
 }
 
@@ -93,24 +96,50 @@ export function registerDiagnosticsIpcHandlers(
   });
   ipcMain.removeHandler(DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_STOP_RENDERING_CHANNEL);
-  ipcMain.handle(DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL, (_event, seconds?: number) =>
-    captureRenderingDiagnostics(resolveDiagnosticsOutputRoot(), seconds));
-  ipcMain.handle(DIAGNOSTICS_STOP_RENDERING_CHANNEL, () => stopRenderingDiagnostics());
+  ipcMain.handle(DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL, (event, seconds?: number) => {
+    if (isFederationWindowWebContents(event?.sender)) {
+      throw new Error("A remote window cannot capture diagnostics for this machine.");
+    }
+    return captureRenderingDiagnostics(resolveDiagnosticsOutputRoot(), seconds);
+  });
+  ipcMain.handle(DIAGNOSTICS_STOP_RENDERING_CHANNEL, (event) => {
+    if (isFederationWindowWebContents(event?.sender)) {
+      throw new Error("A remote window cannot stop diagnostics for this machine.");
+    }
+    return stopRenderingDiagnostics();
+  });
   ipcMain.removeHandler(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL);
   ipcMain.removeHandler(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL);
   ipcMain.handle(
     DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL,
-    () => getDesktopBackendRegistry().getCodexProtocolCaptureStatus(),
+    (event) =>
+      isFederationWindowWebContents(event?.sender)
+        ? { active: false as const, available: false }
+        : getDesktopBackendRegistry().getCodexProtocolCaptureStatus(),
   );
   ipcMain.handle(
     DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL,
-    async () => await getDesktopBackendRegistry().startCodexProtocolCapture(),
+    async (event) => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot capture Codex protocol traffic for this machine.",
+        );
+      }
+      return await getDesktopBackendRegistry().startCodexProtocolCapture();
+    },
   );
   ipcMain.handle(
     DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL,
-    async () => await getDesktopBackendRegistry().stopCodexProtocolCapture(),
+    async (event) => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot stop Codex protocol capture for this machine.",
+        );
+      }
+      return await getDesktopBackendRegistry().stopCodexProtocolCapture();
+    },
   );
   ipcMain.handle(
     DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL,
@@ -118,6 +147,11 @@ export function registerDiagnosticsIpcHandlers(
       event,
       request: CaptureHeapSnapshotRequest = {},
     ): ScheduleHeapSnapshotResponse => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot capture a heap snapshot for this machine.",
+        );
+      }
       const delayMs = Math.min(
         MAX_CAPTURE_DELAY_MS,
         Math.max(0, Math.round(request.delayMs ?? 0)),

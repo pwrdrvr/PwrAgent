@@ -320,11 +320,12 @@ export function revealIntegratedTerminal(
     ? undefined
     : service?.revealSession(sessionId);
   if (local) {
-    // A local session is hosted by whichever windows show the thread, so the
-    // broadcast is the routing.
+    // A local session is hosted by local windows showing the thread; never
+    // send local terminal reveals to a remote federation viewer window.
     for (const webContents of subscribersForChannel(
       INTEGRATED_TERMINAL_REVEAL_CHANNEL,
     )) {
+      if (webContents.isDestroyed() || isFederationWindowWebContents(webContents)) continue;
       webContents.send(INTEGRATED_TERMINAL_REVEAL_CHANNEL, {
         sessionId,
         threadKey: local.threadKey,

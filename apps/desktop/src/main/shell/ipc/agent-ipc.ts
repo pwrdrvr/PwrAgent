@@ -495,7 +495,16 @@ export function broadcastCodexEnvironmentSetupProgress(
   for (const webContents of subscribersForChannel(
     CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
   )) {
-    if (typeof webContents.send !== "function") continue;
+    if (webContents.isDestroyed() || typeof webContents.send !== "function") continue;
+    const windowTarget = federationTargetForChannelSubscriber(webContents);
+    if (windowTarget) {
+      if (
+        rendererEvent.federationTarget?.scope !== "remote"
+        || rendererEvent.federationTarget.instanceId !== windowTarget.instanceId
+      ) {
+        continue;
+      }
+    }
     webContents.send(CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL, rendererEvent);
   }
 }

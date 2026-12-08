@@ -1947,8 +1947,49 @@ describe("app server ipc", () => {
       vi.mocked(subscribersForChannel).mockReturnValueOnce([sender]);
       await handler?.({ sender: {} });
       expect(acknowledge).toHaveBeenCalledTimes(1);
+      // A remote federation viewer (id === 999 in the shell/window mock) cannot
+      // acknowledge this machine's GitHub CLI auth notice even if subscribed.
+      const remoteSender = { id: 999 };
+      vi.mocked(subscribersForChannel).mockReturnValueOnce([remoteSender as never]);
+      await handler?.({ sender: remoteSender });
+      expect(acknowledge).toHaveBeenCalledTimes(1);
     } finally {
       acknowledge.mockRestore();
+    }
+  });
+
+  it("isolates local PR auto-dispatch budget and bundled Git LFS ack IPC from remote federation viewers", async () => {
+    const {
+      APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL,
+      APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL,
+      BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { subscribersForChannel } = await import("../shell/window-channels");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const getBudget = vi.spyOn(appServerService, "getPrAutoDispatchBudgetStatus");
+    const resumeBudget = vi.spyOn(appServerService, "resumePrAutoDispatchBudget");
+    const ackLfs = vi.spyOn(appServerService, "acknowledgeBundledGitLfsAdvisory")
+      .mockImplementation(() => {});
+    registerAppServerIpcHandlers();
+    const remoteSender = { id: 999 };
+    try {
+      await expect(
+        handlers.get(APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL)?.({ sender: remoteSender }),
+      ).resolves.toEqual({ availableTokens: 0, capacity: 0, refillPerMinute: 0, paused: false });
+      expect(getBudget).not.toHaveBeenCalled();
+
+      await expect(
+        handlers.get(APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL)?.({ sender: remoteSender }),
+      ).rejects.toThrow("A remote window cannot resume this machine's PR auto-dispatch budget.");
+      expect(resumeBudget).not.toHaveBeenCalled();
+
+      vi.mocked(subscribersForChannel).mockReturnValueOnce([remoteSender as never]);
+      await handlers.get(BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL)?.({ sender: remoteSender });
+      expect(ackLfs).not.toHaveBeenCalled();
+    } finally {
+      getBudget.mockRestore();
+      resumeBudget.mockRestore();
+      ackLfs.mockRestore();
     }
   });
 
