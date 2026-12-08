@@ -535,22 +535,57 @@ describe("Factory dropdown, popover, menu, and surface interaction invariants (j
       }),
     ).toEqual([]);
 
-    // Simulate a row near the bottom edge of the viewport: menu must flip above its trigger.
-    const originalInnerHeight = window.innerHeight;
-    Object.defineProperty(window, "innerHeight", { configurable: true, value: 400 });
-    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(new DOMRect(300, 360, 28, 28));
+    // Mirror factory.css: `.factory-backlog--v31` owns `overflow: auto` while
+    // `.factory-backlog__list` stays `overflow: visible` and hugs its rows.
+    const backlogEl = container.querySelector<HTMLElement>(".factory-backlog--v31")!;
     const listEl = container.querySelector<HTMLElement>(".factory-backlog__list")!;
-    vi.spyOn(listEl, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 420, 300));
+    backlogEl.style.overflowY = "auto";
+    listEl.style.overflowY = "visible";
+
+    const originalInnerHeight = window.innerHeight;
+    let mockBacklogRect = new DOMRect(0, 80, 420, 680);
+    let mockListRect = new DOMRect(0, 140, 420, 56);
+    let mockTriggerRect = new DOMRect(300, 152, 28, 28);
     const originalProtoRect = HTMLElement.prototype.getBoundingClientRect;
     const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === backlogEl) return mockBacklogRect;
+      if (this === listEl) return mockListRect;
+      if (this === trigger) return mockTriggerRect;
       if (this.classList.contains("factory-brow-menu")) {
-        return new DOMRect(180, 392, 170, 96);
+        return new DOMRect(180, mockTriggerRect.bottom + 4, 170, 96);
       }
       return originalProtoRect.call(this);
     });
     try {
+      // 1. Short backlog where `.factory-backlog__list` hugs the row, but
+      // `.factory-backlog--v31` has plenty of room below: must stay "below".
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
       fireEvent.click(trigger);
-      const menu = document.querySelector<HTMLElement>(".factory-brow-menu");
+      let menu = document.querySelector<HTMLElement>(".factory-brow-menu");
+      expect(menu).not.toBeNull();
+      expect(menu!.getAttribute("data-placement")).toBe("below");
+      fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape", code: "Escape" });
+
+      // 2. Row near the top of `.factory-backlog--v31` in a tight scrollpane:
+      // `spaceAbove` is bounded by `backlogEl.top` (300), not viewport top (0),
+      // so the menu must stay "below" instead of clipping above the pane.
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
+      mockBacklogRect = new DOMRect(0, 300, 420, 100);
+      mockListRect = new DOMRect(0, 304, 420, 44);
+      mockTriggerRect = new DOMRect(300, 310, 28, 28);
+      fireEvent.click(trigger);
+      menu = document.querySelector<HTMLElement>(".factory-brow-menu");
+      expect(menu).not.toBeNull();
+      expect(menu!.getAttribute("data-placement")).toBe("below");
+      fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape", code: "Escape" });
+
+      // 3. Row near the bottom edge of `.factory-backlog--v31`: menu flips "above".
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
+      mockBacklogRect = new DOMRect(0, 80, 420, 320);
+      mockListRect = new DOMRect(0, 120, 420, 360);
+      mockTriggerRect = new DOMRect(300, 360, 28, 28);
+      fireEvent.click(trigger);
+      menu = document.querySelector<HTMLElement>(".factory-brow-menu");
       expect(menu).not.toBeNull();
       expect(menu!.getAttribute("data-placement")).toBe("above");
       expect(checkLabelContentNameMatch(menu!)).toEqual([]);

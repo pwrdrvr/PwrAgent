@@ -280,21 +280,29 @@ export function checkInteractiveHitTests(
     // Intersect with any scrollable ancestor's visible scrollport so items
     // scrolled off-screen inside a nested pane (e.g. a stacked queue rail
     // above a detail drawer) are not mistakenly probed over the sibling pane.
+    // Stop at any `position: fixed` ancestor because fixed layers escape outer
+    // scrolling ancestors.
     const computedStyle = getComputedStyle(control);
     if (computedStyle.position !== "fixed") {
       for (let anc = control.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
         const ancStyle = getComputedStyle(anc);
         const clipsScrollX = ancStyle.overflowX === "auto" || ancStyle.overflowX === "scroll";
         const clipsScrollY = ancStyle.overflowY === "auto" || ancStyle.overflowY === "scroll";
-        if (!clipsScrollX && !clipsScrollY) continue;
-        const ancRect = anc.getBoundingClientRect();
-        if (clipsScrollX) {
-          minX = Math.max(minX, ancRect.left);
-          maxX = Math.min(maxX, ancRect.left + anc.clientWidth);
+        if (clipsScrollX || clipsScrollY) {
+          const ancRect = anc.getBoundingClientRect();
+          if (clipsScrollX) {
+            const innerLeft = ancRect.left + anc.clientLeft;
+            minX = Math.max(minX, innerLeft);
+            maxX = Math.min(maxX, innerLeft + anc.clientWidth);
+          }
+          if (clipsScrollY) {
+            const innerTop = ancRect.top + anc.clientTop;
+            minY = Math.max(minY, innerTop);
+            maxY = Math.min(maxY, innerTop + anc.clientHeight);
+          }
         }
-        if (clipsScrollY) {
-          minY = Math.max(minY, ancRect.top);
-          maxY = Math.min(maxY, ancRect.top + anc.clientHeight);
+        if (ancStyle.position === "fixed") {
+          break;
         }
       }
     }

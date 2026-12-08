@@ -65,6 +65,16 @@ export interface UnifiedBacklogRow {
   externalUrl?: string;
 }
 
+function findVerticalClipAncestor(element: HTMLElement): HTMLElement | null {
+  for (let anc = element.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+    const overflowY = getComputedStyle(anc).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll" || overflowY === "hidden" || overflowY === "clip") {
+      return anc;
+    }
+  }
+  return element.closest<HTMLElement>(".factory-backlog");
+}
+
 function BacklogRowMenu(props: {
   row: UnifiedBacklogRow;
   onPromote?: () => void;
@@ -89,12 +99,16 @@ function BacklogRowMenu(props: {
     if (!triggerEl || !menuEl) return;
     const triggerRect = triggerEl.getBoundingClientRect();
     const menuHeight = menuEl.getBoundingClientRect().height;
-    const scrollHost = triggerEl.closest<HTMLElement>(".factory-backlog__list");
-    const clipBottom = scrollHost
-      ? Math.min(window.innerHeight, scrollHost.getBoundingClientRect().bottom)
+    const clipHost = findVerticalClipAncestor(triggerEl);
+    const hostRect = clipHost?.getBoundingClientRect();
+    const hostInnerTop = hostRect && clipHost ? hostRect.top + clipHost.clientTop : 0;
+    const hostInnerBottom = hostRect && clipHost
+      ? (clipHost.clientHeight > 0 ? hostInnerTop + clipHost.clientHeight : hostRect.bottom)
       : window.innerHeight;
+    const clipTop = Math.max(0, hostInnerTop);
+    const clipBottom = Math.min(window.innerHeight, hostInnerBottom);
     const spaceBelow = clipBottom - triggerRect.bottom - 4;
-    const spaceAbove = triggerRect.top - 4;
+    const spaceAbove = triggerRect.top - clipTop - 4;
     setOpenAbove(spaceBelow < menuHeight + 4 && spaceAbove > spaceBelow);
   }, [open]);
 

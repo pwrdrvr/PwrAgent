@@ -9,6 +9,8 @@ const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-
 const FACTORY_VIEWPORT_MATRIX: ReadonlyArray<{ label: string; width: number; height: number }> = [
   { label: "wide-1440", width: 1440, height: 900 },
   { label: "standard-1200", width: 1200, height: 840 },
+  { label: "medium-980", width: 980, height: 800 },
+  { label: "narrow-780", width: 780, height: 760 },
   { label: "compact-720", width: 720, height: 760 },
   { label: "min-420", width: 420, height: 760 },
 ];
@@ -373,7 +375,7 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await page.mouse.click(width - 10, 12);
         await expect(page.getByTestId("factory-drafts-popover")).toHaveCount(0);
 
-        // 4. Backlog row menu
+        // 4. Backlog row menu (both spacious below and bottom-edge upward flip)
         await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
         await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
@@ -396,6 +398,32 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         await expect(page.locator(".factory-brow-menu")).toBeVisible();
         await page.mouse.click(width - 10, 12);
         await expect(page.locator(".factory-brow-menu")).toHaveCount(0);
+
+        // Pin the last Backlog row trigger right above the bottom of the
+        // Backlog scrollport so opening its menu exercises the upward flip.
+        const lastRowTrigger = page.locator(".factory-brow-menu-wrap button[aria-haspopup='menu']").last();
+        const triggerOffsetFromTop = await lastRowTrigger.evaluate((el) => {
+          const host = el.closest<HTMLElement>(".factory-backlog--v31");
+          if (host) host.scrollTop = 0;
+          return Math.ceil(el.getBoundingClientRect().bottom);
+        });
+        await page.setViewportSize({ width, height: Math.max(360, triggerOffsetFromTop + 20) });
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        await lastRowTrigger.click();
+        const flippedMenu = page.locator(".factory-brow-menu");
+        await expect(flippedMenu).toBeVisible();
+        await expect(flippedMenu).toHaveAttribute("data-placement", "above");
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        const flippedMenuCheck = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+          ".factory-brow-menu",
+          { surface: "factory-backlog-row-menu-bottom-edge" },
+        ));
+        expect(flippedMenuCheck.hitTestedControls, `Bottom-edge Backlog menu controls at ${width}px`).toBeGreaterThan(0);
+        expect(flippedMenuCheck.violations, `Bottom-edge Backlog menu at ${width}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(flippedMenu).toHaveCount(0);
+        await page.setViewportSize({ width, height: 840 });
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
 
         // 5. Merge all ready modal sheet (on Queue view)
         await page.getByTestId("factory-views").getByRole("tab", { name: /^Queue/ }).click();

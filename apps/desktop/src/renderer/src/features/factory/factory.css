@@ -7411,20 +7411,13 @@
   .factory-split {
     --factory-rail-w: 320px;
   }
-}
 
-@container (max-width: 960px) {
   .factory-freshness {
     display: none;
   }
 }
 
-@container (max-width: 760px) {
-  .factory-split {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 46% minmax(0, 1fr);
-  }
-
+@container (max-width: 880px) {
   .factory-viewbar {
     grid-template-columns: minmax(0, 1fr) auto;
     height: auto;
@@ -7437,6 +7430,13 @@
     grid-column: 1 / -1;
     grid-row: 2;
     justify-self: start;
+  }
+}
+
+@container (max-width: 760px) {
+  .factory-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 46% minmax(0, 1fr);
   }
 }
 
