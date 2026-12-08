@@ -677,8 +677,9 @@ export class ReplayResearchService {
     }
     for (const key of [...this.queuedResumes.keys()]) if (key.startsWith(`${id}:`)) await this.withdrawResume(id, key.slice(id.length + 1), actor);
     await this.cancelCoordinatorReviewNotices(id);
-    for (const approach of this.requireRun(id).approaches) {
-      const key = `${id}:${approach.id}`;
+    for (const { id: approachId } of this.requireRun(id).approaches) {
+      const approach = this.requireApproach(this.requireRun(id), approachId);
+      const key = `${id}:${approachId}`;
       const resume = this.queuedResumes.get(key);
       if (resume && (!resume.turnId || approach.worker?.turnId !== resume.turnId)) continue;
       if (!resume && this.pendingStarts.has(key)) continue;
@@ -861,14 +862,18 @@ export class ReplayResearchService {
       if (!approach || approach.worker?.turnId === turnId) continue;
       if (this.queuedResumes.get(`${run.id}:${approach.id}`)?.withdrawal) continue;
       const newcomer = !researchApproachOccupiesSlot(approach);
+      const wasUnconfirmed = approach.state === "unknown" && approach.turnSince === undefined;
       this.append(run, `observed-start:${approach.id}:${turnId}`, this.operator(run), {
         type: "worker", approachId: approach.id, state: "running", worker: { ...thread, turnId },
+        ...(wasUnconfirmed ? { note: "The worker turn started." } : {}),
       });
       this.queuedResumes.delete(`${run.id}:${approach.id}`);
       const current = this.requireRun(run.id);
-      if ((newcomer && current.activeWorkers > current.workerLimit) || !this.canAdmitApproach(current, approach)) cancellations.push(this.stopWorker(run.id, approach.id, this.operator(run)).then(() => {
-        if (!this.closed) this.finishStopping(this.requireRun(run.id));
-      }));
+      if ((newcomer && current.activeWorkers > current.workerLimit) || !this.canAdmitApproach(current, approach)) {
+        cancellations.push(this.stopWorker(run.id, approach.id, this.operator(run), wasUnconfirmed ? "The worker was stopped." : undefined).then(() => {
+          if (!this.closed) this.finishStopping(this.requireRun(run.id));
+        }));
+      }
     }
     return Promise.all(cancellations).then(() => undefined);
   }

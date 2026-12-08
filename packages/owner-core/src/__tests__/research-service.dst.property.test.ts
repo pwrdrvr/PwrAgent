@@ -1353,9 +1353,74 @@ describe("ResearchService DST", () => {
         status: "stopped",
         reason: "stopped: Stop during resume",
         activeWorkers: 0,
-        approaches: [{ state: "stopped" }],
+        approaches: [{ state: "stopped", note: "The worker was stopped." }],
       });
       expect(wheel.activeCount).toBe(0);
+    } finally {
+      owner2.close();
+    }
+  });
+
+  it("retries a late admitted turn whose interrupt failed while stopping another worker", async () => {
+    const storage = new MemoryResearchStorage();
+    const wheel = new VirtualTimerWheel();
+    const alive = new Set(["owner-1"]);
+    const workers: ResearchThread[] = [
+      { backend: "codex", threadId: "w-1" },
+      { backend: "codex", threadId: "w-2" },
+    ];
+    let spawned = 0;
+    const owner1 = new ResearchService(storage, basePorts("owner-1", wheel, alive, {
+      spawn: async (_context, _task, _title, _mode, onCreated) => {
+        const worker = workers[spawned++]!;
+        onCreated(worker);
+        return { ...worker, turnId: `t-old-${spawned}` };
+      },
+    }));
+    const { id } = await owner1.start({
+      objective: "Retry a worker admitted during stop",
+      workspaceMode: "none",
+      approaches: [{ title: "A1", task: "Task 1" }, { title: "A2", task: "Task 2" }],
+    }, COORDINATOR_AGENT);
+    alive.delete("owner-1");
+    owner1.close();
+
+    const firstInterrupt = deferred();
+    const releaseFirstInterrupt = deferred();
+    const interruptedTurns: Array<string | undefined> = [];
+    alive.add("owner-2");
+    const owner2 = new ResearchService(storage, basePorts("owner-2", wheel, alive, {
+      notify: async () => ({}),
+      stop: async ({ turnId }) => {
+        const firstAttempt = !interruptedTurns.includes(turnId);
+        interruptedTurns.push(turnId);
+        if (turnId === "t-resumed-1") {
+          firstInterrupt.resolve();
+          await releaseFirstInterrupt.promise;
+        } else if (firstAttempt) {
+          throw new Error("Transient interrupt failure");
+        }
+      },
+    }));
+    try {
+      owner2.initialize();
+      await owner2.update(id, "resume-1", { action: "resume" }, OPERATOR);
+      await owner2.observeStart(workers[0]!, "t-resumed-1");
+      const stopping = owner2.stop(id, OPERATOR, "stopped", "Stop both workers");
+      await firstInterrupt.promise;
+      try {
+        await owner2.observeStart(workers[1]!, "t-resumed-2");
+        expect(storage.get(id)?.approaches[1]).toMatchObject({
+          state: "unknown",
+          worker: { turnId: "t-resumed-2" },
+        });
+      } finally {
+        releaseFirstInterrupt.resolve();
+        await stopping;
+      }
+
+      expect(interruptedTurns).toEqual(["t-resumed-1", "t-resumed-2", "t-resumed-2"]);
+      expect(storage.header(id)).toMatchObject({ status: "stopped", activeWorkers: 0 });
     } finally {
       owner2.close();
     }

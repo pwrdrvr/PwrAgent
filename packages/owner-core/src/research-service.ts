@@ -960,9 +960,11 @@ export class ResearchService {
     if (!this.ownsRun(id)) return this.requireHeader(id);
     // An approach that holds no slot has ended, stopped or failed with no revision pending. A start or
     // resume still in flight checks the run itself once it settles; its worker's recorded turn may be stale.
-    for (const approach of this.storage.approaches(id, { occupying: true })) {
+    for (const { id: approachId } of this.storage.approaches(id, { occupying: true })) {
       if (!this.ownsRun(id)) return this.requireHeader(id);
-      const resume = this.queuedResumes.get(id)?.get(approach.id);
+      // Earlier interrupts can yield to an admission or terminal event for this worker.
+      const approach = this.requireApproach(id, approachId);
+      const resume = this.queuedResumes.get(id)?.get(approachId);
       if (resume ? !resume.turnId || resume.turnId !== approach.worker?.turnId : this.pendingStarts.get(id)?.has(approach.id)) continue;
       if (approach.state === "starting" && !resume) await this.withdrawResume(id, approach.id, actor);
       else if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
@@ -1164,14 +1166,18 @@ export class ResearchService {
       if (this.queuedResumes.get(run.id)?.get(approach.id)?.withdrawal) continue;
       // A worker that held no slot takes one now. It may only below the worker count; one already holding a slot keeps it.
       const newcomer = !researchApproachOccupiesSlot(approach);
+      const wasUnconfirmed = approach.state === "unknown" && approach.turnSince === undefined;
       this.append(run, `observed-start:${approach.id}:${turnId}`, this.operator(run), {
         type: "worker", approachId: approach.id, state: "running", worker: { ...thread, turnId },
+        ...(wasUnconfirmed ? { note: "The worker turn started." } : {}),
       });
       this.forgetQueuedResume(run.id, approach.id);
       const current = this.requireHeader(run.id);
-      if ((newcomer && current.activeWorkers > current.workerLimit) || !this.canAdmitApproach(current, approach)) cancellations.push(this.stopWorker(run.id, approach.id, this.operator(run)).then(() => {
-        if (!this.closed) this.finishStopping(this.requireHeader(run.id));
-      }));
+      if ((newcomer && current.activeWorkers > current.workerLimit) || !this.canAdmitApproach(current, approach)) {
+        cancellations.push(this.stopWorker(run.id, approach.id, this.operator(run), wasUnconfirmed ? "The worker was stopped." : undefined).then(() => {
+          if (!this.closed) this.finishStopping(this.requireHeader(run.id));
+        }));
+      }
     }
     return Promise.all(cancellations).then(() => undefined);
   }
