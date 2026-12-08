@@ -625,7 +625,12 @@ export function useThreadPinOrdering(params: {
       if (pointerEvent.pointerId === session.pointerId) cancel();
     };
     const cancelOnEscape = (keyboardEvent: globalThis.KeyboardEvent): void => {
-      if (keyboardEvent.key !== "Escape") return;
+      if (keyboardEvent.key !== "Escape" || keyboardEvent.defaultPrevented
+        || keyboardEvent.isComposing || session.canceled) return;
+      if (session.activated) {
+        keyboardEvent.preventDefault();
+        keyboardEvent.stopPropagation();
+      }
       session.canceled = true;
       deactivateThreadPinDrag(session);
     };
@@ -634,7 +639,7 @@ export function useThreadPinOrdering(params: {
       window.removeEventListener("pointerup", stop);
       window.removeEventListener("pointercancel", cancelOnPointer);
       window.removeEventListener("blur", cancel);
-      window.removeEventListener("keydown", cancelOnEscape);
+      window.removeEventListener("keydown", cancelOnEscape, true);
       session.scrollElement?.removeEventListener("scroll", onScroll);
     };
     session.removeListeners = removeListeners;
@@ -648,7 +653,7 @@ export function useThreadPinOrdering(params: {
     window.addEventListener("pointerup", stop);
     window.addEventListener("pointercancel", cancelOnPointer);
     window.addEventListener("blur", cancel);
-    window.addEventListener("keydown", cancelOnEscape);
+    window.addEventListener("keydown", cancelOnEscape, true);
   };
 
   useEffect(

@@ -70,6 +70,7 @@ import {
 } from "../../forge-automation/thread-hands-off";
 import type { Editor } from "@tiptap/react";
 import { ComposerTiptapInput } from "../../composer/ComposerTiptapInput";
+import { ThreadFindBar } from "../../thread-detail/ThreadFindBar";
 import {
   documentTabStops,
   pressEscape,
@@ -6457,7 +6458,84 @@ describe("Sidebar", () => {
     expect(onArchiveThread).toHaveBeenCalledWith(sharedThread);
   });
 
-  it("asks for composer focus only after a real mouse press on the row", () => {
+  it("requests composer focus on Escape from the open thread row", async () => {
+    const onRequestComposerFocus = vi.fn();
+    const onSelectThread = vi.fn();
+    const otherThread = { ...sharedThread, id: "thread-2", title: "Other thread" };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={[sharedThread, otherThread]}
+        loading={false}
+        selectedItemKey="codex:thread-1"
+        threads={[sharedThread, otherThread]}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onRequestComposerFocus={onRequestComposerFocus}
+        onSelectThread={onSelectThread}
+      />,
+    );
+    const otherRow = screen.getByRole("button", { name: otherThread.title });
+    otherRow.focus();
+    fireEvent.keyDown(otherRow, { key: "Escape" });
+
+    const openRow = screen.getByRole("button", { name: sharedThread.title });
+    openRow.focus();
+    fireEvent.keyDown(openRow, { key: "Escape", shiftKey: true });
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    await waitFor(() => expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(openRow));
+    expect(onSelectThread).not.toHaveBeenCalled();
+  });
+
+  it("dismisses Find before Escape can hand off the open row's focus", () => {
+    const onRequestComposerFocus = vi.fn();
+    function SidebarWithFind() {
+      const transcriptRef = useRef<HTMLDivElement>(null);
+      const [findOpen, setFindOpen] = useState(true);
+      return (
+        <>
+          <Sidebar
+            backends={backends}
+            browseMode="recents"
+            directories={directories}
+            inboxThreads={[sharedThread]}
+            loading={false}
+            selectedItemKey="codex:thread-1"
+            threads={[sharedThread]}
+            onBrowseModeChange={() => undefined}
+            onCreateThread={async () => undefined}
+            onOpenLaunchpad={async () => undefined}
+            onRequestComposerFocus={onRequestComposerFocus}
+            onSelectThread={() => undefined}
+          />
+          <div ref={transcriptRef} />
+          {findOpen && <ThreadFindBar containerRef={transcriptRef} onClose={() => setFindOpen(false)} />}
+        </>
+      );
+    }
+    render(<SidebarWithFind />);
+    const find = screen.getByRole("search", { name: "Find in thread" });
+    const openRow = screen.getByRole("button", { name: sharedThread.title });
+    act(() => openRow.focus());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(find).not.toBeInTheDocument();
+    expect(openRow).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(openRow);
+  });
+
+  it("asks for composer focus on selection only after a real mouse press on the row", () => {
     const onSelectThread = vi.fn();
     render(
       <Sidebar
@@ -9214,6 +9292,7 @@ describe("Sidebar", () => {
 
   it("keeps an escaped directory pin drag canceled through release", async () => {
     const onReorderThreadPins = vi.fn(async () => undefined);
+    const onRequestComposerFocus = vi.fn();
 
     render(
       <Sidebar
@@ -9229,13 +9308,13 @@ describe("Sidebar", () => {
         onCreateThread={async () => undefined}
         onOpenLaunchpad={async () => undefined}
         onReorderThreadPins={onReorderThreadPins}
+        onRequestComposerFocus={onRequestComposerFocus}
         onSelectThread={() => undefined}
       />,
     );
 
-    const row = screen
-      .getByRole("button", { name: /Cross-project cleanup/i })
-      .closest(".thread-row-shell");
+    const openRow = screen.getByRole("button", { name: /Cross-project cleanup/i });
+    const row = openRow.closest(".thread-row-shell");
     vi.spyOn(row!, "getBoundingClientRect").mockReturnValue({
       bottom: 200,
       height: 100,
@@ -9256,12 +9335,17 @@ describe("Sidebar", () => {
       expect(appendTarget).toHaveClass("is-drop-target-before");
     });
 
-    fireEvent.keyDown(window, { key: "Escape" });
+    act(() => openRow.focus());
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.keyDown(openRow, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
     expect(
       screen.queryByRole("separator", {
         name: "Pin thread after pinned threads for PwrAgent",
       }),
     ).not.toBeInTheDocument();
+    expect(openRow).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
     releaseThreadPinPointer({ x: 50, y: 90 });
     expect(onReorderThreadPins).not.toHaveBeenCalled();
   });

@@ -3948,13 +3948,25 @@ function DesktopAppShell(props: {
   // draft's composer it runs the discard itself, exactly as Cancel does.
   const [launchpadCancelRequest, setLaunchpadCancelRequest] =
     useState<{ directoryKey: string; id: number }>();
-  // A mouse click on a sidebar row hands focus to that thread's composer.
-  // The shell owns its lifetime across composer unmounts and delayed loads.
+  // The shell keeps focus requests alive across composer unmounts and delayed loads.
   const [composerFocusRequest, setComposerFocusRequest] =
     useState<ThreadViewProps["composerFocusRequest"]>();
   const composerFocusRequestIdRef = useRef(0);
   const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
     setComposerFocusRequest((current) => current?.id === id ? undefined : current);
+  });
+  const requestComposerFocus = (threadKey: string, origin: HTMLElement, trigger?: "sidebar-escape"): void => {
+    setComposerFocusRequest({
+      threadKey,
+      id: ++composerFocusRequestIdRef.current,
+      origin,
+      trigger,
+    });
+  };
+  const handleSidebarComposerFocus = useEventCallback((origin: HTMLElement) => {
+    if (mainView === "thread" && navigation.selectedItemKey) {
+      requestComposerFocus(navigation.selectedItemKey, origin, "sidebar-escape");
+    }
   });
   // A ⌘K jump picks a thread to work in, so the keyboard goes to its
   // composer. Focus waits on the main pane: left alone, the closing palette
@@ -3968,11 +3980,7 @@ function DesktopAppShell(props: {
   const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
     const origin = mainRef.current;
     if (!origin || document.activeElement !== origin) return;
-    setComposerFocusRequest({
-      threadKey: threadSummaryIdentityKey(thread),
-      id: ++composerFocusRequestIdRef.current,
-      origin,
-    });
+    requestComposerFocus(threadSummaryIdentityKey(thread), origin);
   };
   useEffect(() => {
     if (!composerFocusRequest) {
@@ -4786,15 +4794,14 @@ function DesktopAppShell(props: {
               openSettingsSection(undefined);
             }}
             onOpenProfile={profiles.openProfile}
+            onRequestComposerFocus={handleSidebarComposerFocus}
             onSelectThread={(thread, options) => {
               setMainView("thread");
-              setComposerFocusRequest(options?.focusComposer && options.focusOrigin
-                ? {
-                  threadKey: threadSummaryIdentityKey(thread),
-                  id: ++composerFocusRequestIdRef.current,
-                  origin: options.focusOrigin,
-                }
-                : undefined);
+              if (options?.focusComposer && options.focusOrigin) {
+                requestComposerFocus(threadSummaryIdentityKey(thread), options.focusOrigin);
+              } else {
+                setComposerFocusRequest(undefined);
+              }
               navigation.selectThread(thread);
             }}
             threadJumpOpen={threadJump.open}

@@ -679,11 +679,10 @@ export type ComposerProps = {
   /** Retire the restore request so a later composer mount cannot replay it. */
   onDraftRestoreHandled?: (id: number) => void;
   /**
-   * Focus the input once this composer shows the named thread and can take
-   * input. Sent for a mouse click on the thread's sidebar row only; each id
-   * focuses once.
+   * Move focus from the request's origin to the matching Reply editor once
+   * per id. Sidebar Escape can focus an editable draft while sending is disabled.
    */
-  focusRequest?: { threadKey: string; id: number; origin: HTMLElement };
+  focusRequest?: { threadKey: string; id: number; origin: HTMLElement; trigger?: "sidebar-escape" };
   onFocusRequestHandled?: (id: number) => void;
   /**
    * Appends text to the named thread's draft, on a new line when the draft
@@ -5182,8 +5181,7 @@ function useComposerController(props: ComposerProps) {
     // submitReplyText is recreated each render; the id guard sends once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.replySubmission, props.disabled, props.thread?.id, props.thread?.source, composerRequestOwner]);
-  // A mouse click on a sidebar row. The request can arrive before this
-  // composer shows the clicked thread, or while it is still disabled, so it
+  // A request can arrive before the selected thread's editor is ready, so it
   // waits for readiness and the editor's scope transition to commit. It yields
   // when focus has moved on from the row, so a slow load never pulls the
   // operator out of a field they went to since.
@@ -5195,7 +5193,8 @@ function useComposerController(props: ComposerProps) {
       || handledFocusRequestIdRef.current === request.id
       || !props.thread
       || threadSummaryIdentityKey(props.thread) !== request.threadKey
-      || props.disabled
+      // Escape targets the editor. It can accept draft edits while sending is disabled.
+      || (props.disabled && request.trigger !== "sidebar-escape")
       || editorScope.scopeKey !== composerScopeKey
       || !inputRef.current
     ) {

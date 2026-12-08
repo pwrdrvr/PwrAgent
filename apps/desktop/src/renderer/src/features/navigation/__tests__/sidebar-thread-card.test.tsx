@@ -127,6 +127,7 @@ type SidebarParams = {
   onMarkThreadsSeen?: (threads: NavigationThreadSummary[]) => Promise<void>;
   onSetThreadPin?: (thread: NavigationThreadSummary, pinned: boolean) => Promise<void>;
   onRevealPath?: (path: string, label: string) => void;
+  onRequestComposerFocus?: (origin: HTMLElement) => void;
   onSelectThread?: (thread: NavigationThreadSummary) => void;
   onOpenThreadTerminal?: (threadKey: string, cwd?: string, remote?: unknown) => void;
   applications?: DesktopApplicationsSnapshot;
@@ -162,6 +163,7 @@ function sidebarElement(params: SidebarParams) {
       onMarkThreadsSeen={params.onMarkThreadsSeen}
       onOpenLaunchpad={async () => undefined}
       onRevealPath={params.onRevealPath}
+      onRequestComposerFocus={params.onRequestComposerFocus}
       onSelectThread={params.onSelectThread ?? (() => undefined)}
       onOpenThreadTerminal={params.onOpenThreadTerminal}
       onSetThreadPin={params.onSetThreadPin}
@@ -398,6 +400,25 @@ describe("sidebar thread card", () => {
     expect(card()).toHaveTextContent("Thread b");
     fireEvent.focusOut(next, { relatedTarget: document.body });
     expect(card()).toBeNull();
+  });
+
+  it("dismisses the keyboard-opened thread card before Escape hands off row focus", () => {
+    const onRequestComposerFocus = vi.fn();
+    renderSidebar({ threads: [thread("a")], selectedItemKey: "codex:a", onRequestComposerFocus });
+    const open = screen.getByRole("button", { name: "Thread a" });
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => open.focus());
+    expect(card()).toHaveTextContent("Thread a");
+
+    fireEvent.keyDown(open, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(card()).toBeNull();
+    expect(open).toHaveFocus();
+    expect(onRequestComposerFocus).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(open, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(0));
+    expect(onRequestComposerFocus).toHaveBeenCalledExactlyOnceWith(open);
   });
 
   // Oracle: the card is enterable. From a row, the pointer may cross the

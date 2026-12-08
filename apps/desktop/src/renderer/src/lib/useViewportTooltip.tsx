@@ -525,6 +525,8 @@ export function useViewportTooltip(options: {
      * portal, outside this card's element. A press in it is a press in this card.
      */
     getNestedSurface?: () => HTMLElement | null;
+    /** Claim Escape from the visible card or its anchor. */
+    claimEscape?: boolean;
   };
 }): {
   /**
@@ -1142,9 +1144,16 @@ export function useViewportTooltip(options: {
       },
     );
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        hide();
+      if (event.key !== "Escape") return;
+      const surface = tooltipRef.current;
+      const target = event.target;
+      if (interactiveRef.current?.claimEscape && surface && target instanceof Node
+        && (surface.contains(target) || targetRef.current?.contains(target))) {
+        if (event.defaultPrevented || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
       }
+      hide();
     };
     // A press inside an enterable card is on one of its controls.
     const onPointerOrContextMenu = (event: Event): void => {
