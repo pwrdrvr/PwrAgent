@@ -797,6 +797,7 @@ jobs:
         env:
           PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/first
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         timeout-minutes: 20
@@ -823,6 +824,7 @@ jobs:
         shell: bash
         env:
           PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
@@ -846,6 +848,16 @@ jobs:
         with:
           name: windows-main-unit-retry-lane-${{ matrix.lane }}
           path: .local/ci/retry/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Git bundle handoff timings and Trace2
+        if: ${{ !cancelled() && always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-main-git-bundle-handoff-lane-${{ matrix.lane }}-attempt-${{ github.run_attempt }}
+          path: .local/ci/git-bundle-handoff/
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
@@ -1542,6 +1554,7 @@ jobs:
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
           # Test-only phase evidence for the v1.4.12 native relay timeout.
           PWRAGENT_NATIVE_ORACLE_PROFILE: ${{ github.workspace }}/.local/ci/native-relay-profile.jsonl
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/first
         run: |
           if [[ "$UNIT_MODE" == "selected" ]]; then
             pnpm exec node scripts/ci/run-pr-test-impact.mjs unit macos ${{ matrix.lane }}
@@ -1560,6 +1573,7 @@ jobs:
         env:
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
+          PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR: ${{ github.workspace }}/.local/ci/git-bundle-handoff/retry
         run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
 
       - name: Record retry slice
@@ -1583,6 +1597,7 @@ jobs:
           path: |
             .local/ci/macos-unit-results.json
             .local/ci/native-relay-profile.jsonl
+            .local/ci/git-bundle-handoff/
             .local/ci/retry/
           include-hidden-files: true
           if-no-files-found: ignore
