@@ -78,6 +78,28 @@ describe("EvacuateDialog", () => {
     });
   });
 
+  it("folds unavailable machines and handoff options until asked", async () => {
+    renderDialog();
+    await waitFor(() => expect(screen.getAllByText("PwrAgent")).toHaveLength(2));
+    expect(screen.getByRole("radio", { name: "Studio" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("radio", { name: /^old-mbp/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "1 unavailable machine" }));
+    expect(screen.getByRole("radio", { name: /^old-mbp/ })).toBeDisabled();
+
+    const options = screen.getByRole("button", { name: /^Handoff options/ });
+    expect(options).toHaveAttribute("aria-expanded", "false");
+    expect(options).toHaveTextContent("Same agent as each thread · Agent writes the summary");
+    expect(screen.queryByRole("radio", { name: "Transcript digest" })).toBeNull();
+    fireEvent.click(options);
+    expect(screen.getByRole("radio", { name: "Transcript digest" })).toBeInTheDocument();
+  });
+
+  it("lists unavailable machines when none can take work", () => {
+    renderDialog({ targets: [{ instanceId: "pwr_old", label: "old-mbp", availability: "offline" }] });
+    expect(screen.getByRole("radio", { name: /^old-mbp/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /unavailable machine/ })).toBeNull();
+  });
+
   it("takes a typed path for a project the receiver lacks", async () => {
     const props = renderDialog();
     await waitFor(() => expect(screen.getByRole("button", { name: "Choose path" })).toBeInTheDocument());
@@ -93,6 +115,7 @@ describe("EvacuateDialog", () => {
     fireEvent.blur(reopenedInput);
     // Unread threads are selected by default; a path is all it was missing.
     expect(screen.getByRole("checkbox", { name: "Spike: tart labs" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: /^Handoff options/ }));
     fireEvent.click(screen.getByRole("radio", { name: "Transcript digest" }));
     fireEvent.click(screen.getByRole("button", { name: "Move 3 Threads to Studio" }));
     expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
@@ -364,6 +387,7 @@ describe("EvacuationHost", () => {
       ) as never,
       onStart,
     });
+    fireEvent.click(screen.getByRole("button", { name: /^Handoff options/ }));
     await waitFor(() => {
       fireEvent.click(screen.getByRole("combobox", { name: "Continue with" }));
       expect(screen.getByRole("option", { name: "Claude" })).toBeInTheDocument();
