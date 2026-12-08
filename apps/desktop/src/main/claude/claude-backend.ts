@@ -4863,18 +4863,27 @@ function claudeFilesUnavailableReason(detail: string | undefined): string {
 }
 
 /** The item event for a Claude tool row. */
-function claudeActivityItem(entry: AppServerThreadActivityEntry, output?: string, images: AppServerThreadImagePart[] = []) {
+export function claudeActivityItem(
+  entry: AppServerThreadActivityEntry,
+  output?: string,
+  images: AppServerThreadImagePart[] = entry.details.flatMap((detail) => detail.images ?? []),
+) {
   const detail = entry.details[0];
   const command = claudeShellCommand(detail);
   if (command !== undefined) {
     return {
       id: entry.id, status: entry.status, type: "commandExecution", command,
       ...(output !== undefined ? { aggregatedOutput: output } : {}),
+      ...(images.length ? { images } : {}),
     };
   }
   const contentItems = [
     ...(output !== undefined && (output || !images.length) ? [{ type: "inputText", text: output }] : []),
-    ...images.map((image) => ({ type: "inputImage", imageUrl: image.url })),
+    ...images.map((image) => ({
+      type: "inputImage",
+      imageUrl: image.url,
+      ...(image.alt ? { alt: image.alt } : {}),
+    })),
   ];
   const tool = detail?.command?.source === "tool" ? detail.command.rawCommand : undefined;
   const args = detail ? claudeToolCallArguments(detail) : undefined;

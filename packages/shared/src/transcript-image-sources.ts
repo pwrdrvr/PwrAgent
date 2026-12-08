@@ -4,6 +4,7 @@ import { formatToolIdentifier } from "./tool-activity";
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
 type ParsedUrl = {
+  href: string;
   protocol: string;
   host: string;
   hostname: string;
@@ -347,6 +348,20 @@ function asImageSourceRecord(value: unknown): Record<string, unknown> | undefine
     : undefined;
 }
 
+function readRawNonEmptyStringField(
+  record: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): string | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 function readTrimmedStringField(
   record: Record<string, unknown> | undefined,
   keys: readonly string[],
@@ -378,51 +393,210 @@ function normalizeProtocolItemType(value: string | undefined): string | undefine
   return value ? value.replace(/[-_\s]/g, "").toLowerCase() : undefined;
 }
 
+const RASTER_DATA_IMAGE_URL_PATTERN = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/iu;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates and builds a canonical raster `data:image/...;base64,...` URL from
+ * separate MIME type and base64 fields. Rejects non-raster MIME types (such as
+ * `image/svg+xml`), invalid base64, and payloads exceeding the size budget.
+ */
+export function buildValidatedBase64ImageDataUrl(
+  mimeType: string | undefined,
+  rawData: string | undefined,
+): string | undefined {
+  const normalizedMime = mimeType?.trim().toLowerCase();
+  if (!normalizedMime || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(normalizedMime) || typeof rawData !== "string") {
+    return undefined;
+  }
+  const data = rawData.replace(/\s+/gu, "");
+  if (
+    !data
+    || data.length > MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS
+    || data.length % 4 === 1
+    || !BASE64_IMAGE_BLOB_PATTERN.test(data)
+  ) {
+    return undefined;
+  }
+  return `data:${normalizedMime};base64,${data}`;
+}
+
+/**
+ * True when `url` is a clean raster `data:image/...;base64,...` URL with a
+ * supported raster MIME type, valid base64 body, and bounded size.
+ */
+export function isSafeRasterImageDataUrl(url: string): boolean {
+  const match = RASTER_DATA_IMAGE_URL_PATTERN.exec(url);
+  if (!match) {
+    return false;
+  }
+  const [, mimeType, data] = match;
+  if (!mimeType || !data || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType.toLowerCase())) {
+    return false;
+  }
+  return (
+    data.length <= MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS
+    && data.length % 4 !== 1
+    && BASE64_IMAGE_BLOB_PATTERN.test(data)
+  );
+}
+
+export type SafeToolImageUrlOptions = {
+  /** Allow `file://` URLs and POSIX absolute paths (main-process materialization only). */
+  allowFile?: boolean;
+  /** Allow `http://` in addition to `https://`. Defaults to `true`. */
+  allowInsecureHttp?: boolean;
+  /**
+   * Allow already-materialized `pwragent-image://` URLs:
+   * - `"local-only"`: only `pwragent-image://file/...` (owner-local retention)
+   * - `"all"`: both `pwragent-image://file/...` and `pwragent-image://federation/...`
+   *   (renderer fallback after federated ingress sanitization)
+   */
+  allowProtocol?: "local-only" | "all";
+  /** Allow `pwrsnap://` and legacy PwrSnap capture URLs. */
+  allowPwrSnap?: boolean;
+};
+
+/**
+ * Canonical tool-image URL validator routed through `parseTranscriptImageUrl`.
+ * Enforces WHATWG control-obfuscation rejection, raster-only `data:` MIME
+ * validation, and explicit scheme allowlisting via exhaustive `switch`.
+ */
+export function normalizeSafeToolImageUrl(
+  value: string | undefined,
+  options: SafeToolImageUrlOptions = {},
+): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  if (hasUrlControlObfuscation(value) || hasAsciiControlChar(value)) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (options.allowFile && trimmed.startsWith("/")) {
+    return hasAsciiControlChar(trimmed) ? undefined : `file://${trimmed}`;
+  }
+  if (options.allowPwrSnap && (isPwrSnapResourceUri(trimmed) || isLegacyPwrSnapMediaUrl(trimmed))) {
+    return trimmed;
+  }
+  const parsed = parseTranscriptImageUrl(trimmed);
+  switch (parsed.kind) {
+    case "inline-data":
+      return isSafeRasterImageDataUrl(trimmed) ? trimmed : undefined;
+    case "remote-http":
+      if (options.allowInsecureHttp === false && parsed.protocol !== "https:") {
+        return undefined;
+      }
+      return trimmed;
+    case "local-file":
+      return options.allowProtocol ? trimmed : undefined;
+    case "federated":
+      return options.allowProtocol === "all" ? trimmed : undefined;
+    case "file": {
+      if (!options.allowFile || !trimmed.toLowerCase().startsWith("file://")) {
+        return undefined;
+      }
+      try {
+        const parsedFileUrl = new URL(trimmed);
+        return parsedFileUrl.protocol === "file:" ? parsedFileUrl.href : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    case "blob":
+    case "malformed-protocol":
+    case "other":
+      return undefined;
+    default:
+      return assertNever(parsed, "normalizeSafeToolImageUrl");
+  }
+}
+
 /**
  * Normalizes renderable `dynamicToolCall` `inputImage` URLs for main-process
  * materialization and hydrated replay (accepts `http://`, `https://`,
- * `file://`, `data:image/`, and POSIX absolute paths converted to `file://`).
+ * `file://`, safe raster `data:image/`, `pwragent-image://`, `pwrsnap://`,
+ * and POSIX absolute paths converted to `file://`).
  */
 export function normalizeRenderableDynamicToolImageUrl(
   value: string | undefined,
 ): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  if (
-    trimmed.startsWith("http://")
-    || trimmed.startsWith("https://")
-    || trimmed.startsWith("file://")
-    || trimmed.startsWith("data:image/")
-  ) {
-    return trimmed;
-  }
-  if (trimmed.startsWith("/")) {
-    return `file://${trimmed}`;
-  }
-  return undefined;
+  return normalizeSafeToolImageUrl(value, {
+    allowFile: true,
+    allowProtocol: "local-only",
+    allowPwrSnap: true,
+  });
 }
 
 /**
  * Renderer-safe fallback URL filter for unmaterialized live `dynamicToolCall`
- * `inputImage` blocks (accepts `data:image/` and `http(s)://`, never raw `file://`).
+ * `inputImage` blocks (accepts safe raster `data:image/`, `http(s)://`, and
+ * `pwragent-image://`, never raw `file://` or `image/svg+xml`).
  */
 export function normalizeLiveFallbackDynamicToolImageUrl(
   value: string | undefined,
 ): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
+  return normalizeSafeToolImageUrl(value, {
+    allowProtocol: "all",
+  });
+}
+
+/**
+ * Extracts validated `AppServerThreadImagePart` entries from a live tool item's
+ * `images` array (used by ACP and Claude `commandExecution` live items).
+ */
+export function readLiveToolImageParts(value: unknown): AppServerThreadImagePart[] {
+  if (!Array.isArray(value)) {
+    return [];
   }
-  if (
-    trimmed.startsWith("data:image/")
-    || trimmed.startsWith("http://")
-    || trimmed.startsWith("https://")
-  ) {
-    return trimmed;
+  const images: AppServerThreadImagePart[] = [];
+  for (const candidate of value) {
+    const part = asImageSourceRecord(candidate);
+    if (!part || part.type !== "image" || typeof part.url !== "string") {
+      continue;
+    }
+    const url = normalizeSafeToolImageUrl(part.url, {
+      allowProtocol: "all",
+      allowPwrSnap: true,
+    });
+    if (!url) {
+      continue;
+    }
+    const alt = typeof part.alt === "string" && part.alt ? part.alt : undefined;
+    const sourceUrl = typeof part.sourceUrl === "string" && part.sourceUrl ? part.sourceUrl : undefined;
+    const width = typeof part.width === "number" && Number.isFinite(part.width) && part.width > 0
+      ? part.width
+      : undefined;
+    const height = typeof part.height === "number" && Number.isFinite(part.height) && part.height > 0
+      ? part.height
+      : undefined;
+    const unavailableReason =
+      typeof part.unavailableReason === "string" && part.unavailableReason
+        ? part.unavailableReason
+        : undefined;
+    images.push({
+      type: "image",
+      url,
+      ...(alt ? { alt } : {}),
+      ...(sourceUrl ? { sourceUrl } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(unavailableReason ? { unavailableReason } : {}),
+    });
   }
-  return undefined;
+  return dedupeToolImageParts(images);
 }
 
 function buildMcpContentImagePart(
@@ -430,22 +604,19 @@ function buildMcpContentImagePart(
   identifier: string,
 ): AppServerThreadImagePart | undefined {
   const type = normalizeProtocolItemType(readTrimmedStringField(block, ["type"]));
-  const mimeType = readTrimmedStringField(block, ["mimeType", "mime_type"])?.toLowerCase();
-  const data = readTrimmedStringField(block, ["data"]);
-  if (
-    type !== "image"
-    || !mimeType
-    || !MCP_RESOURCE_IMAGE_MIME_TYPES.has(mimeType)
-    || !data
-    || data.length > MAX_MCP_RESOURCE_IMAGE_BASE64_CHARS
-    || data.length % 4 === 1
-    || !BASE64_IMAGE_BLOB_PATTERN.test(data)
-  ) {
+  if (type !== "image") {
+    return undefined;
+  }
+  const url = buildValidatedBase64ImageDataUrl(
+    readTrimmedStringField(block, ["mimeType", "mime_type"]),
+    typeof block?.data === "string" ? block.data : undefined,
+  );
+  if (!url) {
     return undefined;
   }
   return {
     type: "image",
-    url: `data:${mimeType};base64,${data}`,
+    url,
     alt: `${identifier} result`,
   };
 }
@@ -518,8 +689,12 @@ export function extractDynamicToolCallImageParts(
     : Array.isArray(item.content_items)
       ? item.content_items
       : [];
-  const normalizeUrl = options?.normalizeImageUrl ?? ((value: string) =>
-    value.startsWith("data:image/") ? value : undefined);
+  const normalizeUrl = options?.normalizeImageUrl ?? ((value: string) => {
+    const normalized = normalizeSafeToolImageUrl(value, { allowInsecureHttp: false });
+    return normalized && normalized.toLowerCase().startsWith("data:")
+      ? normalized
+      : undefined;
+  });
   return dedupeToolImageParts([
     ...pwrSnapToolImageParts(item),
     ...contentItems.flatMap((value): AppServerThreadImagePart[] => {
@@ -527,9 +702,10 @@ export function extractDynamicToolCallImageParts(
       if (normalizeProtocolItemType(readTrimmedStringField(contentItem, ["type"])) !== "inputimage") {
         return [];
       }
-      const rawUrl = readTrimmedStringField(contentItem, ["imageUrl", "image_url"]);
+      const rawUrl = readRawNonEmptyStringField(contentItem, ["imageUrl", "image_url"]);
       const url = rawUrl ? normalizeUrl(rawUrl) : undefined;
-      return url ? [{ type: "image", url, alt: `${resolvedToolName} result` }] : [];
+      const alt = readTrimmedStringField(contentItem, ["alt"]) ?? `${resolvedToolName} result`;
+      return url ? [{ type: "image", url, alt }] : [];
     }),
   ]);
 }
