@@ -90,6 +90,120 @@ describe("BoundaryTripwireRegistry", () => {
     expect(sanitizeBoundaryDetailCode(undefined)).toBeUndefined();
   });
 
+  it("does not suppress warnings on backward clock skew or evict unrelated keys on in-place update", () => {
+    let clock = 5_000;
+    const warned: string[] = [];
+    const registry = new BoundaryTripwireRegistry({
+      now: () => clock,
+      warnThrottleMs: 1_000,
+      onWarn: (formatted) => warned.push(formatted),
+    });
+
+    // 1. Backward clock jump (e.g. NTP adjustment) must NOT suppress a new warning.
+    registry.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "missing-ipc-bridge",
+      detailCode: "federated",
+    });
+    expect(warned).toHaveLength(1);
+
+    // Within forward throttle window -> suppressed.
+    clock = 5_500;
+    registry.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "missing-ipc-bridge",
+      detailCode: "federated",
+    });
+    expect(warned).toHaveLength(1);
+
+    // Clock jumps backward -> NOT suppressed.
+    clock = 4_000;
+    registry.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "missing-ipc-bridge",
+      detailCode: "federated",
+    });
+    expect(warned).toHaveLength(2);
+
+    // 2. Updating an existing key at throttle map capacity (256) must NOT evict the oldest unrelated key.
+    const capWarned: string[] = [];
+    let capClock = 10_000;
+    const capRegistry = new BoundaryTripwireRegistry({
+      now: () => capClock,
+      warnThrottleMs: 10_000,
+      onWarn: (formatted) => capWarned.push(formatted),
+    });
+    for (let index = 0; index < 256; index += 1) {
+      capRegistry.record({
+        kind: "federated-agent-event-key-drift",
+        surface: "main",
+        reason: "unclassified-event-key",
+        detailCode: `k${index}`,
+      });
+    }
+    expect(capWarned).toHaveLength(256);
+
+    // Advance past throttle window for k255 and update k255 in place.
+    capClock = 25_000;
+    capRegistry.record({
+      kind: "federated-agent-event-key-drift",
+      surface: "main",
+      reason: "unclassified-event-key",
+      detailCode: "k255",
+    });
+    expect(capWarned).toHaveLength(257);
+
+    // Roll clock back inside k0's original window (15_000 is within [10_000, 20_000)):
+    // if k0 was wrongly evicted when k255 updated, k0 would warn again; since it stayed, it is throttled.
+    capClock = 15_000;
+    capRegistry.record({
+      kind: "federated-agent-event-key-drift",
+      surface: "main",
+      reason: "unclassified-event-key",
+      detailCode: "k0",
+    });
+    expect(capWarned).toHaveLength(257);
+  });
+
+  it("keeps strict mode active across overlapping async withStrict scopes", async () => {
+    const registry = new BoundaryTripwireRegistry({ capacity: BOUNDARY_TRIPWIRE_RING_CAPACITY });
+    let resolveA!: () => void;
+    let resolveB!: () => void;
+    const waitA = new Promise<void>((resolve) => {
+      resolveA = resolve;
+    });
+    const waitB = new Promise<void>((resolve) => {
+      resolveB = resolve;
+    });
+
+    const scopeA = registry.withStrict(async () => {
+      await waitA;
+    });
+    const scopeB = registry.withStrict(async () => {
+      await waitB;
+      expect(registry.isStrict()).toBe(true);
+      expect(() =>
+        registry.record({
+          kind: "stale-read-overwrite",
+          surface: "renderer",
+          reason: "stale-page-regression",
+        }),
+      ).toThrow(BoundaryTripwireError);
+    });
+
+    // Finish A before B; B must remain strict until B completes.
+    resolveA();
+    await scopeA;
+    expect(registry.isStrict()).toBe(true);
+
+    resolveB();
+    await scopeB;
+    expect(registry.isStrict()).toBe(false);
+  });
+
   it("throws BoundaryTripwireError in strict mode and restores prior mode cleanly", async () => {
     const registry = new BoundaryTripwireRegistry({ capacity: BOUNDARY_TRIPWIRE_RING_CAPACITY });
     expect(registry.isStrict()).toBe(false);

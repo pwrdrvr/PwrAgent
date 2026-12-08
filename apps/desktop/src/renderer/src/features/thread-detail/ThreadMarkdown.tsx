@@ -25,6 +25,7 @@ import {
   memo,
   useCallback,
   useContext,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -945,6 +946,21 @@ const markdownComponents: Components = {
     // the message's strip leaves it out.
     const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
     useRegisterPlacedImage(imagePart ? markdownImagePathFromHref(href) : undefined);
+    const literalFallback = imagePart
+      ? undefined
+      : classifyMarkdownImageLiteralFallback(href, rawSource, imagePartsByPath);
+    const fallbackReason = literalFallback?.reason;
+    const fallbackCount = literalFallback?.count;
+    const fallbackKey = literalFallback?.key;
+    useEffect(() => {
+      if (!fallbackReason) return;
+      rendererBoundaryTripwire.record({
+        kind: "markdown-image-literal-fallback",
+        surface: "renderer",
+        reason: fallbackReason,
+        ...(fallbackCount !== undefined ? { count: fallbackCount } : {}),
+      });
+    }, [fallbackReason, fallbackCount, fallbackKey]);
     if (imagePart && insideLink) {
       // The link owns the click: a lightbox button inside it would open the
       // lightbox and follow the link at once.
@@ -979,7 +995,6 @@ const markdownComponents: Components = {
       );
     }
 
-    reportMarkdownImageLiteralFallback(href, rawSource, imagePartsByPath);
     const src = denormalizeMarkdownUrl(href);
     const title = typeof imageProps.title === "string" ? ` "${imageProps.title}"` : "";
 
@@ -2429,29 +2444,45 @@ function findMarkdownLinkedImagePart(
   return targetPath ? imagePartsByPath.get(targetPath) : undefined;
 }
 
-function reportMarkdownImageLiteralFallback(
+const MATERIALIZED_IMAGE_EXTENSION_PATTERN = /\.(?:avif|bmp|gif|jpe?g|png|svg|webp)$/i;
+
+type MarkdownImageLiteralFallbackSignal = {
+  reason: "protocol-url-unmatched" | "materialized-path-unmatched";
+  count?: number;
+  key: string;
+};
+
+function classifyMarkdownImageLiteralFallback(
   href: string,
   rawSource: string | undefined,
   imagePartsByPath: ReadonlyMap<string, AppServerThreadImagePart> | undefined,
-): void {
+): MarkdownImageLiteralFallbackSignal | undefined {
   const rawDestination = rawSource ? extractInlineMarkdownDestination(rawSource) : undefined;
   const candidateHref = href || rawDestination || "";
   if (isTranscriptImageProtocolUrl(candidateHref)) {
-    rendererBoundaryTripwire.record({
-      kind: "markdown-image-literal-fallback",
-      surface: "renderer",
+    return {
       reason: "protocol-url-unmatched",
-    });
-    return;
+      key: candidateHref,
+    };
   }
-  if (imagePartsByPath && imagePartsByPath.size > 0 && markdownImagePathFromHref(candidateHref)) {
-    rendererBoundaryTripwire.record({
-      kind: "markdown-image-literal-fallback",
-      surface: "renderer",
-      reason: "materialized-path-unmatched",
-      count: imagePartsByPath.size,
-    });
+  if (!imagePartsByPath || imagePartsByPath.size === 0) {
+    return undefined;
   }
+  const candidatePath = markdownImagePathFromHref(candidateHref);
+  if (!candidatePath || !MATERIALIZED_IMAGE_EXTENSION_PATTERN.test(candidatePath)) {
+    return undefined;
+  }
+  const candidateName = fileNameFromPath(candidatePath).toLowerCase();
+  for (const materializedPath of imagePartsByPath.keys()) {
+    if (fileNameFromPath(materializedPath).toLowerCase() === candidateName) {
+      return {
+        reason: "materialized-path-unmatched",
+        count: imagePartsByPath.size,
+        key: candidatePath,
+      };
+    }
+  }
+  return undefined;
 }
 
 function fileNameFromPath(filePath: string): string {

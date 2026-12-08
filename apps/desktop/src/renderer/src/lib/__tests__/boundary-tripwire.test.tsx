@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, render } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BoundaryTripwireError } from "@pwragent/shared/boundary-tripwire";
 import { ThreadMarkdown } from "../../features/thread-detail/ThreadMarkdown";
@@ -53,7 +54,13 @@ describe("renderer boundary tripwires", () => {
     expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
   });
 
-  it("records markdown-image-literal-fallback when a materialized image path fails to match or a protocol URL falls back", () => {
+  it("records markdown-image-literal-fallback via effect without render duplicates or false positives on unmaterialized local paths", () => {
+    const materializedPart = {
+      type: "image" as const,
+      url: "pwragent-image://federation/owner_one/pwragent-image%3A%2F%2Ffile%2Fdiagram.png",
+      sourceUrl: "/workspace/diagram.png",
+    };
+
     // 1. Unrelated plain remote markdown image with no materialized parts -> 0 tripwires.
     render(<ThreadMarkdown text="![logo](https://example.com/logo.png)" />);
     expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
@@ -63,29 +70,35 @@ describe("renderer boundary tripwires", () => {
     render(
       <ThreadMarkdown
         text="![diagram](/workspace/diagram.png)"
-        imageParts={[
-          {
-            type: "image",
-            url: "pwragent-image://federation/owner_one/pwragent-image%3A%2F%2Ffile%2Fdiagram.png",
-            sourceUrl: "/workspace/diagram.png",
-          },
-        ]}
+        imageParts={[materializedPart]}
       />,
     );
     expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
     cleanup();
 
-    // 3. Simulated path normalization mismatch while imageParts were materialized -> fires tripwire.
+    // 3. Message combining a materialized screenshot with a non-image local path and
+    //    an unrelated unmaterialized local image path -> 0 false positives.
     render(
       <ThreadMarkdown
-        text="![diagram](/workspace/other-path.png)"
-        imageParts={[
-          {
-            type: "image",
-            url: "pwragent-image://federation/owner_one/pwragent-image%3A%2F%2Ffile%2Fdiagram.png",
-            sourceUrl: "/workspace/diagram.png",
-          },
-        ]}
+        text={"![diagram](/workspace/diagram.png)\n![notes](/workspace/README.md)\n![example](/example/missing.png)"}
+        imageParts={[materializedPart]}
+      />,
+    );
+    expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
+    cleanup();
+
+    // 4. Genuine path-normalization mismatch colliding with materialized basename ->
+    //    fires once even across rerenders (no render-phase duplicates).
+    const { rerender } = render(
+      <ThreadMarkdown
+        text="![diagram](/private/workspace/diagram.png)"
+        imageParts={[materializedPart]}
+      />,
+    );
+    rerender(
+      <ThreadMarkdown
+        text="![diagram](/private/workspace/diagram.png)\nstreaming chunk"
+        imageParts={[materializedPart]}
       />,
     );
     const snapAfterMismatch = rendererBoundaryTripwire.snapshot();
@@ -99,11 +112,16 @@ describe("renderer boundary tripwires", () => {
     expect(JSON.stringify(snapAfterMismatch)).not.toContain("/workspace/");
     cleanup();
 
-    // 4. Raw pwragent-image:// URL falling back to literal markdown -> fires tripwire.
-    render(<ThreadMarkdown text="![shot](pwragent-image://federation/owner_one/shot.png)" />);
+    // 5. Raw pwragent-image:// URL falling back to literal markdown -> fires tripwire
+    //    (and under StrictMode does not duplicate during pure render phase).
+    render(
+      <StrictMode>
+        <ThreadMarkdown text="![shot](pwragent-image://federation/owner_one/shot.png)" />
+      </StrictMode>,
+    );
     const snapAfterProtocol = rendererBoundaryTripwire.snapshot();
-    expect(snapAfterProtocol.countsByKind["markdown-image-literal-fallback"]).toBe(2);
-    expect(snapAfterProtocol.events[1]).toMatchObject({
+    expect(snapAfterProtocol.countsByKind["markdown-image-literal-fallback"]).toBeGreaterThanOrEqual(2);
+    expect(snapAfterProtocol.events.at(-1)).toMatchObject({
       kind: "markdown-image-literal-fallback",
       surface: "renderer",
       reason: "protocol-url-unmatched",

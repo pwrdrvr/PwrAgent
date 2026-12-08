@@ -130,6 +130,7 @@ export class BoundaryTripwireRegistry {
   private readonly lastWarnAt = new Map<string, number>();
   private countsByKind: Record<BoundaryTripwireKind, number> = emptyCountsByKind();
   private strict: boolean;
+  private strictDepth = 0;
   private nextSlot = 0;
   private ringSize = 0;
   private total = 0;
@@ -166,7 +167,7 @@ export class BoundaryTripwireRegistry {
     this.countsByKind[event.kind] += 1;
     this.onEvent?.(event);
     this.maybeWarn(event);
-    if (this.strict) {
+    if (this.isStrict()) {
       throw new BoundaryTripwireError(event);
     }
     return event;
@@ -176,9 +177,10 @@ export class BoundaryTripwireRegistry {
     if (!this.onWarn) return;
     const key = `${event.kind}:${event.surface}:${event.reason}:${event.detailCode ?? ""}`;
     const previous = this.lastWarnAt.get(key);
-    if (previous !== undefined && event.atMs - previous < this.warnThrottleMs) {
+    if (previous !== undefined && event.atMs >= previous && event.atMs - previous < this.warnThrottleMs) {
       return;
     }
+    this.lastWarnAt.delete(key);
     if (this.lastWarnAt.size >= MAX_THROTTLE_KEYS) {
       const oldest = this.lastWarnAt.keys().next().value;
       if (oldest !== undefined) {
@@ -194,16 +196,15 @@ export class BoundaryTripwireRegistry {
   }
 
   isStrict(): boolean {
-    return this.strict;
+    return this.strict || this.strictDepth > 0;
   }
 
   async withStrict<T>(fn: () => Promise<T> | T): Promise<T> {
-    const previous = this.strict;
-    this.strict = true;
+    this.strictDepth += 1;
     try {
       return await fn();
     } finally {
-      this.strict = previous;
+      this.strictDepth -= 1;
     }
   }
 

@@ -60,13 +60,17 @@ const FEDERATED_AGENT_EVENT_KEYS = (
     AGENT_EVENT_FEDERATION_POLICY[key] === "federated",
 );
 
+const FEDERATION_STREAM_FRAME_KEYS = {
+  ownerFlushed: true,
+  stream: true,
+  accountingPatch: true,
+  planRevision: true,
+  planSplice: true,
+} as const satisfies Record<Exclude<keyof FederationStreamPayload, keyof AgentEvent>, true>;
+
 const KNOWN_FEDERATED_EVENT_AND_FRAME_KEYS = new Set<string>([
   ...Object.keys(AGENT_EVENT_FEDERATION_POLICY),
-  "ownerFlushed",
-  "stream",
-  "accountingPatch",
-  "planRevision",
-  "planSplice",
+  ...Object.keys(FEDERATION_STREAM_FRAME_KEYS),
 ]);
 
 /**

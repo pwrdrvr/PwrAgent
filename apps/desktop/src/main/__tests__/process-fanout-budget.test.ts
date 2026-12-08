@@ -68,12 +68,13 @@ function makeSyntheticRepoPayload(owner: string, repo: string, index: number) {
   };
 }
 
-function makeDirectoryStatusGitStub() {
+function spyOnBundledDirectoryStatusGit() {
   let spawns = 0;
+  let bundledHeadCalls = 0;
   let active = 0;
   let peakConcurrency = 0;
 
-  const runGit = async (cwd: string, args: string[]): Promise<string> => {
+  const spy = vi.spyOn(git, "runGitCommand").mockImplementation(async (cwd, args) => {
     spawns += 1;
     active += 1;
     peakConcurrency = Math.max(peakConcurrency, active);
@@ -81,31 +82,47 @@ function makeDirectoryStatusGitStub() {
     active -= 1;
 
     const verb = args[0];
-    if (verb === "rev-parse") {
-      if (args.includes("--show-toplevel")) return cwd;
-      if (args.includes("--git-common-dir")) return path.join(cwd, ".git");
-      if (args.includes("--git-dir")) return path.join(cwd, ".git");
-      if (args.includes("--is-inside-work-tree")) return "true";
-      if (args.includes("--abbrev-ref") && args.includes("@{upstream}")) return "origin/main";
-      if (args.includes("--abbrev-ref")) return "topic";
-      if (args.includes("--verify")) return HEAD_OID;
-      return HEAD_OID;
+    if (verb === "rev-parse" && args.includes("--path-format=absolute") && args.includes("--show-toplevel")) {
+      bundledHeadCalls += 1;
+      const normalizedCwd = path.resolve(cwd);
+      return {
+        stdout: `${normalizedCwd}\n${path.join(normalizedCwd, ".git")}\ntrue\ntopic\n`,
+        stderr: "",
+      };
     }
-    if (verb === "symbolic-ref") return "refs/remotes/origin/main";
-    if (verb === "for-each-ref") return "main\ntopic";
-    if (verb === "log") return `${HEAD_OID}\x1faaaaaaa\x1f1765000000\x1fSynthetic commit`;
-    if (verb === "config") return "remote.origin.url https://github.com/fixture/project.git";
-    if (verb === "rev-list") return "1\t0";
-    if (verb === "status") return "";
-    if (verb === "worktree") return `worktree ${cwd}\nHEAD ${HEAD_OID}\nbranch refs/heads/topic\n`;
-    return "";
-  };
+    if (verb === "rev-parse") {
+      if (args.includes("--show-toplevel")) return { stdout: path.resolve(cwd), stderr: "" };
+      if (args.includes("--git-common-dir")) return { stdout: path.join(path.resolve(cwd), ".git"), stderr: "" };
+      if (args.includes("--git-dir")) return { stdout: path.join(path.resolve(cwd), ".git"), stderr: "" };
+      if (args.includes("--is-inside-work-tree")) return { stdout: "true", stderr: "" };
+      if (args.includes("--abbrev-ref") && args.includes("@{upstream}")) return { stdout: "origin/main", stderr: "" };
+      if (args.includes("--abbrev-ref")) return { stdout: "topic", stderr: "" };
+      if (args.includes("--verify")) return { stdout: HEAD_OID, stderr: "" };
+      return { stdout: HEAD_OID, stderr: "" };
+    }
+    if (verb === "symbolic-ref") return { stdout: "refs/remotes/origin/main", stderr: "" };
+    if (verb === "for-each-ref") return { stdout: "main\ntopic", stderr: "" };
+    if (verb === "log") return { stdout: `${HEAD_OID}\x1faaaaaaa\x1f1765000000\x1fSynthetic commit`, stderr: "" };
+    if (verb === "config") return { stdout: "remote.origin.url https://github.com/fixture/project.git", stderr: "" };
+    if (verb === "rev-list") return { stdout: "1\t0", stderr: "" };
+    if (verb === "status") return { stdout: "", stderr: "" };
+    if (verb === "worktree") return { stdout: `worktree ${path.resolve(cwd)}\nHEAD ${HEAD_OID}\nbranch refs/heads/topic\n`, stderr: "" };
+    return { stdout: "", stderr: "" };
+  });
 
   return {
-    runGit,
-    readCounts: () => ({ spawns, peakConcurrency }),
+    spy,
+    readCounts: () => ({ spawns, bundledHeadCalls, peakConcurrency }),
     resetSpawns: () => { spawns = 0; },
   };
+}
+
+async function collectEntries<T>(iterable: AsyncIterable<T>): Promise<T[]> {
+  const items: T[] = [];
+  for await (const item of iterable) {
+    items.push(item);
+  }
+  return items;
 }
 
 describe("quantitative process and fanout budgets (10x / 100x topologies)", () => {
@@ -120,31 +137,41 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
     mainBoundaryTripwire.clear();
   });
 
-  it("keeps directory status hydration linear in cold directories and zero on warm repeats across 10x and 100x", async () => {
+  it("keeps bundled directory status hydration linear cold, bounded in concurrency, and zero warm across 10x and 100x", async () => {
     const runTopology = async (size: number) => {
-      const stub = makeDirectoryStatusGitStub();
-      const service = new GitDirectoryService({ runGit: stub.runGit });
-      const directories = Array.from({ length: size }, (_, index) => ({
-        path: `/synthetic-topology/dir-${index}`,
-      }));
+      const stub = spyOnBundledDirectoryStatusGit();
+      try {
+        const cleanEnv = { ...process.env };
+        delete cleanEnv.PWRAGENT_GIT_PATH;
+        const service = new GitDirectoryService({ gitEnv: cleanEnv });
+        const directories = Array.from({ length: size }, (_, index) => ({
+          key: `directory:/synthetic-topology-${size}/dir-${index}`,
+          path: path.resolve(`/synthetic-topology-${size}/dir-${index}`),
+        }));
 
-      // Two concurrent cold waves over every directory exercise in-flight coalescing.
-      const [wave1, wave2] = await Promise.all([
-        Promise.all(directories.map((dir) => service.readDirectoryStatus(dir))),
-        Promise.all(directories.map((dir) => service.readDirectoryStatus(dir))),
-      ]);
-      expect(wave1).toHaveLength(size);
-      expect(wave2).toEqual(wave1);
-      expect(wave1.every((status) => status?.currentBranch === "topic" && status.syncState === "ahead")).toBe(true);
-      const coldGitSpawns = stub.readCounts().spawns;
+        // Two concurrent `readDirectoryStatusEntries` waves exercise both
+        // `statusConcurrency` bounding and in-flight coalescing on the real
+        // bundled-head Git path.
+        const [wave1, wave2] = await Promise.all([
+          collectEntries(service.readDirectoryStatusEntries(directories)),
+          collectEntries(service.readDirectoryStatusEntries(directories)),
+        ]);
+        expect(wave1).toHaveLength(size);
+        expect(wave2).toEqual(wave1);
+        expect(wave1.every((entry) => entry.gitStatus?.currentBranch === "topic" && entry.gitStatus.syncState === "ahead")).toBe(true);
+        const { spawns: coldGitSpawns, bundledHeadCalls, peakConcurrency } = stub.readCounts();
+        expect(bundledHeadCalls).toBe(size);
 
-      // Warm repeat wave must hit statusCache with 0 Git launches.
-      stub.resetSpawns();
-      const warmWave = await Promise.all(directories.map((dir) => service.readDirectoryStatus(dir)));
-      expect(warmWave).toEqual(wave1);
-      const warmGitSpawns = stub.readCounts().spawns;
+        // Warm repeat wave must hit statusCache with 0 Git launches.
+        stub.resetSpawns();
+        const warmWave = await collectEntries(service.readDirectoryStatusEntries(directories));
+        expect(warmWave).toEqual(wave1);
+        const warmGitSpawns = stub.readCounts().spawns;
 
-      return { coldGitSpawns, warmGitSpawns };
+        return { bundledHeadCalls, coldGitSpawns, peakConcurrency, warmGitSpawns };
+      } finally {
+        stub.spy.mockRestore();
+      }
     };
 
     const small = await runTopology(10);
@@ -152,12 +179,12 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
 
     expectProcessFanoutBudget({
       scenario: "directory-status-hydration-10x",
-      note: "10 tracked directories: 2 concurrent cold status hydration waves + 1 warm repeat wave",
+      note: "10 tracked directories via readDirectoryStatusEntries + bundled head probe: 2 concurrent cold waves + 1 warm wave",
       counts: small,
     });
     expectProcessFanoutBudget({
       scenario: "directory-status-hydration-100x",
-      note: "100 tracked directories: 2 concurrent cold status hydration waves + 1 warm repeat wave",
+      note: "100 tracked directories via readDirectoryStatusEntries + bundled head probe: 2 concurrent cold waves + 1 warm wave",
       counts: large,
     });
 
@@ -177,6 +204,7 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
       largeCount: large.warmGitSpawns,
       maxRatio: 1,
     });
+    expect(large.peakConcurrency).toBeLessThanOrEqual(small.peakConcurrency * 2);
   });
 
   it("bounds PR metadata discovery Git spawns across valid and broken checkouts at 10x and 100x", async () => {
@@ -373,13 +401,25 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
     });
   });
 
-  it("keeps Federation accounting event encoding linear across 10x/100x threads with O(1) single-thread updates", () => {
+  it("keeps Federation accounting delta encoding O(1) per working-set update across 10x/100x fleets", () => {
+    const makeSubAgents = (threadIndex: number, completedCount = 0) =>
+      Array.from({ length: 12 }, (_, subIndex) => ({
+        monitorId: `sub-${threadIndex}-${subIndex}`,
+        task: `Verify build shard ${subIndex} for thread ${threadIndex}`,
+        status: subIndex < completedCount ? ("success" as const) : ("running" as const),
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000 + (subIndex < completedCount ? 1_000 : 0),
+      }));
+
     const runTopology = (size: number) => {
+      mainBoundaryTripwire.clear();
       const encoder = new FederationAccountingStream();
       const decoder = new FederationAccountingStream();
       let sequence = 0;
-      let baselineFrames = 0;
-      let singleUpdateFrames = 0;
+      let baselineFullFrames = 0;
+      let updateDeltaFrames = 0;
+      let updateFullFallbacks = 0;
+      let updatePatchChanges = 0;
 
       for (let index = 0; index < size; index += 1) {
         sequence += 1;
@@ -389,51 +429,48 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
             method: "thread/subAgents/updated",
             params: {
               threadId: `thread-${index}`,
-              subAgents: [
-                {
-                  monitorId: `sub-${index}`,
-                  task: "Check CI",
-                  status: "running",
-                  createdAt: 1_700_000_000_000,
-                  updatedAt: 1_700_000_000_000,
-                },
-              ],
+              subAgents: makeSubAgents(index, 0),
             },
           },
         };
         const wire = encoder.encode(event, { epoch: "ep-1", sequence });
-        expect(decoder.decode(wire)).toBeDefined();
-        baselineFrames += 1;
+        if (wire.accountingPatch === undefined) {
+          baselineFullFrames += 1;
+        }
+        expect(decoder.decode(wire)).toEqual(event);
       }
 
-      // Updating 1 thread must emit exactly 1 delta frame regardless of fleet size N.
-      sequence += 1;
-      const updateEvent: AgentEvent = {
-        backend: "codex",
-        notification: {
-          method: "thread/subAgents/updated",
-          params: {
-            threadId: "thread-0",
-            subAgents: [
-              {
-                monitorId: "sub-0",
-                task: "Check CI",
-                status: "success",
-                createdAt: 1_700_000_000_000,
-                updatedAt: 1_700_000_001_000,
-              },
-            ],
+      // Update an active working-set thread (most recent thread, retained within
+      // default maxEntries=32) 5 times sequentially and assert real delta patches.
+      const activeIndex = size - 1;
+      for (let step = 1; step <= 5; step += 1) {
+        sequence += 1;
+        const updateEvent: AgentEvent = {
+          backend: "codex",
+          notification: {
+            method: "thread/subAgents/updated",
+            params: {
+              threadId: `thread-${activeIndex}`,
+              subAgents: makeSubAgents(activeIndex, step),
+            },
           },
-        },
-      };
-      const updateWire = encoder.encode(updateEvent, { epoch: "ep-1", sequence });
-      expect(decoder.decode(updateWire)).toBeDefined();
-      singleUpdateFrames += 1;
+        };
+        const updateWire = encoder.encode(updateEvent, { epoch: "ep-1", sequence });
+        if (updateWire.accountingPatch) {
+          updateDeltaFrames += 1;
+          updatePatchChanges += updateWire.accountingPatch.changes.length;
+        } else {
+          updateFullFallbacks += 1;
+        }
+        expect(decoder.decode(updateWire)).toEqual(updateEvent);
+      }
 
       return {
-        baselineFrames,
+        baselineFullFrames,
         boundaryTripwires: mainBoundaryTripwire.snapshot().total,
-        singleUpdateFrames,
+        updateDeltaFrames,
+        updateFullFallbacks,
+        updatePatchChanges,
       };
     };
 
@@ -442,30 +479,32 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
 
     expectProcessFanoutBudget({
       scenario: "federation-event-fanout-10x",
-      note: "10 active federated threads: initial baseline wave + 1 single-thread update",
+      note: "10 federated threads (12 subAgents each): baseline encodes + 5 sequential working-set delta updates",
       counts: small,
     });
     expectProcessFanoutBudget({
       scenario: "federation-event-fanout-100x",
-      note: "100 active federated threads: initial baseline wave + 1 single-thread update",
+      note: "100 federated threads (12 subAgents each): baseline encodes + 5 sequential working-set delta updates",
       counts: large,
     });
 
     expectSubquadraticScaling({
-      name: "federation baseline frames",
+      name: "federation baseline full frames",
       smallN: 10,
       largeN: 100,
-      smallCount: small.baselineFrames,
-      largeCount: large.baselineFrames,
+      smallCount: small.baselineFullFrames,
+      largeCount: large.baselineFullFrames,
       maxRatio: 10,
     });
     expectSubquadraticScaling({
-      name: "federation single-thread update frames",
+      name: "federation working-set delta patch changes",
       smallN: 10,
       largeN: 100,
-      smallCount: small.singleUpdateFrames,
-      largeCount: large.singleUpdateFrames,
+      smallCount: small.updatePatchChanges,
+      largeCount: large.updatePatchChanges,
       maxRatio: 1,
     });
+    expect(large.updateDeltaFrames).toBe(5);
+    expect(large.updateFullFallbacks).toBe(0);
   });
 });

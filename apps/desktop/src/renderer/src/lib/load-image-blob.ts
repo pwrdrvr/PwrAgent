@@ -1,12 +1,12 @@
 import {
   assertNever,
   parseTranscriptImageUrl,
+  type ParsedTranscriptImageUrl,
 } from "@pwragent/shared/transcript-image-sources";
 import { rendererBoundaryTripwire } from "./boundary-tripwire";
 import { getDesktopApi } from "./desktop-api";
 
-export function isTranscriptImageProtocolUrl(src: string): boolean {
-  const parsed = parseTranscriptImageUrl(src);
+function isTranscriptImageProtocolKind(parsed: ParsedTranscriptImageUrl): boolean {
   switch (parsed.kind) {
     case "local-file":
     case "federated":
@@ -19,8 +19,12 @@ export function isTranscriptImageProtocolUrl(src: string): boolean {
     case "other":
       return false;
     default:
-      return assertNever(parsed, "isTranscriptImageProtocolUrl");
+      return assertNever(parsed, "isTranscriptImageProtocolKind");
   }
+}
+
+export function isTranscriptImageProtocolUrl(src: string): boolean {
+  return isTranscriptImageProtocolKind(parseTranscriptImageUrl(src));
 }
 
 /** Local and federated transcript protocol images support scoped main-process reads. */
@@ -50,10 +54,7 @@ export async function loadImageBlob(src: string, signal?: AbortSignal): Promise<
   }
   const readTranscriptImage = getDesktopApi()?.readTranscriptImage;
   const parsed = parseTranscriptImageUrl(src);
-  const isProtocolUrl =
-    parsed.kind === "local-file"
-    || parsed.kind === "federated"
-    || parsed.kind === "malformed-protocol";
+  const isProtocolUrl = isTranscriptImageProtocolKind(parsed);
   if (isProtocolUrl && readTranscriptImage) {
     const image = await readTranscriptImage(src);
     if (signal?.aborted) throw new DOMException("Image load aborted", "AbortError");
