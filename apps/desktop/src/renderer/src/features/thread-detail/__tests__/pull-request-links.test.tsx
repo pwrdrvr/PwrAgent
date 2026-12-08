@@ -401,13 +401,14 @@ describe("pull request links in transcript markdown", () => {
   });
 
   it("does not hydrate PR-style text inside code or an authored non-PR link", () => {
-    renderWithPullRequests(
+    const { container } = renderWithPullRequests(
       "Keep `#13290` literal and [issue #13290](https://github.com/ExampleOrg/catalog-service/issues/13290) linked.",
       [prSummary()],
     );
 
-    expect(screen.queryByRole("button", { name: /#13290/ })).not.toBeInTheDocument();
-    expect(screen.getByText("#13290", { selector: "code" })).toBeInTheDocument();
+    expect(container.querySelector("[data-pr-chip]")).not.toBeInTheDocument();
+    const copyButton = screen.getByRole("button", { name: "#13290, copy inline code" });
+    expect(copyButton).toContainElement(screen.getByText("#13290", { selector: "code" }));
     expect(screen.getByRole("link", { name: "issue #13290" })).toBeInTheDocument();
   });
 
