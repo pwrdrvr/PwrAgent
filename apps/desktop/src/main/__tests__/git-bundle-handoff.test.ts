@@ -61,6 +61,38 @@ async function fixture(options: { remote?: boolean } = {}) {
   return { root, source, receiver, remote };
 }
 
+/** Independent remote tips and a local octopus commit that includes every tip. */
+async function seedRemoteBoundary(source: string, files: readonly { name: string; content: string }[]): Promise<void> {
+  const branches = files.map((_, index) => `boundary-${index}`);
+  const committer = "committer Fixture <test@example.invalid> 1700000000 +0000";
+  const fileCommand = ({ name, content }: { name: string; content: string }) =>
+    `M 100644 inline ${name}\ndata ${Buffer.byteLength(content)}\n${content}`;
+  // Build the graph with one fast-import and publish every tip with one push.
+  const commits = files.map((file, index) => [
+    `commit refs/heads/${branches[index]}`,
+    `mark :${index + 1}`,
+    committer,
+    "data 0",
+    "from refs/heads/main",
+    fileCommand(file),
+  ].join("\n"));
+  const seed = execute("git", ["-C", source, "fast-import", "--quiet", "--done"], { encoding: "utf8" });
+  seed.child.stdin!.end([
+    ...commits,
+    "commit refs/heads/octopus",
+    committer,
+    "data 0",
+    "from :1",
+    ...branches.slice(1).map((_, index) => `merge :${index + 2}`),
+    ...files.slice(1).map(fileCommand),
+    "done",
+    "",
+  ].join("\n"));
+  await seed;
+  await git(source, "push", "origin", ...branches);
+  await git(source, "switch", "octopus");
+}
+
 /** Unpushed commit, staged edit, unstaged edit on top, unstaged deletion, untracked and ignored files. */
 async function dirty(source: string): Promise<void> {
   await git(source, "switch", "-c", "feature/move");
@@ -265,25 +297,18 @@ describe("Git bundle handoff", () => {
 
   it("falls back to excluding only fetchRefs when more than 8 remote branches form the boundary", async () => {
     const { root, source, receiver } = await fixture();
-    const branches: string[] = [];
-    for (let index = 0; index < 9; index += 1) {
-      const name = `remote-branch-${index}`;
-      branches.push(name);
-      await git(source, "switch", "-c", name, "main");
-      await writeFile(path.join(source, `f${index}.txt`), `branch ${index}\n`);
-      await git(source, "add", `f${index}.txt`);
-      await git(source, "commit", "-m", `commit ${index}`);
-      await git(source, "push", "origin", name);
-    }
-    await git(source, "switch", "-c", "octopus", branches[0]!);
-    await git(source, "merge", "--no-ff", "-m", "merge all", ...branches.slice(1));
+    const files = Array.from({ length: 9 }, (_, index) => ({
+      name: `f${index}.txt`, content: `branch ${index}\n`,
+    }));
+    await seedRemoteBoundary(source, files);
 
     const { bundle, bundlePath } = await exportFrom(source);
-    expect(bundle.fetchRefs.length).toBeLessThanOrEqual(8);
+    expect(bundle.fetchRefs).toHaveLength(8);
+    expect(bundle.prerequisites.length).toBeGreaterThanOrEqual(8);
     const worktree = path.join(root, "receiver-octopus");
     await importGitBundleHandoff({ repository: receiver, worktree, bundle, bundlePath });
-    for (let index = 0; index < 9; index += 1) {
-      expect(await readFile(path.join(worktree, `f${index}.txt`), "utf8")).toBe(`branch ${index}\n`);
+    for (const { name, content } of files) {
+      expect(await readFile(path.join(worktree, name), "utf8")).toBe(content);
     }
   });
 
@@ -338,18 +363,9 @@ describe("Git bundle handoff", () => {
 
   it("bounds Git process starts in export and prepare regardless of prerequisite count", async () => {
     const { root, source, receiver } = await fixture();
-    const branches: string[] = [];
-    for (let index = 0; index < 10; index += 1) {
-      const name = `scale-branch-${index}`;
-      branches.push(name);
-      await git(source, "switch", "-c", name, "main");
-      await writeFile(path.join(source, `s${index}.txt`), `scale ${index}\n`);
-      await git(source, "add", `s${index}.txt`);
-      await git(source, "commit", "-m", `scale ${index}`);
-      await git(source, "push", "origin", name);
-    }
-    await git(source, "switch", "-c", "octopus-scale", branches[0]!);
-    await git(source, "merge", "--no-ff", "-m", "merge all", ...branches.slice(1));
+    await seedRemoteBoundary(source, Array.from({ length: 10 }, (_, index) => ({
+      name: `s${index}.txt`, content: `scale ${index}\n`,
+    })));
 
     let exportForEachRef = 0;
     let prepareCatFile = 0;
@@ -366,6 +382,8 @@ describe("Git bundle handoff", () => {
     const bundle = await counted.exportGitBundleHandoff({
       repository: source, handoffId: randomUUID(), bundlePath, maxBytes: MAX,
     });
+    expect(bundle.fetchRefs).toHaveLength(8);
+    expect(bundle.prerequisites.length).toBeGreaterThanOrEqual(8);
     await counted.prepareGitBundleHandoff(receiver, bundle);
     expect(exportForEachRef).toBeLessThanOrEqual(8);
     expect(prepareCatFile).toBe(0);
