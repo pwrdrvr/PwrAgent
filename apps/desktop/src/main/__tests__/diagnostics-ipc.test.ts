@@ -9,6 +9,8 @@ const registry = vi.hoisted(() => ({
 const isLocalMainWindowWebContents = vi.hoisted(() => vi.fn());
 const subscribersForChannel = vi.hoisted(() => vi.fn<() => unknown[]>(() => []));
 const captureHeapSnapshot = vi.hoisted(() => vi.fn());
+const captureRenderingDiagnostics = vi.hoisted(() => vi.fn());
+const stopRenderingDiagnostics = vi.hoisted(() => vi.fn());
 
 vi.mock("electron", () => ({
   ipcMain: {
@@ -27,6 +29,11 @@ vi.mock("../app-server/backend-registry", () => ({
 
 vi.mock("../shell/diagnostics/manual-heap-snapshot", () => ({
   captureHeapSnapshot,
+}));
+
+vi.mock("../shell/diagnostics/rendering-capture", () => ({
+  captureRenderingDiagnostics,
+  stopRenderingDiagnostics,
 }));
 
 vi.mock("../profile", () => ({
@@ -167,5 +174,97 @@ describe("diagnostics ipc", () => {
     await expect(
       handlers.get(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL)?.({}),
     ).resolves.toEqual(result);
+  });
+
+  it("refuses remote federation viewers across heap-snapshot, rendering, and Codex protocol capture handlers without canceling armed local captures", async () => {
+    vi.useFakeTimers();
+    const { registerDiagnosticsIpcHandlers } = await import("../shell/ipc/diagnostics");
+    const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+    const {
+      DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL,
+      DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL,
+      DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
+      DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL,
+      DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL,
+    } = await import("../../shared/ipc");
+    const {
+      DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL,
+      DIAGNOSTICS_STOP_RENDERING_CHANNEL,
+    } = await import("../../shared/rendering-diagnostics");
+
+    const localSend = vi.fn();
+    const localWc = { id: 7101, isDestroyed: () => false, send: localSend, once: vi.fn() };
+    const viewerWc = { id: 7102, isDestroyed: () => false, send: vi.fn(), once: vi.fn() };
+    const unregisterViewer = registerFederationWindowWebContents(7102, {
+      scope: "remote",
+      instanceId: "pwr_peer_a",
+    });
+    const heapResult = {
+      capturedAt: "2026-12-08T12:00:00.000Z",
+      sessionDirectory: "/diagnostics/heap-2",
+      sessionDirectoryName: "heap-2",
+      artifacts: [{ kind: "main", path: "/diagnostics/heap-2/main.heapsnapshot", sizeBytes: 64 }],
+      errors: [],
+    };
+    captureHeapSnapshot.mockResolvedValue(heapResult);
+    registry.getCodexProtocolCaptureStatus.mockReturnValue({ active: true, available: true });
+    subscribersForChannel.mockReturnValue([localWc]);
+    registerDiagnosticsIpcHandlers();
+    try {
+      // Arm a delayed local capture, then verify a remote viewer cannot trigger
+      // its own capture OR supersede/cancel the armed local capture.
+      expect(
+        handlers.get(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL)?.({ sender: localWc }, { delayMs: 5_000 }),
+      ).toEqual({ delayMs: 5_000 });
+      expect(() =>
+        handlers.get(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL)?.({ sender: viewerWc }, { delayMs: 0 }),
+      ).toThrow("A remote window cannot capture a heap snapshot for this machine.");
+
+      expect(() =>
+        handlers.get(DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL)?.({ sender: viewerWc }, 5),
+      ).toThrow("A remote window cannot capture diagnostics for this machine.");
+      expect(() =>
+        handlers.get(DIAGNOSTICS_STOP_RENDERING_CHANNEL)?.({ sender: viewerWc }),
+      ).toThrow("A remote window cannot stop diagnostics for this machine.");
+      expect(
+        handlers.get(DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL)?.({ sender: viewerWc }),
+      ).toEqual({ active: false, available: false });
+      await expect(
+        handlers.get(DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL)?.({ sender: viewerWc }),
+      ).rejects.toThrow("A remote window cannot capture Codex protocol traffic for this machine.");
+      await expect(
+        handlers.get(DIAGNOSTICS_STOP_CODEX_PROTOCOL_CAPTURE_CHANNEL)?.({ sender: viewerWc }),
+      ).rejects.toThrow("A remote window cannot stop Codex protocol capture for this machine.");
+
+      expect(captureRenderingDiagnostics).not.toHaveBeenCalled();
+      expect(stopRenderingDiagnostics).not.toHaveBeenCalled();
+      expect(registry.getCodexProtocolCaptureStatus).not.toHaveBeenCalled();
+      expect(registry.startCodexProtocolCapture).not.toHaveBeenCalled();
+      expect(registry.stopCodexProtocolCapture).not.toHaveBeenCalled();
+      expect(captureHeapSnapshot).not.toHaveBeenCalled();
+
+      // Positive controls: local window succeeds on rendering diagnostics capture & stop.
+      captureRenderingDiagnostics.mockResolvedValueOnce({ sessionDirectory: "/diagnostics/render-1" });
+      stopRenderingDiagnostics.mockResolvedValueOnce({ stopped: true });
+      await expect(
+        handlers.get(DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL)?.({ sender: localWc }, 5),
+      ).resolves.toEqual({ sessionDirectory: "/diagnostics/render-1" });
+      await expect(
+        handlers.get(DIAGNOSTICS_STOP_RENDERING_CHANNEL)?.({ sender: localWc }),
+      ).resolves.toEqual({ stopped: true });
+      expect(captureRenderingDiagnostics).toHaveBeenCalledExactlyOnceWith("/diagnostics", 5);
+      expect(stopRenderingDiagnostics).toHaveBeenCalledTimes(1);
+
+      // The armed local capture still fires on schedule for the local window.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(captureHeapSnapshot).toHaveBeenCalledTimes(1);
+      expect(localSend).toHaveBeenCalledExactlyOnceWith(
+        DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
+        heapResult,
+      );
+    } finally {
+      unregisterViewer();
+      vi.useRealTimers();
+    }
   });
 });

@@ -3439,18 +3439,58 @@ describe("settings ipc", () => {
 
         // Additional local-only provider-catalog, Git, and Codex provider-import channels
         // are also refused or return empty results for remote viewer windows.
+        // Start a real active provider-catalog refresh from localEvent so removing the
+        // remote-viewer guards on READ or CANCEL would expose or cancel the live run.
+        let releaseCatalogRefresh: (() => void) | undefined;
+        listBackendsMock.mockImplementationOnce(
+          async () =>
+            await new Promise<{ backends: []; fetchedAt: number }>((resolve) => {
+              releaseCatalogRefresh = () => resolve({ backends: [], fetchedAt: 1 });
+            }),
+        );
         const refreshGitDiscovery = vi.spyOn(service, "refreshGitDiscovery");
         const managedGitAction = vi.spyOn(service, "managedGitAction");
         const refreshProviderCatalogs = vi.spyOn(service, "refreshCodexModelProviderCatalogs");
+        const readCodexProfiles = vi.spyOn(service, "readCodexProfiles");
+
+        const activeRefresh = (await handlers.get(PROVIDER_CATALOG_REFRESH_START_CHANNEL)?.(
+          localEvent,
+        )) as { runId: number; status: string };
+        expect(activeRefresh.status).toBe("running");
+
         await expect(
           handlers.get(PROVIDER_CATALOG_REFRESH_START_CHANNEL)?.(viewerEvent),
         ).rejects.toThrow("A remote window cannot refresh this machine's provider catalog.");
         await expect(
-          handlers.get(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL)?.(viewerEvent, { runId: "run-1" }),
-        ).resolves.toEqual({});
-        await expect(
           handlers.get(PROVIDER_CATALOG_REFRESH_READ_CHANNEL)?.(viewerEvent),
         ).resolves.toEqual({});
+        await expect(
+          handlers.get(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL)?.(viewerEvent, {
+            runId: activeRefresh.runId,
+          }),
+        ).resolves.toEqual({});
+        // Local window still sees the active running refresh, proving viewer CANCEL was a no-op.
+        await expect(
+          handlers.get(PROVIDER_CATALOG_REFRESH_READ_CHANNEL)?.(localEvent),
+        ).resolves.toEqual({
+          state: expect.objectContaining({
+            runId: activeRefresh.runId,
+            status: "running",
+          }),
+        });
+        // Positive control: local window cancels the active refresh cleanly.
+        await expect(
+          handlers.get(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL)?.(localEvent, {
+            runId: activeRefresh.runId,
+          }),
+        ).resolves.toEqual({
+          state: expect.objectContaining({
+            runId: activeRefresh.runId,
+            status: "cancelled",
+          }),
+        });
+        releaseCatalogRefresh?.();
+
         await expect(
           handlers.get(SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL)?.(viewerEvent),
         ).rejects.toThrow("A remote window cannot refresh this machine's Git discovery.");
@@ -3463,9 +3503,16 @@ describe("settings ipc", () => {
         await expect(
           handlers.get(SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL)?.(viewerEvent),
         ).resolves.toEqual({ candidates: [], skipped: [] });
+        expect(readCodexProfiles).not.toHaveBeenCalled();
         expect(refreshGitDiscovery).not.toHaveBeenCalled();
         expect(managedGitAction).not.toHaveBeenCalled();
         expect(refreshProviderCatalogs).not.toHaveBeenCalled();
+
+        // Positive control: local sender invokes Codex profile discovery for import scan.
+        await expect(
+          handlers.get(SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL)?.(localEvent),
+        ).resolves.toEqual({ candidates: [], skipped: [] });
+        expect(readCodexProfiles).toHaveBeenCalledTimes(1);
 
         // A local sender against the same seeded state observes all five non-empty results.
         const localAgents = (await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(localEvent, {
