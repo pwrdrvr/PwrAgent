@@ -2,6 +2,7 @@ import {
   assertNever,
   parseTranscriptImageUrl,
 } from "@pwragent/shared/transcript-image-sources";
+import { rendererBoundaryTripwire } from "./boundary-tripwire";
 import { getDesktopApi } from "./desktop-api";
 
 export function isTranscriptImageProtocolUrl(src: string): boolean {
@@ -48,7 +49,12 @@ export async function loadImageBlob(src: string, signal?: AbortSignal): Promise<
     throw new DOMException("Image load aborted", "AbortError");
   }
   const readTranscriptImage = getDesktopApi()?.readTranscriptImage;
-  if (isTranscriptImageProtocolUrl(src) && readTranscriptImage) {
+  const parsed = parseTranscriptImageUrl(src);
+  const isProtocolUrl =
+    parsed.kind === "local-file"
+    || parsed.kind === "federated"
+    || parsed.kind === "malformed-protocol";
+  if (isProtocolUrl && readTranscriptImage) {
     const image = await readTranscriptImage(src);
     if (signal?.aborted) throw new DOMException("Image load aborted", "AbortError");
     const binary = atob(image.dataBase64);
@@ -57,6 +63,14 @@ export async function loadImageBlob(src: string, signal?: AbortSignal): Promise<
       bytes[index] = binary.charCodeAt(index);
     }
     return new Blob([bytes], { type: image.mimeType });
+  }
+  if (isProtocolUrl) {
+    rendererBoundaryTripwire.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: parsed.kind === "malformed-protocol" ? "malformed-protocol-url" : "missing-ipc-bridge",
+      detailCode: parsed.kind,
+    });
   }
 
   const response = signal ? await fetch(src, { signal }) : await fetch(src);

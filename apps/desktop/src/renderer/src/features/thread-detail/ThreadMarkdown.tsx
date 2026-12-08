@@ -48,7 +48,9 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { AppIcon } from "../../components/AppIcon";
 import { CloseIcon, FileIcon, FolderIcon, PopoutIcon } from "../../icons";
+import { rendererBoundaryTripwire } from "../../lib/boundary-tripwire";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isTranscriptImageProtocolUrl } from "../../lib/load-image-blob";
 import { parseInstanceReferenceUrl } from "../../lib/instance-references";
 import { InstanceChip } from "../federation/InstanceGlyph";
 import { decodeMarkdownDestination } from "../../lib/directory-references";
@@ -934,7 +936,8 @@ const markdownComponents: Components = {
     const { desktopApi, readSource, imagePartsByPath, openImage } = useContext(MarkdownRenderContext)!;
     const insideLink = useContext(MarkdownLinkContext);
     const altText = typeof imageProps.alt === "string" ? imageProps.alt : "";
-    const href = windowsMarkdownDestinationFromSource(sourceForNode(readSource().markdownText, imageProps.node))
+    const rawSource = sourceForNode(readSource().markdownText, imageProps.node);
+    const href = windowsMarkdownDestinationFromSource(rawSource)
       ?? (typeof imageProps.src === "string" ? imageProps.src : "");
 
     // An image the author placed renders where they placed it, a table cell
@@ -976,6 +979,7 @@ const markdownComponents: Components = {
       );
     }
 
+    reportMarkdownImageLiteralFallback(href, rawSource, imagePartsByPath);
     const src = denormalizeMarkdownUrl(href);
     const title = typeof imageProps.title === "string" ? ` "${imageProps.title}"` : "";
 
@@ -2423,6 +2427,31 @@ function findMarkdownLinkedImagePart(
   }
   const targetPath = markdownImagePathFromHref(href);
   return targetPath ? imagePartsByPath.get(targetPath) : undefined;
+}
+
+function reportMarkdownImageLiteralFallback(
+  href: string,
+  rawSource: string | undefined,
+  imagePartsByPath: ReadonlyMap<string, AppServerThreadImagePart> | undefined,
+): void {
+  const rawDestination = rawSource ? extractInlineMarkdownDestination(rawSource) : undefined;
+  const candidateHref = href || rawDestination || "";
+  if (isTranscriptImageProtocolUrl(candidateHref)) {
+    rendererBoundaryTripwire.record({
+      kind: "markdown-image-literal-fallback",
+      surface: "renderer",
+      reason: "protocol-url-unmatched",
+    });
+    return;
+  }
+  if (imagePartsByPath && imagePartsByPath.size > 0 && markdownImagePathFromHref(candidateHref)) {
+    rendererBoundaryTripwire.record({
+      kind: "markdown-image-literal-fallback",
+      surface: "renderer",
+      reason: "materialized-path-unmatched",
+      count: imagePartsByPath.size,
+    });
+  }
 }
 
 function fileNameFromPath(filePath: string): string {

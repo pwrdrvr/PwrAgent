@@ -1,0 +1,10 @@
+{
+  "factory-fleet-pr-status-100x": {"counts": {"coldForgeRequests":100,"sharedBucketConsumed":0,"warmForgeRequests":0}, "note": "100 Factory GitHub projects: cold batch read + warm cached batch read (within 256-repo cache)"},
+  "factory-fleet-pr-status-10x": {"counts": {"coldForgeRequests":10,"sharedBucketConsumed":0,"warmForgeRequests":0}, "note": "10 Factory GitHub projects: cold batch read + warm cached batch read"},
+  "directory-status-hydration-100x": {"counts": {"coldGitSpawns":1500,"warmGitSpawns":0}, "note": "100 tracked directories: 2 concurrent cold status hydration waves + 1 warm repeat wave"},
+  "directory-status-hydration-10x": {"counts": {"coldGitSpawns":150,"warmGitSpawns":0}, "note": "10 tracked directories: 2 concurrent cold status hydration waves + 1 warm repeat wave"},
+  "federation-event-fanout-100x": {"counts": {"baselineFrames":100,"boundaryTripwires":0,"singleUpdateFrames":1}, "note": "100 active federated threads: initial baseline wave + 1 single-thread update"},
+  "federation-event-fanout-10x": {"counts": {"baselineFrames":10,"boundaryTripwires":0,"singleUpdateFrames":1}, "note": "10 active federated threads: initial baseline wave + 1 single-thread update"},
+  "pr-metadata-discovery-100x": {"counts": {"coldGitSpawns":166,"peakConcurrency":8,"warmGitSpawns":0}, "note": "100 checkouts (34 broken, 66 valid): 3 concurrent cold sweeps + 2 warm sweeps"},
+  "pr-metadata-discovery-10x": {"counts": {"coldGitSpawns":16,"peakConcurrency":8,"warmGitSpawns":0}, "note": "10 checkouts (4 broken, 6 valid): 3 concurrent cold sweeps + 2 warm sweeps"}
+}
