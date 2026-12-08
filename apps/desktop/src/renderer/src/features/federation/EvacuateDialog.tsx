@@ -168,8 +168,7 @@ export function EvacuateDialog(props: {
   const [effort, setEffort] = useState<string>("same");
   const [quitWhenDone, setQuitWhenDone] = useState(props.initialQuitWhenDone === true);
   // Machines that cannot take work fold away unless there is nothing else to show.
-  const [showUnavailable, setShowUnavailable] = useState(() =>
-    !targets.some((target) => target.availability === "available"));
+  const [showUnavailable, setShowUnavailable] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [lookups, setLookups] = useState<Record<string, Lookup>>({});
   const [typedPaths, setTypedPaths] = useState<Record<string, string>>({});
@@ -376,7 +375,7 @@ export function EvacuateDialog(props: {
           tabIndex={-1}
         >
           <div className="evacuate-dialog__header">
-            <h2 id="evacuate-dialog-title" title={title}>{title}</h2>
+            <h2 className="tooltip-target" data-tooltip={title} id="evacuate-dialog-title">{title}</h2>
             <div
               aria-label="Threads moved"
               aria-valuemax={total}
@@ -393,15 +392,17 @@ export function EvacuateDialog(props: {
           <ul className="evacuate-dialog__run-list">
             {snapshot.threads.map((thread) => (
               <li key={`${thread.backend}:${thread.threadId}`} className={`evacuate-dialog__run-row evacuate-dialog__run-row--${thread.status}`}>
-                <span className="evacuate-dialog__title" title={thread.title ?? thread.threadId}>{thread.title ?? thread.threadId}</span>
+                <span className="evacuate-dialog__title tooltip-target" data-tooltip={thread.title ?? thread.threadId}>
+                  {thread.title ?? thread.threadId}
+                </span>
                 <span className="evacuate-dialog__status">{evacuationRowStatus(thread)}</span>
                 {thread.status === "failed" && thread.error ? (
                   <span className="evacuate-dialog__error">{thread.error}</span>
                 ) : null}
                 {thread.status === "moved" && thread.result && props.onOpenResult ? (
                   <button
-                    className="button button--ghost evacuate-dialog__open"
-                    title={`Open on ${runLabel}`}
+                    className="button button--ghost evacuate-dialog__open tooltip-target"
+                    data-tooltip={`Open on ${runLabel}`}
                     type="button"
                     onClick={() => props.onOpenResult!(thread.result!)}
                   >
@@ -485,13 +486,16 @@ export function EvacuateDialog(props: {
 
   const availableTargets = targets.filter((candidate) => candidate.availability === "available");
   const unavailableTargets = targets.filter((candidate) => candidate.availability !== "available");
+  // Derived, not seeded at open: if the last available machine leaves, the
+  // rest must show, since the disclosure needs one to sit under.
+  const unavailableShown = showUnavailable || availableTargets.length === 0;
   // Machines that can take work lead; the chosen one stays listed even if it
   // drops offline while the rest are folded.
   const leadsList = (candidate: ThreadHandoffTarget): boolean =>
     candidate.availability === "available" || candidate.instanceId === targetId;
   const shownTargets = [
     ...targets.filter(leadsList),
-    ...(showUnavailable ? targets.filter((candidate) => !leadsList(candidate)) : []),
+    ...(unavailableShown ? targets.filter((candidate) => !leadsList(candidate)) : []),
   ];
   const agentSummary = effectiveBackend === "same"
     ? "Same agent as each thread"
@@ -523,6 +527,7 @@ export function EvacuateDialog(props: {
               <div
                 aria-labelledby="evacuate-machine-label"
                 className="thread-handoff-dialog__machines evacuate-dialog__machines"
+                id="evacuate-machines"
                 role="radiogroup"
               >
                 {shownTargets.map((candidate) => {
@@ -547,7 +552,7 @@ export function EvacuateDialog(props: {
                       <span aria-hidden="true" className="thread-handoff-dialog__machine-mark">
                         <TargetMark target={candidate} />
                       </span>
-                      <span className="thread-handoff-dialog__machine-label" title={candidate.label}>
+                      <span className="thread-handoff-dialog__machine-label tooltip-target" data-tooltip={candidate.label}>
                         {candidate.shortLabel ?? candidate.label}
                       </span>
                       {unavailable ? (
@@ -562,7 +567,8 @@ export function EvacuateDialog(props: {
             ) : null}
             {availableTargets.length && unavailableTargets.length ? (
               <button
-                aria-expanded={showUnavailable}
+                aria-controls="evacuate-machines"
+                aria-expanded={unavailableShown}
                 className="thread-handoff-dialog__disclosure"
                 type="button"
                 onClick={() => setShowUnavailable((open) => !open)}
@@ -583,7 +589,9 @@ export function EvacuateDialog(props: {
               <ChevronRightIcon aria-hidden="true" size={12} />
               <span className="evacuate-dialog__options-label">Handoff options</span>
               {optionsOpen ? null : (
-                <span className="evacuate-dialog__options-summary" title={optionsSummary}>{optionsSummary}</span>
+                <span className="evacuate-dialog__options-summary tooltip-target" data-tooltip={optionsSummary}>
+                  {optionsSummary}
+                </span>
               )}
             </button>
             {optionsOpen ? (
@@ -595,6 +603,7 @@ export function EvacuateDialog(props: {
                       aria-labelledby="evacuate-continue-label"
                       className="thread-handoff-dialog__select"
                       options={backendOptions}
+                      valueTooltip
                       value={effectiveBackend}
                       onChange={(value) => {
                         setBackend(value);
@@ -603,13 +612,13 @@ export function EvacuateDialog(props: {
                       }}
                     />
                     {effectiveBackend !== "same" && models.length ? (
-                      <Select aria-label="Model" className="thread-handoff-dialog__select" options={modelOptions} value={effectiveModel} onChange={(value) => {
+                      <Select aria-label="Model" className="thread-handoff-dialog__select" options={modelOptions} value={effectiveModel} valueTooltip onChange={(value) => {
                         setModel(value);
                         setEffort("same");
                       }} />
                     ) : null}
                     {effectiveBackend !== "same" && efforts.length ? (
-                      <Select aria-label="Reasoning effort" className="thread-handoff-dialog__select" options={effortOptions} value={effectiveEffort} onChange={setEffort} />
+                      <Select aria-label="Reasoning effort" className="thread-handoff-dialog__select" options={effortOptions} value={effectiveEffort} valueTooltip onChange={setEffort} />
                     ) : null}
                   </div>
                 </div>
@@ -630,7 +639,6 @@ export function EvacuateDialog(props: {
                     ))}
                   </div>
                 </div>
-                <p className="workspace-handoff-dialog__note">Running turns get 2 min to wrap up and write their summary.</p>
               </div>
             ) : null}
           </div>
@@ -691,10 +699,10 @@ export function EvacuateDialog(props: {
                           }}
                         />
                       )}
-                      <span className="evacuate-dialog__title" title={candidate.title}>{candidate.title}</span>
+                      <span className="evacuate-dialog__title tooltip-target" data-tooltip={candidate.title}>{candidate.title}</span>
                       {candidate.unavailableReason ? (
                         <span className="evacuate-dialog__meta">
-                          <span className="evacuate-dialog__reason" title={candidate.unavailableReason}>
+                          <span className="evacuate-dialog__reason tooltip-target" data-tooltip={candidate.unavailableReason}>
                             {candidate.unavailableReason}
                           </span>
                         </span>
@@ -705,8 +713,8 @@ export function EvacuateDialog(props: {
                           </span>
                           <span className="evacuate-dialog__project">
                             <span
-                              className="evacuate-dialog__project-label"
-                              title={path && path !== projectText ? `${projectText}\n${path}` : projectText}
+                              className="evacuate-dialog__project-label tooltip-target"
+                              data-tooltip={path && path !== projectText ? `${projectText}\n${path}` : projectText}
                             >
                               {projectText}
                             </span>
@@ -720,7 +728,10 @@ export function EvacuateDialog(props: {
                               </button>
                             ) : null}
                           </span>
-                          <span className="evacuate-dialog__agent" title={evacuationBackendLabel(candidate.backend)}>
+                          <span
+                            className="evacuate-dialog__agent tooltip-target"
+                            data-tooltip={evacuationBackendLabel(candidate.backend)}
+                          >
                             {evacuationBackendLabel(candidate.backend)}
                           </span>
                         </span>
@@ -755,6 +766,9 @@ export function EvacuateDialog(props: {
         <div className="evacuate-dialog__footer">
           {props.error ? <p className="workspace-handoff-dialog__error" role="alert">{props.error}</p> : null}
           {disabledReason ? <p className="evacuate-dialog__hint" role="status">{disabledReason}</p> : null}
+          {chosen.some((candidate) => candidate.state === "running") ? (
+            <p className="workspace-handoff-dialog__note">Running turns get 2 min to wrap up and write their summary.</p>
+          ) : null}
           <div className="evacuate-dialog__footer-row">
             <button
               aria-checked={quitWhenDone}
@@ -771,9 +785,9 @@ export function EvacuateDialog(props: {
                 Cancel
               </button>
               <button
-                className="button button--primary evacuate-dialog__primary"
+                className="button button--primary evacuate-dialog__primary tooltip-target"
+                data-tooltip={primaryLabel}
                 disabled={Boolean(disabledReason) || props.starting}
-                title={primaryLabel}
                 type="button"
                 onClick={start}
               >

@@ -15,7 +15,7 @@ import type { Page } from "@playwright/test";
  *   is in view and takes a click at its centre. Only when the dialog must
  *   scroll, because its title, footer and the body's peek do not fit, may
  *   a control need scrolling into view first. A label may truncate only
- *   with an ellipsis and its full text as a tooltip.
+ *   with an ellipsis and its full text as a portal tooltip (`data-tooltip`).
  * - R4: nothing scrolls sideways, and the dialog clips nothing sideways.
  * - R5: text clipped anywhere else ends in an ellipsis, and the full text
  *   is in its tooltip.
@@ -44,7 +44,7 @@ export async function evacuateDialogLayoutViolations(page: Page): Promise<string
       const style = getComputedStyle(element);
       if (style.textOverflow !== "ellipsis" || style.whiteSpace !== "nowrap") return false;
       const text = (element.textContent ?? "").trim();
-      const title = element.closest("[title]")?.getAttribute("title") ?? "";
+      const title = element.closest(".tooltip-target[data-tooltip]")?.getAttribute("data-tooltip") ?? "";
       return text.length > 0 && title.includes(text.slice(0, 40));
     };
     const box = dialog.getBoundingClientRect();

@@ -58830,6 +58830,10 @@ button.composer__subthread-source-parent:hover {
   gap: 8px 16px;
 }
 
+.evacuate-dialog__footer-row > .evacuate-dialog__quit {
+  align-self: center;
+}
+
 .evacuate-dialog__footer .workspace-handoff-dialog__actions {
   justify-content: flex-end;
   min-width: 0;
