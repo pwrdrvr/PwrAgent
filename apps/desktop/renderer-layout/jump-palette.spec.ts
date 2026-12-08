@@ -117,3 +117,42 @@ test("palette: Settings results are grid rows that pass axe in dark and light", 
     });
   }
 });
+
+test("palette: a Settings label stays whole until its path has given way, at any width", async ({ page }) => {
+  // Long labels beside "Connect … first" reasons and a long path, from the
+  // narrowest window to the widest palette. The path is secondary: the label
+  // may only clip once the path has no width left, and nothing overflows.
+  let squeezed = 0;
+  for (const width of [650, 900, 1440]) {
+    await test.step(`${width}px`, async () => {
+      await page.setViewportSize({ width, height: 840 });
+      await page.goto("/jump-palette.html?surface=palette&settings=1&connections=none");
+      await page.getByRole("combobox", { name: "Jump to thread or project", exact: true }).fill("sandboxes");
+      await expect(page.locator(".jump-palette__row-reason").first()).toHaveText(/first$/);
+      await page.evaluate(() => document.fonts.ready);
+      const rows = await page.$$eval(".jump-palette__row--setting", (elements) => elements.map((row) => {
+        const part = (selector: string) => row.querySelector<HTMLElement>(selector)!;
+        const title = part(".jump-palette__row-title");
+        const path = part(".jump-palette__row-path");
+        const reason = part(".jump-palette__row-reason");
+        return {
+          label: title.textContent,
+          titleClipped: title.scrollWidth > title.clientWidth,
+          pathWidth: path.clientWidth,
+          pathClipped: path.scrollWidth > path.clientWidth,
+          reasonClipped: reason.scrollWidth > reason.clientWidth,
+          rowOverflow: row.scrollWidth - row.clientWidth,
+        };
+      }));
+      expect(rows.length, "Settings rows with a reason").toBeGreaterThan(0);
+      for (const row of rows) {
+        expect(row.titleClipped && row.pathWidth > 0, `${row.label} clipped beside a visible path`).toBe(false);
+        expect(row.reasonClipped, `${row.label} reason clipped`).toBe(false);
+        expect(row.rowOverflow, `${row.label} overflows its row`).toBeLessThanOrEqual(1);
+      }
+      squeezed += rows.filter((row) => row.pathClipped).length;
+    });
+  }
+  // The sweep reached widths where the path had to give way.
+  expect(squeezed).toBeGreaterThan(0);
+});

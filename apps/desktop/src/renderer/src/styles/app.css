@@ -3060,15 +3060,22 @@ textarea,
   font-weight: 600;
 }
 
-/* A Settings result's place: AI Providers › Codex › Agent dispatch. It
-   shrinks before the label does and ends in an ellipsis. */
+/* A Settings result's label is what the operator is reading, so it keeps its
+   whole width and its place: AI Providers › Codex › Agent dispatch fills only
+   what is left, from a zero basis, and ends in an ellipsis. The label shrinks
+   only once the path has nothing left to give. A shrink ratio between the two
+   still trimmed the label by a fraction of a pixel, enough for an ellipsis. */
+.jump-palette__row--setting .jump-palette__row-title {
+  flex: 0 1 auto;
+}
+
 .jump-palette__row-path {
-  flex: 0 2 auto;
+  flex: 1 1 0;
   min-width: 0;
-  max-width: 45%;
   overflow: hidden;
   color: var(--text-muted);
   font-size: 11.5px;
+  text-align: right;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

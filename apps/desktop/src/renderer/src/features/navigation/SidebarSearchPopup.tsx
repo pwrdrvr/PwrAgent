@@ -510,7 +510,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
         key={`setting:${item.id}`}
         role="row"
         aria-selected={index === activeIndex}
-        className={`jump-palette__row${index === activeIndex ? " is-active" : ""}`}
+        className={`jump-palette__row jump-palette__row--setting${index === activeIndex ? " is-active" : ""}`}
         onMouseMove={(event) => pointAtRow(event, index)}
         onClick={() => openSetting(item)}
       >
@@ -520,12 +520,6 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
         </span>
         <span id={`${id}-meta`} role="gridcell" className="jump-palette__row-meta">
           {/* Spaces between the parts, so the description reads as words. */}
-          {item.unavailableReason ? (
-            <>
-              <span className="jump-palette__row-reason">{item.unavailableReason}</span>
-              {" "}
-            </>
-          ) : null}
           <span className="jump-palette__row-path">
             {item.path.map((segment, segmentIndex) => (
               <Fragment key={segmentIndex}>
@@ -541,6 +535,12 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
             ))}
           </span>
           {" "}
+          {item.unavailableReason ? (
+            <>
+              <span className="jump-palette__row-reason">{item.unavailableReason}</span>
+              {" "}
+            </>
+          ) : null}
           <span className="jump-palette__row-repo">Settings</span>
         </span>
       </li>

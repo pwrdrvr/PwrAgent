@@ -11,7 +11,7 @@ import "../src/renderer/src/styles/app.css";
 // Continue After's picker), each with rows that carry focusable PR chips.
 // `?surface=palette|picker` picks one; `?theme=light` switches the theme;
 // `?settings=1` gives the palette Settings results and a thread a query can
-// find beside them.
+// find beside them; `&connections=none` makes some of them wait on one.
 
 const params = new URLSearchParams(window.location.search);
 if (params.get("theme") === "light") document.documentElement.setAttribute("data-theme", "light");
@@ -61,6 +61,13 @@ const threads = [
   thread("docs", "Document the watering schedule", 90, []),
   ...(withSettings ? [thread("theme", "Match the dashboard to the dark theme", 140, [])] : []),
 ];
+// `?settings=1&connections=none` gives the palette an MCP connection list with
+// nothing in it, so the settings that wait on a connection say so.
+if (withSettings && params.get("connections") === "none") {
+  (window as Window & { pwragent?: unknown }).pwragent = {
+    listMcpConnections: async () => ({ connections: [] }),
+  };
+}
 const settings: JumpPaletteSettingsSource | undefined = withSettings
   ? { snapshot: createSettingsSnapshot(), onOpen: () => undefined, onSearch: () => undefined }
   : undefined;
