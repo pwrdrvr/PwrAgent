@@ -133,17 +133,21 @@ export function FactoryRemotePrsSheet(props: {
   const activeProjectKey = project?.key ?? "";
   const [filter, setFilter] = useState<RemoteFilter>("mine");
   const [query, setQuery] = useState("");
+  const [searchedQuery, setSearchedQuery] = useState("");
   const [result, setResult] = useState<FactoryRemotePrSearchResult | undefined>(undefined);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const [importing, setImporting] = useState<ReadonlySet<number>>(() => new Set());
   const [imported, setImported] = useState<ReadonlySet<number>>(() => new Set());
   const searchSeq = useRef(0);
+  const projectGeneration = useRef(0);
 
   useEffect(() => {
     setProjectKey((current) => (activeProjectKey && current !== activeProjectKey ? activeProjectKey : current));
     searchSeq.current += 1;
+    projectGeneration.current += 1;
     setQuery("");
+    setSearchedQuery("");
     setResult(undefined);
     setSearching(false);
     setError(undefined);
@@ -190,6 +194,7 @@ export function FactoryRemotePrsSheet(props: {
         author: "any",
       });
       if (seq !== searchSeq.current) return;
+      setSearchedQuery(trimmed);
       setResult(next);
       // A number or URL names one PR; also switch to All when text search finds
       // PRs outside the active author tab so matches are never hidden behind "0".
@@ -208,11 +213,13 @@ export function FactoryRemotePrsSheet(props: {
 
   const importRows = async (targets: readonly Row[]) => {
     if (!onImport || !project || targets.length === 0) return;
+    const generation = projectGeneration.current;
     const numbers = targets.map((row) => row.number);
     setImporting((prev) => new Set([...prev, ...numbers]));
     setError(undefined);
     try {
       const outcome = await onImport(project.key, targets, activeResult?.repository.id ?? project.repositoryId);
+      if (generation !== projectGeneration.current) return;
       const doneNumbers = outcome && Array.isArray(outcome.importedNumbers)
         ? outcome.importedNumbers
         : numbers;
@@ -223,13 +230,16 @@ export function FactoryRemotePrsSheet(props: {
         setError(outcome.error);
       }
     } catch (cause) {
+      if (generation !== projectGeneration.current) return;
       setError(cause instanceof Error ? cause.message : "Could not import that pull request.");
     } finally {
-      setImporting((prev) => {
-        const next = new Set(prev);
-        for (const number of numbers) next.delete(number);
-        return next;
-      });
+      if (generation === projectGeneration.current) {
+        setImporting((prev) => {
+          const next = new Set(prev);
+          for (const number of numbers) next.delete(number);
+          return next;
+        });
+      }
     }
   };
 
@@ -237,9 +247,9 @@ export function FactoryRemotePrsSheet(props: {
   const emptyText = activeResult
     ? activeResult.notice ?? (
       activeResult.pullRequests.length > 0
-        ? `No ${filterLabel === "all" ? "" : `${filterLabel} `}pull requests match “${query.trim()}”.`
-        : query.trim()
-          ? `No open pull requests match “${query.trim()}”.`
+        ? `No ${filterLabel === "all" ? "" : `${filterLabel} `}pull requests match “${searchedQuery}”.`
+        : searchedQuery
+          ? `No open pull requests match “${searchedQuery}”.`
           : "No open pull requests."
     )
     : filter === "mine"
@@ -302,8 +312,10 @@ export function FactoryRemotePrsSheet(props: {
               data-testid="factory-remote-prs-query"
               onChange={(event) => {
                 setQuery(event.target.value);
-                if (!event.target.value.trim() && result) {
+                if (!event.target.value.trim() && (result || searching)) {
                   searchSeq.current += 1;
+                  setSearching(false);
+                  setSearchedQuery("");
                   setResult(undefined);
                   setError(undefined);
                 }
@@ -369,8 +381,9 @@ export function FactoryRemotePrsSheet(props: {
                       <button
                         type="button"
                         className="button button--secondary factory-btn--sm"
-                        aria-label={`Import #${row.number} ${row.title}`}
+                        aria-label={busy ? `Importing #${row.number} ${row.title}` : `Import #${row.number} ${row.title}`}
                         aria-disabled={busy ? "true" : undefined}
+                        aria-busy={busy ? "true" : undefined}
                         data-testid="factory-remote-pr-import"
                         onClick={() => {
                           if (!busy) void importRows([row]);

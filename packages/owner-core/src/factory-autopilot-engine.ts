@@ -2718,31 +2718,6 @@ export class FactoryAutopilotEngine {
       ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber
         && factoryRunMatchesRepository(run, input.repository, input.repositoryId));
     const guards = this.computeGuards(input.projectKey, input.guards);
-    if (input.imported && existing?.source.kind === "manual_pr") {
-      const needsImportStamp = existing.source.importedAt === undefined;
-      const needsReactivate = existing.status === "cancelled"
-        && (input.lifecycle === undefined || input.lifecycle === "open");
-      if (needsImportStamp || needsReactivate) {
-        const marked: FactoryRun = {
-          ...existing,
-          source: { ...existing.source, importedAt: existing.source.importedAt ?? now },
-          ...(needsReactivate
-            ? {
-              status: "active" as const,
-              activeSummary: undefined,
-              blockerKind: undefined,
-              blockerReason: undefined,
-              completedAt: undefined,
-            }
-            : {}),
-          updatedAt: now,
-          revision: existing.revision + 1,
-        };
-        this.store.saveRunAndObserveEntries(existing.revision, marked, []);
-        existing = marked;
-      }
-    }
-
     if (!existing) {
       const created = createManualPrRun({
         projectKey: input.projectKey,
@@ -2788,7 +2763,31 @@ export class FactoryAutopilotEngine {
       return { run: toPersist, changed: true, effects: reduced.effects, observeEntries: reduced.observeEntries };
     }
 
-    return this.applyEventWithGuards(existing, {
+    let candidate = existing;
+    let preChanged = false;
+    if (input.imported && existing.source.kind === "manual_pr") {
+      const needsImportStamp = existing.source.importedAt === undefined;
+      const needsReactivate = existing.status === "cancelled"
+        && (input.lifecycle === undefined || input.lifecycle === "open");
+      if (needsImportStamp || needsReactivate) {
+        preChanged = true;
+        candidate = {
+          ...existing,
+          source: { ...existing.source, importedAt: existing.source.importedAt ?? now },
+          ...(needsReactivate
+            ? {
+              status: "active" as const,
+              activeSummary: undefined,
+              blockerKind: undefined,
+              blockerReason: undefined,
+              completedAt: undefined,
+            }
+            : {}),
+        };
+      }
+    }
+
+    const event: FactoryRunEvent = {
       kind: "pr_observed",
       repository: input.repository,
       effectiveMode: input.policy.autopilot.mode,
@@ -2808,7 +2807,21 @@ export class FactoryAutopilotEngine {
       reviewDecision: input.reviewDecision,
       queuedInMergeQueue: input.queuedInMergeQueue,
       at: now,
-    }, guards);
+    };
+    const reduced = reduceFactoryRun(candidate, event, guards);
+    if (!preChanged && !reduced.changed && reduced.observeEntries.length === 0) {
+      return { run: existing, changed: false, effects: [], observeEntries: [] };
+    }
+    const nextRun: FactoryRun = reduced.changed
+      ? reduced.run
+      : { ...candidate, updatedAt: now, revision: existing.revision + 1 };
+    this.store.saveRunAndObserveEntries(existing.revision, nextRun, reduced.observeEntries);
+    return {
+      run: nextRun,
+      changed: true,
+      effects: reduced.effects,
+      observeEntries: reduced.observeEntries,
+    };
   }
 
   /**

@@ -297,7 +297,7 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
     ? classifyFactoryRollback({ changedFiles: changedFiles ?? [], body: rawBody }).kind
     : undefined;
   const activity: FactoryPullRequestActivity = {
-    isBot: record(node.author).__typename === "Bot" || /(?:\[bot\]$|^(?:dependabot|renovate)$)/i.test(author ?? ""),
+    isBot: isFactoryBotAuthor(author, record(node.author).__typename === "Bot"),
     ...(node.mergeable !== undefined || node.mergeStateStatus !== undefined
       ? { mergeable: normalizeGithubMergeableState(node.mergeable, node.mergeStateStatus) } : {}),
     ...(changedFiles ? { files: fileStats } : {}),
@@ -499,6 +499,41 @@ function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
   if (map.size > capacity) map.delete(map.keys().next().value!);
 }
 
+function mergePinnedInventory(
+  newer: Inventory,
+  older: Inventory | undefined,
+  olderInvalidated?: boolean,
+): Inventory {
+  if (!older || olderInvalidated || !older.queriedPinned?.size) return newer;
+  const newerNumbers = new Set(inventoryRows(newer).map(({ pr }) => pr.number));
+  const mergedQueried = new Set<number>(newer.queriedPinned ?? []);
+  const carriedExtra: InventoryRow[] = [];
+  const olderExtraByNumber = new Map((older.extraRows ?? []).map((row) => [row.pr.number, row]));
+  for (const number of older.queriedPinned) {
+    if (mergedQueried.has(number) || newerNumbers.has(number)) continue;
+    mergedQueried.add(number);
+    const row = olderExtraByNumber.get(number);
+    if (row) carriedExtra.push(row);
+  }
+  if (carriedExtra.length === 0 && mergedQueried.size === (newer.queriedPinned?.size ?? 0)) {
+    return newer;
+  }
+  const extraRows = [...(newer.extraRows ?? []), ...carriedExtra].slice(0, FACTORY_PROJECT_PAGE_LIMIT);
+  const keptNumbers = new Set(extraRows.map(({ pr }) => pr.number));
+  const boundedQueried = new Set<number>();
+  for (const number of mergedQueried) {
+    if (boundedQueried.size >= FACTORY_PROJECT_PAGE_LIMIT) break;
+    if (keptNumbers.has(number) || !olderExtraByNumber.has(number) || newer.queriedPinned?.has(number)) {
+      boundedQueried.add(number);
+    }
+  }
+  return {
+    ...newer,
+    ...(extraRows.length > 0 ? { extraRows } : {}),
+    queriedPinned: boundedQueried,
+  };
+}
+
 /** Provider observations shared by Factory windows and operator reads for this owner. */
 export class FactoryForgeCache {
   private readonly repositories = new Map<string, RepositoryCache>();
@@ -551,7 +586,18 @@ export class FactoryForgeCache {
       if (current && !sameRepository && current.order > order) return current;
       const details = current && sameRepository ? current.details : new Map<number, CachedDetail>();
       const entry = current && sameRepository && current.order > order
-        ? { ...current, details } : { inventory, order, details };
+        ? {
+          ...current,
+          inventory: mergePinnedInventory(current.inventory, inventory, false),
+          details,
+        }
+        : {
+          inventory: sameRepository
+            ? mergePinnedInventory(inventory, current?.inventory, current?.invalidated)
+            : inventory,
+          order,
+          details,
+        };
       // Latch changes as pages arrive, even when nobody has the drawer open.
       for (const row of inventoryRows(entry.inventory)) {
         const cached = details.get(row.pr.number);
@@ -1107,7 +1153,7 @@ function remoteSearchRequest(value: unknown) {
   const repository = text(input.repository, 100);
   const query = input.query === undefined ? "" : typeof input.query === "string" && input.query.length <= 400 ? input.query : undefined;
   const author = input.author === undefined ? "any" : REMOTE_AUTHOR_FILTERS.find((filter) => filter === input.author);
-  if (!projectKey?.startsWith("directory:") || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
+  if (!isFactoryProjectKey(projectKey) || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
     || query === undefined || !author) {
     throw new Error("Search pull requests for a registered GitHub project.");
   }
@@ -1204,15 +1250,19 @@ export async function searchFactoryRemotePullRequests(
       { projectKey, path: project.path, waitForReviewCoverage: false },
     )
     : undefined;
+  const viewerLower = viewerLogin?.trim().toLowerCase();
   const rows: FactoryRemotePrSearchRow[] = [];
   for (const { node, pr } of parsedOpen) {
     const login = text(record(node.author).login, 100);
-    const isBot = record(node.author).__typename === "Bot" || isFactoryBotAuthor(login);
+    const isBot = isFactoryBotAuthor(login, record(node.author).__typename === "Bot");
+    const isViewerAuthor = Boolean(viewerLower && login && login.trim().toLowerCase() === viewerLower);
     const localState = localStates?.get(pr.number);
     const hasLinkedThread = linked.has(pr.number) || factoryPullRequestHasLinkedThread({ localState });
     const category = classifyFactoryPrScope({ author: login, isBot, viewerLogin, hasLinkedThread });
-    if (author === "bots" && category !== "bot") continue;
-    if (author === "others" && (category === "bot" || category === "viewer_authored")) continue;
+    if (!byNumber) {
+      if (author === "bots" && !isBot) continue;
+      if (author === "others" && (isBot || isViewerAuthor)) continue;
+    }
     const decision = factoryPrImportDecision({ category, policy, explicitlyImported: imported.has(pr.number) });
     const updatedAt = githubTimestamp(node.updatedAt);
     rows.push({

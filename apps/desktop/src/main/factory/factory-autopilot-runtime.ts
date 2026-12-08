@@ -1,6 +1,7 @@
 import {
   evaluateClientAutoMergeReadiness,
   FactoryAutopilotEngine,
+  isPrunableOverbroadFactoryRun,
   type FactoryAutopilotGuardState,
   type FactoryAutopilotStore,
   type FactoryAutopilotTransitionResult,
@@ -13,7 +14,7 @@ import {
   parseFactoryWorkflowMarkdown,
   type ParsedFactoryPolicy,
 } from "@pwragent/owner-core/factory-policy";
-import { isFactoryProjectKey, isRemoteFactoryProjectKey } from "@pwragent/shared/factory-federation";
+import { isFactoryProjectKey, isRemoteFactoryProjectKey, parseRemoteFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   FACTORY_POLICY_PATH,
@@ -1218,6 +1219,8 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   const engine = new FactoryAutopilotEngine(store, { now });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
   const resolveProjectRepository = options.resolveProjectRepository ?? (async (projectKey: string) => {
+    const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
+    if (remoteRepo) return `${remoteRepo.owner}/${remoteRepo.name}`;
     const dir = await resolveProjectDir(projectKey);
     if (!dir) return undefined;
     const origin = await readFactoryOrigin(dir).catch(() => undefined);
@@ -1386,9 +1389,11 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     rememberProject(parsed.projectKey, parsed.repository, parsed.repository);
     const prunePrNumbers = new Set<number>(parsed.outOfScopePrNumbers ?? []);
     const prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(parsed.projectKey)?.prImport);
+    const existingRuns = engine.listRuns(parsed.projectKey, 200);
     const importedPrNumbers = new Set<number>();
-    for (const run of engine.listRuns(parsed.projectKey, 200)) {
+    for (const run of existingRuns) {
       if (run.source.kind === "manual_pr" && run.source.importedAt !== undefined
+        && run.status !== "completed" && run.status !== "cancelled"
         && factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)) {
         importedPrNumbers.add(run.source.prNumber);
       }
@@ -1423,7 +1428,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const hasGuardReader = Boolean(options.readGuardsBatch || options.readGuards);
     const existingRunsByPr = new Map<number, FactoryRun>();
     if (hasGuardReader && eligiblePrs.length > 0) {
-      for (const run of engine.listRuns(parsed.projectKey, 200)) {
+      for (const run of existingRuns) {
         if (!factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)) continue;
         if (run.prNumber !== undefined && !existingRunsByPr.has(run.prNumber)) {
           existingRunsByPr.set(run.prNumber, run);
@@ -1450,7 +1455,14 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const { policy } = await readPolicy(parsed.projectKey);
     if (active && (!active() || (policy.autopilot.mode !== "observe" && policy.autopilot.mode !== "semi_auto"))) return;
     requireLease();
-    if (prunePrNumbers.size > 0) {
+    const hasPrunableRuns = prunePrNumbers.size > 0
+      && existingRuns.some((run) =>
+        run.prNumber !== undefined
+        && prunePrNumbers.has(run.prNumber)
+        && factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)
+        && isPrunableOverbroadFactoryRun(run),
+      );
+    if (hasPrunableRuns) {
       const pruned = engine.pruneUnownedManualPrRuns({
         projectKey: parsed.projectKey,
         repository: parsed.repository,

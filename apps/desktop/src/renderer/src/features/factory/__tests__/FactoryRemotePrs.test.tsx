@@ -136,4 +136,99 @@ describe("FactoryRemotePrsSheet", () => {
     expect(within(sheet).getByRole("button", { name: "Import #12 PR 12" })).toBeVisible();
     expect(within(sheet).getByRole("alert")).toHaveTextContent("Imported 1 of 2: GitHub rate limited.");
   });
+
+  it("does not leak in-flight import results or errors onto another project after switching projects", async () => {
+    const secondProject: FactoryRemotePrProject = {
+      key: "directory:/work/Docs",
+      label: "Docs",
+      repository: "pwrdrvr/docs",
+      repositoryId: "R_docs",
+      prImport: "linked",
+      // Intentionally shares PR number #11 with project 1 to verify cross-project isolation.
+      remote: [remote(11, "viewer_authored", "huntharo")],
+    };
+    let resolveImport!: (value: { importedNumbers: number[]; error?: string }) => void;
+    const onImport = vi.fn(() => new Promise<{ importedNumbers: number[]; error?: string }>((resolve) => {
+      resolveImport = resolve;
+    }));
+    render(<FactoryRemotePrsSheet projects={[project, secondProject]} initialProjectKey={project.key} onImport={onImport} onClose={() => {}} />);
+    const sheet = screen.getByTestId("factory-remote-prs");
+
+    // Start importing PR #11 on project 1.
+    fireEvent.click(within(sheet).getByRole("button", { name: "Import #11 PR 11" }));
+    // Switch to project 2 before project 1's import settles.
+    fireEvent.click(within(sheet).getByRole("combobox", { name: "Project" }));
+    fireEvent.click(screen.getByRole("option", { name: "Docs" }));
+
+    // Now project 1's import resolves with importedNumbers: [11] and an error.
+    await act(async () => {
+      resolveImport({ importedNumbers: [11], error: "Project 1 import failed" });
+      await Promise.resolve();
+    });
+
+    // Project 2 must NOT mark its #11 as In Factory or display Project 1's error.
+    expect(within(sheet).queryByText("In Factory")).toBeNull();
+    expect(within(sheet).queryByRole("alert")).toBeNull();
+    expect(within(sheet).getByRole("button", { name: "Import #11 PR 11" })).toBeVisible();
+  });
+
+  it("cancels an in-flight search when the input is cleared and keeps emptyText pinned to the submitted query", async () => {
+    let resolveSearch!: (value: {
+      projectKey: string;
+      repository: { id: string; owner: string; name: string; repositoryKey: string };
+      pullRequests: FactoryRemotePullRequest[];
+      truncated: boolean;
+    }) => void;
+    const search = vi.fn(() => new Promise<{
+      projectKey: string;
+      repository: { id: string; owner: string; name: string; repositoryKey: string };
+      pullRequests: FactoryRemotePullRequest[];
+      truncated: boolean;
+    }>((resolve) => {
+      resolveSearch = resolve;
+    }));
+
+    render(<FactoryRemotePrsSheet projects={[project]} search={search} onClose={() => {}} />);
+    const sheet = screen.getByTestId("factory-remote-prs");
+    const input = within(sheet).getByTestId("factory-remote-prs-query");
+
+    // Start a search, then clear the input BEFORE the search resolves.
+    fireEvent.change(input, { target: { value: "stale" } });
+    fireEvent.click(within(sheet).getByRole("button", { name: "Find" }));
+    expect(within(sheet).getByRole("button", { name: "Searching…" })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "" } });
+
+    await act(async () => {
+      resolveSearch({
+        projectKey: project.key,
+        repository: { id: "R_pwragnt", owner: "pwrdrvr", name: "PwrAgnt", repositoryKey: "github.com/pwrdrvr/pwragnt" },
+        pullRequests: [remote(88, "other_author", "teammate")],
+        truncated: false,
+      });
+      await Promise.resolve();
+    });
+
+    // Stale search result must be discarded; sheet stays on newest remote list.
+    expect(within(sheet).queryByText("PR 88")).toBeNull();
+    expect(within(sheet).getByText("Newest open pull requests in pwrdrvr/PwrAgnt that are not in Factory")).toBeVisible();
+
+    // Now run a 0-match search for "alpha", then start typing "beta" without submitting:
+    // emptyText must still reference "alpha", not unsubmitted "beta".
+    const zeroSearch = vi.fn(async () => ({
+      projectKey: project.key,
+      repository: { id: "R_pwragnt", owner: "pwrdrvr", name: "PwrAgnt", repositoryKey: "github.com/pwrdrvr/pwragnt" },
+      pullRequests: [],
+      truncated: false,
+    }));
+    cleanup();
+    render(<FactoryRemotePrsSheet projects={[project]} search={zeroSearch} onClose={() => {}} />);
+    const sheet2 = screen.getByTestId("factory-remote-prs");
+    const input2 = within(sheet2).getByTestId("factory-remote-prs-query");
+    fireEvent.change(input2, { target: { value: "alpha" } });
+    await act(async () => { fireEvent.click(within(sheet2).getByRole("button", { name: "Find" })); });
+    expect(within(sheet2).getByTestId("factory-remote-prs-empty")).toHaveTextContent("No open pull requests match “alpha”.");
+
+    fireEvent.change(input2, { target: { value: "beta" } });
+    expect(within(sheet2).getByTestId("factory-remote-prs-empty")).toHaveTextContent("No open pull requests match “alpha”.");
+  });
 });
