@@ -49,6 +49,7 @@ import {
 } from "./factory-dwell";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryChip, FactoryHostBadge, FactoryScanner } from "./FactoryPrimitives";
+import { resolveFactoryPrePrHostLabels } from "./factory-prepr-state";
 
 type AgentFilter = "active" | "pr";
 
@@ -404,6 +405,13 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
 
           {projection.groups.map((group) => {
             const isExpanded = !collapsed[group.key];
+            const groupLabel = group.key === "local"
+              ? resolveFactoryPrePrHostLabels(
+                group.rows
+                  .map((item) => item.row.localItem)
+                  .filter((local): local is NonNullable<typeof local> => Boolean(local)),
+              ).columnLabel
+              : group.label;
             return (
               <Fragment key={group.key}>
                 <button
@@ -414,7 +422,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                   onClick={() => toggleGroup(group.key)}
                 >
                   <ChevronRightIcon size={12} className="factory-timeline__group-chevron" />
-                  <span>{group.label}</span>{" "}
+                  <span>{groupLabel}</span>{" "}
                   <span className="factory-timeline__group-count">{group.rows.length}</span>
                   {group.aside ? (
                     <>{" "}<span className="factory-timeline__group-aside">{group.aside}</span></>

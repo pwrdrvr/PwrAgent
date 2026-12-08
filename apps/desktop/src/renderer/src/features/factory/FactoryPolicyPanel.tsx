@@ -412,7 +412,7 @@ export function FactoryLocalAutopilotPanel(props: {
 
   return (
     <div className="factory-ap-local" data-testid="factory-local-autopilot">
-      {error ? <p className="factory-banner" role="alert">{error}</p> : null}
+      {error ? <p className="factory-banner factory-ap-error" role="alert">{error}</p> : null}
 
       <div className="factory-ap-field">
         <div className="factory-ap-field__head">
@@ -770,7 +770,7 @@ export function FactoryLocalAutopilotPanel(props: {
       <div className="factory-ap-field">
         <span className="factory-ap-field__label">Delivery loop</span>
         <div className="factory-ap-help factory-ap-inline-action">
-          <span>Linear intake and WIP now live in</span>
+          <span>Intake sources (to-dos, GitHub Issues, red-main CI, Linear) and WIP live in</span>
           <button
             type="button"
             className="button button--ghost factory-btn--sm"

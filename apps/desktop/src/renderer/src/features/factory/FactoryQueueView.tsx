@@ -4,6 +4,7 @@ import { BranchIcon, CheckIcon, ClockIcon, MergeIcon, PlusIcon } from "../../ico
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { formatRelativeTime } from "../navigation/thread-time";
+import { resolveFactoryPrePrHostLabels } from "./factory-prepr-state";
 import {
   effectiveQueueRuntimeEntry,
   type groupFactoryRailNeeds,
@@ -218,6 +219,13 @@ export interface FactoryQueueRailProps {
   onToggleQuiet: () => void;
   failedProjects?: readonly { projectKey: string; label: string; error: string }[];
   onRetryProject?: (projectKey: string) => void;
+  prePrReadStatus?: {
+    error?: string;
+    lastSuccessAt?: number;
+    staleCount: number;
+    busy?: boolean;
+    onRetry?: () => void;
+  };
   onSelect: (id: string, pointer: boolean) => void;
   onMergeAll: () => void;
   onJumpBoard: (subView: "kanban" | "timeline") => void;
@@ -244,6 +252,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     onToggleQuiet,
     failedProjects,
     onRetryProject,
+    prePrReadStatus,
     onSelect,
     onMergeAll,
     onJumpBoard,
@@ -271,7 +280,11 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
-  const hasRemotePrePr = prePr.some((item) => Boolean(item.localItem?.peer));
+  const prePrHostLabels = resolveFactoryPrePrHostLabels(
+    prePr
+      .map((item) => item.localItem)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item)),
+  );
   const waitingCount = readyOpenCount + needsOpenCount;
   const showTrackPrompt = Boolean(untrackedProjects && untrackedProjects.length > 0);
   const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
@@ -279,6 +292,38 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   return (
     <section className="factory-rail" aria-label="Decision queue" data-testid="factory-queue-rail">
       <div className="factory-rail__scroll">
+        {prePrReadStatus?.error ? (
+          <div
+            className="factory-prepr-error"
+            role="alert"
+            data-testid="factory-prepr-read-error"
+          >
+            <div className="factory-prepr-error__body">
+              <strong className="factory-prepr-error__title">
+                Couldn&apos;t refresh pre-PR work
+              </strong>
+              <p className="factory-prepr-error__detail">
+                {prePrReadStatus.staleCount > 0 && prePrReadStatus.lastSuccessAt !== undefined
+                  ? `Showing ${prePrReadStatus.staleCount} cached ${prePrReadStatus.staleCount === 1 ? "row" : "rows"} from ${formatRelativeTime(prePrReadStatus.lastSuccessAt)}. `
+                  : prePrReadStatus.lastSuccessAt !== undefined
+                    ? `Last read ${formatRelativeTime(prePrReadStatus.lastSuccessAt)}. `
+                    : "Pre-PR work may be missing until this read succeeds. "}
+                {prePrReadStatus.error}
+              </p>
+            </div>
+            {prePrReadStatus.onRetry ? (
+              <button
+                type="button"
+                className="button button--secondary factory-btn--sm"
+                disabled={prePrReadStatus.busy}
+                onClick={prePrReadStatus.onRetry}
+              >
+                {prePrReadStatus.busy ? "Retrying…" : "Retry"}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {isEmpty ? (
           <div className="factory-rail-empty" data-testid="factory-queue-empty">
             {showTrackPrompt ? (
@@ -442,9 +487,9 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         ) : null}
 
         {prePr.length > 0 ? (
-          <section aria-label={hasRemotePrePr ? "Pre-PR" : "Pre-PR · local"} data-testid="factory-prepr-section">
+          <section aria-label={prePrHostLabels.queueSectionLabel} data-testid="factory-prepr-section">
             <div className="factory-rail-section__head">
-              <span>{hasRemotePrePr ? "Pre-PR" : "Pre-PR · local"}</span>
+              <span>{prePrHostLabels.queueSectionLabel}</span>
               <span className="factory-rail-section__count">{prePrOpenCount}</span>
             </div>
             <ul className="factory-rail-list">
@@ -512,7 +557,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         {prePrOpenCount > 0 ? (
           <>
             <button type="button" onClick={() => onJumpBoard("kanban")}>
-              {prePrOpenCount} {hasRemotePrePr ? "pre-PR" : "local"}
+              {prePrOpenCount} {prePrHostLabels.pacingLabel}
             </button>
             <span>·</span>
           </>

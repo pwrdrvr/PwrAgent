@@ -91,7 +91,20 @@ import { isNativeVoiceApi } from "../native-voice/NativeVoice";
 import { useUnsavedSettingsGuard } from "../settings/UnsavedSettingsChanges";
 import { FactoryBacklogView } from "./FactoryBacklogView";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
-import { useFactoryDeliveryLoop } from "./FactoryDeliveryLoopPanel";
+import { useFactoryDeliveryLoops } from "./FactoryDeliveryLoopPanel";
+import { countOpenDeliveryLoopIssues } from "./factory-backlog-aggregation";
+import {
+  buildNextChunkActionReceipt,
+  buildOpenPrActionReceipt,
+  INITIAL_PREPR_READ_STATE,
+  reduceFactoryPrePrReadState,
+  resolveAcceptedActionReceipt,
+  resolveFactoryPrePrHostLabels,
+  type FactoryAcceptedActionReceipt,
+  type FactoryAcceptedActionResolution,
+  type FactoryReceiptMatchCandidate,
+} from "./factory-prepr-state";
+import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactoryLocalDrawer } from "./FactoryLocalDrawer";
 import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
@@ -647,8 +660,11 @@ function FactoryWorkspace(props: {
   const [autopilotError, setAutopilotError] = useState<string>();
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
   const [workflowLibraryRefreshNonce, setWorkflowLibraryRefreshNonce] = useState(0);
-  const [localItems, setLocalItems] = useState<FactoryLocalItem[]>([]);
+  const [prePrReadState, setPrePrReadState] = useState(INITIAL_PREPR_READ_STATE);
+  const localItems = prePrReadState.items;
+  const prePrRequestSeqRef = useRef(0);
   const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
+  const [acceptedActionReceipt, setAcceptedActionReceipt] = useState<FactoryAcceptedActionReceipt | undefined>(undefined);
   const [workflowLibrary, setWorkflowLibrary] = useState<FactoryWorkflowLibrarySnapshot | undefined>(undefined);
   const [skillsByProject, setSkillsByProject] = useState<Record<string, FactoryProjectSkill[] | undefined>>({});
   const [localStepBusy, setLocalStepBusy] = useState(false);
@@ -948,16 +964,36 @@ function FactoryWorkspace(props: {
   }, [api?.readFactoryWorkflowLibrary, workflowLibraryRefreshNonce]);
 
   // Read local & federated pre-PR threads across tracked projects (owner-computed git state + workflow runs).
+  // Uses stale-while-revalidate + monotonic request sequencing so a failed refresh never silently wipes rows.
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
     if (!readLocals || props.projects.length === 0) return undefined;
     let active = true;
     const load = () => {
+      const seq = ++prePrRequestSeqRef.current;
+      setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, { type: "start", seq }));
       void readLocals({ projectKeys: props.projects.map((p) => p.key) }).then(
         (items) => {
-          if (active) setLocalItems(items);
+          if (!active) return;
+          setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, {
+            type: "succeed",
+            seq,
+            items,
+            now: Date.now(),
+          }));
         },
-        () => undefined,
+        (cause) => {
+          if (!active) return;
+          const message = cause instanceof Error && cause.message.trim()
+            ? cause.message.trim()
+            : "Could not read pre-PR work.";
+          setPrePrReadState((prev) => reduceFactoryPrePrReadState(prev, {
+            type: "fail",
+            seq,
+            error: message,
+            now: Date.now(),
+          }));
+        },
       );
     };
     load();
@@ -967,6 +1003,10 @@ function FactoryWorkspace(props: {
       window.removeEventListener("focus", load);
     };
   }, [api?.readFactoryLocalItems, localRefreshNonce, props.projects]);
+
+  const retryPrePrRead = useCallback(() => {
+    setLocalRefreshNonce((n) => n + 1);
+  }, []);
 
   const localItemsByProject = useMemo(() => {
     const map = new Map<string, FactoryLocalItem[]>();
@@ -1215,10 +1255,23 @@ function FactoryWorkspace(props: {
     };
   }, [props.autopilot, fleet.entriesByProject, scopedProjects, autopilotRefreshNonce, storeAutopilotSnapshot]);
 
-  const deliveryLoopState = useFactoryDeliveryLoop({
+  const scopedProjectKeys = useMemo(
+    () => scopedProjects.map((project) => project.key),
+    [scopedProjects],
+  );
+  const linearTeamByProject = useMemo(() => {
+    const record: Record<string, string | undefined> = {};
+    for (const project of props.projects) {
+      const team = autopilotSnapshots[project.key]?.policy.intake.linearTeam;
+      if (team) record[project.key] = team;
+    }
+    return record;
+  }, [autopilotSnapshots, props.projects]);
+
+  const deliveryLoopState = useFactoryDeliveryLoops({
     command: props.deliveryLoop,
-    projectKey: primaryProjectKey,
-    linearTeamKey: primaryProjectKey ? autopilotSnapshots[primaryProjectKey]?.policy.intake.linearTeam : undefined,
+    projectKeys: scopedProjectKeys,
+    linearTeamByProject,
     refreshNonce: autopilotRefreshNonce,
     refreshOnSync: homeView === "backlog",
   });
@@ -1623,16 +1676,59 @@ function FactoryWorkspace(props: {
     }),
     [backlogTodos, factoryThreadStalenessByKey, staleTodoKeepActiveIds],
   );
-  const deliveryLoopOpenCount = useMemo(() => {
-    const snap = deliveryLoopState.snapshot;
-    if (!snap) return 0;
-    if (activeScope !== "all" && snap.projectKey !== activeScope) return 0;
-    return snap.issues.filter((i) => i.state !== "done").length;
-  }, [activeScope, deliveryLoopState.snapshot]);
+  const deliveryLoopOpenCount = useMemo(
+    () => countOpenDeliveryLoopIssues(
+      deliveryLoopState.snapshots,
+      new Set(backlogTodos.map((todo) => todo.id)),
+    ),
+    [backlogTodos, deliveryLoopState.snapshots],
+  );
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
 
-  // Keep selectedQueueId pointing at a valid rail item (defaults to first visible rail item).
-  const activeQueueItem = (selectedQueueId ? railItemById.get(selectedQueueId) : undefined) ?? selectableRail[0];
+  const receiptCandidates = useMemo<FactoryReceiptMatchCandidate[]>(() => (
+    scopedQueueItems.map((item) => ({
+      id: item.id,
+      projectKey: item.projectKey,
+      section: item.section,
+      prNumber: item.row.pr?.number,
+      prUrl: item.row.pr?.url,
+      localThreadRef: item.localItem?.threadRef,
+      localHasPendingContinuation: Boolean(item.localItem?.continuation),
+      localAgentRunning: Boolean(item.localItem?.agentRunning),
+    }))
+  ), [scopedQueueItems]);
+
+  const railItemIdSet = useMemo(() => new Set(selectableRail.map((item) => item.id)), [selectableRail]);
+
+  const acceptedReceiptResolution = useMemo<FactoryAcceptedActionResolution | undefined>(() => {
+    if (!acceptedActionReceipt) return undefined;
+    return resolveAcceptedActionReceipt(acceptedActionReceipt, receiptCandidates, railItemIdSet);
+  }, [acceptedActionReceipt, railItemIdSet, receiptCandidates]);
+
+  useEffect(() => {
+    if (!acceptedActionReceipt || !acceptedReceiptResolution) return;
+    if (acceptedReceiptResolution.status === "materialized_in_rail") {
+      setSelectedQueueId(acceptedReceiptResolution.targetItemId);
+      setAcceptedActionReceipt(undefined);
+    }
+  }, [acceptedActionReceipt, acceptedReceiptResolution]);
+
+  const receiptHoldsQueueDrawer = Boolean(
+    acceptedActionReceipt
+    && acceptedReceiptResolution
+    && acceptedReceiptResolution.status !== "materialized_in_rail"
+    && (
+      selectedQueueId === undefined
+      || selectedQueueId === acceptedActionReceipt.sourceItemId
+      || !railItemById.has(selectedQueueId)
+    ),
+  );
+
+  // Keep selectedQueueId pointing at a valid rail item (defaults to first visible rail item)
+  // unless an accepted-action receipt is actively retaining focus across projection lag.
+  const activeQueueItem = receiptHoldsQueueDrawer
+    ? undefined
+    : ((selectedQueueId ? railItemById.get(selectedQueueId) : undefined) ?? selectableRail[0]);
 
   const boardSelectedPrRef = useRef<{ projectKey: string; prNumber: number } | undefined>(undefined);
   const activeBoardItem = useMemo(() => {
@@ -1674,12 +1770,15 @@ function FactoryWorkspace(props: {
     props.onAutopilotSnapshot(selectedPrAutopilotSnapshot, anyTrackedAutopilotActive);
   }, [anyTrackedAutopilotActive, props.onAutopilotSnapshot, selectedPrAutopilotSnapshot]);
 
-  // Reset Autopilot drawer project selector whenever the slide-over opens fresh.
+  // Reset Autopilot drawer project selector whenever the slide-over opens fresh or closes.
   const prevOverlayRef = useRef<FactoryOverlay>(props.overlay);
   useEffect(() => {
     if (props.overlay === "policy" && prevOverlayRef.current !== "policy") {
       setAutopilotSelectedKey(props.autopilotTargetProjectKey);
       setAutopilotSavedLabel(undefined);
+      setAutopilotError(undefined);
+    } else if (props.overlay !== "policy" && prevOverlayRef.current === "policy") {
+      setAutopilotError(undefined);
     }
     prevOverlayRef.current = props.overlay;
   }, [props.autopilotTargetProjectKey, props.overlay]);
@@ -1773,8 +1872,17 @@ function FactoryWorkspace(props: {
         ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
         ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
       });
-      if (result.prUrl) {
-        showToast(`Opened PR for ${localItem.branch || localItem.title}`);
+      if (result.prUrl || result.prNumber !== undefined || result.action === "open_pr") {
+        setAcceptedActionReceipt(buildOpenPrActionReceipt({
+          localItem,
+          prNumber: result.prNumber,
+          prUrl: result.prUrl,
+        }));
+        showToast(
+          result.prNumber !== undefined
+            ? `Opened PR #${result.prNumber} for ${localItem.branch || localItem.title}`
+            : `Opened PR for ${localItem.branch || localItem.title}`,
+        );
         const project = projectByKey.get(localItem.projectKey);
         if (project && online) {
           void fleet.readProjects([project], { refresh: true });
@@ -1819,6 +1927,12 @@ function FactoryWorkspace(props: {
       });
       if (params.action === "dispatch") {
         if (result.status === "dispatched") {
+          setAcceptedActionReceipt(buildNextChunkActionReceipt({
+            localItem,
+            mergedPrNumber: result.prNumber ?? params.prNumber ?? localItem.continuation?.mergedPr.prNumber,
+            waveCount: result.waveCount,
+            turnId: result.turnId,
+          }));
           showToast(
             result.prNumber
               ? `Started next chunk after PR #${result.prNumber}`
@@ -1974,6 +2088,7 @@ function FactoryWorkspace(props: {
     if (activeQueueItem && activeQueueItem.id !== id) {
       clearArmed(activeQueueItem.id);
     }
+    setAcceptedActionReceipt(undefined);
     setSelectedQueueId(id);
     setFeedbackOpen(false);
     // Lock rail ordering on first interaction so refreshes never shift items above selection.
@@ -1995,6 +2110,7 @@ function FactoryWorkspace(props: {
     if (activeQueueItem && activeQueueItem.id !== nextItem.id) {
       clearArmed(activeQueueItem.id);
     }
+    setAcceptedActionReceipt(undefined);
     setSelectedQueueId(nextItem.id);
     setFeedbackOpen(false);
     const rowEl = rowRefs.current[nextItem.id];
@@ -2020,6 +2136,7 @@ function FactoryWorkspace(props: {
     }
     setPinnedRailOrder(undefined);
     setRuntimeById({});
+    setAcceptedActionReceipt(undefined);
     setSelectedQueueId(undefined);
     setBoardSelectedRowKey(undefined);
     setFeedbackOpen(false);
@@ -2354,6 +2471,7 @@ function FactoryWorkspace(props: {
   }, []);
 
   const openBoardDrawer = useCallback((rowKey: string) => {
+    setAcceptedActionReceipt(undefined);
     setBoardSelectedRowKey(rowKey);
     setFeedbackOpen(false);
   }, []);
@@ -2592,6 +2710,38 @@ function FactoryWorkspace(props: {
     () => fleet.oldestObservedAtFor(scopedProjects.map((p) => p.key)),
     [fleet, scopedProjects],
   );
+
+  const scopedFailedProjects = useMemo(
+    () => failedProjects.filter((f) => (
+      activeSelectedKeys
+        ? activeSelectedKeys.has(f.projectKey)
+        : (activeScope === "all" || f.projectKey === activeScope)
+    )),
+    [activeScope, activeSelectedKeys, failedProjects],
+  );
+  const hasPrePrReadError = Boolean(prePrReadState.error);
+  const hasRefreshFailure = hasPrePrReadError || scopedFailedProjects.length > 0 || Boolean(fleet.error);
+  const refreshFailureText = hasPrePrReadError
+    ? (prePrReadState.lastSuccessAt !== undefined
+      ? `Pre-PR stale · ${formatRelativeTime(prePrReadState.lastSuccessAt)}`
+      : "Pre-PR refresh failed")
+    : "Partial refresh";
+
+  const scopeRemoteOnlyInfo = useMemo(() => {
+    const isRemoteOnly = scopedProjects.length > 0 && scopedProjects.every((project) => Boolean(project.remoteOnly));
+    if (!isRemoteOnly) return { isRemoteOnly: false, remoteOnlyHostLabel: undefined };
+    const hosts = new Set<string>();
+    for (const project of scopedProjects) {
+      for (const peer of project.peers ?? []) {
+        const label = peer.instanceLabel?.trim();
+        if (label) hosts.add(label);
+      }
+    }
+    return {
+      isRemoteOnly: true,
+      remoteOnlyHostLabel: hosts.size === 1 ? [...hosts][0] : undefined,
+    };
+  }, [scopedProjects]);
 
   const renderDrawer = (item: FactoryQueueItem, closable: boolean) => {
     if (item.localItem) {
@@ -2999,7 +3149,9 @@ function FactoryWorkspace(props: {
           onSelectBoardViewMode={handleSelectBoardViewMode}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
-          busy={fleet.pending}
+          hasRefreshFailure={hasRefreshFailure}
+          refreshFailureText={refreshFailureText}
+          busy={fleet.pending || prePrReadState.loading}
           online={online}
           onRefresh={handleRefresh}
           onOpenShortcuts={() => props.setOverlay("keys")}
@@ -3013,7 +3165,7 @@ function FactoryWorkspace(props: {
             {scopedRows.length > 0 ? `${fleet.error} Showing last confirmed evidence.` : fleet.error}
           </p>
         ) : null}
-        {autopilotError ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+        {autopilotError && props.overlay !== "policy" ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
 
         <div className="factory-v3-body">
           {homeView === "queue" ? (
@@ -3037,15 +3189,18 @@ function FactoryWorkspace(props: {
                 needsGroups={needsGroups}
                 showQuiet={showQuiet}
                 onToggleQuiet={() => setShowQuiet((open) => !open)}
-                failedProjects={failedProjects.filter((f) => (
-                  activeSelectedKeys
-                    ? activeSelectedKeys.has(f.projectKey)
-                    : (activeScope === "all" || f.projectKey === activeScope)
-                ))}
+                failedProjects={scopedFailedProjects}
                 onRetryProject={(key) => {
                   const project = projectByKey.get(key);
                   if (project) void fleet.readProjects([project], { refresh: true });
                 }}
+                prePrReadStatus={prePrReadState.error ? {
+                  error: prePrReadState.error,
+                  lastSuccessAt: prePrReadState.lastSuccessAt,
+                  staleCount: partition.prePr.length,
+                  busy: prePrReadState.loading,
+                  onRetry: retryPrePrRead,
+                } : undefined}
                 onSelect={handleSelectQueueItem}
                 onMergeAll={() => props.setOverlay("mergeAll")}
                 onJumpBoard={(subView) => {
@@ -3060,6 +3215,21 @@ function FactoryWorkspace(props: {
               />
               {activeQueueItem ? (
                 renderDrawer(activeQueueItem, false)
+              ) : receiptHoldsQueueDrawer && acceptedActionReceipt ? (
+                <FactoryAcceptedActionReceiptView
+                  receipt={acceptedActionReceipt}
+                  resolution={acceptedReceiptResolution}
+                  onOpenThread={(ref) => void props.openThread(ref)}
+                  onViewInBoard={acceptedReceiptResolution?.status === "materialized_in_board"
+                    ? () => {
+                      setBoardSelectedRowKey(acceptedReceiptResolution.targetItemId);
+                      setAcceptedActionReceipt(undefined);
+                      handleSelectHomeView("board");
+                    }
+                    : undefined}
+                  onRefresh={handleRefresh}
+                  onDismiss={() => setAcceptedActionReceipt(undefined)}
+                />
               ) : (
                 <section className="factory-drawer factory-drawer--empty" aria-label="Decision">
                   <div className="factory-drawer-v3__scroll">
@@ -3074,12 +3244,17 @@ function FactoryWorkspace(props: {
             <div className="factory-board-v3">
               <div className="factory-board-v3__bar">
                 {(() => {
-                  const localRowCount = scopedRows.filter((row) => Boolean(row.localItem)).length;
+                  const localRows = scopedRows.filter((row) => Boolean(row.localItem));
+                  const localRowCount = localRows.length;
                   const prRowCount = scopedRows.length - localRowCount;
+                  const boardPrePrLabels = resolveFactoryPrePrHostLabels(
+                    localRows.map((row) => row.localItem!),
+                    scopeRemoteOnlyInfo,
+                  );
                   return (
                     <span className="factory-num">
                       {prRowCount} {prRowCount === 1 ? "pull request" : "pull requests"}
-                      {localRowCount > 0 ? ` · ${localRowCount} local` : ""}
+                      {localRowCount > 0 ? ` · ${localRowCount} ${boardPrePrLabels.boardCountSuffix}` : ""}
                     </span>
                   );
                 })()}
@@ -3104,6 +3279,34 @@ function FactoryWorkspace(props: {
                   </button>
                 ) : null}
               </div>
+
+              {prePrReadState.error ? (
+                <div
+                  className="factory-prepr-error factory-prepr-error--board"
+                  role="alert"
+                  data-testid="factory-prepr-read-error"
+                >
+                  <div className="factory-prepr-error__body">
+                    <strong className="factory-prepr-error__title">
+                      Couldn&apos;t refresh pre-PR work
+                    </strong>
+                    <p className="factory-prepr-error__detail">
+                      {prePrReadState.lastSuccessAt !== undefined
+                        ? `Showing cached pre-PR rows from ${formatRelativeTime(prePrReadState.lastSuccessAt)}. `
+                        : "Pre-PR rows may be missing until this read succeeds. "}
+                      {prePrReadState.error}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="button button--secondary factory-btn--sm"
+                    disabled={prePrReadState.loading}
+                    onClick={retryPrePrRead}
+                  >
+                    {prePrReadState.loading ? "Retrying…" : "Retry"}
+                  </button>
+                </div>
+              ) : null}
 
               <div
                 className="factory-workspace factory-board-v3__workspace"
@@ -3132,6 +3335,8 @@ function FactoryWorkspace(props: {
                       selectedKey={activeBoardItem?.row.key}
                       preparedPrUrls={federationTodos.preparedPrUrls}
                       projectLabelsByRowKey={projectLabelsByRowKey}
+                      remoteOnlyHostLabel={scopeRemoteOnlyInfo.remoteOnlyHostLabel}
+                      isRemoteOnly={scopeRemoteOnlyInfo.isRemoteOnly}
                       drawerOpen={boardDrawerOpen}
                       onSelect={(row) => openBoardDrawer(row.key)}
                     />
@@ -3174,7 +3379,26 @@ function FactoryWorkspace(props: {
                   })()}
                 </section>
 
-                {activeBoardItem ? renderDrawer(activeBoardItem, true) : null}
+                {activeBoardItem ? (
+                  renderDrawer(activeBoardItem, true)
+                ) : acceptedActionReceipt && boardSelectedRowKey === acceptedActionReceipt.sourceItemId ? (
+                  <FactoryAcceptedActionReceiptView
+                    receipt={acceptedActionReceipt}
+                    resolution={acceptedReceiptResolution}
+                    onOpenThread={(ref) => void props.openThread(ref)}
+                    onViewInBoard={acceptedReceiptResolution?.status === "materialized_in_board"
+                      ? () => {
+                        setBoardSelectedRowKey(acceptedReceiptResolution.targetItemId);
+                        setAcceptedActionReceipt(undefined);
+                      }
+                      : undefined}
+                    onRefresh={handleRefresh}
+                    onDismiss={() => {
+                      setAcceptedActionReceipt(undefined);
+                      closeBoardDrawer();
+                    }}
+                  />
+                ) : null}
               </div>
             </div>
           ) : (
@@ -3189,17 +3413,20 @@ function FactoryWorkspace(props: {
               localInstanceId={federationTodos.localInstanceId}
               localMachineLabel={federationTodos.localMachineLabel}
               startHostOptions={federationTodos.startHostOptions}
-              deliveryLoopSnapshot={deliveryLoopState.snapshot}
+              deliveryLoopSnapshot={primaryProjectKey ? deliveryLoopState.snapshotsByProject[primaryProjectKey] : undefined}
+              deliveryLoopSnapshots={deliveryLoopState.snapshots}
               deliveryLoopBusy={deliveryLoopState.busy}
               deliveryLoopProject={primaryProject}
               linearTeamKey={autopilotSnapshots[primaryProjectKey ?? ""]?.policy.intake.linearTeam}
-              onChangeLinearTeam={primaryProjectKey && props.autopilot
-                ? (teamKey) => {
-                  void handleUpdateLocalPolicy(primaryProjectKey, { linearTeam: teamKey });
+              linearTeamByProject={linearTeamByProject}
+              onChangeLinearTeam={props.autopilot
+                ? (teamKey, projectKey) => {
+                  const targetKey = projectKey ?? primaryProjectKey;
+                  if (targetKey) void handleUpdateLocalPolicy(targetKey, { linearTeam: teamKey });
                 }
                 : undefined}
-              onJumpToPr={(prNumber) => {
-                const targetProjectKey = deliveryLoopState.snapshot?.projectKey ?? primaryProjectKey;
+              onJumpToPr={(prNumber, projectKey) => {
+                const targetProjectKey = projectKey ?? primaryProjectKey;
                 const match = allQueueItems.find((entry) => (
                   entry.row.pr?.number === prNumber
                   && (!targetProjectKey || entry.projectKey === targetProjectKey)
@@ -3343,6 +3570,7 @@ function FactoryWorkspace(props: {
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);
+                setAutopilotError(undefined);
               }}
               onUpdateLocalPolicy={handleUpdateLocalPolicy}
               onOpenBacklog={() => {
@@ -3456,4 +3684,92 @@ function moveBoardFocus(event: KeyboardEvent<HTMLElement>, viewMode: FactoryView
   const targetButton = targetCol[Math.min(rowIndex, targetCol.length - 1)];
   event.preventDefault();
   targetButton?.focus();
+}
+
+function FactoryAcceptedActionReceiptView(props: {
+  receipt: FactoryAcceptedActionReceipt;
+  resolution?: FactoryAcceptedActionResolution;
+  onOpenThread: (threadRef: string) => void;
+  onViewInBoard?: () => void;
+  onRefresh: () => void;
+  onDismiss: () => void;
+}) {
+  const { receipt, resolution, onOpenThread, onViewInBoard, onRefresh, onDismiss } = props;
+  const isOpenPr = receipt.kind === "open_pr";
+  const heading = isOpenPr && receipt.prNumber !== undefined
+    ? `PR #${receipt.prNumber} · ${receipt.sourceTitle}`
+    : receipt.sourceTitle;
+  const detail = isOpenPr
+    ? (resolution?.status === "materialized_in_board"
+      ? "Pull request is now tracked on the Board while checks and review run in the background."
+      : "Accepted by Factory. Waiting for the refreshed pull request projection to materialize.")
+    : (receipt.mergedPrNumber !== undefined
+      ? `Started the next chunk after PR #${receipt.mergedPrNumber}${receipt.waveCount ? ` (wave ${receipt.waveCount})` : ""}. Waiting for the refreshed thread state.`
+      : "Started the next chunk in the owning thread. Waiting for the refreshed thread state.");
+
+  return (
+    <section
+      className="factory-drawer"
+      aria-label={isOpenPr ? "Pull request opened" : "Next chunk started"}
+      data-testid="factory-accepted-action-receipt"
+    >
+      <div className="factory-drawer-v3__scroll">
+        <div className="factory-action-receipt">
+          <div className="factory-action-receipt__eyebrow">
+            <span className="factory-reason-pill" data-reason="ready">
+              {isOpenPr ? "PR opened" : "Next chunk started"}
+            </span>
+            <span className="factory-action-receipt__meta">
+              {receipt.projectLabel}
+              {receipt.hostLabel ? ` · ${receipt.hostLabel}` : ""}
+              {receipt.branch ? ` · ${receipt.branch}` : ""}
+            </span>
+          </div>
+          <h2 className="factory-action-receipt__title">{heading}</h2>
+          <p className="factory-action-receipt__detail">{detail}</p>
+          <div className="factory-action-receipt__actions">
+            {receipt.prUrl ? (
+              <button
+                type="button"
+                className="button button--primary factory-btn--sm"
+                onClick={() => openExternalUrl(receipt.prUrl!)}
+              >
+                {receipt.prNumber !== undefined ? `Open PR #${receipt.prNumber} on GitHub` : "Open PR on GitHub"}
+              </button>
+            ) : null}
+            {onViewInBoard ? (
+              <button
+                type="button"
+                className="button button--secondary factory-btn--sm"
+                onClick={onViewInBoard}
+              >
+                View in Board
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={receipt.prUrl ? "button button--secondary factory-btn--sm" : "button button--primary factory-btn--sm"}
+              onClick={() => onOpenThread(receipt.threadRef)}
+            >
+              Open thread
+            </button>
+            <button
+              type="button"
+              className="button button--ghost factory-btn--sm"
+              onClick={onRefresh}
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="button button--ghost factory-btn--sm"
+              onClick={onDismiss}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
 }

@@ -57,6 +57,7 @@ import {
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import { resolveEnabledTrackers } from "@pwragent/owner-core/factory-tracker";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import {
@@ -97,6 +98,13 @@ export interface FactoryDispatchThreadResult {
   queueEntryId?: string;
 }
 
+export interface FactoryGithubTrackerStatus {
+  enabled: boolean;
+  hasGithubOrigin: boolean;
+  repository?: string;
+  ready: boolean;
+}
+
 export interface FactoryProjectSetupPorts {
   readRegisteredPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
   readLibrary(): FactoryWorkflowLibrarySnapshot;
@@ -105,6 +113,7 @@ export interface FactoryProjectSetupPorts {
   readLoopConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
   enroll(args: Extract<ConfigureFactoryProjectWorkflowArgs, { action: "enroll_dry_run" }>): Promise<FactoryDeliveryLoopConfig>;
   linearDiscovery(): "missing" | "untested" | "unsupported" | "ready" | "failed";
+  githubStatus?(projectKey: string): Promise<FactoryGithubTrackerStatus> | FactoryGithubTrackerStatus;
 }
 
 export async function handleFactoryProjectSetup(
@@ -121,6 +130,39 @@ export async function handleFactoryProjectSetup(
     const discovery = ports.linearDiscovery();
     const config = ports.readLoopConfig(projectKey) ?? defaultFactoryDeliveryLoopConfig(projectKey);
     const linearTeamKey = config.linearTeamKey ?? policy.intake.linearTeam;
+    const enabledTrackers = resolveEnabledTrackers({ config, policy });
+    const redMainEnabled = config.redMainEnabled ?? policy.intake.redMain ?? false;
+    const githubLabels = policy.intake.githubLabels;
+    const githubStatus = ports.githubStatus
+      ? await ports.githubStatus(projectKey)
+      : undefined;
+
+    const localEnabled = enabledTrackers.includes("local");
+    const githubEnabled = enabledTrackers.includes("github");
+    const linearEnabled = enabledTrackers.includes("linear");
+
+    const localReady = localEnabled;
+    const githubReady = githubEnabled && Boolean(githubStatus?.ready);
+    const redMainReady = redMainEnabled && githubEnabled && Boolean(githubStatus?.ready);
+    const linearReady = linearEnabled && discovery === "ready" && Boolean(linearTeamKey);
+
+    const readySources: Array<"local" | "github" | "red_main" | "linear"> = [];
+    if (localReady) readySources.push("local");
+    if (githubReady) readySources.push("github");
+    if (redMainReady) readySources.push("red_main");
+    if (linearReady) readySources.push("linear");
+
+    const anyTrackerReady = readySources.length > 0;
+    const primaryProvider = readySources.length > 1
+      ? (linearReady ? "linear" : "multi")
+      : readySources.length === 1
+        ? (readySources[0] === "red_main" ? "github" : readySources[0]!)
+        : enabledTrackers.length === 1
+          ? enabledTrackers[0]!
+          : enabledTrackers.includes("linear")
+            ? "linear"
+            : (enabledTrackers[0] ?? "none");
+
     const { ref, commitOid, path, found } = policy.source;
     return { ok: true, data: {
       projectKey,
@@ -143,13 +185,49 @@ export async function handleFactoryProjectSetup(
       presets: allFactoryWorkflows(library.workflows),
       snippets: library.snippets.filter((snippet) => snippet.scope === "profile" || snippet.scope === projectKey),
       projectSkills,
-      deliveryLoop: { ...config, linearTeamKey },
+      deliveryLoop: {
+        ...config,
+        linearTeamKey,
+        enabledTrackers,
+        redMainEnabled,
+        ...(githubLabels ? { githubLabels } : {}),
+      },
       tracker: {
-        provider: "linear",
+        provider: primaryProvider,
+        providers: enabledTrackers,
+        readySources,
         discovery,
         linearTeamKey,
         linearProjectId: config.linearProjectId,
-        ready: discovery === "ready" && Boolean(linearTeamKey),
+        ready: anyTrackerReady,
+      },
+      trackers: {
+        enabled: enabledTrackers,
+        ready: anyTrackerReady,
+        readySources,
+        local: {
+          enabled: localEnabled,
+          ready: localReady,
+        },
+        github: {
+          enabled: githubEnabled,
+          forgeEnabled: Boolean(githubStatus?.enabled),
+          hasGithubOrigin: Boolean(githubStatus?.hasGithubOrigin),
+          ...(githubStatus?.repository ? { repository: githubStatus.repository } : {}),
+          ...(githubLabels ? { labels: githubLabels } : {}),
+          ready: githubReady,
+        },
+        redMain: {
+          enabled: redMainEnabled,
+          ready: redMainReady,
+        },
+        linear: {
+          enabled: linearEnabled,
+          discovery,
+          linearTeamKey,
+          linearProjectId: config.linearProjectId,
+          ready: linearReady,
+        },
       },
     } };
   }

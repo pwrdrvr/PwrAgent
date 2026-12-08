@@ -59,7 +59,7 @@ Use only the sections the project needs. The policy reader accepts these YAML fi
 | Section | Fields |
 | --- | --- |
 | autopilot | mode (off, observe, semi_auto, enforce), preferred_backend, daily_spend_usd (nonnegative), max_concurrent_runs (1–20) |
-| intake | linear_team, label, red_main (boolean) |
+| intake | trackers (local, github, linear), github_labels (string list), linear_team, label, red_main (boolean) |
 | triage | spec_needed_threshold (0–1), sensitive_forces_human (boolean) |
 | verify | commands, ui_paths (string lists) |
 | risk_routing | allow_github_approved_ready, allow_low_risk_fast_path (booleans), low_risk_max_lines, low_risk_max_files (nonnegative integers) |
@@ -71,6 +71,6 @@ Repository steps use id, kind, label, badge, gate and enabled. Kind-specific YAM
 
 ## Enroll in dry run
 
-Read tracker readiness, enrollment, mode, requiredChecks and caps. Tracker discovery reports the last local observation. An untested connection needs verification in the operator controls. Check the team scope before expecting Linear intake. If the operator wants enrollment, call the same configure tool with action `enroll_dry_run` and the project key. Supply linearTeamKey or linearProjectId only when known. Re-read and report the observed enrollment and mode. Inspect the dry-run plan before the operator considers live execution in Factory. Keep standing authority and live-mode decisions in the operator controls.
+Read multi-tracker readiness (`trackers.local`, `trackers.github`, `trackers.redMain`, `trackers.linear`, and `trackers.readySources`), enrollment, mode, requiredChecks and caps. Local to-dos, GitHub Issues, and red-main CI work without a Linear connection when enabled in `intake.trackers` (and GitHub forge integration is enabled with a GitHub origin for GitHub Issues / red-main). Linear discovery reports the last local observation; an untested Linear connection needs verification in the operator controls, and Linear intake requires a team scope (`linearTeamKey`). If the operator wants enrollment, call the same configure tool with action `enroll_dry_run` and the project key. Supply linearTeamKey or linearProjectId only when Linear intake is used and known. Re-read and report the observed enrollment, ready intake sources, and mode. Inspect the dry-run plan in Backlog before the operator considers live execution in Factory. Keep standing authority and live-mode decisions in the operator controls.
 
 The loop reports per-issue caps for implement, ciFix, reviewFix, mergeQueueFix, noCiTicks, totalAttempts, reviewerBootRetries and infraFailures. The perTick limits cover implement, fix, reviewer, preflight and notifications. Preserve the operator’s caps, required checks and review gate during enrollment.

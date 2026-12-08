@@ -119,6 +119,8 @@ export interface FactoryViewBarProps {
   onSelectBoardViewMode: (next: FactoryViewMode) => void;
   onOpenBrief?: () => void;
   observedAt?: number;
+  hasRefreshFailure?: boolean;
+  refreshFailureText?: string;
   busy: boolean;
   online: boolean;
   onRefresh: () => void;
@@ -154,6 +156,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectBoardViewMode,
     onOpenBrief,
     observedAt,
+    hasRefreshFailure = false,
+    refreshFailureText,
     busy,
     online,
     onRefresh,
@@ -341,9 +345,11 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
 
   const freshnessText = busy
     ? "Refreshing…"
-    : observedAt !== undefined
-      ? `Updated ${formatRelativeTime(observedAt)}`
-      : "";
+    : hasRefreshFailure
+      ? (refreshFailureText ?? "Partial refresh")
+      : observedAt !== undefined
+        ? `Updated ${formatRelativeTime(observedAt)}`
+        : "";
 
   return (
     <nav className="factory-viewbar" aria-label="Factory">
@@ -696,7 +702,11 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           </button>
         ) : null}
 
-        <span className="factory-freshness" data-testid="factory-refresh-status">
+        <span
+          className="factory-freshness"
+          data-testid="factory-refresh-status"
+          data-stale={!busy && hasRefreshFailure ? "true" : undefined}
+        >
           <span aria-hidden="true">{freshnessText}</span>
           <span className="factory-sr" aria-live="polite" aria-atomic="true">
             {busy ? "Refreshing…" : ""}

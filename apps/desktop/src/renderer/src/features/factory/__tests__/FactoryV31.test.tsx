@@ -364,6 +364,15 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     });
 
     const factoryDeliveryLoop = vi.fn(async (req: { action: string; projectKey: string }) => {
+      if (req.projectKey !== pwrAgntProject.key) {
+        return {
+          projectKey: req.projectKey,
+          linearConnected: false,
+          liveExecutionAvailable: true,
+          config: defaultFactoryDeliveryLoopConfig(req.projectKey),
+          issues: [],
+        };
+      }
       const baseCfg = defaultFactoryDeliveryLoopConfig(req.projectKey, { linearTeamKey: "PWR" });
       return {
         projectKey: req.projectKey,

@@ -14,8 +14,22 @@ import {
 import type { FactoryQueueItem } from "./factory-queue-model";
 
 const FILE_GROUP_ORDER: readonly FactoryChangedFileGroupName[] = ["Logic", "Tests", "Docs", "deps_config"];
+const MAX_SINGLE_CI_CHECK_CHARS = 42;
+const MAX_MULTI_CI_CHECK_CHARS = 34;
 
-function formatCiProof(item: FactoryQueueItem): { tone: "ok" | "bad" | "warn" | "info"; value: string; detail?: string } {
+export function truncateCiCheckName(name: string, maxChars: number): string {
+  const normalized = name.trim().replace(/\s+/g, " ");
+  if (maxChars <= 1) return normalized.slice(0, Math.max(0, maxChars));
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+export function formatCiProof(item: FactoryQueueItem): {
+  tone: "ok" | "bad" | "warn" | "info";
+  value: string;
+  detail?: string;
+  title?: string;
+} {
   const { evidence, row } = item;
   if (!row.pr) return { tone: "info", value: "No checks yet", detail: "Spec or local branch" };
   if (evidence && evidence.revisionState === "current") {
@@ -24,17 +38,35 @@ function formatCiProof(item: FactoryQueueItem): { tone: "ok" | "bad" | "warn" | 
     const passed = checkReceipts.filter((r) => r.status === "current");
     const pending = checkReceipts.filter((r) => r.status === "pending");
     if (failing.length > 0) {
+      const firstName = failing[0]!.name;
+      if (failing.length === 1) {
+        return {
+          tone: "bad",
+          value: `1 failed · ${truncateCiCheckName(firstName, MAX_SINGLE_CI_CHECK_CHARS)}`,
+          title: firstName,
+        };
+      }
+      const fullTooltip = failing.length > 12
+        ? `${failing.slice(0, 12).map((r) => r.name).join(", ")} (+${failing.length - 12} more)`
+        : failing.map((r) => r.name).join(", ");
       return {
         tone: "bad",
-        value: `${failing.length} failed · ${failing[0]!.name}`,
-        detail: failing.length > 1 ? failing.slice(1, 4).map((r) => r.name).join(", ") : undefined,
+        value: `${failing.length} failed`,
+        detail: `${truncateCiCheckName(firstName, MAX_MULTI_CI_CHECK_CHARS)} · +${failing.length - 1} more`,
+        title: fullTooltip,
       };
     }
     if (pending.length > 0 || evidence.ci === "pending") {
+      const firstPending = pending[0]?.name;
       return {
         tone: "warn",
         value: checkReceipts.length > 0 ? `${passed.length}/${checkReceipts.length} · running` : "Checks running",
-        detail: pending[0]?.name,
+        detail: firstPending
+          ? (pending.length > 1
+            ? `${truncateCiCheckName(firstPending, MAX_MULTI_CI_CHECK_CHARS)} · +${pending.length - 1} more`
+            : truncateCiCheckName(firstPending, MAX_SINGLE_CI_CHECK_CHARS))
+          : undefined,
+        title: pending.length > 0 ? pending.slice(0, 8).map((r) => r.name).join(", ") : undefined,
       };
     }
     if (evidence.ci === "passed" || (checkReceipts.length > 0 && passed.length === checkReceipts.length)) {
@@ -218,7 +250,12 @@ export function FactoryProofStrip(props: {
       ) : null}
 
       <div className="factory-proof__grid">
-        <div className="factory-proof-chip" data-tone={effectiveCiTone} data-testid="factory-ci-tile">
+        <div
+          className="factory-proof-chip"
+          data-tone={effectiveCiTone}
+          data-testid="factory-ci-tile"
+          title={!loading ? ci.title : undefined}
+        >
           <span className="factory-proof-chip__label">
             {effectiveCiTone === "ok" ? (
               <CheckIcon size={12} />
@@ -230,8 +267,12 @@ export function FactoryProofStrip(props: {
             CI
           </span>
           <span className="factory-proof-chip__value factory-num">
-            {loading ? "—" : ci.value}
-            {!loading && ci.detail ? <small>{ci.detail}</small> : null}
+            <span className="factory-proof-chip__main">{loading ? "—" : ci.value}</span>
+            {!loading && ci.detail ? (
+              <small className="factory-proof-chip__detail" title={ci.title ?? ci.detail}>
+                {ci.detail}
+              </small>
+            ) : null}
           </span>
         </div>
 
