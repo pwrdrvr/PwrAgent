@@ -55,7 +55,8 @@ const WINDOWS_RESERVED_STEMS = [
 ] as const;
 
 const WINDOWS_RESERVED_STEM_SET = new Set<string>(WINDOWS_RESERVED_STEMS);
-const SAFE_SEGMENT = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/)
+const PATH_SEGMENT = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/);
+const SAFE_SEGMENT = PATH_SEGMENT
   .filter((segment) => !WINDOWS_RESERVED_STEM_SET.has(segment.toUpperCase()));
 
 describe("host path safety rules (POSIX and Windows flavors)", () => {
@@ -166,8 +167,8 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
   it("rejects unapproved network/UNC shares and file://host/share URLs before OS access, and allows only explicitly approved share roots", () => {
     fc.assert(
       fc.property(
-        SAFE_SEGMENT,
-        SAFE_SEGMENT,
+        PATH_SEGMENT,
+        PATH_SEGMENT,
         SAFE_SEGMENT,
         SAFE_SEGMENT,
         fc.constantFrom("\\\\", "//"),
@@ -235,7 +236,7 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
     fc.assert(
       fc.property(
         fc.constantFrom("wsl.localhost", "wsl$", "WSL.LOCALHOST", "WSL$"),
-        SAFE_SEGMENT,
+        PATH_SEGMENT,
         SAFE_SEGMENT,
         SAFE_SEGMENT,
         (wslHost, distro, folder, file) => {
@@ -274,6 +275,19 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
     expect(
       checkHostFilePathSafety("file://wsl.localhost/Ubuntu/home/dev/readme.md", { platform: "win32" }),
     ).toMatchObject({ ok: false, reason: "wsl-unc-unapproved" });
+  });
+
+  it.each([
+    { component: "SMB server", approvedRoot: "\\\\con\\team\\repo" },
+    { component: "SMB share", approvedRoot: "\\\\server\\com1\\repo" },
+    { component: "WSL distro", approvedRoot: "\\\\wsl.localhost\\NuL\\home\\dev" },
+  ])("allows an approved UNC path with a reserved-looking $component name", ({ approvedRoot }) => {
+    expect(
+      checkHostFilePathSafety(`${approvedRoot}\\readme.md`, {
+        platform: "win32",
+        approvedRoots: [approvedRoot],
+      }),
+    ).toEqual({ ok: true });
   });
 
   it("rejects a Windows reserved device name inside an approved WSL UNC root", () => {
