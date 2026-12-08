@@ -123,28 +123,39 @@ function checkMergedLayerDisplay(health: "needs_push" | "needs_restack" | "held"
   const view = render(surfaces(projected));
   try {
     const tag = screen.getByRole("button", { name: `Stack position 1 of ${height} for #10` });
-    fireEvent.click(tag);
-    fireEvent.click(screen.getByRole("button", { name: /^\d+ pull requests/ }));
     if (health !== "held") expect(tag.getAttribute("data-warning")).toBe("true");
-
     // The registry can publish the merge while both stack projections still
-    // carry branch health from when the PR was open.
-    view.rerender(surfaces({ ...projected, prs: [merged, ...prs.slice(1)] }));
-    const popover = screen.getByRole("dialog", { name: "Stack for #10" });
+    // carry branch health from when the PR was open. The stack popover and
+    // the PR list are both pinned sidebar cards, and pinning one closes the
+    // other, so each is opened on the open PR and read after the merge.
+    const publishMerge = (): void => view.rerender(surfaces({ ...projected, prs: [merged, ...prs.slice(1)] }));
+    const read = (surface: Element) => {
+      const lower = surface.querySelector('[data-position="1"]')!;
+      return {
+        status: lower.querySelector(".stack-display__status, .pr-rollup-popover__status")?.textContent,
+        stale: lower.hasAttribute("data-stale"),
+        upperWarning: surface.querySelector(`[data-position="${height}"] .stack-display__warning`)?.textContent,
+      };
+    };
+    fireEvent.click(tag);
+    publishMerge();
+    const fromPopover = read(screen.getByRole("dialog", { name: "Stack for #10" }));
+    const fromRail = read(view.container.querySelector(".stack-rail-card")!);
+    view.rerender(surfaces(projected));
+    fireEvent.click(screen.getByRole("button", { name: /^\d+ pull requests/ }));
+    expect(screen.queryByRole("dialog", { name: "Stack for #10" })).toBeNull();
+    publishMerge();
     const rollup = screen.getByRole("group", { name: /^Pull requests for/ });
-    const rail = view.container.querySelector(".stack-rail-card")!;
-    const lists = [popover, rollup, rail];
-    const lowerRows = lists.map((surface) => surface.querySelector('[data-position="1"]')!);
+    const fromRollup = read(rollup);
+    const reads = [fromPopover, fromRollup, fromRail];
     const mergedLabel = legacy ? "merged" : "merged just now";
     const operation = health === "held" ? " · stack operation in progress" : "";
     expect({
       tagWarning: tag.getAttribute("data-warning"),
-      lowerStatuses: lowerRows.map((row) =>
-        row.querySelector(".stack-display__status, .pr-rollup-popover__status")?.textContent),
-      lowerStale: lowerRows.map((row) => row.hasAttribute("data-stale")),
+      lowerStatuses: reads.map(({ status }) => status),
+      lowerStale: reads.map(({ stale }) => stale),
       lowerAccessibleName: within(rollup).getByRole("button", { name: /^Open example\/ledger#10,/ }).getAttribute("aria-label"),
-      upperWarnings: lists.map((surface) =>
-        surface.querySelector(`[data-position="${height}"] .stack-display__warning`)?.textContent),
+      upperWarnings: reads.map(({ upperWarning }) => upperWarning),
     }).toEqual({
       tagWarning: operation ? "true" : null,
       lowerStatuses: [`1/${height} · ${mergedLabel}${operation}`, `1/${height} · ${mergedLabel}${operation}`, `#10 · ${mergedLabel}${operation}`],
