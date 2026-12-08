@@ -571,7 +571,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     const seedPath = repo.worktrees[0]!;
     await rm(seedPath, { recursive: true, force: true });
     await mkdir(seedPath);
-    initRepo(seedPath);
+    await initRepo(seedPath);
     now += 1_000;
     const afterSeedReplaced = await runSidebar();
     expect(afterSeedReplaced.counts.rosterList).toBe(1);
