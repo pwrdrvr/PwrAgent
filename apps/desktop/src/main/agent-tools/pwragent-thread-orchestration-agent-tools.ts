@@ -238,7 +238,7 @@ function descriptionForOperation(
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":
-      return "Schedule a code review of this PwrAgent thread after the current turn ends successfully. Supports the full Review composer option set: target (uncommittedChanges, baseBranch, pullRequest, pullRequests, commit, custom, branch, path), runMode (codex-sub-agent, pwragent-sub-agent, claude-code-review), reviewBackend, model (exact id or display name such as Astra 6.2), reasoningEffort (e.g. low, medium, high, xhigh, max), afterReview (auto-fix to automatically fix findings after review, or wait), serviceTier, fastMode, and cwd. Use this only after an explicit operator request. Do not use computer use to click the Review composer. After success, stop work and end the turn. Do not poll or call this tool again.";
+      return "Schedule a code review of this PwrAgent thread after the current turn ends successfully. Supports all Review composer options: target, runMode, reviewBackend, model, reasoningEffort, afterReview, serviceTier, fastMode, and cwd. Target types are uncommittedChanges, baseBranch, pullRequest, pullRequests, commit, custom, branch, and path. Pass exact model IDs or display names like Astra 6.2. Set afterReview to auto-fix to automatically fix findings, or wait to leave them for the operator. Use this only after an explicit operator request. Do not use computer use to click the Review composer. After success, stop work and end the turn. Do not poll or call this tool again.";
   }
 }
 
@@ -518,28 +518,28 @@ function inputSchemaForOperation(
           runMode: {
             type: "string",
             enum: START_REVIEW_RUN_MODES,
-            description: "Review engine: `codex-sub-agent` (Codex Sub Agent), `pwragent-sub-agent` (PwrAgent Sub Agent), or `claude-code-review` (Claude Code `/code-review`). Combined `pullRequests` reviews default to PwrAgent Sub Agent, or Claude Code in its own Claude thread and workspace. Cross-provider, ACP, and secondary-workspace reviews require `pwragent-sub-agent`. `branch` and `path` targets require `claude-code-review`.",
+            description: "Review engine: `codex-sub-agent`, `pwragent-sub-agent`, or `claude-code-review`. Combined `pullRequests` default to `pwragent-sub-agent`, or `claude-code-review` in its own Claude thread and workspace. Cross-provider, ACP, and secondary-workspace reviews require `pwragent-sub-agent`. `branch` and `path` targets require `claude-code-review`.",
           },
           afterReview: {
             type: "string",
             enum: START_REVIEW_AFTER_ACTIONS,
-            description: "What happens after the review lands: `auto-fix` turns Auto-fix findings on (automatically dispatches findings to this thread's agent, or passes `--fix` in `claude-code-review`); `wait` (default when omitted) leaves findings on the To-do card for the operator. Not supported for combined `pullRequests` reviews.",
+            description: "Action after the review lands. `auto-fix` dispatches findings to this thread's agent, or passes `--fix` in `claude-code-review`. `wait` (default) leaves findings on the To-do card for the operator. Not supported for combined `pullRequests` reviews.",
           },
           reviewBackend: {
             type: "string",
-            description: "Optional reviewer provider override (e.g. `codex`, `acp:grok`, `acp:gemini`, `acp:antigravity`). Omit to review with this thread's provider (or the first installed managed reviewer when the thread's provider cannot review). Picking a different provider runs via `pwragent-sub-agent`.",
+            description: "Optional reviewer provider override such as `codex`, `acp:grok`, `acp:gemini`, or `acp:antigravity`. Omit to use this thread's provider, or the first installed managed reviewer. Picking another provider runs via `pwragent-sub-agent`.",
           },
           model: {
             type: "string",
-            description: "Optional reviewer model ID or display name for the selected reviewBackend (for example `gpt-6.2-astra`, `GPT-6.2-Astra`, or `Astra 6.2`). Applies to this review only without changing the parent thread's model. Validated immediately against the reviewer's catalog; unknown names return the available models.",
+            description: "Optional reviewer model ID or display name such as `gpt-6.2-astra` or `Astra 6.2`. Applies only to this review without changing the parent thread's model. Validated immediately against the reviewer's catalog. Unknown names return the available models.",
           },
           reasoningEffort: {
             type: "string",
-            description: "Optional reasoning effort for the reviewer (for example `low`, `medium`, `high`, `xhigh`, `max`). In `claude-code-review`, sets the `/code-review` effort level (`low`, `medium`, `high`, `xhigh`, `max`).",
+            description: "Optional reasoning effort such as `low`, `medium`, `high`, `xhigh`, or `max`. In `claude-code-review`, sets the `/code-review` effort level.",
           },
           serviceTier: {
             type: "string",
-            description: "Optional Codex service tier for the review (for example `fast`, `priority`, `flex`, `ultrafast`).",
+            description: "Optional Codex service tier such as `fast`, `priority`, `flex`, or `ultrafast`.",
           },
           fastMode: {
             type: "boolean",
