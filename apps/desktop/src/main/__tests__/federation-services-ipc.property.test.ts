@@ -119,9 +119,12 @@ function createHarness() {
 
   let nextForwardSeq = 1;
   const forwards = new Map<string, { windowId: number; forward: ServiceForward }>();
-  const pendingLists: PendingList[] = [];
+    const pendingLists: PendingList[] = [];
   const pendingConnects: PendingConnect[] = [];
   const removedServices: Array<{ instanceId: string; threadId: string; serviceId: string }> = [];
+  const pendingRemoveResolvers: Array<Deferred<void>> = [];
+  let holdNextRemove = false;
+  let listRpcCount = 0;
 
   const serviceForwarder = {
     list: vi.fn((windowId: number, instanceId: string, thread: ServiceThread): ServiceForward[] =>
@@ -179,7 +182,7 @@ function createHarness() {
     filePullOutsideThreadDirectories: false,
   });
 
-  vi.spyOn(internals, "visiblePeers").mockReturnValue([{
+  const visiblePeersSpy = vi.spyOn(internals, "visiblePeers").mockReturnValue([{
     id: REMOTE_OWNER,
     label: "Fixture Peer",
     shortLabel: "Peer",
@@ -198,9 +201,16 @@ function createHarness() {
       if (method === FEDERATION_SERVICE_METHODS.remove) {
         const { threadId, serviceId } = params as { threadId: string; serviceId: string };
         removedServices.push({ instanceId, threadId, serviceId });
+        if (holdNextRemove) {
+          holdNextRemove = false;
+          const deferred = Promise.withResolvers<void>();
+          pendingRemoveResolvers.push(deferred);
+          await deferred.promise;
+        }
         return undefined as T;
       }
       if (method === FEDERATION_SERVICE_METHODS.list) {
+        listRpcCount += 1;
         const deferred = Promise.withResolvers<ThreadService[]>();
         pendingLists.push({ instanceId, thread: params as ServiceThread, deferred });
         return await deferred.promise as T;
@@ -250,7 +260,11 @@ function createHarness() {
     pendingLists,
     pendingConnects,
     removedServices,
+    pendingRemoveResolvers,
     serviceForwarder,
+    visiblePeersSpy,
+    setHoldNextRemove: (value: boolean) => { holdNextRemove = value; },
+    listRpcCount: () => listRpcCount,
     resolveList,
     resolveConnect,
     activeForwardIds: () => [...forwards.keys()].sort(),
@@ -810,5 +824,162 @@ describe("federation thread-services IPC cancellation", () => {
       ),
       { numRuns: Number(process.env.MBT_RUNS ?? 25) },
     );
+  });
+
+  it("detaches window lifecycle listeners on dispose and avoids stale runtime capture across re-registration", async () => {
+    const first = createHarness();
+    const event = makeSender(7);
+    try {
+      const watch1 = first.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1",
+      });
+      first.resolveList(0, []);
+      await watch1;
+      expect(event.sender.listenerCount("destroyed")).toBe(1);
+      expect(event.sender.listenerCount("render-process-gone")).toBe(1);
+      expect(event.sender.listenerCount("did-start-navigation")).toBe(1);
+
+      disposeFederationServicesIpc();
+      expect(event.sender.listenerCount("destroyed")).toBe(0);
+      expect(event.sender.listenerCount("render-process-gone")).toBe(0);
+      expect(event.sender.listenerCount("did-start-navigation")).toBe(0);
+    } finally {
+      await first.close();
+    }
+
+    const second = createHarness();
+    try {
+      const watch2 = second.handleCall(event, {
+        action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-2",
+      });
+      second.resolveList(0, []);
+      await watch2;
+      expect(event.sender.listenerCount("destroyed")).toBe(1);
+      expect(event.sender.listenerCount("render-process-gone")).toBe(1);
+      expect(event.sender.listenerCount("did-start-navigation")).toBe(1);
+
+      // Main-frame non-in-place navigation tears down the current runtime's view once.
+      const leaveSpy = vi.spyOn(second.runtime, "leaveThreadServices");
+      event.sender.emit("did-start-navigation", {}, "https://example.invalid", false, true);
+      expect(leaveSpy).toHaveBeenCalledTimes(1);
+      expect(second.activeView(7)).toBeUndefined();
+    } finally {
+      await second.close();
+    }
+  });
+
+  it("omits pending localPort 0 forwards from UI watch results and skips remote list after a stale remove", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    const service = makeService(REMOTE_OWNER, "thread-1", "svc-1");
+    try {
+      const watch1 = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(0, [service]);
+      await watch1;
+
+      // Simulate an in-progress FederationServiceForwarder.connect placeholder (localPort: 0).
+      harness.forwards.set("fwd-pending", {
+        windowId: 1,
+        forward: { forwardId: "fwd-pending", service, localPort: 0, sentBytes: 0, receivedBytes: 0 },
+      });
+      const poll = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(0, [service]);
+      await expect(poll).resolves.toEqual({
+        services: [service],
+        forwards: [],
+        forwarding: "allowed",
+      });
+      harness.forwards.clear();
+
+      // A remote remove whose viewer switches away while remove is in flight must not send an extra list RPC.
+      harness.setHoldNextRemove(true);
+      const listBeforeRemove = harness.listRpcCount();
+      const removePromise = harness.handleCall(event, {
+        action: "remove", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER, serviceId: service.serviceId,
+      });
+      expect(harness.pendingRemoveResolvers).toHaveLength(1);
+      await harness.handleCall(event, {
+        action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.pendingRemoveResolvers.shift()!.resolve();
+      await expect(removePromise).rejects.toThrow("Service viewer closed or changed thread.");
+      expect(harness.listRpcCount()).toBe(listBeforeRemove);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("bounds visiblePeers reads and indexes owner inbound peer labels linearly across services and peers", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    const service = makeService(REMOTE_OWNER, "thread-1", "svc-1");
+    try {
+      // Remote watch with services reads visiblePeers once (not twice).
+      harness.visiblePeersSpy.mockClear();
+      const watch = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(0, [service]);
+      await watch;
+      expect(harness.visiblePeersSpy).toHaveBeenCalledTimes(1);
+
+      // Remote connect reads visiblePeers once (not four times).
+      harness.visiblePeersSpy.mockClear();
+      const connect = harness.handleCall(event, {
+        action: "connect", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER, serviceId: service.serviceId,
+      });
+      harness.resolveList(0, [service]);
+      await flushMicrotasks();
+      harness.resolveConnect(0, "ok");
+      await connect;
+      expect(harness.visiblePeersSpy).toHaveBeenCalledTimes(1);
+
+      // Owner watch with advertised services but zero lease holders skips visiblePeers entirely.
+      harness.visiblePeersSpy.mockClear();
+      const ownerWatch = harness.handleCall(event, {
+        action: "watch", viewId: "view-owner-1", backend: "codex", threadId: "thread-owner",
+      });
+      harness.resolveList(0, [makeService(LOCAL_OWNER, "thread-owner", "svc-owner-1")]);
+      await ownerWatch;
+      expect(harness.visiblePeersSpy).toHaveBeenCalledTimes(0);
+
+      // Owner watch with S services × H holders across P peers does O(P) id reads, not O(S × H × P).
+      const S = 16;
+      const P = 32;
+      let peerIdReads = 0;
+      const countedPeers = Array.from({ length: P }, (_, index) => {
+        const peerId = `peer-${index}`;
+        return {
+          get id() {
+            peerIdReads += 1;
+            return peerId;
+          },
+          label: `Peer ${index}`,
+          shortLabel: `P${index}`,
+        };
+      });
+      const ownerServices = Array.from({ length: S }, (_, index) => makeService(LOCAL_OWNER, "thread-scale", `svc-${index}`));
+      vi.spyOn(harness.runtime, "threadServices").mockReturnValue({
+        list: async () => ownerServices,
+        leaseHolders: () => [`peer-${P - 1}`, `peer-${P - 2}`],
+      } as never);
+      harness.visiblePeersSpy.mockReturnValue(countedPeers);
+      harness.visiblePeersSpy.mockClear();
+
+      const scaleWatch = await harness.handleCall(event, {
+        action: "watch", viewId: "view-owner-scale", backend: "codex", threadId: "thread-scale",
+      });
+      expect(harness.visiblePeersSpy).toHaveBeenCalledTimes(1);
+      expect(scaleWatch.inbound).toHaveLength(S);
+      expect(scaleWatch.inbound![0]!.peerLabels).toEqual([`P${P - 1}`, `P${P - 2}`]);
+      // Linear Map construction reads each peer.id once (P = 32), vs O(S × H × P) = ~1000 scans with peers.find().
+      expect(peerIdReads).toBe(P);
+    } finally {
+      await harness.close();
+    }
   });
 });

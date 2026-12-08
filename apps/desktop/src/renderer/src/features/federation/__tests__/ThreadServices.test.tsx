@@ -160,3 +160,49 @@ it("ignores a cancelled watch response without clearing state or disturbing a ne
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
   expect(api.mock.calls.filter(([request]) => request.threadId === "fixture-thread-2" && request.action === "watch")).toHaveLength(3);
 });
+
+it("does not let an earlier in-flight watch overwrite a newer manual connect response", async () => {
+  vi.useFakeTimers();
+  const stalePoll = Promise.withResolvers<ServiceUiResponse>();
+  let watchCount = 0;
+  const connectedForward: ServiceUiResponse["forwards"][number] = {
+    forwardId: "forward-1",
+    service,
+    localPort: 43210,
+    url: "http://127.0.0.1:43210/",
+    sentBytes: 0,
+    receivedBytes: 0,
+  };
+  const api = vi.fn(async (request: ServiceUiRequest): Promise<ServiceUiResponse> => {
+    if (request.action === "watch") {
+      watchCount += 1;
+      if (watchCount === 1) return { services: [service], forwards: [] };
+      return await stalePoll.promise;
+    }
+    if (request.action === "connect") {
+      return { services: [service], forwards: [connectedForward] };
+    }
+    return { services: [], forwards: [] };
+  });
+
+  await act(async () => {
+    render(<ThreadServices api={api} backend="codex" threadId="fixture-thread" instanceId="fixture-owner" />);
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Ports (1)" }));
+
+  // Start the 3-second background watch poll before clicking Forward Port.
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(watchCount).toBe(2);
+
+  // Manual connect finishes while the earlier watch is still in flight.
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Forward Port" })); });
+  expect(screen.getByRole("button", { name: "Stop Forwarding" })).toBeInTheDocument();
+
+  // Earlier watch resolves with stale pre-connect state: must not revert Stop Forwarding.
+  await act(async () => {
+    stalePoll.resolve({ services: [service], forwards: [] });
+    await Promise.resolve();
+  });
+  expect(screen.getByRole("button", { name: "Stop Forwarding" })).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});

@@ -29,6 +29,8 @@ const REMOVE_NOTE = "Withdraw this port for every viewer. Ends their forwards.";
 export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel, onOpenFederationSettings }: Props) {
   const [state, setState] = useState<ServiceUiResponse>({ services: [], forwards: [] });
   const viewId = useRef("");
+  const requestSeq = useRef(0);
+  const appliedSeq = useRef(0);
   const [actionError, setActionError] = useState<string>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -39,36 +41,57 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
   useEffect(() => {
     const currentViewId = crypto.randomUUID();
     viewId.current = currentViewId;
+    appliedSeq.current = ++requestSeq.current;
+    setBusy(false);
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async (): Promise<void> => {
+      const seq = ++requestSeq.current;
       try {
         // Registration is idempotent. Re-establish it after runtime restarts,
         // which clear watches and forwards without remounting this component.
         const result = await api({ action: "watch", viewId: currentViewId, backend, threadId, instanceId });
-        if (alive && !result.cancelled) {
+        if (alive && !result.cancelled && seq >= appliedSeq.current) {
+          appliedSeq.current = seq;
           setState(result);
           setError(undefined);
           if (result.services.length) setHadServices(true);
         }
       } catch (cause) {
-        if (alive) { setState({ services: [], forwards: [] }); setError(cause instanceof Error ? cause.message : "Services unavailable."); }
+        if (alive && seq >= appliedSeq.current) {
+          appliedSeq.current = seq;
+          setState({ services: [], forwards: [] });
+          setError(cause instanceof Error ? cause.message : "Services unavailable.");
+        }
       } finally { if (alive) timer = setTimeout(() => { void refresh(); }, 3000); }
     };
     void refresh();
     return () => {
       alive = false;
+      appliedSeq.current = ++requestSeq.current;
       clearTimeout(timer);
       void api({ action: "leave", viewId: currentViewId, backend, threadId, instanceId }).catch(() => undefined);
     };
   }, [api, backend, threadId, instanceId]);
 
   const act = async (action: ServiceUiRequest["action"], serviceId?: string, forwardId?: string): Promise<void> => {
+    const activeViewId = viewId.current;
+    const seq = ++requestSeq.current;
     setBusy(true);
     setActionError(undefined);
-    try { setState(await api({ action, viewId: viewId.current, backend, threadId, instanceId, serviceId, forwardId })); }
-    catch (cause) { setActionError(cause instanceof Error ? cause.message : "Service action failed."); }
-    finally { setBusy(false); }
+    try {
+      const result = await api({ action, viewId: activeViewId, backend, threadId, instanceId, serviceId, forwardId });
+      if (viewId.current === activeViewId && seq >= appliedSeq.current) {
+        appliedSeq.current = seq;
+        setState(result);
+        setError(undefined);
+        if (result.services.length) setHadServices(true);
+      }
+    } catch (cause) {
+      if (viewId.current === activeViewId) setActionError(cause instanceof Error ? cause.message : "Service action failed.");
+    } finally {
+      if (viewId.current === activeViewId) setBusy(false);
+    }
   };
 
   // Most threads advertise nothing. Show the bar only for a thread that has

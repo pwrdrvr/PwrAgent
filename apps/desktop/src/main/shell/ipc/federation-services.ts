@@ -3,7 +3,7 @@ import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contr
 import { FEDERATION_SERVICES_CHANNEL } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 
-const watchedWindows = new Set<number>();
+const watchedWindows = new Map<number, () => void>();
 
 function destroyedViewerResponse(action: ServiceUiRequest["action"]): ServiceUiResponse {
   if (action === "watch") return { services: [], forwards: [], cancelled: true };
@@ -25,15 +25,27 @@ export function registerFederationServicesIpc(): void {
       return destroyedViewerResponse(input.action);
     }
     if (!watchedWindows.has(windowId)) {
-      watchedWindows.add(windowId);
-      event.sender.once("destroyed", () => {
+      const sender = event.sender;
+      const leaveWindow = (): void => {
+        getDesktopFederationRuntime().leaveThreadServices(windowId);
+      };
+      const onNavigation = (_event: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean): void => {
+        if (isMainFrame && !isInPlace) leaveWindow();
+      };
+      const detach = (): void => {
         watchedWindows.delete(windowId);
-        runtime.leaveThreadServices(windowId);
-      });
-      event.sender.on("render-process-gone", () => runtime.leaveThreadServices(windowId));
-      event.sender.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
-        if (isMainFrame && !isInPlace) runtime.leaveThreadServices(windowId);
-      });
+        sender.off("destroyed", onDestroyed);
+        sender.off("render-process-gone", leaveWindow);
+        sender.off("did-start-navigation", onNavigation);
+      };
+      const onDestroyed = (): void => {
+        detach();
+        leaveWindow();
+      };
+      watchedWindows.set(windowId, detach);
+      sender.once("destroyed", onDestroyed);
+      sender.on("render-process-gone", leaveWindow);
+      sender.on("did-start-navigation", onNavigation);
     }
     let result: ServiceUiResponse;
     try {
@@ -60,5 +72,6 @@ export function registerFederationServicesIpc(): void {
 
 export function disposeFederationServicesIpc(): void {
   ipcMain.removeHandler(FEDERATION_SERVICES_CHANNEL);
+  for (const detach of [...watchedWindows.values()]) detach();
   watchedWindows.clear();
 }
