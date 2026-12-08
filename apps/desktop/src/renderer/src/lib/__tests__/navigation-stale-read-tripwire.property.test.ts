@@ -11,6 +11,10 @@ import type {
   PrLifecycleState,
   PrSummary,
 } from "@pwragent/shared/contracts/navigation";
+import {
+  navigationDiagnosticTrigger,
+  safeNavigationDiagnosticTrigger,
+} from "../../../../shared/navigation-diagnostic-cause";
 import { rendererBoundaryTripwire } from "../boundary-tripwire";
 import type { NavigationLoadedRows, NavigationPresentedThread } from "../navigation-loaded-rows";
 import {
@@ -135,6 +139,76 @@ describe("navigation stale-read tripwire & trigger attribution", () => {
         expect(controller.getSnapshot().resources.get("lens")?.lastAcceptedTrigger).toBe("turn/completed");
         expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
       });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("rejects NavigationWindowQueries.refresh() with BoundaryTripwireError on same-epoch observation regression without mutating resource state", async () => {
+    rendererBoundaryTripwire.clear();
+    const pages = [makePage("epoch-1", 5), makePage("epoch-1", 3)];
+    const getNavigationQueryPage = vi.fn(async () => pages.shift() ?? makePage("epoch-1", 3));
+    const controller = new NavigationWindowQueries({
+      getNavigationQueryPage,
+      releaseNavigationQuery: vi.fn(async () => undefined),
+    });
+
+    try {
+      // Non-main-sidebar consumers (e.g. "search") bypass main-sidebar's
+      // pre-accept READ_OVERTAKEN discard, exercising acceptState's tripwire
+      // gate and NavigationWindowQueries.read() rethrow path directly.
+      controller.setDemand(new Map([["lens", { ...makeRequest(), consumer: "search" }]]));
+      await controller.refresh();
+      expect(controller.getSnapshot().resources.get("lens")?.state.page?.observation).toBe(5);
+
+      await expect(
+        rendererBoundaryTripwire.withStrict(async () => {
+          await controller.refresh();
+        }),
+      ).rejects.toBeInstanceOf(BoundaryTripwireError);
+
+      // Byte/proof accounting and resource.value must not advance past the
+      // previously accepted page when strict tripwire rejects the transition.
+      expect(controller.getSnapshot().resources.get("lens")?.state.page?.observation).toBe(5);
+      const snap = rendererBoundaryTripwire.snapshot();
+      expect(snap.countsByKind["stale-read-overwrite"]).toBe(1);
+      expect(snap.events[0]).toMatchObject({
+        kind: "stale-read-overwrite",
+        surface: "renderer",
+        reason: "stale-page-regression",
+        detailCode: "owner-observation",
+      });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("falls through to sanitized diagnostic.caller when diagnostic.trigger is unallowlisted", async () => {
+    rendererBoundaryTripwire.clear();
+    let releaseFirstRead!: (page: NavigationQueryPage) => void;
+    const firstRead = new Promise<NavigationQueryPage>((resolve) => {
+      releaseFirstRead = resolve;
+    });
+    let callCount = 0;
+    const getNavigationQueryPage = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) return firstRead;
+      return makePage("epoch-1", callCount);
+    });
+    const controller = new NavigationWindowQueries({
+      getNavigationQueryPage,
+      releaseNavigationQuery: vi.fn(async () => undefined),
+    });
+
+    try {
+      controller.setDemand(new Map([["lens", makeRequest()]]));
+      // First refresh attaches an unallowlisted diagnostic.trigger while the read is pending.
+      const pendingFirst = controller.refresh(undefined, undefined, false, "event", "event/thread-start-ended", false, true);
+      // Coalesced refresh with an allowlisted caller attaches diagnostic.caller without clearing diagnostic.trigger.
+      const pendingSecond = controller.refresh(undefined, undefined, false, "refresh", "action/reply-refresh", false, true);
+      releaseFirstRead(makePage("epoch-1", 1));
+      await Promise.all([pendingFirst, pendingSecond]);
+      expect(controller.getSnapshot().resources.get("lens")?.lastAcceptedTrigger).toBe("action/reply-refresh");
     } finally {
       controller.dispose();
     }
@@ -285,10 +359,30 @@ describe("navigation stale-read tripwire & trigger attribution", () => {
     expect(JSON.stringify(snap)).not.toContain("secret-thread-99");
     expect(JSON.stringify(snap)).not.toContain("Secret title");
 
-    // 4. Non-cache merged -> open PR regression throws BoundaryTripwireError under withStrict.
+    // 4. thread/rewound suppresses rollback tripwires (even under withStrict),
+    // while unallowlisted "thread/rewind" does not suppress them.
+    await registry.withStrict(() => {
+      observeNavigationLoadedRowStaleReads(liveRows, staleCachedRows, {
+        restoredFromCache: true,
+        trigger: "thread/rewound",
+        registry,
+      });
+    });
+
     const regressedOpenRows = makeLoadedRows([
       makeRow({ id: "secret-thread-99", updatedAt: 6_000, prs: [makePr(42, "open")] }),
     ]);
+    await expect(
+      registry.withStrict(() => {
+        observeNavigationLoadedRowStaleReads(liveRows, regressedOpenRows, {
+          restoredFromCache: false,
+          trigger: "thread/rewind",
+          registry,
+        });
+      }),
+    ).rejects.toBeInstanceOf(BoundaryTripwireError);
+
+    // 5. Non-cache merged -> open PR regression throws BoundaryTripwireError under withStrict.
     await expect(
       registry.withStrict(() => {
         observeNavigationLoadedRowStaleReads(liveRows, regressedOpenRows, {
@@ -298,6 +392,20 @@ describe("navigation stale-read tripwire & trigger attribution", () => {
         });
       }),
     ).rejects.toBeInstanceOf(BoundaryTripwireError);
+  });
+
+  it("allowlists federation/peerStatus/changed and thread/rewound in navigationDiagnosticTrigger", () => {
+    expect(safeNavigationDiagnosticTrigger("federation/peerStatus/changed")).toBe("federation/peerStatus/changed");
+    expect(safeNavigationDiagnosticTrigger("thread/rewound")).toBe("thread/rewound");
+    expect(safeNavigationDiagnosticTrigger("thread/rewind")).toBeUndefined();
+    const peerStatusEvent: AgentEvent = {
+      backend: "codex",
+      notification: {
+        method: "federation/peerStatus/changed",
+        params: { instanceId: "peer-1", status: "disconnected" },
+      },
+    };
+    expect(navigationDiagnosticTrigger(peerStatusEvent)).toBe("federation/peerStatus/changed");
   });
 
   it("picks sanitized page triggers and attributes dropTrigger / restoreTrigger in NavigationWiggleTripwire", () => {

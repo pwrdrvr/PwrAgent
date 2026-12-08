@@ -4257,8 +4257,9 @@ export function useThreadNavigation(
     | undefined
   >(undefined);
   const suppressedArchivedThreadKeysRef = useRef<Set<string>>(new Set());
-  const lastRowMutationTriggerRef = useRef<string | undefined>(undefined);
-  const lastRowMutationFromCacheRef = useRef(false);
+  const rowMutationMetaRef = useRef<
+    WeakMap<NavigationLoadedRows, { trigger?: string; restoredFromCache: boolean }>
+  >(new WeakMap());
   const archivedThreadKeysRef = useRecoverableRef("navigation.archivedThreadKeys", () => new Set<string>());
   const [archivedThreadKeys, setArchivedThreadKeys] = useState<ReadonlySet<string>>(archivedThreadKeysRef.current);
   const updateArchivedThreadKey = useCallback((key: string, archived: boolean): void => {
@@ -4385,17 +4386,25 @@ export function useThreadNavigation(
       },
       snapshotReadSequencesRef.current(),
     );
-    lastRowMutationTriggerRef.current = "navigation/thread/seen";
-    lastRowMutationFromCacheRef.current = false;
-    setState((current) => ({
-      ...current,
-      rows: markThreadSeenInLoadedRows(current.rows, {
+    setState((current) => {
+      const nextRows = markThreadSeenInLoadedRows(current.rows, {
         backend: retainedThread.source,
         federationTarget: retainedThread.federation?.ref.target,
         threadId: retainedThread.id,
         seenUpdatedAt: retainedThread.updatedAt,
-      }),
-    }));
+      });
+      if (nextRows === current.rows) return current;
+      if (nextRows) {
+        rowMutationMetaRef.current.set(nextRows, {
+          trigger: "navigation/thread/seen",
+          restoredFromCache: false,
+        });
+      }
+      return {
+        ...current,
+        rows: nextRows,
+      };
+    });
     setRetainedUnreadThread(undefined);
   }, []);
 
@@ -4579,13 +4588,14 @@ export function useThreadNavigation(
     const loading = enabled && primary.some((resource) => !resource.state.page && !resource.state.error);
     if (changed && pages.size) {
       const changedPages = [...pages].filter(([id, page]) => acceptedPages.get(id) !== page);
-      lastRowMutationTriggerRef.current = pickNavigationChangedPageTrigger(
+      const changedPagesTrigger = pickNavigationChangedPageTrigger(
         changedPages.map(([id]) => id),
         boundedNavigation.resources,
       );
-      lastRowMutationFromCacheRef.current = changedPages.some(
-        ([id]) => boundedNavigation.resources.get(id)?.restoredFromCache === true,
-      );
+      const changedPagesAllRestoredFromCache = changedPages.length > 0
+        && changedPages.every(
+          ([id]) => boundedNavigation.resources.get(id)?.restoredFromCache === true,
+        );
       for (const [id, page] of changedPages) {
         const resource = boundedNavigation.resources.get(id);
         // A cursor extends the same immutable owner observation. Its retained
@@ -4815,6 +4825,12 @@ export function useThreadNavigation(
         const startupSelectionSettled = primary.length > 0 && primary.every((resource) => pages.get(resource.id)?.coverage.state === "complete");
         if (current.rows === reconciled && current.loading === loading && current.refreshing === refreshing
           && current.error === error && current.startupSelectionSettled === startupSelectionSettled) return current;
+        if (reconciled !== current.rows) {
+          rowMutationMetaRef.current.set(reconciled, {
+            trigger: changedPagesTrigger,
+            restoredFromCache: changedPagesAllRestoredFromCache,
+          });
+        }
         return { loading, refreshing, error, rows: reconciled, startupSelectionSettled };
       });
     } else {
@@ -4838,21 +4854,16 @@ export function useThreadNavigation(
     const nextRows = state.rows;
     if (!nextRows) {
       previousWiggleRowsRef.current = undefined;
-      lastRowMutationTriggerRef.current = undefined;
-      lastRowMutationFromCacheRef.current = false;
       return;
     }
     const previousRows = previousWiggleRowsRef.current;
     if (previousRows === nextRows) return;
     previousWiggleRowsRef.current = nextRows;
-    const trigger = lastRowMutationTriggerRef.current;
-    const restoredFromCache = lastRowMutationFromCacheRef.current;
-    lastRowMutationTriggerRef.current = undefined;
-    lastRowMutationFromCacheRef.current = false;
-    observeNavigationLoadedRowWiggles(previousRows, nextRows, trigger, browseMode);
+    const meta = rowMutationMetaRef.current.get(nextRows);
+    observeNavigationLoadedRowWiggles(previousRows, nextRows, meta?.trigger, browseMode);
     observeNavigationLoadedRowStaleReads(previousRows, nextRows, {
-      restoredFromCache,
-      trigger,
+      restoredFromCache: meta?.restoredFromCache ?? false,
+      trigger: meta?.trigger,
     });
   }, [state.rows, browseMode]);
   // The effect above folds a landed page into the rows, so a render in which
@@ -5179,7 +5190,21 @@ export function useThreadNavigation(
       return;
     }
 
+    const applyNavigationState = setState;
     return desktopApi.onAgentEvent((event) => {
+      const eventTrigger = navigationDiagnosticTrigger(event);
+      const setState: typeof applyNavigationState = (update) => {
+        applyNavigationState((current) => {
+          const next = typeof update === "function" ? update(current) : update;
+          if (next !== current && next.rows && next.rows !== current.rows) {
+            rowMutationMetaRef.current.set(next.rows, {
+              trigger: eventTrigger,
+              restoredFromCache: false,
+            });
+          }
+          return next;
+        });
+      };
       const windowTarget = readRendererFederationTarget();
       const method = event.notification.method as string;
       const owners: FederationTarget[] = [event.federationTarget ?? { scope: "local" }];
@@ -5362,8 +5387,6 @@ export function useThreadNavigation(
           scheduleRefresh({ owners, invalidatedOnly: true });
           return;
         }
-        lastRowMutationTriggerRef.current = navigationDiagnosticTrigger(event);
-        lastRowMutationFromCacheRef.current = false;
         setState((current) => ({
           ...current,
           rows: applyFederationPeerStatusUpdate(
@@ -5376,7 +5399,6 @@ export function useThreadNavigation(
       }
 
       markNavigationActivity({ refreshOnIdleResume: false });
-      const eventTrigger = navigationDiagnosticTrigger(event);
       if (method === "navigation/providerThreads/refreshed") {
         // Startup served the durable provider snapshot first. The background
         // revalidation has now populated the registry caches, so consume that
@@ -5406,10 +5428,6 @@ export function useThreadNavigation(
           return;
         }
         remotePeerDisconnectedRef.current = true;
-        if (eventTrigger) {
-          lastRowMutationTriggerRef.current = eventTrigger;
-          lastRowMutationFromCacheRef.current = false;
-        }
         setState((current) => ({
           ...current,
           // Patch the live peer status onto the affected rows so surfaces
@@ -5438,9 +5456,6 @@ export function useThreadNavigation(
             params.directoryKey,
             params.gitStatus,
           );
-        } else if (eventTrigger) {
-          lastRowMutationTriggerRef.current = eventTrigger;
-          lastRowMutationFromCacheRef.current = false;
         }
         setState((current) => {
           const hasDirectory = loadedDirectoryRows(current.rows).some(
@@ -5461,10 +5476,6 @@ export function useThreadNavigation(
       if (method === "navigation/threadGitWorkingState/updated") {
         const params = event.notification
           .params as NavigationThreadGitWorkingStateUpdatedNotification["params"];
-        if (eventTrigger) {
-          lastRowMutationTriggerRef.current = eventTrigger;
-          lastRowMutationFromCacheRef.current = false;
-        }
         setState((current) => ({
           ...current,
           rows: applyThreadGitWorkingStateUpdate(current.rows, params, event.federationTarget),
@@ -5474,11 +5485,6 @@ export function useThreadNavigation(
 
       if (method === "navigation/threadDirectories/updated") {
         return;
-      }
-
-      if (eventTrigger) {
-        lastRowMutationTriggerRef.current = eventTrigger;
-        lastRowMutationFromCacheRef.current = false;
       }
 
       if (method === "thread/pullRequests/updated") {

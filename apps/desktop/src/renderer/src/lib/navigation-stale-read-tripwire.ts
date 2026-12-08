@@ -138,7 +138,7 @@ export function observeNavigationLoadedRowStaleReads(
   if (ownerKey(previous) !== ownerKey(next)) return;
 
   const trigger = safeNavigationDiagnosticTrigger(options.trigger);
-  if (trigger === "thread/rewind") return;
+  if (trigger === "thread/rewound") return;
 
   const registry = options.registry ?? rendererBoundaryTripwire;
   const restoredFromCache = options.restoredFromCache === true;
