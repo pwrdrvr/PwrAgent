@@ -91,11 +91,11 @@ type ThreadMetaChipsProps = {
    */
   hideInstanceChip?: boolean;
   /**
-   * The row's own hover card shows the branch and its Git state (sidebar
-   * rows), so the branch chip only copies: a tooltip beside that card
-   * repeats it. Surfaces without that card keep the branch tooltip.
+   * The row's own hover card shows the folders, branch and Git state
+   * (sidebar rows), so those chips only copy: a tooltip beside that card
+   * repeats it. Surfaces without that card keep the tooltips.
    */
-  branchDetailsInThreadCard?: boolean;
+  detailsInThreadCard?: boolean;
   /**
    * PR chips, slotted into the flow right after the linked-directory
    * chips and BEFORE the branch chip. The owner (ThreadRow) still
@@ -206,7 +206,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   includeLinkedDirectories = false,
   linkedDirectoryMode = "label",
   hideInstanceChip = false,
-  branchDetailsInThreadCard = false,
+  detailsInThreadCard = false,
   prChips,
   chipVisibility,
   snoozeClockNow,
@@ -351,6 +351,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
                     }
                     key={`${thread.id}:${directory.kind}:location-kind`}
                     className="thread-row__chip thread-row__chip--location path-copy-target tooltip-target"
+                    hoverTooltip={!detailsInThreadCard}
                     value={
                       directory.kind === "worktree"
                         ? directory.worktreePath ?? directory.path
@@ -383,6 +384,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
                 }
                 key={`${thread.id}:${directory.id}:root`}
                 className="thread-row__chip path-copy-target tooltip-target"
+                hoverTooltip={!detailsInThreadCard}
                 value={copyPath}
               >
                 <span aria-hidden="true" className="thread-row__chip-icon">
@@ -667,7 +669,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           })}
           className="thread-row__chip path-copy-target tooltip-target thread-row__chip--mono"
           delayedTooltip
-          hoverTooltip={!branchDetailsInThreadCard}
+          hoverTooltip={!detailsInThreadCard}
           tooltipText={branchTooltip}
           value={branchChip}
         >

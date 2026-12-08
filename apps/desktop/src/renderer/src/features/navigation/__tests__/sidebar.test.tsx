@@ -10683,10 +10683,9 @@ describe("Sidebar", () => {
     const directoryChip = screen.getByRole("button", {
       name: "Copy path for worktree PwrAgent",
     });
+    // The row's card shows the folder and copies its path; the chip only copies.
     fireEvent.mouseEnter(directoryChip);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "/Users/fixture-user/.codex/worktrees/0f38/PwrAgent\nClick to copy to clipboard"
-    );
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     fireEvent.mouseLeave(directoryChip);
 
     await clickElement(directoryChip);

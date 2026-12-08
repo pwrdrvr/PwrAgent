@@ -122,6 +122,7 @@ export function ThreadInfoCard(props: {
   row?: ThreadInfoRowFacts;
   actions?: ReactNode;
   onCopyBranch?: () => void;
+  onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
 }) {
   const { link, info } = props;
@@ -175,6 +176,7 @@ export function ThreadInfoCard(props: {
         cost={cost}
         actions={props.actions}
         onCopyBranch={props.onCopyBranch}
+        onCopyFolder={props.onCopyFolder}
         onOpenPullRequest={props.onOpenPullRequest}
       />
     );
@@ -337,12 +339,22 @@ function ThreadInfoRowLayout(props: {
   cost: ThreadInfo["cost"];
   actions?: ReactNode;
   onCopyBranch?: () => void;
+  onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
 }) {
   const { row, cost } = props;
-  const [copied, setCopied] = useState(false);
+  // Which fact row last copied, for its brief "Copied".
+  const [copied, setCopied] = useState<"branch" | "folder">();
   const copiedTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+  const copyFrom = (fact: "branch" | "folder", copy: (() => void) | undefined) => copy
+    ? () => {
+        copy();
+        setCopied(fact);
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = window.setTimeout(() => setCopied(undefined), 1200);
+      }
+    : undefined;
   const [primary, ...attached] = row.folders;
   const phase = props.phase ? props.phase[0].toUpperCase() + props.phase.slice(1) : undefined;
   const eyebrow = [phase, row.backendLabel, props.subAgentWorking ? "sub-agent working" : undefined]
@@ -350,7 +362,9 @@ function ThreadInfoRowLayout(props: {
     .join(" · ");
   const pr = row.pr;
   const prState = pr ? resolveLifecycleState(pr.pr) : undefined;
-  const BranchGlyph = row.branch?.kind === "worktree" ? WorktreeIcon : BranchIcon;
+  // The glyphs the row's chips use: the checkout is a folder or a worktree,
+  // the branch is always a branch.
+  const FolderGlyph = primary?.kind === "worktree" ? WorktreeIcon : FolderIcon;
   // This thread's own spend beside its model; the chip card has the family.
   const costLabel = cost.state === "ready"
     ? `${formatTokenUsageMicrosAsUsd(cost.ownMicros)}${cost.partial ? "+" : ""}`
@@ -370,16 +384,27 @@ function ThreadInfoRowLayout(props: {
       <div className="pr-status-card__title">{props.title}</div>
       <div className="thread-info-card__facts">
         {primary ? (
-          <div className="thread-info-card__fact">
-            <FolderIcon aria-hidden="true" size={13} />
+          <FactTarget
+            label={`Copy ${primary.kind === "worktree" ? "worktree path" : "path"} ${primary.path}`}
+            onActivate={copyFrom("folder", props.onCopyFolder)}
+          >
+            <FolderGlyph aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value">
               {primary.label}
               {attached.length ? <span className="thread-info-card__aside"> + {attached[0].label}</span> : null}
             </span>
             <span className="thread-info-card__fact-meta">
-              {row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`}
+              {copied === "folder" ? "Copied" : (
+                <>
+                  {row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`}
+                  {/* Shown on hover or focus: the row copies the path. */}
+                  {props.onCopyFolder ? (
+                    <CopyIcon aria-hidden="true" className="thread-info-card__copy-hint" size={11} />
+                  ) : null}
+                </>
+              )}
             </span>
-          </div>
+          </FactTarget>
         ) : null}
         <div className="thread-info-card__fact">
           <ServerIcon aria-hidden="true" size={13} />
@@ -389,17 +414,12 @@ function ThreadInfoRowLayout(props: {
         {row.branch ? (
           <FactTarget
             label={`Copy branch name ${row.branch.name}`}
-            onActivate={props.onCopyBranch ? () => {
-              props.onCopyBranch?.();
-              setCopied(true);
-              window.clearTimeout(copiedTimer.current);
-              copiedTimer.current = window.setTimeout(() => setCopied(false), 1200);
-            } : undefined}
+            onActivate={copyFrom("branch", props.onCopyBranch)}
           >
-            <BranchGlyph aria-hidden="true" size={13} />
+            <BranchIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value thread-info-card__fact-value--mono">{row.branch.name}</span>
             <span className="thread-info-card__fact-meta">
-              {copied ? "Copied" : (
+              {copied === "branch" ? "Copied" : (
                 <>
                   {row.branch.kind}
                   {/* Shown on hover or focus: the row copies the name. */}

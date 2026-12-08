@@ -83,6 +83,8 @@ export type SidebarThreadCardActions = {
   };
   peerTerminal?: { instanceId: string; label: string; run: (applicationId: string) => void };
   copyBranch?: () => void;
+  /** Copies the primary folder's path, as the row's folder chip does. */
+  copyFolder?: () => void;
   /**
    * Shows the row's own PR card: the PR's for one, the rollup for several.
    * Opens the lead PR where the row's density hides its chip.
@@ -578,6 +580,7 @@ function SidebarThreadCardContent(props: {
         ...(snoozed ? { snoozed: true } : {}),
       }}
       onCopyBranch={actions.copyBranch}
+      onCopyFolder={actions.copyFolder}
       onOpenPullRequest={actions.showPullRequest
         ? () => {
             // Several PRs open the row's rollup card, which pins on its own;

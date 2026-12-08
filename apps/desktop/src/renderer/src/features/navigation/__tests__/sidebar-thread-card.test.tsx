@@ -1199,6 +1199,53 @@ describe("sidebar thread card", () => {
     expect(document.querySelector(".viewport-tooltip")).toBeNull();
   });
 
+  it("draws a worktree folder with the row chip's glyph and copies its path", async () => {
+    const copy = vi.fn(async () => undefined);
+    (window as { pwragent?: unknown }).pwragent = { copyText: copy };
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "fix/table-header",
+        linkedDirectories: [{
+          id: "d",
+          label: "PwrAgnt",
+          path: "/src/PwrAgnt",
+          worktreePath: "/wt/mxesqele/PwrAgnt",
+          kind: "worktree",
+        }],
+      })],
+    });
+    const shown = hoverOpen("a");
+    const chipGlyph = within(row("a")).getByRole("button", { name: "Copy path for worktree PwrAgnt" })
+      .querySelector("svg")!.innerHTML;
+    const folder = within(shown).getByRole("button", { name: "Copy worktree path /wt/mxesqele/PwrAgnt", hidden: true });
+    expect(folder.querySelector("svg")!.innerHTML).toBe(chipGlyph);
+    // The branch row keeps the branch glyph, as the row's branch chip does.
+    const branch = within(shown).getByRole("button", { name: "Copy branch name fix/table-header", hidden: true });
+    expect(branch.querySelector("svg")!.innerHTML).not.toBe(chipGlyph);
+    expect(folder.querySelector(".thread-info-card__copy-hint")).not.toBeNull();
+    fireEvent.click(folder);
+    await act(async () => undefined);
+    expect(copy).toHaveBeenCalledWith("/wt/mxesqele/PwrAgnt");
+    expect(folder).toHaveTextContent("Copied");
+    expect(branch).not.toHaveTextContent("Copied");
+    act(() => vi.advanceTimersByTime(1200));
+    expect(folder).toHaveTextContent("1 folder");
+  });
+
+  it("opens the row's card, and no path tooltip beside it, from a folder chip", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        linkedDirectories: [{ id: "d", label: "PwrAgnt", path: "/src/PwrAgnt", worktreePath: "/wt/PwrAgnt", kind: "worktree" }],
+      })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy path for worktree PwrAgnt" });
+    move(document.querySelector(".sidebar")!, chip);
+    fireEvent.mouseEnter(chip);
+    act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+    expect(card()).toHaveTextContent("PwrAgnt");
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
   describe("the PR fact row", () => {
     function showRects(): void {
       vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(
