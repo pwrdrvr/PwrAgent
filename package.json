@@ -55,6 +55,7 @@
     "eval:review:compare": "pnpm --filter @pwragent/evals review:compare",
     "eval:review:verify-isolation": "pnpm --filter @pwragent/evals review:verify-isolation",
     "test": "node ./scripts/run-vitest.mjs",
+    "test:process-budgets": "node ./scripts/run-process-fanout-budgets.mjs",
     "test:sqlite-writes": "node ./scripts/run-sqlite-write-report.mjs",
     "test:nice": "node ./scripts/nice-run.mjs pnpm test",
     "test:watch": "node ./scripts/run-vitest.mjs --watch-mode",

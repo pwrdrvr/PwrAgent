@@ -78,13 +78,13 @@ Use [`apps/desktop/src/main/__tests__/fixtures/process-fanout-budget.ts`](../../
      maxRatio: 10.5,
    });
    ```
-5. Record intentional changes with `UPDATE_PROCESS_FANOUT_BUDGETS=1 pnpm test apps/desktop/src/main/__tests__/process-fanout-budget.test.ts --maxWorkers=4`, then re-run **without** the env var so bidirectional exact assertions pass against [`process-fanout-budgets.json`](../../../apps/desktop/src/main/__tests__/fixtures/process-fanout-budgets.json).
+5. Record intentional changes with `pnpm test:process-budgets --update --maxWorkers=4`, then re-run `pnpm test:process-budgets --maxWorkers=4` (without `--update`) so bidirectional exact assertions pass against [`process-fanout-budgets.json`](../../../apps/desktop/src/main/__tests__/fixtures/process-fanout-budgets.json).
 6. Keep `fc.assert` strictly on pure in-memory helpers (`<= 100` runs, `< 200 ms`); use deterministic scenarios for budget suites so `pnpm lint:property-budget` adds zero violations.
 
 ## 4. Verification before committing
 
 Run focused checks within the local CPU budget (4 CPUs):
-1. Focused Vitest suites for all new/touched tripwire and budget tests (without `UPDATE_PROCESS_FANOUT_BUDGETS`).
+1. `pnpm test:process-budgets --maxWorkers=4` plus focused Vitest suites for any touched tripwire tests (without `--update` / `UPDATE_PROCESS_FANOUT_BUDGETS`).
 2. `pnpm test:sqlite-writes <touched main test files>` — confirm **0 added SQLite writes** (`0 MB/day`).
 3. `OXLINT_THREADS=4 pnpm lint:oxlint` and `OXLINT_THREADS=2 GOMAXPROCS=2 pnpm lint:oxlint:typed --quiet` (when touching production files).
 4. `GOMAXPROCS=4 pnpm typecheck`.
