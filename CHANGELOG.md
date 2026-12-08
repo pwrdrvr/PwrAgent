@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.12 - 2026-12-08
+
+- Turn Queue and Research - Keep queued turns moving as capacity is freed, and make Research stop and resume more reliable when workers or owners disconnect.
+- Factory - Keep conditional merges responsive to changes in readiness and recheck current gates before merging.
+- Federation and Transcripts - Handle images consistently across live and restored threads, including images returned by Codex tools. Keep the Federation toggle responsive when offline and keep transcript PR cards in place during merge confirmation.
+- Accessibility - Align the accessible names of thread options and copy controls with their visible labels, and refine Settings navigation spacing.
+
 ## v1.6.11 - 2026-12-07
 
 - Saved Prompts - Find recently used prompts, manage them in Settings, and use fields to customize a prompt before sending. Open the prompt picker with /p.
