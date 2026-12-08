@@ -93,7 +93,7 @@ export type AcpStdioJsonRpcTransportOptions = {
  * Git's prefix, such as `/usr/local` for one built from source, is neither,
  * and its `bin` holds the operator's other tools too.
  */
-function relocatableGitRoot(entry: string): string | undefined {
+export function relocatableGitRoot(entry: string): string | undefined {
   if (!entry.trim()) return undefined;
   const resolved = path.resolve(entry);
   const root = path.basename(resolved) === "bin"

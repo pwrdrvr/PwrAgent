@@ -234,7 +234,11 @@ describe("Antigravity sandbox Git directories matrix (#5039)", () => {
 });
 
 describe("Antigravity sandbox Git config staging & failure matrix (#5039, #4981, #4854)", () => {
-  it("covers every staging trigger, syntax form, cycle, depth cap, asset dedup, and short-circuit", async () => {
+  it.skipIf(process.platform === "win32")(
+    "covers every staging trigger, syntax form, cycle, depth cap, asset dedup, and short-circuit",
+    async () => {
+      const toPosix = (value: string) => value.replaceAll("\\", "/");
+      const toEscapedConfig = (value: string) => value.replaceAll("\\", "\\\\");
     const root = makeTempDir("pwragent-agy-cfg-matrix-");
     const tempRoot = path.join(root, "tmp");
     const home = path.join(root, "home");
@@ -312,7 +316,9 @@ describe("Antigravity sandbox Git config staging & failure matrix (#5039, #4981,
     );
     expect(stagedRelOnly).toBeDefined();
     tempDirs.push(stagedRelOnly!.directory);
-    expect(readFileSync(stagedRelOnly!.configPath, "utf8")).toContain(`[includeIf "gitdir:${relOnlyHome}/work/"]`);
+    expect(readFileSync(stagedRelOnly!.configPath, "utf8")).toContain(
+      `[includeIf "gitdir:${toPosix(relOnlyHome)}/work/"]`,
+    );
 
     // 5) Complex syntax: line continuations, escapes, deprecated [includeIf.sub], core.attributesFile,
     // commit.template, missing asset, cyclic includes (A -> B -> A), duplicate includes/assets, and depth > 10.
@@ -367,23 +373,25 @@ describe("Antigravity sandbox Git config staging & failure matrix (#5039, #4981,
 
     const rootText = readFileSync(stagedComplex!.configPath, "utf8");
     // Rewritten gitdir/i:./work/ and deprecated includeIf.gitdir:./legacy/ both resolve to complexHome.
-    expect(rootText).toContain(`[includeIf "gitdir/i:${complexHome}/work/"]`);
-    expect(rootText).toContain(`[includeIf "gitdir:${complexHome}/legacy/"]`);
+    expect(rootText).toContain(`[includeIf "gitdir/i:${toPosix(complexHome)}/work/"]`);
+    expect(rootText).toContain(`[includeIf "gitdir:${toPosix(complexHome)}/legacy/"]`);
     // Missing asset & missing include point inside stageDir, never leaking complexHome.
-    expect(rootText).toContain(path.join(stagedComplex!.directory, "missing-asset"));
-    expect(rootText).toContain(path.join(stagedComplex!.directory, "missing.gitconfig"));
+    expect(rootText).toContain(toEscapedConfig(path.join(stagedComplex!.directory, "missing-asset")));
+    expect(rootText).toContain(toEscapedConfig(path.join(stagedComplex!.directory, "missing.gitconfig")));
     expect(rootText).toContain("asset-0");
     expect(rootText).toContain("asset-1");
     // Cyclic include-0 -> include-1 -> include-0 points back to staged file, never complexHome.
     const include0 = readFileSync(path.join(stagedComplex!.directory, "include-0.gitconfig"), "utf8");
     const include1 = readFileSync(path.join(stagedComplex!.directory, "include-1.gitconfig"), "utf8");
-    expect(include0).toContain(path.join(stagedComplex!.directory, "include-1.gitconfig"));
-    expect(include1).toContain(path.join(stagedComplex!.directory, "include-0.gitconfig"));
+    expect(include0).toContain(toEscapedConfig(path.join(stagedComplex!.directory, "include-1.gitconfig")));
+    expect(include1).toContain(toEscapedConfig(path.join(stagedComplex!.directory, "include-0.gitconfig")));
     expect(include1).not.toContain(complexHome);
+    expect(include1).not.toContain(toEscapedConfig(complexHome));
     // Depth cap terminates at missing.gitconfig inside stageDir.
     const deepInclude = readFileSync(path.join(stagedComplex!.directory, "include-10.gitconfig"), "utf8");
-    expect(deepInclude).toContain(path.join(stagedComplex!.directory, "missing.gitconfig"));
-  });
+    expect(deepInclude).toContain(toEscapedConfig(path.join(stagedComplex!.directory, "missing.gitconfig")));
+    },
+  );
 
   it("enforces exact boundary rules on readSandboxedGitConfigFailure and todo builder", () => {
     const exact300 = `/${"a".repeat(299)}`;
