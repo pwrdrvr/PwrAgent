@@ -588,6 +588,8 @@ describe("probeWorktreeWorkingState", () => {
       await git(root, "init", "-b", "main");
       await git(root, "config", "user.name", "PwrAgent Test");
       await git(root, "config", "user.email", "test@example.com");
+      // A forge finds renames whatever this checkout's config says.
+      await git(root, "config", "diff.renames", "false");
       await writeFile(path.join(root, "kept.txt"), "one\ntwo\nthree\n");
       await writeFile(path.join(root, "moved.txt"), "a\nb\nc\nd\n");
       await writeFile(path.join(root, "gone.txt"), "x\ny\n");
@@ -616,7 +618,7 @@ describe("probeWorktreeWorkingState", () => {
       await writeFile(path.join(root, "kept.txt"), "one\nTWO\nthree\nfour\nfive\n");
       await writeFile(path.join(root, "scratch.txt"), "draft\n");
 
-      const oracle = (await git(root, "diff", "--numstat", "main...HEAD"))
+      const oracle = (await git(root, "diff", "--numstat", "--find-renames", "main...HEAD"))
         .split("\n")
         .filter(Boolean)
         .map((line) => line.split("\t"));

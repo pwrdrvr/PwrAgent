@@ -278,10 +278,8 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   const branchChip = thread.gitBranch ?? thread.observedGitBranch;
   const gitWorking = thread.gitWorkingState;
   const branchTooltip = useMemo(
-    () => branchChip && !branchDetailsInThreadCard
-      ? formatBranchTooltip(branchChip, gitWorking)
-      : undefined,
-    [branchChip, branchDetailsInThreadCard, gitWorking],
+    () => branchChip ? formatBranchTooltip(branchChip, gitWorking) : undefined,
+    [branchChip, gitWorking],
   );
   const hasDirtyState = Boolean(
     gitWorking &&
@@ -851,7 +849,11 @@ export function CopyableThreadChip(props: {
   children: ReactNode;
   className: string;
   delayedTooltip?: boolean;
-  /** False: no tooltip on hover or focus, only the "Copied" confirmation. */
+  /**
+   * False: no tooltip on pointer hover, or on the focus a click gives, and
+   * the "Copied" confirmation closes with its timer. Keyboard focus still
+   * shows it: the row's card closes when focus leaves the row.
+   */
   hoverTooltip?: boolean;
   tooltipText?: string;
   value: string;
@@ -864,6 +866,7 @@ export function CopyableThreadChip(props: {
   const latestTooltipTextRef = useRef(tooltipText);
   latestTooltipTextRef.current = tooltipText;
   const updateTooltip = tooltip.update;
+  const hideTooltip = tooltip.hide;
   const tooltipVisible = tooltip.visible;
 
   // Hovering the branch chip asks for a Git refresh, so its base drift can
@@ -885,9 +888,14 @@ export function CopyableThreadChip(props: {
       return;
     }
 
-    const timeoutId = window.setTimeout(() => setCopied(false), 1200);
+    const timeoutId = window.setTimeout(() => {
+      setCopied(false);
+      // Only the confirmation was asked for; it does not stay up beside the
+      // row's card while the pointer rests.
+      if (!hoverTooltip) hideTooltip();
+    }, 1200);
     return () => window.clearTimeout(timeoutId);
-  }, [copied]);
+  }, [copied, hideTooltip, hoverTooltip]);
 
   const copy = (target: HTMLElement): void => {
     void copyText(props.value).then(() => {
@@ -909,9 +917,11 @@ export function CopyableThreadChip(props: {
           event.stopPropagation();
           copy(event.currentTarget);
         }}
-        onFocus={hoverTooltip
-          ? (event) => tooltip.show(event.currentTarget, tooltipText)
-          : undefined}
+        onFocus={(event) => {
+          if (hoverTooltip || event.currentTarget.matches(":focus-visible")) {
+            tooltip.show(event.currentTarget, tooltipText);
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key !== "Enter" && event.key !== " ") {
             return;

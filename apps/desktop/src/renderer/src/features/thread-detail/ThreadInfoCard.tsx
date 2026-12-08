@@ -299,13 +299,22 @@ export function ThreadInfoCard(props: {
   );
 }
 
-/** "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main". */
+/**
+ * "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main", and a
+ * fork's parent last: "2 ahead of main · 4 behind upstream/main".
+ */
 function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): string {
-  if (base.ahead <= 0) {
-    return `${base.behind.toLocaleString()} behind${base.name ? ` ${base.name}` : " its base"}`;
+  const upstream = base.upstream
+    ? `${base.upstream.behind.toLocaleString()} behind ${base.upstream.name}`
+    : undefined;
+  let drift: string | undefined;
+  if (base.ahead > 0) {
+    const ahead = `${base.ahead.toLocaleString()} ahead${base.name ? ` of ${base.name}` : ""}`;
+    drift = base.behind > 0 ? `${ahead} · ${base.behind.toLocaleString()} behind` : ahead;
+  } else if (base.behind > 0) {
+    drift = `${base.behind.toLocaleString()} behind${base.name ? ` ${base.name}` : " its base"}`;
   }
-  const ahead = `${base.ahead.toLocaleString()} ahead${base.name ? ` of ${base.name}` : ""}`;
-  return base.behind > 0 ? `${ahead} · ${base.behind.toLocaleString()} behind` : ahead;
+  return [drift, upstream].filter(Boolean).join(" · ");
 }
 
 function LineCounts(props: { additions: number; deletions: number }) {

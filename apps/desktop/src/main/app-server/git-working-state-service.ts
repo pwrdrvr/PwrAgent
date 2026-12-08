@@ -1424,7 +1424,17 @@ export async function probeWorktreeWorkingState(
   // HEAD has no commits of its own past the base.
   const baseDiff = baseState?.baseCommit && (baseState.baseAheadCommitCount ?? 0) > 0
     // --numstat, not --shortstat: Git translates the shortstat sentence.
-    ? runGitNoLocks(["diff", "--numstat", baseState.baseCommit, "HEAD"])
+    // Renames on and textconv off whatever the user's config says, as a
+    // forge counts a PR's lines.
+    ? runGitNoLocks([
+      "diff",
+      "--numstat",
+      "--find-renames",
+      "--no-textconv",
+      "--no-ext-diff",
+      baseState.baseCommit,
+      "HEAD",
+    ])
       .then(parseNumstat)
       .catch(() => undefined)
     : undefined;

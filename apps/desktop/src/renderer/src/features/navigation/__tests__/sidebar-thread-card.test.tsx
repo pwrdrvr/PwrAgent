@@ -1137,6 +1137,53 @@ describe("sidebar thread card", () => {
     expect(facts).toContain("Uncommitted changes+5 −1");
   });
 
+  it("names a fork parent the branch is behind, and a branch of only binary changes", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "feat/federated-factory",
+        gitWorkingState: {
+          ...branchAheadOfMain,
+          baseBehindCommitCount: 0,
+          isBehindBase: false,
+          upstreamBranch: "upstream/main",
+          upstreamBehindCommitCount: 4,
+          baseDiffFiles: 2,
+          baseDiffAdditions: 0,
+          baseDiffDeletions: 0,
+        },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 4 behind upstream/main+0 −0");
+  });
+
+  it("shows the branch tooltip for keyboard focus, which closes the row's card", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    const matches = HTMLElement.prototype.matches;
+    vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+      return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+    });
+    fireEvent.focus(chip);
+    const tooltip = document.querySelector(".viewport-tooltip");
+    expect(tooltip).toHaveTextContent("Behind base: 1 commit");
+    expect(tooltip).toHaveTextContent("Changes: +1,204 -37 in 8 files");
+  });
+
+  it("closes the Copied confirmation with its timer while the pointer rests on the chip", async () => {
+    (window as { pwragent?: unknown }).pwragent = { copyText: vi.fn(async () => undefined) };
+    renderSidebar({ threads: [thread("a", { gitBranch: "feat/federated-factory" })] });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    fireEvent.mouseEnter(chip);
+    fireEvent.click(chip);
+    await act(async () => undefined);
+    expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("Copied");
+    act(() => vi.advanceTimersByTime(1200));
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
   it("opens the row's card, and no branch tooltip beside it, from the branch chip", () => {
     renderSidebar({
       threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],

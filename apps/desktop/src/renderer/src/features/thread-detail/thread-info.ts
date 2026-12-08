@@ -152,6 +152,8 @@ export type ThreadInfoRowFacts = {
     ahead: number;
     behind: number;
     diff?: { additions: number; deletions: number };
+    /** A fork's parent branch, when it has commits this one lacks. */
+    upstream?: { name: string; behind: number };
   };
   /** Uncommitted changes in the checkout. */
   dirty?: { additions: number; deletions: number };
@@ -183,10 +185,11 @@ export function threadInfoRowFacts(
   const git = thread.gitWorkingState;
   const ahead = git?.baseAheadCommitCount ?? 0;
   const behind = git?.baseBehindCommitCount ?? 0;
-  const baseDiff = git && ahead > 0
-    && ((git.baseDiffAdditions ?? 0) > 0 || (git.baseDiffDeletions ?? 0) > 0)
+  // Files, not lines: a branch of only binary changes still has a diff.
+  const baseDiff = git && ahead > 0 && (git.baseDiffFiles ?? 0) > 0
     ? { additions: git.baseDiffAdditions ?? 0, deletions: git.baseDiffDeletions ?? 0 }
     : undefined;
+  const upstreamBehind = git?.upstreamBranch ? git.upstreamBehindCommitCount ?? 0 : 0;
   const prs = thread.prs ?? [];
   const lead = (thread.stackLeadPrKey
     ? prs.find((pr) => buildPullRequestStatusKey(pr) === thread.stackLeadPrKey)
@@ -203,13 +206,16 @@ export function threadInfoRowFacts(
     })),
     machine: options.machine,
     ...(branchName ? { branch: { name: branchName, kind: primary?.kind ?? "local" } } : {}),
-    ...(ahead > 0 || behind > 0
+    ...(ahead > 0 || behind > 0 || upstreamBehind > 0
       ? {
           base: {
             ...(git?.baseBranch ? { name: git.baseBranch } : {}),
             ahead,
             behind,
             ...(baseDiff ? { diff: baseDiff } : {}),
+            ...(git?.upstreamBranch && upstreamBehind > 0
+              ? { upstream: { name: git.upstreamBranch, behind: upstreamBehind } }
+              : {}),
           },
         }
       : {}),
