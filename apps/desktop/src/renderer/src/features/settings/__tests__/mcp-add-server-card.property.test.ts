@@ -5,10 +5,16 @@ import type {
   ProbeMcpConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { McpPasteSourceFormat, ParsedMcpStdioDraft } from "@pwragent/shared/mcp-paste-parser";
+import { parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
+  connectionsAtAddress,
   createProbeWaiterQueue,
   deriveRemoteConnectionName,
+  indexRemoteConnectionsByAddress,
+  mcpAddressKey,
+  normalizeConnectionNameKey,
   shouldAutoConvertTypedStdio,
+  suggestDistinctConnectionName,
 } from "../McpAddServerCard";
 
 function probeResultFor(tag: string): ProbeMcpConnectionResponse {
@@ -169,6 +175,173 @@ describe("McpAddServerCard pure invariants", () => {
         expect(shouldAutoConvertTypedStdio({ ...bareDraft, args: ["--stdio"] }, "stdio_command")).toBe(true);
         expect(shouldAutoConvertTypedStdio({ ...bareDraft, command: `/usr/local/bin/${token}` }, "stdio_command")).toBe(true);
       }),
+    );
+  });
+
+  it("normalizes IPC addresses and bounds distinct suggested names to registry limits (parity)", () => {
+    const existingLong = "A".repeat(80);
+    const connections: McpConnectionStatus[] = [
+      {
+        id: "conn-long",
+        displayName: existingLong,
+        serverUrl: "https://mcp.atlassian.com/v2/mcp",
+        authMode: "oauth",
+        kind: "remote",
+        enabled: true,
+        configured: true,
+        state: "ready",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "conn-spaces",
+        displayName: "Atlassian Rovo",
+        serverUrl: "https://mcp.atlassian.com/v2/mcp",
+        authMode: "oauth",
+        kind: "remote",
+        enabled: true,
+        configured: true,
+        state: "ready",
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    ];
+
+    // IPC percent-encoding normalization parity with parseMcpIpcUrl (used by registry normalizeMcpServerUrl).
+    expect(mcpAddressKey("unix:///tmp/my%61pp.sock#/mcp")).toBe(parseMcpIpcUrl("unix:///tmp/my%61pp.sock#/mcp").url);
+    expect(mcpAddressKey("unix:///tmp/my%61pp.sock#/mcp")).toBe(mcpAddressKey("unix:///tmp/myapp.sock#/mcp"));
+
+    // Collapsed internal whitespace and 80-char registry cap parity.
+    const spaced = suggestDistinctConnectionName("Atlassian   Rovo", connections);
+    expect(spaced).toBe("Atlassian Rovo 2");
+
+    const bounded = suggestDistinctConnectionName(existingLong, connections);
+    expect(bounded.length).toBeLessThanOrEqual(80);
+    expect(bounded.toLowerCase()).not.toBe(existingLong.toLowerCase());
+
+    const longNameArb = fc.stringMatching(/^[A-Za-z][A-Za-z0-9 ]{0,95}$/).filter((value) => value.trim().length > 0);
+    fc.assert(
+      fc.property(fc.array(longNameArb, { maxLength: 6 }), longNameArb, (existing, base) => {
+        const list: McpConnectionStatus[] = existing.map((displayName, index) => ({
+          id: `c-${index}`,
+          displayName,
+          serverUrl: "https://mcp.atlassian.com/v2/mcp",
+          authMode: "oauth",
+          kind: "remote",
+          enabled: true,
+          configured: true,
+          state: "ready",
+          createdAt: index + 1,
+          updatedAt: index + 1,
+        }));
+        const suggested = suggestDistinctConnectionName(base, list);
+        expect(suggested.length).toBeGreaterThan(0);
+        expect(suggested.length).toBeLessThanOrEqual(80);
+        expect(suggested).toBe(suggested.trim().replace(/\s+/g, " "));
+        const normalizedTaken = new Set(existing.map((entry) => normalizeConnectionNameKey(entry)));
+        expect(normalizedTaken.has(normalizeConnectionNameKey(suggested))).toBe(false);
+      }),
+      { numRuns: Number(process.env.MBT_RUNS ?? 25) },
+    );
+  });
+
+  it("indexRemoteConnectionsByAddress matches connectionsAtAddress exactly and indexes once for O(B + C) lookups", () => {
+    const urls = [
+      "https://a.example.com/mcp",
+      "https://A.example.com/mcp",
+      "https://b.example.com/mcp",
+      "unix:///tmp/my%61pp.sock#/mcp",
+      "unix:///tmp/myapp.sock#/mcp",
+    ];
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            kind: fc.constantFrom<"remote" | "stdio">("remote", "stdio"),
+            url: fc.constantFrom(...urls),
+            name: fc.constantFrom("Work", "Client", "Personal"),
+          }),
+          { maxLength: 16 },
+        ),
+        (entries) => {
+          const connections: McpConnectionStatus[] = entries.map((entry, index) => ({
+            id: `conn-${index}`,
+            displayName: `${entry.name} ${index}`,
+            serverUrl: entry.kind === "remote" ? entry.url : `stdio:conn-${index}`,
+            authMode: "oauth",
+            kind: entry.kind,
+            enabled: true,
+            configured: true,
+            state: "ready",
+            createdAt: index + 1,
+            updatedAt: index + 1,
+          }));
+          const indexed = indexRemoteConnectionsByAddress(connections);
+          for (const url of urls) {
+            expect(indexed.get(mcpAddressKey(url)) ?? []).toEqual(connectionsAtAddress(connections, url));
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 20) },
+    );
+  });
+
+  it("interleaves concurrent probes, waiters, completions, and cancels via fc.scheduler without hung or cross-generation deliveries (DST)", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(fc.constantFrom("beginA", "beginB", "wait", "cancel"), { minLength: 2, maxLength: 10 }),
+        async (scheduler, actions) => {
+          const queue = createProbeWaiterQueue();
+          const tracked: Array<{
+            expectedSeq: number;
+            settled: boolean;
+            result: ProbeMcpConnectionResponse | undefined;
+          }> = [];
+
+          for (const [index, action] of actions.entries()) {
+            if (action === "beginA" || action === "beginB") {
+              const key = action === "beginA" ? "https://a.example/mcp" : "https://b.example/mcp";
+              void scheduler.schedule(Promise.resolve(), `begin-${index}`).then(() => {
+                const seq = queue.begin(key);
+                void scheduler.schedule(Promise.resolve(), `complete-${seq}`).then(() => {
+                  queue.complete(seq, probeResultFor(`seq-${seq}`));
+                });
+              });
+            } else if (action === "wait") {
+              void scheduler.schedule(Promise.resolve(), `wait-${index}`).then(() => {
+                if (queue.inFlightKey === undefined) return;
+                const entry: (typeof tracked)[number] = {
+                  expectedSeq: queue.seq,
+                  settled: false,
+                  result: undefined,
+                };
+                tracked.push(entry);
+                void queue.wait().then((result) => {
+                  entry.settled = true;
+                  entry.result = result;
+                });
+              });
+            } else {
+              void scheduler.schedule(Promise.resolve(), `cancel-${index}`).then(() => {
+                queue.cancelAll();
+              });
+            }
+          }
+
+          await scheduler.waitAll();
+          queue.cancelAll();
+          await Promise.resolve();
+
+          for (const entry of tracked) {
+            expect(entry.settled).toBe(true);
+            if (entry.result !== undefined && entry.result.ok) {
+              expect(entry.result.serverName).toBe(`seq-${entry.expectedSeq}`);
+            }
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 20) },
     );
   });
 });

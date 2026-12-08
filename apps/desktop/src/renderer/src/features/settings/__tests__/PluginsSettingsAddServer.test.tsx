@@ -213,6 +213,12 @@ describe("Add server card", () => {
 
   it("shows a failed add once, in the card, without Electron's IPC prefix", async () => {
     const api = createApi([], {
+      probeMcpConnection: vi.fn(async ({ serverUrl }: { serverUrl: string }) => ({
+        ok: true as const,
+        serverUrl,
+        authMode: "oauth" as const,
+        serverName: "Linear",
+      })),
       createMcpConnection: vi.fn(async () => {
         throw new Error("Error invoking remote method 'mcp-connection:create': Error: The profile database is busy.");
       }),
@@ -437,6 +443,174 @@ describe("Add server card", () => {
       serverUrl: ATLASSIAN,
     }));
     expect(screen.queryByText(/already uses this name/)).not.toBeInTheDocument();
+  });
+
+  it("re-parses edited batch source instead of submitting stale drafts, and keeps blocked placeholder rows disabled", async () => {
+    const api = createApi([]);
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    const initialBatch = JSON.stringify({
+      mcpServers: {
+        Alpha: { url: "https://alpha.example.com/mcp" },
+        Beta: { url: "https://beta.example.com/mcp", headers: { Authorization: "Bearer YOUR_API_KEY" } },
+      },
+    });
+    pasteInto(frontDoor(), initialBatch);
+    const card = addCard();
+    const checkboxes = await within(card).findAllByRole("checkbox");
+    expect(checkboxes).toHaveLength(2);
+    expect(checkboxes[0]).toBeChecked();
+    expect(checkboxes[1]).not.toBeChecked();
+    // Blocked placeholder row cannot be toggled on until replaced in the pasted config.
+    expect(checkboxes[1]).toBeDisabled();
+
+    // Replace the placeholder right in the Server textarea and blur: batch must re-parse.
+    const editedBatch = initialBatch.replace("YOUR_API_KEY", "sk-real-token-999");
+    const sourceField = within(card).getByLabelText("Server");
+    fireEvent.change(sourceField, { target: { value: editedBatch } });
+    fireEvent.blur(sourceField);
+
+    const updatedCheckboxes = within(card).getAllByRole("checkbox");
+    expect(updatedCheckboxes[1]).not.toBeDisabled();
+    expect(updatedCheckboxes[1]).toBeChecked();
+
+    fireEvent.click(within(card).getByRole("button", { name: "Add 2 servers" }));
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledTimes(2));
+    expect(api.createMcpConnection).toHaveBeenLastCalledWith(expect.objectContaining({
+      displayName: "Beta",
+      headers: [{ name: "Authorization", secret: true, value: "Bearer sk-real-token-999" }],
+    }));
+  });
+
+  it("stops an in-flight batch submit when a new prefill opens and never clobbers the new card", async () => {
+    let resolveFirst!: (value: { connectionId: string; connection: McpConnectionStatus }) => void;
+    const createMcpConnection = vi.fn(
+      (req: { displayName: string; serverUrl?: string }) => {
+        if (req.displayName === "Alpha") {
+          return new Promise<{ connectionId: string; connection: McpConnectionStatus }>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        const created = remote({ id: req.displayName.toLowerCase(), displayName: req.displayName, serverUrl: req.serverUrl });
+        return Promise.resolve({ connectionId: created.id, connection: created });
+      },
+    );
+    const api = createApi([remote({ id: "atlassian-work", displayName: "Atlassian Work" })], { createMcpConnection });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    const row = (await screen.findByText("Atlassian Work")).closest<HTMLElement>(".settings-mcp-row")!;
+
+    pasteInto(
+      frontDoor(),
+      JSON.stringify({
+        mcpServers: {
+          Alpha: { url: "https://alpha.example.com/mcp" },
+          Beta: { url: "https://beta.example.com/mcp" },
+        },
+      }),
+    );
+    const card = addCard();
+    fireEvent.click(within(card).getByRole("button", { name: "Add 2 servers" }));
+    await waitFor(() => expect(createMcpConnection).toHaveBeenCalledTimes(1));
+
+    // User opens "Add another account" on an existing row while the first batch create is still pending.
+    fireEvent.click(within(row).getByRole("button", { name: /Atlassian Work/, expanded: false }));
+    fireEvent.click(await within(row).findByRole("button", { name: "Add another account" }));
+    await waitFor(() => expect(within(addCard()).getByLabelText("Name")).toHaveValue("Atlassian Work 2"));
+
+    // Resolve the first batch call: Beta must NOT be created and the new prefilled card must stay open.
+    resolveFirst({
+      connectionId: "alpha",
+      connection: remote({ id: "alpha", displayName: "Alpha", serverUrl: "https://alpha.example.com/mcp" }),
+    });
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalledTimes(2));
+    expect(createMcpConnection).toHaveBeenCalledTimes(1);
+    expect(within(addCard()).getByLabelText("Name")).toHaveValue("Atlassian Work 2");
+  });
+
+  it("uses the probe's serverName and redirected URL when submitting after paste before probe completes", async () => {
+    let resolveProbe!: (value: ProbeMcpConnectionResponse) => void;
+    const probeMcpConnection = vi.fn(
+      () => new Promise<ProbeMcpConnectionResponse>((resolve) => {
+        resolveProbe = resolve;
+      }),
+    );
+    const api = createApi([remote({ id: "rovo", displayName: "Atlassian Rovo", serverUrl: ATLASSIAN })], {
+      probeMcpConnection,
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await screen.findByText("Atlassian Rovo");
+
+    // Pasting fills Name with the pre-redirect hostname ("Short") with nameTouched=false and probes immediately.
+    pasteInto(frontDoor(), "https://short.example.com/mcp");
+    const card = addCard();
+    expect(within(card).getByLabelText("Name")).toHaveValue("Short");
+    await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(card).getByRole("button", { name: "Add & sign in" }));
+
+    resolveProbe({
+      ok: true,
+      serverUrl: ATLASSIAN,
+      authMode: "oauth",
+      serverName: "Atlassian Rovo",
+    });
+
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "Atlassian Rovo 2",
+      serverUrl: ATLASSIAN,
+    }));
+  });
+
+  it("ignores a late probe from an earlier URL after editing to a different URL", async () => {
+    const pendingProbes: Array<{ serverUrl: string; resolve: (value: ProbeMcpConnectionResponse) => void }> = [];
+    const probeMcpConnection = vi.fn(
+      ({ serverUrl }: { serverUrl: string }) => new Promise<ProbeMcpConnectionResponse>((resolve) => {
+        pendingProbes.push({ serverUrl, resolve });
+      }),
+    );
+    const api = createApi([], { probeMcpConnection });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    pasteInto(frontDoor(), "https://first.example.com/mcp");
+    const card = addCard();
+    await waitFor(() => expect(pendingProbes).toHaveLength(1));
+
+    // Paste a second URL while the first probe is still in flight.
+    pasteInto(within(card).getByLabelText("Server"), "https://second.example.com/mcp");
+    await waitFor(() => expect(pendingProbes).toHaveLength(2));
+
+    // Late failure from first URL must be ignored completely.
+    pendingProbes[0]!.resolve({ ok: false, problem: "not_mcp", message: "Old server failed" });
+    await Promise.resolve();
+    expect(within(card).queryByText("Old server failed")).not.toBeInTheDocument();
+
+    pendingProbes[1]!.resolve({
+      ok: true,
+      serverUrl: "https://second.example.com/mcp",
+      authMode: "oauth",
+      serverName: "Second Server",
+    });
+    expect(await within(card).findByText(/Second Server · signs in with your browser/)).toBeInTheDocument();
+  });
+
+  it("clears remote name-clash errors and cancels in-flight probes when switching to Local command", async () => {
+    const api = createApi([remote({ id: "rovo", displayName: "Atlassian Rovo", serverUrl: ATLASSIAN })]);
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await screen.findByText("Atlassian Rovo");
+
+    pasteInto(frontDoor(), ATLASSIAN);
+    const card = addCard();
+    await waitFor(() => expect(within(card).getByText(/signs in with your browser/)).toBeInTheDocument());
+
+    // Type a whitespace-variant duplicate name and submit to trigger the inline clash alert.
+    fireEvent.change(within(card).getByLabelText("Name"), { target: { value: "Atlassian   Rovo" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Add & sign in" }));
+    expect(await within(card).findByText(/already uses this name for this address/)).toBeInTheDocument();
+
+    // Switch to Local command: the remote clash alert must disappear.
+    fireEvent.click(within(card).getByRole("radio", { name: /Local command/i }));
+    expect(within(card).queryByText(/already uses this name for this address/)).not.toBeInTheDocument();
   });
 });
 

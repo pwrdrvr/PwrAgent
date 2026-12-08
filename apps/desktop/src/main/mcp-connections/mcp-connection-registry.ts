@@ -554,18 +554,7 @@ export class McpConnectionRegistry {
     const serverUrl = normalizeMcpServerUrl(input.serverUrl);
     const table = this.readConnectionsTable();
     const current = this.readStoredConnections(table);
-    // A built-in owns its address: it has its own setup and one row.
-    const builtIn = [
-      this.pwrSnapConnection(table),
-      this.pwrGitConnection(table),
-      this.sandboxerConnection(table),
-      this.boatConnection(table),
-    ].find((connection) => connection.serverUrl === serverUrl);
-    if (builtIn) {
-      throw new Error(
-        `${builtIn.displayName} is already registered for that address.`,
-      );
-    }
+    this.assertNotBuiltInAddress(table, serverUrl);
     // One address may hold several connections -- a second account, or other
     // credentials -- because sign-ins are stored per connection id. The name
     // is what tells them apart in every thread's picker, so the same address
@@ -627,7 +616,8 @@ export class McpConnectionRegistry {
     if (isBuiltInMcpConnectionId(input.connectionId)) {
       throw new Error("Built-in MCP connections cannot be edited.");
     }
-    const current = this.readStoredConnections();
+    const table = this.readConnectionsTable();
+    const current = this.readStoredConnections(table);
     const target = current.find(
       (connection) => connection.id === input.connectionId,
     );
@@ -731,6 +721,9 @@ export class McpConnectionRegistry {
         oauthClientChanged: false,
         authModeChanged: false,
       };
+    }
+    if (serverUrlChanged) {
+      this.assertNotBuiltInAddress(table, serverUrl);
     }
     if (displayName !== target.displayName || serverUrlChanged) {
       assertDistinctNameForAddress(
@@ -925,6 +918,24 @@ export class McpConnectionRegistry {
     fs.renameSync(temporaryPath, this.configPath);
   }
 
+  private assertNotBuiltInAddress(
+    table: Record<string, unknown> | undefined,
+    serverUrl: string,
+  ): void {
+    // A built-in owns its address: it has its own setup and one row.
+    const builtIn = [
+      this.pwrSnapConnection(table),
+      this.pwrGitConnection(table),
+      this.sandboxerConnection(table),
+      this.boatConnection(table),
+    ].find((connection) => connection.serverUrl === serverUrl);
+    if (builtIn) {
+      throw new Error(
+        `${builtIn.displayName} is already registered for that address.`,
+      );
+    }
+  }
+
   private uniqueId(
     displayName: string,
     connections: readonly McpConnectionRecord[],
@@ -1033,16 +1044,20 @@ function assertDistinctNameForAddress(
   displayName: string,
   serverUrl: string,
 ): void {
-  const key = displayName.toLowerCase();
+  const key = normalizeDisplayNameKey(displayName);
   const clash = others.find((connection) =>
     connection.serverUrl === serverUrl
-    && connection.displayName.toLowerCase() === key,
+    && normalizeDisplayNameKey(connection.displayName) === key,
   );
   if (clash) {
     throw new Error(
       `${clash.displayName} already uses this name for that address. Give the new connection a different name.`,
     );
   }
+}
+
+function normalizeDisplayNameKey(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 function normalizeDisplayName(value: string): string {

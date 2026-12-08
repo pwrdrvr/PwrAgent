@@ -365,6 +365,47 @@ updated_at = 456
     ).toThrow("Sandboxer is already registered for that address.");
   });
 
+  it("refuses updating a remote connection onto a built-in server's address", () => {
+    const registry = new McpConnectionRegistry({ configPath: configPath() });
+    registry.setSandboxerTransport("hosted");
+    const created = registry.create({
+      displayName: "Custom",
+      serverUrl: "https://custom.example/mcp",
+    });
+    expect(() =>
+      registry.update({
+        connectionId: created.id,
+        serverUrl: "https://sandboxer.com/mcp",
+      }),
+    ).toThrow("Sandboxer is already registered for that address.");
+    expect(registry.get(created.id)?.serverUrl).toBe("https://custom.example/mcp");
+  });
+
+  it("refuses duplicate names that differ only in repeated internal whitespace on hand-edited rows", () => {
+    const target = configPath();
+    fs.writeFileSync(
+      target,
+      [
+        "[[mcp_connections.connections]]",
+        'id = "atlassian-work"',
+        'display_name = "Atlassian   Rovo"',
+        'server_url = "https://mcp.atlassian.com/v2/mcp"',
+        'auth_mode = "oauth"',
+        "enabled = true",
+        "created_at = 1",
+        "updated_at = 1",
+      ].join("\n"),
+      "utf8",
+    );
+    const registry = new McpConnectionRegistry({ configPath: target });
+    expect(() =>
+      registry.create({
+        displayName: "Atlassian Rovo",
+        serverUrl: "https://mcp.atlassian.com/v2/mcp",
+      }),
+    ).toThrow("already uses this name for that address");
+  });
+
   it("re-points a connection in place instead of forcing remove-and-retype", () => {
     // `create` persists before authorization is attempted, so a single
     // mistyped character used to leave a dead row whose only exit was Remove

@@ -6,7 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/mcp-connections";
 import { formatMcpCommandLine } from "@pwragent/shared/contracts/mcp-connections";
 import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
-import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
+import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
   parseMcpPaste,
   suggestMcpConnectionNameFromUrl,
@@ -81,6 +81,7 @@ type ProbeState = {
 };
 
 type BatchState = {
+  sourceText: string;
   drafts: ParsedMcpConnectionDraft[];
   selected: ReadonlySet<number>;
   added: ReadonlySet<number>;
@@ -90,6 +91,13 @@ type BatchState = {
 type Pending = "submit" | "test" | "create";
 
 const PROBE_IDLE_MS = 600;
+const MAX_CONNECTION_NAME_LENGTH = 80;
+const EMPTY_CONNECTIONS: readonly McpConnectionStatus[] = [];
+
+/** Match the registry's name comparison: collapsed internal whitespace, case-insensitive. */
+export function normalizeConnectionNameKey(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
 
 /** Electron wraps main-process errors; the operator should read only the cause. */
 export function cleanMcpErrorMessage(error: unknown): string {
@@ -103,7 +111,14 @@ export function cleanMcpErrorMessage(error: unknown): string {
 /** Compare addresses the way the registry stores them, without its validation. */
 export function mcpAddressKey(value: string): string {
   const trimmed = value.trim();
-  if (!trimmed || isMcpIpcUrl(trimmed)) return trimmed;
+  if (!trimmed) return "";
+  if (isMcpIpcUrl(trimmed)) {
+    try {
+      return parseMcpIpcUrl(trimmed).url;
+    } catch {
+      return trimmed;
+    }
+  }
   try {
     return new URL(trimmed).href;
   } catch {
@@ -126,6 +141,22 @@ function looksLikeUrlText(value: string): boolean {
   return /^(https?|unix|pipe):\/\//i.test(value.trim());
 }
 
+/** Index remote connections once by normalized address so batch views avoid O(B * C) URL parsing. */
+export function indexRemoteConnectionsByAddress(
+  connections: readonly McpConnectionStatus[],
+): Map<string, McpConnectionStatus[]> {
+  const byAddress = new Map<string, McpConnectionStatus[]>();
+  for (const connection of connections) {
+    if (connection.kind !== "remote") continue;
+    const key = mcpAddressKey(connection.serverUrl);
+    if (!key) continue;
+    const group = byAddress.get(key);
+    if (group) group.push(connection);
+    else byAddress.set(key, [connection]);
+  }
+  return byAddress;
+}
+
 /** Remote connections at the same address, ignoring the one being edited. */
 export function connectionsAtAddress(
   connections: readonly McpConnectionStatus[],
@@ -141,11 +172,14 @@ export function connectionsAtAddress(
  * `base`, or `base 2`, `base 3`… when one of them already uses it.
  */
 export function suggestDistinctConnectionName(base: string, sameAddress: readonly McpConnectionStatus[]): string {
-  const taken = new Set(sameAddress.map((connection) => connection.displayName.trim().toLowerCase()));
-  const clean = base.trim();
+  const taken = new Set(sameAddress.map((connection) => normalizeConnectionNameKey(connection.displayName)));
+  const clean = base.trim().replace(/\s+/g, " ").slice(0, MAX_CONNECTION_NAME_LENGTH).trim();
+  if (!clean) return "";
   if (!taken.has(clean.toLowerCase())) return clean;
   for (let n = 2; ; n += 1) {
-    const candidate = `${clean} ${n}`;
+    const suffix = ` ${n}`;
+    const head = clean.slice(0, MAX_CONNECTION_NAME_LENGTH - suffix.length).trimEnd();
+    const candidate = `${head}${suffix}`;
     if (!taken.has(candidate.toLowerCase())) return candidate;
   }
 }
@@ -392,15 +426,28 @@ export function McpAddServerCard(props: {
   const urlKey = kind === "remote" && isProbeableMcpUrl(source)
     ? `${mcpAddressKey(source)}\u0000${isMcpIpcUrl(source) ? "" : headersFingerprint(remoteDraft)}\u0000${remoteDraft.oauthClient.issuer.trim()}`
     : undefined;
-  const probeResult = probe && probe.key === urlKey ? probe.result : undefined;
-  const probing = Boolean(urlKey && (!probe || probe.key !== urlKey || !probe.result));
+  const hasProbeForCurrentKey = Boolean(urlKey && probe && probe.key === urlKey);
+  const probeResult = hasProbeForCurrentKey ? probe?.result : undefined;
+  const probing = Boolean(urlKey && (!hasProbeForCurrentKey || !probeResult));
   const ipc = kind === "remote" && isMcpIpcUrl(source);
+
+  const remoteConnectionsByAddress = useMemo(
+    () => indexRemoteConnectionsByAddress(props.connections),
+    [props.connections],
+  );
+  const connectionsFor = useCallback(
+    (serverUrl: string): readonly McpConnectionStatus[] => {
+      const key = mcpAddressKey(serverUrl);
+      return key ? (remoteConnectionsByAddress.get(key) ?? EMPTY_CONNECTIONS) : EMPTY_CONNECTIONS;
+    },
+    [remoteConnectionsByAddress],
+  );
 
   const sameAddress = useMemo(
     () => kind === "remote" && isProbeableMcpUrl(source)
-      ? connectionsAtAddress(props.connections, probeResult?.ok ? probeResult.serverUrl : source)
-      : [],
-    [kind, probeResult, props.connections, source],
+      ? connectionsFor(probeResult?.ok ? probeResult.serverUrl : source)
+      : EMPTY_CONNECTIONS,
+    [connectionsFor, kind, probeResult, source],
   );
 
   const clearProbeTimer = useCallback(() => {
@@ -433,6 +480,8 @@ export function McpAddServerCard(props: {
     setBatch(undefined);
     setParseError(undefined);
     setError(undefined);
+    setFocusRequest(undefined);
+    pendingFocusRef.current = undefined;
   }, [clearProbeTimer, probeQueue]);
 
   useEffect(() => () => {
@@ -464,8 +513,17 @@ export function McpAddServerCard(props: {
   }, [clearProbeTimer, probeQueue, props.desktopApi]);
 
   useEffect(() => {
-    if (!open || !urlKey) return;
-    if (probe && probe.key === urlKey) return;
+    if (!open || !urlKey) {
+      clearProbeTimer();
+      if (probeQueue.inFlightKey !== undefined) {
+        probeQueue.cancelAll();
+      }
+      return;
+    }
+    if (probeQueue.inFlightKey !== undefined && probeQueue.inFlightKey !== urlKey) {
+      probeQueue.cancelAll();
+    }
+    if (hasProbeForCurrentKey) return;
     const delay = probeNowRef.current ? 0 : PROBE_IDLE_MS;
     probeNowRef.current = false;
     const url = source;
@@ -479,7 +537,7 @@ export function McpAddServerCard(props: {
     return clearProbeTimer;
     // The key already folds in source and the headers that matter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, urlKey, probe, runProbe, probeKick, clearProbeTimer, probeQueue]);
+  }, [open, urlKey, hasProbeForCurrentKey, runProbe, probeKick, clearProbeTimer, probeQueue]);
 
   /** The probe for the current address: the one in flight, a finished one, or a new one. */
   const awaitProbe = (fresh: boolean): Promise<ProbeMcpConnectionResponse | undefined> => {
@@ -516,6 +574,10 @@ export function McpAddServerCard(props: {
 
   useEffect(() => {
     if (!open || !focusRequest) return;
+    if (focusRequest.field === "source" && kind === "local") {
+      setFocusRequest(undefined);
+      return;
+    }
     const node = focusRequest.field === "source" ? sourceRef.current : nameRef.current;
     if (!node) return;
     setFocusRequest(undefined);
@@ -523,7 +585,7 @@ export function McpAddServerCard(props: {
     node.focus();
     if (focusRequest.select) node.select();
     else node.setSelectionRange(node.value.length, node.value.length);
-  }, [focusRequest, open]);
+  }, [focusRequest, kind, open]);
 
   useEffect(() => {
     const get = pendingFocusRef.current;
@@ -615,12 +677,12 @@ export function McpAddServerCard(props: {
       const selected = new Set<number>();
       parsed.drafts.forEach((draft, index) => {
         if (draftBlocked(draft)) return;
-        const clash = draft.kind === "remote" && connectionsAtAddress(props.connections, draft.serverUrl)
-          .some((connection) => connection.displayName.toLowerCase() === draft.suggestedName.trim().toLowerCase());
+        const clash = draft.kind === "remote" && connectionsFor(draft.serverUrl)
+          .some((connection) => normalizeConnectionNameKey(connection.displayName) === normalizeConnectionNameKey(draft.suggestedName));
         if (!clash) selected.add(index);
       });
       setKind("batch");
-      setBatch({ drafts: parsed.drafts, selected, added: new Set(), failed: {} });
+      setBatch({ sourceText: text, drafts: parsed.drafts, selected, added: new Set(), failed: {} });
       return true;
     }
     const draft = parsed.drafts[0]!;
@@ -693,8 +755,9 @@ export function McpAddServerCard(props: {
   const resolvedName = (fallback: string | undefined) => (name.trim() || fallback?.trim() || "");
 
   const checkNameClash = (displayName: string, serverUrl: string): boolean => {
-    const clash = connectionsAtAddress(props.connections, serverUrl)
-      .find((connection) => connection.displayName.trim().toLowerCase() === displayName.trim().toLowerCase());
+    const key = normalizeConnectionNameKey(displayName);
+    const clash = connectionsFor(serverUrl)
+      .find((connection) => normalizeConnectionNameKey(connection.displayName) === key);
     if (!clash) return false;
     setNameError(clash.displayName);
     focusLater(() => nameRef.current);
@@ -759,7 +822,9 @@ export function McpAddServerCard(props: {
     }
     if (result.requiresHeaders) {
       setHeadersExpanded(true);
-      const firstEmpty = remoteDraft.headers.find((entry) => !entry.value.trim() || entry.value.trim() === "Bearer");
+      const firstEmpty = remoteDraft.headers.find(
+        (entry) => !entry.value.trim() || /^bearer$/i.test(entry.value.trim()),
+      );
       if (firstEmpty) setFocusHeaderKey(firstEmpty.key);
       return;
     }
@@ -770,9 +835,8 @@ export function McpAddServerCard(props: {
       return;
     }
     if (issuerPinHost(result, remoteDraft)) return;
-    const displayName = resolvedName(
-      deriveRemoteConnectionName(props.connections, result.serverUrl, result.serverName),
-    );
+    const derivedName = deriveRemoteConnectionName(props.connections, result.serverUrl, result.serverName);
+    const displayName = !nameTouched && derivedName ? derivedName : resolvedName(derivedName);
     if (!displayName) {
       setNameError("");
       focusLater(() => nameRef.current);
@@ -877,12 +941,14 @@ export function McpAddServerCard(props: {
       setError("Select at least one server to add.");
       return;
     }
+    const submitSeq = ++submitSeqRef.current;
     setPending("create");
     setError(undefined);
     const added = new Set(batch.added);
     const failed: Record<number, string> = {};
     const created: McpConnectionStatus[] = [];
     for (const { draft, index } of chosen) {
+      if (submitSeq !== submitSeqRef.current) break;
       try {
         const response = draft.kind === "remote"
           ? await api({
@@ -909,6 +975,10 @@ export function McpAddServerCard(props: {
         failed[index] = cleanMcpErrorMessage(caught);
       }
     }
+    if (submitSeq !== submitSeqRef.current) {
+      if (created.length > 0) await props.onBatchAdded(created);
+      return;
+    }
     setPending(undefined);
     const remaining = batch.drafts.some((_, index) => batch.selected.has(index) && !added.has(index));
     if (created.length > 0 && !remaining && Object.keys(failed).length === 0) {
@@ -930,6 +1000,12 @@ export function McpAddServerCard(props: {
     setError(undefined);
     setNameError(undefined);
     if (kind === "batch") {
+      if (batch && batch.sourceText !== source) {
+        if (!applySourceText(source, "submit")) {
+          focusLater(() => sourceRef.current);
+        }
+        return;
+      }
       void submitBatch();
       return;
     }
@@ -955,8 +1031,8 @@ export function McpAddServerCard(props: {
   function describeStatus(): StatusLine | undefined {
     if (kind === "batch" && batch) {
       const already = batch.drafts.filter((draft) => draft.kind === "remote"
-        && connectionsAtAddress(props.connections, draft.serverUrl)
-          .some((connection) => connection.displayName.toLowerCase() === draft.suggestedName.trim().toLowerCase())).length;
+        && connectionsFor(draft.serverUrl)
+          .some((connection) => normalizeConnectionNameKey(connection.displayName) === normalizeConnectionNameKey(draft.suggestedName))).length;
       return {
         tone: "info",
         tag: "Config",
@@ -1139,7 +1215,11 @@ export function McpAddServerCard(props: {
               value={kind === "local" ? "local" : "remote"}
               onChange={(next) => {
                 setError(undefined);
+                setParseError(undefined);
+                setNameError(undefined);
                 if (next === "local" && kind !== "local") {
+                  clearProbeTimer();
+                  probeQueue.cancelAll();
                   if (source.trim() && !looksLikeUrlText(source)) convertToLocal(source);
                   else setKind("local");
                 } else if (next === "remote") {
@@ -1160,6 +1240,7 @@ export function McpAddServerCard(props: {
               draft={localDraft}
               resolvedCommand={localTest?.ok ? localTest.command : undefined}
               onChange={(next) => {
+                setError(undefined);
                 setLocalDraft(next);
                 // A test describes one launch, as a probe does one URL.
                 setLocalTest(undefined);
@@ -1184,8 +1265,13 @@ export function McpAddServerCard(props: {
                 spellCheck={false}
                 value={source}
                 onBlur={() => {
-                  if (kind === "remote" && source.trim() && !looksLikeUrlText(source)) applySourceText(source, "blur");
-                  else if (urlKey && (!probe || probe.key !== urlKey)) {
+                  if (
+                    (kind === "remote" || (kind === "batch" && batch?.sourceText !== source))
+                    && source.trim()
+                    && !looksLikeUrlText(source)
+                  ) {
+                    applySourceText(source, "blur");
+                  } else if (kind === "remote" && urlKey && !hasProbeForCurrentKey) {
                     probeNowRef.current = true;
                     setProbeKick((value) => value + 1);
                   }
@@ -1249,6 +1335,7 @@ export function McpAddServerCard(props: {
                   {nameClash ? (
                     <button
                       className="settings-mcp-add__status-action"
+                      disabled={disabled}
                       type="button"
                       onClick={() => {
                         setName(suggestDistinctConnectionName(name, sameAddress));
@@ -1280,7 +1367,10 @@ export function McpAddServerCard(props: {
                   { dirty: ipcToken.trim().length > 0 },
                   "add the connection",
                 )}
-                onChange={setIpcToken}
+                onChange={(next) => {
+                  setError(undefined);
+                  setIpcToken(next);
+                }}
               />
             </div>
           </div>
@@ -1300,7 +1390,10 @@ export function McpAddServerCard(props: {
               oauthRequired={Boolean(probeResult?.ok && probeResult.requiresCustomOAuthClient)}
               oauthRevealed={oauthRevealed}
               onFocusHeaderHandled={() => setFocusHeaderKey(undefined)}
-              onChange={setRemoteDraft}
+              onChange={(next) => {
+                setError(undefined);
+                setRemoteDraft(next);
+              }}
               onToggleOAuthExpanded={() => {
                 setOAuthExpanded((value) => !value);
                 setOAuthRevealed(false);
@@ -1424,17 +1517,19 @@ export function McpAddServerCard(props: {
       <div aria-label="Servers in the paste" className="settings-mcp-add__batch" role="group">
         {state.drafts.map((draft, index) => {
           const added = state.added.has(index);
+          const blocked = draftBlocked(draft);
           const sameName = draft.kind === "remote"
-            ? connectionsAtAddress(props.connections, draft.serverUrl)
-            : [];
-          const clash = sameName.find((connection) => connection.displayName.toLowerCase() === draft.suggestedName.trim().toLowerCase());
+            ? connectionsFor(draft.serverUrl)
+            : EMPTY_CONNECTIONS;
+          const draftNameKey = normalizeConnectionNameKey(draft.suggestedName);
+          const clash = sameName.find((connection) => normalizeConnectionNameKey(connection.displayName) === draftNameKey);
           const other = !clash ? sameName[0] : undefined;
           return (
             <label key={`${draft.suggestedName}-${index}`} className="settings-mcp-add__batch-row">
               <input
                 checked={state.selected.has(index) || added}
                 className="settings-mcp-paste__checkbox"
-                disabled={disabled || added || Boolean(clash)}
+                disabled={disabled || added || blocked || Boolean(clash)}
                 type="checkbox"
                 onChange={() => {
                   const selected = new Set(state.selected);
