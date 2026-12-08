@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import * as gitExecutable from "../app-server/git-executable";
 import {
@@ -151,6 +151,17 @@ async function createMultiRepoFleet(repoCount: number, worktreesPerRepo: number)
 }
 
 describe("sidebar stack-checkout Git launch storm regressions and scaling model", () => {
+  let largeFleet: Awaited<ReturnType<typeof createMultiRepoFleet>>;
+
+  // Register the linked worktrees before measuring the sidebar observations.
+  // Every observation below still runs against real Git with a fresh reader.
+  beforeAll(async () => {
+    largeFleet = await createMultiRepoFleet(3, 10);
+  });
+  afterAll(async () => {
+    await largeFleet?.cleanup();
+  });
+
   afterEach(() => {
     vi.unstubAllEnvs();
   });
@@ -163,10 +174,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     const restoreEnv = isolateProcessGitEnvironment();
     onTestFinished(() => restoreEnv());
 
-    const seeding = createMultiRepoFleet(3, 10);
-    onTestFinished(async () => (await seeding.catch(() => undefined))?.cleanup());
-    const fleet = await seeding;
-    signal.throwIfAborted();
+    const fleet = largeFleet;
 
     vi.stubEnv("HOME", fleet.home);
     vi.stubEnv("USERPROFILE", fleet.home);
