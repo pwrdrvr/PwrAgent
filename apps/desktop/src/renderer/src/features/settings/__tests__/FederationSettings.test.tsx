@@ -17,6 +17,7 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import type {
   FederationHealthStatus,
+  FederationTailscaleStatus,
   ReadFederationDiagnosticsResponse,
 } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -1336,29 +1337,39 @@ describe("FederationSettings", () => {
     });
   });
 
-  it("requires public exposure acknowledgement before setting up Tailscale Funnel", async () => {
-    const events: string[] = [];
-    const status = {
+  it("keeps Tailscale Funnel behind a disclosure and requires inline confirmation before making public", async () => {
+    const status: FederationTailscaleStatus = {
       installed: true,
       connected: true,
       version: "1.98.10",
       dnsName: "studio.example.ts.net",
       tailnetName: "Example Tailnet",
+      tailnetIPv4: "100.120.240.52",
+      addressSource: "cli",
+      magicDnsEnabled: true,
+      httpsCertificatesEnabled: true,
+      funnelAllowed: true,
       serveConfigured: false,
       funnelConfigured: false,
       gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+      deviceState: "running",
+      platform: "darwin",
+      serve: { state: "off", funnel: false },
     };
+    let currentStatus: FederationTailscaleStatus = status;
     const configureFederationTailscale = vi.fn(async () => {
-      events.push("publish");
+      currentStatus = {
+        ...status,
+        serveConfigured: true,
+        funnelConfigured: true,
+        serve: { state: "on" as const, proxyPort: 8765, funnel: true },
+      };
       return {
-        status: { ...status, funnelConfigured: true },
+        status: currentStatus,
         gatewayUrl: status.gatewayUrl,
       };
     });
-    const onWriteConfig = vi.fn(async (patch: DesktopSettingsConfigPatch) => {
-      events.push(patch.federation?.publicUrl ? "save-url" : "bind-listener");
-      return true;
-    });
+    const onWriteConfig = vi.fn(async () => true);
     render(
       <FederationSettings
         desktopApi={{
@@ -1372,7 +1383,7 @@ describe("FederationSettings", () => {
               peers: [],
             },
           })),
-          readFederationTailscaleStatus: vi.fn(async () => ({ status })),
+          readFederationTailscaleStatus: vi.fn(async () => ({ status: currentStatus })),
         }}
         onClearSecret={vi.fn(async () => true)}
         onReplaceSecret={vi.fn(async () => true)}
@@ -1383,104 +1394,121 @@ describe("FederationSettings", () => {
       />,
     );
 
-    expect(await screen.findByText("Example Tailnet")).toBeInTheDocument();
-    const funnelButton = screen.getByRole("button", {
-      name: "Set up Tailscale Funnel",
-    });
-    expect(funnelButton).toBeDisabled();
+    expect(await screen.findByText("Connected to Example Tailnet")).toBeInTheDocument();
+    // Funnel starts collapsed behind the Public internet access disclosure.
+    expect(screen.queryByRole("button", { name: "Make public…" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("checkbox", {
-      name: "Acknowledge public Funnel exposure",
-    }));
-    expect(funnelButton).toBeEnabled();
-    fireEvent.click(funnelButton);
+    fireEvent.click(screen.getByRole("button", { name: /Public internet access/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Make public…" }));
+    expect(configureFederationTailscale).not.toHaveBeenCalled();
 
-    await waitFor(() =>
-      expect(onWriteConfig).toHaveBeenNthCalledWith(1, {
-        federation: {
-          mode: "gateway",
-          listenHost: "127.0.0.1",
-          listenPort: 8765,
-        },
-      }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Make public" }));
+
     await waitFor(() =>
       expect(configureFederationTailscale).toHaveBeenCalledWith({
-        mode: "funnel",
+        action: "funnel-on",
         listenPort: 8765,
       }),
     );
-    await waitFor(() =>
-      expect(onWriteConfig).toHaveBeenNthCalledWith(2, {
-        federation: {
-          publicUrl: "wss://studio.example.ts.net/pwragent-federation",
-        },
-      }),
-    );
-    expect(events).toEqual(["bind-listener", "publish", "save-url"]);
+    // Setting up Serve/Funnel never overwrites Public URL.
+    expect(onWriteConfig).not.toHaveBeenCalled();
+    expect(await screen.findByRole("button", { name: "Make private" })).toBeInTheDocument();
   });
 
-  it.each(["", "not-a-port", "0", "65536", "47830.5"])(
-    "rejects invalid Tailscale listen port %j before saving settings",
-    async (listenPort) => {
-      const status = {
-        installed: true,
-        connected: true,
-        serveConfigured: false,
-        funnelConfigured: false,
-        gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
-      };
-      const configureFederationTailscale = vi.fn();
-      const onWriteConfig = vi.fn(async () => true);
-      render(
-        <FederationSettings
-          desktopApi={{
-            configureFederationTailscale,
-            readFederationHealth: vi.fn(async () => ({
-              health: {
-                enabled: true,
-                role: "gateway" as const,
-                status: "listening" as const,
-                listenUrl: "ws://127.0.0.1:8765",
-                peers: [],
-              },
-            })),
-            readFederationTailscaleStatus: vi.fn(async () => ({ status })),
-          }}
-          onClearSecret={vi.fn(async () => true)}
-          onReplaceSecret={vi.fn(async () => true)}
-          saving={false}
-          snapshot={settingsSnapshot()}
-          onSettingsChanged={vi.fn()}
-          onWriteConfig={onWriteConfig}
-        />,
-      );
-
-      fireEvent.change(screen.getByDisplayValue("8765"), {
-        target: { value: listenPort },
-      });
-      const serveButton = await screen.findByRole("button", {
-        name: "Set up Tailscale Serve",
-      });
-      fireEvent.click(serveButton);
-
-      expect(await screen.findByText(
-        "Listen port must be an integer between 1 and 65535.",
-      )).toBeInTheDocument();
-      expect(onWriteConfig).not.toHaveBeenCalled();
-      expect(configureFederationTailscale).not.toHaveBeenCalled();
-    },
-  );
-
-  it("does not publish a Tailscale route when the listener cannot bind", async () => {
-    const status = {
+  it("shows macOS App Store permission notice and keeps Direct over tailnet working from interface fallback", async () => {
+    const openFederationTailscaleLink = vi.fn(async () => ({ opened: true }));
+    const blockedStatus = {
       installed: true,
-      connected: true,
+      connected: false,
+      version: "1.104.7",
       serveConfigured: false,
       funnelConfigured: false,
-      gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+      deviceState: "cli-blocked" as const,
+      platform: "darwin" as const,
+      appVariant: "app-store" as const,
+      cliPath: "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+      tailnetIPv4: "100.120.240.52",
+      addressSource: "interface" as const,
+      serve: { state: "off" as const, funnel: false },
+      diagnostic: {
+        code: "macos-app-data-blocked" as const,
+        command: "status" as const,
+        checkedAt: "2026-12-08T14:00:00.000Z",
+      },
+      unavailableReason: "macOS is blocking PwrAgent from reading Tailscale",
     };
-    const configureFederationTailscale = vi.fn();
+    const snapshot = settingsSnapshot();
+    const wildcardSnapshot: DesktopSettingsSnapshot = {
+      ...snapshot,
+      federation: {
+        ...snapshot.federation,
+        listenHost: { value: "0.0.0.0", source: "config" },
+      },
+    };
+    render(
+      <FederationSettings
+        desktopApi={{
+          openFederationTailscaleLink,
+          readFederationHealth: vi.fn(async () => ({
+            health: {
+              enabled: true,
+              role: "gateway" as const,
+              status: "listening" as const,
+              listenUrl: "ws://0.0.0.0:8765",
+              peers: [],
+            },
+          })),
+          readFederationTailscaleStatus: vi.fn(async () => ({ status: blockedStatus })),
+        }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={wildcardSnapshot}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+
+    expect(
+      await screen.findByText("macOS is blocking PwrAgent from reading Tailscale"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("ws://100.120.240.52:8765")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Privacy & Security" }));
+    expect(openFederationTailscaleLink).toHaveBeenCalledWith({ target: "macos-privacy" });
+  });
+
+  it("shows Linux operator remediation notice when Serve setup is refused", async () => {
+    const runningStatus = {
+      installed: true,
+      connected: true,
+      version: "1.104.7",
+      dnsName: "box.tail.ts.net",
+      tailnetName: "Example Tailnet",
+      tailnetIPv4: "100.64.0.9",
+      magicDnsEnabled: true,
+      httpsCertificatesEnabled: true,
+      serveConfigured: false,
+      funnelConfigured: false,
+      gatewayUrl: "wss://box.tail.ts.net/pwragent-federation",
+      deviceState: "running" as const,
+      platform: "linux" as const,
+      serve: { state: "off" as const, funnel: false },
+    };
+    const configureFederationTailscale = vi.fn(async () => ({
+      status: {
+        ...runningStatus,
+        operatorRequired: true,
+        diagnostic: {
+          code: "linux-operator-required" as const,
+          command: "serve" as const,
+          checkedAt: "2026-12-08T14:00:00.000Z",
+        },
+      },
+      diagnosticCode: "linux-operator-required" as const,
+      error: "Tailscale refused the change.",
+    }));
+
     render(
       <FederationSettings
         desktopApi={{
@@ -1489,12 +1517,12 @@ describe("FederationSettings", () => {
             health: {
               enabled: true,
               role: "gateway" as const,
-              status: "degraded" as const,
-              unavailableReason: "listen EADDRINUSE: address already in use",
+              status: "listening" as const,
+              listenUrl: "ws://127.0.0.1:8765",
               peers: [],
             },
           })),
-          readFederationTailscaleStatus: vi.fn(async () => ({ status })),
+          readFederationTailscaleStatus: vi.fn(async () => ({ status: runningStatus })),
         }}
         onClearSecret={vi.fn(async () => true)}
         onReplaceSecret={vi.fn(async () => true)}
@@ -1505,31 +1533,36 @@ describe("FederationSettings", () => {
       />,
     );
 
-    const serveButton = await screen.findByRole("button", {
-      name: "Set up Tailscale Serve",
-    });
-    await waitFor(() => expect(serveButton).toBeEnabled());
-    fireEvent.click(serveButton);
+    const setupButton = await screen.findByRole("button", { name: "Set up Serve" });
+    fireEvent.click(setupButton);
 
-    expect(await screen.findByText(
-      "PwrAgent did not bind the selected loopback port. Tailscale was not changed.",
-    )).toBeInTheDocument();
-    expect(configureFederationTailscale).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText("Let PwrAgent change Tailscale Serve"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("sudo tailscale set --operator=$USER"),
+    ).toBeInTheDocument();
   });
 
-  it("shows the listener Tailscale wrote and keeps unrelated edits", async () => {
+  it("enables Direct over tailnet in one click and keeps unrelated edits", async () => {
     const status = {
       installed: true,
       connected: true,
+      version: "1.104.7",
+      dnsName: "studio.example.ts.net",
+      tailnetName: "Example Tailnet",
+      tailnetIPv4: "100.120.240.52",
+      addressSource: "cli" as const,
+      magicDnsEnabled: true,
+      httpsCertificatesEnabled: true,
       serveConfigured: false,
       funnelConfigured: false,
       gatewayUrl: "wss://studio.example.ts.net/pwragent-federation",
+      deviceState: "running" as const,
+      platform: "darwin" as const,
+      serve: { state: "off" as const, funnel: false },
     };
     const desktopApi = {
-      configureFederationTailscale: vi.fn(async () => ({
-        status: { ...status, serveConfigured: true },
-        gatewayUrl: status.gatewayUrl,
-      })),
       readFederationHealth: vi.fn(async () => ({
         health: {
           enabled: true,
@@ -1539,7 +1572,10 @@ describe("FederationSettings", () => {
           peers: [],
         },
       })),
-      readFederationTailscaleStatus: vi.fn(async () => ({ status })),
+      readFederationTailscaleStatus: vi.fn(async () => ({
+        status,
+        advertisedEndpointsPreview: ["ws://studio.example.ts.net:8765"],
+      })),
     } as unknown as DesktopApi;
     function Harness() {
       const [snapshot, setSnapshot] = useState(settingsSnapshot());
@@ -1560,26 +1596,84 @@ describe("FederationSettings", () => {
     }
     render(<Harness />);
 
-    fireEvent.change(await screen.findByLabelText("Listen host"), {
-      target: { value: "0.0.0.0" },
-    });
-    fireEvent.change(screen.getByLabelText("Purpose notes"), {
+    fireEvent.change(await screen.findByLabelText("Purpose notes"), {
       target: { value: "Studio rig" },
     });
-    const serveButton = await screen.findByRole("button", {
-      name: "Set up Tailscale Serve",
+    const directButton = await screen.findByRole("button", {
+      name: "Use Direct over tailnet",
     });
-    await waitFor(() => expect(serveButton).toBeEnabled());
-    fireEvent.click(serveButton);
+    fireEvent.click(directButton);
 
-    // Tailscale forces the loopback listener and publishes its own URL, so
-    // those fields show what was written rather than the edit it replaced.
     await waitFor(() =>
-      expect(screen.getByLabelText("Listen host")).toHaveValue("127.0.0.1"),
+      expect(screen.getByLabelText("Listen host")).toHaveValue("0.0.0.0"),
     );
-    expect(screen.getByLabelText("Public URL")).toHaveValue(status.gatewayUrl);
+    expect(
+      screen.getByRole("button", {
+        name: "Copy ws://studio.example.ts.net:8765",
+      }),
+    ).toBeInTheDocument();
     // A field it did not write keeps the operator's unsaved edit.
     expect(screen.getByLabelText("Purpose notes")).toHaveValue("Studio rig");
+  });
+
+  it("shows client Tailscale readiness without gateway setup controls", async () => {
+    const base = settingsSnapshot();
+    const clientSnapshot: DesktopSettingsSnapshot = {
+      ...base,
+      federation: {
+        ...base.federation,
+        mode: { value: "client", source: "config" },
+        gatewayEndpoints: {
+          value: ["ws://studio.tail.ts.net:47830", "ws://192.168.1.42:47830"],
+          source: "config",
+        },
+      },
+    };
+    render(
+      <FederationSettings
+        desktopApi={{
+          readFederationHealth: vi.fn(async () => ({
+            health: {
+              enabled: true,
+              role: "client" as const,
+              status: "connected" as const,
+              gatewayEndpoints: [
+                { url: "ws://studio.tail.ts.net:47830", state: "active" as const },
+                { url: "ws://192.168.1.42:47830", state: "idle" as const },
+              ],
+              peers: [],
+            },
+          })),
+          readFederationTailscaleStatus: vi.fn(async () => ({
+            status: {
+              installed: true,
+              connected: true,
+              version: "1.104.7",
+              dnsName: "laptop.tail.ts.net",
+              tailnetName: "Example Tailnet",
+              tailnetIPv4: "100.120.240.53",
+              serveConfigured: false,
+              funnelConfigured: false,
+              deviceState: "running" as const,
+              platform: "darwin" as const,
+              serve: { state: "off" as const, funnel: false },
+            },
+          })),
+        }}
+        onClearSecret={vi.fn(async () => true)}
+        onReplaceSecret={vi.fn(async () => true)}
+        saving={false}
+        snapshot={clientSnapshot}
+        onSettingsChanged={vi.fn()}
+        onWriteConfig={vi.fn(async () => true)}
+      />,
+    );
+
+    expect(await screen.findByText("Connected to Example Tailnet")).toBeInTheDocument();
+    expect(screen.getByText("Tailnet")).toBeInTheDocument();
+    expect(screen.getByText("Local network")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Set up Serve" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Go to Mode" })).toBeInTheDocument();
   });
 
   it("disables fields that do not apply to the selected mode", async () => {
@@ -1612,10 +1706,10 @@ describe("FederationSettings", () => {
     expect(screen.getByLabelText("Gateway endpoints")).toBeDisabled();
     expect(screen.getByLabelText("Advertised endpoints")).toHaveAttribute(
       "placeholder",
-      "ws://gateway.tailnet.ts.net:47830",
+      "Automatic",
     );
     expect(screen.getByText(
-      /Existing clients keep their current list/,
+      /Enrolled clients keep their own list/,
     )).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Generate invite" }),
@@ -1660,7 +1754,7 @@ describe("FederationSettings", () => {
       "ws://gateway.tailnet.ts.net:47830",
     );
     expect(screen.getByText(
-      /Add or reorder them after enrollment without re-inviting/,
+      /Change them any time; no new invite needed/,
     )).toBeInTheDocument();
     // Only the listening side issues invites.
     expect(

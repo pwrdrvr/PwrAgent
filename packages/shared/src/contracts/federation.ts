@@ -834,33 +834,150 @@ export type ReadFederationInstanceLoadResponse = {
 
 export type FederationTailscaleMode = "serve" | "funnel";
 
+export type FederationTailscaleDeviceState =
+  | "not-installed"
+  | "cli-blocked"
+  | "stopped"
+  | "starting"
+  | "needs-login"
+  | "needs-approval"
+  | "running"
+  | "unknown";
+
+export type FederationTailscaleDiagnosticCode =
+  | "cli-not-found"
+  | "cli-launched-gui"
+  | "macos-app-data-blocked"
+  | "macos-admin-required"
+  | "daemon-unreachable"
+  | "linux-operator-required"
+  | "funnel-not-allowed"
+  | "https-disabled"
+  | "timeout"
+  | "unparseable-output"
+  | "command-failed";
+
+export type FederationTailscaleDiagnosticCommand =
+  | "version"
+  | "status"
+  | "serve-status"
+  | "serve"
+  | "funnel";
+
+export type FederationTailscalePlatform = "darwin" | "linux" | "win32" | "other";
+
+export type FederationTailscaleAppVariant = "app-store" | "standalone" | "unknown";
+
+export type FederationTailscaleServeState = {
+  state: "off" | "on" | "stale-port";
+  proxyPort?: number;
+  funnel: boolean;
+};
+
+export type FederationTailscaleDiagnostic = {
+  code: FederationTailscaleDiagnosticCode;
+  command: FederationTailscaleDiagnosticCommand;
+  /** ISO-8601 timestamp when the diagnostic was recorded. */
+  checkedAt: string;
+};
+
 export type FederationTailscaleStatus = {
   installed: boolean;
   connected: boolean;
   version?: string;
   backendState?: string;
   dnsName?: string;
+  hostName?: string;
   tailnetName?: string;
   serveConfigured: boolean;
   funnelConfigured: boolean;
   gatewayUrl?: string;
   unavailableReason?: string;
+  deviceState: FederationTailscaleDeviceState;
+  platform: FederationTailscalePlatform;
+  appVariant?: FederationTailscaleAppVariant;
+  cliPath?: string;
+  tailnetIPv4?: string;
+  tailnetIPv6?: string;
+  addressSource?: "cli" | "interface";
+  magicDnsEnabled?: boolean;
+  httpsCertificatesEnabled?: boolean;
+  funnelAllowed?: boolean;
+  serve: FederationTailscaleServeState;
+  operatorRequired?: boolean;
+  diagnostic?: FederationTailscaleDiagnostic;
 };
+
+export const FEDERATION_TAILSCALE_ACTIONS = [
+  "serve-on",
+  "funnel-on",
+  "funnel-off",
+  "remove",
+  "repoint",
+] as const;
+
+export type FederationTailscaleAction =
+  (typeof FEDERATION_TAILSCALE_ACTIONS)[number];
+
+export function isFederationTailscaleAction(
+  value: unknown,
+): value is FederationTailscaleAction {
+  return (
+    typeof value === "string"
+    && (FEDERATION_TAILSCALE_ACTIONS as readonly string[]).includes(value)
+  );
+}
 
 export type ReadFederationTailscaleStatusRequest = Record<string, never>;
 
 export type ReadFederationTailscaleStatusResponse = {
   status: FederationTailscaleStatus;
+  /** Live automatic endpoints a new invite would carry right now. */
+  advertisedEndpointsPreview?: string[];
 };
 
 export type ConfigureFederationTailscaleRequest = {
-  mode: FederationTailscaleMode;
+  /** Legacy alias: `"serve"` maps to `"serve-on"`, `"funnel"` maps to `"funnel-on"`. */
+  mode?: FederationTailscaleMode;
+  action?: FederationTailscaleAction;
   listenPort: number;
 };
 
 export type ConfigureFederationTailscaleResponse = {
   status: FederationTailscaleStatus;
-  gatewayUrl: string;
+  gatewayUrl?: string;
+  diagnosticCode?: FederationTailscaleDiagnosticCode;
+  error?: string;
+};
+
+export const FEDERATION_TAILSCALE_LINK_TARGETS = [
+  "download",
+  "admin-machines",
+  "admin-dns",
+  "admin-acls",
+  "macos-variants",
+  "macos-privacy",
+  "macos-users",
+] as const;
+
+export type FederationTailscaleLinkTarget =
+  (typeof FEDERATION_TAILSCALE_LINK_TARGETS)[number];
+
+export function isFederationTailscaleLinkTarget(
+  value: unknown,
+): value is FederationTailscaleLinkTarget {
+  return (
+    typeof value === "string"
+    && (FEDERATION_TAILSCALE_LINK_TARGETS as readonly string[]).includes(value)
+  );
+}
+
+export type OpenFederationTailscaleLinkRequest = {
+  target: FederationTailscaleLinkTarget;
+};
+
+export type OpenFederationTailscaleLinkResponse = {
+  opened: boolean;
 };
 
 export type FederationDiagnosticEventKind =

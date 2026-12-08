@@ -10932,13 +10932,13 @@ describe("SettingsScreen", () => {
       ),
     ).toEqual([
       "Configuration",
+      "Tailscale",
       "Capabilities",
       "Encryption",
       "Invites",
       "Connection",
       "Instances",
       "Activity",
-      "Tailscale",
       "Cloudflare Access",
     ]);
 

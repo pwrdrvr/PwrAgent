@@ -264,6 +264,20 @@ describe("buildFederationAdvertisedEndpoints", () => {
     ).toEqual(["ws://127.0.0.1:47830"]);
   });
 
+  it("advertises a configured Serve URL on a loopback listener without appending loopback", () => {
+    expect(
+      buildFederationAdvertisedEndpoints(
+        inputs({
+          listenHost: "127.0.0.1",
+          tailscale: {
+            dnsName: "studio.tail1234.ts.net",
+            serveUrl: "wss://studio.tail1234.ts.net/pwragent-federation",
+          },
+        }),
+      ),
+    ).toEqual(["wss://studio.tail1234.ts.net/pwragent-federation"]);
+  });
+
   it("never carries a loopback literal behind a public URL", () => {
     // On another machine that literal reaches the client's OWN listener. A
     // gateway-identity mismatch is an auth-class failure, which aborts the
@@ -305,6 +319,10 @@ describe("federationTailscaleAdvertisementFromStatus", () => {
       funnelConfigured: false,
       dnsName: "studio.tail1234.ts.net",
       gatewayUrl: "wss://studio.tail1234.ts.net/pwragent-federation",
+      deviceState: "running",
+      platform: "darwin",
+      magicDnsEnabled: true,
+      serve: { state: "off", funnel: false },
       ...overrides,
     };
   }
@@ -318,11 +336,21 @@ describe("federationTailscaleAdvertisementFromStatus", () => {
   it("carries the Serve URL once it is configured", () => {
     expect(
       federationTailscaleAdvertisementFromStatus(
-        status({ serveConfigured: true }),
+        status({ serveConfigured: true, serve: { state: "on", proxyPort: 47_830, funnel: false } }),
       ),
     ).toEqual({
       dnsName: "studio.tail1234.ts.net",
       serveUrl: "wss://studio.tail1234.ts.net/pwragent-federation",
+    });
+  });
+
+  it("omits a stale-port Serve URL from new invites", () => {
+    expect(
+      federationTailscaleAdvertisementFromStatus(
+        status({ serveConfigured: true, serve: { state: "stale-port", proxyPort: 47_831, funnel: false } }),
+      ),
+    ).toEqual({
+      dnsName: "studio.tail1234.ts.net",
     });
   });
 

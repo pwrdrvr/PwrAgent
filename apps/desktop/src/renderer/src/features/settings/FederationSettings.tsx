@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Select } from "../../components/Select";
 import { FederationCapabilities } from "./FederationCapabilities";
+import { FederationTailscaleSection } from "./FederationTailscaleSection";
 import { CloudflareSetup } from "./CloudflareSetup";
 import { FederationConnections } from "../federation-activity/FederationConnections";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
@@ -22,13 +23,11 @@ import type {
   FederationPeerRole,
   FederationPinDisposition,
   FederationPinImpactScope,
-  FederationTailscaleMode,
   FederationTailscaleStatus,
   FederationTransferStats,
   ReadFederationPinImpactResponse,
 } from "@pwragent/shared/contracts/federation";
 import { CELESTIAL_ICON_IDS, isCelestialIconId } from "@pwragent/shared/contracts/celestial";
-import { DESKTOP_FEDERATION_MODES } from "@pwragent/shared/contracts/settings";
 import {
   federationAssignedRoleMismatch,
   formatFederationPeerDisplayLabel,
@@ -81,10 +80,9 @@ export function FederationSettings(props: FederationSettingsProps) {
   const [actionError, setActionError] = useState<string>();
   const transferTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
-  const [tailscaleLoading, setTailscaleLoading] = useState(false);
-  const [tailscaleConfiguring, setTailscaleConfiguring] =
-    useState<FederationTailscaleMode>();
-  const [funnelAcknowledged, setFunnelAcknowledged] = useState(false);
+  const [advertisedEndpointsPreview, setAdvertisedEndpointsPreview] =
+    useState<string[]>();
+  const [tailscaleRefreshNonce, setTailscaleRefreshNonce] = useState(0);
   const [inviteRole, setInviteRole] = useState<"full" | "contained">("contained");
   const [generatedInvite, setGeneratedInvite] = useState("");
   const [inviteCopied, setInviteCopied] = useState(false);
@@ -239,22 +237,8 @@ export function FederationSettings(props: FederationSettingsProps) {
     }
   };
 
-  const loadTailscaleStatus = async () => {
-    if (!props.desktopApi?.readFederationTailscaleStatus) return;
-    setTailscaleLoading(true);
-    try {
-      const response = await props.desktopApi.readFederationTailscaleStatus({});
-      setTailscaleStatus(response.status);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTailscaleLoading(false);
-    }
-  };
-
   useEffect(() => {
     void loadHealth();
-    void loadTailscaleStatus();
     const refreshInterval = window.setInterval(() => {
       void loadHealth();
     }, 2_000);
@@ -293,59 +277,14 @@ export function FederationSettings(props: FederationSettingsProps) {
     }
   };
 
-  const configureTailscale = async (tailscaleMode: FederationTailscaleMode) => {
-    if (
-      !props.desktopApi?.configureFederationTailscale
-      || !props.desktopApi.readFederationHealth
-    ) return;
-    setActionError(undefined);
-    setTailscaleConfiguring(tailscaleMode);
-    try {
-      const parsedListenPort = parseFederationListenPort(listenPort);
-      const gatewayMode = mode === "dual" ? "dual" : "gateway";
-      const listenerWritten = await props.onWriteConfig({
-        federation: {
-          mode: gatewayMode,
-          listenHost: "127.0.0.1",
-          listenPort: parsedListenPort,
-        },
-      });
-      if (!listenerWritten) {
-        throw new Error(
-          "PwrAgent could not start the federation listener. Tailscale was not changed.",
-        );
-      }
-      const listenerHealth = await props.desktopApi.readFederationHealth({});
-      const expectedListenUrl = `ws://127.0.0.1:${parsedListenPort}`;
-      if (listenerHealth.health.listenUrl !== expectedListenUrl) {
-        throw new Error(
-          "PwrAgent did not bind the selected loopback port. Tailscale was not changed.",
-        );
-      }
-      const response = await props.desktopApi.configureFederationTailscale({
-        mode: tailscaleMode,
-        listenPort: parsedListenPort,
-      });
-      const written = await props.onWriteConfig({
-        federation: {
-          publicUrl: response.gatewayUrl,
-        },
-      });
-      if (!written) {
-        throw new Error(
-          "Tailscale was configured, but its Public URL could not be saved.",
-        );
-      }
-      // Those fields are saved now; show what was written.
-      configuration.discard("mode", "listenHost", "listenPort", "publicUrl");
-      setTailscaleStatus(response.status);
-      await props.onSettingsChanged();
-      await loadHealth();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTailscaleConfiguring(undefined);
-    }
+  const focusModeField = () => {
+    const field = document.getElementById("federation-mode-field");
+    if (!field) return;
+    field.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    const control = field.querySelector<HTMLElement>(
+      "button, [role='combobox'], select, input",
+    );
+    control?.focus({ preventScroll: true });
   };
 
   // Gateway-side fields only matter when this instance listens; the
@@ -631,7 +570,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             }
             onClick={() => {
               void loadHealth();
-              void loadTailscaleStatus();
+              setTailscaleRefreshNonce((value) => value + 1);
             }}
           >
             {loading ? "Refreshing..." : "Refresh"}
@@ -659,21 +598,31 @@ export function FederationSettings(props: FederationSettingsProps) {
       >
         <div className="settings-fields">
           <SettingsField
+            fieldId="federation-mode-field"
             label="Mode"
-            sub="Gateway listens for peers; client connects to a gateway."
+            sub="Gateway accepts peers. Client connects to one gateway. Dual does both."
             control={
-              <select
-                className="settings-select"
+              <Select
+                aria-label="Mode"
                 value={mode}
                 disabled={props.saving}
-                onChange={(event) => setMode(event.target.value as DesktopFederationMode)}
-              >
-                {DESKTOP_FEDERATION_MODES.map((entry) => (
-                  <option key={entry} value={entry}>
-                    {entry}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "disabled", label: "Off" },
+                  { value: "gateway", label: "Gateway" },
+                  { value: "client", label: "Client" },
+                  { value: "dual", label: "Dual" },
+                ]}
+                onChange={(next) => {
+                  if (
+                    next === "disabled"
+                    || next === "gateway"
+                    || next === "client"
+                    || next === "dual"
+                  ) {
+                    setMode(next);
+                  }
+                }}
+              />
             }
           />
           <SettingsField
@@ -776,7 +725,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Listen host"
             sub={
               listensForPeers
-                ? "127.0.0.1 accepts this computer only, which Tailscale setup requires. 0.0.0.0 also accepts peers on your network and works with Cloudflare Access. A single address, such as 192.168.1.10, works with neither."
+                ? "0.0.0.0 accepts peers on your tailnet and local network, and is needed for Direct over tailnet. 127.0.0.1 accepts this computer only, for use behind Tailscale Serve, Funnel or Cloudflare. A single address accepts only that network."
                 : "Only used when Mode is gateway or dual."
             }
             control={
@@ -793,7 +742,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Listen port"
             sub={
               listensForPeers
-                ? "Local port for gateway mode."
+                ? "Port the gateway listens on. Direct over tailnet addresses include it."
                 : "Only used when Mode is gateway or dual."
             }
             control={
@@ -811,7 +760,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Public URL"
             sub={
               listensForPeers
-                ? "Cloudflare Tunnel, Tailscale, or local WebSocket URL for peers."
+                ? "An address a tunnel or reverse proxy gives this gateway, listed first in new invites. Leave empty for Direct over tailnet and Tailscale Serve; PwrAgent adds those itself."
                 : "Only used when Mode is gateway or dual."
             }
             control={
@@ -819,6 +768,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                 className="settings-input"
                 aria-label="Public URL"
                 value={publicUrl}
+                placeholder="wss://federation.example.com"
                 disabled={props.saving || !listensForPeers}
                 onChange={(event) => setPublicUrl(event.target.value)}
               />
@@ -828,16 +778,21 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Gateway endpoints"
             sub={
               dialsGateway
-                ? "Connection paths on this client, one per line. Add or reorder them after enrollment without re-inviting. Startup and reconnects always try endpoints in this order. ws://, wss://, and ssh:// (user@host, optional ?forward=host:port) are supported."
+                ? "Addresses this client tries, in order, one per line. Change them any time; no new invite needed."
                 : "Edit these connection paths on the enrolled client, where Mode is client or dual."
             }
             help={
               <>
-                Direct Tailscale example: {" "}
-                <code>ws://gateway.tailnet.ts.net:47830</code>. Include the
-                listener port and bind the gateway to <code>0.0.0.0</code>.
-                Tailscale Serve instead uses {" "}
-                <code>wss://gateway.tailnet.ts.net/pwragent-federation</code>.
+                Direct over tailnet:{" "}
+                <code>
+                  ws://gateway.{tailscaleStatus?.tailnetName ?? "tailnet.ts.net"}:47830
+                </code>
+                . Tailscale Serve:{" "}
+                <code>
+                  wss://gateway.{tailscaleStatus?.tailnetName ?? "tailnet.ts.net"}/pwragent-federation
+                </code>
+                . SSH: <code>ssh://user@host?forward=127.0.0.1:47830</code>.
+                Copy these from the gateway&rsquo;s Tailscale section.
               </>
             }
             control={
@@ -854,16 +809,24 @@ export function FederationSettings(props: FederationSettingsProps) {
           />
           <SettingsField
             label="Advertised endpoints"
-            sub="Gateway mode: endpoints written into new enrollment invites, one per line. Existing clients keep their current list."
+            sub="Addresses written into new invites, one per line. Leave empty to use this gateway’s current addresses. Enrolled clients keep their own list."
             help={
-              <>
-                Direct Tailscale example: {" "}
-                <code>ws://gateway.tailnet.ts.net:47830</code>. Include {" "}
-                <code>ws://</code> and the listener port. Leave empty to
-                advertise this machine&apos;s name, tailnet name, and current
-                addresses. To update an enrolled client, add the URL to Gateway
-                endpoints on that client.
-              </>
+              parseGatewayEndpoints(advertisedEndpointsText).length > 0 ? (
+                "New invites carry the list above. Clear it to go back to automatic addresses."
+              ) : advertisedEndpointsPreview && advertisedEndpointsPreview.length > 0 ? (
+                <>
+                  New invites now carry:{" "}
+                  {advertisedEndpointsPreview.map((endpoint, index) => (
+                    <span key={endpoint}>
+                      {index > 0 ? ", " : ""}
+                      <code>{endpoint}</code>
+                    </span>
+                  ))}
+                  .
+                </>
+              ) : (
+                "Leave empty to advertise this computer’s name, tailnet address, and current addresses automatically."
+              )
             }
             control={
               <textarea
@@ -871,7 +834,7 @@ export function FederationSettings(props: FederationSettingsProps) {
                 aria-label="Advertised endpoints"
                 rows={3}
                 value={advertisedEndpointsText}
-                placeholder="ws://gateway.tailnet.ts.net:47830"
+                placeholder="Automatic"
                 disabled={props.saving}
                 onChange={(event) =>
                   setAdvertisedEndpointsText(event.target.value)
@@ -968,6 +931,33 @@ export function FederationSettings(props: FederationSettingsProps) {
           ) : null}
         </div>
       </SettingsSection>
+
+      <FederationTailscaleSection
+        desktopApi={props.desktopApi}
+        mode={federation.mode.value}
+        listenHost={federation.listenHost.value}
+        listenPort={federation.listenPort.value}
+        gatewayEndpoints={federation.gatewayEndpoints.value}
+        gatewayEndpointStatuses={gatewayEndpointStatuses}
+        cloudflareEndpoint={federation.cloudflareEndpoint.value}
+        advertisedEndpoints={federation.advertisedEndpoints.value}
+        saving={props.saving}
+        refreshNonce={tailscaleRefreshNonce}
+        onWriteConfig={props.onWriteConfig}
+        onSettingsChanged={props.onSettingsChanged}
+        onListenerWritten={() => configuration.discard("listenHost")}
+        onAdvertisedEndpointsWritten={() =>
+          configuration.discard("advertisedEndpointsText")
+        }
+        onPublicUrlChanged={() => configuration.discard("publicUrl")}
+        onStatusLoaded={(nextStatus, preview) => {
+          setTailscaleStatus(nextStatus);
+          if (preview) {
+            setAdvertisedEndpointsPreview(preview);
+          }
+        }}
+        focusModeField={focusModeField}
+      />
 
       <FederationCapabilities
         desktopApi={props.desktopApi}
@@ -1601,121 +1591,6 @@ export function FederationSettings(props: FederationSettingsProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection
-        sectionId="tailscale"
-        eyebrow="Private network / public relay"
-        title="Tailscale Serve / Funnel Setup"
-        chip={
-          tailscaleStatus?.funnelConfigured
-            ? "Funnel"
-            : tailscaleStatus?.serveConfigured
-              ? "Serve"
-              : tailscaleStatus?.connected
-                ? "Ready"
-                : "Not ready"
-        }
-        chipKind={
-          tailscaleStatus?.serveConfigured || tailscaleStatus?.funnelConfigured
-            ? "ok"
-            : "muted"
-        }
-      >
-        <div className="settings-fields">
-          <SettingsField
-            label="Tailscale CLI"
-            sub="PwrAgent delegates account login, HTTPS certificates, and routing to Tailscale."
-            control={
-              <span>
-                {tailscaleLoading
-                  ? "Checking..."
-                  : tailscaleStatus?.installed
-                    ? `Installed${tailscaleStatus.version ? ` · ${tailscaleStatus.version}` : ""}`
-                    : "Not found"}
-              </span>
-            }
-          />
-          <SettingsField
-            label="Tailnet"
-            sub="Serve is reachable only by devices authorized in this tailnet."
-            control={
-              <span>
-                {tailscaleStatus?.connected
-                  ? tailscaleStatus.tailnetName ?? "Connected"
-                  : tailscaleStatus?.unavailableReason ?? "Not connected"}
-              </span>
-            }
-          />
-          <SettingsField
-            label="Gateway URL"
-            sub="A dedicated path avoids replacing unrelated Serve or Funnel handlers."
-            control={
-              <code>{tailscaleStatus?.gatewayUrl ?? "Available after Tailscale login"}</code>
-            }
-          />
-          <SettingsField
-            label="Tailscale Serve"
-            sub="Private HTTPS/WebSocket reachability for authenticated tailnet devices."
-            control={
-              <button
-                className="button button--secondary"
-                type="button"
-                disabled={
-                  props.saving ||
-                  Boolean(tailscaleConfiguring) ||
-                  !tailscaleStatus?.connected ||
-                  !props.desktopApi?.configureFederationTailscale ||
-                  !props.desktopApi?.readFederationHealth
-                }
-                onClick={() => void configureTailscale("serve")}
-              >
-                {tailscaleConfiguring === "serve"
-                  ? "Setting up Serve..."
-                  : "Set up Tailscale Serve"}
-              </button>
-            }
-          />
-          <SettingsField
-            label="Tailscale Funnel"
-            sub="Public HTTPS/WebSocket reachability. Internet traffic reaches Tailscale's edge before PwrAgent authentication rejects unknown peers."
-            control={
-              <div className="federation-tailscale-actions">
-                <label>
-                  <input
-                    aria-label="Acknowledge public Funnel exposure"
-                    type="checkbox"
-                    checked={funnelAcknowledged}
-                    onChange={(event) => setFunnelAcknowledged(event.target.checked)}
-                  />
-                  I understand this creates a public endpoint
-                </label>
-                <button
-                  className="button button--secondary"
-                  type="button"
-                  disabled={
-                    props.saving ||
-                    Boolean(tailscaleConfiguring) ||
-                    !tailscaleStatus?.connected ||
-                    !funnelAcknowledged ||
-                    !props.desktopApi?.configureFederationTailscale ||
-                    !props.desktopApi?.readFederationHealth
-                  }
-                  onClick={() => void configureTailscale("funnel")}
-                >
-                  {tailscaleConfiguring === "funnel"
-                    ? "Setting up Funnel..."
-                    : "Set up Tailscale Funnel"}
-                </button>
-              </div>
-            }
-          />
-          <p className="federation-security-note">
-            Both modes proxy only <code>/pwragent-federation</code> to the local
-            loopback listener. PwrAgent does not run Tailscale reset commands or
-            remove other handlers.
-          </p>
-        </div>
-      </SettingsSection>
-
       {/* One Cloudflare section: the guided setup, with the manual credential
           form folded inside it for endpoints configured by hand. Two sibling
           sections both titled "Cloudflare" read as a duplicate. */}
@@ -2022,20 +1897,6 @@ function formatTransferDetail(transfer: FederationTransferStats): string {
   return `Sent ${formatByteCount(transfer.bytesSent)}, received ${formatByteCount(
     transfer.bytesReceived,
   )} across ${envelopes} envelopes since ${formatTimestamp(transfer.since)}`;
-}
-
-function parseFederationListenPort(value: string): number {
-  const trimmed = value.trim();
-  const port = Number(trimmed);
-  if (
-    !/^\d+$/.test(trimmed)
-    || !Number.isInteger(port)
-    || port < 1
-    || port > 65_535
-  ) {
-    throw new Error("Listen port must be an integer between 1 and 65535.");
-  }
-  return port;
 }
 
 const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {

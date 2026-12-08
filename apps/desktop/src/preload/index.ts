@@ -906,6 +906,8 @@ import type {
 import type {
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  OpenFederationTailscaleLinkRequest,
+  OpenFederationTailscaleLinkResponse,
   GenerateFederationInviteRequest,
   GenerateFederationInviteResponse,
   ImportFederationInviteRequest,
@@ -1323,6 +1325,7 @@ import {
   STAR_MAP_SET_CARD_POSITION_CHANNEL,
   STAR_MAP_WRITE_WORKSPACE_CHANNEL,
   FEDERATION_TAILSCALE_CONFIGURE_CHANNEL,
+  FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL,
   FEDERATION_TAILSCALE_STATUS_CHANNEL,
   FEDERATION_CLOUDFLARE_SETUP_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
@@ -2359,6 +2362,10 @@ const desktopApi = Object.freeze({
     request: ConfigureFederationTailscaleRequest,
   ): Promise<ConfigureFederationTailscaleResponse> =>
     await ipcRenderer.invoke(FEDERATION_TAILSCALE_CONFIGURE_CHANNEL, request),
+  openFederationTailscaleLink: async (
+    request: OpenFederationTailscaleLinkRequest,
+  ): Promise<OpenFederationTailscaleLinkResponse> =>
+    await ipcRenderer.invoke(FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL, request),
   setCelestialIcon: async (
     request: SetCelestialIconRequest,
   ): Promise<SetCelestialIconResponse> =>

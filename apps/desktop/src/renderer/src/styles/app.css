@@ -30571,29 +30571,359 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
-.federation-tailscale-actions {
-  display: flex;
-  align-items: flex-start;
-  flex-direction: column;
+/* Tailscale Federation setup: device notices sit above field rows inside
+   the same 18px inset the field rows use. */
+.tailscale-setup__notices {
+  display: grid;
   gap: 10px;
+  padding: 14px 18px 0;
+}
+.tailscale-setup__notices:empty {
+  display: none;
 }
 
-.federation-tailscale-actions label {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+/* One notice per blocker. Tone lives on the edge and the title, never as a
+   tinted panel fill (warm tints read beige in the light theme). */
+.tailscale-setup__notice {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
   color: var(--text-secondary);
   font-size: 12px;
-  line-height: 1.4;
+  line-height: 1.6;
+}
+.tailscale-setup__notice p {
+  margin: 0;
+}
+.tailscale-setup__notice--warn {
+  border-left-color: var(--status-warning);
+}
+.tailscale-setup__notice--err {
+  border-left-color: var(--danger-text);
+}
+.tailscale-setup__notice--ok {
+  border-left-color: var(--success-text);
+}
+.tailscale-setup__notice-title {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.tailscale-setup__notice--warn .tailscale-setup__notice-kind {
+  color: var(--status-warning-text);
+}
+.tailscale-setup__notice--err .tailscale-setup__notice-kind {
+  color: var(--danger-text);
+}
+.tailscale-setup__notice-kind {
+  margin-right: 8px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.tailscale-setup__steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+}
+.tailscale-setup__notice .settings-button-row,
+.tailscale-route .settings-button-row {
+  padding: 2px 0 0;
 }
 
-/* The Funnel acknowledgement stays a checkbox: it reads as part of the
-   sentence, not as a setting. Tint it like the thread-management toggles. */
-.federation-tailscale-actions label input[type="checkbox"] {
-  width: 14px;
-  height: 14px;
+/* A command the operator runs in a terminal: mono, selectable, one Copy. */
+.tailscale-setup__command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+.tailscale-setup__command code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  user-select: all;
+}
+
+/* This device: one status line with a shape-coded mark, then muted facts. */
+.tailscale-device {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.tailscale-device__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.tailscale-device__facts {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+/* State mark: filled = on, hollow = off, hollow amber = needs you. Shape
+   carries the state as well as color. */
+.tailscale-mark {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 999px;
+}
+.tailscale-mark--ok {
+  border-color: var(--success-text);
+  background: var(--success-text);
+}
+.tailscale-mark--warn {
+  border-color: var(--status-warning);
+}
+.tailscale-mark--err {
+  border-color: var(--danger-text);
+}
+
+/* A route row's control column. */
+.tailscale-route {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.tailscale-route__state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.tailscale-route__state .settings-card__chip {
+  font-size: 10px;
+}
+.tailscale-route__urls {
+  display: grid;
+  gap: 6px;
   margin: 0;
-  accent-color: var(--accent);
+  padding: 0;
+  list-style: none;
+}
+.tailscale-route__url {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tailscale-route__url code {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.tailscale-route__url--preview code {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+.tailscale-route__url-kind {
+  flex: 0 0 64px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.tailscale-route__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__meta strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+/* Compact Copy button beside a URL or command. */
+.tailscale-copy {
+  flex: 0 0 auto;
+  min-width: 64px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+/* Prerequisites, shown only while one fails. Word first, then the fix. */
+.tailscale-route__checks {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+.tailscale-route__checks li {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--text-secondary);
+}
+.tailscale-route__checks .is-pass > span:first-child {
+  color: var(--success-text);
+}
+.tailscale-route__checks .is-fail > span:first-child {
+  color: var(--status-warning-text);
+}
+.tailscale-route__checks li > span:first-child {
+  font: 600 10px var(--font-mono);
+  letter-spacing: 0.08em;
+}
+
+/* Text-weight link button (opens a fixed Tailscale page from main). */
+.tailscale-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-bright);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.tailscale-link:hover {
+  color: var(--accent);
+}
+.tailscale-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* The Funnel disclosure: a quiet full-width row, closed unless Funnel is on. */
+.tailscale-setup__disclosure {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 18px;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: none;
+  color: var(--text-secondary);
+  font: 600 12.5px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.tailscale-setup__disclosure:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+.tailscale-setup__disclosure:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.tailscale-setup__chevron {
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+.tailscale-setup__disclosure[aria-expanded="true"] .tailscale-setup__chevron {
+  transform: rotate(45deg);
+}
+.tailscale-setup__disclosure-meta {
+  margin-left: auto;
+  color: var(--text-muted);
+  font: 400 11px var(--font-mono);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tailscale-setup__chevron {
+    transition: none;
+  }
+}
+
+/* Inline confirmation (Make public, Remove). Same shape as a notice. */
+.tailscale-route__confirm {
+  margin-top: 2px;
+}
+
+/* Diagnostics: sanitized fields only, never raw CLI output. */
+.tailscale-setup__diag {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 0;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.tailscale-setup__diag dt {
+  color: var(--text-muted);
+}
+.tailscale-setup__diag dd {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* Client mode: the gateway endpoints, each tagged with its network. */
+.tailscale-endpoints {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tailscale-endpoints li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.tailscale-endpoints code {
+  min-width: 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.tailscale-endpoints .settings-source {
+  align-self: center;
+}
+
+@media (max-width: 720px) {
+  .tailscale-setup-panel .settings-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tailscale-route__url-kind {
+    flex-basis: 48px;
+  }
 }
 
 .federation-security-note {

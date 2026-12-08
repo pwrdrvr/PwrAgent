@@ -786,6 +786,8 @@ import type {
 import type {
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  OpenFederationTailscaleLinkRequest,
+  OpenFederationTailscaleLinkResponse,
   OpenFederationWindowRequest,
   OpenFederationWindowResponse,
   ReadFederationActivityRequest,
@@ -1343,6 +1345,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   configureFederationTailscale?: (
     request: ConfigureFederationTailscaleRequest,
   ) => Promise<ConfigureFederationTailscaleResponse>;
+  openFederationTailscaleLink?: (
+    request: OpenFederationTailscaleLinkRequest,
+  ) => Promise<OpenFederationTailscaleLinkResponse>;
   setCelestialIcon?: (
     request: SetCelestialIconRequest,
   ) => Promise<SetCelestialIconResponse>;
