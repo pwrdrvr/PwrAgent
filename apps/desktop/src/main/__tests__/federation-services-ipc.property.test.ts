@@ -1,0 +1,706 @@
+import fc from "fast-check";
+import { EventEmitter } from "node:events";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  ServiceForward,
+  ServiceThread,
+  ServiceUiRequest,
+  ServiceUiResponse,
+  ThreadService,
+} from "@pwragent/shared/contracts/federation-services";
+import {
+  FEDERATION_SERVICE_CAPABILITY,
+  FEDERATION_SERVICE_METHODS,
+  FEDERATION_SERVICE_V2_CAPABILITY,
+} from "@pwragent/shared/contracts/federation-services";
+import { FEDERATION_SERVICES_CHANNEL } from "../../shared/ipc";
+import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+
+type MockSender = EventEmitter & {
+  id: number;
+  destroyed: boolean;
+  isDestroyed: () => boolean;
+};
+type MockEvent = { sender: MockSender };
+type IpcHandler = (event: MockEvent, input: ServiceUiRequest) => Promise<ServiceUiResponse>;
+
+const mock = vi.hoisted(() => ({
+  handle: vi.fn<(channel: string, handler: IpcHandler) => void>(),
+  removeHandler: vi.fn<(channel: string) => void>(),
+  openExternal: vi.fn<(url: string) => Promise<void>>(async () => undefined),
+  runtime: undefined as DesktopFederationRuntime | undefined,
+}));
+
+vi.mock("electron", () => ({
+  ipcMain: { handle: mock.handle, removeHandler: mock.removeHandler },
+  shell: { openExternal: mock.openExternal },
+}));
+
+vi.mock("../federation/federation-runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../federation/federation-runtime")>();
+  return {
+    ...actual,
+    getDesktopFederationRuntime: () => {
+      if (!mock.runtime) throw new Error("Test runtime not configured.");
+      return mock.runtime;
+    },
+  };
+});
+
+import { DesktopFederationRuntime as RealDesktopFederationRuntime } from "../federation/federation-runtime";
+import { disposeFederationServicesIpc, registerFederationServicesIpc } from "../shell/ipc/federation-services";
+
+const LOCAL_OWNER = "owner-local";
+const REMOTE_OWNER = "owner-remote";
+
+type Deferred<T> = PromiseWithResolvers<T>;
+
+type PendingList = {
+  instanceId: string;
+  thread: ServiceThread;
+  deferred: Deferred<ThreadService[]>;
+};
+
+type PendingConnect = {
+  windowId: number;
+  service: ThreadService;
+  deferred: Deferred<ServiceForward>;
+};
+
+type RuntimeInternals = {
+  localInstanceId: string;
+  serviceViews: Map<number, { viewId: string; instanceId: string; thread: ServiceThread }>;
+  serviceForwarder: {
+    list: (windowId: number, instanceId: string, thread: ServiceThread) => ServiceForward[];
+    connect: (windowId: number, service: ThreadService) => Promise<ServiceForward>;
+    disconnect: (windowId: number, forwardId: string) => void;
+    leave: (windowId: number, thread?: ServiceThread, instanceId?: string) => void;
+    dispose: () => void;
+  };
+  visiblePeers: () => unknown[];
+  viewerCapabilitiesFor: () => string[];
+  rpcFor: (target: { scope: "remote"; instanceId: string }) => {
+    request: <T>(params: { method: string; params: unknown }) => Promise<T>;
+  };
+};
+
+function makeService(instanceId: string, threadId: string, serviceId = `svc-${threadId}`): ThreadService {
+  return {
+    backend: "codex",
+    threadId,
+    serviceId,
+    ownerInstanceId: instanceId,
+    ownerSessionId: "session-1",
+    address: "127.0.0.1",
+    port: 3000,
+    protocol: "http",
+    name: `Preview ${threadId}`,
+    description: "",
+    createdAt: 1,
+    expiresAt: 10_000,
+  };
+}
+
+function makeSender(id = 1): MockEvent {
+  const sender = Object.assign(new EventEmitter(), {
+    id,
+    destroyed: false,
+    isDestroyed() {
+      return sender.destroyed;
+    },
+  });
+  return { sender };
+}
+
+function createHarness() {
+  const runtime = new RealDesktopFederationRuntime();
+  const internals = runtime as unknown as RuntimeInternals;
+  internals.localInstanceId = LOCAL_OWNER;
+
+  let nextForwardSeq = 1;
+  const forwards = new Map<string, { windowId: number; forward: ServiceForward }>();
+  const pendingLists: PendingList[] = [];
+  const pendingConnects: PendingConnect[] = [];
+  const removedServices: Array<{ instanceId: string; threadId: string; serviceId: string }> = [];
+
+  const serviceForwarder = {
+    list: vi.fn((windowId: number, instanceId: string, thread: ServiceThread): ServiceForward[] =>
+      [...forwards.values()]
+        .filter((entry) => entry.windowId === windowId
+          && entry.forward.service.ownerInstanceId === instanceId
+          && entry.forward.service.backend === thread.backend
+          && entry.forward.service.threadId === thread.threadId)
+        .map((entry) => ({ ...entry.forward, service: { ...entry.forward.service } })),
+    ),
+    connect: vi.fn(async (windowId: number, service: ThreadService): Promise<ServiceForward> => {
+      const existing = serviceForwarder.list(windowId, service.ownerInstanceId, service)
+        .find((entry) => entry.service.serviceId === service.serviceId);
+      if (existing) return existing;
+      const deferred = Promise.withResolvers<ServiceForward>();
+      pendingConnects.push({ windowId, service, deferred });
+      return await deferred.promise;
+    }),
+    disconnect: vi.fn((windowId: number, forwardId: string): void => {
+      const entry = forwards.get(forwardId);
+      if (entry?.windowId === windowId) forwards.delete(forwardId);
+    }),
+    leave: vi.fn((windowId: number, thread?: ServiceThread, instanceId?: string): void => {
+      for (const [forwardId, entry] of forwards) {
+        if (entry.windowId !== windowId) continue;
+        if (instanceId && entry.forward.service.ownerInstanceId !== instanceId) continue;
+        if (thread && (entry.forward.service.backend !== thread.backend || entry.forward.service.threadId !== thread.threadId)) continue;
+        forwards.delete(forwardId);
+      }
+    }),
+    dispose: vi.fn((): void => {
+      forwards.clear();
+    }),
+  };
+
+  internals.serviceForwarder = serviceForwarder;
+
+  vi.spyOn(runtime, "threadServices").mockReturnValue({
+    list: async (thread: ServiceThread) => {
+      const deferred = Promise.withResolvers<ThreadService[]>();
+      pendingLists.push({ instanceId: LOCAL_OWNER, thread, deferred });
+      return await deferred.promise;
+    },
+    remove: (thread: ServiceThread, serviceId: string) => {
+      removedServices.push({ instanceId: LOCAL_OWNER, threadId: thread.threadId, serviceId });
+    },
+    leaseHolders: () => [],
+  } as never);
+
+  vi.spyOn(runtime, "receiverPermissions").mockReturnValue({
+    remoteShells: false,
+    portForwarding: true,
+    filePush: false,
+    filePull: false,
+    filePullOutsideThreadDirectories: false,
+  });
+
+  vi.spyOn(internals, "visiblePeers").mockReturnValue([{
+    id: REMOTE_OWNER,
+    label: "Fixture Peer",
+    shortLabel: "Peer",
+    status: "connected",
+    capabilities: [FEDERATION_SERVICE_CAPABILITY, FEDERATION_SERVICE_V2_CAPABILITY],
+    receiverPermissions: { portForwarding: true },
+  }]);
+
+  vi.spyOn(internals, "viewerCapabilitiesFor").mockReturnValue([
+    FEDERATION_SERVICE_CAPABILITY,
+    FEDERATION_SERVICE_V2_CAPABILITY,
+  ]);
+
+  vi.spyOn(internals, "rpcFor").mockImplementation(({ instanceId }) => ({
+    request: async <T>({ method, params }: { method: string; params: unknown }): Promise<T> => {
+      if (method === FEDERATION_SERVICE_METHODS.remove) {
+        const { threadId, serviceId } = params as { threadId: string; serviceId: string };
+        removedServices.push({ instanceId, threadId, serviceId });
+        return undefined as T;
+      }
+      if (method === FEDERATION_SERVICE_METHODS.list) {
+        const deferred = Promise.withResolvers<ThreadService[]>();
+        pendingLists.push({ instanceId, thread: params as ServiceThread, deferred });
+        return await deferred.promise as T;
+      }
+      throw new Error(`Unexpected RPC method: ${method}`);
+    },
+  }));
+
+  const resolveConnect = (index: number, outcome: "ok" | "fail" = "ok"): ServiceForward | undefined => {
+    const [pending] = pendingConnects.splice(index, 1);
+    if (!pending) return undefined;
+    if (outcome === "fail") {
+      pending.deferred.reject(new Error("Owner refused lease."));
+      return undefined;
+    }
+    const localPort = 40_000 + nextForwardSeq;
+    const forward: ServiceForward = {
+      forwardId: `fwd-${nextForwardSeq++}`,
+      service: pending.service,
+      localPort,
+      url: `http://127.0.0.1:${localPort}/`,
+      sentBytes: 0,
+      receivedBytes: 0,
+    };
+    forwards.set(forward.forwardId, { windowId: pending.windowId, forward });
+    pending.deferred.resolve(forward);
+    return forward;
+  };
+
+  const resolveList = (index: number, services: ThreadService[] | Error): void => {
+    const [pending] = pendingLists.splice(index, 1);
+    if (!pending) return;
+    if (services instanceof Error) pending.deferred.reject(services);
+    else pending.deferred.resolve(services);
+  };
+
+  mock.runtime = runtime;
+  registerFederationServicesIpc();
+  const handleCall = mock.handle.mock.calls.find(([channel]) => channel === FEDERATION_SERVICES_CHANNEL)?.[1];
+  if (!handleCall) throw new Error("IPC handler was not registered.");
+
+  return {
+    runtime,
+    internals,
+    handleCall,
+    forwards,
+    pendingLists,
+    pendingConnects,
+    removedServices,
+    serviceForwarder,
+    resolveList,
+    resolveConnect,
+    activeForwardIds: () => [...forwards.keys()].sort(),
+    activeView: (windowId = 1) => internals.serviceViews.get(windowId),
+    close: async () => {
+      disposeFederationServicesIpc();
+      await runtime.stop();
+      mock.runtime = undefined;
+    },
+  };
+}
+
+afterEach(() => {
+  disposeFederationServicesIpc();
+  mock.runtime = undefined;
+  vi.clearAllMocks();
+});
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}
+
+describe("federation thread-services IPC cancellation", () => {
+  it("cancels a superseded background watch cleanly through Electron IPC without affecting the newer view", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    try {
+      const watch1 = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      expect(harness.pendingLists).toHaveLength(1);
+
+      await expect(harness.handleCall(event, {
+        action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      })).resolves.toEqual({ services: [], forwards: [] });
+
+      const service2 = makeService(REMOTE_OWNER, "thread-2", "svc-2");
+      const watch2 = harness.handleCall(event, {
+        action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-2", instanceId: REMOTE_OWNER,
+      });
+      expect(harness.pendingLists).toHaveLength(2);
+
+      // Complete view-2 first so it is the settled active view, then finish stale view-1.
+      harness.resolveList(1, [service2]);
+      await expect(watch2).resolves.toEqual({
+        services: [service2],
+        forwards: [],
+        forwarding: "allowed",
+      });
+
+      const service1 = makeService(REMOTE_OWNER, "thread-1", "svc-1");
+      harness.resolveList(0, [service1]);
+      await expect(watch1).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+
+      expect(harness.activeView(1)).toEqual({
+        viewId: "view-2",
+        instanceId: REMOTE_OWNER,
+        thread: { backend: "codex", threadId: "thread-2" },
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("does not let a stale empty watch on the same thread disconnect the newer view's live forward", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    const service = makeService(REMOTE_OWNER, "thread-1", "svc-1");
+    try {
+      // Initial view starts a watch that lags behind.
+      const staleWatch = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+
+      // A newer view mounts on the same thread (e.g. remount) without waiting for leave.
+      const freshWatch = harness.handleCall(event, {
+        action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(1, [service]);
+      await expect(freshWatch).resolves.toMatchObject({ services: [service], forwards: [] });
+
+      // User connects a forward on view-2.
+      const connect = harness.handleCall(event, {
+        action: "connect", viewId: "view-2", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER, serviceId: service.serviceId,
+      });
+      harness.resolveList(1, [service]);
+      await flushMicrotasks();
+      expect(harness.pendingConnects).toHaveLength(1);
+      const forward = harness.resolveConnect(0, "ok")!;
+      await expect(connect).resolves.toMatchObject({ forwards: [forward] });
+      expect(harness.activeForwardIds()).toEqual([forward.forwardId]);
+
+      // Stale watch from view-1 resolves with an empty list: must cancel without disconnecting view-2's forward.
+      harness.resolveList(0, []);
+      await expect(staleWatch).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      expect(harness.activeForwardIds()).toEqual([forward.forwardId]);
+      expect(harness.activeView(1)?.viewId).toBe("view-2");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("treats a late rejection from a superseded watch as cancellation while preserving genuine active watch errors", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    try {
+      // Active watch fails genuinely.
+      const activeWatch = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(0, new Error("RPC timed out."));
+      await expect(activeWatch).rejects.toThrow("RPC timed out.");
+
+      // Next watch gets superseded before its RPC rejects.
+      const supersededWatch = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      const newerWatch = harness.handleCall(event, {
+        action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-2", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(1, []);
+      await expect(newerWatch).resolves.toEqual({ services: [], forwards: [] });
+
+      harness.resolveList(0, new Error("Peer disconnected."));
+      await expect(supersededWatch).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      expect(harness.activeView(1)?.viewId).toBe("view-2");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("preserves stale-view errors and forward cleanup for manual actions", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    const service = makeService(REMOTE_OWNER, "thread-1", "svc-1");
+    try {
+      const watch1 = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(0, [service]);
+      await expect(watch1).resolves.toMatchObject({ services: [service] });
+
+      // Start a manual connect on view-1, then switch to view-2 before connect finishes.
+      const connect1 = harness.handleCall(event, {
+        action: "connect", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER, serviceId: service.serviceId,
+      });
+      harness.resolveList(0, [service]);
+      await flushMicrotasks();
+      expect(harness.pendingConnects).toHaveLength(1);
+
+      const watch2 = harness.handleCall(event, {
+        action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-2", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(0, []);
+      await expect(watch2).resolves.toEqual({ services: [], forwards: [] });
+
+      // When stale connect finishes, it must reject and immediately tear down its orphaned forward.
+      harness.resolveConnect(0, "ok");
+      await expect(connect1).rejects.toThrow("Service viewer closed or changed thread.");
+      expect(harness.activeForwardIds()).toEqual([]);
+
+      // Manual actions from stale view-1 still reject with the stale-view guard.
+      for (const action of ["list", "disconnect", "open", "remove"] as const) {
+        await expect(harness.handleCall(event, {
+          action,
+          viewId: "view-1",
+          backend: "codex",
+          threadId: "thread-1",
+          instanceId: REMOTE_OWNER,
+          serviceId: service.serviceId,
+          forwardId: "fwd-1",
+        })).rejects.toThrow("Service viewer closed or changed thread.");
+      }
+      expect(harness.activeView(1)?.viewId).toBe("view-2");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("cancels background watches and leaves on destroyed windows while rejecting manual open without opening a browser", async () => {
+    const harness = createHarness();
+    const event = makeSender(1);
+    const service = makeService(REMOTE_OWNER, "thread-1", "svc-1");
+    try {
+      const watch = harness.handleCall(event, {
+        action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      event.sender.destroyed = true;
+      harness.resolveList(0, [service]);
+      await expect(watch).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      expect(harness.activeView(1)).toBeUndefined();
+
+      // A late leave on a destroyed sender also settles cleanly.
+      await expect(harness.handleCall(event, {
+        action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      })).resolves.toEqual({ services: [], forwards: [] });
+
+      // A manual open when the sender is destroyed rejects and never calls shell.openExternal.
+      const event2 = makeSender(2);
+      const watch2 = harness.handleCall(event2, {
+        action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER,
+      });
+      harness.resolveList(0, [service]);
+      await watch2;
+      const connect2 = harness.handleCall(event2, {
+        action: "connect", viewId: "view-2", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER, serviceId: service.serviceId,
+      });
+      harness.resolveList(0, [service]);
+      await flushMicrotasks();
+      expect(harness.pendingConnects).toHaveLength(1);
+      const forward = harness.resolveConnect(0, "ok")!;
+      await connect2;
+
+      const open2 = harness.handleCall(event2, {
+        action: "open", viewId: "view-2", backend: "codex", threadId: "thread-1", instanceId: REMOTE_OWNER, forwardId: forward.forwardId,
+      });
+      event2.sender.destroyed = true;
+      harness.resolveList(0, [service]);
+      await expect(open2).rejects.toThrow("Service viewer closed.");
+      expect(mock.openExternal).not.toHaveBeenCalled();
+      expect(harness.activeForwardIds()).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  type ModelOp =
+    | { kind: "watch"; viewId: string; threadId: string; remote: boolean }
+    | { kind: "leave"; viewId: string; threadId: string; remote: boolean }
+    | { kind: "connect"; viewId: string; threadId: string; remote: boolean }
+    | { kind: "list"; viewId: string; threadId: string; remote: boolean }
+    | { kind: "stop" }
+    | { kind: "resolveList"; pick: number; outcome: "service" | "empty" | "error" }
+    | { kind: "resolveConnect"; pick: number; outcome: "ok" | "fail" };
+
+  const viewIdArb = fc.constantFrom("v1", "v2", "v3");
+  const threadIdArb = fc.constantFrom("t1", "t2");
+  const modelOpArb: fc.Arbitrary<ModelOp> = fc.oneof(
+    fc.record({ kind: fc.constant("watch" as const), viewId: viewIdArb, threadId: threadIdArb, remote: fc.boolean() }),
+    fc.record({ kind: fc.constant("leave" as const), viewId: viewIdArb, threadId: threadIdArb, remote: fc.boolean() }),
+    fc.record({ kind: fc.constant("connect" as const), viewId: viewIdArb, threadId: threadIdArb, remote: fc.constant(true) }),
+    fc.record({ kind: fc.constant("list" as const), viewId: viewIdArb, threadId: threadIdArb, remote: fc.boolean() }),
+    fc.constant({ kind: "stop" as const }),
+    fc.record({ kind: fc.constant("resolveList" as const), pick: fc.nat(8), outcome: fc.constantFrom("service" as const, "empty" as const, "error" as const) }),
+    fc.record({ kind: fc.constant("resolveConnect" as const), pick: fc.nat(8), outcome: fc.constantFrom("ok" as const, "fail" as const) }),
+  );
+
+  async function replayModel(ops: ModelOp[]): Promise<void> {
+    const harness = createHarness();
+    const event = makeSender(1);
+
+    type ModelView = { token: number; viewId: string; instanceId: string; threadId: string };
+    type TrackedCall = {
+      action: ServiceUiRequest["action"];
+      viewToken: number | undefined;
+      promise: Promise<ServiceUiResponse>;
+      settled?: { ok: true; value: ServiceUiResponse } | { ok: false; message: string };
+    };
+
+    let nextToken = 1;
+    let currentView: ModelView | undefined;
+    const tracked: TrackedCall[] = [];
+    // Active forward belongs to the view token that owns it.
+    let ownedForwards = new Map<string, number>();
+
+    const track = (call: TrackedCall): void => {
+      tracked.push(call);
+      call.promise.then(
+        (value) => { call.settled = { ok: true, value }; },
+        (error: unknown) => { call.settled = { ok: false, message: error instanceof Error ? error.message : String(error) }; },
+      );
+    };
+
+    const assertStateMatches = (step: string): void => {
+      const actualView = harness.activeView(1);
+      if (!currentView) {
+        expect(actualView, `${step}: expected no active view`).toBeUndefined();
+      } else {
+        expect(actualView, `${step}: active view mismatch`).toEqual({
+          viewId: currentView.viewId,
+          instanceId: currentView.instanceId,
+          thread: { backend: "codex", threadId: currentView.threadId },
+        });
+      }
+      // Every live forward must belong to the current active view (never an orphaned stale forward).
+      for (const [forwardId, entry] of harness.forwards) {
+        expect(currentView, `${step}: forward ${forwardId} survived without active view`).toBeDefined();
+        expect(entry.forward.service.ownerInstanceId, `${step}: forward owner mismatch`).toBe(currentView!.instanceId);
+        expect(entry.forward.service.threadId, `${step}: forward thread mismatch`).toBe(currentView!.threadId);
+        expect(ownedForwards.get(forwardId), `${step}: forward ${forwardId} belongs to stale view`).toBe(currentView!.token);
+      }
+      expect(harness.activeForwardIds(), `${step}: forward set mismatch`).toEqual([...ownedForwards.keys()].sort());
+    };
+
+    try {
+      for (const [stepIndex, op] of ops.entries()) {
+        const label = `step ${stepIndex} (${op.kind})`;
+        if (op.kind === "watch") {
+          const instanceId = op.remote ? REMOTE_OWNER : LOCAL_OWNER;
+          const matchesCurrent = currentView
+            && currentView.viewId === op.viewId
+            && currentView.instanceId === instanceId
+            && currentView.threadId === op.threadId;
+          if (!matchesCurrent) {
+            ownedForwards.clear();
+            currentView = { token: nextToken++, viewId: op.viewId, instanceId, threadId: op.threadId };
+          }
+          const viewToken = currentView!.token;
+          track({
+            action: "watch",
+            viewToken,
+            promise: harness.handleCall(event, {
+              action: "watch",
+              viewId: op.viewId,
+              backend: "codex",
+              threadId: op.threadId,
+              instanceId: op.remote ? REMOTE_OWNER : undefined,
+            }),
+          });
+        } else if (op.kind === "leave") {
+          if (currentView?.viewId === op.viewId) {
+            currentView = undefined;
+            ownedForwards.clear();
+          }
+          const result = await harness.handleCall(event, {
+            action: "leave",
+            viewId: op.viewId,
+            backend: "codex",
+            threadId: op.threadId,
+            instanceId: op.remote ? REMOTE_OWNER : undefined,
+          });
+          expect(result, label).toEqual({ services: [], forwards: [] });
+        } else if (op.kind === "list" || op.kind === "connect") {
+          const instanceId = op.remote ? REMOTE_OWNER : LOCAL_OWNER;
+          const matches = currentView
+            && currentView.viewId === op.viewId
+            && currentView.instanceId === instanceId
+            && currentView.threadId === op.threadId;
+          track({
+            action: op.kind,
+            viewToken: matches ? currentView!.token : undefined,
+            promise: harness.handleCall(event, {
+              action: op.kind,
+              viewId: op.viewId,
+              backend: "codex",
+              threadId: op.threadId,
+              instanceId: op.remote ? REMOTE_OWNER : undefined,
+              serviceId: op.kind === "connect" ? `svc-${op.threadId}` : undefined,
+            }),
+          });
+        } else if (op.kind === "stop") {
+          currentView = undefined;
+          ownedForwards.clear();
+          await harness.runtime.stop();
+        } else if (op.kind === "resolveList" && harness.pendingLists.length > 0) {
+          const index = op.pick % harness.pendingLists.length;
+          const pending = harness.pendingLists[index]!;
+          const matchingCurrent = currentView
+            && currentView.instanceId === pending.instanceId
+            && currentView.threadId === pending.thread.threadId;
+          // Resolve the chosen list request.
+          if (op.outcome === "error") {
+            harness.resolveList(index, new Error("Synthetic list error."));
+          } else if (op.outcome === "empty") {
+            harness.resolveList(index, []);
+          } else {
+            harness.resolveList(index, [makeService(pending.instanceId, pending.thread.threadId)]);
+          }
+          await flushMicrotasks();
+          // Sync model forward cleanup when an active view reconciled against an empty list.
+          if (matchingCurrent && op.outcome === "empty") {
+            for (const forwardId of [...ownedForwards.keys()]) {
+              if (!harness.forwards.has(forwardId)) ownedForwards.delete(forwardId);
+            }
+          }
+        } else if (op.kind === "resolveConnect" && harness.pendingConnects.length > 0) {
+          const index = op.pick % harness.pendingConnects.length;
+          const pending = harness.pendingConnects[index]!;
+          const forward = harness.resolveConnect(index, op.outcome);
+          await flushMicrotasks();
+          if (forward && currentView
+            && currentView.instanceId === pending.service.ownerInstanceId
+            && currentView.threadId === pending.service.threadId
+            && harness.forwards.has(forward.forwardId)) {
+            ownedForwards.set(forward.forwardId, currentView.token);
+          }
+        }
+
+        await flushMicrotasks();
+        assertStateMatches(label);
+
+        // Verify every newly settled call obeys the cancellation & error contract.
+        for (const call of tracked) {
+          if (!call.settled) continue;
+          const wasSuperseded = call.viewToken === undefined || currentView?.token !== call.viewToken;
+          if (call.action === "watch") {
+            if (!call.settled.ok) {
+              expect(call.settled.message, `${label}: watch threw stale-view error`).not.toContain("Service viewer closed or changed thread.");
+              expect(call.settled.message, `${label}: watch threw unexpected error`).toBe("Synthetic list error.");
+            } else if (call.settled.value.cancelled) {
+              expect(call.settled.value, `${label}: cancelled watch payload`).toEqual({
+                services: [],
+                forwards: [],
+                cancelled: true,
+              });
+            }
+          } else if (wasSuperseded && call.settled.ok) {
+            // A manual action could have settled BEFORE the view was later superseded; that's fine.
+          }
+        }
+      }
+
+      // Drain remaining pending promises and verify final invariants.
+      while (harness.pendingLists.length > 0 || harness.pendingConnects.length > 0) {
+        if (harness.pendingLists.length > 0) {
+          const pending = harness.pendingLists[0]!;
+          harness.resolveList(0, [makeService(pending.instanceId, pending.thread.threadId)]);
+        } else {
+          const pending = harness.pendingConnects[0]!;
+          const forward = harness.resolveConnect(0, "ok");
+          await flushMicrotasks();
+          if (forward && currentView
+            && currentView.instanceId === pending.service.ownerInstanceId
+            && currentView.threadId === pending.service.threadId
+            && harness.forwards.has(forward.forwardId)) {
+            ownedForwards.set(forward.forwardId, currentView.token);
+          }
+        }
+        await flushMicrotasks();
+      }
+      for (const call of tracked) {
+        await call.promise.catch(() => undefined);
+        expect(call.settled).toBeDefined();
+        if (call.action === "watch" && call.settled && !call.settled.ok) {
+          expect(call.settled.message).not.toContain("Service viewer closed or changed thread.");
+        }
+      }
+      assertStateMatches("final");
+    } finally {
+      await harness.close();
+    }
+  }
+
+  it("never throws stale-view errors from superseded watches or lets stale completions mutate a newer view", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(modelOpArb, { minLength: 2, maxLength: 16, size: "max" }),
+        replayModel,
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 25) },
+    );
+  });
+});

@@ -70,6 +70,7 @@ import type {
   ServiceThread,
   ServiceUiRequest,
   ServiceUiResponse,
+  ThreadService,
 } from "@pwragent/shared/contracts/federation-services";
 import {
   FEDERATION_SERVICE_METHODS,
@@ -3652,10 +3653,13 @@ export class DesktopFederationRuntime {
       this.serviceViews.set(windowId, { viewId: input.viewId, instanceId, thread });
     }
     const view = this.serviceViews.get(windowId);
+    const isViewing = (): boolean => Boolean(
+      view && view.viewId === input.viewId && view.instanceId === instanceId
+      && view.thread.backend === thread.backend && view.thread.threadId === thread.threadId
+      && this.serviceViews.get(windowId) === view,
+    );
     const assertViewing = (): void => {
-      if (!view || view.viewId !== input.viewId || view.instanceId !== instanceId
-        || view.thread.backend !== thread.backend || view.thread.threadId !== thread.threadId
-        || this.serviceViews.get(windowId) !== view) throw new Error("Service viewer closed or changed thread.");
+      if (!isViewing()) throw new Error("Service viewer closed or changed thread.");
     };
     if (input.action === "leave") {
       if (view?.viewId === input.viewId) this.leaveThreadServices(windowId);
@@ -3682,9 +3686,16 @@ export class DesktopFederationRuntime {
       if (rpc) await rpc.request({ method: FEDERATION_SERVICE_METHODS.remove, params: { ...thread, serviceId: input.serviceId } });
       else this.threadServices().remove(thread, input.serviceId);
     }
-    const services = rpc
-      ? await rpc.request<import("@pwragent/shared/contracts/federation-services").ThreadService[]>({ method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: 5000 })
-      : await this.threadServices().list(thread);
+    let services: ThreadService[];
+    try {
+      services = rpc
+        ? await rpc.request<ThreadService[]>({ method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: 5000 })
+        : await this.threadServices().list(thread);
+    } catch (error) {
+      if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
+      throw error;
+    }
+    if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
     assertViewing();
     // Never use caller-supplied owner/address/protocol to construct a listener or URL.
     if (!Array.isArray(services) || services.length > 64 || services.some((service) => service.ownerInstanceId !== instanceId

@@ -46,7 +46,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
         // Registration is idempotent. Re-establish it after runtime restarts,
         // which clear watches and forwards without remounting this component.
         const result = await api({ action: "watch", viewId: currentViewId, backend, threadId, instanceId });
-        if (alive) {
+        if (alive && !result.cancelled) {
           setState(result);
           setError(undefined);
           if (result.services.length) setHadServices(true);

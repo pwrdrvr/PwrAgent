@@ -122,3 +122,41 @@ it("restores an invalidated watch after a runtime restart without reconnecting f
   expect(api.mock.calls.map(([request]) => request.action)).toEqual(["watch", "connect", "watch"]);
   expect(api.mock.calls[2]![0].viewId).toBe(api.mock.calls[0]![0].viewId);
 });
+
+it("ignores a cancelled watch response without clearing state or disturbing a newer mounted view", async () => {
+  vi.useFakeTimers();
+  let nextCancelled = false;
+  const pendingFirst = Promise.withResolvers<ServiceUiResponse>();
+  const service2: ThreadService = { ...service, threadId: "fixture-thread-2", serviceId: "fixture-service-2", port: 3001, name: "Second app" };
+  const api = vi.fn(async (request: ServiceUiRequest): Promise<ServiceUiResponse> => {
+    if (request.action === "leave") return { services: [], forwards: [] };
+    if (request.threadId === "fixture-thread") return await pendingFirst.promise;
+    if (nextCancelled) return { services: [], forwards: [], cancelled: true };
+    return { services: [service2], forwards: [] };
+  });
+
+  // Mount thread 1 with an in-flight watch, then switch to thread 2 before it settles.
+  const view = render(<ThreadServices key="t1" api={api} backend="codex" threadId="fixture-thread" instanceId="fixture-owner" />);
+  await act(async () => {
+    view.rerender(<ThreadServices key="t2" api={api} backend="codex" threadId="fixture-thread-2" instanceId="fixture-owner" />);
+  });
+  expect(screen.getByRole("button", { name: "Ports (1)" })).toBeInTheDocument();
+
+  // The stale watch resolves as cancelled; thread 2 stays intact with no error.
+  await act(async () => {
+    pendingFirst.resolve({ services: [], forwards: [], cancelled: true });
+    await Promise.resolve();
+  });
+  expect(screen.getByRole("button", { name: "Ports (1)" })).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  // While mounted, a cancelled poll response leaves existing services intact and keeps polling.
+  nextCancelled = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(screen.getByRole("button", { name: "Ports (1)" })).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  nextCancelled = false;
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(api.mock.calls.filter(([request]) => request.threadId === "fixture-thread-2" && request.action === "watch")).toHaveLength(3);
+});

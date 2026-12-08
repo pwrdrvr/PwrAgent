@@ -1,9 +1,15 @@
 import { ipcMain, shell } from "electron";
-import type { ServiceUiRequest } from "@pwragent/shared/contracts/federation-services";
+import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
 import { FEDERATION_SERVICES_CHANNEL } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 
 const watchedWindows = new Set<number>();
+
+function destroyedViewerResponse(action: ServiceUiRequest["action"]): ServiceUiResponse {
+  if (action === "watch") return { services: [], forwards: [], cancelled: true };
+  if (action === "leave") return { services: [], forwards: [] };
+  throw new Error("Service viewer closed.");
+}
 
 export function registerFederationServicesIpc(): void {
   ipcMain.removeHandler(FEDERATION_SERVICES_CHANNEL);
@@ -14,6 +20,10 @@ export function registerFederationServicesIpc(): void {
     }
     const runtime = getDesktopFederationRuntime();
     const windowId = event.sender.id;
+    if (event.sender.isDestroyed()) {
+      runtime.leaveThreadServices(windowId);
+      return destroyedViewerResponse(input.action);
+    }
     if (!watchedWindows.has(windowId)) {
       watchedWindows.add(windowId);
       event.sender.once("destroyed", () => {
@@ -25,10 +35,19 @@ export function registerFederationServicesIpc(): void {
         if (isMainFrame && !isInPlace) runtime.leaveThreadServices(windowId);
       });
     }
-    const result = await runtime.threadServiceAction(windowId, input);
+    let result: ServiceUiResponse;
+    try {
+      result = await runtime.threadServiceAction(windowId, input);
+    } catch (error) {
+      if (event.sender.isDestroyed()) {
+        runtime.leaveThreadServices(windowId);
+        return destroyedViewerResponse(input.action);
+      }
+      throw error;
+    }
     if (event.sender.isDestroyed()) {
       runtime.leaveThreadServices(windowId);
-      throw new Error("Service viewer closed.");
+      return destroyedViewerResponse(input.action);
     }
     if (input.action === "open") {
       const forward = result.forwards.find((entry) => entry.forwardId === input.forwardId);
