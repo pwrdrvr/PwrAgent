@@ -3955,16 +3955,17 @@ function DesktopAppShell(props: {
   const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
     setComposerFocusRequest((current) => current?.id === id ? undefined : current);
   });
-  const requestComposerFocus = (threadKey: string, origin: HTMLElement): void => {
+  const requestComposerFocus = (threadKey: string, origin: HTMLElement, trigger?: "sidebar-escape"): void => {
     setComposerFocusRequest({
       threadKey,
       id: ++composerFocusRequestIdRef.current,
       origin,
+      trigger,
     });
   };
   const handleSidebarComposerFocus = useEventCallback((origin: HTMLElement) => {
     if (mainView === "thread" && navigation.selectedItemKey) {
-      requestComposerFocus(navigation.selectedItemKey, origin);
+      requestComposerFocus(navigation.selectedItemKey, origin, "sidebar-escape");
     }
   });
   // A ⌘K jump picks a thread to work in, so the keyboard goes to its

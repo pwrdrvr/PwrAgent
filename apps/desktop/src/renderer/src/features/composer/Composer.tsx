@@ -679,11 +679,10 @@ export type ComposerProps = {
   /** Retire the restore request so a later composer mount cannot replay it. */
   onDraftRestoreHandled?: (id: number) => void;
   /**
-   * Focus the input once this composer shows the named thread and can take
-   * input. Sent for a mouse click on the thread's sidebar row only; each id
-   * focuses once.
+   * Move focus from the request's origin to the matching Reply editor once
+   * per id. Sidebar Escape can focus an editable draft while sending is disabled.
    */
-  focusRequest?: { threadKey: string; id: number; origin: HTMLElement };
+  focusRequest?: { threadKey: string; id: number; origin: HTMLElement; trigger?: "sidebar-escape" };
   onFocusRequestHandled?: (id: number) => void;
   /**
    * Appends text to the named thread's draft, on a new line when the draft
@@ -5194,7 +5193,8 @@ function useComposerController(props: ComposerProps) {
       || handledFocusRequestIdRef.current === request.id
       || !props.thread
       || threadSummaryIdentityKey(props.thread) !== request.threadKey
-      || props.disabled
+      // Escape targets the editor. It can accept draft edits while sending is disabled.
+      || (props.disabled && request.trigger !== "sidebar-escape")
       || editorScope.scopeKey !== composerScopeKey
       || !inputRef.current
     ) {

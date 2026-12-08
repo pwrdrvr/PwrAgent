@@ -3525,6 +3525,42 @@ describe("Composer", () => {
     expect(screen.getByLabelText("Reply")).not.toHaveFocus();
   });
 
+  it("honors a sidebar Escape focus request while Reply is editable and Send is unavailable", () => {
+    const thread: NavigationThreadSummary = {
+      id: "thread-b", source: "codex", title: "B", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const onFocusRequestHandled = vi.fn();
+    const content = (available: boolean, focusRequest?: ComponentProps<typeof Composer>["focusRequest"]) => (
+      <>
+        <button type="button">Selected thread</button>
+        <Composer
+          backends={[{ ...backendSummary("codex"), available }]}
+          disabled={!available}
+          skills={[]}
+          thread={thread}
+          focusRequest={focusRequest}
+          onFocusRequestHandled={onFocusRequestHandled}
+        />
+      </>
+    );
+    const view = render(content(false));
+    const origin = screen.getByRole("button", { name: "Selected thread" });
+    act(() => origin.focus());
+    const request = { threadKey: "codex:thread-b", id: 1, origin, trigger: "sidebar-escape" as const };
+    view.rerender(content(false, request));
+    const reply = screen.getByLabelText("Reply");
+    expect(reply).toHaveAttribute("contenteditable", "true");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(reply).toHaveFocus();
+    expect(onFocusRequestHandled).toHaveBeenCalledExactlyOnceWith(request.id);
+
+    act(() => origin.focus());
+    view.rerender(content(true, request));
+    expect(origin).toHaveFocus();
+    expect(onFocusRequestHandled).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves a user focus change after acknowledging the handoff and before the next frame", () => {
     const thread: NavigationThreadSummary = {
       id: "thread-b", source: "codex", title: "B", titleSource: "explicit",
