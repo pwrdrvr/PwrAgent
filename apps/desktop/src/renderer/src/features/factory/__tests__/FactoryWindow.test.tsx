@@ -3814,6 +3814,12 @@ it("refreshes PR projections and autopilot linked threads when thread PR attachm
   render(<FactoryWindow />);
   await load();
 
+  // Board readiness does not include the startup effects for the loaded inventory.
+  await waitFor(() => {
+    expect(factoryAutopilot).toHaveBeenCalledWith(expect.objectContaining({ action: "sync_inventory", projectKey }));
+    expect(readFactoryLocalItems).toHaveBeenCalled();
+    expect(readFactoryWorkflowLibrary).toHaveBeenCalled();
+  });
   const initialReads = readFactoryProject.mock.calls.length;
   const initialAutopilotCalls = factoryAutopilot.mock.calls.length;
   const initialLocalCalls = readFactoryLocalItems.mock.calls.length;
