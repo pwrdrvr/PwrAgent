@@ -362,7 +362,7 @@ export class MessagingAccessControl {
     if (providerAdmission !== true) return providerAdmission;
     if (source.bindingId) {
       const binding = await this.context.store.findActiveBindingForChannel(source.event.channel);
-      if (!binding || binding.revokedAt || binding.backend !== source.agent.backend
+      if (!binding || binding.revokedAt !== undefined || binding.backend !== source.agent.backend
         || binding.id !== source.bindingId || binding.threadId !== source.agent.threadId
         || (localOnly && binding.federatedThread)) return false;
     } else {
@@ -394,7 +394,7 @@ export class MessagingAccessControl {
         agentMessagingTurnKey(context.backend, context.threadId, context.turnId),
       );
       const origin = active();
-      if (!origin || !sameCausalMessagingSource(source.ref, origin.source?.ref)
+      if (!origin || Boolean(context.requestingInstanceId) || !sameCausalMessagingSource(source.ref, origin.source?.ref)
         || origin.binding?.federatedThread
         || !await this.retainedSourceIsAuthorized(source, true, true) || active() !== origin) {
         return { owns: true, allowed: false, permission };
