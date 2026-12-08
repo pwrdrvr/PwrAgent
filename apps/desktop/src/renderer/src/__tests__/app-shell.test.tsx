@@ -620,7 +620,7 @@ describe("App", () => {
       name: "Jump to thread or project",
     });
     fireEvent.change(
-      within(quickSearch).getByRole("textbox", { name: "Jump to thread or project" }),
+      within(quickSearch).getByRole("combobox", { name: "Jump to thread or project" }),
       { target: { value: "something" } },
     );
 
@@ -769,7 +769,7 @@ describe("App", () => {
       const quickSearch = await screen.findByRole("dialog", {
         name: "Jump to thread or project",
       });
-      const field = within(quickSearch).getByRole("textbox", {
+      const field = within(quickSearch).getByRole("combobox", {
         name: "Jump to thread or project",
       });
       fireEvent.change(field, { target: { value: label } });
@@ -5538,7 +5538,7 @@ describe("App", () => {
       } else if (entryPoint === "Cmd+K") {
         fireEvent.keyDown(window, { metaKey: true, code: "KeyK", key: "k" });
         const dialog = await screen.findByRole("dialog", { name: "Jump to thread or project" });
-        const input = within(dialog).getByRole("textbox", { name: "Jump to thread or project" });
+        const input = within(dialog).getByRole("combobox", { name: "Jump to thread or project" });
         fireEvent.change(input, { target: { value: project.label } });
         await within(dialog).findByRole("row", { name: /Example.*Project/ });
         await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
@@ -7771,7 +7771,7 @@ describe("App", () => {
 
     fireEvent.keyDown(window, { metaKey: true, code: "KeyK", key: "k" });
     const dialog = await screen.findByRole("dialog", { name: "Jump to thread or project" });
-    const field = within(dialog).getByRole("textbox", { name: "Jump to thread or project" });
+    const field = within(dialog).getByRole("combobox", { name: "Jump to thread or project" });
     await waitFor(() => expect(field).toHaveFocus());
     fireEvent.change(field, { target: { value: "Jump target" } });
     await within(dialog).findByRole("row", { name: /Jump target/ });

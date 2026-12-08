@@ -142,7 +142,7 @@ describe("SidebarSearchPopup", () => {
     ]} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
 
     expect(resultTitles()).toEqual(Array.from({ length: 10 }, (_, index) => `Thread ${11 - index}`));
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     expect(input).toHaveFocus();
     expect(document.getElementById(input.getAttribute("aria-controls")!)).toHaveAttribute("role", "grid");
     const activeCell = document.getElementById(input.getAttribute("aria-activedescendant")!);
@@ -165,7 +165,7 @@ describe("SidebarSearchPopup", () => {
       inventory: "viewer", consumer: "search", pageSize: 10, query: { kind: "lens", lens: "inbox" },
     }), expect.any(String));
     expect(resultTitles()).toEqual([offPage.title]);
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
     expect(select).toHaveBeenCalledWith(expect.objectContaining({ id: offPage.id }));
     expect(close).toHaveBeenCalledOnce();
     view.unmount();
@@ -183,7 +183,7 @@ describe("SidebarSearchPopup", () => {
       localThread({ id: "shared", source: "claude", title: "Claude reply", updatedAt: 1_000 }),
     ]} onJumpToThread={vi.fn()} onJumpToRemoteThread={selectRemote} onClose={vi.fn()} />);
     expect(resultTitles()).toEqual(["Latest peer reply", "Claude reply", "Codex reply", "Undated thread"]);
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
     expect(selectRemote).toHaveBeenCalledWith(peer);
     await act(async () => {});
   });
@@ -196,7 +196,7 @@ describe("SidebarSearchPopup", () => {
     const select = vi.fn();
     render(<SidebarSearchPopup threads={[]} onJumpToThread={select} onClose={vi.fn()} />);
     await act(async () => {});
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.keyDown(input, { key: "ArrowUp" });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(select).toHaveBeenLastCalledWith(expect.objectContaining({ id: "thread-9" }));
@@ -213,7 +213,7 @@ describe("SidebarSearchPopup", () => {
     const match = localThread({ id: "match", title: "Search match", updatedAt: 1_000 });
     render(<SidebarSearchPopup threads={[match]} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
     await act(async () => {});
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "search" } });
     await settleRemoteSearch();
     let finishFresh!: (page: NavigationQueryPage) => void;
@@ -251,7 +251,7 @@ describe("SidebarSearchPopup", () => {
     expect(selected()).toBe("Thread 0");
     fireEvent.mouseMove(row, { clientX: 42, clientY: 80 });
     expect(selected()).toBe("Thread 4");
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
     expect(select).toHaveBeenCalledWith(expect.objectContaining({ id: "thread-4" }));
   });
 
@@ -263,13 +263,13 @@ describe("SidebarSearchPopup", () => {
     const select = vi.fn();
     render(<SidebarSearchPopup threads={[first!, second!, third!]} onJumpToThread={select} onClose={vi.fn()} />);
     await act(async () => {});
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "ArrowDown" });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
     const offPage = localThread({ id: "off-page", title: "Newer off-page reply", updatedAt: 5_000 });
     await act(async () => { finishRecent(recentPage([offPage, first!, second!, third!])); });
 
     expect(resultTitles()).toEqual([offPage.title, first!.title, second!.title, third!.title]);
     expect(screen.getByRole("row", { selected: true })).toHaveTextContent(second!.title);
-    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
     expect(select).toHaveBeenCalledWith(expect.objectContaining({ id: second!.id }));
   });
 
@@ -300,8 +300,26 @@ describe("SidebarSearchPopup", () => {
     render(<SidebarSearchPopup threads={[]} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
     await act(async () => {});
     expect(screen.queryByRole("grid")).not.toBeInTheDocument();
-    expect(screen.getByRole("textbox")).not.toHaveAttribute("aria-controls");
-    expect(screen.getByRole("textbox")).not.toHaveAttribute("aria-activedescendant");
+    expect(screen.getByRole("combobox")).not.toHaveAttribute("aria-controls");
+    expect(screen.getByRole("combobox")).not.toHaveAttribute("aria-activedescendant");
+    expect(screen.getByRole("combobox")).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("announces the field as a combobox whose grid popup is open while it has rows", () => {
+    getNavigationQueryPage.mockImplementation(() => new Promise(() => {}));
+    render(<SidebarSearchPopup threads={[localThread({ title: "Loaded reply", updatedAt: 1_000 })]}
+      onJumpToThread={vi.fn()} onClose={vi.fn()} />);
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
+    expect(input).toHaveAttribute("aria-haspopup", "grid");
+    expect(input).toHaveAttribute("aria-autocomplete", "list");
+    expect(input).toHaveAttribute("aria-expanded", "true");
+    expect(input).toHaveAttribute("aria-controls", screen.getByRole("grid").id);
+
+    fireEvent.change(input, { target: { value: "zzz no thread matches this" } });
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
+    expect(input).toHaveAttribute("aria-expanded", "false");
+    expect(input).not.toHaveAttribute("aria-controls");
+    expect(input).not.toHaveAttribute("aria-activedescendant");
   });
 
   it("finds an unloaded owner match and releases the query when the palette closes", async () => {
@@ -313,7 +331,7 @@ describe("SidebarSearchPopup", () => {
     getNavigationQueryPage.mockResolvedValue({ ...empty, entries: [{ row, orderKey: "one", placement: { kind: "root" } }] });
     const select = vi.fn();
     const view = render(<SidebarSearchPopup threads={[]} onJumpToThread={select} onClose={vi.fn()} />);
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), { target: { value: "owner persona match" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), { target: { value: "owner persona match" } });
     expect(getNavigationQueryPage).not.toHaveBeenCalled();
     await settleRemoteSearch();
     expect(screen.getByText("Agent outside the loaded page")).toBeInTheDocument();
@@ -339,7 +357,7 @@ describe("SidebarSearchPopup", () => {
       ]}
       onJumpToProject={vi.fn()} onJumpToThread={vi.fn()} onClose={vi.fn()}
     />);
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "focus" } });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "focus" } });
     await settleRemoteSearch();
     const timeOf = (text: string) =>
       screen.getAllByRole("row").find((row) => row.textContent?.includes(text))
@@ -377,7 +395,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "Agent" },
     });
 
@@ -400,7 +418,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "fix" },
     });
 
@@ -449,7 +467,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "fix" },
     });
     await settleRemoteSearch();
@@ -506,7 +524,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "49" },
     });
 
@@ -537,7 +555,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "18" },
     });
 
@@ -575,7 +593,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "Stacked" } });
     const strip = screen.getByLabelText("Pull requests");
     Object.defineProperty(strip, "scrollLeft", {
@@ -610,7 +628,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "Stacked" } });
     const chips = screen.getAllByRole("button", {
       name: /Open pwrdrvr\/PwrAgent#/,
@@ -654,7 +672,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "fix" } });
     await settleRemoteSearch();
 
@@ -680,7 +698,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "fix" } });
     await settleRemoteSearch();
 
@@ -717,7 +735,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "fix" },
     });
     await settleRemoteSearch();
@@ -740,7 +758,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "fix" },
     });
     await settleRemoteSearch();
@@ -779,7 +797,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "first" } });
     await settleRemoteSearch();
     fireEvent.change(input, { target: { value: "second" } });
@@ -817,7 +835,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "fix" },
     });
     await settleRemoteSearch();
@@ -881,7 +899,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "fix" } });
 
     const titleCells = screen.getAllByRole("row")
@@ -911,7 +929,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.keyDown(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Jump to thread" }), {
       key: "Escape",
     });
 
@@ -935,7 +953,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "fix" } });
 
     const dialog = screen.getByRole("dialog", { name: "Jump to thread" });
@@ -970,7 +988,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "fix" } });
     fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "Enter" });
@@ -988,7 +1006,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     const tab = fireEvent.keyDown(input, { key: "Tab" });
 
     // fireEvent returns false once a handler called preventDefault.
@@ -1010,7 +1028,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "fix" },
     });
     await settleRemoteSearch();
@@ -1027,7 +1045,7 @@ describe("SidebarSearchPopup", () => {
       />,
     );
 
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "fix" },
     });
 
@@ -1082,7 +1100,7 @@ function DialogBeneath(props: { onFocusIn: () => void }) {
 describe("SidebarSearchPopup, focus", () => {
   it("returns focus to what opened it when Escape closes it", async () => {
     const button = openFromButton();
-    expect(screen.getByRole("textbox", { name: "Jump to thread" })).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: "Jump to thread" })).toHaveFocus();
     pressEscape();
     expect(screen.queryByRole("dialog", { name: "Jump to thread" })).toBeNull();
     expect(button).toHaveFocus();
@@ -1102,7 +1120,7 @@ describe("SidebarSearchPopup, focus", () => {
     openFromButton({
       threads: [localThread({ id: "stacked", title: "Stacked", prs: [pr(16), pr(18)] })],
     });
-    fireEvent.change(screen.getByRole("textbox", { name: "Jump to thread" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Jump to thread" }), {
       target: { value: "Stacked" },
     });
     const dialog = screen.getByRole("dialog", { name: "Jump to thread" });
@@ -1118,7 +1136,7 @@ describe("SidebarSearchPopup, focus", () => {
     openFromButton({
       threads: [localThread({ id: "stacked", title: "Stacked", prs: [pr(16)] })],
     });
-    const input = screen.getByRole("textbox", { name: "Jump to thread" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "Stacked" } });
     onFocusIn.mockClear();
     pressTab();
@@ -1144,7 +1162,7 @@ describe("project destinations", () => {
     const select = vi.fn();
     render(<SidebarSearchPopup projects={[foreign, local]} threads={[]}
       onJumpToProject={select} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "pa" } });
     await settleRemoteSearch();
     const rows = screen.getAllByRole("row");
@@ -1164,7 +1182,7 @@ describe("project destinations", () => {
       counts: empty.counts, pinnedRootCount: 0, unpinnedRootCount: 0, launchpadPresent: false })) });
     render(<SidebarSearchPopup projects={[local]} threads={[]}
       onJumpToProject={vi.fn()} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "PwrAgnt" } });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "PwrAgnt" } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row")).toHaveLength(8);
     expect(screen.getAllByRole("row")[0]).toHaveTextContent(local.path);
@@ -1175,7 +1193,7 @@ describe("project destinations", () => {
     const destination = { ...project, key: "directory:C:/repos/PwrAgent", path: "C:/repos/PwrAgent" };
     render(<SidebarSearchPopup projects={[destination]} threads={[]}
       onJumpToProject={vi.fn()} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "pa" } });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "pa" } });
     await settleRemoteSearch();
     expect(screen.getByLabelText("Runs on Windows workstation")).toBeInTheDocument();
     expect(screen.queryByText(/Other machine/)).not.toBeInTheDocument();
@@ -1188,7 +1206,7 @@ describe("project destinations", () => {
     const select = vi.fn();
     render(<SidebarSearchPopup projects={[destination]} threads={[]}
       onJumpToProject={select} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: query } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row")[0]).toHaveTextContent(name);
@@ -1204,7 +1222,7 @@ describe("project destinations", () => {
         pinnedRootCount: 0, unpinnedRootCount: 0, launchpadPresent: false }], complete: true });
     render(<SidebarSearchPopup projects={[]} threads={[]}
       onJumpToProject={vi.fn()} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "PwS" } });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "PwS" } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row")[0]).toHaveTextContent("PwrSuiteLab");
   });
@@ -1218,7 +1236,7 @@ describe("project destinations", () => {
       threads={[localThread({ title: "PwrAgnt thread" })]}
       onJumpToProject={onJumpToProject} onJumpToThread={onJumpToThread} onClose={onClose}
     />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "  pwragnt  " } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row")[0]).toHaveTextContent("PwrAgnt/repos/PwrAgntProject");
@@ -1241,7 +1259,7 @@ describe("project destinations", () => {
       threads={[thread]}
       onJumpToProject={onJumpToProject} onJumpToThread={onJumpToThread} onClose={vi.fn()}
     />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "pwr" } });
     await settleRemoteSearch();
     const rows = screen.getAllByRole("row");
@@ -1279,7 +1297,7 @@ describe("project destinations", () => {
     const onJumpToThread = vi.fn();
     render(<SidebarSearchPopup projects={[project]} threads={[]}
       onJumpToProject={onJumpToProject} onJumpToThread={onJumpToThread} onClose={vi.fn()} />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "pwr" } });
 
     expect(screen.queryAllByRole("row")).toHaveLength(0);
@@ -1307,7 +1325,7 @@ describe("project destinations", () => {
     const onJumpToThread = vi.fn();
     render(<SidebarSearchPopup projects={[]} threads={[thread]}
       onJumpToProject={vi.fn()} onJumpToThread={onJumpToThread} onClose={vi.fn()} />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "PwrAgnt" } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row")[0]).toHaveTextContent("Project");
@@ -1331,7 +1349,7 @@ describe("project mentions", () => {
       projects={[{ key: "directory:/repos/pinecone-api", kind: "directory", label: "pinecone-api", path: "/repos/pinecone-api" }]}
       threads={[...busy, quiet]}
       onJumpToProject={vi.fn()} onJumpToThread={onJumpToThread} onClose={vi.fn()} />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "@pinecone-api mcp" } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row")).toHaveLength(1);
@@ -1348,7 +1366,7 @@ describe("project mentions", () => {
     render(<SidebarSearchPopup threads={[
       inProject("a", "Alpha", "pinecone-api", 2), inProject("b", "Beta", "media-services", 3),
     ]} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "in:@pine " } });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "in:@pine " } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row").map((row) => row.textContent)).toEqual([expect.stringContaining("Alpha")]);
   });
@@ -1363,7 +1381,7 @@ describe("project mentions", () => {
     render(<SidebarSearchPopup projects={directories}
       threads={[inProject("a", "MCP config", "pinecone-api", 2), inProject("b", "MCP gateway", "media-services", 3)]}
       onJumpToProject={onJumpToProject} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    const input = screen.getByRole("textbox") as HTMLInputElement;
+    const input = screen.getByRole("combobox") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "mcp in:@pin" } });
     await settleRemoteSearch();
     expect(screen.getByRole("grid", { name: "Projects" })).toBeInTheDocument();
@@ -1379,7 +1397,7 @@ describe("project mentions", () => {
 
   it("lists every project for a bare @ and says when none match", async () => {
     render(<SidebarSearchPopup projects={directories} threads={[]} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "@" } });
     await settleRemoteSearch();
     expect(screen.getAllByRole("row")).toHaveLength(2);
@@ -1406,7 +1424,7 @@ describe("SidebarSearchPopup search all", () => {
         onClose={onClose}
       />,
     );
-    return { input: screen.getByRole("textbox", { name: "Jump to thread" }), onJumpToThread, onClose };
+    return { input: screen.getByRole("combobox", { name: "Jump to thread" }), onJumpToThread, onClose };
   }
 
   it("hands an unmatched query to the search screen on Enter and says so", async () => {
@@ -1534,7 +1552,7 @@ describe("SidebarSearchPopup search all", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "#123" } });
     await settleRemoteSearch();
     expect(screen.getByText("Remote PR 123")).toBeInTheDocument();
@@ -1566,7 +1584,7 @@ describe("SidebarSearchPopup search all", () => {
       />,
     );
 
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "#12345" } });
     expect(resultTitles()).toEqual(["Newer exact", "Older exact"]);
 
@@ -1588,7 +1606,7 @@ describe("SidebarSearchPopup search all", () => {
         onClose={vi.fn()}
       />,
     );
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: "#123" } });
     fireEvent.keyDown(input, { key: "ArrowDown" });
     expect(screen.getByRole("row", { selected: true })).toHaveTextContent("Match B");

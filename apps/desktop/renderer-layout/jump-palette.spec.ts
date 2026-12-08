@@ -40,8 +40,13 @@ for (const { surface, field, grid } of SURFACES) {
         await expect(page.locator('[role="option"], [role="listbox"]')).toHaveCount(0);
 
         // The field's active descendant is the selected row's title cell.
-        const input = page.getByRole(surface === "palette" ? "textbox" : "combobox", { name: field, exact: true });
+        const input = page.getByRole("combobox", { name: field, exact: true });
         await expect(input).toBeFocused();
+        await expect(input).toHaveAttribute("aria-haspopup", "grid");
+        await expect(input).toHaveAttribute("aria-expanded", "true");
+        const gridId = await results.getAttribute("id");
+        expect(gridId).toBeTruthy();
+        await expect(input).toHaveAttribute("aria-controls", gridId!);
         const activeId = await input.getAttribute("aria-activedescendant");
         const activeCell = page.locator(`[id="${activeId}"]`);
         await expect(activeCell).toHaveAttribute("role", "gridcell");
@@ -57,7 +62,7 @@ for (const { surface, field, grid } of SURFACES) {
 
 test("palette: Tab enters the active row's PR chips from the field and returns to it", async ({ page }) => {
   await page.goto("/jump-palette.html?surface=palette");
-  const input = page.getByRole("textbox", { name: "Jump to thread or project", exact: true });
+  const input = page.getByRole("combobox", { name: "Jump to thread or project", exact: true });
   await expect(input).toBeFocused();
   // Move to the two-PR row.
   const selected = page.getByRole("row", { selected: true });

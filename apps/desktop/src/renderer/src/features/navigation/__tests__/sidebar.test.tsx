@@ -13955,7 +13955,7 @@ it("opens a project launchpad from the palette and reveals its folder without ta
   try {
     const { rerender } = render(view({ browseMode: "inbox", threadJumpOpen: true }));
     const composer = screen.getByRole("textbox", { name: "New thread message" });
-    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread or project" });
     fireEvent.change(input, { target: { value: "PwrAgent" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onOpenLaunchpad).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }));
@@ -13976,7 +13976,7 @@ it("opens a project launchpad from the palette and reveals its folder without ta
     // the normal-flow section must remain the scroll target on repeated jumps.
     for (const project of [props.directories[1]!, props.directories[0]!]) {
       rerender(view({ threadJumpOpen: true }));
-      const search = screen.getByRole("textbox", { name: "Jump to thread or project" });
+      const search = screen.getByRole("combobox", { name: "Jump to thread or project" });
       fireEvent.change(search, { target: { value: project.label } });
       fireEvent.keyDown(search, { key: "Enter" });
       scrollIntoView.mockClear();
@@ -14458,7 +14458,7 @@ describe("⌘K jump keeps the lens", () => {
 
   const jumpTo = (query: string): void => {
     fireEvent.click(screen.getByRole("button", { name: "Open jump" }));
-    const input = screen.getByRole("textbox", { name: "Jump to thread or project" });
+    const input = screen.getByRole("combobox", { name: "Jump to thread or project" });
     fireEvent.change(input, { target: { value: query } });
     fireEvent.keyDown(input, { key: "Enter" });
   };
