@@ -44,7 +44,9 @@ for (const { surface, field, grid } of SURFACES) {
         await expect(input).toBeFocused();
         await expect(input).toHaveAttribute("aria-haspopup", "grid");
         await expect(input).toHaveAttribute("aria-expanded", "true");
-        await expect(input).toHaveAttribute("aria-controls", await results.getAttribute("id") ?? "");
+        const gridId = await results.getAttribute("id");
+        expect(gridId).toBeTruthy();
+        await expect(input).toHaveAttribute("aria-controls", gridId!);
         const activeId = await input.getAttribute("aria-activedescendant");
         const activeCell = page.locator(`[id="${activeId}"]`);
         await expect(activeCell).toHaveAttribute("role", "gridcell");

@@ -314,6 +314,12 @@ describe("SidebarSearchPopup", () => {
     expect(input).toHaveAttribute("aria-autocomplete", "list");
     expect(input).toHaveAttribute("aria-expanded", "true");
     expect(input).toHaveAttribute("aria-controls", screen.getByRole("grid").id);
+
+    fireEvent.change(input, { target: { value: "zzz no thread matches this" } });
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
+    expect(input).toHaveAttribute("aria-expanded", "false");
+    expect(input).not.toHaveAttribute("aria-controls");
+    expect(input).not.toHaveAttribute("aria-activedescendant");
   });
 
   it("finds an unloaded owner match and releases the query when the palette closes", async () => {
