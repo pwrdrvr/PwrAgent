@@ -9,6 +9,10 @@ import {
   type ResolveTranscriptFilesRequest,
   type ResolveTranscriptFilesResponse,
 } from "@pwragent/shared/contracts/settings";
+import {
+  checkHostFilePathSafety,
+  resolveCanonicalPwragentRoots,
+} from "./host-path-safety";
 
 export function transcriptThreadDirectories(thread: AppServerThreadSummary): string[] {
   return [...new Set([
@@ -31,10 +35,15 @@ export function transcriptThreadDirectories(thread: AppServerThreadSummary): str
 export async function isThreadWorkspaceFile(
   resolved: string,
   thread: AppServerThreadSummary,
-  options: { tmpRoot?: string; uid?: number } = {},
+  options: { tmpRoot?: string; uid?: number; canonicalPwragentRoots?: readonly string[] } = {},
 ): Promise<boolean> {
   const directories = transcriptThreadDirectories(thread);
+  const canonicalPwragentRoots = options.canonicalPwragentRoots ?? await resolveCanonicalPwragentRoots();
   const roots = await Promise.all(directories.map((directory) => realpath(directory).catch(() => undefined)));
+  const approvedRoots = [...directories, ...roots.filter((root): root is string => root !== undefined)];
+  if (!checkHostFilePathSafety(resolved, { approvedRoots, canonicalPwragentRoots }).ok) {
+    return false;
+  }
   if (roots.some((root) => root !== undefined && isInside(root, resolved))) return true;
   const uid = options.uid ?? process.getuid?.();
   if (thread.source !== "claude" || uid === undefined) return false;
@@ -69,10 +78,21 @@ export async function resolveTranscriptFiles(
     || request.references.some((reference) => typeof reference !== "string")) {
     throw new Error("At most 128 file references may be resolved at once.");
   }
-  directories = directories.filter((directory) => path.isAbsolute(directory));
+  directories = directories.filter(
+    (directory) =>
+      path.isAbsolute(directory)
+      && checkHostFilePathSafety(directory, { approvedRoots: [directory] }).ok,
+  );
   const roots = restrictToDirectories
     ? await Promise.all(directories.map((directory) => realpath(directory).catch(() => undefined)))
     : [];
+  const canonicalRoots = roots.filter((root): root is string => root !== undefined);
+  const canonicalPwragentRoots = request.references.length > 0
+    ? await resolveCanonicalPwragentRoots()
+    : [];
+  const approvedPostRoots = canonicalRoots.length > 0
+    ? [...directories, ...canonicalRoots]
+    : directories;
   const files: ResolveTranscriptFilesResponse["files"] = [];
   // Bounded sequential stats avoid a filesystem fan-out on a large transcript.
   for (const reference of new Set(request.references)) {
@@ -81,12 +101,32 @@ export async function resolveTranscriptFiles(
     const expanded = candidate.path.startsWith("~/") || candidate.path.startsWith("~\\")
       ? path.join(os.homedir(), candidate.path.slice(2))
       : candidate.path;
+    // Check raw UNC/device/virtual/internal prefixes BEFORE `path.normalize`
+    // can collapse `//server/share` into `/server/share` on POSIX or before
+    // `realpath` can contact a network share / wake a stopped WSL distro.
+    if (
+      (path.isAbsolute(expanded) || /^[\\/]{2}/.test(expanded))
+      && !checkHostFilePathSafety(expanded, { approvedRoots: directories }).ok
+    ) {
+      continue;
+    }
     const target = path.isAbsolute(expanded)
       ? path.normalize(expanded)
       : directories[0] ? path.resolve(directories[0], expanded) : undefined;
     if (!target) continue;
+    if (!checkHostFilePathSafety(target, { approvedRoots: directories }).ok) {
+      continue;
+    }
     try {
       const resolved = await realpath(target);
+      if (
+        !checkHostFilePathSafety(resolved, {
+          approvedRoots: approvedPostRoots,
+          canonicalPwragentRoots,
+        }).ok
+      ) {
+        continue;
+      }
       if (restrictToDirectories && !roots.some((root) => root !== undefined && isInside(root, resolved))) continue;
       if (!(await stat(resolved)).isFile()) continue;
       files.push({

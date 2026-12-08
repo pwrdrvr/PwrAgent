@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { pruneReleaseStage, REQUIRED_STAGE_SRC_ASSETS } from "./prune-release-stage.mjs";
 
 const { packageManager } = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8"));
 const pinnedPnpmVersion = packageManager.match(/^pnpm@([^+]+)/)[1];
@@ -132,6 +133,54 @@ describe("deployment pnpm executable guard", () => {
     expect(() => requirePinnedNativePnpm(cli, root, { platform: "linux", run: () => result }))
       .toThrow(`expected pnpm ${pinnedPnpmVersion}`);
   });
+});
+
+it("preserves pnpm's production dependency graph when pruning a hoisted deploy", () => {
+  const root = mkdtempSync(join(tmpdir(), "pwragent-pruned-deploy-"));
+  try {
+    const pnpmCli = requirePinnedNativePnpm(process.env.npm_execpath, root);
+    const desktopRoot = join(root, "desktop");
+    const stageDir = join(root, "release-stage");
+    mkdirSync(desktopRoot);
+    writeFileSync(join(root, "package.json"), JSON.stringify({ private: true }));
+    writeFileSync(join(root, "pnpm-workspace.yaml"), "packages:\n  - desktop\nglobalPnpmfile: null\n");
+    writeFileSync(join(desktopRoot, "package.json"), JSON.stringify({
+      name: "pruned-deploy-fixture",
+      version: "1.0.0",
+      dependencies: { khroma: "2.1.0" },
+    }));
+    for (const asset of REQUIRED_STAGE_SRC_ASSETS) {
+      const assetPath = join(desktopRoot, asset);
+      mkdirSync(dirname(assetPath), { recursive: true });
+      writeFileSync(assetPath, "fixture asset");
+    }
+
+    function pnpm(args, cwd = root) {
+      const result = spawnSync(pnpmCli, args, { cwd, encoding: "utf8", timeout: 30_000 });
+      expect(result.error).toBeUndefined();
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+      return result.stdout;
+    }
+
+    pnpm(["install", "--offline", "--ignore-scripts"]);
+    pnpm([
+      "deploy", "--filter", "pruned-deploy-fixture", "--legacy", "--prod",
+      "--config.node-linker=hoisted", "--offline", "--ignore-scripts", stageDir,
+    ]);
+    const list = () => JSON.parse(pnpm(
+      ["list", "--prod", "--json", "--depth", "Infinity", "--silent", "--loglevel=error"],
+      stageDir,
+    ));
+    const before = list();
+    expect(before[0].dependencies.khroma.version).toBe("2.1.0");
+
+    pruneReleaseStage({ stageDir, desktopRoot });
+
+    expect(existsSync(join(stageDir, "node_modules/khroma/package.json"))).toBe(true);
+    expect(list()).toEqual(before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it("isolates release stages and applies patches for deployed dependencies", () => {

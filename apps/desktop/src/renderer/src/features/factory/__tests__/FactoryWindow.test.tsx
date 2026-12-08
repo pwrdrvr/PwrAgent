@@ -3813,6 +3813,10 @@ it("refreshes PR projections and autopilot linked threads when thread PR attachm
   );
   render(<FactoryWindow />);
   await load();
+  // Wait for the initial inventory-sync passive effect to dispatch before snapshotting baselines.
+  await waitFor(() => {
+    expect(factoryAutopilot).toHaveBeenCalledWith(expect.objectContaining({ action: "sync_inventory" }));
+  });
 
   // Board readiness does not include the startup effects for the loaded inventory.
   await waitFor(() => {

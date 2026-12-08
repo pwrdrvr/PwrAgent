@@ -1829,6 +1829,7 @@ function MarkdownDocumentModal(props: {
               federationTarget={federationTarget}
               label={props.target.label}
               path={props.target.path}
+              thread={thread}
               threadWorkspace={loadState.threadWorkspace}
               controlsContainer={headerControls}
               onOpenLocalFile={openLinkedFile}

@@ -17,6 +17,18 @@ import type { AppServerThreadImagePart } from "@pwragent/shared/contracts/normal
 import type { ItemCompletedNotification } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { resetCachedActiveProfileNameForTests } from "../profile";
 
+const SAMPLE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6tAAAAABJRU5ErkJggg==",
+  "base64",
+);
+const SAMPLE_WEBP = Buffer.concat([
+  Buffer.from("RIFF", "ascii"),
+  Buffer.from([0x1a, 0x00, 0x00, 0x00]),
+  Buffer.from("WEBP", "ascii"),
+  Buffer.from("VP8 ", "ascii"),
+  Buffer.from([0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00]),
+]);
+
 const protocolHandleMock = vi.fn();
 const protocolRegisterSchemesAsPrivilegedMock = vi.fn();
 
@@ -83,7 +95,7 @@ describe("transcript image protocol", () => {
       : path.join(tempDir, "worktree");
     await mkdir(sourceRoot, { recursive: true });
     const file = path.join(sourceRoot, "native (v1)#100%.png");
-    const bytes = Buffer.from([1, 2, 3]);
+    const bytes = SAMPLE_PNG;
     await writeFile(file, bytes);
     const params = {
       threadId: "native-thread", turnId: "native-turn", completedAtMs: 1,
@@ -168,7 +180,7 @@ describe("transcript image protocol", () => {
     vi.stubEnv("PWRAGENT_HOME", tempDir);
     vi.stubEnv("PWRAGENT_PROFILE", "test");
     const { materializeTranscriptImageUrlsForRenderer } = await import("../shell/transcript-image-protocol");
-    const bytes = Buffer.from([1, 2, 3]);
+    const bytes = SAMPLE_PNG;
     const digest = createHash("sha256").update(bytes).digest("hex");
     const legacyPath = path.join(tempDir, "profiles", "test", "state", "turn-input-attachments", digest, "image.png");
     await mkdir(path.dirname(legacyPath), { recursive: true });
@@ -271,7 +283,7 @@ describe("transcript image protocol", () => {
       "image.png"
     );
     await mkdir(path.dirname(imagePath), { recursive: true });
-    await writeFile(imagePath, Buffer.from([1, 2, 3]));
+    await writeFile(imagePath, SAMPLE_PNG);
 
     const result = await resolveTranscriptImageProtocolRequest(
       toProtocolUrl(imagePath),
@@ -764,7 +776,7 @@ describe("transcript image protocol", () => {
     await mkdir(path.dirname(imagePath), { recursive: true });
     const imageBytes = extension === "svg"
       ? Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>')
-      : Buffer.from([7, 8, 9]);
+      : SAMPLE_PNG;
     await writeFile(imagePath, imageBytes);
     const resolveApprovedLocalImageRoots = vi.fn(async () => [
       path.join(tempDir, "worktree"),
@@ -837,7 +849,7 @@ describe("transcript image protocol", () => {
     );
     const imagePath = path.join(agentTempDir, "pwrgit-ui-qa-overview.png");
     const sourceUrl = pathToFileURL(imagePath).toString();
-    await writeFile(imagePath, Buffer.from([10, 11, 12]));
+    await writeFile(imagePath, SAMPLE_PNG);
 
     try {
       const message = {
@@ -889,7 +901,7 @@ describe("transcript image protocol", () => {
         : "";
       const firstSnapshotPath = filePathFromProtocolUrl(firstSnapshotUrl);
       expect(path.basename(firstSnapshotPath)).toMatch(/^markdown-[a-f0-9]{64}\.png$/);
-      await expect(readFile(firstSnapshotPath)).resolves.toEqual(Buffer.from([10, 11, 12]));
+      await expect(readFile(firstSnapshotPath)).resolves.toEqual(SAMPLE_PNG);
 
       await rm(agentTempDir, { recursive: true, force: true });
 
@@ -1064,7 +1076,7 @@ describe("transcript image protocol", () => {
       path.join(os.tmpdir(), "pwragent-messaging-image-")
     );
     const imagePath = path.join(agentTempDir, "final-overview.png");
-    const imageBytes = Buffer.from([20, 21, 22, 23]);
+    const imageBytes = SAMPLE_PNG;
     await writeFile(imagePath, imageBytes);
 
     try {
@@ -1105,6 +1117,8 @@ describe("transcript image protocol", () => {
           url: `data:image/png;base64,${imageBytes.toString("base64")}`,
           sourceUrl: pathToFileURL(imagePath).toString(),
           alt: "Final overview",
+          width: 1,
+          height: 1,
         },
       ]);
 
@@ -1212,7 +1226,7 @@ describe("transcript image protocol", () => {
     const homeDir = path.join(tempDir, "home");
     const imagePath = path.join(homeDir, ".codex", "sessions", "image.webp");
     await mkdir(path.dirname(imagePath), { recursive: true });
-    await writeFile(imagePath, Buffer.from([1, 2, 3]));
+    await writeFile(imagePath, SAMPLE_WEBP);
 
     const result = await resolveTranscriptImageProtocolRequest(toProtocolUrl(imagePath), {
       env: {} as NodeJS.ProcessEnv,
@@ -1252,7 +1266,7 @@ describe("transcript image protocol", () => {
     );
     const imagePath = path.join(tempDir, "outside", "image.png");
     await mkdir(path.dirname(imagePath), { recursive: true });
-    await writeFile(imagePath, Buffer.from([1, 2, 3]));
+    await writeFile(imagePath, SAMPLE_PNG);
 
     await expect(
       resolveTranscriptImageProtocolRequest(toProtocolUrl(imagePath), {
@@ -1272,7 +1286,7 @@ describe("transcript image protocol", () => {
     const worktree = path.join(tempDir, "worktree");
     const nested = path.join(worktree, "nested");
     await mkdir(nested, { recursive: true });
-    const bytes = Buffer.from([1, 2, 3, 4]);
+    const bytes = SAMPLE_PNG;
     const files = {
       parens: path.join(worktree, "shot(1).png"),
       nestedBracket: path.join(worktree, "panel.png"),
@@ -1339,7 +1353,7 @@ describe("transcript image protocol", () => {
     const ownShot = path.join(ownDir, "running.png");
     const reboundShot = path.join(reboundDir, "panel.png");
     const otherShot = path.join(otherDir, "secret.png");
-    await Promise.all([ownShot, reboundShot, otherShot].map((file) => writeFile(file, Buffer.from([9, 8, 7]))));
+    await Promise.all([ownShot, reboundShot, otherShot].map((file) => writeFile(file, SAMPLE_PNG)));
 
     expect(antigravityThreadBrainRoots({ backend: "codex", threadId: "thread-own", homeDir })).toEqual([]);
     expect(antigravityThreadBrainRoots({ backend: "acp:antigravity", threadId: "../escape", homeDir })).toEqual([]);
@@ -1457,7 +1471,7 @@ describe("transcript image protocol", () => {
     const worktree = path.join(tempDir, "autolink-worktree");
     await mkdir(worktree, { recursive: true });
     const autolinkShot = path.join(worktree, "solo-autolink.png");
-    await writeFile(autolinkShot, Buffer.from([7, 8, 9]));
+    await writeFile(autolinkShot, SAMPLE_PNG);
     const text = `See <${pathToFileURL(autolinkShot).toString()}>`;
 
     const result = await materializeTranscriptImageUrlsForRenderer(
