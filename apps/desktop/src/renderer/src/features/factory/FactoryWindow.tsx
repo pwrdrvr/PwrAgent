@@ -9,6 +9,7 @@ import type {
 } from "@pwragent/shared/contracts/star-map-tools";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import type {
   FactoryFederationRepositoryPolicySummary,
   FactoryViewerSetPeerAutopilotModeRequest,
@@ -1719,6 +1720,66 @@ function FactoryWorkspace(props: {
     }
   }, [api?.advanceFactoryLocalStep, fleet, online, projectByKey, showToast]);
 
+  const handleControlContinuation = useCallback(async (
+    localItem: FactoryLocalItem,
+    params: {
+      action: FactoryContinuationControlAction;
+      prKey?: string;
+      prNumber?: number;
+      prUrl?: string;
+      loopEnabled?: boolean;
+    },
+  ) => {
+    const control = api?.controlFactoryThreadContinuation;
+    if (!control) return;
+    setLocalStepBusy(true);
+    setLocalStepError(undefined);
+    try {
+      const result = await control({
+        projectKey: localItem.projectKey,
+        backend: localItem.backend,
+        threadId: localItem.threadId,
+        action: params.action,
+        ...(params.prKey ? { prKey: params.prKey } : {}),
+        ...(params.prNumber !== undefined ? { prNumber: params.prNumber } : {}),
+        ...(params.prUrl ? { prUrl: params.prUrl } : {}),
+        ...(params.loopEnabled !== undefined ? { loopEnabled: params.loopEnabled } : {}),
+        ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
+        ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
+      });
+      if (params.action === "dispatch") {
+        if (result.status === "dispatched") {
+          showToast(
+            result.prNumber
+              ? `Started next chunk after PR #${result.prNumber}`
+              : "Started next chunk",
+          );
+        } else if (result.status === "already_handled") {
+          showToast("Next chunk was already started for this PR");
+        } else if (result.status === "thread_busy") {
+          showToast("Thread is already running a turn");
+        }
+      } else if (params.action === "dismiss") {
+        showToast(
+          result.prNumber
+            ? `Dismissed continuation for PR #${result.prNumber}`
+            : "Dismissed continuation",
+        );
+      } else if (params.action === "set_loop") {
+        showToast(params.loopEnabled ? "Enabled post-merge continuation loop" : "Disabled post-merge continuation loop");
+      } else if (params.action === "pause") {
+        showToast("Paused post-merge continuation for this thread");
+      } else if (params.action === "resume") {
+        showToast("Resumed post-merge continuation for this thread");
+      }
+      setLocalRefreshNonce((n) => n + 1);
+    } catch (cause) {
+      setLocalStepError(cause instanceof Error ? cause.message : "Could not update post-merge continuation.");
+    } finally {
+      setLocalStepBusy(false);
+    }
+  }, [api?.controlFactoryThreadContinuation, showToast]);
+
   // Auto-load PR detail (changed files + exact check receipts) for the selected item when missing.
   const activeDrawerKey = activeDrawerItem?.id;
   const prevAutoDetailKeyRef = useRef<string | undefined>(undefined);
@@ -2361,6 +2422,11 @@ function FactoryWorkspace(props: {
           onEditWorkflow={() => props.openPolicyOverlay(item.projectKey)}
           onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
           onAdvanceStep={(stepParams) => handleAdvanceLocalStep(localItem, stepParams)}
+          onControlContinuation={
+            api?.controlFactoryThreadContinuation
+              ? (continuationParams) => handleControlContinuation(localItem, continuationParams)
+              : undefined
+          }
         />
       );
     }
@@ -2501,6 +2567,7 @@ function FactoryWorkspace(props: {
             currentHeadOid: undefined,
             tombLabel: `Merged into ${item.baseRef}`,
           });
+          setLocalRefreshNonce((n) => n + 1);
           scheduleAutoAdvance(item.id);
         }}
         onMergeQueued={(message) => {
@@ -2962,6 +3029,7 @@ function FactoryWorkspace(props: {
                 currentHeadOid: undefined,
                 tombLabel: `Merged into ${target?.baseRef ?? "main"}`,
               });
+              setLocalRefreshNonce((n) => n + 1);
             }}
             onQueued={(itemId, message) => {
               patchRuntime(itemId, {

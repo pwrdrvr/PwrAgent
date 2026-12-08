@@ -76,8 +76,23 @@ import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-d
 import {
   createFactoryQueueSnoozeStorage,
   createFactoryReviewCoverageStorage,
+  createFactoryThreadContinuationStorage,
   createFactoryWorkflowRunStorage,
 } from "../storage/factory-admission-storage";
+import {
+  createFactoryPostMergeContinuationCoordinator,
+  type FactoryPostMergeContinuationCoordinator,
+  type ObserveMergedPullRequestInput,
+} from "../factory/factory-post-merge-continuation";
+import {
+  canonicalContinuationPrKey,
+  FACTORY_CONTINUATION_MAX_AUTO_DISPATCH_PER_SWEEP,
+  isSemiAutoContinuationPolicyEnabled,
+  type FactoryControlThreadContinuationRequest,
+  type FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { defaultThreadGitRunner } from "./thread-git-actions";
 import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
@@ -580,7 +595,7 @@ import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirect
 import { setLocalThreadSnooze } from "./thread-snooze-service";
 import { undoLocalThreadPlacement } from "./thread-placement-undo";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
-import { createThreadReviewStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
+import { createThreadReviewStorage, createThreadTodoStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
   SandboxerPrCleanupService,
   formatSandboxCleanupLines,
@@ -1735,6 +1750,8 @@ class DesktopAppServerService {
   private readonly prPollBackendByKey = new Map<string, AppServerBackendKind>();
   /** Subscribers to typed PR status transitions. */
   private readonly prStatusTransitionListeners = new Set<PrStatusTransitionListener>();
+  private factoryContinuationCoordinator: FactoryPostMergeContinuationCoordinator | undefined;
+  private readonly viewerAutoContinuationAttempted = new Set<string>();
   private readonly previousDirectoriesByBackend = new Map<
     AppServerBackendScope,
     NavigationSnapshot["directories"]
@@ -4568,8 +4585,24 @@ class DesktopAppServerService {
     };
   }
 
-  mergeFactoryPullRequest(request: FactoryMergeRequest) {
-    return performFactoryPullRequestAction("merge", request, this.factoryActionPorts());
+  async mergeFactoryPullRequest(request: FactoryMergeRequest) {
+    const result = await performFactoryPullRequestAction("merge", request, this.factoryActionPorts());
+    if (result.ok) {
+      void this.handleFactoryMergedPullRequest({
+        projectKey: request.projectKey,
+        prNumber: result.prNumber,
+        prUrl: request.prUrl,
+        headSha: result.headOid,
+        mergeCommitSha: result.mergeCommitSha,
+        source: "factory_merge",
+      }).catch((error: unknown) => {
+        appServerLog.warn("Factory post-merge continuation hook failed after merge", {
+          prNumber: result.prNumber,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    return result;
   }
 
   markFactoryPullRequestReady(request: FactoryPullRequestAction) {
@@ -4637,6 +4670,47 @@ class DesktopAppServerService {
     );
   }
 
+  private async hydrateFactoryLocalThreadSummaries(
+    threads: AppServerThreadSummary[],
+    registry: ReturnType<typeof getDesktopBackendRegistry> | undefined,
+  ): Promise<NavigationThreadSummary[]> {
+    if (threads.length === 0) return [];
+    const overlayStore = this.getOverlayStore();
+    const threadIdsByBackend = new Map<AppServerBackendKind, Set<string>>();
+    for (const thread of threads) {
+      const ids = threadIdsByBackend.get(thread.source) ?? new Set<string>();
+      ids.add(thread.id);
+      threadIdsByBackend.set(thread.source, ids);
+    }
+    const overlayEntries = await Promise.all(
+      [...threadIdsByBackend.entries()].map(async ([backend, ids]) => [
+        backend,
+        await overlayStore.getThreadOverlayStates({ backend, threadIds: [...ids] }),
+      ] as const),
+    );
+    const overlaysByBackend = new Map(overlayEntries);
+    return threads.map((thread) => {
+      const overlay = overlaysByBackend.get(thread.source)?.[thread.id];
+      const threadKey = buildThreadIdentityKey(thread.source, thread.id);
+      const rawPrs = this.attachedPrsByThreadKey.get(threadKey)?.prs ?? overlay?.prs;
+      const prs = Array.isArray(rawPrs) && rawPrs.length > 0
+        ? this.canonicalizePrs(rawPrs)
+        : undefined;
+      const worktreePath = this.resolveThreadWorkingStatePath(thread);
+      const cached = worktreePath
+        ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
+        : undefined;
+      return {
+        ...thread,
+        ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
+        ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
+        ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
+        ...(prs ? { prs } : {}),
+        ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
+      } as unknown as NavigationThreadSummary;
+    });
+  }
+
   private async readLocalOnlyFactoryItems(
     projectKeys: readonly string[],
     options?: {
@@ -4653,6 +4727,27 @@ class DesktopAppServerService {
     }
     let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
     const workflowRunStore = createFactoryWorkflowRunStorage();
+    let continuationByThreadKey = new Map<string, ReturnType<ReturnType<typeof createFactoryThreadContinuationStorage>["list"]>[number]>();
+    try {
+      const continuationStore = createFactoryThreadContinuationStorage();
+      continuationByThreadKey = new Map(
+        continuationStore.list(2000).map((record) => [`${record.backend}:${record.threadId}`, record]),
+      );
+    } catch {
+      continuationByThreadKey = new Map();
+    }
+    const openTodosByThreadKey = new Map<string, ThreadTodo[]>();
+    try {
+      const todoStore = createThreadTodoStorage();
+      for (const todo of todoStore.list({ status: "open", limit: 2000 })) {
+        const key = `${todo.backend}:${todo.threadId}`;
+        const bucket = openTodosByThreadKey.get(key);
+        if (bucket) bucket.push(todo);
+        else openTodosByThreadKey.set(key, [todo]);
+      }
+    } catch {
+      // Storage may be unavailable before owner state initializes.
+    }
     const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
     const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
     const repoWorkflows = await this.readRepoFactoryWorkflows(projectKeys, { allowUntrackedProjects: true });
@@ -4663,18 +4758,7 @@ class DesktopAppServerService {
           const localThreads = registry
             ? await registry.listThreads({ callerReason: "factory-local-items", enrichDirectories: true })
             : [];
-          const hydratedLocal = await hydrateRetainedThreadOverlayData(this.getOverlayStore(), localThreads);
-          const withGit = hydratedLocal.map((thread) => {
-            const worktreePath = this.resolveThreadWorkingStatePath(thread);
-            const cached = worktreePath
-              ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
-              : undefined;
-            const summary = {
-              ...thread,
-              ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
-            } as unknown as NavigationThreadSummary;
-            return summary;
-          });
+          const withGit = await this.hydrateFactoryLocalThreadSummaries(localThreads, registry);
           if (!options?.includeLegacyFederatedPeerIds || options.includeLegacyFederatedPeerIds.size === 0) {
             return withGit;
           }
@@ -4704,9 +4788,12 @@ class DesktopAppServerService {
           }
         },
         readWorkflowRun: (backend, threadId) => workflowRunStore.get(backend, threadId),
+        readContinuationRecord: (backend, threadId) => continuationByThreadKey.get(`${backend}:${threadId}`),
+        listOpenThreadTodos: (identity) => openTodosByThreadKey.get(`${identity.backend}:${identity.threadId}`) ?? [],
         readWorkflowLibrary: () => library,
         readRepoWorkflow: (projectKey) => repoWorkflows.get(projectKey),
         readProjectAutopilotMode: (projectKey) => factoryConfig?.projectPolicies?.[projectKey]?.autopilotMode ?? "off",
+        readProjectAutoContinueAfterMerge: (projectKey) => factoryConfig?.projectPolicies?.[projectKey]?.autoContinueAfterMerge === true,
         projectLabel: (projectKey) => {
           const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
           return path.basename(folder) || folder;
@@ -4812,6 +4899,19 @@ class DesktopAppServerService {
         .map((peer) => peer.target.instanceId),
     );
     const requestedRepoKeys = [...viewerProjectsByRepoKey.keys()];
+    const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+    const viewerContinuationPolicyByRepoKey = new Map<string, {
+      autopilotMode: import("@pwragent/shared/factory-autopilot").FactoryAutopilotMode;
+      autoContinueAfterMerge: boolean;
+    }>();
+    for (const [repoKey, viewerProject] of viewerProjectsByRepoKey.entries()) {
+      const policy = factoryConfig?.projectPolicies?.[viewerProject.projectKey];
+      if (!policy) continue;
+      viewerContinuationPolicyByRepoKey.set(repoKey, {
+        autopilotMode: policy.autopilotMode ?? "off",
+        autoContinueAfterMerge: policy.autoContinueAfterMerge === true,
+      });
+    }
 
     const [localItems, peerBuckets] = await Promise.all([
       localProjectKeys.length > 0
@@ -4836,6 +4936,7 @@ class DesktopAppServerService {
                 instanceLabel: peer.shortLabel ?? peer.label,
                 peerStatus: "connected",
                 viewerProjectsByRepoKey,
+                viewerContinuationPolicyByRepoKey,
               });
             } catch {
               return [];
@@ -4852,6 +4953,7 @@ class DesktopAppServerService {
       seen.add(item.key);
       merged.push(item);
     }
+    this.scheduleAutoEligibleContinuationDispatches(merged);
     return merged;
   }
 
@@ -5221,6 +5323,286 @@ class DesktopAppServerService {
     }
     const { instanceId: _ignored, ...ownerRequest } = request;
     return await this.advanceFactoryLocalStepForOwner(ownerRequest);
+  }
+
+  private getFactoryPostMergeContinuationCoordinator(): FactoryPostMergeContinuationCoordinator {
+    if (this.factoryContinuationCoordinator) return this.factoryContinuationCoordinator;
+    this.factoryContinuationCoordinator = createFactoryPostMergeContinuationCoordinator({
+      listLocalThreads: async () => {
+        let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+        try {
+          registry = getDesktopBackendRegistry();
+        } catch {
+          registry = undefined;
+        }
+        if (!registry) return [];
+        const localThreads = await registry.listThreads({
+          callerReason: "factory-post-merge-continuation",
+          enrichDirectories: true,
+        });
+        return await this.hydrateFactoryLocalThreadSummaries(localThreads, registry);
+      },
+      listOpenThreadTodos: (identity) => {
+        try {
+          return createThreadTodoStorage().list({ status: "open", backend: identity.backend, threadId: identity.threadId });
+        } catch {
+          return [];
+        }
+      },
+      readContinuation: (backend, threadId) => {
+        try {
+          return createFactoryThreadContinuationStorage().get(backend, threadId);
+        } catch {
+          return undefined;
+        }
+      },
+      saveContinuation: (record) => createFactoryThreadContinuationStorage().upsert(record),
+      hasActiveTurn: (identity) => {
+        try {
+          return getDesktopBackendRegistry().getActiveTurnForThread(identity) !== undefined;
+        } catch {
+          return false;
+        }
+      },
+      isLiveReviewRunning: (identity) => {
+        try {
+          for (const live of getDesktopBackendRegistry().reviewsInProgress()) {
+            if (live.parentBackend === identity.backend && live.parentThreadId === identity.threadId) {
+              return true;
+            }
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      },
+      readProjectPolicy: (projectKey) => {
+        const policy = getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[projectKey];
+        return {
+          autopilotMode: policy?.autopilotMode ?? "off",
+          autoContinueAfterMerge: policy?.autoContinueAfterMerge === true,
+        };
+      },
+      readHeadOid: async (cwd) => {
+        try {
+          const out = (await defaultThreadGitRunner(cwd, ["rev-parse", "HEAD"], { timeoutMs: 5_000 })).trim();
+          return /^[0-9a-f]{7,64}$/i.test(out) ? out : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      submitThreadReply: async ({ backend, threadId, prompt }) => {
+        const result = await getDesktopBackendRegistry().submitThreadReply(
+          {
+            backend,
+            threadId,
+            input: [{ type: "text", text: prompt }],
+          },
+          "desktop",
+        );
+        return { turnId: "turnId" in result && typeof result.turnId === "string" ? result.turnId : undefined };
+      },
+      onContinuationChanged: (identity) => {
+        const at = Date.now();
+        try {
+          getDesktopBackendRegistry().publishLocalEvent({
+            backend: identity.backend,
+            notification: {
+              method: "thread/todos/changed",
+              params: { backend: identity.backend, threadId: identity.threadId, at },
+            },
+          });
+        } catch {
+          // Registry may not be active in isolated unit tests.
+        }
+        try {
+          getExistingDesktopFederationRuntime()?.publishThreadTodosChanged({
+            backend: identity.backend,
+            threadId: identity.threadId,
+            at,
+          });
+        } catch {
+          // Federation runtime may not be active.
+        }
+      },
+      onLog: (level, message, details) => {
+        if (level === "warn") appServerLog.warn(message, details);
+        else appServerLog.info(message, details);
+      },
+    });
+    return this.factoryContinuationCoordinator;
+  }
+
+  async controlFactoryThreadContinuationForOwner(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+  ): Promise<FactoryControlThreadContinuationResult> {
+    const ownedProjectKey = request.ownerProjectKey ?? request.projectKey;
+    return await this.getFactoryPostMergeContinuationCoordinator().controlThreadContinuation({
+      ...request,
+      projectKey: ownedProjectKey,
+    });
+  }
+
+  async controlFactoryThreadContinuation(
+    request: FactoryControlThreadContinuationRequest,
+  ): Promise<FactoryControlThreadContinuationResult> {
+    if (request.instanceId) {
+      const remote = this.resolveRemoteFactoryPeer(request.instanceId);
+      if (remote) {
+        const remoteBackend = remote.federation.remoteBackend(remote.peer.target);
+        if (!remoteBackend.controlFactoryThreadContinuation) {
+          throw new Error(
+            `${remote.peer.shortLabel ?? remote.peer.label} does not support remote Factory post-merge continuation.`,
+          );
+        }
+        const { instanceId: _ignored, ...wireRequest } = request;
+        return await remoteBackend.controlFactoryThreadContinuation({
+          ...wireRequest,
+          projectKey: request.ownerProjectKey ?? request.projectKey,
+        });
+      }
+    }
+    const { instanceId: _ignored, ...ownerRequest } = request;
+    return await this.controlFactoryThreadContinuationForOwner(ownerRequest);
+  }
+
+  async observeMergedPrForFactoryContinuation(input: ObserveMergedPullRequestInput): Promise<void> {
+    await this.getFactoryPostMergeContinuationCoordinator().observeMergedPullRequest(input);
+  }
+
+  async runFactoryStrandedContinuationSweep(options?: {
+    autoDispatch?: boolean;
+  }): Promise<void> {
+    const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+    const trackedKeys = new Set(
+      Object.entries(factoryConfig?.tracking ?? {})
+        .filter(([, tracked]) => Boolean(tracked))
+        .map(([key]) => key),
+    );
+    await this.getFactoryPostMergeContinuationCoordinator().runStrandedContinuationSweep({
+      ...(trackedKeys.size > 0 ? { trackedProjectKeys: trackedKeys } : {}),
+      autoDispatch: options?.autoDispatch ?? true,
+    });
+  }
+
+  private scheduleAutoEligibleContinuationDispatches(items: readonly FactoryLocalItem[]): void {
+    const eligible = items.filter((item) => item.continuation?.autoEligible === true);
+    if (eligible.length === 0) return;
+    let queued = 0;
+    for (const item of eligible) {
+      if (queued >= FACTORY_CONTINUATION_MAX_AUTO_DISPATCH_PER_SWEEP) break;
+      const continuation = item.continuation!;
+      const attemptKey = `${item.key}:${continuation.mergedPr.prKey}`;
+      if (this.viewerAutoContinuationAttempted.has(attemptKey)) continue;
+      this.viewerAutoContinuationAttempted.add(attemptKey);
+      if (this.viewerAutoContinuationAttempted.size > 500) {
+        const first = this.viewerAutoContinuationAttempted.values().next().value;
+        if (first) this.viewerAutoContinuationAttempted.delete(first);
+      }
+      queued++;
+      void this.controlFactoryThreadContinuation({
+        projectKey: item.projectKey,
+        backend: item.backend,
+        threadId: item.threadId,
+        action: "dispatch",
+        prKey: continuation.mergedPr.prKey,
+        prNumber: continuation.mergedPr.prNumber,
+        prUrl: continuation.mergedPr.prUrl,
+        automatic: true,
+        ...(item.peer?.instanceId ? { instanceId: item.peer.instanceId } : {}),
+        ...(item.ownerProjectKey ? { ownerProjectKey: item.ownerProjectKey } : {}),
+      }).catch((error: unknown) => {
+        appServerLog.warn("Automatic Factory post-merge continuation failed", {
+          itemKey: item.key,
+          prKey: continuation.mergedPr.prKey,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+
+  private async handleFactoryMergedPullRequest(input: {
+    projectKey: string;
+    prNumber: number;
+    prUrl: string;
+    headSha?: string;
+    mergeCommitSha?: string;
+    source: "factory_merge";
+  }): Promise<void> {
+    const prKey = canonicalContinuationPrKey({ url: input.prUrl, number: input.prNumber });
+    if (!prKey) return;
+    // Record the merge in local prStatusRegistry so local overlays and
+    // transition observers see `lifecycleState: "merged"` immediately.
+    const ref = parsePullRequestReferenceUrl(input.prUrl);
+    if (ref) {
+      await this.loadPrStatusRegistry();
+      const identity = { provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number, url: ref.url };
+      const statusKey = getPrStatusKey(identity);
+      const current = this.prStatusRegistry.get(statusKey)?.pr;
+      if (current?.lifecycleState !== "merged") {
+        const observedAt = this.nextPrObservationTimestamp();
+        const mergedPr: PrSummary = {
+          ...(current ?? { ...identity, state: "unknown" as const }),
+          ...identity,
+          lifecycleState: "merged",
+          mergeQueue: undefined,
+          mergedAt: Date.now(),
+          ...(input.headSha ? { headSha: input.headSha } : {}),
+        };
+        const { changed } = this.rememberPrStatuses([mergedPr], observedAt, "factory-merge");
+        if (changed.length > 0) {
+          void this.writePrStatusesToCache(changed, observedAt).catch(() => undefined);
+        }
+      }
+    }
+    // 1. Check local owning threads immediately (idempotent with transition observer).
+    await this.observeMergedPrForFactoryContinuation({
+      prKey,
+      prNumber: input.prNumber,
+      prUrl: input.prUrl,
+      headSha: input.headSha,
+      mergeCommitSha: input.mergeCommitSha,
+      mergedAt: Date.now(),
+      source: input.source,
+    });
+    // 2. Prompt any connected remote owning peer to refresh the merged PR's status
+    // so its own owner-side continuation observer catches up immediately.
+    const federation = getExistingDesktopFederationRuntime();
+    if (federation) {
+      const federatedThreads = await this.readFactoryFederatedThreads().catch(() => []);
+      const remoteOwners = federatedThreads.filter((thread) =>
+        thread.federation?.ref.target.scope === "remote"
+        && (thread.prs ?? []).some((pr) => canonicalContinuationPrKey(pr) === prKey));
+      await Promise.all(
+        remoteOwners.slice(0, 4).map(async (thread) => {
+          const target = thread.federation?.ref.target;
+          if (target?.scope !== "remote") return;
+          const peer = this.resolveRemoteFactoryPeer(target.instanceId);
+          if (!peer) return;
+          try {
+            await peer.federation.remoteBackend(peer.peer.target).refreshThreadPullRequests({
+              backend: thread.source,
+              threadId: thread.id,
+            });
+          } catch {
+            // Peer may be offline or older; stranded check will catch up on reconnect.
+          }
+        }),
+      );
+    }
+    // 3. If this project has Semi-auto continuation enabled on this viewer, also
+    // check connected federated peers for any remote owning thread of this PR.
+    const policy = getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[input.projectKey];
+    if (!isSemiAutoContinuationPolicyEnabled(policy?.autopilotMode, policy?.autoContinueAfterMerge)) {
+      return;
+    }
+    const items = await this.readFactoryLocalItems({ projectKeys: [input.projectKey] }).catch(() => []);
+    const remoteMatches = items.filter(
+      (item) => Boolean(item.peer?.instanceId) && item.continuation?.mergedPr.prKey === prKey,
+    );
+    if (remoteMatches.length > 0) {
+      this.scheduleAutoEligibleContinuationDispatches(remoteMatches);
+    }
   }
 
   readFactoryProjectsBatch(request: FactoryProjectsBatchRequest) {
@@ -13241,6 +13623,8 @@ class DesktopAppServerService {
     this.transcriptPrSubscriptions.clear();
     this.prPollBackendByKey.clear();
     this.prStatusTransitionListeners.clear();
+    this.factoryContinuationCoordinator = undefined;
+    this.viewerAutoContinuationAttempted.clear();
     this.prAutoDispatchCoordinator?.close();
     this.prAutoDispatchCoordinator = undefined;
     this.prReviewOfferUnsubscribe?.();

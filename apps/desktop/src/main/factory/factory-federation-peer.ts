@@ -1,6 +1,12 @@
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FederationConnectionState } from "@pwragent/shared/contracts/federation";
+import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
+import {
+  applyViewerContinuationPolicy,
+  type FactoryContinuationControlAction,
+  type FactoryControlThreadContinuationRequest,
+} from "@pwragent/shared/factory-continuation";
 import {
   buildRemoteFactoryProjectKey,
   collectCanonicalRepositoryKeys,
@@ -30,6 +36,7 @@ import type {
   FactorySyncRefineryAssignmentRequest,
 } from "@pwragent/shared/factory-refinery";
 import {
+  disposeLocalThread,
   FACTORY_PEER_LOCAL_ITEMS_LIMIT,
   type FactoryAdvanceLocalStepOverrideKind,
   type FactoryAdvanceLocalStepRequestPayload,
@@ -290,6 +297,80 @@ export function validateFactorySetPeerAutopilotModeRequest(
   };
 }
 
+const VALID_CONTINUATION_ACTIONS = new Set<FactoryContinuationControlAction>([
+  "dispatch",
+  "dismiss",
+  "set_loop",
+  "pause",
+  "resume",
+]);
+
+export function validateFactoryRemoteControlContinuationRequest(
+  raw: unknown,
+): Omit<FactoryControlThreadContinuationRequest, "instanceId"> {
+  const record = assertRecord(raw, "Factory continuation control request");
+  const projectKey = readBoundedString(record.projectKey, "projectKey", 1024)!;
+  if (typeof record.backend !== "string" || !isAppServerBackendKind(record.backend)) {
+    throw new Error("Invalid thread backend.");
+  }
+  const threadId = readBoundedString(record.threadId, "threadId", 256)!;
+  if (
+    typeof record.action !== "string"
+    || !VALID_CONTINUATION_ACTIONS.has(record.action as FactoryContinuationControlAction)
+  ) {
+    throw new Error("Invalid Factory continuation action.");
+  }
+  const action = record.action as FactoryContinuationControlAction;
+  const prKey = readBoundedString(record.prKey, "prKey", 256, false);
+  const prUrl = readBoundedString(record.prUrl, "prUrl", 512, false);
+  const mergeCommitSha = readBoundedString(record.mergeCommitSha, "mergeCommitSha", 64, false);
+  if (mergeCommitSha && !HEX_OID_RE.test(mergeCommitSha)) {
+    throw new Error("Invalid mergeCommitSha.");
+  }
+  let prNumber: number | undefined;
+  if (record.prNumber !== undefined) {
+    if (typeof record.prNumber !== "number" || !Number.isSafeInteger(record.prNumber) || record.prNumber <= 0) {
+      throw new Error("prNumber must be a positive integer.");
+    }
+    prNumber = record.prNumber;
+  }
+  if (record.loopEnabled !== undefined && typeof record.loopEnabled !== "boolean") {
+    throw new Error("loopEnabled must be a boolean.");
+  }
+  if (action === "set_loop" && typeof record.loopEnabled !== "boolean") {
+    throw new Error("loopEnabled is required for set_loop.");
+  }
+  let pauseDurationMs: number | undefined;
+  if (record.pauseDurationMs !== undefined) {
+    if (
+      typeof record.pauseDurationMs !== "number"
+      || !Number.isFinite(record.pauseDurationMs)
+      || record.pauseDurationMs <= 0
+    ) {
+      throw new Error("pauseDurationMs must be a positive number.");
+    }
+    pauseDurationMs = Math.min(record.pauseDurationMs, 30 * 24 * 60 * 60 * 1000);
+  }
+  if (record.automatic !== undefined && typeof record.automatic !== "boolean") {
+    throw new Error("automatic must be a boolean.");
+  }
+  const ownerProjectKey = readBoundedString(record.ownerProjectKey, "ownerProjectKey", 1024, false);
+  return {
+    projectKey,
+    backend: record.backend,
+    threadId,
+    action,
+    ...(prKey ? { prKey } : {}),
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(prUrl ? { prUrl } : {}),
+    ...(mergeCommitSha ? { mergeCommitSha } : {}),
+    ...(record.loopEnabled !== undefined ? { loopEnabled: record.loopEnabled } : {}),
+    ...(pauseDurationMs !== undefined ? { pauseDurationMs } : {}),
+    ...(record.automatic !== undefined ? { automatic: record.automatic } : {}),
+    ...(ownerProjectKey ? { ownerProjectKey } : {}),
+  };
+}
+
 export function validateFactorySyncRefineryAssignmentRequest(
   raw: unknown,
 ): FactorySyncRefineryAssignmentRequest {
@@ -546,9 +627,22 @@ export function remapPeerLocalItemsForViewer(params: {
   instanceLabel: string;
   peerStatus?: FederationConnectionState;
   viewerProjectsByRepoKey: ReadonlyMap<string, { projectKey: string; projectLabel: string }>;
+  viewerContinuationPolicyByRepoKey?: ReadonlyMap<string, {
+    autopilotMode: FactoryAutopilotMode;
+    autoContinueAfterMerge: boolean;
+  }>;
+  now?: number;
 }): FactoryLocalItem[] {
-  const { items, instanceId, instanceLabel, peerStatus = "connected", viewerProjectsByRepoKey } = params;
+  const {
+    items,
+    instanceId,
+    instanceLabel,
+    peerStatus = "connected",
+    viewerProjectsByRepoKey,
+    viewerContinuationPolicyByRepoKey,
+  } = params;
   const online = peerStatus === "connected";
+  const now = params.now ?? Date.now();
   const result: FactoryLocalItem[] = [];
   const seenKeys = new Set<string>();
 
@@ -567,6 +661,23 @@ export function remapPeerLocalItemsForViewer(params: {
     const key: `thread:${string}` = `thread:${instanceId}:${item.backend}:${threadId}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
+
+    const viewerPolicy = viewerContinuationPolicyByRepoKey?.get(normalizedRepo);
+    const continuation = item.continuation
+      ? applyViewerContinuationPolicy(item.continuation, viewerPolicy)
+      : undefined;
+    const disposition = continuation && continuation.autoEligible !== item.continuation?.autoEligible
+      ? disposeLocalThread({
+        plan: item.plan,
+        autopilotMode: viewerPolicy?.autopilotMode ?? "off",
+        headOid: item.headOid,
+        agentRunning: item.agentRunning,
+        idleSinceAt: item.idleSinceAt,
+        now,
+        run: item.run,
+        continuation,
+      })
+      : item.disposition;
 
     result.push({
       ...item,
@@ -587,6 +698,8 @@ export function remapPeerLocalItemsForViewer(params: {
         instanceLabel,
         status: peerStatus,
       },
+      ...(continuation ? { continuation } : {}),
+      disposition,
     });
   }
 

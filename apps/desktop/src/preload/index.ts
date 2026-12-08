@@ -175,6 +175,7 @@ import {
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../shared/ipc";
@@ -192,6 +193,10 @@ import type {
   FactoryReadLocalItemsRequest,
   FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
+import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../shared/ipc";
 import {
   USAGE_ACTIVITY_OPEN_THREAD_CHANNEL,
@@ -3180,6 +3185,10 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke(FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, request),
   openFactoryLocalPullRequest: (request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload> =>
     ipcRenderer.invoke(FACTORY_OPEN_LOCAL_PR_CHANNEL, request),
+  controlFactoryThreadContinuation: (
+    request: FactoryControlThreadContinuationRequest,
+  ): Promise<FactoryControlThreadContinuationResult> =>
+    ipcRenderer.invoke(FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, request),
   listFactoryProjectSkills: (request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse> =>
     ipcRenderer.invoke(FACTORY_LIST_PROJECT_SKILLS_CHANNEL, request),
   readFactoryWorkflowLibrary: (): Promise<FactoryWorkflowLibrarySnapshot> =>

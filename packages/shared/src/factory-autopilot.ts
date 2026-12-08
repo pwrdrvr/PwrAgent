@@ -108,6 +108,8 @@ export interface FactoryLocalProjectPolicy {
   enabledTrackers?: Array<"local" | "github" | "linear">;
   /** Profile-local standing merge authority toggle; repo .pwragent/FACTORY.md can never grant this. */
   standingMergeAuthority?: boolean;
+  /** Profile-local Semi-auto post-merge continuation toggle for multi-PR threads. */
+  autoContinueAfterMerge?: boolean;
   reviewPolicy?: Partial<FactoryPolicy["review"]> & {
     /** Human approval seats by assessed risk band. A scalar applies to all bands. */
     requiredReviewers?: FactorySeatCount | Partial<Record<FactoryRiskBand, FactorySeatCount>>;
@@ -133,6 +135,7 @@ export interface FactoryPolicy {
     mode: FactoryAutopilotMode;
     dailySpendUsd: number;
     maxConcurrentRuns: number;
+    autoContinueAfterMerge?: boolean;
   };
   intake: {
     linearTeam?: string;

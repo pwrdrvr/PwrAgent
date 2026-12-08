@@ -319,6 +319,7 @@ export function FactoryLocalAutopilotPanel(props: {
       : "off";
   const allowLowRisk = snapshot?.policy.riskRouting?.allowLowRiskFastPath !== false;
   const allowGithubApproved = snapshot?.policy.riskRouting?.allowGithubApprovedReady !== false;
+  const autoContinueAfterMerge = snapshot?.policy.autopilot.autoContinueAfterMerge === true;
   const reviewPreset: ReviewPolicyPreset = snapshot ? inferReviewPolicyPreset(snapshot) : "risky";
   const preferredBackend = snapshot?.policy.preferredBackend || backendOptions[0]?.value || "codex";
   const policySource = snapshot?.policySource
@@ -482,6 +483,27 @@ export function FactoryLocalAutopilotPanel(props: {
             : AUTOPILOT_MODE_HELP[effectiveMode]}
         </div>
       </div>
+
+      {effectiveMode === "semi_auto" || autoContinueAfterMerge ? (
+        <div className="factory-ap-toggle">
+          <button
+            type="button"
+            className="factory-switch"
+            role="switch"
+            aria-checked={autoContinueAfterMerge}
+            aria-label="Auto-continue multi-PR threads after merge"
+            data-testid="factory-auto-continue-toggle"
+            disabled={Boolean(busy)}
+            onClick={() => applyPatch({ autoContinueAfterMerge: !autoContinueAfterMerge })}
+          />
+          <div>
+            <div className="factory-ap-toggle__title">Auto-continue multi-PR threads after merge</div>
+            <div className="factory-ap-help">
+              Automatically send the next chunk to a thread (local or federated) when its PR merges and unchecked plan steps or a continuation loop remain.
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {workflowLibrary && onSaveWorkflowLibrary ? (
         <FactoryWorkflowSection

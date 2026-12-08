@@ -5,6 +5,10 @@ import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
 import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
 import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
+import type {
   FactoryPeerProjectsRequest,
   FactoryPeerProjectsResponse,
   FactoryPeerPrStatesRequest,
@@ -1597,6 +1601,9 @@ export class DesktopFederationRuntime {
     readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
     setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
     syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
+    controlThreadContinuation?: (
+      request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    ) => Promise<FactoryControlThreadContinuationResult>;
   };
 
   setFactoryPeerHandler(
@@ -1614,6 +1621,9 @@ export class DesktopFederationRuntime {
           readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
           setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
           syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
+          controlThreadContinuation?: (
+            request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+          ) => Promise<FactoryControlThreadContinuationResult>;
         }
       | undefined,
   ): void {
@@ -9969,6 +9979,15 @@ function localBackendOperations(
         throw new Error("Factory Refinery assignment sync is unavailable on this instance.");
       }
       return await handler.syncRefineryAssignment(request);
+    },
+    async controlFactoryThreadContinuation(
+      request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    ): Promise<FactoryControlThreadContinuationResult> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.controlThreadContinuation) {
+        throw new Error("Factory post-merge continuation is unavailable on this instance.");
+      }
+      return await handler.controlThreadContinuation(request);
     },
   };
 }

@@ -1,4 +1,5 @@
 import { useMemo, useState, type RefObject } from "react";
+import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
   inspectOpenPrNowOverride,
   resolveStepPromptText,
@@ -34,6 +35,13 @@ export function FactoryLocalDrawer(props: {
     branchName?: string;
     draft?: boolean;
   }) => Promise<void> | void;
+  onControlContinuation?: (params: {
+    action: FactoryContinuationControlAction;
+    prKey?: string;
+    prNumber?: number;
+    prUrl?: string;
+    loopEnabled?: boolean;
+  }) => Promise<void> | void;
 }) {
   const {
     item,
@@ -51,6 +59,7 @@ export function FactoryLocalDrawer(props: {
     onEditWorkflow,
     onSetupSemiAuto,
     onAdvanceStep,
+    onControlContinuation,
   } = props;
 
   const [activeTab, setActiveTab] = useState<"overview" | "log">("overview");
@@ -66,6 +75,9 @@ export function FactoryLocalDrawer(props: {
   const behind = item.git.baseBehindCommitCount ?? (item.git.isBehindBase ? 1 : 0);
   const overrideInfo = useMemo(() => inspectOpenPrNowOverride(item.plan), [item.plan]);
   const isHeld = Boolean(item.run?.heldUntil && item.run.heldUntil > Date.now());
+  const continuation = item.continuation;
+  const continuationLoopEnabled = continuation?.loopEnabled ?? item.continuationLoopEnabled ?? false;
+  const continuationPaused = Boolean(continuation?.pausedUntil && continuation.pausedUntil > Date.now());
 
   const resolvedNextPrompt = nextStep?.step.kind === "prompt"
     ? resolveStepPromptText(nextStep.step, item.projectKey, snippets)
@@ -241,6 +253,113 @@ export function FactoryLocalDrawer(props: {
 
       <div className="factory-drawer__body">
         {error ? <p className="factory-banner" role="alert">{error}</p> : null}
+
+        {continuation && onControlContinuation ? (
+          <section className="factory-decision-card factory-continuation-card" data-testid="factory-continuation-card">
+            <div className="factory-decision-card__eyebrow">
+              PR #{continuation.mergedPr.prNumber} merged
+              {continuation.waveCount > 0 ? ` · Wave ${continuation.waveCount + 1}` : ""}
+              {continuation.stranded ? " · caught up" : ""}
+              {item.peer ? ` · ${item.peer.instanceLabel}` : ""}
+            </div>
+            {continuation.plan ? (
+              <div className="factory-continuation-plan">
+                <div className="factory-continuation-plan__head">
+                  <strong>{continuation.plan.cardTitle}</strong>
+                  <span>
+                    {continuation.plan.completedSteps} of {continuation.plan.totalSteps} done · {continuation.plan.remainingSteps} remaining
+                  </span>
+                </div>
+                {continuation.plan.nextSteps.length > 0 ? (
+                  <ul className="factory-continuation-steps">
+                    {continuation.plan.nextSteps.map((stepText, idx) => (
+                      <li key={`${idx}-${stepText}`}>{stepText}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : (
+              <p className="factory-ap-help">
+                Multi-PR continuation loop is enabled for this thread. Start the next chunk on a fresh branch from <code>{item.baseBranch}</code>.
+              </p>
+            )}
+            {continuation.status === "failed" && continuation.lastError ? (
+              <p className="factory-banner" role="alert">{continuation.lastError}</p>
+            ) : null}
+            <div className="factory-decision-card__actions">
+              <button
+                type="button"
+                className="button button--primary"
+                data-testid="factory-continuation-start"
+                disabled={busy}
+                onClick={() => onControlContinuation({
+                  action: "dispatch",
+                  prKey: continuation.mergedPr.prKey,
+                  prNumber: continuation.mergedPr.prNumber,
+                  prUrl: continuation.mergedPr.prUrl,
+                })}
+              >
+                {continuation.status === "failed" ? "Retry next chunk" : "Start next chunk"}
+              </button>
+              <button
+                type="button"
+                className="button button--secondary"
+                data-testid="factory-continuation-dismiss"
+                disabled={busy}
+                onClick={() => onControlContinuation({
+                  action: "dismiss",
+                  prKey: continuation.mergedPr.prKey,
+                  prNumber: continuation.mergedPr.prNumber,
+                  prUrl: continuation.mergedPr.prUrl,
+                })}
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                className="button button--ghost"
+                onClick={() => onOpenThread(item.threadRef)}
+              >
+                <ThreadIcon size={13} /> Open thread
+              </button>
+            </div>
+            <div className="factory-decision-card__autopilot">
+              <span>
+                {continuationPaused
+                  ? "Auto-continuation is paused for this thread."
+                  : continuation.autoEligible
+                    ? "Semi-auto continuation is active for this project."
+                    : continuationLoopEnabled
+                      ? "Continuation loop is on for this thread."
+                      : "Next waves surface here when each PR merges."}
+              </span>
+              <div className="factory-continuation-card__toggles">
+                <button
+                  type="button"
+                  className="button button--ghost factory-btn--sm"
+                  disabled={busy}
+                  onClick={() => onControlContinuation({
+                    action: continuationPaused ? "resume" : "pause",
+                  })}
+                >
+                  {continuationPaused ? "Resume continuation" : "Pause continuation"}
+                </button>
+                <button
+                  type="button"
+                  className="button button--ghost factory-btn--sm"
+                  data-testid="factory-continuation-loop-toggle"
+                  disabled={busy}
+                  onClick={() => onControlContinuation({
+                    action: "set_loop",
+                    loopEnabled: !continuationLoopEnabled,
+                  })}
+                >
+                  {continuationLoopEnabled ? "Loop: On" : "Loop: Off"}
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : null}
 
         <section className="factory-prepr-stepper" data-testid="factory-prepr-stepper">
           <div className="factory-prepr-stepper__head">
@@ -502,6 +621,20 @@ export function FactoryLocalDrawer(props: {
                 </button>
               </>
             )}
+            {!continuation && onControlContinuation ? (
+              <button
+                type="button"
+                className="button button--ghost factory-btn--sm"
+                data-testid="factory-continuation-loop-toggle"
+                disabled={busy}
+                onClick={() => onControlContinuation({
+                  action: "set_loop",
+                  loopEnabled: !continuationLoopEnabled,
+                })}
+              >
+                {continuationLoopEnabled ? "Continue after merge: On" : "Continue after merge"}
+              </button>
+            ) : null}
           </div>
         </section>
 

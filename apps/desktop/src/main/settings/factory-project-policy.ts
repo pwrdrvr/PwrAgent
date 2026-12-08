@@ -37,6 +37,7 @@ function isFactoryProjectPolicy(value: unknown): value is FactoryLocalProjectPol
     maxConcurrentRuns: integer(1, 20),
     enabledTrackers: trackerList,
     standingMergeAuthority: bool,
+    autoContinueAfterMerge: bool,
     riskRouting: (routing) => matchesFields(routing, riskValidators),
     reviewPolicy: (review) => matchesFields(review, reviewValidators),
   } satisfies Record<keyof FactoryLocalProjectPolicy, Validator>);
@@ -57,6 +58,7 @@ const fields = [
   ["autopilotMode", "autopilot_mode"], ["linearTeam", "linear_team"], ["preferredBackend", "preferred_backend"],
   ["dailySpendUsd", "daily_spend_usd"], ["maxConcurrentRuns", "max_concurrent_runs"],
   ["enabledTrackers", "enabled_trackers"], ["standingMergeAuthority", "standing_merge_authority"],
+  ["autoContinueAfterMerge", "auto_continue_after_merge"],
 ] as const;
 const reviewFields = [
   ["maxRounds", "review_max_rounds"], ["laterRounds", "review_later_rounds"], ["coverage", "review_coverage"],

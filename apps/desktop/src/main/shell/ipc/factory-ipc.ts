@@ -7,6 +7,10 @@ import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { isFactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import type {
   FactoryReadFederationPoliciesRequest,
@@ -46,6 +50,7 @@ import {
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
@@ -80,6 +85,7 @@ const channels = [
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
   FACTORY_OPEN_LOCAL_PR_CHANNEL,
+  FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
@@ -132,6 +138,7 @@ export function registerFactoryIpcHandlers(
     readFactoryLocalItems?(request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]>;
     advanceFactoryLocalStep?(request: FactoryAdvanceLocalStepRequestPayload): Promise<FactoryAdvanceLocalStepResultPayload>;
     openFactoryLocalPullRequest?(request: FactoryOpenLocalPrRequestPayload): Promise<FactoryOpenLocalPrResultPayload>;
+    controlFactoryThreadContinuation?(request: FactoryControlThreadContinuationRequest): Promise<FactoryControlThreadContinuationResult>;
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
     readFactoryWorkflowLibrary?(): Promise<FactoryWorkflowLibrarySnapshot>;
     saveFactoryWorkflowLibrary?(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
@@ -195,6 +202,7 @@ export function registerFactoryIpcHandlers(
     [FACTORY_READ_LOCAL_ITEMS_CHANNEL, "readFactoryLocalItems"],
     [FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, "advanceFactoryLocalStep"],
     [FACTORY_OPEN_LOCAL_PR_CHANNEL, "openFactoryLocalPullRequest"],
+    [FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, "controlFactoryThreadContinuation"],
     [FACTORY_LIST_PROJECT_SKILLS_CHANNEL, "listFactoryProjectSkills"],
     [FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, "saveFactoryWorkflowLibrary"],
     [FACTORY_READ_FEDERATION_POLICIES_CHANNEL, "readFactoryFederationPolicies"],

@@ -84,6 +84,10 @@ import {
   THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE,
 } from "../app-server/thread-git-actions-federation";
 import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
+import type {
   FactoryPeerProjectsRequest,
   FactoryPeerProjectsResponse,
   FactoryPeerPrStatesRequest,
@@ -111,6 +115,7 @@ import {
   validateFactoryPeerProjectsRequest,
   validateFactoryPeerPrStatesRequest,
   validateFactoryRemoteAdvanceStepRequest,
+  validateFactoryRemoteControlContinuationRequest,
   validateFactoryRemoteOpenPrRequest,
   validateFactorySetPeerAutopilotModeRequest,
   validateFactorySyncRefineryAssignmentRequest,
@@ -1490,6 +1495,10 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request: FactorySyncRefineryAssignmentRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FactorySyncRefineryAssignmentResponse>;
+  controlFactoryThreadContinuation?(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryControlThreadContinuationResult>;
 };
 
 export function registerFederationBackendHandlers(params: {
@@ -3010,6 +3019,15 @@ export function registerFederationBackendHandlers(params: {
       async (envelope) =>
         await params.backend.syncFactoryRefineryAssignment!(
           validateFactorySyncRefineryAssignmentRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.controlFactoryThreadContinuation) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation,
+      async (envelope) =>
+        await params.backend.controlFactoryThreadContinuation!(
+          validateFactoryRemoteControlContinuationRequest(envelope.params),
         ),
     );
   }
@@ -4872,6 +4890,19 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       method: FEDERATION_BACKEND_METHODS.syncFactoryRefineryAssignment,
       params: request,
       timeoutMs: 10_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async controlFactoryThreadContinuation(
+    request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryControlThreadContinuationResult> {
+    return await this.rpc.request<FactoryControlThreadContinuationResult>({
+      method: FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation,
+      params: request,
+      timeoutMs: 90_000,
       ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
       ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });
