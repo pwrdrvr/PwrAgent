@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { createGitBundleHandoff } from "@pwragent/federation/git-bundle-handoff";
 import {
   assertGitBundleUnchanged,
@@ -114,18 +115,50 @@ async function exportFrom(source: string) {
   return { bundle, bundlePath };
 }
 
+function trackHandoffPhases(): (phase: string) => void {
+  const output = process.env.PWRAGENT_GIT_BUNDLE_HANDOFF_TRACE_DIR;
+  if (!output) return () => {};
+
+  const start = performance.now();
+  const directory = path.resolve(output);
+  mkdirSync(directory, { recursive: true });
+  const attempt = mkdtempSync(path.join(directory, "handoff-"));
+  const phases = path.join(attempt, "phases.jsonl");
+  const previousTrace = process.env.GIT_TRACE2_EVENT;
+  // A Windows absolute path with forward slashes works for Git for Windows.
+  process.env.GIT_TRACE2_EVENT = path.join(attempt, "git-trace2.jsonl").split(path.sep).join("/");
+
+  let finished = false;
+  onTestFinished(() => {
+    finished = true;
+    if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previousTrace;
+  });
+
+  return (phase) => {
+    if (finished) return;
+    // Write before the work starts so a timeout preserves the in-flight phase.
+    appendFileSync(phases, `${JSON.stringify({ phase, time: new Date().toISOString(), elapsedMs: performance.now() - start })}\n`);
+  };
+}
+
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
 describe("Git bundle handoff", () => {
   it("recreates unpushed commits, staged, unstaged and untracked work, and leaves the source alone", async () => {
+    const mark = trackHandoffPhases();
+    mark("fixture-setup");
     const { root, source, receiver } = await fixture();
+    mark("source-setup");
     await dirty(source);
     const statusBefore = await git(source, "status", "--porcelain=v1", "--untracked-files=all");
     const indexBefore = await readFile(path.join(source, ".git", "index"));
+    mark("export");
     const { bundle, bundlePath } = await exportFrom(source);
 
+    mark("verify-source");
     expect(bundle.stats).toEqual({ unpushedCommits: 1, stagedFiles: 1, unstagedFiles: 2, untrackedFiles: 1 });
     expect(bundle.sourceBranch).toBe("feature/move");
     expect(bundle.prerequisites.length).toBe(1);
@@ -135,7 +168,9 @@ describe("Git bundle handoff", () => {
     await expect(assertGitBundleUnchanged(source, bundle)).resolves.toBeUndefined();
 
     const worktree = path.join(root, "receiver-worktree");
+    mark("import");
     const imported = await importGitBundleHandoff({ repository: receiver, worktree, bundle, bundlePath });
+    mark("verify-receiver");
     expect(imported.warnings).toEqual([]);
     expect((await git(worktree, "rev-parse", "HEAD")).trim()).toBe(bundle.head);
     expect((await git(worktree, "symbolic-ref", "--short", "HEAD")).trim()).toBe("feature/move");
@@ -144,6 +179,7 @@ describe("Git bundle handoff", () => {
     expect(await git(worktree, "show", ":code.txt")).toBe("staged\n");
     await expect(stat(path.join(worktree, "ignored.txt"))).rejects.toThrow();
     expect(await git(receiver, "for-each-ref", "refs/pwragent")).toBe("");
+    mark("complete");
   });
 
   it("carries only working-tree changes when every commit is pushed", async () => {
