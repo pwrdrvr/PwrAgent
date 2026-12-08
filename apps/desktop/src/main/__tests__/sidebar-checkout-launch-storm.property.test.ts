@@ -12,21 +12,23 @@ import {
 } from "../git-info/sidebar-checkout-launch-budget";
 import { PR_METADATA_PRIORITY } from "../pr-status/pr-metadata-process";
 import { StackReader, StackReadObservation } from "../stacks/stack-reader";
-import { isolateProcessGitEnvironment, runIsolatedGitSync } from "./helpers/isolated-git";
+import { isolateProcessGitEnvironment, runIsolatedGit, runIsolatedGitSync } from "./helpers/isolated-git";
 
 const git = (cwd: string, ...args: string[]) => runIsolatedGitSync(cwd, args).trim();
+const fixtureGit = async (cwd: string, ...args: string[]) => (await runIsolatedGit(cwd, args)).stdout.trim();
 const gitConfigPath = (filePath: string) => filePath.split(path.sep).join("/");
+const runRealGit = gitExecutable.runGitCommand;
 
-function initRepo(cwd: string) {
-  git(cwd, "init", "-q", "-b", "main");
+async function initRepo(cwd: string) {
+  await fixtureGit(cwd, "init", "-q", "-b", "main");
   const identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
-  git(cwd, ...identity, "commit", "--allow-empty", "-q", "-m", "trunk");
-  const [trunk, tree] = git(cwd, "rev-parse", "HEAD", "HEAD^{tree}").split(/\r?\n/);
-  const head = git(cwd, ...identity, "commit-tree", tree!, "-p", trunk!, "-m", "topic");
+  await fixtureGit(cwd, ...identity, "commit", "--allow-empty", "-q", "-m", "trunk");
+  const [trunk, tree] = (await fixtureGit(cwd, "rev-parse", "HEAD", "HEAD^{tree}")).split(/\r?\n/);
+  const head = await fixtureGit(cwd, ...identity, "commit-tree", tree!, "-p", trunk!, "-m", "topic");
   return { trunk: trunk!, head };
 }
 
-async function writeCatalog(primary: string, name: string, { trunk, head }: ReturnType<typeof initRepo>): Promise<void> {
+async function writeCatalog(primary: string, name: string, { trunk, head }: Awaited<ReturnType<typeof initRepo>>): Promise<void> {
   await writeFile(path.join(primary, ".git", "gh-stack"), JSON.stringify({
     schemaVersion: 1,
     repository: `github.com:fixture/${name}`,
@@ -60,7 +62,6 @@ type LaunchRecord = {
 function recordStackCheckoutLaunches() {
   const records: LaunchRecord[] = [];
   const allRecords: LaunchRecord[] = [];
-  const original = gitExecutable.runGitCommand;
   const spy = vi.spyOn(gitExecutable, "runGitCommand");
   spy.mockImplementation(async (cwd, args, options, schedule) => {
     if (options?.purpose === "stack-checkout") {
@@ -73,7 +74,7 @@ function recordStackCheckoutLaunches() {
       allRecords.push(record);
       if (options.stackCheckoutSource === "sidebar") records.push(record);
     }
-    return await original(cwd, args, options, schedule);
+    return await runRealGit(cwd, args, options, schedule);
   });
   return {
     records,
@@ -110,12 +111,13 @@ async function createMultiRepoFleet(repoCount: number, worktreesPerRepo: number)
   const home = path.join(sandbox, "home");
   const xdg = path.join(sandbox, "xdg");
   await Promise.all([mkdir(home), mkdir(xdg)]);
-  const repos: RepoFixture[] = [];
-  for (let r = 0; r < repoCount; r++) {
+  // Independent repositories can seed in parallel. Within each repository Git
+  // worktree registration stays sequential because those commands share refs.
+  const seeded = await Promise.allSettled(Array.from({ length: repoCount }, async (_, r): Promise<RepoFixture> => {
     const name = `repo-${r}`;
     const primary = path.join(sandbox, `${name}-primary`);
     await mkdir(primary);
-    const catalog = initRepo(primary);
+    const catalog = await initRepo(primary);
     await writeCatalog(primary, name, catalog);
     const worktrees: string[] = [];
     for (let w = 0; w < worktreesPerRepo; w++) {
@@ -123,15 +125,21 @@ async function createMultiRepoFleet(repoCount: number, worktreesPerRepo: number)
       const branch = w === 0 ? "topic" : `wt-${w}`;
       // The trees are empty. Exercise real linked checkouts without running
       // the checkout/reset machinery for each fixture worktree.
-      git(primary, "worktree", "add", "-q", "--no-checkout", "-b", branch, wtPath, w === 0 ? catalog.head : catalog.trunk);
+      await fixtureGit(primary, "worktree", "add", "-q", "--no-checkout", "-b", branch, wtPath, w === 0 ? catalog.head : catalog.trunk);
       worktrees.push(wtPath);
     }
     const rows = [
       threadRow(primary, `${name}-primary`, "main"),
       ...worktrees.map((wt, w) => threadRow(wt, `${name}-wt-${w}`, w === 0 ? "topic" : `wt-${w}`)),
     ];
-    repos.push({ name, primary, worktrees, rows });
-  }
+    return { name, primary, worktrees, rows };
+  }));
+  const failed = seeded.find((repo) => repo.status === "rejected");
+  if (failed) await rm(sandbox, { recursive: true, force: true });
+  const repos = seeded.map((repo) => {
+    if (repo.status === "rejected") throw repo.reason;
+    return repo.value;
+  });
   return {
     sandbox,
     home,
@@ -151,12 +159,14 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
   // passes under declined rosters (depth-3 nested includes + multiline [alias]),
   // harmless .git/config edits, subset/selected-detail flips, PR attachment
   // aliases, TTL expiry waves, and single-worktree HEAD moves.
-  it("keeps warm sidebar observations bounded across 3 repos x 10 worktrees under declined rosters, config edits, subset flips, nested includes, and TTL waves", async () => {
+  it("keeps warm sidebar observations bounded across 3 repos x 10 worktrees under declined rosters, config edits, subset flips, nested includes, and TTL waves", async ({ signal }) => {
     const restoreEnv = isolateProcessGitEnvironment();
     onTestFinished(() => restoreEnv());
 
-    const fleet = await createMultiRepoFleet(3, 10);
-    onTestFinished(fleet.cleanup);
+    const seeding = createMultiRepoFleet(3, 10);
+    onTestFinished(async () => (await seeding.catch(() => undefined))?.cleanup());
+    const fleet = await seeding;
+    signal.throwIfAborted();
 
     vi.stubEnv("HOME", fleet.home);
     vi.stubEnv("USERPROFILE", fleet.home);
@@ -214,7 +224,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
         [],
         undefined,
         undefined,
-        new StackReadObservation({}, { source: "sidebar", backend }),
+        new StackReadObservation({ signal }, { source: "sidebar", backend }),
       );
       return { result, counts: summarizeRecords(recorder.records) };
     };
@@ -225,7 +235,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       [],
       undefined,
       undefined,
-      new StackReadObservation({}, { source: "owner-navigation" }),
+      new StackReadObservation({ signal }, { source: "owner-navigation" }),
     );
     expect(cold.stacks).toHaveLength(3);
     expect(cold.stacks.map((s) => s.layers[0]?.thread?.key)).toEqual([
@@ -281,7 +291,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       undefined,
       undefined,
       new StackReadObservation(
-        { priority: () => PR_METADATA_PRIORITY.selected },
+        { signal, priority: () => PR_METADATA_PRIORITY.selected },
         { source: "selected-detail" },
       ),
     );
@@ -580,7 +590,9 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     mode: "declined" | "accepted",
     budget: number,
     steps: readonly ModelStep[],
+    signal: AbortSignal,
   ): Promise<void> {
+    signal.throwIfAborted();
     const targetCfg = path.join(fleet.home, ".gitconfig-topic");
     const globalCfg = path.join(fleet.home, ".gitconfig");
     const subsetRows = fleet.repos.flatMap((repo) => repo.rows.slice(0, 3));
@@ -655,7 +667,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
         [],
         undefined,
         undefined,
-        new StackReadObservation({}, { source: "owner-navigation" }),
+        new StackReadObservation({ signal }, { source: "owner-navigation" }),
       );
 
       for (let r = 0; r < fleet.repos.length; r++) {
@@ -669,6 +681,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       }
 
       for (const step of steps) {
+        signal.throwIfAborted();
         if (step.kind === "advance") {
           now += step.ms;
           continue;
@@ -700,7 +713,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
             [],
             undefined,
             undefined,
-            new StackReadObservation({}, { source: "sidebar", backend: "codex" }),
+            new StackReadObservation({ signal }, { source: "sidebar", backend: "codex" }),
           );
           applyObservedLaunches(recorder.allRecords, false);
           continue;
@@ -713,7 +726,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
             undefined,
             undefined,
             new StackReadObservation(
-              { priority: () => PR_METADATA_PRIORITY.selected },
+              { signal, priority: () => PR_METADATA_PRIORITY.selected },
               { source: "selected-detail" },
             ),
           );
@@ -727,7 +740,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
           [],
           undefined,
           undefined,
-          new StackReadObservation({}, { source: "sidebar", backend: "all" }),
+          new StackReadObservation({ signal }, { source: "sidebar", backend: "all" }),
         );
         const counts = summarizeRecords(recorder.records);
         const expectedBound = mode === "declined" && targetBroken ? undefined : "codex:repo-0-wt-0";
@@ -781,7 +794,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
   // Pinned model regressions: split TTL advances across a warm hit, multi-pass TTL
   // rotation, and repeated observations across syntactically broken included config
   // followed by recovery (in both declined and accepted modes).
-  it("models split TTL advances, multi-pass rotation, and broken-config fail-closed recovery accurately", async () => {
+  it("models split TTL advances, multi-pass rotation, and broken-config fail-closed recovery accurately", async ({ signal }) => {
     const restoreEnv = isolateProcessGitEnvironment();
     onTestFinished(() => restoreEnv());
 
@@ -797,14 +810,14 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       { kind: "sidebarAll" },
       { kind: "advance", ms: 15_000 },
       { kind: "sidebarAll" },
-    ]);
+    ], signal);
     await replaySidebarModel(fleet, "declined", 4, [
       { kind: "advance", ms: 31_000 },
       { kind: "sidebarAll" },
       { kind: "sidebarAll" },
       { kind: "sidebarAll" },
       { kind: "sidebarAll" },
-    ]);
+    ], signal);
     // Exact CI counterexample: repeated sidebarAll while included config is syntactically
     // broken fails closed, then returns to 0 warm launches once config is restored.
     for (const mode of ["declined", "accepted"] as const) {
@@ -816,7 +829,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
         { kind: "sidebarSubset" },
         { kind: "sidebarAll" },
         { kind: "sidebarAll" },
-      ]);
+      ], signal);
     }
   });
 
@@ -824,12 +837,14 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
   // across multi-repo fleets (accepted & declined rosters, TTL waves, subset flips,
   // harmless .git/config updates, and live config edits) while asserting
   // SidebarCheckoutLaunchBudget(32, 2000) never trips on warm passes.
-  it("maintains O(1)/budgeted warm launch bounds across generated sidebar observation sequences", async () => {
+  it("maintains O(1)/budgeted warm launch bounds across generated sidebar observation sequences", async ({ signal }) => {
     const restoreEnv = isolateProcessGitEnvironment();
     onTestFinished(() => restoreEnv());
 
-    const fleet = await createMultiRepoFleet(2, 5);
-    onTestFinished(fleet.cleanup);
+    const seeding = createMultiRepoFleet(2, 5);
+    onTestFinished(async () => (await seeding.catch(() => undefined))?.cleanup());
+    const fleet = await seeding;
+    signal.throwIfAborted();
 
     vi.stubEnv("HOME", fleet.home);
     vi.stubEnv("USERPROFILE", fleet.home);
@@ -852,7 +867,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
 
     await fc.assert(
       fc.asyncProperty(scenarioArb, async ([mode, budget, steps]) => {
-        await replaySidebarModel(fleet, mode, budget, steps);
+        await replaySidebarModel(fleet, mode, budget, steps, signal);
       }),
       { numRuns: 3 },
     );
