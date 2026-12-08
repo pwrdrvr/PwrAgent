@@ -400,3 +400,42 @@ it("accepts clientUserMessageId and reasoningSummary on durable turn requests an
     .digest("hex");
   await expect(service.submit(SCOPE, invalid)).rejects.toMatchObject({ code: "request_invalid" });
 });
+
+it("accepts reviewFix on durable turn requests and rejects non-boolean reviewFix", async () => {
+  const { service, dispatch } = setup();
+  const valid: SubmitDurableTurnRequest = {
+    clientRequest: { version: 1, id: randomUUID(), createdAt: NOW, payloadHash: "" },
+    request: {
+      backend: "codex",
+      threadId: "thread",
+      input: [{ type: "text", text: "auto-fix finding" }],
+      reviewFix: true,
+    },
+  };
+  valid.clientRequest.payloadHash = createHash("sha256")
+    .update(canonicalDurableTurnRequest(OWNER, valid))
+    .digest("hex");
+
+  const receipt = await service.submit(SCOPE, valid);
+  expect(receipt.state).toBe("dispatched");
+  expect(dispatch).toHaveBeenCalledWith(
+    expect.objectContaining({
+      reviewFix: true,
+    }),
+    SCOPE,
+  );
+
+  const invalid = {
+    clientRequest: { version: 1 as const, id: randomUUID(), createdAt: NOW, payloadHash: "" },
+    request: {
+      backend: "codex" as const,
+      threadId: "thread",
+      input: [{ type: "text" as const, text: "bad reviewFix" }],
+      reviewFix: "yes" as unknown as boolean,
+    },
+  };
+  invalid.clientRequest.payloadHash = createHash("sha256")
+    .update(canonicalDurableTurnRequest(OWNER, invalid))
+    .digest("hex");
+  await expect(service.submit(SCOPE, invalid)).rejects.toMatchObject({ code: "request_invalid" });
+});
