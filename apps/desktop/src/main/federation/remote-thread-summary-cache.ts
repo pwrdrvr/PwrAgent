@@ -288,6 +288,8 @@ export class RemoteThreadSummaryCache {
     Map<string, { ref: RemoteThreadPin["ref"]; expiresAt: number }>
   >();
   private watchedExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly activeTimeoutCancels = new Set<() => void>();
+  private disposed = false;
 
   constructor(
     private readonly options: {
@@ -363,10 +365,27 @@ export class RemoteThreadSummaryCache {
       /** How long a watched thread outlives the last read that named it. */
       watchTtlMs?: number;
       now?: () => number;
+      /** Optional timer hooks for deterministic simulation tests. */
+      setTimeout?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+      clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
     },
   ) {}
 
+  private now(): number {
+    return this.options.now?.() ?? Date.now();
+  }
+
+  private scheduleTimer(callback: () => void, ms: number): ReturnType<typeof setTimeout> {
+    return (this.options.setTimeout ?? setTimeout)(callback, ms);
+  }
+
+  private clearTimer(timer: ReturnType<typeof setTimeout> | undefined): void {
+    if (timer === undefined) return;
+    (this.options.clearTimeout ?? clearTimeout)(timer);
+  }
+
   invalidate(instanceId?: string, event?: AgentEvent): void {
+    if (this.disposed) return;
     if (instanceId && event) {
       const params = event.notification.params as {
         sourceMethod?: unknown; threadId?: unknown; threadIds?: unknown; worktreePath?: unknown; directoryKey?: unknown; directoryGitRevisions?: unknown;
@@ -482,17 +501,25 @@ export class RemoteThreadSummaryCache {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.globalGeneration += 1;
     const hadPeerInterest = this.peerInterests.size > 0 || this.mountedOwners().length > 0;
     for (const interests of this.peerInterests.values()) {
       for (const interest of interests.values()) {
-        clearTimeout(interest.timer);
+        this.clearTimer(interest.timer);
       }
     }
     this.peerInterests.clear();
     this.pinnedByInstanceId.clear();
     this.watchedByInstanceId.clear();
-    clearTimeout(this.watchedExpiryTimer);
+    this.clearTimer(this.watchedExpiryTimer);
     this.watchedExpiryTimer = undefined;
+    for (const cancel of [...this.activeTimeoutCancels]) cancel();
+    this.activeTimeoutCancels.clear();
+    this.cache.clear();
+    this.archivedCache.clear();
+    this.refreshFailures.clear();
     this.pinnedReadStates.clear();
     this.pendingProviderChecks.clear();
     this.uncertainPinnedMembership.clear();
@@ -510,6 +537,9 @@ export class RemoteThreadSummaryCache {
     request: FederationJumpSearchRequest,
     onProgress?: (progress: FederationJumpSearchProgress) => void,
   ): Promise<FederationJumpSearchResponse> {
+    if (this.disposed) {
+      return { results: [] };
+    }
     const query = request.query.trim();
     if (!query) {
       return { results: [] };
@@ -569,11 +599,14 @@ export class RemoteThreadSummaryCache {
 
     let response: FederationJumpSearchResponse = { results: [] };
     for await (const group of searches) {
+      if (this.disposed) {
+        return { results: [] };
+      }
       groups.set(group.instanceId, group.results);
       completedPeerCount += 1;
       response = publishProgress();
     }
-    return response;
+    return this.disposed ? { results: [] } : response;
   }
 
   /**
@@ -779,6 +812,9 @@ export class RemoteThreadSummaryCache {
   readPinnedThreads(
     pins: readonly RemoteThreadPin[],
   ): ResolvedRemotePins {
+    if (this.disposed) {
+      return { threads: [], refreshed: [], archived: [] };
+    }
     const threads: NavigationThreadSummary[] = [];
     const refreshed: ResolvedRemotePins["refreshed"] = [];
     const archived: ResolvedRemotePins["archived"] = [];
@@ -845,10 +881,30 @@ export class RemoteThreadSummaryCache {
           isThreadOwnedByPeer(thread, owner) && previousKeys!.has(buildThreadIdentityKey(thread.source, thread.id))),
       );
       if (strictlyShrank && flatCachedSnapshot && cached) {
+        const currentPinKeys = new Set(
+          (this.pinnedByInstanceId.get(owner) ?? []).map((pin) =>
+            buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId),
+          ),
+        );
         cached.threads = cached.threads.filter((thread) =>
           currentKeys.has(buildThreadIdentityKey(thread.source, thread.id)));
-        cached.missingPinnedRoots = cached.missingPinnedRoots?.filter((key) => currentKeys.has(key));
+        cached.missingPinnedRoots = cached.missingPinnedRoots?.filter((key) => currentPinKeys.has(key));
         if (!cached.missingPinnedRoots?.length) cached.unprovenMemberKeys = undefined;
+        if (cached.mountTokens) {
+          const prunedMountTokens = new Map<string, string | undefined>();
+          for (const [key, token] of cached.mountTokens) {
+            if (currentPinKeys.has(key)) prunedMountTokens.set(key, token);
+          }
+          cached.mountTokens = prunedMountTokens;
+        }
+        for (const map of [this.provenArchived, this.provenSettled]) {
+          const proofs = map.get(owner);
+          if (!proofs) continue;
+          for (const key of [...proofs.keys()]) {
+            if (!currentPinKeys.has(key)) proofs.delete(key);
+          }
+          if (!proofs.size) map.delete(owner);
+        }
         if (cached.selection.kind === "threads") {
           cached.selection = threadSelection(currentRefs);
         }
@@ -858,11 +914,21 @@ export class RemoteThreadSummaryCache {
       }
       changedOwners.push(owner);
     }
-    for (const owner of this.provenArchived.keys()) {
-      if (!pinsByInstanceId.has(owner)) this.provenArchived.delete(owner);
-    }
-    for (const owner of this.provenSettled.keys()) {
-      if (!pinsByInstanceId.has(owner)) this.provenSettled.delete(owner);
+    for (const map of [this.provenArchived, this.provenSettled]) {
+      for (const [owner, proofs] of [...map]) {
+        const ownerPins = pinsByInstanceId.get(owner);
+        if (!ownerPins) {
+          map.delete(owner);
+          continue;
+        }
+        const ownerPinKeys = new Set(
+          ownerPins.map((pin) => buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId)),
+        );
+        for (const key of [...proofs.keys()]) {
+          if (!ownerPinKeys.has(key)) proofs.delete(key);
+        }
+        if (!proofs.size) map.delete(owner);
+      }
     }
     for (const owner of this.missingPinSignatures.keys()) {
       if (!pinsByInstanceId.has(owner)) this.missingPinSignatures.delete(owner);
@@ -1043,7 +1109,8 @@ export class RemoteThreadSummaryCache {
     refs: readonly FederatedThreadRef[],
     options: { cacheOnly?: boolean } = {},
   ): NavigationThreadSummary[] {
-    const now = this.options.now?.() ?? Date.now();
+    if (this.disposed) return [];
+    const now = this.now();
     const expiresAt = now + (this.options.watchTtlMs ?? WATCHED_THREAD_TTL_MS);
     const keysByInstanceId = new Map<string, Set<string>>();
     for (const ref of refs) {
@@ -1113,13 +1180,19 @@ export class RemoteThreadSummaryCache {
    * pins. Its retained snapshot then lapses like any unmounted owner's.
    */
   forgetWatchedThreads(instanceId: string): void {
+    if (this.disposed) return;
+    const previous = this.mountedSelectionKey(instanceId);
     if (!this.watchedByInstanceId.delete(instanceId)) return;
     const snapshot = this.cache.get(instanceId);
     if (snapshot) this.noticeMembership.delete(snapshot);
     if (!this.hasMountedDemand(instanceId)) {
-      this.cache.delete(instanceId);
+      if (!this.peerInterests.has(instanceId)) this.cache.delete(instanceId);
       this.pinnedReadStates.delete(instanceId);
       this.uncertainPinnedMembership.delete(instanceId);
+      this.publishedPinnedRows.delete(instanceId);
+      this.pendingProviderChecks.delete(instanceId);
+    } else if (previous !== this.mountedSelectionKey(instanceId)) {
+      this.invalidate(instanceId);
     }
     this.notifyPeerInterestChanged();
     this.scheduleWatchedExpiry();
@@ -1135,7 +1208,7 @@ export class RemoteThreadSummaryCache {
     refs: ReadonlyArray<Pick<RemoteThreadPin["ref"], "backend" | "threadId">>,
   ): boolean {
     const instanceId = target.instanceId;
-    const now = this.options.now?.() ?? Date.now();
+    const now = this.now();
     const ttlMs = this.options.ttlMs ?? REMOTE_SNAPSHOT_TTL_MS;
     const cached = this.cache.get(instanceId);
     const requestedSelection = this.options.fetchPinnedSnapshot
@@ -1147,7 +1220,7 @@ export class RemoteThreadSummaryCache {
       !cacheSatisfies
       || (cached && (cached.fetchedAt === Number.NEGATIVE_INFINITY
         || ((!cached.descendants || !this.options.hasNavigationSubscription?.(instanceId))
-          && now - cached.fetchedAt >= ttlMs)))
+          && (now < cached.fetchedAt || now - cached.fetchedAt >= ttlMs))))
     ) {
       this.refreshPeerSummariesInBackground(target);
     }
@@ -1182,15 +1255,23 @@ export class RemoteThreadSummaryCache {
   }
 
   private scheduleWatchedExpiry(): void {
-    clearTimeout(this.watchedExpiryTimer);
+    this.clearTimer(this.watchedExpiryTimer);
     this.watchedExpiryTimer = undefined;
+    if (this.disposed) return;
+    const now = this.now();
+    const watchTtlMs = this.options.watchTtlMs ?? WATCHED_THREAD_TTL_MS;
     let next = Number.POSITIVE_INFINITY;
     for (const watches of this.watchedByInstanceId.values()) {
-      for (const watch of watches.values()) next = Math.min(next, watch.expiresAt);
+      for (const watch of watches.values()) {
+        // Re-anchor across backward wall-clock jumps so watches never linger past watchTtlMs.
+        if (watch.expiresAt > now + watchTtlMs) {
+          watch.expiresAt = now + watchTtlMs;
+        }
+        next = Math.min(next, watch.expiresAt);
+      }
     }
     if (next === Number.POSITIVE_INFINITY) return;
-    const now = this.options.now?.() ?? Date.now();
-    const timer = setTimeout(() => {
+    const timer = this.scheduleTimer(() => {
       if (this.watchedExpiryTimer === timer) this.expireWatchedThreads();
     }, Math.max(0, next - now));
     timer.unref?.();
@@ -1198,7 +1279,8 @@ export class RemoteThreadSummaryCache {
   }
 
   private expireWatchedThreads(): void {
-    const now = this.options.now?.() ?? Date.now();
+    if (this.disposed) return;
+    const now = this.now();
     for (const [instanceId, watches] of [...this.watchedByInstanceId]) {
       const previous = this.mountedSelectionKey(instanceId);
       for (const [key, watch] of [...watches]) {
@@ -1210,9 +1292,11 @@ export class RemoteThreadSummaryCache {
         // Read the narrower demand so membership filtering stays exact.
         this.invalidate(instanceId);
       } else {
+        if (!this.peerInterests.has(instanceId)) this.cache.delete(instanceId);
         this.pinnedReadStates.delete(instanceId);
         this.uncertainPinnedMembership.delete(instanceId);
         this.publishedPinnedRows.delete(instanceId);
+        this.pendingProviderChecks.delete(instanceId);
       }
     }
     this.notifyPeerInterestChanged();
@@ -1226,7 +1310,7 @@ export class RemoteThreadSummaryCache {
   private acknowledgeArchiveDeletions(
     mounts: ReadonlyArray<{ ref: RemoteThreadPin["ref"]; mountToken: string }>,
   ): void {
-    if (!mounts.length) return;
+    if (this.disposed || !mounts.length) return;
     const removedRefs: RemoteThreadPin["ref"][] = [];
     for (const { ref, mountToken } of mounts) {
       if (ref.target.scope !== "remote") continue;
@@ -1272,12 +1356,22 @@ export class RemoteThreadSummaryCache {
   private refreshPeerSummariesInBackground(
     target: FederationRemoteTarget,
   ): void {
+    if (this.disposed) return;
     const instanceId = target.instanceId;
     // Keep one complete refresh (including archive proof) per owner. A newer
     // invalidation fences its result and is consumed by one follow-up below.
     if (this.pinnedRefreshes.has(instanceId)) return;
-    const now = this.options.now?.() ?? Date.now();
-    if ((this.pendingProviderChecks.get(instanceId) ?? -Infinity) > now) return;
+    const now = this.now();
+    const ttlMs = this.options.ttlMs ?? REMOTE_SNAPSHOT_TTL_MS;
+    const retryAt = this.pendingProviderChecks.get(instanceId);
+    if (retryAt !== undefined) {
+      if (retryAt > now + ttlMs) {
+        // Re-anchor across backward wall-clock jumps so retries never stall past ttlMs.
+        this.pendingProviderChecks.set(instanceId, now + ttlMs);
+        return;
+      }
+      if (retryAt > now) return;
+    }
     this.pendingProviderChecks.delete(instanceId);
     this.pinnedRefreshes.add(instanceId);
     const generation = this.generationFor(instanceId);
@@ -1295,14 +1389,14 @@ export class RemoteThreadSummaryCache {
       "pins",
     ).then(
       async (threads) => {
-        if (generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
+        if (this.disposed || generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
         this.refreshFailures.delete(instanceId);
         const provedArchived = await this.proveArchivedPins(
           target,
           pins,
           threads,
         );
-        if (generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
+        if (this.disposed || generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
         const provedSettled = this.recordSettledPins(target.instanceId, pins, threads);
         const unpublished = this.unpublishedPinnedRows.delete(instanceId);
         const returned = new Set(threads.filter((thread) => isThreadOwnedByPeer(thread, instanceId))
@@ -1326,12 +1420,11 @@ export class RemoteThreadSummaryCache {
         }
       },
       (error: unknown) => {
-        if (generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
+        if (this.disposed || generation !== this.generationFor(instanceId) || !this.hasMountedDemand(instanceId)) return;
         if (error instanceof PinnedNavigationCoveragePending) {
           // The owner's provider publication normally fences this read. The
           // ordinary retry window covers peers that miss that notification.
-          this.pendingProviderChecks.set(instanceId,
-            (this.options.now?.() ?? Date.now()) + (this.options.ttlMs ?? REMOTE_SNAPSHOT_TTL_MS));
+          this.pendingProviderChecks.set(instanceId, this.now() + ttlMs);
           if (this.refreshFailures.delete(instanceId)) this.options.onPinnedSummariesRefreshed?.(instanceId);
           return;
         }
@@ -1346,7 +1439,7 @@ export class RemoteThreadSummaryCache {
       },
     ).finally(() => {
       this.pinnedRefreshes.delete(instanceId);
-      if (this.hasMountedDemand(instanceId) && generation !== this.generationFor(instanceId)
+      if (!this.disposed && this.hasMountedDemand(instanceId) && generation !== this.generationFor(instanceId)
         && this.navigationPeers().some((peer) => peer.target.instanceId === instanceId)) {
         this.refreshPeerSummariesInBackground(target);
       }
@@ -1432,7 +1525,7 @@ export class RemoteThreadSummaryCache {
             timeoutMs,
             candidates.map((pin) => pin.ref.threadId),
           );
-          if (this.generationFor(target.instanceId) !== generation) return;
+          if (this.disposed || this.generationFor(target.instanceId) !== generation) return;
           const proofs = this.provenArchived.get(target.instanceId) ?? new Map<string, string | undefined>();
           for (const pin of candidates) {
             const key = buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId);
@@ -1545,25 +1638,79 @@ export class RemoteThreadSummaryCache {
       .filter((peer) => peer.capabilities.includes("thread_navigation"));
   }
 
+  private withManagedTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    message: string,
+  ): Promise<T> {
+    if (this.disposed) {
+      return Promise.reject(new Error("Remote thread summary cache disposed."));
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        this.clearTimer(timer);
+        this.activeTimeoutCancels.delete(onDispose);
+      };
+      const onDispose = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("Remote thread summary cache disposed."));
+      };
+      const timer = this.scheduleTimer(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(message));
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      this.activeTimeoutCancels.add(onDispose);
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+  }
+
   private async searchPeerForJump(
     target: FederationRemoteTarget,
     request: FederationJumpSearchRequest,
   ): Promise<NavigationThreadSummary[]> {
+    if (this.disposed) {
+      return [];
+    }
     const timeoutMs =
       this.options.peerTimeoutMs ?? REMOTE_SNAPSHOT_PEER_TIMEOUT_MS;
-    const deadlineAt = Date.now() + timeoutMs;
+    const deadlineAt = this.now() + timeoutMs;
     if (this.options.searchPeer) {
       try {
-        return await withTimeout(
+        return await this.withManagedTimeout(
           this.options.searchPeer(target, request, { deadlineAt }),
           timeoutMs,
           `Remote thread search timed out after ${Math.round(timeoutMs / 1000)}s.`,
         );
       } catch (error) {
+        if (this.disposed) {
+          return [];
+        }
         if (!hasFederationErrorCode(error, "method_not_found")) {
           throw error;
         }
       }
+    }
+    if (this.disposed) {
+      return [];
     }
     const legacyThreads = await this.threadsForPeer(
       target,
@@ -1580,7 +1727,8 @@ export class RemoteThreadSummaryCache {
     interestKey: string,
     deadlineAt?: number,
   ): Promise<NavigationThreadSummary[]> {
-    const now = this.options.now?.() ?? Date.now();
+    if (this.disposed) return [];
+    const now = this.now();
     const ttlMs = this.options.ttlMs ?? REMOTE_SNAPSHOT_TTL_MS;
     const descendants = interestKey === "pins" && Boolean(this.options.fetchPinnedSnapshot);
     // Keep new-child discovery notifications broad. Sparse payload selection
@@ -1596,7 +1744,7 @@ export class RemoteThreadSummaryCache {
       && selectionIncludes(cached.selection, selection)
       && (cached.fetchedAt !== Number.NEGATIVE_INFINITY && descendants && cached.descendants
         && this.options.hasNavigationSubscription?.(target.instanceId)
-        || now - cached.fetchedAt < ttlMs)
+        || (now >= cached.fetchedAt && now - cached.fetchedAt < ttlMs))
     ) {
       return cached.threads;
     }
@@ -1632,7 +1780,7 @@ export class RemoteThreadSummaryCache {
     const nameObservationSequence = this.reserveThreadNameObservation();
     const promise = (async () => {
       const rpcOptions = deadlineAt !== undefined ? { deadlineAt }
-        : descendants ? { deadlineAt: Date.now() + REMOTE_SNAPSHOT_PEER_TIMEOUT_MS } : undefined;
+        : descendants ? { deadlineAt: this.now() + REMOTE_SNAPSHOT_PEER_TIMEOUT_MS } : undefined;
       // A late, fenced response must never replace the proofs for a newer
       // accepted pin snapshot. Stage batch baselines alongside this read.
       const pinState = descendants ? new Map(this.pinnedReadStates.get(target.instanceId)) : undefined;
@@ -1645,6 +1793,12 @@ export class RemoteThreadSummaryCache {
           : this.options.fetchSnapshot(target, selection),
         deadlineAt,
       );
+      if (this.disposed) {
+        return [];
+      }
+      if (interestKey === "pins" && !this.hasMountedDemand(target.instanceId)) {
+        return [];
+      }
       if (this.generationFor(target.instanceId) !== generation) {
         if (interestKey === "pins") return snapshot.threads;
         return await this.threadsForPeer(
@@ -1682,7 +1836,7 @@ export class RemoteThreadSummaryCache {
         : undefined;
       this.cache.set(target.instanceId, {
         descendants,
-        fetchedAt: this.options.now?.() ?? Date.now(),
+        fetchedAt: this.now(),
         selection,
         threads,
         mountTokens,
@@ -1690,6 +1844,16 @@ export class RemoteThreadSummaryCache {
         missingPinnedRoots,
         unprovenMemberKeys,
       });
+      this.rememberThreadNames(
+        target.instanceId,
+        threads,
+        nameObservationSequence,
+      );
+      // ANY successful fetch is proof of life, including one the jump
+      // search started or one that discovered a new child. Clearing the flag
+      // before any follow-up invalidation avoids keeping rows dimmed if the
+      // peer disconnects before the follow-up completes.
+      this.refreshFailures.delete(target.instanceId);
       if (interestKey === "pins") {
         this.uncertainPinnedMembership.delete(target.instanceId);
         this.notifyPeerInterestChanged();
@@ -1702,18 +1866,9 @@ export class RemoteThreadSummaryCache {
           return threads;
         }
       }
-      this.rememberThreadNames(
-        target.instanceId,
-        threads,
-        nameObservationSequence,
-      );
       if (interestKey !== "pins") {
         this.touchPeerInterest(target.instanceId, interestKey, interestSelection, ttlMs);
       }
-      // ANY successful fetch is proof of life, including one the jump
-      // search started. Clearing the flag only in the pinned-refresh path
-      // would keep freshly-fetched rows dimmed until the next TTL lapse.
-      this.refreshFailures.delete(target.instanceId);
       return threads;
     })();
     const entry = { generation, promise, selection, descendants };
@@ -1735,13 +1890,17 @@ export class RemoteThreadSummaryCache {
       this.options.peerTimeoutMs ?? REMOTE_SNAPSHOT_PEER_TIMEOUT_MS;
     const timeoutMs = deadlineAt === undefined
       ? defaultTimeoutMs
-      : Math.max(0, deadlineAt - Date.now());
+      : Math.min(defaultTimeoutMs, Math.max(0, deadlineAt - this.now()));
     const message =
       `Remote thread summaries timed out after ${Math.round(defaultTimeoutMs / 1000)}s.`;
     if (timeoutMs <= 0) {
       throw new Error(message);
     }
-    return await withTimeout(promise, timeoutMs, message);
+    return await this.withManagedTimeout(
+      promise,
+      timeoutMs,
+      message,
+    );
   }
 
   private async archivedThreadKeysForPeer(
@@ -1751,13 +1910,15 @@ export class RemoteThreadSummaryCache {
     timeoutMs: number,
     threadIds: string[],
   ): Promise<Set<string>> {
+    if (this.disposed) return new Set();
     const cacheKey = `${target.instanceId}:${backend}`;
-    const now = this.options.now?.() ?? Date.now();
+    const now = this.now();
     const ttlMs = this.options.ttlMs ?? REMOTE_SNAPSHOT_TTL_MS;
     const generation = this.generationFor(target.instanceId);
     const cached = this.archivedCache.get(cacheKey);
     if (
       cached
+      && now >= cached.fetchedAt
       && now - cached.fetchedAt < ttlMs
       && [...candidateKeys].every((key) => cached.queriedKeys.has(key) && !cached.threadKeys.has(key))
     ) {
@@ -1766,9 +1927,9 @@ export class RemoteThreadSummaryCache {
       // archive evidence is always revalidated with a fresh owner request.
       return cached.threadKeys;
     }
-    const archivedThreads = await withTimeout(
+    const archivedThreads = await this.withManagedTimeout(
       this.options.fetchArchivedThreads(target, backend, threadIds, {
-        deadlineAt: Date.now() + timeoutMs,
+        deadlineAt: this.now() + timeoutMs,
       }),
       timeoutMs,
       `Remote archived threads timed out after ${Math.round(timeoutMs / 1000)}s.`,
@@ -1778,11 +1939,11 @@ export class RemoteThreadSummaryCache {
         buildThreadIdentityKey(thread.source, thread.id)
       ),
     );
-    if (this.generationFor(target.instanceId) !== generation) {
+    if (this.disposed || this.generationFor(target.instanceId) !== generation) {
       return new Set();
     }
     this.archivedCache.set(cacheKey, {
-      fetchedAt: this.options.now?.() ?? Date.now(),
+      fetchedAt: this.now(),
       threadKeys,
       queriedKeys: new Set(candidateKeys),
     });
@@ -1799,12 +1960,14 @@ export class RemoteThreadSummaryCache {
     selection: FederationThreadSelection,
     ttlMs: number,
   ): void {
+    if (this.disposed) return;
     const interests = this.peerInterests.get(instanceId) ?? new Map();
     const existing = interests.get(interestKey);
     if (existing) {
-      clearTimeout(existing.timer);
+      this.clearTimer(existing.timer);
     }
-    const timer = setTimeout(() => {
+    const timer = this.scheduleTimer(() => {
+      if (this.disposed) return;
       const currentInterests = this.peerInterests.get(instanceId);
       if (currentInterests?.get(interestKey)?.timer !== timer) {
         return;
@@ -1882,7 +2045,7 @@ export class RemoteThreadSummaryCache {
   }
 
   private notifyPeerInterestChanged(): void {
-    if (!this.options.onPeerInterestChanged) return;
+    if (this.disposed || !this.options.onPeerInterestChanged) return;
     const owners = new Set([...this.peerInterests.keys(), ...this.mountedOwners()]);
     const groupInvalidationPeers = new Set(this.navigationPeers()
       .filter((peer) => peer.capabilities.includes("navigation_group_invalidations"))
@@ -1907,28 +2070,6 @@ export class RemoteThreadSummaryCache {
     );
   }
 }
-
-function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    if (timer.unref) timer.unref();
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      },
-    );
-  });
-}
-
 
 function rankUniqueThreadJumpMatches(
   threads: readonly NavigationThreadSummary[],
