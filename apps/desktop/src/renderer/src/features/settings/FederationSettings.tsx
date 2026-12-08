@@ -69,6 +69,7 @@ type FederationSettingsProps = {
   snapshot: DesktopSettingsSnapshot;
   /** Section slug from the Settings nav (`FEDERATION_NAV_SECTIONS`). */
   focusSectionId?: string;
+  onOpenInvites?: () => void;
 };
 
 export function FederationSettings(props: FederationSettingsProps) {
@@ -946,6 +947,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         refreshNonce={tailscaleRefreshNonce}
         onWriteConfig={props.onWriteConfig}
         onSettingsChanged={props.onSettingsChanged}
+        onOpenInvites={props.onOpenInvites}
         onListenerWritten={() => configuration.discard("listenHost")}
         onAdvertisedEndpointsWritten={() =>
           configuration.discard("advertisedEndpointsText")
@@ -1021,7 +1023,7 @@ export function FederationSettings(props: FederationSettingsProps) {
             label="Generate invite"
             sub={
               listensForPeers
-                ? "Creates a one-time client enrollment payload and copies it to the clipboard."
+                ? "Copies a one-time invite. On the other computer, paste it in Settings → Federation → Invites."
                 : "Invites are issued by the gateway. Switch Mode to gateway or dual to enroll clients from this instance."
             }
             control={
@@ -1069,7 +1071,7 @@ export function FederationSettings(props: FederationSettingsProps) {
           />
           <SettingsField
             label="Import invite"
-            sub="Paste a gateway invite on the client instance."
+            sub="Paste the one-time invite from the computer you want to connect to."
             control={
               <textarea
                 className="settings-input settings-input--multiline"

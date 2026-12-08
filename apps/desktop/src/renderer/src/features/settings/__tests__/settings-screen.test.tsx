@@ -11003,6 +11003,61 @@ describe("SettingsScreen", () => {
     expect(writes).toEqual([0, 0]);
   });
 
+  it.each([
+    ["disabled", "Join with an invite"],
+    ["client", "Join with an invite"],
+    ["gateway", "Invite another computer"],
+  ] as const)("opens and focuses Invites from Tailscale in %s mode without changing settings", async (mode, actionName) => {
+    const snapshot = createSnapshot();
+    snapshot.federation.mode = { value: mode, source: "config" };
+    snapshot.federation.listenHost = { value: "0.0.0.0", source: "config" };
+    const settings = createSettingsState(snapshot);
+    const importFederationInvite = vi.fn();
+    const generateFederationInvite = vi.fn();
+    render(
+      <SettingsScreen
+        initialSection="federation"
+        initialSubsection="tailscale"
+        settings={settings}
+        desktopApi={{
+          importFederationInvite,
+          generateFederationInvite,
+          readFederationTailscaleStatus: async () => ({
+            status: {
+              installed: true,
+              connected: true,
+              deviceState: "running",
+              platform: "darwin",
+              tailnetIPv4: "100.64.0.9",
+              serveConfigured: false,
+              funnelConfigured: false,
+              serve: { state: "off", funnel: false },
+            },
+          }),
+        }}
+      />,
+    );
+    const action = await screen.findByRole("button", { name: actionName });
+    const header = document.querySelector<HTMLElement>(
+      '[aria-controls="settings-section-federation-invites-body"]',
+    )!;
+    fireEvent.click(action);
+    expect(within(screen.getByRole("navigation", { name: "Settings sections" }))
+      .getByRole("button", { name: "Invites" })).toHaveAttribute("aria-current", "page");
+    expect(header).toHaveFocus();
+
+    // An operator can scroll back to Tailscale with Invites still selected.
+    fireEvent.click(header);
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    action.focus();
+    fireEvent.click(action);
+    expect(header).toHaveAttribute("aria-expanded", "true");
+    expect(header).toHaveFocus();
+    expect(settings.writeConfig).not.toHaveBeenCalled();
+    expect(importFederationInvite).not.toHaveBeenCalled();
+    expect(generateFederationInvite).not.toHaveBeenCalled();
+  });
+
   it("jumps to a Federation section again after visiting the pane's label", () => {
     render(
       <SettingsScreen

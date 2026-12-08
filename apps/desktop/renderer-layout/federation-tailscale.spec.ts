@@ -53,6 +53,9 @@ test.describe("Federation Tailscale geometric & accessibility invariants", () =>
             { theme, scenario: entry.scenario },
           );
           await expect(page.getByText(entry.readyText).first()).toBeVisible();
+          if (entry.scenario === "ready") {
+            await expect(page.getByRole("button", { name: "Invite another computer" })).toBeVisible();
+          }
           if (entry.expandFunnel) {
             await page.getByRole("button", { name: /Public internet access/i }).click();
             await expect(page.getByText("Let PwrAgent change Tailscale Funnel")).toBeVisible();

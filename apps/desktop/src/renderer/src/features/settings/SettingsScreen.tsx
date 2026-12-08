@@ -1553,6 +1553,7 @@ function SettingsSectionBody(props: {
       <FederationSettings
         desktopApi={props.desktopApi}
         focusSectionId={props.sub}
+        onOpenInvites={() => props.onOpenRoute("federation", "invites")}
         saving={props.settings.saving}
         snapshot={props.snapshot}
         onClearSecret={props.settings.clearSecret}

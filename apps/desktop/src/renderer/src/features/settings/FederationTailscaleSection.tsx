@@ -16,6 +16,7 @@ import {
   SettingsField,
   SettingsPendingIndicator,
   SettingsSection,
+  useFocusSettingsSection,
 } from "./SettingsLayout";
 import {
   classifyGatewayEndpoint,
@@ -70,6 +71,7 @@ export type FederationTailscaleSectionProps = {
     preview?: { hasPreview: boolean; endpoints?: string[] },
   ) => void;
   focusModeField: () => void;
+  onOpenInvites?: () => void;
 };
 
 function stripIpcErrorPrefix(error: unknown, fallback: string): string {
@@ -115,7 +117,15 @@ export function FederationTailscaleSection(
     onPublicUrlChanged,
     onStatusLoaded,
     focusModeField,
+    onOpenInvites,
   } = props;
+  const focusSection = useFocusSettingsSection();
+  const openInvites = () => {
+    if (focusSection?.("invites")) {
+      onOpenInvites?.();
+    }
+  };
+  const canJoinWithInvite = Boolean(focusSection && desktopApi?.importFederationInvite);
 
   const [status, setStatus] = useState<FederationTailscaleStatus>();
   const [loading, setLoading] = useState(false);
@@ -132,6 +142,7 @@ export function FederationTailscaleSection(
   }>();
 
   const funnelPanelId = useId();
+  const directExposureId = useId();
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
@@ -143,7 +154,7 @@ export function FederationTailscaleSection(
   const removeConfirmBtnRef = useRef<HTMLButtonElement>(null);
   const setupServeBtnRef = useRef<HTMLButtonElement>(null);
   const makePublicTriggerRef = useRef<HTMLButtonElement>(null);
-  const makePublicConfirmBtnRef = useRef<HTMLButtonElement>(null);
+  const makePublicCancelBtnRef = useRef<HTMLButtonElement>(null);
   const makePrivateBtnRef = useRef<HTMLButtonElement>(null);
 
   const loadStatus = useCallback(
@@ -211,7 +222,7 @@ export function FederationTailscaleSection(
     if (confirm === "remove") {
       removeConfirmBtnRef.current?.focus();
     } else if (confirm === "public") {
-      makePublicConfirmBtnRef.current?.focus();
+      makePublicCancelBtnRef.current?.focus();
     }
   }, [confirm]);
 
@@ -266,6 +277,9 @@ export function FederationTailscaleSection(
   const serve = serveRouteView({ status, listenPort });
   const funnel = funnelRouteView({ status });
   const isFunnelExpanded = funnel.lockedOpen || funnelOpen;
+  const serveConfigured = serve.active && !serve.stalePort;
+  const canInvite = focusSection && desktopApi?.generateFederationInvite
+    && (direct.active || serveConfigured);
 
   // Drop stale inline confirmations if external status changes revoke the action.
   useEffect(() => {
@@ -708,16 +722,26 @@ export function FederationTailscaleSection(
             <div className="settings-field__label" />
             <div className="settings-field__control">
               <p className="tailscale-route__meta">
-                Federation is off. Choose a Mode in Configuration to use Tailscale.
+                Choose Gateway in Configuration to accept connections here.
+                Use an invite to connect to another computer.
               </p>
               <div className="settings-button-row">
                 <button
-                  className="button button--ghost"
+                  className="button button--secondary"
                   type="button"
                   onClick={focusModeField}
                 >
-                  Go to Mode
+                  Set up this computer
                 </button>
+                {canJoinWithInvite ? (
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    onClick={openInvites}
+                  >
+                    Join with an invite
+                  </button>
+                ) : null}
               </div>
             </div>
           </div>
@@ -775,6 +799,22 @@ export function FederationTailscaleSection(
                         gateway’s Tailscale section.
                       </p>
                     </>
+                  ) : canJoinWithInvite ? (
+                    <>
+                      <p className="tailscale-route__meta">
+                        Import an invite from the computer you want to reach.
+                        It includes the gateway addresses.
+                      </p>
+                      <div className="settings-button-row">
+                        <button
+                          className="button button--primary"
+                          type="button"
+                          onClick={openInvites}
+                        >
+                          Join with an invite
+                        </button>
+                      </div>
+                    </>
                   ) : (
                     <p className="tailscale-route__meta">
                       The gateway’s Direct address looks like{" "}
@@ -826,7 +866,7 @@ export function FederationTailscaleSection(
 
             <SettingsField
               label="Direct over tailnet"
-              source="Recommended"
+              source={serveConfigured ? "Optional" : "Recommended"}
               sub="Peers on your tailnet connect straight to this gateway’s port. Nothing to set up in Tailscale."
               error={
                 inlineError?.target === "direct"
@@ -864,27 +904,11 @@ export function FederationTailscaleSection(
                       })}
                     </ul>
                   ) : null}
-                  {direct.showUseDirectButton ? (
-                    <div className="settings-button-row">
-                      <button
-                        className="button button--primary"
-                        type="button"
-                        disabled={isBusy}
-                        aria-busy={busy === "direct" || undefined}
-                        onClick={() => void handleUseDirect()}
-                      >
-                        {busy === "direct"
-                          ? "Saving…"
-                          : "Use Direct over tailnet"}
-                      </button>
-                      <SettingsPendingIndicator
-                        label="Saving listener address…"
-                        pending={busy === "direct"}
-                      />
-                    </div>
-                  ) : null}
                   {direct.meta ? (
-                    <p className="tailscale-route__meta">
+                    <p
+                      className="tailscale-route__meta"
+                      id={direct.showUseDirectButton ? directExposureId : undefined}
+                    >
                       {direct.meta}
                       {direct.showAddToAdvertisedButton ? (
                         <>
@@ -902,6 +926,26 @@ export function FederationTailscaleSection(
                         </>
                       ) : null}
                     </p>
+                  ) : null}
+                  {direct.showUseDirectButton ? (
+                    <div className="settings-button-row">
+                      <button
+                        className={serveConfigured ? "button button--secondary" : "button button--primary"}
+                        type="button"
+                        disabled={isBusy}
+                        aria-busy={busy === "direct" || undefined}
+                        aria-describedby={directExposureId}
+                        onClick={() => void handleUseDirect()}
+                      >
+                        {busy === "direct"
+                          ? "Saving…"
+                          : "Use Direct over tailnet"}
+                      </button>
+                      <SettingsPendingIndicator
+                        label="Saving listener address…"
+                        pending={busy === "direct"}
+                      />
+                    </div>
                   ) : null}
                   {directMessage ? (
                     <p className="tailscale-route__meta" role="status">
@@ -1101,11 +1145,32 @@ export function FederationTailscaleSection(
                   ) : null}
 
                   {!serve.checks && serve.meta ? (
-                    <p className="tailscale-route__meta">{serve.meta}</p>
+                    <p className="tailscale-route__meta">
+                      {serve.active && advertisedEndpoints.length > 0
+                        ? "New invites use the addresses you set in Advertised endpoints."
+                        : serve.meta}
+                    </p>
                   ) : null}
                 </div>
               }
             />
+            {canInvite ? (
+              <SettingsField
+                label="Pair another computer"
+                sub="Create an invite to import on the other computer."
+                control={
+                  <div className="settings-button-row">
+                    <button
+                      className="button button--primary"
+                      type="button"
+                      onClick={openInvites}
+                    >
+                      Invite another computer
+                    </button>
+                  </div>
+                }
+              />
+            ) : null}
           </div>
 
           <button
@@ -1238,7 +1303,6 @@ export function FederationTailscaleSection(
                         </p>
                         <div className="settings-button-row">
                           <button
-                            ref={makePublicConfirmBtnRef}
                             className="button button--primary"
                             type="button"
                             disabled={isBusy}
@@ -1247,6 +1311,7 @@ export function FederationTailscaleSection(
                             Make public
                           </button>
                           <button
+                            ref={makePublicCancelBtnRef}
                             className="button button--ghost"
                             type="button"
                             disabled={isBusy}

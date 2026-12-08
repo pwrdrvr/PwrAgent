@@ -220,7 +220,7 @@ window.tailscaleAuditFixture = {
       peers: [],
       ...(config.scenario === "client"
         ? {
-            endpointStatuses: [
+            gatewayEndpoints: [
               { url: `ws://${LONG_DNS}:47830`, state: "active" as const },
               { url: "ws://192.168.1.42:47830", state: "standby" as const },
             ],
@@ -236,6 +236,7 @@ window.tailscaleAuditFixture = {
         ...(advertisedEndpointsPreview ? { advertisedEndpointsPreview } : {}),
       }),
       configureFederationTailscale: async () => ({ status }),
+      generateFederationInvite: async () => ({ invite: "fixture-invite" }),
       openFederationTailscaleLink: async () => ({ opened: true }),
       readFederationReceivingFolder: async () => ({
         directory: "/Users/fixture/Downloads",

@@ -1401,6 +1401,7 @@ describe("FederationSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: /Public internet access/ }));
     fireEvent.click(screen.getByRole("button", { name: "Make public…" }));
     expect(configureFederationTailscale).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /^Cancel$/ })).toHaveFocus();
 
     fireEvent.click(screen.getByRole("button", { name: "Make public" }));
 

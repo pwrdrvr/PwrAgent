@@ -193,7 +193,7 @@ export function tailscaleSectionChip(params: {
   if (status.deviceState !== "running") {
     return { label: "Action needed", tone: "warn" };
   }
-  return { label: "Ready", tone: "muted" };
+  return { label: "On tailnet", tone: "muted" };
 }
 
 export function tailscaleDeviceNotice(
@@ -223,7 +223,7 @@ export function tailscaleDeviceNotice(
         const addressSentence = ip
           ? isClient
             ? ` This computer is on the tailnet at ${ip}, so it can still reach a gateway’s Direct address.`
-            : ` Direct over tailnet still works: this computer is on the tailnet at ${ip}. Serve and Funnel need the CLI.`
+            : ` You can use Direct over tailnet with this computer’s address (${ip}). Resolve this permission only if you need Serve or Funnel.`
           : isClient
             ? ""
             : " Serve and Funnel need the CLI.";
@@ -244,7 +244,7 @@ export function tailscaleDeviceNotice(
 
       if (code === "macos-admin-required") {
         const addressSentence = ip
-          ? ` Direct over tailnet still works: this computer is on the tailnet at ${ip}.`
+          ? ` You can use Direct over tailnet with this computer’s address (${ip}).`
           : "";
         return {
           tone: "warn",
@@ -317,12 +317,14 @@ function unexpectedOutputNotice(
   const firstSentence =
     code === "timeout"
       ? "Tailscale’s command line didn’t answer within 15 seconds."
-      : "Tailscale’s command line answered with something PwrAgent didn’t expect.";
+      : code === "cli-launched-gui"
+        ? "The Tailscale command opened its app instead of returning status. Confirm that Tailscale is connected in the app."
+        : "Tailscale’s command line answered with something PwrAgent didn’t expect.";
   const directSentence = ip
     ? isClient
       ? ` This computer is on the tailnet at ${ip}, so it can still reach a gateway’s Direct address.`
-      : ` Direct over tailnet still works: this computer is on the tailnet at ${ip}.`
-    : " Direct over tailnet still works when this computer is on the tailnet.";
+      : ` You can use Direct over tailnet with this computer’s address (${ip}).`
+    : " Direct over tailnet can work when this computer is on the tailnet.";
   return {
     tone: "warn",
     kind: "Tailscale",
@@ -466,9 +468,9 @@ export function directRouteView(params: {
       : `In new invites automatically. For a client already enrolled, add one of these to its Gateway endpoints.${suffix}`;
 
     return {
-      chipLabel: "In use",
+      chipLabel: "Configured",
       chipTone: "ok",
-      stateText: `Listening on 0.0.0.0:${listenPort}`,
+      stateText: `Listener address: 0.0.0.0:${listenPort}`,
       active: true,
       urls,
       meta,
@@ -480,9 +482,9 @@ export function directRouteView(params: {
 
   if (status.tailnetIPv4 && host.toLowerCase() === status.tailnetIPv4.toLowerCase()) {
     return {
-      chipLabel: "In use",
+      chipLabel: "Configured",
       chipTone: "ok",
-      stateText: `Listening on ${status.tailnetIPv4}:${listenPort}`,
+      stateText: `Listener address: ${status.tailnetIPv4}:${listenPort}`,
       active: true,
       urls: ipUrl ? [{ kind: "Address", url: ipUrl }] : [],
       meta: advertisedEndpointsPinned
@@ -496,6 +498,7 @@ export function directRouteView(params: {
 
   const serveRunningNote =
     status.serve.state !== "off" ? " Serve keeps working." : "";
+  const directExposure = `Allows connections from your tailnet and local network. Each peer still needs an invite.${serveRunningNote}`;
 
   if (isLoopbackListenHost(host)) {
     return {
@@ -504,7 +507,7 @@ export function directRouteView(params: {
       stateText: `The gateway accepts connections from this computer only (${host}).`,
       active: false,
       urls: [],
-      meta: `Sets Listen host to 0.0.0.0 and saves. Peers on your local network can connect too; each still needs an invite.${serveRunningNote}`,
+      meta: directExposure,
       showUseDirectButton: true,
       showAddToAdvertisedButton: false,
       preferredDirectUrl,
@@ -517,7 +520,7 @@ export function directRouteView(params: {
     stateText: `The gateway listens on ${host} only, which tailnet peers can’t reach.`,
     active: false,
     urls: [],
-    meta: `Sets Listen host to 0.0.0.0 and saves. Peers on your local network can connect too; each still needs an invite.${serveRunningNote}`,
+    meta: directExposure,
     showUseDirectButton: true,
     showAddToAdvertisedButton: false,
     preferredDirectUrl,
@@ -575,7 +578,7 @@ export function serveRouteView(params: {
   if (status.serve.state === "on") {
     const funnelNote = status.serve.funnel ? " · also public through Funnel" : "";
     return {
-      chipLabel: "In use",
+      chipLabel: "Configured",
       chipTone: "ok",
       stateText: `Forwards to 127.0.0.1:${listenPort}${funnelNote}`,
       active: true,
@@ -759,7 +762,7 @@ export function funnelRouteView(params: {
     lockedOpen: false,
     chipLabel: "Off",
     chipTone: "muted",
-    stateText: "Only your tailnet can reach this gateway.",
+    stateText: "Public internet access through Funnel is off.",
     active: false,
     showOperatorNotice: false,
     canMakePublic: true,
