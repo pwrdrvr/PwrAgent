@@ -46,8 +46,6 @@ import type { BrowserWindow, WebContents } from "electron";
 import { FederationTailscaleService } from "../federation/federation-tailscale";
 import { expectProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 
-const FAST_KDF = { N: 1024, r: 8, p: 1 };
-
 function makeInvitePayload(): FederationInvitePayload {
   const gatewayId =
     "pwr_11111111-1111-4111-8111-111111111111" as FederationInstanceId;
@@ -198,7 +196,7 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
       await Promise.resolve();
       inFlight -= 1;
       if (url.includes("dev-box-05")) {
-        return new Response(JSON.stringify({ v: 1, open: true }), {
+        return new Response(JSON.stringify({ v: 2, open: true }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -380,7 +378,7 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
 
   it("claimPairing streams progress events, completes handshake against coordinator, and reports enrolled-not-connected when WS stays failed", async () => {
     const invite = makeInvitePayload();
-    const coordinator = new FederationPairingSessions({ kdf: FAST_KDF });
+    const coordinator = new FederationPairingSessions();
     const started = coordinator.start({
       invite,
       permissionRole: "contained",

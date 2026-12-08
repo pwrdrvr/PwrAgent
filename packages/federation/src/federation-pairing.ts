@@ -1,33 +1,27 @@
-// Short-code pairing protocol (v1) built solely on Node's audited crypto
-// primitives (X25519, scrypt, HKDF-SHA256, HMAC-SHA256, AES-256-GCM).
+// Short-code pairing protocol (v2) using CPACE-X25519-SHA512
+// (draft-irtf-cfrg-cpace-21) + HKDF-SHA256 + HMAC-SHA256 + AES-256-GCM.
 //
 // Security notes:
-// - A passive observer learns nothing: X25519 ECDH mixes ephemeral secrets
-//   into the key derivation before any MAC or ciphertext is sent.
-// - An active attacker impersonating the host could test candidate 40-bit
-//   codes offline against one captured client claim MAC. scrypt (N=65536, r=8,
-//   p=1) combined with the 5-minute TTL makes searching 2^40 keys within the
-//   session lifetime impractical, and the one-time enrollment token dies with
-//   the session. Upgrading to a balanced PAKE (CPace over X25519) removes the
-//   offline test entirely and is tracked as a separate follow-up.
+// - Balanced PAKE (CPace255): both peers map the 40-bit pairing code and a
+//   fresh 128-bit session identifier (`sid`) onto an ephemeral Curve25519
+//   generator via constant-time Elligator 2, then run X25519 on that generator.
+// - Passive observers learn nothing, AND an active attacker impersonating the
+//   host on a hostile LAN cannot run an offline dictionary search against the
+//   40-bit code: each connection attempt yields at most one online guess, and
+//   the host hard-locks the session after 5 wrong tries (or 5-minute TTL).
+// - Low-order Curve25519 points (on the curve or twist) abort immediately
+//   before deriving ISK or sending `/claim`.
 // - After decryption, the joining client feeds the decrypted invite straight
-//   into the existing Noise_IK_25519_AESGCM_SHA256 pinned-key enrollment. A
-//   substituted invite cannot impersonate a different gateway because the
-//   client only accepts an invite decrypted and authenticated under keys bound
-//   to the pairing code and handshake transcript.
+//   into the existing Noise_IK_25519_AESGCM_SHA256 pinned-key enrollment.
 
 import {
   createCipheriv,
   createDecipheriv,
   createHmac,
-  diffieHellman,
-  generateKeyPairSync,
   hkdf,
   randomBytes,
   randomInt,
-  scrypt,
   timingSafeEqual,
-  type KeyObject,
 } from "node:crypto";
 import type {
   FederationConnectionVia,
@@ -48,11 +42,18 @@ import {
   normalizePairingCode,
 } from "@pwragent/shared/federation-pairing";
 import {
+  CPACE255_FIELD_SIZE_BYTES,
+  calculateCpace255Generator,
+  cpace255ScalarMultVfy,
+  deriveCpace255Isk,
+  lvCat,
+  sampleCpace255Scalar,
+} from "./cpace-x25519";
+import {
   decodeFederationInvite,
   encodeFederationInvite,
   type FederationInvitePayload,
 } from "./federation-enrollment";
-import { importNoisePublicKey, rawPublicKey } from "./federation-noise";
 
 export const PAIRING_CLOSED_HEADER = "X-PwrAgent-Pairing";
 export const PAIRING_CLOSED_HEADER_VALUE = "closed";
@@ -61,25 +62,19 @@ export const PAIRING_HANDSHAKE_TTL_MS = 30_000;
 export const PAIRING_MAX_PENDING_HANDSHAKES = 4;
 export const PAIRING_MAX_STARTS_PER_IP_PER_MINUTE = 10;
 export const PAIRING_RATE_WINDOW_MS = 60_000;
-export const PAIRING_HKDF_INFO = "pwragent-pair v1";
+export const PAIRING_HKDF_INFO = "pwragent-pair v2";
 
-export type PairingKdfParams = {
-  N: number;
-  r: number;
-  p: number;
-};
+export const PAIRING_CPACE_CI = lvCat(
+  Buffer.from("pwragent-pair-host-v2", "ascii"),
+  Buffer.from("pwragent-pair-client-v2", "ascii"),
+);
+export const PAIRING_CPACE_AD_HOST = Buffer.from("pwragent-pair-v2:host", "ascii");
+export const PAIRING_CPACE_AD_CLIENT = Buffer.from("pwragent-pair-v2:client", "ascii");
 
-export const DEFAULT_PAIRING_KDF: PairingKdfParams = {
-  N: 65_536,
-  r: 8,
-  p: 1,
-};
-
-const MIN_CLIENT_KDF_N = 1_024;
-const MAX_CLIENT_KDF_N = 131_072;
-const MAX_CLIENT_KDF_R = 16;
-const MAX_CLIENT_KDF_P = 4;
-const SCRYPT_MAXMEM_BYTES = 96 * 1024 * 1024;
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+const SESSION_ID_BYTES = 16;
+const MIN_SESSION_ID_BYTES = 16;
+const MAX_SESSION_ID_BYTES = 64;
 const GCM_NONCE_BYTES = 12;
 const GCM_TAG_BYTES = 16;
 
@@ -94,6 +89,17 @@ export function generatePairingCode(
   return code;
 }
 
+function decodeBase64UrlStrict(raw: string): Buffer | undefined {
+  if (!raw || !BASE64URL_PATTERN.test(raw)) {
+    return undefined;
+  }
+  const decoded = Buffer.from(raw, "base64url");
+  if (decoded.toString("base64url") !== raw) {
+    return undefined;
+  }
+  return decoded;
+}
+
 function lengthPrefix(chunk: Buffer | string): Buffer {
   const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
   const header = Buffer.alloc(4);
@@ -103,15 +109,14 @@ function lengthPrefix(chunk: Buffer | string): Buffer {
 
 export type PairingTranscriptInput = {
   version: number;
-  clientEphemeral: Buffer;
-  hostEphemeral: Buffer;
-  salt: Buffer;
+  hostPublic: Buffer;
+  clientPublic: Buffer;
   sessionId: string;
 };
 
 /**
- * Unambiguous length-prefixed transcript binding protocol version, ephemeral
- * X25519 public keys, scrypt salt, and handshake sessionId.
+ * Unambiguous length-prefixed transcript binding protocol version, CPace
+ * public shares (`hostPublic`, `clientPublic`), and handshake `sessionId`.
  *
  * Intentionally excludes gatewayInstanceId so unauthenticated `/start`
  * responses reveal no gateway identity before the caller proves the code;
@@ -121,38 +126,18 @@ export type PairingTranscriptInput = {
 export function buildPairingTranscript(input: PairingTranscriptInput): Buffer {
   return Buffer.concat([
     lengthPrefix(String(input.version)),
-    lengthPrefix(input.clientEphemeral),
-    lengthPrefix(input.hostEphemeral),
-    lengthPrefix(input.salt),
+    lengthPrefix(input.hostPublic),
+    lengthPrefix(input.clientPublic),
     lengthPrefix(input.sessionId),
   ]);
 }
 
-function runScryptAsync(
-  normalizedCode: string,
-  salt: Buffer,
-  kdf: PairingKdfParams,
-): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    scrypt(
-      normalizedCode,
-      salt,
-      32,
-      { N: kdf.N, r: kdf.r, p: kdf.p, maxmem: SCRYPT_MAXMEM_BYTES },
-      (err, derivedKey) => {
-        if (err) reject(err);
-        else resolve(derivedKey);
-      },
-    );
-  });
-}
-
-function runHkdfAsync(ikm: Buffer, sessionId: string): Promise<Buffer> {
+function runHkdfAsync(ikm: Buffer, salt: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     hkdf(
       "sha256",
       ikm,
-      Buffer.from(sessionId, "utf8"),
+      salt,
       Buffer.from(PAIRING_HKDF_INFO, "utf8"),
       64,
       (err, derivedKey) => {
@@ -163,20 +148,16 @@ function runHkdfAsync(ikm: Buffer, sessionId: string): Promise<Buffer> {
   });
 }
 
+/**
+ * Derives independent MAC and AES-256-GCM keys from the CPace Intermediate
+ * Session Key (`ISK`) via HKDF-SHA256 as recommended by
+ * draft-irtf-cfrg-cpace-21.
+ */
 export async function derivePairingKeys(params: {
-  sharedSecret: Buffer;
-  normalizedCode: string;
-  salt: Buffer;
-  sessionId: string;
-  kdf: PairingKdfParams;
+  isk: Buffer;
+  sid: Buffer;
 }): Promise<{ macKey: Buffer; aesKey: Buffer }> {
-  const scryptKey = await runScryptAsync(
-    params.normalizedCode,
-    params.salt,
-    params.kdf,
-  );
-  const ikm = Buffer.concat([params.sharedSecret, scryptKey]);
-  const okm = await runHkdfAsync(ikm, params.sessionId);
+  const okm = await runHkdfAsync(params.isk, params.sid);
   return {
     macKey: okm.subarray(0, 32),
     aesKey: okm.subarray(32, 64),
@@ -235,31 +216,6 @@ export function decryptPairingPayload(params: {
   return plaintext.toString("utf8");
 }
 
-function isValidKdfParams(value: unknown, minN: number): value is PairingKdfParams {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Record<string, unknown>;
-  const N = candidate.N;
-  const r = candidate.r;
-  const p = candidate.p;
-  if (
-    typeof N !== "number"
-    || typeof r !== "number"
-    || typeof p !== "number"
-    || !Number.isInteger(N)
-    || !Number.isInteger(r)
-    || !Number.isInteger(p)
-  ) {
-    return false;
-  }
-  // N must be a power of 2 within safe memory bounds.
-  if (N < minN || N > MAX_CLIENT_KDF_N || (N & (N - 1)) !== 0) return false;
-  if (r < 1 || r > MAX_CLIENT_KDF_R) return false;
-  if (p < 1 || p > MAX_CLIENT_KDF_P) return false;
-  // OpenSSL allocates 128 * r * (N + p + 2) bytes for scrypt; bound the full
-  // formula so boundary parameters cannot trigger a native maxmem rejection.
-  return 128 * r * (N + p + 2) <= SCRYPT_MAXMEM_BYTES;
-}
-
 function sanitizeRemoteAddress(remoteAddress: string | undefined): string | undefined {
   if (!remoteAddress) return undefined;
   const trimmed = remoteAddress.trim();
@@ -269,12 +225,10 @@ function sanitizeRemoteAddress(remoteAddress: string | undefined): string | unde
 
 type PendingHandshake = {
   sessionId: string;
+  sidBytes: Buffer;
   pairingSessionId: string;
-  hostPrivateKey: KeyObject;
-  hostEphemeralRaw: Buffer;
-  clientEphemeralRaw: Buffer;
-  salt: Buffer;
-  kdf: PairingKdfParams;
+  hostScalar: Buffer;
+  hostPublic: Buffer;
   expiresAt: number;
 };
 
@@ -303,7 +257,6 @@ export type FederationPairingSessionsOptions = {
   now?: () => number;
   ttlMs?: number;
   maxAttempts?: number;
-  kdf?: PairingKdfParams;
   generateCode?: () => string;
   onEvent?: (event: FederationPairingEvent) => void;
 };
@@ -311,16 +264,16 @@ export type FederationPairingSessionsOptions = {
 /**
  * In-memory short-code pairing session coordinator for a Federation gateway.
  *
- * Maintains at most one active pairing session at a time, enforces bounded
- * pending handshakes and per-IP `/start` rate limits, and serializes `/claim`
- * evaluations so concurrent requests can never double-spend `attemptsLeft` or
- * release an invite more than once. Zero SQLite writes.
+ * Maintains at most one active pairing session at a time, runs CPACE-X25519-SHA512
+ * (v2) to eliminate active-impersonator offline dictionary attacks, enforces
+ * bounded pending handshakes and per-IP `/start` rate limits, and serializes
+ * `/claim` evaluations so concurrent requests can never double-spend
+ * `attemptsLeft` or release an invite more than once. Zero SQLite writes.
  */
 export class FederationPairingSessions {
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly maxAttempts: number;
-  private readonly kdf: PairingKdfParams;
   private readonly generateCode: () => string;
   private readonly listeners = new Set<(event: FederationPairingEvent) => void>();
   private session?: ActivePairingSession;
@@ -333,7 +286,6 @@ export class FederationPairingSessions {
     this.now = options.now ?? (() => Date.now());
     this.ttlMs = options.ttlMs ?? FEDERATION_PAIRING_TTL_MS;
     this.maxAttempts = options.maxAttempts ?? FEDERATION_PAIRING_MAX_ATTEMPTS;
-    this.kdf = options.kdf ?? DEFAULT_PAIRING_KDF;
     this.generateCode = options.generateCode ?? (() => generatePairingCode());
     if (options.onEvent) {
       this.listeners.add(options.onEvent);
@@ -355,6 +307,21 @@ export class FederationPairingSessions {
         // Listener errors must never destabilize the pairing state machine.
       }
     }
+  }
+
+  private clearPendingHandshakes(): void {
+    for (const handshake of this.pendingHandshakes.values()) {
+      handshake.hostScalar.fill(0);
+    }
+    this.pendingHandshakes.clear();
+  }
+
+  private deletePendingHandshake(sessionId: string): PendingHandshake | undefined {
+    const existing = this.pendingHandshakes.get(sessionId);
+    if (existing) {
+      this.pendingHandshakes.delete(sessionId);
+    }
+    return existing;
   }
 
   private toSnapshot(session: ActivePairingSession): FederationPairingSessionSnapshot {
@@ -395,6 +362,7 @@ export class FederationPairingSessions {
     const now = this.now();
     for (const [id, handshake] of this.pendingHandshakes) {
       if (handshake.expiresAt <= now) {
+        handshake.hostScalar.fill(0);
         this.pendingHandshakes.delete(id);
       }
     }
@@ -405,7 +373,7 @@ export class FederationPairingSessions {
       && now >= session.expiresAt
     ) {
       session.state = "expired";
-      this.pendingHandshakes.clear();
+      this.clearPendingHandshakes();
       this.clearExpiryTimer();
       this.emit({
         kind: "expired",
@@ -457,7 +425,7 @@ export class FederationPairingSessions {
         session: this.toSnapshot(this.session),
       });
     }
-    this.pendingHandshakes.clear();
+    this.clearPendingHandshakes();
     const createdAt = this.now();
     const expiresAt = Math.min(createdAt + this.ttlMs, params.invite.expiresAt);
     const session: ActivePairingSession = {
@@ -523,7 +491,7 @@ export class FederationPairingSessions {
     }
     const cancelledEnrollmentId = session.enrollmentId;
     session.state = "cancelled";
-    this.pendingHandshakes.clear();
+    this.clearPendingHandshakes();
     this.clearExpiryTimer();
     this.emit({
       kind: "cancelled",
@@ -564,7 +532,7 @@ export class FederationPairingSessions {
     };
     session.state = "enrolled";
     session.enrolledPeer = peer;
-    this.pendingHandshakes.clear();
+    this.clearPendingHandshakes();
     this.clearExpiryTimer();
     this.emit({
       kind: "enrolled",
@@ -576,7 +544,7 @@ export class FederationPairingSessions {
 
   dispose(): void {
     this.clearExpiryTimer();
-    this.pendingHandshakes.clear();
+    this.clearPendingHandshakes();
     this.startsByIp.clear();
     this.listeners.clear();
   }
@@ -659,36 +627,50 @@ export class FederationPairingSessions {
     }
     const payload = params.body as Record<string, unknown>;
     if (payload.v !== FEDERATION_PAIRING_PROTOCOL_VERSION) {
-      return {
-        status: 400,
-        body: { error: "unsupported-version", v: FEDERATION_PAIRING_PROTOCOL_VERSION },
-      };
-    }
-    if (typeof payload.clientEphemeral !== "string") {
+      if (typeof payload.v === "number") {
+        return {
+          status: 400,
+          body: { error: "unsupported-version", v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+        };
+      }
       return { status: 400, body: { error: "invalid-request" } };
-    }
-    let clientEphemeralRaw: Buffer;
-    try {
-      clientEphemeralRaw = Buffer.from(payload.clientEphemeral, "base64url");
-      importNoisePublicKey(clientEphemeralRaw);
-    } catch {
-      return { status: 400, body: { error: "invalid-key" } };
     }
     if (this.pendingHandshakes.size >= PAIRING_MAX_PENDING_HANDSHAKES) {
       return { status: 429, body: { error: "too-many-handshakes" } };
     }
-    const hostPair = generateKeyPairSync("x25519");
-    const hostEphemeralRaw = rawPublicKey(hostPair.publicKey);
-    const salt = randomBytes(16);
-    const handshakeId = randomBytes(16).toString("base64url");
+
+    const prs = Buffer.from(session.code, "utf8");
+    let sidBytes: Buffer | undefined;
+    let hostScalar: Buffer | undefined;
+    let hostPublic: Buffer | null = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const candidateSid = randomBytes(SESSION_ID_BYTES);
+      const generator = calculateCpace255Generator({
+        prs,
+        ci: PAIRING_CPACE_CI,
+        sid: candidateSid,
+      });
+      const candidateScalar = sampleCpace255Scalar();
+      const candidatePublic = cpace255ScalarMultVfy(candidateScalar, generator);
+      if (candidatePublic) {
+        sidBytes = candidateSid;
+        hostScalar = candidateScalar;
+        hostPublic = candidatePublic;
+        break;
+      }
+      candidateScalar.fill(0);
+    }
+    if (!sidBytes || !hostScalar || !hostPublic) {
+      return { status: 500, body: { error: "internal-error" } };
+    }
+
+    const handshakeId = sidBytes.toString("base64url");
     this.pendingHandshakes.set(handshakeId, {
       sessionId: handshakeId,
+      sidBytes,
       pairingSessionId: session.id,
-      hostPrivateKey: hostPair.privateKey,
-      hostEphemeralRaw,
-      clientEphemeralRaw,
-      salt,
-      kdf: this.kdf,
+      hostScalar,
+      hostPublic,
       expiresAt: Math.min(this.now() + PAIRING_HANDSHAKE_TTL_MS, session.expiresAt),
     });
     return {
@@ -696,9 +678,7 @@ export class FederationPairingSessions {
       body: {
         v: FEDERATION_PAIRING_PROTOCOL_VERSION,
         sessionId: handshakeId,
-        hostEphemeral: hostEphemeralRaw.toString("base64url"),
-        salt: salt.toString("base64url"),
-        kdf: { ...this.kdf },
+        hostPublic: hostPublic.toString("base64url"),
       },
     };
   }
@@ -735,8 +715,18 @@ export class FederationPairingSessions {
       return { status: 400, body: { error: "invalid-request" } };
     }
     const payload = params.body as Record<string, unknown>;
+    if (payload.v !== FEDERATION_PAIRING_PROTOCOL_VERSION) {
+      if (typeof payload.v === "number") {
+        return {
+          status: 400,
+          body: { error: "unsupported-version", v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+        };
+      }
+      return { status: 400, body: { error: "invalid-request" } };
+    }
     if (
       typeof payload.sessionId !== "string"
+      || typeof payload.clientPublic !== "string"
       || typeof payload.mac !== "string"
     ) {
       return { status: 400, body: { error: "invalid-request" } };
@@ -744,140 +734,155 @@ export class FederationPairingSessions {
 
     const session = this.session;
     if (!session) {
-      this.pendingHandshakes.delete(payload.sessionId);
+      this.deletePendingHandshake(payload.sessionId)?.hostScalar.fill(0);
       return { status: 410, body: { error: "closed" } };
     }
     if (session.state === "expired") {
-      this.pendingHandshakes.delete(payload.sessionId);
+      this.deletePendingHandshake(payload.sessionId)?.hostScalar.fill(0);
       return { status: 410, body: { error: "expired" } };
     }
     if (session.state === "locked") {
-      this.pendingHandshakes.delete(payload.sessionId);
+      this.deletePendingHandshake(payload.sessionId)?.hostScalar.fill(0);
       return { status: 410, body: { error: "locked" } };
     }
     if (session.state !== "open") {
-      this.pendingHandshakes.delete(payload.sessionId);
+      this.deletePendingHandshake(payload.sessionId)?.hostScalar.fill(0);
       return { status: 410, body: { error: "closed" } };
     }
 
-    const handshake = this.pendingHandshakes.get(payload.sessionId);
+    // Consume the handshake single-use before verifying keys or deriving ISK.
+    const handshake = this.deletePendingHandshake(payload.sessionId);
     if (
       !handshake
       || handshake.pairingSessionId !== session.id
       || handshake.expiresAt <= this.now()
     ) {
-      this.pendingHandshakes.delete(payload.sessionId);
+      handshake?.hostScalar.fill(0);
       return { status: 410, body: { error: "closed" } };
     }
-    // Consume the handshake single-use before running scrypt.
-    this.pendingHandshakes.delete(payload.sessionId);
 
-    const clientMac = Buffer.from(payload.mac, "base64url");
-    if (clientMac.length !== 32) {
-      return { status: 400, body: { error: "invalid-request" } };
-    }
-
-    let sharedSecret: Buffer;
+    let sharedPoint: Buffer | null = null;
+    let isk: Buffer | undefined;
+    let macKey: Buffer | undefined;
+    let aesKey: Buffer | undefined;
     try {
-      sharedSecret = diffieHellman({
-        privateKey: handshake.hostPrivateKey,
-        publicKey: importNoisePublicKey(handshake.clientEphemeralRaw),
+      const clientPublic = decodeBase64UrlStrict(payload.clientPublic);
+      if (!clientPublic || clientPublic.length !== CPACE255_FIELD_SIZE_BYTES) {
+        return { status: 400, body: { error: "invalid-key" } };
+      }
+      const clientMac = decodeBase64UrlStrict(payload.mac);
+      if (!clientMac || clientMac.length !== 32) {
+        return { status: 400, body: { error: "invalid-request" } };
+      }
+
+      sharedPoint = cpace255ScalarMultVfy(handshake.hostScalar, clientPublic);
+      if (!sharedPoint) {
+        return { status: 400, body: { error: "invalid-key" } };
+      }
+
+      isk = deriveCpace255Isk({
+        sid: handshake.sidBytes,
+        k: sharedPoint,
+        ya: handshake.hostPublic,
+        ada: PAIRING_CPACE_AD_HOST,
+        yb: clientPublic,
+        adb: PAIRING_CPACE_AD_CLIENT,
       });
-    } catch {
-      return { status: 400, body: { error: "invalid-key" } };
-    }
 
-    const { macKey, aesKey } = await derivePairingKeys({
-      sharedSecret,
-      normalizedCode: session.code,
-      salt: handshake.salt,
-      sessionId: handshake.sessionId,
-      kdf: handshake.kdf,
-    });
+      ({ macKey, aesKey } = await derivePairingKeys({
+        isk,
+        sid: handshake.sidBytes,
+      }));
 
-    // Re-check session liveness after awaiting scrypt (a cancel, restart, or
-    // expiry could have landed while KDF ran).
-    this.expireIfNeeded();
-    const liveSession = this.session;
-    if (liveSession !== session) {
-      return { status: 410, body: { error: "closed" } };
-    }
-    const postKdfState: FederationPairingSessionState =
-      liveSession.state as FederationPairingSessionState;
-    if (postKdfState === "expired") {
-      return { status: 410, body: { error: "expired" } };
-    }
-    if (postKdfState === "locked") {
-      return { status: 410, body: { error: "locked" } };
-    }
-    if (postKdfState !== "open") {
-      return { status: 410, body: { error: "closed" } };
-    }
-
-    const transcript = buildPairingTranscript({
-      version: FEDERATION_PAIRING_PROTOCOL_VERSION,
-      clientEphemeral: handshake.clientEphemeralRaw,
-      hostEphemeral: handshake.hostEphemeralRaw,
-      salt: handshake.salt,
-      sessionId: handshake.sessionId,
-    });
-    const expectedClaimMac = computePairingMac(macKey, "claim", transcript);
-    const macMatches =
-      clientMac.length === expectedClaimMac.length
-      && timingSafeEqual(clientMac, expectedClaimMac);
-
-    const remoteAddress = sanitizeRemoteAddress(params.remoteAddress);
-
-    if (!macMatches) {
-      session.attemptsLeft = Math.max(0, session.attemptsLeft - 1);
-      session.lastWrongAttempt = { remoteAddress, at: this.now() };
-      if (session.attemptsLeft <= 0) {
-        session.state = "locked";
-        this.pendingHandshakes.clear();
-        this.clearExpiryTimer();
-        this.emit({
-          kind: "locked",
-          session: this.toSnapshot(session),
-        });
+      // Re-check session liveness after awaiting HKDF (a cancel, restart, or
+      // expiry could have landed while KDF ran).
+      this.expireIfNeeded();
+      const liveSession = this.session;
+      if (liveSession !== session) {
+        return { status: 410, body: { error: "closed" } };
+      }
+      const postKdfState: FederationPairingSessionState =
+        liveSession.state as FederationPairingSessionState;
+      if (postKdfState === "expired") {
+        return { status: 410, body: { error: "expired" } };
+      }
+      if (postKdfState === "locked") {
         return { status: 410, body: { error: "locked" } };
       }
+      if (postKdfState !== "open") {
+        return { status: 410, body: { error: "closed" } };
+      }
+
+      const transcript = buildPairingTranscript({
+        version: FEDERATION_PAIRING_PROTOCOL_VERSION,
+        hostPublic: handshake.hostPublic,
+        clientPublic,
+        sessionId: handshake.sessionId,
+      });
+      const expectedClaimMac = computePairingMac(macKey, "claim", transcript);
+      const macMatches =
+        clientMac.length === expectedClaimMac.length
+        && timingSafeEqual(clientMac, expectedClaimMac);
+
+      const remoteAddress = sanitizeRemoteAddress(params.remoteAddress);
+
+      if (!macMatches) {
+        session.attemptsLeft = Math.max(0, session.attemptsLeft - 1);
+        session.lastWrongAttempt = { remoteAddress, at: this.now() };
+        if (session.attemptsLeft <= 0) {
+          session.state = "locked";
+          this.clearPendingHandshakes();
+          this.clearExpiryTimer();
+          this.emit({
+            kind: "locked",
+            session: this.toSnapshot(session),
+          });
+          return { status: 410, body: { error: "locked" } };
+        }
+        this.emit({
+          kind: "attempt-failed",
+          session: this.toSnapshot(session),
+          attemptsLeft: session.attemptsLeft,
+          remoteAddress,
+        });
+        return {
+          status: 403,
+          body: {
+            error: "wrong-code",
+            attemptsLeft: session.attemptsLeft,
+          },
+        };
+      }
+
+      const hostMac = computePairingMac(macKey, "host", transcript);
+      const { nonce, ciphertext } = encryptPairingPayload({
+        aesKey,
+        transcript,
+        payloadJson: JSON.stringify(session.invite),
+      });
+      session.state = "claimed";
+      session.claimedBy = { remoteAddress, at: this.now() };
+      this.clearPendingHandshakes();
       this.emit({
-        kind: "attempt-failed",
+        kind: "claimed",
         session: this.toSnapshot(session),
-        attemptsLeft: session.attemptsLeft,
         remoteAddress,
       });
       return {
-        status: 403,
+        status: 200,
         body: {
-          error: "wrong-code",
-          attemptsLeft: session.attemptsLeft,
+          hostMac: hostMac.toString("base64url"),
+          nonce: nonce.toString("base64url"),
+          ciphertext: ciphertext.toString("base64url"),
         },
       };
+    } finally {
+      handshake.hostScalar.fill(0);
+      sharedPoint?.fill(0);
+      isk?.fill(0);
+      macKey?.fill(0);
+      aesKey?.fill(0);
     }
-
-    const hostMac = computePairingMac(macKey, "host", transcript);
-    const { nonce, ciphertext } = encryptPairingPayload({
-      aesKey,
-      transcript,
-      payloadJson: JSON.stringify(session.invite),
-    });
-    session.state = "claimed";
-    session.claimedBy = { remoteAddress, at: this.now() };
-    this.pendingHandshakes.clear();
-    this.emit({
-      kind: "claimed",
-      session: this.toSnapshot(session),
-      remoteAddress,
-    });
-    return {
-      status: 200,
-      body: {
-        hostMac: hostMac.toString("base64url"),
-        nonce: nonce.toString("base64url"),
-        ciphertext: ciphertext.toString("base64url"),
-      },
-    };
   }
 }
 
@@ -1085,8 +1090,6 @@ export async function runFederationPairingHandshake(params: {
   fetchImpl?: PairingFetch;
   timeoutMs?: number;
   signal?: AbortSignal;
-  /** Minimum scrypt N accepted from host (tests may pass a smaller bound). */
-  minKdfN?: number;
   /** Optional edge auth headers (attached only on `https://` requests). */
   headers?: Record<string, string>;
 }): Promise<PairingHandshakeClientResult> {
@@ -1098,8 +1101,6 @@ export async function runFederationPairingHandshake(params: {
   const base = params.baseUrl.replace(/\/+$/, "");
   const httpsTarget = isHttpsUrl(base);
   const authHeaders = httpsTarget && params.headers ? params.headers : undefined;
-  const clientPair = generateKeyPairSync("x25519");
-  const clientEphemeralRaw = rawPublicKey(clientPair.publicKey);
 
   const postJson = async (
     url: string,
@@ -1146,7 +1147,6 @@ export async function runFederationPairingHandshake(params: {
   // Step 1: POST <base>/start
   const startRes = await postJson(`${base}/start`, {
     v: FEDERATION_PAIRING_PROTOCOL_VERSION,
-    clientEphemeral: clientEphemeralRaw.toString("base64url"),
   });
   if (!startRes.ok) {
     return { ok: false, errorCode: "unreachable", reason: startRes.error };
@@ -1190,136 +1190,172 @@ export async function runFederationPairingHandshake(params: {
   }
   if (
     typeof startJson.sessionId !== "string"
-    || typeof startJson.hostEphemeral !== "string"
-    || typeof startJson.salt !== "string"
-    || !isValidKdfParams(startJson.kdf, params.minKdfN ?? MIN_CLIENT_KDF_N)
+    || typeof startJson.hostPublic !== "string"
   ) {
     return { ok: false, errorCode: "wrong-server" };
   }
 
-  let hostEphemeralRaw: Buffer;
-  let sharedSecret: Buffer;
-  const salt = Buffer.from(startJson.salt, "base64url");
-  if (salt.length < 16) {
-    return { ok: false, errorCode: "wrong-server" };
-  }
-  try {
-    hostEphemeralRaw = Buffer.from(startJson.hostEphemeral, "base64url");
-    sharedSecret = diffieHellman({
-      privateKey: clientPair.privateKey,
-      publicKey: importNoisePublicKey(hostEphemeralRaw),
-    });
-  } catch {
+  const sidBytes = decodeBase64UrlStrict(startJson.sessionId);
+  const hostPublic = decodeBase64UrlStrict(startJson.hostPublic);
+  if (
+    !sidBytes
+    || sidBytes.length < MIN_SESSION_ID_BYTES
+    || sidBytes.length > MAX_SESSION_ID_BYTES
+    || !hostPublic
+    || hostPublic.length !== CPACE255_FIELD_SIZE_BYTES
+  ) {
     return { ok: false, errorCode: "wrong-server" };
   }
 
-  let macKey: Buffer;
-  let aesKey: Buffer;
-  try {
-    ({ macKey, aesKey } = await derivePairingKeys({
-      sharedSecret,
-      normalizedCode: normalized.normalized,
-      salt,
-      sessionId: startJson.sessionId,
-      kdf: startJson.kdf,
-    }));
-  } catch {
-    return { ok: false, errorCode: "wrong-server" };
-  }
-
-  const transcript = buildPairingTranscript({
-    version: FEDERATION_PAIRING_PROTOCOL_VERSION,
-    clientEphemeral: clientEphemeralRaw,
-    hostEphemeral: hostEphemeralRaw,
-    salt,
-    sessionId: startJson.sessionId,
+  const generator = calculateCpace255Generator({
+    prs: Buffer.from(normalized.normalized, "utf8"),
+    ci: PAIRING_CPACE_CI,
+    sid: sidBytes,
   });
-  const claimMac = computePairingMac(macKey, "claim", transcript);
-
-  // Step 2: POST <base>/claim
-  const claimRes = await postJson(`${base}/claim`, {
-    v: FEDERATION_PAIRING_PROTOCOL_VERSION,
-    sessionId: startJson.sessionId,
-    mac: claimMac.toString("base64url"),
-  });
-  if (!claimRes.ok) {
-    return { ok: false, errorCode: "unreachable", reason: claimRes.error };
-  }
-  let claimJson: Record<string, unknown> | undefined;
+  const clientScalar = sampleCpace255Scalar();
+  let clientPublic: Buffer | null = null;
+  let sharedPoint: Buffer | null = null;
+  let isk: Buffer | undefined;
+  let macKey: Buffer | undefined;
+  let aesKey: Buffer | undefined;
   try {
-    const parsed: unknown = JSON.parse(claimRes.text);
-    if (parsed && typeof parsed === "object") {
-      claimJson = parsed as Record<string, unknown>;
+    try {
+      clientPublic = cpace255ScalarMultVfy(clientScalar, generator);
+      if (!clientPublic) {
+        return { ok: false, errorCode: "wrong-server" };
+      }
+      sharedPoint = cpace255ScalarMultVfy(clientScalar, hostPublic);
+      if (!sharedPoint) {
+        // Host sent a low-order point; abort immediately per draft-irtf-cfrg-cpace-21.
+        return { ok: false, errorCode: "wrong-server" };
+      }
+      isk = deriveCpace255Isk({
+        sid: sidBytes,
+        k: sharedPoint,
+        ya: hostPublic,
+        ada: PAIRING_CPACE_AD_HOST,
+        yb: clientPublic,
+        adb: PAIRING_CPACE_AD_CLIENT,
+      });
+      ({ macKey, aesKey } = await derivePairingKeys({
+        isk,
+        sid: sidBytes,
+      }));
+    } catch {
+      return { ok: false, errorCode: "wrong-server" };
+    } finally {
+      clientScalar.fill(0);
+      sharedPoint?.fill(0);
+      isk?.fill(0);
     }
-  } catch {
-    claimJson = undefined;
-  }
 
-  if (claimRes.response.status === 403 && claimJson?.error === "wrong-code") {
-    return {
-      ok: false,
-      errorCode: "wrong-code",
-      attemptsLeft:
-        typeof claimJson.attemptsLeft === "number"
-          ? claimJson.attemptsLeft
-          : undefined,
-    };
-  }
-  if (
-    isCloudflareAccessAuthChallenge({
-      status: claimRes.response.status,
-      isHttps: httpsTarget,
-      getHeader: (name) => claimRes.response.headers.get(name),
-      bodyText: claimRes.text,
-    })
-  ) {
-    return { ok: false, errorCode: "auth-required" };
-  }
-  if (claimRes.response.status === 429) {
-    return { ok: false, errorCode: "rate-limited" };
-  }
-  if (claimRes.response.status === 410) {
-    if (claimJson?.error === "locked") return { ok: false, errorCode: "locked" };
-    if (claimJson?.error === "expired") return { ok: false, errorCode: "expired" };
-    return { ok: false, errorCode: "not-open" };
-  }
-  if (
-    claimRes.response.status !== 200
-    || !claimJson
-    || typeof claimJson.hostMac !== "string"
-    || typeof claimJson.nonce !== "string"
-    || typeof claimJson.ciphertext !== "string"
-  ) {
-    return { ok: false, errorCode: "wrong-server" };
-  }
-
-  const receivedHostMac = Buffer.from(claimJson.hostMac, "base64url");
-  const expectedHostMac = computePairingMac(macKey, "host", transcript);
-  if (
-    receivedHostMac.length !== expectedHostMac.length
-    || !timingSafeEqual(receivedHostMac, expectedHostMac)
-  ) {
-    return { ok: false, errorCode: "wrong-server" };
-  }
-
-  try {
-    const plaintext = decryptPairingPayload({
-      aesKey,
-      transcript,
-      nonce: Buffer.from(claimJson.nonce, "base64url"),
-      ciphertext: Buffer.from(claimJson.ciphertext, "base64url"),
+    const transcript = buildPairingTranscript({
+      version: FEDERATION_PAIRING_PROTOCOL_VERSION,
+      hostPublic,
+      clientPublic,
+      sessionId: startJson.sessionId,
     });
-    const parsedInvite = JSON.parse(plaintext) as FederationInvitePayload;
-    const encodedInvite = encodeFederationInvite(parsedInvite);
-    // Re-decode through the canonical invite validator so every required
-    // field, key, URL, and version is verified before enrollment.
-    const validated = decodeFederationInvite(encodedInvite);
-    return {
-      ok: true,
-      invite: validated,
-      encodedInvite,
-    };
-  } catch {
-    return { ok: false, errorCode: "wrong-server" };
+    const claimMac = computePairingMac(macKey, "claim", transcript);
+
+    // Step 2: POST <base>/claim
+    const claimRes = await postJson(`${base}/claim`, {
+      v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+      sessionId: startJson.sessionId,
+      clientPublic: clientPublic.toString("base64url"),
+      mac: claimMac.toString("base64url"),
+    });
+    if (!claimRes.ok) {
+      return { ok: false, errorCode: "unreachable", reason: claimRes.error };
+    }
+    let claimJson: Record<string, unknown> | undefined;
+    try {
+      const parsed: unknown = JSON.parse(claimRes.text);
+      if (parsed && typeof parsed === "object") {
+        claimJson = parsed as Record<string, unknown>;
+      }
+    } catch {
+      claimJson = undefined;
+    }
+
+    if (claimRes.response.status === 403 && claimJson?.error === "wrong-code") {
+      return {
+        ok: false,
+        errorCode: "wrong-code",
+        attemptsLeft:
+          typeof claimJson.attemptsLeft === "number"
+            ? claimJson.attemptsLeft
+            : undefined,
+      };
+    }
+    if (
+      isCloudflareAccessAuthChallenge({
+        status: claimRes.response.status,
+        isHttps: httpsTarget,
+        getHeader: (name) => claimRes.response.headers.get(name),
+        bodyText: claimRes.text,
+      })
+    ) {
+      return { ok: false, errorCode: "auth-required" };
+    }
+    if (claimRes.response.status === 429) {
+      return { ok: false, errorCode: "rate-limited" };
+    }
+    if (claimRes.response.status === 400 && claimJson?.error === "unsupported-version") {
+      return { ok: false, errorCode: "version" };
+    }
+    if (claimRes.response.status === 410) {
+      if (claimJson?.error === "locked") return { ok: false, errorCode: "locked" };
+      if (claimJson?.error === "expired") return { ok: false, errorCode: "expired" };
+      return { ok: false, errorCode: "not-open" };
+    }
+    if (
+      claimRes.response.status !== 200
+      || !claimJson
+      || typeof claimJson.hostMac !== "string"
+      || typeof claimJson.nonce !== "string"
+      || typeof claimJson.ciphertext !== "string"
+    ) {
+      return { ok: false, errorCode: "wrong-server" };
+    }
+
+    const receivedHostMac = decodeBase64UrlStrict(claimJson.hostMac);
+    const expectedHostMac = computePairingMac(macKey, "host", transcript);
+    if (
+      !receivedHostMac
+      || receivedHostMac.length !== expectedHostMac.length
+      || !timingSafeEqual(receivedHostMac, expectedHostMac)
+    ) {
+      return { ok: false, errorCode: "wrong-server" };
+    }
+
+    const nonce = decodeBase64UrlStrict(claimJson.nonce);
+    const ciphertext = decodeBase64UrlStrict(claimJson.ciphertext);
+    if (!nonce || !ciphertext) {
+      return { ok: false, errorCode: "wrong-server" };
+    }
+
+    try {
+      const plaintext = decryptPairingPayload({
+        aesKey,
+        transcript,
+        nonce,
+        ciphertext,
+      });
+      const parsedInvite = JSON.parse(plaintext) as FederationInvitePayload;
+      const encodedInvite = encodeFederationInvite(parsedInvite);
+      // Re-decode through the canonical invite validator so every required
+      // field, key, URL, and version is verified before enrollment.
+      const validated = decodeFederationInvite(encodedInvite);
+      return {
+        ok: true,
+        invite: validated,
+        encodedInvite,
+      };
+    } catch {
+      return { ok: false, errorCode: "wrong-server" };
+    }
+  } finally {
+    macKey?.fill(0);
+    aesKey?.fill(0);
   }
 }
