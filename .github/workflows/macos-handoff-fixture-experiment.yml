@@ -1,0 +1,66 @@
+name: macOS handoff fixture experiment
+on:
+  push:
+    branches: [experiment/macos-handoff-fixture]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [baseline-first, candidate-first]
+    steps:
+      - run: sudo mdutil -a -i off
+        continue-on-error: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Compare both fixture revisions
+        env:
+          ORDER: ${{ matrix.order }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/handoff-ab"
+          mkdir -p "$out"
+          node -e 'const os = require("node:os"); const info = { order: process.env.ORDER, model: os.cpus()[0]?.model, workers: os.availableParallelism(), release: os.release(), node: process.version }; console.log(info); require("node:fs").writeFileSync(process.argv[1], JSON.stringify(info));' "$out/runner.json"
+          git --version
+          handoff=apps/desktop/src/main/__tests__/git-bundle-handoff.test.ts
+          archive=apps/desktop/src/main/__tests__/thread-archive-coordinator-integration.test.ts
+          patch=.github/handoff-fixture-experiment.patch
+          order=(baseline candidate)
+          if [[ "$ORDER" == candidate-first ]]; then order=(candidate baseline); fi
+          for variant in "${order[@]}"; do
+            if [[ "$variant" == candidate ]]; then git apply "$patch"; fi
+            for sample in clean boundary count archive; do
+              filters=("$handoff" "$archive")
+              unset GIT_TRACE2_EVENT
+              if [[ "$sample" != clean ]]; then
+                export GIT_TRACE2_EVENT="$out/$variant-$sample.trace"
+                case "$sample" in
+                  boundary) filters=("$handoff" -t 'more than 8 remote branches');;
+                  count) filters=("$handoff" -t 'bounds Git process starts');;
+                  archive) filters=("$archive" -t 'removes a real Git worktree|archives the managed worktree after repeated project moves');;
+                esac
+              fi
+              prefix="$out/$variant-$sample"
+              status=0
+              PWRAGENT_CI_TEST_REPORT="$prefix.json" pnpm exec vitest run --config vitest.macos-ci.mts "${filters[@]}" --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs --reporter=json --outputFile="$prefix-timings.json" > "$prefix.log" 2>&1 || status=$?
+              echo "$variant $sample exit=$status"
+              tail -n 12 "$prefix.log"
+              unset GIT_TRACE2_EVENT
+            done
+            if [[ "$variant" == candidate ]]; then git apply -R "$patch"; fi
+            git diff --exit-code -- "$handoff" "$archive"
+          done
+      - uses: actions/upload-artifact@v8
+        if: always()
+        with:
+          name: handoff-ab-${{ matrix.order }}
+          path: ${{ runner.temp }}/handoff-ab
