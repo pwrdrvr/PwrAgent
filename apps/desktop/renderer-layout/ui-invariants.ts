@@ -244,6 +244,15 @@ export function checkInteractiveHitTests(
     clipElement?: Element | null;
     probeCorners?: boolean;
     ignoreSelector?: string;
+    /**
+     * Optional selector for full-row background overlay buttons (such as
+     * `.thread-row__open`, `position: absolute; z-index: 0`) that deliberately
+     * share their bounding box with sibling interactive controls (`z-index: 1`)
+     * inside the same card container. When the center probe lands on a sibling
+     * interactive control inside the same parent card, fallback probes verify
+     * the overlay still has an unobscured hit region and no foreign occlusion.
+     */
+    overlayControlSelector?: string;
   },
 ): { violations: InvariantViolation[]; checked: number } {
   const violations: InvariantViolation[] = [];
@@ -293,6 +302,23 @@ export function checkInteractiveHitTests(
       );
     }
 
+    const isOwnControlHit = (hit: Element | null): boolean =>
+      hit !== null && (
+        control.contains(hit)
+        || (hit instanceof HTMLLabelElement && hit.control === control)
+      );
+
+    const isOverlayControl = Boolean(options.overlayControlSelector && control.matches(options.overlayControlSelector));
+    const cardContainer = isOverlayControl ? control.parentElement : null;
+    const isSiblingInteractiveHit = (hit: Element | null): boolean => {
+      if (!hit || !cardContainer) return false;
+      const interactive = hit.closest(INTERACTIVE_SELECTOR);
+      return interactive !== null
+        && interactive !== control
+        && cardContainer.contains(interactive)
+        && !interactive.contains(control);
+    };
+
     checked += 1;
     for (const probe of probes) {
       if (probe.x < minX || probe.x > maxX || probe.y < minY || probe.y > maxY) continue;
@@ -300,25 +326,59 @@ export function checkInteractiveHitTests(
       // `control.contains(hit)` is reflexive (`hit === control` is true) and
       // accepts child icons/labels inside `control`, while rejecting ancestor
       // wrappers or overlays that occlude `control`.
-      const hitMatches = hit !== null && (
-        control.contains(hit)
-        || (hit instanceof HTMLLabelElement && hit.control === control)
-      );
-      if (!hitMatches) {
-        violations.push({
-          invariant: "interactive-hit-test",
-          surface: options.surface,
-          target: describeElement(control),
-          detail: `Probe (${probe.label} at ${Math.round(probe.x)},${Math.round(probe.y)}) hit ${describeElement(hit)} instead of ${describeElement(control)}`,
-          measured: {
-            probe: probe.label,
-            x: Math.round(probe.x),
-            y: Math.round(probe.y),
-            hitElement: describeElement(hit),
-          },
-        });
-        break;
+      if (isOwnControlHit(hit)) continue;
+
+      if (isOverlayControl && probe.label === "center" && isSiblingInteractiveHit(hit)) {
+        const visLeft = Math.max(rect.left + 2, minX + 1);
+        const visRight = Math.min(rect.right - 2, maxX - 1);
+        const visWidth = visRight - visLeft;
+        let foundOwnHit = false;
+        let foreignHit: { x: number; y: number; hit: Element | null } | null = null;
+        if (visWidth > 4) {
+          for (const frac of [0.3, 0.22, 0.4, 0.65]) {
+            const fx = visLeft + visWidth * frac;
+            const fallbackHit = document.elementFromPoint(fx, cy);
+            if (isOwnControlHit(fallbackHit)) {
+              foundOwnHit = true;
+              break;
+            }
+            if (!fallbackHit || !cardContainer?.contains(fallbackHit)) {
+              foreignHit = { x: fx, y: cy, hit: fallbackHit };
+              break;
+            }
+          }
+        }
+        if (foundOwnHit) continue;
+        if (foreignHit) {
+          violations.push({
+            invariant: "interactive-hit-test",
+            surface: options.surface,
+            target: describeElement(control),
+            detail: `Overlay fallback probe at (${Math.round(foreignHit.x)},${Math.round(foreignHit.y)}) hit foreign element ${describeElement(foreignHit.hit)} instead of ${describeElement(control)}`,
+            measured: {
+              probe: "overlay-fallback",
+              x: Math.round(foreignHit.x),
+              y: Math.round(foreignHit.y),
+              hitElement: describeElement(foreignHit.hit),
+            },
+          });
+          break;
+        }
       }
+
+      violations.push({
+        invariant: "interactive-hit-test",
+        surface: options.surface,
+        target: describeElement(control),
+        detail: `Probe (${probe.label} at ${Math.round(probe.x)},${Math.round(probe.y)}) hit ${describeElement(hit)} instead of ${describeElement(control)}`,
+        measured: {
+          probe: probe.label,
+          x: Math.round(probe.x),
+          y: Math.round(probe.y),
+          hitElement: describeElement(hit),
+        },
+      });
+      break;
     }
   }
 

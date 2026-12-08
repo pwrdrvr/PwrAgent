@@ -565,6 +565,7 @@ const workbenchApi = {
       ? checkInteractiveHitTests(sidebar, {
         surface: "sidebar",
         clipElement: sidebar,
+        overlayControlSelector: ".thread-row__open",
       })
       : { violations: [], checked: 0 };
     const composerHits = checkInteractiveHitTests(composer, {
