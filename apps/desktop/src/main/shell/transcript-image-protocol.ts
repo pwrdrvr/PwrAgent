@@ -1,5 +1,7 @@
 import { protocol } from "electron";
-import { readFile } from "node:fs/promises";
+import { MAX_TRANSCRIPT_IMAGE_BYTES } from "@pwragent/shared/transcript-image-sources";
+import { readSafeRegularFileBounded, SafeFileReadError } from "../host-path-safety";
+import { isValidImageContentForMimeType } from "../image-content-validation";
 import { TRANSCRIPT_IMAGE_PROTOCOL_SCHEME, decodeFederatedTranscriptImageProtocolRequest, decodeFederatedTranscriptImageResponse, resolveTranscriptImageProtocolRequest, transcriptImageResponse, type TranscriptImageProtocolInstallOptions } from "../transcript-images";
 export * from "../transcript-images";
 export function registerTranscriptImageProtocolScheme(): void {
@@ -60,7 +62,27 @@ export function installTranscriptImageProtocol(
       });
     }
 
-    const bytes = await readFile(resolution.path);
+    let bytes: Buffer;
+    try {
+      ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
+        maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+        minBytes: 1,
+      }));
+    } catch (error) {
+      const status = error instanceof SafeFileReadError && error.code !== "not-regular-file"
+        ? 415
+        : 404;
+      return new Response("transcript image unavailable", {
+        status,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
+      return new Response("unsupported transcript image content", {
+        status: 415,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
     return transcriptImageResponse(bytes, resolution.mimeType);
   });
 }

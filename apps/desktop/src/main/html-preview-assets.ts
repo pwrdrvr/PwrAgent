@@ -1,4 +1,4 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { filePreviewKind } from "@pwragent/shared/file-preview";
@@ -9,6 +9,13 @@ import {
   type ReadHtmlPreviewAssetsRequest,
   type ReadHtmlPreviewAssetsResponse,
 } from "@pwragent/shared/contracts/settings";
+import {
+  checkHostFilePathSafety,
+  openSafeRegularFile,
+  readSafeRegularFileBounded,
+  resolveCanonicalPwragentRoots,
+  SafeFileReadError,
+} from "./host-path-safety";
 
 /**
  * An HTML preview may be a self-contained export with its media inlined, so
@@ -75,11 +82,19 @@ export async function readHtmlPreviewAssets(
   if (!target || filePreviewKind(target) !== "html") {
     return { assets: [], skipped: [], error: "This file is not an HTML page." };
   }
+  if (!checkHostFilePathSafety(target).ok) {
+    return { assets: [], skipped: [], error: "This file is not an HTML page." };
+  }
 
   let folder: string;
+  let canonicalPwragentRoots: string[];
   try {
     const resolved = await realpath(target);
     if (filePreviewKind(resolved) !== "html") {
+      return { assets: [], skipped: [], error: "This file is not an HTML page." };
+    }
+    canonicalPwragentRoots = await resolveCanonicalPwragentRoots();
+    if (!checkHostFilePathSafety(resolved, { canonicalPwragentRoots }).ok) {
       return { assets: [], skipped: [], error: "This file is not an HTML page." };
     }
     folder = path.dirname(resolved);
@@ -94,7 +109,7 @@ export async function readHtmlPreviewAssets(
   // Find every file first, then spend the byte budget in page order, then
   // read what fits. Only the finding and the reading touch the disk, and
   // both run a few files at a time.
-  const found = await mapConcurrently(refs, (ref) => findAsset(folder, ref));
+  const found = await mapConcurrently(refs, (ref) => findAsset(folder, ref, canonicalPwragentRoots));
   let budget = MAX_HTML_PREVIEW_TOTAL_ASSET_BYTES;
   const planned = found.map((asset) => {
     if ("reason" in asset) return asset;
@@ -120,9 +135,16 @@ export async function readHtmlPreviewAssets(
 type SkipReason = { reason: HtmlPreviewSkippedAsset["reason"] };
 type FoundAsset = { resolved: string; mime: string; size: number };
 
-async function findAsset(folder: string, ref: string): Promise<FoundAsset | SkipReason> {
+async function findAsset(
+  folder: string,
+  ref: string,
+  canonicalPwragentRoots: readonly string[],
+): Promise<FoundAsset | SkipReason> {
   const candidate = htmlPreviewAssetPath(folder, ref);
   if (candidate === undefined || !isServedFrom(folder, candidate)) {
+    return { reason: "outside-folder" };
+  }
+  if (!checkHostFilePathSafety(candidate, { approvedRoots: [folder], canonicalPwragentRoots }).ok) {
     return { reason: "outside-folder" };
   }
 
@@ -133,7 +155,10 @@ async function findAsset(folder: string, ref: string): Promise<FoundAsset | Skip
     return { reason: "missing" };
   }
   // A symlink inside the folder must not lead out of it.
-  if (!isServedFrom(folder, resolved)) {
+  if (
+    !isServedFrom(folder, resolved)
+    || !checkHostFilePathSafety(resolved, { approvedRoots: [folder], canonicalPwragentRoots }).ok
+  ) {
     return { reason: "outside-folder" };
   }
   const mime = htmlPreviewAssetMime(resolved);
@@ -141,10 +166,9 @@ async function findAsset(folder: string, ref: string): Promise<FoundAsset | Skip
     return { reason: "unsupported-type" };
   }
   try {
-    const fileStat = await stat(resolved);
-    return fileStat.isFile()
-      ? { resolved, mime, size: fileStat.size }
-      : { reason: "missing" };
+    const { handle, stats } = await openSafeRegularFile(resolved);
+    await handle.close().catch(() => undefined);
+    return { resolved, mime, size: stats.size };
   } catch {
     return { reason: "missing" };
   }
@@ -152,13 +176,14 @@ async function findAsset(folder: string, ref: string): Promise<FoundAsset | Skip
 
 async function readFoundAsset(asset: FoundAsset): Promise<{ dataUrl: string } | SkipReason> {
   try {
-    const bytes = await readFile(asset.resolved);
-    // The file grew after it was measured: it no longer fits the budget.
-    if (bytes.byteLength > asset.size) {
+    const { bytes } = await readSafeRegularFileBounded(asset.resolved, {
+      maxBytes: asset.size,
+    });
+    return { dataUrl: `data:${asset.mime};base64,${bytes.toString("base64")}` };
+  } catch (error) {
+    if (error instanceof SafeFileReadError && error.code === "too-large") {
       return { reason: "too-large" };
     }
-    return { dataUrl: `data:${asset.mime};base64,${bytes.toString("base64")}` };
-  } catch {
     return { reason: "missing" };
   }
 }

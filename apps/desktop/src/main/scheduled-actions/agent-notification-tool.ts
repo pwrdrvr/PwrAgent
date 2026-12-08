@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isFilePreviewPath } from "@pwragent/shared/file-preview";
+import { checkHostFilePathSafety } from "../host-path-safety";
 import {
   AGENT_NOTIFICATION_BODY_MAX_CHARS,
   AGENT_NOTIFICATION_TITLE_MAX_CHARS,
@@ -168,7 +169,7 @@ function readLink(args: NotifyOperatorToolArgs): AgentNotificationLink | undefin
     if (!filePath || !path.isAbsolute(filePath) || filePath.includes("\0")) {
       return "filePath must be an absolute path to a file.";
     }
-    if (!isFilePreviewPath(filePath)) {
+    if (!isFilePreviewPath(filePath) || !checkHostFilePathSafety(filePath).ok) {
       return "filePath must be a file type PwrAgent's file viewer can preview, such as Markdown, JSON, CSV, text or HTML.";
     }
     return { kind: "file", path: path.normalize(filePath) };
