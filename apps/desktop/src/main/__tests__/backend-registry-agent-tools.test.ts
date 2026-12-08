@@ -58,7 +58,7 @@ import { GitWorkingStateService } from "../app-server/git-working-state-service"
 import { type MockOverlayState } from "./helpers/mock-sub-agent-store";
 import { TestTokenMiserStore as TokenMiserStore } from "./token-miser-test-store";
 import { PwrAgentFederatedThreadMessageError, type PwrAgentFederatedThreadMessageRequest } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
-import { MESSAGING_EAGER_TOOLS, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
+import { MESSAGING_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
 import { THREAD_MAINTENANCE_TOOL_WAIT_MS } from "../agent-tools/thread-maintenance-tool-scans";
 
 describe("DesktopBackendRegistry", () => {
@@ -393,7 +393,7 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("loads a known working set eagerly for the Voice manager and messaging-bound threads", async () => {
+  it("uses the ordinary catalog for the saved Voice manager and preloads messaging tools for bound threads", async () => {
     const overlayStore = Object.assign(createOverlayStoreMock(), {
       getVoiceManagerThread: () => ({ backend: "codex", threadId: "voice-manager" }),
     });
@@ -416,10 +416,8 @@ describe("DesktopBackendRegistry", () => {
         .sort();
     };
     try {
-      // The 2026-10-01 Voice manager turn had only tool_search eager and
-      // searched seven times before its first useful call.
       const baseline = ["get_current_turn_input_source", "tool_search"];
-      expect(await eagerNames("voice-manager")).toEqual([...baseline, ...VOICE_MANAGER_EAGER_TOOLS].sort());
+      expect(await eagerNames("voice-manager")).toEqual(baseline);
       const messagingTools = await eagerNames("bound-thread");
       expect(messagingTools).toEqual([...baseline, ...MESSAGING_EAGER_TOOLS].sort());
       expect(messagingTools).toContain("handoff_task");

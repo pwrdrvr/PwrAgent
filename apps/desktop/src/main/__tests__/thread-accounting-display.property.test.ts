@@ -46,6 +46,7 @@ function makeRegistry(store: SqliteOverlayStore, options: {
     ])]] : []),
   };
   const registry: DesktopBackendRegistry = Object.assign(Object.create(DesktopBackendRegistry.prototype), {
+    codexClient: { isDirectorWorker: () => false },
     overlayStore: store,
     threadArchiveCoordinator: archiveCoordinatorStandIn({ registry: () => registry, overlayStore: store }),
     assertNotBootstrap: () => {},

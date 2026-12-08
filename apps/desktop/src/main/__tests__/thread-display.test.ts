@@ -548,6 +548,7 @@ it.each([false, true])("joins live gate metadata before pricing pagination (defe
   };
   const subAgentMonitorService = { liveCodexNativeSubAgentUsageRecords: new Map() };
   const registry: DesktopBackendRegistry = Object.assign(Object.create(DesktopBackendRegistry.prototype), {
+    codexClient: { isDirectorWorker: () => false },
     threadArchiveCoordinator: archiveCoordinatorStandIn({ registry: () => registry, overlayStore }),
     overlayStore,
     assertNotBootstrap: () => {},
@@ -601,6 +602,7 @@ it("swaps a live gate's accounting for its stored version in the savings total",
   };
   const subAgentMonitorService = { liveCodexNativeSubAgentUsageRecords: new Map() };
   const registry: DesktopBackendRegistry = Object.assign(Object.create(DesktopBackendRegistry.prototype), {
+    codexClient: { isDirectorWorker: () => false },
     threadArchiveCoordinator: archiveCoordinatorStandIn({ registry: () => registry, overlayStore }),
     overlayStore,
     assertNotBootstrap: () => {},

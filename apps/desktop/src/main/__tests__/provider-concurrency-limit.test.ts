@@ -667,6 +667,7 @@ describe("PWR-261 per-provider concurrency caps & burst holding integration", ()
     };
     const registry = Object.create(DesktopBackendRegistry.prototype) as DesktopBackendRegistry;
     Object.assign(registry, {
+      codexClient: { isDirectorWorker: () => false },
       threadArchiveCoordinator: coordinator,
       providerConcurrencyScheduler: scheduler,
     });

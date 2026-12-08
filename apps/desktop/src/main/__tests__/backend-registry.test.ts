@@ -35,6 +35,7 @@ import {
   createTestDesktopBackendRegistry as createDesktopBackendRegistry,
 } from "./helpers/backend-registry-fixture";
 import { registryModules } from "../app-server/backend-registry-wiring";
+import { PWRAGENT_TOOL_SEARCH, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
 import fc from "fast-check";
 import { FEDERATION_BACKEND_METHODS, FEDERATION_BACKEND_METHOD_CAPABILITIES, registerFederationBackendHandlers, type FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
@@ -1370,6 +1371,11 @@ describe("DesktopBackendRegistry", () => {
         approvalPolicy: "on-request", sandbox: "workspace-write",
         developerInstructions: expect.stringContaining("read_operator_focus"),
       }), expect.anything());
+      const eagerTools = pwragentDynamicTools(startDirectorWorker.mock.calls[0]?.[0].dynamicTools)
+        .filter((tool) => !tool.deferLoading)
+        .map((tool) => tool.name)
+        .sort();
+      expect(eagerTools).toEqual([...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH].sort());
       expect(registry.canDirectorOpenThread({ backend: "codex", threadId: legacy.threadId, turnId: "legacy-turn" })).toBe(false);
       const active = { backend: "codex" as const, threadId, turnId: "director-turn" };
       await expect(registry.readThread(active)).rejects.toThrow("Director voice workers");
