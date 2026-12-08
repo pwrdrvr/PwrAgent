@@ -1531,6 +1531,26 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         recordTerminalPrLifecycle(event.url, event.pr.lifecycleState);
       }
       factoryAutopilot.observePrStatusTransition(event);
+      if (
+        event.changed.lifecycleState?.to === "merged"
+        && event.pr.number
+        && typeof service.observeMergedPrForFactoryContinuation === "function"
+      ) {
+        void service.observeMergedPrForFactoryContinuation({
+          prNumber: event.pr.number,
+          prUrl: event.url,
+          title: event.title,
+          headSha: event.pr.headSha,
+          baseBranch: event.pr.baseRefName,
+          mergedAt: event.pr.mergedAt ?? Date.now(),
+          source: "github_transition",
+        }).catch((error: unknown) => {
+          mainLog.warn("Factory post-merge continuation observer failed", {
+            prUrl: event.url,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
     });
     ownerSubscriptions.add(registry.onEvent((event) => {
       const method = event.notification.method;
@@ -2697,6 +2717,14 @@ export function wireAppServerOwnerServices(): void {
     if (status === "connected") {
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
       void appServerService.syncRefineryAssignmentsToPeer(instanceId);
+      if (typeof appServerService.runFactoryStrandedContinuationSweep === "function") {
+        void appServerService.runFactoryStrandedContinuationSweep({ autoDispatch: true }).catch((error: unknown) => {
+          mainLog.warn("Factory stranded continuation sweep failed after peer reconnect", {
+            instanceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
     }
   });
   getDesktopFederationRuntime().setFactoryPeerHandler({
@@ -2704,11 +2732,26 @@ export function wireAppServerOwnerServices(): void {
     readPeerPrStates: async (request) => await appServerService.readFactoryPeerPrStatesForFederation(request),
     advanceLocalStep: async (request) => await appServerService.advanceFactoryLocalStepForOwner(request),
     openLocalPullRequest: async (request) => await appServerService.openFactoryLocalPullRequestForOwner(request),
+    controlThreadContinuation: async (request) =>
+      await appServerService.controlFactoryThreadContinuationForOwner(request),
     listPeerProjects: async (request) => await appServerService.listFactoryPeerProjectsForFederation(request),
     readPeerPolicies: async (request) => await appServerService.readFactoryPeerPoliciesForFederation(request),
     setPeerAutopilotMode: async (request) => await appServerService.setFactoryPeerAutopilotModeForFederation(request),
     syncRefineryAssignment: async (request) => await appServerService.syncFactoryRefineryAssignmentForFederation(request),
   });
+  // Bounded stranded-continuation catchup on owner startup so merges that happened
+  // while Factory was closed still surface or dispatch cleanly.
+  if (typeof appServerService.runFactoryStrandedContinuationSweep === "function") {
+    const strandedSweepTimer = setTimeout(() => {
+      void appServerService.runFactoryStrandedContinuationSweep({ autoDispatch: true }).catch((error: unknown) => {
+        mainLog.warn("Factory startup stranded continuation sweep failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }, 5_000);
+    strandedSweepTimer.unref?.();
+    ownerSubscriptions.add(() => clearTimeout(strandedSweepTimer));
+  }
   getDesktopBackendRegistry().setThreadPrWatchesPeerHandler(async (request) => {
     // Envelope params are the viewer's; only the named fields reach the store.
     const owned = readFederationThreadPrWatchesRequest(request);

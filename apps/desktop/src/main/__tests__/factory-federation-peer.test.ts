@@ -34,7 +34,10 @@ import {
   FACTORY_FEDERATION_CAPABILITY,
   type FactoryLocalItem,
 } from "@pwragent/shared/factory-workflow";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
+import * as federationRuntimeModule from "../federation/federation-runtime";
+import * as desktopSettingsModule from "../settings/desktop-settings-singleton";
 import {
   matchOwnerProjectsByRepositoryKeys,
   mergeLocalAndPeerFactoryProjects,
@@ -1424,6 +1427,261 @@ describe("factory-federation-peer", () => {
         updatedAt: 1_790_000_000_000,
         updatedByInstanceId: "viewer-1",
       });
+    });
+  });
+
+  describe("DesktopAppServerService post-merge continuation integration", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      resetAppServerServiceForTests();
+    });
+
+    it("loads prStatusRegistry before canonicalizing PRs in hydrateFactoryLocalThreadSummaries", async () => {
+      resetAppServerServiceForTests();
+      const callOrder: string[] = [];
+      const service = appServerService as unknown as {
+        loadPrStatusRegistry: () => Promise<void>;
+        getOverlayStore: () => {
+          getThreadOverlayStates: (params: { backend: string; threadIds: string[] }) => Promise<Record<string, { prs?: unknown[] }>>;
+        };
+        canonicalizePrs: (prs: unknown[]) => unknown[];
+        hydrateFactoryLocalThreadSummaries: (
+          threads: Array<{ id: string; source: "codex"; title: string; linkedDirectories: Array<{ path: string }> }>,
+          registry: undefined,
+        ) => Promise<Array<{ prs?: Array<{ lifecycleState?: string }> }>>;
+      };
+
+      vi.spyOn(service, "loadPrStatusRegistry").mockImplementation(async () => {
+        callOrder.push("loadPrStatusRegistry");
+      });
+      vi.spyOn(service, "getOverlayStore").mockReturnValue({
+        getThreadOverlayStates: async () => ({
+          "thr-1": {
+            prs: [{
+              provider: "github",
+              org: "pwrdrvr",
+              repo: "PwrAgent",
+              number: 42,
+              url: "https://github.com/pwrdrvr/PwrAgent/pull/42",
+              state: "open",
+              lifecycleState: "open",
+            }],
+          },
+        }),
+      });
+      vi.spyOn(service, "canonicalizePrs").mockImplementation((prs) => {
+        callOrder.push("canonicalizePrs");
+        return prs.map((pr) => ({ ...(pr as Record<string, unknown>), lifecycleState: "merged", state: "merged" }));
+      });
+
+      const hydrated = await service.hydrateFactoryLocalThreadSummaries(
+        [{ id: "thr-1", source: "codex", title: "Wave 1", linkedDirectories: [{ path: "/repo" }] }],
+        undefined,
+      );
+
+      expect(callOrder).toEqual(["loadPrStatusRegistry", "canonicalizePrs"]);
+      expect(hydrated[0]?.prs?.[0]?.lifecycleState).toBe("merged");
+    });
+
+    it("resolves .pwragent/FACTORY.md semi_auto and enforce modes merged with profile-local autoContinueAfterMerge", async () => {
+      resetAppServerServiceForTests();
+      const projectKey = "directory:/Users/test/PwrAgnt";
+      const service = appServerService as unknown as {
+        resolveFactoryProject: (key: string) => Promise<{ path: string } | undefined>;
+        factoryPolicyReader: {
+          readDefaultBranchPolicy: (dir: string) => Promise<ReturnType<typeof parseFactoryPolicy>>;
+        };
+        readEffectiveFactoryContinuationPolicy: (key: string) => Promise<{
+          autopilotMode: string;
+          autoContinueAfterMerge: boolean;
+        }>;
+      };
+
+      vi.spyOn(service, "resolveFactoryProject").mockResolvedValue({ path: "/Users/test/PwrAgnt" });
+      const parsedEnforce = parseFactoryPolicy(
+        "---\nautopilot:\n  mode: enforce\n---\nInstructions\n",
+        { ref: "refs/remotes/origin/main", commitOid: "1".repeat(40), found: true },
+      );
+      vi.spyOn(service.factoryPolicyReader, "readDefaultBranchPolicy").mockResolvedValue(parsedEnforce);
+
+      // Repo sets enforce, profile sets only autoContinueAfterMerge: true (autopilotMode unset).
+      vi.spyOn(desktopSettingsModule, "getExistingDesktopConfigStore").mockReturnValue({
+        read: () => ({
+          projectPolicies: {
+            [projectKey]: { autoContinueAfterMerge: true },
+          },
+        }),
+      } as never);
+
+      const enforceResult = await service.readEffectiveFactoryContinuationPolicy(projectKey);
+      expect(enforceResult).toEqual({
+        autopilotMode: "enforce",
+        autoContinueAfterMerge: true,
+      });
+
+      // Profile explicitly clamping autopilotMode to "off" still caps repo "enforce".
+      vi.spyOn(desktopSettingsModule, "getExistingDesktopConfigStore").mockReturnValue({
+        read: () => ({
+          projectPolicies: {
+            [projectKey]: { autopilotMode: "off", autoContinueAfterMerge: true },
+          },
+        }),
+      } as never);
+
+      const clampedResult = await service.readEffectiveFactoryContinuationPolicy(projectKey);
+      expect(clampedResult).toEqual({
+        autopilotMode: "off",
+        autoContinueAfterMerge: true,
+      });
+    });
+
+    it("does not abort federated post-merge continuation when one remote peer is offline or lacks capabilities", async () => {
+      resetAppServerServiceForTests();
+      const projectKey = "directory:/Users/laptop/PwrAgnt";
+      const refreshConnected = vi.fn(async () => undefined);
+      const scheduleSpy = vi.fn();
+
+      const service = appServerService as unknown as {
+        recordFactoryMergedPullRequestStatus: (input: unknown) => Promise<void>;
+        observeMergedPrForFactoryContinuation: (input: unknown) => Promise<void>;
+        readFactoryFederatedThreads: () => Promise<Array<{
+          id: string;
+          source: "codex";
+          federation: { ref: { target: { scope: "remote"; instanceId: string } } };
+          prs: Array<{ url: string; number: number; lifecycleState: "open" | "merged" }>;
+        }>>;
+        readEffectiveFactoryContinuationPolicy: (key: string) => Promise<{
+          autopilotMode: "semi_auto";
+          autoContinueAfterMerge: boolean;
+        }>;
+        readFactoryLocalItems: (req: { projectKeys: string[] }) => Promise<FactoryLocalItem[]>;
+        scheduleAutoEligibleContinuationDispatches: (items: readonly FactoryLocalItem[]) => void;
+        handleFactoryMergedPullRequest: (input: {
+          projectKey: string;
+          prNumber: number;
+          prUrl: string;
+          source: "factory_merge";
+        }) => Promise<void>;
+      };
+
+      vi.spyOn(service, "recordFactoryMergedPullRequestStatus").mockResolvedValue(undefined);
+      vi.spyOn(service, "observeMergedPrForFactoryContinuation").mockResolvedValue(undefined);
+      vi.spyOn(service, "readEffectiveFactoryContinuationPolicy").mockResolvedValue({
+        autopilotMode: "semi_auto",
+        autoContinueAfterMerge: true,
+      });
+      vi.spyOn(service, "scheduleAutoEligibleContinuationDispatches").mockImplementation(scheduleSpy);
+      vi.spyOn(service, "readFactoryFederatedThreads").mockResolvedValue([
+        {
+          id: "offline-thr",
+          source: "codex",
+          federation: { ref: { target: { scope: "remote", instanceId: "offline-peer" } } },
+          prs: [{ url: "https://github.com/pwrdrvr/PwrAgent/pull/88", number: 88, lifecycleState: "open" }],
+        },
+        {
+          id: "connected-thr",
+          source: "codex",
+          federation: { ref: { target: { scope: "remote", instanceId: "m2-max" } } },
+          prs: [{ url: "https://github.com/pwrdrvr/PwrAgent/pull/88", number: 88, lifecycleState: "open" }],
+        },
+      ]);
+      vi.spyOn(service, "readFactoryLocalItems").mockResolvedValue([
+        {
+          ...makeLocalItem({
+            threadId: "connected-thr",
+            peer: { instanceId: "m2-max", instanceLabel: "M2 Max", status: "connected" },
+            continuation: {
+              status: "ready",
+              trigger: "plan_steps",
+              mergedPr: { prKey: "github.com/pwrdrvr/pwragent#88", prNumber: 88 },
+              loopEnabled: false,
+              waveCount: 0,
+              autoEligible: true,
+            },
+          }),
+        },
+      ]);
+
+      vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue({
+        connectedPeerTargets: () => [
+          {
+            target: { scope: "remote", instanceId: "m2-max" },
+            label: "M2 Max",
+            capabilities: ["thread_navigation"],
+          },
+        ],
+        remoteBackend: () => ({
+          refreshThreadPullRequests: refreshConnected,
+        }),
+      } as never);
+
+      await expect(
+        service.handleFactoryMergedPullRequest({
+          projectKey,
+          prNumber: 88,
+          prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/88",
+          source: "factory_merge",
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(refreshConnected).toHaveBeenCalledWith({ backend: "codex", threadId: "connected-thr" });
+      expect(scheduleSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("retries viewer auto-continuation after transient thread_busy or RPC error and settles on dispatched", async () => {
+      vi.useFakeTimers();
+      resetAppServerServiceForTests();
+      const service = appServerService as unknown as {
+        controlFactoryThreadContinuation: (req: unknown) => Promise<{ ok: true; action: "dispatch"; status: string; waveCount: number }>;
+        scheduleAutoEligibleContinuationDispatches: (items: readonly FactoryLocalItem[]) => void;
+      };
+
+      const item = makeLocalItem({
+        threadId: "thr-retry",
+        peer: { instanceId: "m2-max", instanceLabel: "M2 Max", status: "connected" },
+        continuation: {
+          status: "ready",
+          trigger: "plan_steps",
+          mergedPr: { prKey: "github.com/pwrdrvr/pwragent#91", prNumber: 91 },
+          loopEnabled: false,
+          waveCount: 0,
+          autoEligible: true,
+        },
+      });
+
+      const controlSpy = vi.spyOn(service, "controlFactoryThreadContinuation")
+        .mockResolvedValueOnce({ ok: true, action: "dispatch", status: "thread_busy", waveCount: 0 })
+        .mockRejectedValueOnce(new Error("RPC timeout"))
+        .mockResolvedValueOnce({ ok: true, action: "dispatch", status: "dispatched", waveCount: 1 });
+
+      // 1st attempt returns thread_busy -> enters retry_after backoff.
+      service.scheduleAutoEligibleContinuationDispatches([item]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controlSpy).toHaveBeenCalledTimes(1);
+
+      // Immediate re-call during backoff is skipped.
+      service.scheduleAutoEligibleContinuationDispatches([item]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controlSpy).toHaveBeenCalledTimes(1);
+
+      // After backoff elapses -> retries, hits RPC timeout -> enters retry_after backoff again.
+      await vi.advanceTimersByTimeAsync(11_000);
+      service.scheduleAutoEligibleContinuationDispatches([item]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controlSpy).toHaveBeenCalledTimes(2);
+
+      // After backoff elapses -> retries and succeeds ("dispatched") -> settled permanently.
+      await vi.advanceTimersByTimeAsync(11_000);
+      service.scheduleAutoEligibleContinuationDispatches([item]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controlSpy).toHaveBeenCalledTimes(3);
+
+      // Even after backoff elapses, settled PR never dispatches again.
+      await vi.advanceTimersByTimeAsync(20_000);
+      service.scheduleAutoEligibleContinuationDispatches([item]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(controlSpy).toHaveBeenCalledTimes(3);
     });
   });
 });

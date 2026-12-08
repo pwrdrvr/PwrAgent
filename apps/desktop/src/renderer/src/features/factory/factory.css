@@ -9597,6 +9597,42 @@
   text-align: center;
 }
 
+.factory-continuation-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.factory-continuation-plan__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.factory-continuation-plan__head strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.factory-continuation-steps {
+  margin: 0;
+  padding-inline-start: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.factory-continuation-card__toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .factory-prepr-step,
   .factory-step-meter__seg {

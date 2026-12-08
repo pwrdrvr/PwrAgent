@@ -1,6 +1,7 @@
 import type { FederationCapability } from "./contracts/federation";
 import type { AppServerBackendKind, ThreadGitWorkingState } from "./contracts/normalized-app-server";
 import type { FactoryAutopilotMode } from "./factory-autopilot";
+import type { FactoryPostMergeContinuationProjection } from "./factory-continuation";
 import { classifyFactoryChangedFileGroup } from "./factory-proof";
 
 export const FACTORY_WORKFLOW_STEP_KINDS = [
@@ -232,6 +233,10 @@ export interface FactoryLocalItem {
   disposition: FactoryLocalDisposition;
   badges: FactoryLocalBadge[];
   run?: FactoryWorkflowRun;
+  /** Separate multi-PR post-merge continuation state when an unhandled merged PR has remaining chunks. */
+  continuation?: FactoryPostMergeContinuationProjection;
+  /** True when the thread has opted into the multi-PR post-merge continuation loop. */
+  continuationLoopEnabled?: boolean;
 }
 
 export type FactorySkillOriginKind = "repo" | "user" | "builtin";
@@ -661,6 +666,8 @@ export interface LocalThreadInclusionInput {
   agentRunning?: boolean;
   hasGitDirectory: boolean;
   hasOpenPr: boolean;
+  /** True when an unhandled merged PR on this thread has remaining plan steps or an opted-in continuation loop. */
+  hasPendingContinuation?: boolean;
   gitWorkingState?: Pick<
     ThreadGitWorkingState,
     "dirtyFiles" | "untrackedFiles" | "baseAheadCommitCount" | "unpushedCommits"
@@ -680,6 +687,7 @@ export function isFactoryLocalThread(
   if (!input.hasGitDirectory) return false;
   if (input.hasOpenPr) return false;
   if (input.agentRunning === true) return true;
+  if (input.hasPendingContinuation === true) return true;
   const git = input.gitWorkingState;
   if (!git) return false;
   const dirty = (git.dirtyFiles ?? 0) + (git.untrackedFiles ?? 0);
@@ -1078,10 +1086,52 @@ export function disposeLocalThread(params: {
   idleSinceAt?: number;
   now?: number;
   run?: FactoryWorkflowRun;
+  continuation?: FactoryPostMergeContinuationProjection;
 }): FactoryLocalDisposition {
-  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run } = params;
+  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation } = params;
   const now = params.now ?? Date.now();
   const nextStep = plan.find((entry) => entry.status !== "done" && entry.status !== "skipped");
+
+  // 0. Multi-PR post-merge continuation takes precedence while the thread is idle
+  // waiting to start its next wave after a merged PR.
+  if (continuation && !agentRunning) {
+    const prNumber = continuation.mergedPr.prNumber;
+    if (continuation.status === "failed") {
+      return {
+        lane: "needs_you",
+        reasonRank: 1,
+        pill: "Continuation failed",
+        pillKind: "blocked",
+        reasonLine: continuation.lastError
+          ? `PR #${prNumber} merged · ${continuation.lastError}`
+          : `PR #${prNumber} merged · Could not start next chunk`,
+        auto: false,
+      };
+    }
+    if (continuation.autoEligible) {
+      return {
+        lane: "pre_pr",
+        reasonRank: 2,
+        pill: "Next chunk",
+        pillKind: "decision",
+        reasonLine: `PR #${prNumber} merged · Semi-auto starting next chunk`,
+        auto: true,
+      };
+    }
+    const remainingText = continuation.plan
+      ? ` (${continuation.plan.remainingSteps} ${continuation.plan.remainingSteps === 1 ? "step" : "steps"} left)`
+      : "";
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: continuation.status === "paused" ? "Paused" : `PR #${prNumber} merged`,
+      pillKind: continuation.status === "paused" ? "paused" : "decision",
+      reasonLine: continuation.status === "paused"
+        ? `PR #${prNumber} merged · Continuation paused${remainingText}`
+        : `PR #${prNumber} merged · Start next chunk${remainingText}`,
+      auto: false,
+    };
+  }
   if (!nextStep) {
     return {
       lane: "needs_you",

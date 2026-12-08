@@ -194,6 +194,7 @@ export const FEDERATION_BACKEND_METHODS = {
   readFactoryPeerPrStates: "backend.readFactoryPeerPrStates",
   advanceFactoryLocalStep: "backend.advanceFactoryLocalStep",
   openFactoryLocalPullRequest: "backend.openFactoryLocalPullRequest",
+  controlFactoryThreadContinuation: "backend.controlFactoryThreadContinuation",
   // Owners advertising `factory_federation_v2`: remote-only repo discovery,
   // cross-machine Semi-auto policy control, and singleton Refinery fencing.
   listFactoryPeerProjects: "backend.listFactoryPeerProjects",
@@ -424,9 +425,10 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Federated Factory projections are read-only summaries scoped by canonical repository key.
   [FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "thread_navigation",
-  // Advancing a pre-PR step or opening a PR runs turns, managed reviews, and Git/GitHub actions on the owner.
+  // Advancing a pre-PR step, opening a PR, or dispatching post-merge continuation runs turns and Git/GitHub actions on the owner.
   [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "turn_control",
   [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation]: "turn_control",
   // Peer repo discovery and Autopilot/Refinery policy inspection are read-only navigation metadata.
   [FEDERATION_BACKEND_METHODS.listFactoryPeerProjects]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]: "thread_navigation",
@@ -611,6 +613,7 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "deny",
   [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "deny",
   [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "deny",
+  [FEDERATION_BACKEND_METHODS.controlFactoryThreadContinuation]: "deny",
   [FEDERATION_BACKEND_METHODS.listFactoryPeerProjects]: "deny",
   [FEDERATION_BACKEND_METHODS.readFactoryPeerPolicies]: "deny",
   [FEDERATION_BACKEND_METHODS.setFactoryPeerAutopilotMode]: "deny",

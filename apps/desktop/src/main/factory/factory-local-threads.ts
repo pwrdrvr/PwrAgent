@@ -5,7 +5,14 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import type { AppServerBackendKind, AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
+import {
+  evaluateFactoryPostMergeContinuation,
+  selectLatestMergedContinuationPr,
+  summarizeThreadContinuationPlan,
+  type FactoryThreadContinuationRecord,
+} from "@pwragent/shared/factory-continuation";
 import { formatFactoryHarnessLabel } from "@pwragent/shared/factory-projection";
 import {
   dedupeProjectSkills,
@@ -200,6 +207,9 @@ export interface FactoryLocalItemsPorts {
   readWorkflowRun: (backend: AppServerBackendKind, threadId: string) => FactoryWorkflowRun | undefined;
   readWorkflowLibrary: () => FactoryWorkflowLibrarySnapshot;
   readProjectAutopilotMode: (projectKey: string) => FactoryAutopilotMode;
+  readProjectAutoContinueAfterMerge?: (projectKey: string) => boolean;
+  readContinuationRecord?: (backend: AppServerBackendKind, threadId: string) => FactoryThreadContinuationRecord | undefined;
+  listOpenThreadTodos?: (identity: { backend: AppServerBackendKind; threadId: string }) => readonly ThreadTodo[];
   readRepoWorkflow?: (projectKey: string) => { name?: string; steps: FactoryWorkflowStep[] } | undefined;
   projectLabel: (projectKey: string) => string;
   repositoryKey?: (projectKey: string) => string | undefined;
@@ -537,6 +547,31 @@ export async function collectFactoryLocalItems(
       || thread.hasActiveSubAgent === true
       || thread.hasBackgroundTasks === true
     );
+    const identity = { backend: thread.source, threadId: thread.id };
+    const mergedPr = !isRemote && !hasOpenPr && !agentRunning
+      ? selectLatestMergedContinuationPr(thread.prs)
+      : undefined;
+    const continuationRecord = !isRemote
+      ? ports.readContinuationRecord?.(thread.source, thread.id)
+      : undefined;
+    const continuationPlan = mergedPr
+      ? summarizeThreadContinuationPlan(ports.listOpenThreadTodos?.(identity))
+      : undefined;
+    const prelimContinuation = mergedPr && projectKey && trackedSet.has(projectKey)
+      ? evaluateFactoryPostMergeContinuation({
+        mergedPr,
+        hasOpenPr,
+        agentRunning,
+        reviewRunning: ports.isLiveReviewRunning(identity),
+        git: thread.gitWorkingState,
+        plan: continuationPlan,
+        record: continuationRecord,
+        autopilotMode: ports.readProjectAutopilotMode(projectKey),
+        autoContinueAfterMerge: ports.readProjectAutoContinueAfterMerge?.(projectKey),
+        now,
+        referenceMergedAt: thread.updatedAt,
+      })
+      : undefined;
 
     const eligible = isFactoryLocalThread(
       {
@@ -547,6 +582,7 @@ export async function collectFactoryLocalItems(
         agentRunning,
         hasGitDirectory: Boolean(primaryDir),
         hasOpenPr,
+        hasPendingContinuation: Boolean(prelimContinuation),
         gitWorkingState: thread.gitWorkingState,
       },
       trackedSet,
@@ -635,6 +671,32 @@ export async function collectFactoryLocalItems(
       }).run;
     }
 
+    const continuationRecord = !isRemote
+      ? ports.readContinuationRecord?.(thread.source, thread.id)
+      : undefined;
+    const mergedPr = !isRemote && !agentRunning
+      ? selectLatestMergedContinuationPr(thread.prs)
+      : undefined;
+    const continuationPlan = mergedPr
+      ? summarizeThreadContinuationPlan(ports.listOpenThreadTodos?.(identity))
+      : undefined;
+    const continuation = mergedPr
+      ? evaluateFactoryPostMergeContinuation({
+        mergedPr,
+        hasOpenPr: false,
+        agentRunning,
+        reviewRunning: review.status === "running",
+        headOid,
+        git: gitSummary,
+        plan: continuationPlan,
+        record: continuationRecord,
+        autopilotMode,
+        autoContinueAfterMerge: ports.readProjectAutoContinueAfterMerge?.(projectKey),
+        now,
+        referenceMergedAt: thread.updatedAt,
+      })
+      : undefined;
+
     const { plan, badges } = deriveLocalPrePrPlan(
       {
         headOid,
@@ -653,6 +715,7 @@ export async function collectFactoryLocalItems(
       idleSinceAt: thread.updatedAt,
       now,
       run,
+      continuation,
     });
 
     const threadRef = buildThreadUrl({
@@ -705,6 +768,8 @@ export async function collectFactoryLocalItems(
       disposition,
       badges,
       ...(run ? { run } : {}),
+      ...(continuation ? { continuation } : {}),
+      ...(continuationRecord?.loopEnabled ? { continuationLoopEnabled: true } : {}),
     });
   }
 
