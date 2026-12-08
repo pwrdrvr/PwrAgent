@@ -2333,7 +2333,7 @@ export class McpConnectionGatewayService {
       this.coordinators.delete(request.connectionId);
       this.loadedOAuthClientSecrets.delete(request.connectionId);
       this.invalidateConnectionTools(request.connectionId);
-      if (serverUrlChanged) {
+      if (serverUrlChanged && !this.hasOtherConnectionAtUrl(existing.serverUrl, connection.id)) {
         this.serverIcons.forget(existing.serverUrl);
       }
     } else if (headersChanged || remoteSecretsChanged) {
@@ -3029,7 +3029,9 @@ export class McpConnectionGatewayService {
       if (hasStoredRemoteSecrets(connection)) {
         await this.remoteSecrets.delete(connectionId);
       }
-      this.serverIcons.forget(connection.serverUrl);
+      if (!this.hasOtherConnectionAtUrl(connection.serverUrl, connectionId)) {
+        this.serverIcons.forget(connection.serverUrl);
+      }
     }
     this.coordinators.delete(connectionId);
     this.loadedOAuthClientSecrets.delete(connectionId);
@@ -3037,6 +3039,13 @@ export class McpConnectionGatewayService {
     const removed = this.registry.remove(connectionId);
     this.announceChanged([connectionId]);
     return removed;
+  }
+
+  private hasOtherConnectionAtUrl(serverUrl: string, excludeConnectionId: string): boolean {
+    return this.registry.list().some((entry) =>
+      entry.id !== excludeConnectionId
+      && entry.kind === "remote"
+      && entry.serverUrl === serverUrl);
   }
 
   async registerBridge(

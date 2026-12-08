@@ -155,13 +155,11 @@ function createSettingsState(
 }
 
 
-/** Open Plugin store → Custom server, where the URL and local-command form lives. */
-async function openCustomServerForm(): Promise<void> {
-  fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-  fireEvent.click(
-    within(screen.getByRole("dialog", { name: "Plugin store" }))
-      .getByRole("button", { name: "Add server" }),
-  );
+/** Open the Add server card from its front door at the top of the Installed list. */
+async function openCustomServerForm(): Promise<HTMLElement> {
+  const composer = await screen.findByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+  fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+  return screen.findByRole("form", { name: "Add MCP server" });
 }
 
 describe("SettingsScreen agent forge tools", () => {
@@ -11253,12 +11251,14 @@ describe("SettingsScreen", () => {
         listMcpConnections: vi.fn(async () => ({ connections })),
         listCodexMcpServers: vi.fn(async () => ({ codexHome: "/fixture", detail: "toolsAndAuthOnly" as const, servers: [] })),
       }} initialSection="plugins" settings={createSettingsState()} onClose={() => undefined} />);
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByPlaceholderText("https://mcp.example.com/mcp"), { target: { value: connection.serverUrl } });
-    fireEvent.change(screen.getByPlaceholderText("Datadog"), { target: { value: "Native app" } });
-    fireEvent.change(screen.getByLabelText("Session bearer token (optional)"), { target: { value: "approved-session-ticket" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add connection" }));
+    const form = await openCustomServerForm();
+    const server = within(form).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: connection.serverUrl } });
+    fireEvent.blur(server);
+    fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "Native app" } });
+    fireEvent.change(within(form).getByLabelText("Session bearer token (optional)"), { target: { value: "approved-session-ticket" } });
+    expect(await within(form).findByText(/Wants a session token/)).toBeInTheDocument();
+    fireEvent.click(within(form).getByRole("button", { name: "Add server" }));
     await waitFor(() => expect(createMcpConnection).toHaveBeenCalledWith({ displayName: "Native app", serverUrl: connection.serverUrl, ipcBearerToken: "approved-session-ticket" }));
     expect(probeMcpConnection).toHaveBeenCalledWith({ serverUrl: connection.serverUrl });
     expect(authorizeMcpConnection).not.toHaveBeenCalled();
@@ -11321,27 +11321,19 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByLabelText("Name"), {
-      target: { value: "Datadog" },
-    });
-    fireEvent.change(screen.getByLabelText("MCP server URL"), {
+    const form = await openCustomServerForm();
+    fireEvent.change(within(form).getByLabelText("Server"), {
       target: { value: "https://mcp.example.com/mcp" },
     });
-    // Nothing is written until the endpoint has been checked: the button is a
-    // check first and a commit second, so a typo or a stdio command line
-    // cannot leave a saved row behind.
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    // No Check step: the forward action is there at once, and pressed before
+    // the probe answers it waits for it. Nothing is written until the probe
+    // says the address is a server PwrAgent can add.
+    fireEvent.click(within(form).getByRole("button", { name: "Add & sign in" }));
     await waitFor(() => {
       expect(probeMcpConnection).toHaveBeenCalledWith({
         serverUrl: "https://mcp.example.com/mcp",
       });
     });
-    expect(createMcpConnection).not.toHaveBeenCalled();
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Add and authorize" }),
-    );
 
     await waitFor(() => {
       expect(createMcpConnection).toHaveBeenCalledWith({
@@ -11361,8 +11353,9 @@ describe("SettingsScreen", () => {
     await waitFor(() => {
       expect(within(row!).queryByRole("status")).not.toBeInTheDocument();
     });
-    // "Adding Datadog..." was the form's to say, and the form is done.
-    expect(screen.queryByText("Adding Datadog...")).not.toBeInTheDocument();
+    // One probe for one address, and the card folded back to its front door.
+    expect(probeMcpConnection).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("form", { name: "Add MCP server" })).not.toBeInTheDocument();
   });
 
   it("refuses to save a command as a URL, and turns it into a local command", async () => {
@@ -11402,22 +11395,17 @@ describe("SettingsScreen", () => {
       />,
     );
 
-    await openCustomServerForm();
-    fireEvent.change(await screen.findByLabelText("MCP server URL"), {
+    const form = await openCustomServerForm();
+    const server = within(form).getByLabelText("Server");
+    fireEvent.change(server, {
       target: { value: "npx -y @modelcontextprotocol/server-filesystem '/home/example/My Projects'" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    fireEvent.blur(server);
 
-    expect(
-      await screen.findByText(/That looks like a command, not a URL/),
-    ).toBeInTheDocument();
-    // The record was never written, so there is no dead row to remove.
+    // Read as a command where it was typed: no probe, no record written.
+    expect(await within(form).findByText("Read from your paste.")).toBeInTheDocument();
+    expect(probeMcpConnection).not.toHaveBeenCalled();
     expect(createMcpConnection).not.toHaveBeenCalled();
-    expect(
-      screen.queryByRole("button", { name: "Add and authorize" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Use as local command" }));
     // Split once, for the operator to check: quotes kept one argument whole.
     expect(screen.getByRole("radio", { name: /Local command/ })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByLabelText(/^Command line/)).toHaveValue(
@@ -11425,7 +11413,7 @@ describe("SettingsScreen", () => {
     );
     // The split is on screen, one chip per word, before anything runs.
     expect(screen.getByText("/home/example/My Projects", { selector: "code" })).toBeInTheDocument();
-    expect(screen.getByText(/this computer, as you/)).toBeInTheDocument();
+    expect(screen.getByText("Runs on this computer as you.")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Test" }));
     expect(
@@ -11439,10 +11427,10 @@ describe("SettingsScreen", () => {
       },
     });
     expect(screen.getByText("/opt/fixture/bin/npx")).toBeInTheDocument();
-    // The server's own name filled the empty Name field.
-    expect(screen.getByPlaceholderText("Project files")).toHaveValue("Project files");
+    // The server's own name replaced the one guessed from the command.
+    expect(within(form).getByLabelText("Name")).toHaveValue("Project files");
 
-    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Add server" }));
     await waitFor(() => {
       expect(createMcpConnection).toHaveBeenCalledWith({
         displayName: "Project files",

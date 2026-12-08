@@ -7649,7 +7649,6 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   .settings-field__help,
   .settings-row__error,
   .settings-mcp-local__field,
-  .settings-mcp-paste__status,
   .settings-mcp-create label,
   .settings-mcp-edit label,
   .table-viewer-modal__empty,
@@ -23430,6 +23429,302 @@ button.stack-display__thread,
  * this is dashed and sits on the card's own background because it does not
  * yet.
  */
+.settings-mcp-row__address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.settings-mcp-row__another {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* Add MCP server card (Settings → Plugins → MCP Gateway): the inline front door
+   at the top of the Installed list. One smart Server field, a quiet probe line,
+   and a sticky footer whose primary always says what happens next. */
+.settings-mcp-add {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 14px 16px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-add:focus-within {
+  border-color: var(--border-strong);
+}
+
+.settings-mcp-add--collapsed {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+}
+
+.settings-mcp-add__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.settings-mcp-add__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.settings-mcp-add__field {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: start;
+  gap: 4px 12px;
+}
+
+.settings-mcp-add__label {
+  padding-top: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-mcp-add__control {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings-mcp-add__source {
+  width: 100%;
+  height: auto;
+  min-height: 34px;
+  padding: 7px 10px;
+  resize: none;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.settings-mcp-add__source--multi {
+  min-height: 96px;
+  max-height: 240px;
+  overflow: auto;
+  resize: vertical;
+}
+
+.settings-mcp-add__hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* One quiet line under the Server field: what the probe found. */
+.settings-mcp-add__status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 18px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__status--ok { color: var(--success-text); }
+.settings-mcp-add__status--warn { color: var(--status-warning-text); }
+.settings-mcp-add__status--err { color: var(--danger-text); }
+.settings-mcp-add__status--busy { color: var(--text-muted); }
+
+.settings-mcp-add__status-text {
+  min-width: 0;
+}
+
+.settings-mcp-add__tag {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.settings-mcp-add__status-action {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.settings-mcp-add__status-action:hover {
+  text-decoration-color: currentColor;
+}
+
+/* Same URL already connected: allowed, so neutral, not a warning. */
+.settings-mcp-add__note {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-strong);
+  border-radius: 0 6px 6px 0;
+  background: var(--bg-panel-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-mcp-add__note strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-mcp-add__note-sub {
+  display: block;
+  color: var(--text-muted);
+}
+
+.settings-mcp-add__field-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+.settings-mcp-add__sections {
+  display: grid;
+  gap: 8px;
+}
+
+/* Sticky so the forward action never scrolls away. */
+.settings-mcp-add__foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  margin: 0 -16px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-add__foot-note {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__foot-status {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__foot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.settings-mcp-add__primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 112px;
+  justify-content: center;
+}
+
+.settings-mcp-add__primary[aria-busy="true"] {
+  cursor: progress;
+}
+
+.settings-mcp-add__batch {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-mcp-add__batch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.settings-mcp-add__batch-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-mcp-add__batch-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-mcp-add__batch-detail {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-mcp-add__batch-note {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__batch-note strong {
+  color: var(--text-primary);
+}
+
+.settings-mcp-add__batch-note--err {
+  color: var(--danger-text);
+}
+
 .settings-mcp-create {
   display: flex;
   flex-direction: column;
@@ -24285,82 +24580,7 @@ button.stack-display__thread,
   margin-left: 0;
 }
 
-/* Quick paste zone inside the custom MCP server form */
-.settings-mcp-paste {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-panel);
-}
-
-.settings-mcp-paste__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.settings-mcp-paste__label {
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.settings-mcp-paste__formats {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-}
-
-.settings-mcp-paste__clear {
-  margin-left: auto;
-  min-height: 24px;
-  padding: 2px 8px;
-  font-size: 11px;
-}
-
-.settings-mcp-paste__row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.settings-mcp-paste__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 54px;
-  max-height: 160px;
-  padding: 8px 10px;
-  resize: vertical;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__parse {
-  flex: 0 0 auto;
-  min-height: 30px;
-  padding: 5px 12px;
-  font-size: 12px;
-}
-
-.settings-mcp-paste__status {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__status-text {
-  color: var(--success-text);
-  font-weight: 500;
-}
-
+/* Messages and checkboxes shared by the CLI import view and the Add server card's batch list */
 .settings-mcp-paste__error {
   margin: 0;
   color: var(--danger-text);
@@ -24376,86 +24596,11 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
-.settings-mcp-paste__multi {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.settings-mcp-paste__multi-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.settings-mcp-paste__multi-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel-elevated);
-}
-
 .settings-mcp-paste__checkbox {
   flex: 0 0 auto;
   width: 15px;
   height: 15px;
   accent-color: var(--accent);
-}
-
-.settings-mcp-paste__multi-main {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.settings-mcp-paste__multi-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-.settings-mcp-paste__multi-detail {
-  overflow: hidden;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.settings-mcp-paste__multi-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.settings-mcp-paste__multi-count {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
-.settings-mcp-paste__batch-result {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.settings-mcp-paste__batch-ok {
-  margin: 0;
-  color: var(--success-text);
-  font-size: 11.5px;
 }
 
 /* Read-only Agent CLI import view inside the Plugin Store dialog */
