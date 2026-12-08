@@ -856,7 +856,7 @@ jobs:
         if: ${{ !cancelled() && always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: windows-main-git-bundle-handoff-lane-${{ matrix.lane }}
+          name: windows-main-git-bundle-handoff-lane-${{ matrix.lane }}-attempt-${{ github.run_attempt }}
           path: .local/ci/git-bundle-handoff/
           include-hidden-files: true
           if-no-files-found: ignore
