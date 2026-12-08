@@ -404,7 +404,7 @@ function ThreadInfoRowLayout(props: {
     ? Math.min(100, Math.max(0, row.context.totalTokens / row.context.modelContextWindow * 100))
     : 0;
   return (
-    <>
+    <div className="sidebar-thread-card__scroll">
       <div className="pr-status-card__header">
         <span className="thread-info-card__eyebrow">
           <span aria-hidden="true" className={`thread-info-card__dot thread-info-card__dot--${props.dot}`} />
@@ -418,7 +418,11 @@ function ThreadInfoRowLayout(props: {
           <FactTarget
             {...fact("folder")}
             shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
-              row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`
+              copied === "folder"
+                ? "Copied"
+                : row.folders.length === 1
+                  ? "1 folder"
+                  : `${row.folders.length} folders`
             }`}
             action={`Copy ${primary.kind === "worktree" ? "worktree path" : "path"} ${primary.path}`}
             onActivate={copyFrom("folder", props.onCopyFolder)}
@@ -450,7 +454,7 @@ function ThreadInfoRowLayout(props: {
         {row.branch ? (
           <FactTarget
             {...fact("branch")}
-            shows={`${row.branch.name}, ${row.branch.kind}`}
+            shows={`${row.branch.name}, ${copied === "branch" ? "Copied" : row.branch.kind}`}
             action="Copy branch name"
             onActivate={copyFrom("branch", props.onCopyBranch)}
           >
@@ -575,7 +579,7 @@ function ThreadInfoRowLayout(props: {
         ) : null}
       </div>
       {props.actions}
-    </>
+    </div>
   );
 }
 

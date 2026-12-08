@@ -63,7 +63,9 @@ for (const scenario of scenarios) {
   });
 }
 
-// The to-dos row's unread count is accent text on the card's surface.
+// The to-dos row's unread count is accent text on the card's surface, and
+// interactive fact targets must satisfy WCAG 2.5.3 Label in Name both at rest
+// and during the brief "Copied" confirmation state.
 for (const theme of ["dark", "light"]) {
   test(`thread card passes axe with unread to-dos and every Git row: ${theme}`, async ({ page }) => {
     await page.goto(`/thread-info-card.html?theme=${theme}&scenario=longest`);
@@ -71,8 +73,103 @@ for (const theme of ["dark", "light"]) {
     const results = await new AxeBuilder({ page })
       .include("[data-testid=card]")
       .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
       .analyze();
     expect(results.violations.map((violation) => violation.id)).toEqual([]);
+  });
+}
+
+test("thread card keeps WCAG 2.5.3 Label in Name while folder and branch rows show Copied", async ({ page }) => {
+  await page.goto("/thread-info-card.html?theme=dark&scenario=longest");
+  const card = page.getByTestId("card");
+  await expect(card).toBeVisible();
+
+  for (const fact of ["folder", "branch"] as const) {
+    const button = card.locator(`button[data-fact=${fact}]`);
+    await button.click();
+    await expect(button).toContainText("Copied");
+    const results = await new AxeBuilder({ page })
+      .include("[data-testid=card]")
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .options({ rules: { "label-content-name-mismatch": { enabled: true } } })
+      .analyze();
+    expect(
+      results.violations.map((violation) => violation.id),
+      `axe violations during ${fact} Copied state`,
+    ).toEqual([]);
+  }
+});
+
+// A tall sidebar thread card (every Git row + to-dos + PR + expanded Snooze
+// choices) stays between the macOS traffic-light gutter and the viewport bottom
+// on short windows, scrolls internally without dismissing, and leaves the
+// hover-bridge strip outside the card border unclipped.
+for (const viewportHeight of [460, 520]) {
+  test(`hosted sidebar thread card stays inside short viewport (${viewportHeight}px) when Snooze expands`, async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: viewportHeight });
+    await page.goto("/thread-info-card.html?hosted=1&scenario=longest");
+    const card = page.locator(".sidebar-thread-card");
+    await expect(card).toBeVisible();
+
+    const measure = () => page.evaluate(() => {
+      const cardEl = document.querySelector<HTMLElement>(".sidebar-thread-card")!;
+      const masthead = document.querySelector<HTMLElement>("[data-testid=masthead]")!;
+      const bridge = cardEl.querySelector<HTMLElement>(".tooltip-hover-bridge");
+      const scroll = cardEl.querySelector<HTMLElement>(".sidebar-thread-card__scroll");
+      const cardRect = cardEl.getBoundingClientRect();
+      const mastheadRect = masthead.getBoundingClientRect();
+      const bridgeRect = bridge?.getBoundingClientRect();
+      return {
+        cardTop: cardRect.top,
+        cardBottom: cardRect.bottom,
+        cardOverflowY: getComputedStyle(cardEl).overflowY,
+        gutterBottom: mastheadRect.bottom,
+        viewportHeight: window.innerHeight,
+        bridgeWidth: bridgeRect?.width ?? 0,
+        bridgeHeight: bridgeRect?.height ?? 0,
+        bridgeLeft: bridgeRect?.left ?? 0,
+        cardLeft: cardRect.left,
+        scrollHeight: scroll?.scrollHeight ?? 0,
+        scrollClientHeight: scroll?.clientHeight ?? 0,
+      };
+    });
+
+    const before = await measure();
+    expect(before.cardTop).toBeGreaterThanOrEqual(before.gutterBottom - 0.5);
+    expect(before.cardBottom).toBeLessThanOrEqual(before.viewportHeight - 12 + 0.5);
+    expect(before.cardOverflowY).toBe("visible");
+    expect(before.bridgeWidth).toBeGreaterThan(0);
+    expect(before.bridgeHeight).toBeGreaterThan(0);
+    expect(before.bridgeLeft).toBeLessThan(before.cardLeft);
+
+    await card.locator(".sidebar-thread-card__settle-caret").click();
+    await expect(card.getByTestId("thread-card-snooze-choices")).toBeVisible();
+
+    const expanded = await measure();
+    expect(expanded.cardTop).toBeGreaterThanOrEqual(expanded.gutterBottom - 0.5);
+    expect(expanded.cardBottom).toBeLessThanOrEqual(expanded.viewportHeight - 12 + 0.5);
+    expect(expanded.cardOverflowY).toBe("visible");
+    expect(expanded.scrollHeight).toBeGreaterThan(expanded.scrollClientHeight);
+
+    // Scrolling the card's inner body keeps the card open and brings the bottom
+    // action row cleanly inside the clamped card box.
+    const scrolled = await page.evaluate(() => {
+      const cardEl = document.querySelector<HTMLElement>(".sidebar-thread-card")!;
+      const scroll = cardEl.querySelector<HTMLElement>(".sidebar-thread-card__scroll")!;
+      scroll.scrollTop = scroll.scrollHeight;
+      scroll.dispatchEvent(new Event("scroll", { bubbles: false }));
+      const actions = cardEl.querySelector<HTMLElement>(".sidebar-thread-card__actions")!;
+      const cardRect = cardEl.getBoundingClientRect();
+      const actionsRect = actions.getBoundingClientRect();
+      return {
+        scrollTop: scroll.scrollTop,
+        actionsBottom: actionsRect.bottom,
+        cardBottom: cardRect.bottom,
+      };
+    });
+    await expect(card).toBeVisible();
+    expect(scrolled.scrollTop).toBeGreaterThan(0);
+    expect(scrolled.actionsBottom).toBeLessThanOrEqual(scrolled.cardBottom + 0.5);
   });
 }
 
