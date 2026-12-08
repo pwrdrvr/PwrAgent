@@ -621,7 +621,9 @@ export class ThreadTurnQueue {
   private readonly runningEntries = new Map<string, RunningEntry>();
   private readonly recentlyAdmittedEntries = new Map<string, AdmittedEntry>();
   private readonly recentlyProcessedTerminals = new Set<string>();
-  private readonly releasingKeys = new Set<string>();
+  private readonly settlingKeys = new Set<string>();
+  private readonly releasingCounts = new Map<string, number>();
+  private readonly pendingFailureHolds = new Map<string, { turnId: string; errorMessage?: string }>();
   private readonly pendingReleaseKeys = new Set<string>();
   /**
    * Why each held FIFO is held, oldest first. Kinds of hold release
@@ -1197,18 +1199,23 @@ export class ThreadTurnQueue {
       const queue = fifo.entries;
       const index = queue.findIndex((entry) => entry.id === entryId);
       if (index === -1) continue;
+      const wasNextWaiting = nextWaitingIndex(queue) === index;
+      const hadQueueHold = this.heldQueues.has(key);
       const [entry] = fifo.remove(index, 1);
       this.heldAdmissionReasons.delete(entryId);
       this.options.providerConcurrency?.cancelWait(entryId);
       if (queue.length === 0) this.queuedEntries.delete(key);
       if (!options?.retainQueueHold) this.dropSpentHold(key);
+      const droppedHold = hadQueueHold && !this.heldQueues.has(key);
       if (entry) {
         void this.emit({ type: "cancelled", entry, reason });
         if (entry.messageOrigin?.reviewAutoFix !== undefined) {
           this.notifyDispatchAvailable({ backend: entry.backend, threadId: entry.threadId });
         }
       }
-      if (index === 0 && queue.length > 0 && !this.dispatchSuspensions.has(key)) this.scheduleDrain(key);
+      if ((wasNextWaiting || droppedHold) && hasWaitingEntry(queue) && !this.dispatchSuspensions.has(key)) {
+        this.scheduleDrain(key);
+      }
       return entry;
     }
     return undefined;
@@ -1655,11 +1662,7 @@ export class ThreadTurnQueue {
     key: string,
     info: { backend: AppServerBackendKind; threadId: ThreadIdentifier },
   ): void {
-    if (
-      this.runningEntries.has(key)
-      || this.admissions.has(key)
-      || (this.options.isThreadActive?.(info) ?? false)
-    ) {
+    if (this.runningEntries.has(key) || this.admissions.has(key)) {
       return;
     }
     this.options.providerConcurrency?.releaseSlot(info.backend, key, "cancelled");
@@ -1681,41 +1684,89 @@ export class ThreadTurnQueue {
       && this.recentlyProcessedTerminals.has(JSON.stringify([key, params.turnId]))) return;
     const admission = this.admissions.get(key);
     // Buffer identified outcomes through the started callback as well as the
-    // backend handoff. Only the acknowledgement proves which turn they end.
-    if (params.turnId !== undefined && admission && admission.phase !== "idle" && admission.kind !== "steer") {
-      this.applyAdmission(key, {
-        type: "terminal",
-        terminal: { turnId: params.turnId, status: params.status, errorMessage: params.errorMessage, timedQuotaHold: params.timedQuotaHold },
-      });
-      return;
+    // backend handoff, and buffer unidentified idle releases once acknowledged
+    // so terminal publication never races ahead of started publication.
+    if (admission && admission.phase !== "idle" && admission.kind !== "steer") {
+      if (params.turnId !== undefined) {
+        this.applyAdmission(key, {
+          type: "terminal",
+          terminal: { turnId: params.turnId, status: params.status, errorMessage: params.errorMessage, timedQuotaHold: params.timedQuotaHold },
+        });
+        return;
+      }
+      if (admission.phase === "acknowledged") {
+        this.applyAdmission(key, {
+          type: "idle_release",
+          release: { status: params.status, errorMessage: params.errorMessage, timedQuotaHold: params.timedQuotaHold },
+        });
+        return;
+      }
     }
     const running = this.runningEntries.get(key);
     if (params.turnId !== undefined && running?.turnId !== undefined
       && running.turnId !== params.turnId) return;
-    if (this.releasingKeys.has(key)) {
+    if (this.settlingKeys.has(key)) {
+      if (params.turnId === undefined) {
+        this.pendingReleaseKeys.add(key);
+      } else if (running?.publishingTerminal && (running.turnId === undefined || running.turnId === params.turnId)) {
+        // An authoritative identified terminal arrived while an earlier
+        // unidentified idle release is still settling this same turn. Record it
+        // so duplicates are suppressed and turn/failed still installs its hold
+        // before startNext dispatches waiting entries.
+        if (params.status !== "idle") {
+          this.rememberTerminal(key, params.turnId);
+        }
+        if (params.status === "turn/failed" && !params.timedQuotaHold) {
+          this.pendingFailureHolds.set(key, {
+            turnId: params.turnId,
+            errorMessage: params.errorMessage,
+          });
+        }
+      }
+      return;
+    }
+    if ((this.releasingCounts.get(key) ?? 0) > 0) {
       // Codex commonly follows a terminal event with a status→idle event.
       // Keep only that no-turn-id release if it lands while we are awaiting a
       // queued start. A rejected start emits its own synthetic terminal event
       // with a turn id; coalescing that would retry forever. Replay the idle
       // release only if the queued start rejects. Replaying it after a
       // successful start would let stale idle state terminate the new turn.
+      // However, an identified terminal for a distinct active running turn
+      // (started while startNext was awaiting preflight/review or right after
+      // admission settled) must settle promptly instead of being dropped.
       if (params.turnId === undefined) {
         this.pendingReleaseKeys.add(key);
+        return;
       }
-      return;
+      const matchesActiveRunningTurn =
+        running !== undefined
+        && !running.publishingTerminal
+        && (running.turnId === undefined || running.turnId === params.turnId);
+      if (!matchesActiveRunningTurn) {
+        return;
+      }
     }
-    this.releasingKeys.add(key);
+    this.releasingCounts.set(key, (this.releasingCounts.get(key) ?? 0) + 1);
     let startResult: StartNextResult = "none";
     try {
-      await this.settleRelease(key, params);
+      this.settlingKeys.add(key);
+      try {
+        await this.settleRelease(key, params);
+      } finally {
+        this.settlingKeys.delete(key);
+      }
       startResult = await this.startNext(key);
     } finally {
-      this.releasingKeys.delete(key);
+      const remaining = (this.releasingCounts.get(key) ?? 1) - 1;
+      if (remaining > 0) this.releasingCounts.set(key, remaining);
+      else this.releasingCounts.delete(key);
       if (startResult === "none") {
         this.notifyDispatchAvailable({ backend: params.backend, threadId: params.threadId });
       }
       if (
-        this.pendingReleaseKeys.delete(key)
+        remaining === 0
+        && this.pendingReleaseKeys.delete(key)
         && startResult === "blocked"
       ) {
         void this.releaseThread({
@@ -1762,8 +1813,12 @@ export class ThreadTurnQueue {
       }
       // Install the failure hold synchronously after retiring ownership,
       // including when terminal publication rejects, before any drain runs.
+      const pendingFailure = this.pendingFailureHolds.get(key);
+      if (pendingFailure) this.pendingFailureHolds.delete(key);
       if (params.status === "turn/failed" && !params.timedQuotaHold) {
         await this.holdAfterTurnFailure(key, params.errorMessage);
+      } else if (pendingFailure) {
+        await this.holdAfterTurnFailure(key, pendingFailure.errorMessage);
       }
     }
   }
@@ -1854,9 +1909,12 @@ export class ThreadTurnQueue {
     let acquiredSlot = false;
     if (!send) {
       if (ownsPreAdmitted) {
-        acquiredSlot = true;
+        if (!this.options.providerConcurrency || this.options.providerConcurrency.isThreadInFlight(head.backend, key)) {
+          acquiredSlot = true;
+        }
         ownsPreAdmitted = undefined;
-      } else {
+      }
+      if (!acquiredSlot) {
         const slot = this.tryAcquireConcurrencySlot(head, key);
         if (!slot.admitted) {
           const waitState = slot.waitState;
@@ -1893,7 +1951,11 @@ export class ThreadTurnQueue {
       ? queue.slice(index, index + plannedSize).findIndex(this.options.needsFreshDispatchSlot)
       : -1;
     const size = freshSlotIndex < 0 ? plannedSize : Math.max(1, freshSlotIndex);
-    const members = fifo.remove(index, size).flatMap((entry) => {
+    const removed = fifo.remove(index, size);
+    for (const entry of removed) {
+      this.options.providerConcurrency?.cancelWait(entry.id);
+    }
+    const members = removed.flatMap((entry) => {
       const prepared = this.prepareDispatch(entry);
       return typeof prepared === "string" ? [] : [prepared];
     });
@@ -2001,6 +2063,10 @@ export class ThreadTurnQueue {
     | { admitted: false; acquired: false; waitState?: ProviderConcurrencyWaitState } {
     const scheduler = this.options.providerConcurrency;
     if (!scheduler) return { admitted: true, acquired: false };
+    if (this.preAdmittedSlots.delete(key) && scheduler.isThreadInFlight(entry.backend, key)) {
+      scheduler.cancelWait(entry.id);
+      return { admitted: true, acquired: true };
+    }
     const result = scheduler.requestSlot({
       id: entry.id,
       provider: entry.backend,
@@ -2151,21 +2217,53 @@ export class ThreadTurnQueue {
         // A terminal buffered during native submission/publication still owns
         // completion even when the started observer rejects.
         const completedAdmission = this.admissions.get(key);
-        const terminal = completedAdmission?.phase === "acknowledged" && completedAdmission.attempt === attempt
-          ? completedAdmission.terminal : undefined;
+        const acknowledgedAdmission =
+          completedAdmission?.phase === "acknowledged" && completedAdmission.attempt === attempt
+            ? completedAdmission : undefined;
+        const terminal = acknowledgedAdmission?.terminal;
         if (terminal) {
           if (admission.terminal) {
             this.rememberTerminal(key, terminal.turnId);
             try {
-              await this.emitForMembers(members, (member) =>
+              await this.emitForMembers(deliveryMembers, (member) =>
                 ({ type: "terminal", entry: member, turnId: terminal.turnId, status: terminal.status }));
             } finally {
+              this.options.providerConcurrency?.releaseSlot(
+                entry.backend,
+                key,
+                terminal.status === "turn/failed"
+                  ? "failed"
+                  : terminal.status === "turn/cancelled"
+                    ? "cancelled"
+                    : "completed",
+              );
               if (terminal.status === "turn/failed" && !terminal.timedQuotaHold) {
                 await this.holdAfterTurnFailure(key, terminal.errorMessage);
               }
             }
           } else {
             await this.settleRelease(key, { backend: entry.backend, threadId: entry.threadId, ...terminal });
+          }
+        } else if (acknowledgedAdmission?.idleRelease) {
+          try {
+            await this.settleRelease(key, {
+              backend: entry.backend,
+              threadId: entry.threadId,
+              ...acknowledgedAdmission.idleRelease,
+            });
+          } finally {
+            const lateAdmission = this.admissions.get(key);
+            const lateTerminal =
+              lateAdmission?.phase === "acknowledged" && lateAdmission.attempt === attempt
+                ? lateAdmission.terminal : undefined;
+            if (lateTerminal) {
+              if (lateTerminal.status !== "idle") {
+                this.rememberTerminal(key, lateTerminal.turnId);
+              }
+              if (lateTerminal.status === "turn/failed" && !lateTerminal.timedQuotaHold) {
+                await this.holdAfterTurnFailure(key, lateTerminal.errorMessage);
+              }
+            }
           }
         }
       }
