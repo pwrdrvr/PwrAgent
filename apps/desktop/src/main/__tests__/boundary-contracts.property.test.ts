@@ -34,9 +34,14 @@ import {
   type FederationThreadReadRequestFieldPolicy,
 } from "../federation/federation-thread-read";
 import {
+  APP_SERVER_THREAD_IMAGE_PART_SANITIZE_POLICY,
   decodeFederatedTranscriptImageProtocolRequest,
+  rewriteFederatedTranscriptImageUrlsForRenderer,
+  sanitizeFederatedNotificationImageContent,
   sanitizeFederatedRendererImageParts,
+  toFederatedTranscriptImageProtocolUrl,
   toTranscriptImageProtocolUrl,
+  type AppServerThreadImagePartSanitizePolicy,
 } from "../transcript-images";
 import {
   schemaCompleteRecord,
@@ -160,8 +165,19 @@ const _missingPolicyKeyFails = {
 const _missingArbitraryKeyFails: SchemaArbitrary<AgentEventWithExtraField> =
   AGENT_EVENT_SCHEMA_ARBITRARY;
 
+type ImagePartWithExtraField = AppServerThreadImagePart & { hypotheticalBadge?: string };
+
+const _missingImagePartSanitizePolicyFails = {
+  ...APP_SERVER_THREAD_IMAGE_PART_SANITIZE_POLICY,
+  // @ts-expect-error Adding a field to AppServerThreadImagePart fails until classified in sanitize policy.
+} satisfies Record<
+  keyof ImagePartWithExtraField,
+  AppServerThreadImagePartSanitizePolicy
+>;
+
 void _missingPolicyKeyFails;
 void _missingArbitraryKeyFails;
+void _missingImagePartSanitizePolicyFails;
 
 describe("AgentEvent Federation boundary contracts", () => {
   it("preserves every federated field (including all image part fields through ingress sanitization) and strips every local_only/viewer_attached field across all hops", () => {
@@ -251,25 +267,146 @@ describe("AgentEvent Federation boundary contracts", () => {
     }
   });
 
-  it("drops whitespace, C0, tab/CR/LF, and case-obfuscated protocol and file URLs in sanitizeFederatedRendererImageParts", () => {
+  it("drops spoofed, cross-peer, whitespace/C0/tab-obfuscated, and file URLs uniformly across all federated image ingress surfaces", () => {
     const localOwnerUrl = toTranscriptImageProtocolUrl("file:///tmp/secret.png");
     const otherPeerUrl =
       `pwragent-image://federation/other-peer/${encodeURIComponent(localOwnerUrl)}`;
-    const obfuscated = [
+    const ownScopedUrl = toFederatedTranscriptImageProtocolUrl(OWNER_ID, localOwnerUrl);
+    const unsafeUrls = [
+      otherPeerUrl,
       ` ${localOwnerUrl}`,
       `\u0000${localOwnerUrl}`,
       ` ${otherPeerUrl}`,
       `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`,
       `pwr\r\nagent-image://federation/other-peer/${encodeURIComponent(localOwnerUrl)}`,
       `${localOwnerUrl} `,
+      `pwragent-image://unknown/secret`,
       `pwragent-image://federation/${OWNER_ID}/${encodeURIComponent(` ${localOwnerUrl}`)}`,
       "file:///etc/passwd",
       " file:///etc/passwd",
       "FILE:///etc/passwd",
       "fi\tle:///etc/passwd",
-    ].map((url) => ({ type: "image" as const, url }));
+    ];
+    const unsafeParts = unsafeUrls.map((url) => ({ type: "image" as const, url }));
+    const validParts = [
+      { type: "image" as const, url: localOwnerUrl, alt: "owner" },
+      { type: "image" as const, url: ownScopedUrl, alt: "already-scoped" },
+      { type: "image" as const, url: "https://example.test/ok.png", alt: "remote" },
+    ];
+    const expectedValidUrls = [ownScopedUrl, ownScopedUrl, "https://example.test/ok.png"];
 
-    expect(sanitizeFederatedRendererImageParts(obfuscated, OWNER_ID)).toEqual([]);
+    // 1. Live `event.rendererImageParts` & `readQueuedTurn.imageParts`
+    expect(sanitizeFederatedRendererImageParts(unsafeParts, OWNER_ID)).toEqual([]);
+    expect(
+      sanitizeFederatedRendererImageParts([...unsafeParts, ...validParts], OWNER_ID)?.map((p) => p.url),
+    ).toEqual(expectedValidUrls);
+
+    // 2. Hydrated `readThread` & `readTurnAssistantReply` entries, activity details, and messages
+    //    (including non-string/null URLs and unexpected extra fields from a hostile peer).
+    const malformedParts = [
+      { type: "image", url: null } as unknown as AppServerThreadImagePart,
+      { type: "image", url: 123 } as unknown as AppServerThreadImagePart,
+    ];
+    const validPartsWithExtraField = validParts.map((part) => ({
+      ...part,
+      spoofedExtra: "drop-me",
+    })) as unknown as AppServerThreadImagePart[];
+    const rewrittenRead = rewriteFederatedTranscriptImageUrlsForRenderer(
+      {
+        backend: "codex",
+        fetchedAt: 1,
+        threadId: "thread-sanitized",
+        replay: {
+          entries: [
+            {
+              type: "message",
+              id: "msg-1",
+              role: "assistant",
+              text: "Shown",
+              parts: [
+                { type: "text", text: "Shown" },
+                ...malformedParts,
+                ...unsafeParts,
+                ...validPartsWithExtraField,
+              ],
+            },
+            {
+              type: "activity",
+              id: "act-1",
+              summary: "Tool",
+              status: "completed",
+              details: [
+                {
+                  id: "det-1",
+                  kind: "command",
+                  label: "Tool",
+                  images: [...malformedParts, ...unsafeParts, ...validPartsWithExtraField],
+                },
+              ],
+            },
+          ],
+          messages: [
+            {
+              id: "msg-1",
+              role: "assistant",
+              text: "Shown",
+              parts: [
+                { type: "text", text: "Shown" },
+                ...malformedParts,
+                ...unsafeParts,
+                ...validPartsWithExtraField,
+              ],
+            },
+          ],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      },
+      OWNER_ID,
+    );
+    const entryMsg = rewrittenRead.replay.entries[0]!;
+    const entryMsgImages = entryMsg.type === "message"
+      ? entryMsg.parts?.filter((p): p is AppServerThreadImagePart => p.type === "image") ?? []
+      : [];
+    expect(entryMsgImages.map((p) => p.url)).toEqual(expectedValidUrls);
+    expect(entryMsgImages.every((p) => !("spoofedExtra" in p))).toBe(true);
+    const entryAct = rewrittenRead.replay.entries[1]!;
+    const entryActImages = entryAct.type === "activity" ? entryAct.details[0]?.images ?? [] : [];
+    expect(entryActImages.map((p) => p.url)).toEqual(expectedValidUrls);
+    expect(entryActImages.every((p) => !("spoofedExtra" in p))).toBe(true);
+    expect(rewrittenRead.replay.messages[0]?.parts?.filter((p) => p.type === "image").map((p) => p.url))
+      .toEqual(expectedValidUrls);
+
+    // 3. Live `item/completed` `userMessage.content` (url + image_url) and `item.images`
+    const sanitizedNotif = sanitizeFederatedNotificationImageContent(
+      {
+        method: "item/completed",
+        params: {
+          threadId: "thread-sanitized",
+          turnId: "turn-1",
+          item: {
+            id: "item-1",
+            type: "userMessage",
+            content: [
+              { type: "text", text: "Hello" },
+              ...unsafeUrls.map((url) => ({ type: "image", url })),
+              { type: "image_url", image_url: otherPeerUrl },
+              { type: "input_image", image_url: ` ${localOwnerUrl}` },
+              { type: "image", url: localOwnerUrl },
+              { type: "image_url", image_url: localOwnerUrl },
+            ],
+            images: [...unsafeParts, ...validParts],
+          },
+        },
+      } as AgentEvent["notification"],
+      OWNER_ID,
+    );
+    const sanitizedItem = (sanitizedNotif.params as { item: { content: Array<Record<string, unknown>>; images: AppServerThreadImagePart[] } }).item;
+    expect(sanitizedItem.content).toEqual([
+      { type: "text", text: "Hello" },
+      { type: "image", url: ownScopedUrl },
+      { type: "image_url", image_url: ownScopedUrl },
+    ]);
+    expect(sanitizedItem.images.map((p) => p.url)).toEqual(expectedValidUrls);
   });
 });
 

@@ -2,8 +2,12 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import {
   assertNever,
+  codexToolResultImageParts,
   isLegacyPwrSnapMediaUrl,
+  normalizeLiveFallbackDynamicToolImageUrl,
+  normalizeRenderableDynamicToolImageUrl,
   parseTranscriptImageUrl,
+  pwrSnapToolImageParts,
   TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
   transcriptImageUnavailableReason,
   unwrapTranscriptImageProtocolSourceUrl,
@@ -274,4 +278,127 @@ it("matches WHATWG URL scheme classification under leading C0/space, trailing sp
       }
     }),
   );
+});
+
+it("extracts and deduplicates Codex MCP and dynamic tool inline images identically across direct and JSON-wrapped results", () => {
+  const validPngBase64 = "iVBORw0KGgo=";
+  const mcpDirect = codexToolResultImageParts({
+    type: "mcpToolCall",
+    server: "browser",
+    tool: "screenshot",
+    result: {
+      content: [
+        { type: "image", mimeType: "image/png", data: validPngBase64 },
+        { type: "image", mimeType: "image/png", data: validPngBase64 },
+        { type: "image", mimeType: "image/svg+xml", data: validPngBase64 },
+        { type: "image", mimeType: "image/png", data: "not base64!!!" },
+      ],
+    },
+  });
+  expect(mcpDirect).toEqual([
+    {
+      type: "image",
+      url: `data:image/png;base64,${validPngBase64}`,
+      alt: "browser/screenshot result",
+    },
+  ]);
+
+  const mcpWrapped = codexToolResultImageParts({
+    type: "mcpToolCall",
+    tool: "capture",
+    result: {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            content: [{ type: "image", mimeType: "IMAGE/PNG", data: validPngBase64 }],
+          }),
+        },
+      ],
+    },
+  });
+  expect(mcpWrapped).toEqual([
+    {
+      type: "image",
+      url: `data:image/png;base64,${validPngBase64}`,
+      alt: "capture result",
+    },
+  ]);
+
+  const dynamicInline = codexToolResultImageParts({
+    type: "dynamicToolCall",
+    tool: "render_chart",
+    contentItems: [
+      { type: "inputImage", imageUrl: `data:image/png;base64,${validPngBase64}` },
+      { type: "inputImage", imageUrl: "file:///etc/passwd" },
+    ],
+  });
+  expect(dynamicInline).toEqual([
+    {
+      type: "image",
+      url: `data:image/png;base64,${validPngBase64}`,
+      alt: "render_chart result",
+    },
+  ]);
+
+  // Snake_case and hyphenated item/content types normalize identically to camelCase.
+  const snakeCaseMcp = codexToolResultImageParts({
+    type: "mcp_tool_call",
+    server_name: "browser",
+    tool_name: "screenshot",
+    result: {
+      content: [{ type: "image", mime_type: "image/png", data: validPngBase64 }],
+    },
+  });
+  expect(snakeCaseMcp).toEqual([
+    {
+      type: "image",
+      url: `data:image/png;base64,${validPngBase64}`,
+      alt: "browser/screenshot result",
+    },
+  ]);
+
+  const snakeCaseDynamic = codexToolResultImageParts(
+    {
+      type: "dynamic_tool_call",
+      tool_name: "render_chart",
+      content_items: [
+        { type: "input_image", image_url: "/tmp/chart.png" },
+        { type: "input-image", image_url: "https://example.test/chart.png" },
+      ],
+    },
+    { normalizeDynamicImageUrl: normalizeRenderableDynamicToolImageUrl },
+  );
+  expect(snakeCaseDynamic).toEqual([
+    { type: "image", url: "file:///tmp/chart.png", alt: "render_chart result" },
+    { type: "image", url: "https://example.test/chart.png", alt: "render_chart result" },
+  ]);
+
+  const liveFallbackDynamic = codexToolResultImageParts(
+    {
+      type: "dynamic-tool-call",
+      tool_name: "render_chart",
+      content_items: [
+        { type: "input_image", image_url: "/tmp/chart.png" },
+        { type: "input_image", image_url: "https://example.test/chart.png" },
+      ],
+    },
+    { normalizeDynamicImageUrl: normalizeLiveFallbackDynamicToolImageUrl },
+  );
+  expect(liveFallbackDynamic).toEqual([
+    { type: "image", url: "https://example.test/chart.png", alt: "render_chart result" },
+  ]);
+
+  const snakePwrSnap = pwrSnapToolImageParts({
+    type: "dynamic_tool_call",
+    content_items: [
+      {
+        type: "input_text",
+        text: JSON.stringify({
+          content: [{ type: "resource_link", uri: "pwrsnap://capture/1/img", mimeType: "image/png" }],
+        }),
+      },
+    ],
+  });
+  expect(snakePwrSnap).toEqual([{ type: "image", url: "pwrsnap://capture/1/img" }]);
 });

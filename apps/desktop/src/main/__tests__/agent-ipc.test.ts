@@ -1234,6 +1234,64 @@ describe("agent ipc", () => {
     }
   });
 
+  it("drops cross-peer, whitespace-obfuscated, and file queued image URLs in both imageParts and input from a federation peer", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const { AGENT_READ_QUEUED_TURN_CHANNEL } = await import("../../shared/ipc");
+    const { toTranscriptImageProtocolUrl, toFederatedTranscriptImageProtocolUrl } = await import("../shell/transcript-image-protocol");
+    const ownerUrl = toTranscriptImageProtocolUrl("file:///tmp/fixture.png");
+    const otherPeerUrl = toFederatedTranscriptImageProtocolUrl("other-peer", ownerUrl);
+    const scopedOwnerUrl = toFederatedTranscriptImageProtocolUrl("peer-1", ownerUrl);
+    const response = {
+      queueEntryId: "queue-2",
+      contentHash: "hash",
+      input: [
+        { type: "text", text: "Check attachment" },
+        { type: "image", url: otherPeerUrl, name: "Cross-peer" },
+        { type: "image", url: ` ${ownerUrl}`, name: "Whitespace-prefixed" },
+        { type: "image", url: `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`, name: "Tab-obfuscated" },
+        { type: "image", url: "file:///etc/passwd", name: "Local file" },
+        { type: "image", url: null as unknown as string, name: "Null URL" },
+        { type: "image", url: ownerUrl, name: "Valid owner input image" },
+        { type: "localImage", path: otherPeerUrl, name: "Spoofed localImage" },
+        { type: "localImage", path: "/tmp/owner-local.png", name: "Owner local path" },
+      ],
+      imageParts: [
+        { type: "image", url: otherPeerUrl, alt: "Cross-peer" },
+        { type: "image", url: ` ${ownerUrl}`, alt: "Whitespace-prefixed" },
+        { type: "image", url: `pwr\tagent-image://file/${encodeURIComponent("file:///tmp/secret.png")}`, alt: "Tab-obfuscated" },
+        { type: "image", url: "file:///etc/passwd", alt: "Local file" },
+        { type: "image", url: ownerUrl, alt: "Valid owner diagram" },
+      ],
+    };
+    federationMock.remoteBackend.readQueuedTurn.mockResolvedValueOnce(response);
+    registerAgentIpcHandlers();
+    try {
+      const result = await handlers.get(AGENT_READ_QUEUED_TURN_CHANNEL)?.({}, {
+        backend: "codex",
+        threadId: "thread-1",
+        queueEntryId: "queue-2",
+        federationTarget: { scope: "remote", instanceId: "peer-1" },
+      });
+      expect(result).toEqual({
+        ...response,
+        input: [
+          { type: "text", text: "Check attachment" },
+          { type: "image", url: scopedOwnerUrl, name: "Valid owner input image" },
+          { type: "localImage", path: "/tmp/owner-local.png", name: "Owner local path" },
+        ],
+        imageParts: [
+          {
+            type: "image",
+            url: scopedOwnerUrl,
+            alt: "Valid owner diagram",
+          },
+        ],
+      });
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
   it("loads backend summaries from the selected federation peer", async () => {
     const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
     const { BACKEND_LIST_CHANNEL } = await import("../../shared/ipc");
