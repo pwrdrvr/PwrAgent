@@ -270,6 +270,56 @@ it("persists placement policy and per-stage WIP caps cleanly in profile config.t
       reservedReviewSlots: 1,
       maxTotalConcurrent: 6,
     });
+
+    // Finding #8: clearing pinnedInstanceId back to "Any Contained Outpost" must delete the TOML pin keys.
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: {
+              executionTarget: "outpost_contained",
+              pinnedInstanceId: undefined,
+              pinnedHostLabel: undefined,
+            },
+          },
+        },
+      },
+    });
+    const afterClearPin = readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey];
+    expect(afterClearPin?.placement).toEqual({
+      executionTarget: "outpost_contained",
+      requireOutpostForExternalPrs: true,
+    });
+
+    // Switching from a pinned non-outpost peer to outpost_contained without a new pin also clears the peer pin.
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: {
+              executionTarget: "peer",
+              pinnedInstanceId: "mac-studio-peer",
+              pinnedHostLabel: "Studio Peer",
+            },
+          },
+        },
+      },
+    });
+    expect(readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey]?.placement?.pinnedInstanceId).toBe("mac-studio-peer");
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: { executionTarget: "outpost_contained" },
+          },
+        },
+      },
+    });
+    expect(readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey]?.placement?.pinnedInstanceId).toBeUndefined();
+    expect(readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey]?.placement?.pinnedHostLabel).toBeUndefined();
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

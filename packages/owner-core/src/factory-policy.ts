@@ -288,13 +288,19 @@ export function parseFactoryPolicy(
     const repoStageWip = asMapping(autopilot.max_concurrent_by_state);
     if (repoStageWip) {
       const parsedRepoWip = parseRepoStageWipCaps(repoStageWip, warnings);
-      const localCeiling = local?.maxConcurrentRuns;
-      const effectiveTotalCeiling = localCeiling ?? base.autopilot.maxConcurrentRuns;
+      const effectiveTotalCeiling = base.autopilot.maxConcurrentRuns;
       base.autopilot.maxConcurrentByState = mergeStageWipCapsWithCeiling(
         parsedRepoWip,
         local?.stageWipCaps,
         effectiveTotalCeiling,
         warnings,
+      );
+    } else if (local?.stageWipCaps) {
+      // Re-clamp local stage caps if repo autopilot.max_concurrent_runs lowered base.autopilot.maxConcurrentRuns.
+      base.autopilot.maxConcurrentByState = mergeStageWipCapsWithCeiling(
+        undefined,
+        local.stageWipCaps,
+        base.autopilot.maxConcurrentRuns,
       );
     }
   }
@@ -307,9 +313,11 @@ export function parseFactoryPolicy(
         `${FACTORY_POLICY_PATH} cannot pin a specific host instance ('placement.pinned_instance_id'); configure host pinning in ~/.pwragent profile settings.`,
       );
     }
+    const rawRepoPlacement: FactoryPlacementPolicy = {};
     const nextPlacement: FactoryPlacementPolicy = { ...(base.placement ?? {}) };
     if (repoPlacement.execution_target !== undefined) {
       if (isFactoryExecutionTarget(repoPlacement.execution_target)) {
+        rawRepoPlacement.executionTarget = repoPlacement.execution_target;
         const localTarget: FactoryExecutionTarget | undefined = local?.placement?.executionTarget;
         if (
           localTarget
@@ -321,7 +329,15 @@ export function parseFactoryPolicy(
           );
           nextPlacement.executionTarget = localTarget;
         } else {
+          const ratchetedUp = localTarget
+            ? FACTORY_EXECUTION_TARGET_ISOLATION_RANK[repoPlacement.execution_target]
+              > FACTORY_EXECUTION_TARGET_ISOLATION_RANK[localTarget]
+            : repoPlacement.execution_target !== "any";
           nextPlacement.executionTarget = repoPlacement.execution_target;
+          if (ratchetedUp) {
+            delete nextPlacement.pinnedInstanceId;
+            delete nextPlacement.pinnedHostLabel;
+          }
         }
       } else {
         warnings.push('placement.execution_target must be "any", "local", "peer", or "outpost_contained".');
@@ -329,6 +345,7 @@ export function parseFactoryPolicy(
     }
     if (repoPlacement.require_outpost_for_external_prs !== undefined) {
       if (typeof repoPlacement.require_outpost_for_external_prs === "boolean") {
+        rawRepoPlacement.requireOutpostForExternalPrs = repoPlacement.require_outpost_for_external_prs;
         if (local?.placement?.requireOutpostForExternalPrs === true && !repoPlacement.require_outpost_for_external_prs) {
           warnings.push(
             `placement.require_outpost_for_external_prs in ${FACTORY_POLICY_PATH} cannot weaken profile-local Contained Outpost requirement for external PRs.`,
@@ -342,6 +359,9 @@ export function parseFactoryPolicy(
       } else {
         warnings.push("placement.require_outpost_for_external_prs must be a boolean.");
       }
+    }
+    if (Object.keys(rawRepoPlacement).length > 0) {
+      base.repoPlacement = rawRepoPlacement;
     }
     if (Object.keys(nextPlacement).length > 0) {
       base.placement = nextPlacement;

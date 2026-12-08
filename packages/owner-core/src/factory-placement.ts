@@ -153,6 +153,7 @@ export function mergePlacementPoliciesWithRatchet(
   const repoTarget = repo?.executionTarget;
   let executionTarget: FactoryExecutionTarget = localTarget ?? repoTarget ?? "any";
 
+  let ratchetedByRepo = false;
   if (localTarget && repoTarget) {
     if (
       FACTORY_EXECUTION_TARGET_ISOLATION_RANK[repoTarget]
@@ -160,9 +161,12 @@ export function mergePlacementPoliciesWithRatchet(
     ) {
       // Repo may tighten toward Contained Outpost.
       executionTarget = repoTarget;
+      ratchetedByRepo = true;
     } else {
       executionTarget = localTarget;
     }
+  } else if (!localTarget && repoTarget && repoTarget !== "any") {
+    ratchetedByRepo = true;
   }
 
   const requireOutpostForExternalPrs = Boolean(
@@ -171,8 +175,11 @@ export function mergePlacementPoliciesWithRatchet(
   );
 
   // Host pinning is strictly profile-local (never sourced from repo).
-  const pinnedInstanceId = local?.pinnedInstanceId?.trim() || undefined;
-  const pinnedHostLabel = local?.pinnedHostLabel?.trim() || undefined;
+  // Drop any local pin if the repo ratcheted executionTarget to a stricter target
+  // (e.g. local pinned peer -> repo outpost_contained), or if effective target is "local".
+  const dropLocalPin = ratchetedByRepo || executionTarget === "local";
+  const pinnedInstanceId = dropLocalPin ? undefined : (local?.pinnedInstanceId?.trim() || undefined);
+  const pinnedHostLabel = dropLocalPin ? undefined : (local?.pinnedHostLabel?.trim() || undefined);
 
   return {
     executionTarget,
@@ -229,7 +236,11 @@ export function resolveEffectivePlacementRequirement(input: {
   }
 
   if (projectRequiresContained) {
-    const pinnedInstanceId = override?.pinnedInstanceId ?? projectPolicy.pinnedInstanceId;
+    const pinnedInstanceId = override?.executionTarget === "outpost_contained" && override.pinnedInstanceId
+      ? override.pinnedInstanceId
+      : projectPolicy.executionTarget === "outpost_contained"
+        ? projectPolicy.pinnedInstanceId
+        : undefined;
     return {
       executionTarget: "outpost_contained",
       ...(pinnedInstanceId ? { pinnedInstanceId } : {}),

@@ -2327,6 +2327,7 @@ wireOwnerRendererEvents();
         },
       }),
       dispatchRemote: async ({
+        localProjectKey,
         instanceId,
         hostLabel,
         ownerProjectKey,
@@ -2375,7 +2376,7 @@ wireOwnerRendererEvents();
         if (!remoteCwd) {
           throw new Error(`Remote peer '${hostLabel}' returned an invalid ownerProjectKey '${ownerProjectKey}'.`);
         }
-        const backendKind = await dispatchBackend(ownerProjectKey);
+        const backendKind = await dispatchBackend(localProjectKey);
         const started = await remote.startThread({
           backend: backendKind,
           cwd: remoteCwd,

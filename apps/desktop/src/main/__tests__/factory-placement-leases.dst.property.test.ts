@@ -15,6 +15,7 @@ import {
   type FactoryDeliveryLoopIssueInput,
   type FactoryExecutionLease,
 } from "@pwragent/shared/factory-delivery-loop";
+import { mergeHydratedDeliveryLoopIssues } from "../factory/factory-delivery-loop-github";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { createFactoryDeliveryLoopOwnerWiring } from "../factory/factory-delivery-loop-wiring";
 import {
@@ -487,6 +488,10 @@ describe("PWR-301 DST: leases, clock jumps, CAS generations, and Refinery handof
               deadlineAt: clock.now() + 60_000,
             };
           }
+          // Finding #6: real ResourceCheckoutAuthority.factoryCpu() returns null for unknown status probes.
+          if (request.action === "status") {
+            return null;
+          }
           return {
             resourceId: request.resourceId,
             requestId: request.requestId,
@@ -498,8 +503,10 @@ describe("PWR-301 DST: leases, clock jumps, CAS generations, and Refinery handof
         localDispatches.push(issue.key);
         return { threadId: `local-${issue.key}`, hostLabel: "Dev Mac" };
       },
-      dispatchRemote: async ({ instanceId, ownerProjectKey, issue, hostLabel }) => {
+      dispatchRemote: async ({ localProjectKey, instanceId, ownerProjectKey, issue, hostLabel }) => {
         remoteDispatches.push({ instanceId, ownerProjectKey, issueKey: issue.key });
+        // Finding #9: dispatchRemote must receive localProjectKey for local preferredBackend lookup.
+        expect(localProjectKey).toBe(PROJECT_KEY);
         return { threadId: `remote-${issue.key}`, hostLabel };
       },
       readLocalTaskStatus: async () => ({ taskId: "local", status: "running" }),
@@ -569,6 +576,8 @@ describe("PWR-301 DST: leases, clock jumps, CAS generations, and Refinery handof
     expect(blockedStored?.placementBlockedReason).toBe("external_pr_requires_contained_outpost");
     expect(blockedStored?.executionLease).toBeUndefined();
     expect(blockedTick.tick.actions[0]?.placementBlockedReason).toBe("external_pr_requires_contained_outpost");
+    // Finding #10: placement-blocked live dispatches must NOT inflate wipOccupancy.active.
+    expect(blockedTick.tick.wipOccupancy?.active.total).toBe(0);
 
     // 2. Connect a verified Contained Outpost -> dispatches onto Outpost using peer's ownerProjectKey
     //    and reserves physical-machine CPU checkout!
@@ -605,17 +614,181 @@ describe("PWR-301 DST: leases, clock jumps, CAS generations, and Refinery handof
     expect(placedStored?.executionLease?.cpuCheckoutRequestId).toBeDefined();
     expect(cpuCalls.some((c) => c.action === "reserve" && c.resourceId === "machine:hw-outpost-1:cpu")).toBe(true);
 
-    // 3. Disconnect Outpost + advance past lease TTL + grace -> reclaim releases CPU checkout cleanly.
+    // 3. Disconnect Outpost BEFORE lease expiry during Refinery handoff -> MUST hold fail-closed (Finding #2).
     peers = [];
+    const preGraceHandoff = await reconcileLeasesOnRefineryHandoff({
+      projectKey: PROJECT_KEY,
+      newRefineryEpoch: 2,
+      issues: store.listIssues(PROJECT_KEY),
+      now: clock.now() + 60_000,
+      checkOwnerAndForgeReality: (issue, lease) => placement.checkLeaseReality(PROJECT_KEY, issue, lease),
+    });
+    expect(preGraceHandoff.readyForAdmission).toBe(false);
+    expect(preGraceHandoff.heldUncertainCount).toBe(1);
+    expect(preGraceHandoff.reclaimedCount).toBe(0);
+    expect(preGraceHandoff.issues.find((i) => i.id === "iss-ext")?.executionLease).toBeDefined();
+
+    // 4. Advance past lease TTL + grace -> evaluateTick MUST NOT extend unverified stale lease (Finding #1)
+    //    and MUST reclaim it automatically (and dry-run reclaim sees it too)!
     clock.advance(15 * 60_000);
     const dryReclaim = await runtime.command({ action: "reclaim_leases", projectKey: PROJECT_KEY, dryRun: true });
     expect(dryReclaim.lastReclaim?.reclaimedCount).toBe(1);
     expect(dryReclaim.lastReclaim?.dryRun).toBe(true);
     expect(store.listIssues(PROJECT_KEY).find((i) => i.id === "iss-ext")?.executionLease).toBeDefined();
 
-    const liveReclaim = await runtime.command({ action: "reclaim_leases", projectKey: PROJECT_KEY, dryRun: false });
-    expect(liveReclaim.lastReclaim?.reclaimedCount).toBe(1);
+    // Automatic stale-lease reclaim inside evaluateTick() (without manual reclaim_leases call):
+    const autoReclaimTick = await runtime.evaluateTick({ projectKey: PROJECT_KEY });
+    expect(autoReclaimTick.tick.reclaimedLeases?.some((entry) => entry.disposition === "reclaimed")).toBe(true);
     expect(store.listIssues(PROJECT_KEY).find((i) => i.id === "iss-ext")?.executionLease).toBeUndefined();
     expect(cpuCalls.some((c) => c.action === "release" && c.resourceId === "machine:hw-outpost-1:cpu")).toBe(true);
+  });
+
+  it("releases CPU checkout on hydrated completion, preserves config.toml pins, clamps stored stageWip, and allows relaxing profile placement (Findings #3, #5, #7)", async () => {
+    const store = createMemoryStore();
+    const clock = {
+      t: 2_000_000,
+      now() {
+        return this.t;
+      },
+    };
+    const releasedCheckouts: string[] = [];
+    let taskDone = false;
+
+    const runtime = createFactoryDeliveryLoopRuntime({
+      store,
+      leaseHeld: () => true,
+      localInstanceId: "mac-local",
+      readRepoPolicy: async () => ({
+        policy: {
+          source: { path: ".pwragent/FACTORY.md", ref: "origin/main", commitOid: "a".repeat(40), found: false },
+          autopilot: {
+            mode: "semi_auto",
+            dailySpendUsd: 50,
+            maxConcurrentRuns: 3,
+            maxConcurrentByState: {
+              implement: 2,
+              fix: 2,
+              review: 2,
+              preflight: 1,
+              reservedReviewSlots: 1,
+              maxTotalConcurrent: 3,
+            },
+          },
+          // Merged profile placement (config.toml still has stricter outpost_contained + pin),
+          // while repoPlacement is undefined (FACTORY.md did not enforce anything).
+          placement: {
+            executionTarget: "outpost_contained",
+            pinnedInstanceId: "outpost-arm-01",
+            pinnedHostLabel: "outpost-arm-01",
+            requireOutpostForExternalPrs: true,
+          },
+          triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
+          intake: { label: "factory", redMain: false },
+          verify: { commands: [], uiPaths: [] },
+          review: { maxRounds: 2, laterRounds: "new_diff", coverage: "exact_head" },
+          seats: { byBand: { low: 1, medium: 1, high: 2 }, alwaysHuman: [], agentApprovalCounts: false },
+        },
+        warnings: [],
+      }),
+      syncProjectIssues: async ({ persistedIssues }) => {
+        if (!taskDone) {
+          return {
+            issues: persistedIssues.map((item) => ({ ...item })),
+            observedActiveTaskIds: persistedIssues
+              .filter((item) => item.liveTask?.status === "running")
+              .map((item) => item.liveTask!.taskId),
+          };
+        }
+        // Run the real mergeHydratedDeliveryLoopIssues helper when a task transitions
+        // from running -> completed to confirm hydration preserves executionLease for cleanup.
+        const hydrated = mergeHydratedDeliveryLoopIssues({
+          linearIssues: persistedIssues.map((item) => ({
+            id: item.id,
+            key: item.key,
+            title: item.title,
+            state: "done",
+            stateName: "Done",
+            labels: [...item.labels],
+            updatedAt: clock.now(),
+            blockedBy: [],
+          })),
+          linearFullSync: true,
+          pullRequests: [],
+          persistedIssues,
+          taskStatuses: new Map([
+            ["thr-hydrated", { taskId: "thr-hydrated", status: "completed", completedAt: clock.now() }],
+          ]),
+          now: clock.now(),
+        });
+        return { issues: hydrated };
+      },
+      releaseCpuCheckout: async (lease) => {
+        if (lease.cpuCheckoutRequestId) releasedCheckouts.push(lease.cpuCheckoutRequestId);
+      },
+      ports: {
+        dispatchTask: async () => ({ placed: true, taskId: "noop" }),
+      },
+      now: () => clock.now(),
+    });
+
+    await runtime.command({ action: "enroll", projectKey: PROJECT_KEY, linearTeamKey: "PWR" });
+    await runtime.command({ action: "set_mode", projectKey: PROJECT_KEY, mode: "live" });
+
+    // Finding #7: config.toml pinnedInstanceId must be preserved when stored.placement is unset.
+    const initialSnap = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+    expect(initialSnap.config.placement?.pinnedInstanceId).toBe("outpost-arm-01");
+
+    // Finding #7: stored stageWip must be clamped against profile ceilings.
+    await runtime.command({
+      action: "update_caps",
+      projectKey: PROJECT_KEY,
+      caps: { stageWip: { implement: 9, fix: 9, review: 9, preflight: 9, reservedReviewSlots: 5, maxTotalConcurrent: 12 } },
+    });
+    const clampedSnap = await runtime.command({ action: "snapshot", projectKey: PROJECT_KEY });
+    expect(clampedSnap.config.caps.stageWip?.implement).toBeLessThanOrEqual(2);
+    expect(clampedSnap.config.caps.stageWip?.maxTotalConcurrent).toBe(3);
+
+    // Finding #5: relaxing profile placement from outpost_contained -> any must succeed
+    // even if readRepoPolicy() still returns the stale merged config.toml placement!
+    const relaxedSnap = await runtime.command({
+      action: "set_placement_policy",
+      projectKey: PROJECT_KEY,
+      placement: { executionTarget: "any", requireOutpostForExternalPrs: false },
+    });
+    expect(relaxedSnap.config.placement?.executionTarget).toBe("any");
+    expect(relaxedSnap.config.placement?.requireOutpostForExternalPrs).toBe(false);
+
+    // Finding #3: hydrated task completion must release the CPU checkout and clear executionLease!
+    const leasedIssue = makeIssue({
+      id: "iss-hydrated",
+      key: "PWR-303",
+      state: "in_progress",
+      liveTask: {
+        taskId: "thr-hydrated",
+        role: "builder",
+        category: "implement",
+        startedAt: clock.now() - 10_000,
+        lastUpdatedAt: clock.now() - 1_000,
+        status: "running",
+      },
+      executionLease: {
+        generation: 1,
+        hostInstanceId: "mac-local",
+        threadRef: "thr-hydrated",
+        role: "builder",
+        category: "implement",
+        refineryEpoch: 1,
+        acquiredAt: clock.now() - 10_000,
+        lastHeartbeatAt: clock.now() - 1_000,
+        leaseExpiresAt: clock.now() + 60_000,
+        cpuCheckoutRequestId: "cpu-req-hydrated-1",
+      },
+    });
+    store.saveIssuesBatch(PROJECT_KEY, [leasedIssue]);
+
+    taskDone = true;
+    await runtime.evaluateTick({ projectKey: PROJECT_KEY });
+    expect(releasedCheckouts).toEqual(["cpu-req-hydrated-1"]);
+    expect(store.listIssues(PROJECT_KEY).find((i) => i.id === "iss-hydrated")?.executionLease).toBeUndefined();
   });
 });

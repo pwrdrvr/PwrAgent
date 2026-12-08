@@ -1497,7 +1497,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     preflight: 0,
     notifications: 0,
   };
-  const activeWipByStage: Record<FactoryDeliveryLoopWipStage, number> = {
+  const actualWipByStage: Record<FactoryDeliveryLoopWipStage, number> = {
     implement: 0,
     fix: 0,
     review: 0,
@@ -1506,19 +1506,28 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
   for (const issue of issues) {
     if (issue.liveTask && issue.liveTask.status === "running") {
       const stage = wipStageForLiveTask(issue.liveTask);
-      activeWipByStage[stage] += 1;
+      actualWipByStage[stage] += 1;
     }
   }
+  const plannedWipByStage: Record<FactoryDeliveryLoopWipStage, number> = { ...actualWipByStage };
   const stageWipCaps = config.caps.stageWip;
   const buildWipOccupancy = () => {
-    const total = activeWipByStage.implement
-      + activeWipByStage.fix
-      + activeWipByStage.review
-      + activeWipByStage.preflight;
+    const activeTotal = actualWipByStage.implement
+      + actualWipByStage.fix
+      + actualWipByStage.review
+      + actualWipByStage.preflight;
+    const plannedTotal = plannedWipByStage.implement
+      + plannedWipByStage.fix
+      + plannedWipByStage.review
+      + plannedWipByStage.preflight;
     return {
       active: {
-        ...activeWipByStage,
-        total,
+        ...actualWipByStage,
+        total: activeTotal,
+      },
+      planned: {
+        ...plannedWipByStage,
+        total: plannedTotal,
       },
       ...(stageWipCaps ? { caps: { ...stageWipCaps } } : {}),
     };
@@ -1671,11 +1680,11 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         let wipBlockedReason: string | undefined;
         if (stageWipCaps) {
           const stageLimit = stageWipCaps[stage];
-          const currentStageActive = activeWipByStage[stage];
-          const totalActive = activeWipByStage.implement
-            + activeWipByStage.fix
-            + activeWipByStage.review
-            + activeWipByStage.preflight;
+          const currentStageActive = plannedWipByStage[stage];
+          const totalActive = plannedWipByStage.implement
+            + plannedWipByStage.fix
+            + plannedWipByStage.review
+            + plannedWipByStage.preflight;
           const maxTotal = stageWipCaps.maxTotalConcurrent;
           const reservedReview = Math.max(
             0,
@@ -1691,10 +1700,10 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           } else if (maxTotal !== undefined && totalActive >= maxTotal) {
             wipBlockedReason = `Deferred: total WIP cap (${totalActive}/${maxTotal}) reached.`;
           } else if (maxTotal !== undefined && stage !== "review" && reservedReview > 0) {
-            const remainingReservedReview = Math.max(0, reservedReview - activeWipByStage.review);
+            const remainingReservedReview = Math.max(0, reservedReview - plannedWipByStage.review);
             const nonReviewCeiling = Math.max(0, maxTotal - remainingReservedReview);
             if (totalActive >= nonReviewCeiling) {
-              wipBlockedReason = `Deferred: reserving ${reservedReview} review slot${reservedReview === 1 ? "" : "s"} out of ${maxTotal} total WIP (${activeWipByStage.review} review active).`;
+              wipBlockedReason = `Deferred: reserving ${reservedReview} review slot${reservedReview === 1 ? "" : "s"} out of ${maxTotal} total WIP (${plannedWipByStage.review} review active).`;
             }
           }
         }
@@ -1716,7 +1725,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           reason = `Deferred to next tick: per-tick ${bucket} cap (${config.caps.perTick[bucket]}) reached.`;
         } else {
           tickBudgetUsed[bucket] += 1;
-          activeWipByStage[stage] += 1;
+          plannedWipByStage[stage] += 1;
           if (dispatchCategory && dispatchCategory !== "preflight") {
             if (dispatchCategory !== "reviewer_boot") {
               setCategoryCount(nextAttempts, dispatchCategory, getCategoryCount(nextAttempts, dispatchCategory) + 1);
@@ -1732,7 +1741,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
           // while still allowing future turns on a reused thread to classify.
           nextAttempts.lastClassifiedTaskId = cancelTask.classificationId ?? cancelTask.taskId;
           const cancelledStage = wipStageForLiveTask(cancelTask);
-          activeWipByStage[cancelledStage] = Math.max(0, activeWipByStage[cancelledStage] - 1);
+          plannedWipByStage[cancelledStage] = Math.max(0, plannedWipByStage[cancelledStage] - 1);
         }
         if (tickBudgetUsed.notifications < config.caps.perTick.notifications) {
           tickBudgetUsed.notifications += 1;
@@ -1746,7 +1755,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         // turns on the same owning thread classifiable.
         nextAttempts.lastClassifiedTaskId = cancelTask.classificationId ?? cancelTask.taskId;
         const cancelledStage = wipStageForLiveTask(cancelTask);
-        activeWipByStage[cancelledStage] = Math.max(0, activeWipByStage[cancelledStage] - 1);
+        plannedWipByStage[cancelledStage] = Math.max(0, plannedWipByStage[cancelledStage] - 1);
       }
 
       const reuseOwningThreadId = !deferredByTickCap

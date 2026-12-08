@@ -86,6 +86,7 @@ export interface FactoryFederationPlacementDeps {
     reusedOwningThread?: boolean;
   }>;
   dispatchRemote: (input: {
+    localProjectKey: string;
     instanceId: string;
     hostLabel: string;
     ownerProjectKey: string;
@@ -244,16 +245,18 @@ export function createFactoryFederationPlacementService(
             resourceId,
             requestId: `probe-${input.instanceId}-${sampledAt}`,
           });
-          if (probe) {
-            if (probe.state === "granted") {
-              return { status: "available", freeSlots: 1, sampledAt };
-            }
-            if (probe.state === "ended") {
-              // Status probe on an unreserved synthetic requestId returns "ended" when
-              // the authority is reachable; actual slot reservation is enforced atomically
-              // on `action: "reserve"` right before dispatch.
-              return { status: "available", freeSlots: Math.max(1, (input.cpuCount ?? 2) - input.machineActiveLeases), sampledAt };
-            }
+          if (probe === null || probe.state === "ended") {
+            // ResourceCheckoutAuthority.factoryCpu() returns `null` for an unknown synthetic
+            // requestId (or `state: "ended"` on prior ended requests) when the authority is
+            // reachable; actual slot reservation is enforced atomically on `action: "reserve"`.
+            return {
+              status: "available",
+              freeSlots: Math.max(1, (input.cpuCount ?? 2) - input.machineActiveLeases),
+              sampledAt,
+            };
+          }
+          if (probe.state === "granted") {
+            return { status: "available", freeSlots: 1, sampledAt };
           }
           return { status: "unavailable", freeSlots: 0, sampledAt };
         } catch {
@@ -484,8 +487,8 @@ export function createFactoryFederationPlacementService(
       refineryAuthorized: refinery.authorized,
       refineryDetail: refinery.detail,
       issue: input.issue,
-      localPolicy: config?.placement,
-      repoPolicy: input.policy?.placement,
+      localPolicy: config?.placement ?? input.policy?.placement,
+      repoPolicy: input.policy?.repoPlacement,
       ownerLogins: config?.ownerLogins ?? [],
       candidates,
       ...(existingOwningInstanceId ? { existingThreadHostInstanceId: existingOwningInstanceId } : {}),
@@ -543,6 +546,7 @@ export function createFactoryFederationPlacementService(
       }
 
       const remoteResult = await deps.dispatchRemote({
+        localProjectKey: input.projectKey,
         instanceId: chosen.instanceId,
         hostLabel: chosen.instanceLabel,
         ownerProjectKey: chosen.ownerProjectKey,
@@ -662,10 +666,13 @@ export function createFactoryFederationPlacementService(
     if (isRemote) {
       const peer = deps.listPlacementPeers().find((entry) => entry.instanceId === lease.hostInstanceId);
       if (!peer || peer.status !== "connected") {
+        // Do not set `clearOwningThread: true` when a peer is merely disconnected:
+        // Refinery handoff must hold admission fail-closed until either the peer
+        // reconnects or the lease expires past TTL + grace.
         return {
           kind: "abandoned",
           reason: `Executing peer '${lease.hostLabel ?? lease.hostInstanceId}' is ${peer?.status ?? "not enrolled"}.`,
-          clearOwningThread: true,
+          clearOwningThread: false,
         };
       }
     }

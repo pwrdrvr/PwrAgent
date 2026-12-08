@@ -159,6 +159,8 @@ export interface FactoryPolicy {
   };
   /** Effective Federation placement & Contained Outpost isolation policy (one-way isolation ratchet). */
   placement?: FactoryPlacementPolicy;
+  /** Raw repository `.pwragent/FACTORY.md` placement policy before merging profile-local `config.toml` values. */
+  repoPlacement?: FactoryPlacementPolicy;
   intake: {
     linearTeam?: string;
     label: string;

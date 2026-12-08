@@ -152,8 +152,15 @@ function buildSnapshots() {
       placement: {
         executionTarget: variant === "fail-closed" ? "outpost_contained" : "any",
         requireOutpostForExternalPrs: true,
-        ...(variant === "fail-closed" ? { repoEnforcedExternalOutpost: true } : {}),
       },
+      ...(variant === "fail-closed"
+        ? {
+          repoPlacement: {
+            executionTarget: "outpost_contained" as const,
+            requireOutpostForExternalPrs: true,
+          },
+        }
+        : {}),
       triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
       intake: { label: "factory", redMain: false },
       verify: { commands: ["pnpm test"], uiPaths: [] },
@@ -185,8 +192,15 @@ function buildSnapshots() {
       placement: {
         executionTarget: variant === "fail-closed" ? "outpost_contained" : "any",
         requireOutpostForExternalPrs: true,
-        ...(variant === "fail-closed" ? { repoEnforcedExternalOutpost: true } : {}),
       },
+      ...(variant === "fail-closed"
+        ? {
+          repoPlacement: {
+            executionTarget: "outpost_contained" as const,
+            requireOutpostForExternalPrs: true,
+          },
+        }
+        : {}),
       caps: {
         ...baseConfig.caps,
         stageWip: {

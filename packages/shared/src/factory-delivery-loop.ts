@@ -697,6 +697,8 @@ export interface FactoryDeliveryLoopTickResult {
   /** Per-stage active WIP occupancy and effective caps evaluated during this tick. */
   wipOccupancy?: {
     active: Record<FactoryDeliveryLoopWipStage, number> & { total: number };
+    /** Projected per-stage occupancy including planned dispatches within this tick (not yet running). */
+    planned?: Record<FactoryDeliveryLoopWipStage, number> & { total: number };
     caps?: FactoryDeliveryLoopStageWipCaps;
   };
   /** Bounded stale-lease reclamation entries observed/applied during this tick, if any. */

@@ -545,8 +545,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       ?? (effectiveStageCaps.implement
         + effectiveStageCaps.fix
         + effectiveStageCaps.review
-        + effectiveStageCaps.preflight
-        + effectiveStageCaps.reservedReviewSlots))
+        + effectiveStageCaps.preflight))
     : undefined;
   const reclaimEntries = useMemo(
     () => deliveryLoopSnapshot?.lastReclaim?.entries ?? deliveryLoopSnapshot?.lastTick?.reclaimedLeases ?? [],

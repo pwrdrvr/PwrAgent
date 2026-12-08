@@ -207,8 +207,16 @@ describe("PWR-301 placement & fail-closed Contained Outpost properties", () => {
           if (repoReqExt) {
             expect(merged.requireOutpostForExternalPrs).toBe(true);
           }
-          // Repo policy may never override a profile-local pinned host.
-          expect(merged.pinnedInstanceId).toBe("outpost-1");
+          // Repo policy may never override a profile-local pinned host; when repo ratchets
+          // executionTarget strictly upward or effective target is "local", the weaker pin is dropped.
+          const mergedRatchetedUp =
+            FACTORY_EXECUTION_TARGET_ISOLATION_RANK[repoTarget]
+            > FACTORY_EXECUTION_TARGET_ISOLATION_RANK[localTarget];
+          if (mergedRatchetedUp || merged.executionTarget === "local") {
+            expect(merged.pinnedInstanceId).toBeUndefined();
+          } else {
+            expect(merged.pinnedInstanceId).toBe("outpost-1");
+          }
 
           const markdown = [
             "---",
@@ -254,7 +262,19 @@ describe("PWR-301 placement & fail-closed Contained Outpost properties", () => {
           if (localReqExt) {
             expect(parsed.policy.placement?.requireOutpostForExternalPrs).toBe(true);
           }
-          expect(parsed.policy.placement?.pinnedInstanceId).toBe("outpost-1");
+          // Repo must never inject its own pinned_instance_id, and when repo ratchets
+          // executionTarget strictly upward (e.g. peer -> outpost_contained), a weaker
+          // local pin must be dropped so it does not permanently block Outpost placement.
+          const ratchetedUp =
+            FACTORY_EXECUTION_TARGET_ISOLATION_RANK[repoTarget]
+            > FACTORY_EXECUTION_TARGET_ISOLATION_RANK[localTarget];
+          if (ratchetedUp) {
+            expect(parsed.policy.placement?.pinnedInstanceId).toBeUndefined();
+          } else {
+            expect(parsed.policy.placement?.pinnedInstanceId).toBe("outpost-1");
+          }
+          expect(parsed.policy.repoPlacement?.executionTarget).toBe(repoTarget);
+          expect(parsed.policy.repoPlacement?.requireOutpostForExternalPrs).toBe(repoReqExt);
 
           // Repo must never raise profile-local stage WIP ceilings.
           expect(parsed.policy.autopilot.maxConcurrentByState!.implement).toBeLessThanOrEqual(localImplCap);
@@ -264,6 +284,56 @@ describe("PWR-301 placement & fail-closed Contained Outpost properties", () => {
       ),
       { numRuns: PROP_RUNS },
     );
+  });
+
+  it("drops non-outpost pinnedInstanceId when repo or project requires outpost_contained and clamps stageWipCaps to tighter repo max_concurrent_runs", () => {
+    // Finding #12: non-outpost pin on local policy or item override must not block healthy Contained Outpost.
+    const merged = mergePlacementPoliciesWithRatchet(
+      { executionTarget: "peer", pinnedInstanceId: "mac-peer-1", pinnedHostLabel: "Mac Peer" },
+      { executionTarget: "outpost_contained" },
+    );
+    expect(merged.executionTarget).toBe("outpost_contained");
+    expect(merged.pinnedInstanceId).toBeUndefined();
+
+    const resolved = resolveEffectivePlacementRequirement({
+      issue: makeIssue({
+        id: "i-override-pin",
+        key: "PWR-12",
+        placementOverride: { executionTarget: "peer", pinnedInstanceId: "mac-peer-1" },
+      }),
+      localPolicy: { executionTarget: "outpost_contained" },
+    });
+    expect(resolved.requiredContainedOutpost).toBe(true);
+    expect(resolved.pinnedInstanceId).toBeUndefined();
+
+    // Finding #13: tighter repo autopilot.max_concurrent_runs clamps stageWipCaps (with and without repo max_concurrent_by_state).
+    const withStageWip = parseFactoryPolicy(
+      [
+        "---",
+        "autopilot:",
+        "  max_concurrent_runs: 2",
+        "  max_concurrent_by_state:",
+        "    implement: 5",
+        "    review: 4",
+        "    max_total_concurrent: 6",
+        "---",
+      ].join("\n"),
+      { ref: "refs/remotes/origin/main", commitOid: "deadbeef", found: true },
+      { maxConcurrentRuns: 8, stageWipCaps: { implement: 6, review: 4, maxTotalConcurrent: 8 } },
+    );
+    expect(withStageWip.policy.autopilot.maxConcurrentRuns).toBe(2);
+    expect(withStageWip.policy.autopilot.maxConcurrentByState!.implement).toBeLessThanOrEqual(2);
+    expect(withStageWip.policy.autopilot.maxConcurrentByState!.review).toBeLessThanOrEqual(2);
+    expect(withStageWip.policy.autopilot.maxConcurrentByState!.maxTotalConcurrent).toBe(2);
+
+    const withoutRepoStageWip = parseFactoryPolicy(
+      ["---", "autopilot:", "  max_concurrent_runs: 2", "---"].join("\n"),
+      { ref: "refs/remotes/origin/main", commitOid: "deadbeef", found: true },
+      { maxConcurrentRuns: 8, stageWipCaps: { implement: 6, fix: 4, review: 3, preflight: 2, maxTotalConcurrent: 8 } },
+    );
+    expect(withoutRepoStageWip.policy.autopilot.maxConcurrentRuns).toBe(2);
+    expect(withoutRepoStageWip.policy.autopilot.maxConcurrentByState!.implement).toBeLessThanOrEqual(2);
+    expect(withoutRepoStageWip.policy.autopilot.maxConcurrentByState!.maxTotalConcurrent).toBe(2);
   });
 
   it("deduplicates co-hosted profiles by machineId, prefers always-on peers over interactive Macs, and preserves existing-thread affinity", () => {
@@ -467,6 +537,10 @@ describe("PWR-301 per-state WIP caps & reserved review slots properties", () => 
           if (reservedReviewSlots > 0 && reviewerCount > 0) {
             expect(dispatchedReviewers).toBeGreaterThanOrEqual(Math.min(reviewerCount, reservedReviewSlots));
           }
+          // Finding #10: wipOccupancy.active strictly counts actually running liveTasks (0 here),
+          // while wipOccupancy.planned reflects planned dispatches within the tick.
+          expect(tick.wipOccupancy?.active.total).toBe(0);
+          expect(tick.wipOccupancy?.planned?.total).toBe(dispatchedBuilders + dispatchedReviewers);
         },
       ),
       { numRuns: PROP_RUNS },

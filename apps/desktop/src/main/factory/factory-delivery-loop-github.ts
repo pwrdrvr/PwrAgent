@@ -779,8 +779,12 @@ function preservedPlacementAndLeaseFields(
     ...(prev.authorAssociation ? { authorAssociation: prev.authorAssociation } : {}),
     ...(prev.isExternalContributor !== undefined ? { isExternalContributor: prev.isExternalContributor } : {}),
     ...(prev.placementOverride ? { placementOverride: prev.placementOverride } : {}),
+    // Always preserve prev.executionLease across hydration even when the task is no longer running
+    // so factory-delivery-loop-runtime can clear heartbeats and release CPU checkouts before dropping it.
+    // Keep canonical key order (`executionLease` before `leaseGeneration`) matching applyPlannedActionToIssue
+    // so idle JSON diffing makes zero spurious SQLite commits.
+    ...(prev.executionLease ? { executionLease: prev.executionLease } : {}),
     ...(prev.leaseGeneration !== undefined ? { leaseGeneration: prev.leaseGeneration } : {}),
-    ...(taskRunning && prev.executionLease ? { executionLease: prev.executionLease } : {}),
     ...(!taskRunning && prev.placementBlockedReason ? { placementBlockedReason: prev.placementBlockedReason } : {}),
     ...(!taskRunning && prev.placementBlockedDetail ? { placementBlockedDetail: prev.placementBlockedDetail } : {}),
   };
@@ -1233,9 +1237,7 @@ export function mergeHydratedDeliveryLoopIssues(input: {
       preflightStatus: reconciled.preflightStatus,
       ...(matchedPr ? { pr: matchedPr } : {}),
       ...(reconciled.liveTask ? { liveTask: reconciled.liveTask } : {}),
-      ...(reconciled.liveTask?.status === "running" && prev.executionLease
-        ? { executionLease: prev.executionLease }
-        : {}),
+      ...(prev.executionLease ? { executionLease: prev.executionLease } : {}),
       ...(nextLastCompletedTask ? { lastCompletedTask: nextLastCompletedTask } : {}),
       ...(reconciled.agentReviewedHeadOid ? { agentReviewedHeadOid: reconciled.agentReviewedHeadOid } : {}),
       ...(reconciled.agentReviewVerdict ? { agentReviewVerdict: reconciled.agentReviewVerdict } : {}),

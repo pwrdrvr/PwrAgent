@@ -144,6 +144,8 @@ export interface FactoryDeliveryLoopSyncResult {
   githubFullSync?: boolean;
   /** Ordered ready-front node IDs hydrated from the work-item DAG. */
   readyFrontIds?: string[];
+  /** Task IDs freshly confirmed actively running on their executing host during this sync. */
+  observedActiveTaskIds?: readonly string[];
   /**
    * Deferred DAG persistence callback invoked by the runtime ONLY after
    * post-sync abort, config re-validation, owner lease, and warning checks pass.
@@ -2013,12 +2015,49 @@ export function createFactoryDeliveryLoopRuntime(
       ? normalizeEnabledTrackers(policy.intake.trackers)
       : undefined;
     const configSources = resolveDeliveryLoopConfigSources(stored, policy);
-    const mergedPlacement = stored?.placement !== undefined || policy?.placement !== undefined
-      ? mergePlacementPoliciesWithRatchet(stored?.placement, policy?.placement)
+    // Ratchet profile/stored placement strictly against raw repo-only `.pwragent/FACTORY.md`
+    // placement (`policy.repoPlacement`), never against merged `policy.placement` (which
+    // includes `config.toml` values and would otherwise strip config.toml pins or prevent
+    // relaxing a previously stricter profile setting).
+    const profilePlacement = stored?.placement ?? policy?.placement;
+    const mergedPlacement = profilePlacement !== undefined || policy?.repoPlacement !== undefined
+      ? mergePlacementPoliciesWithRatchet(profilePlacement, policy?.repoPlacement)
       : undefined;
+    const profileStageWip = policy?.autopilot.maxConcurrentByState;
+    const totalWipCeiling = profileStageWip?.maxTotalConcurrent ?? policy?.autopilot.maxConcurrentRuns;
     const mergedStageWip = stored?.caps.stageWip !== undefined
-      ? stored.caps.stageWip
-      : policy?.autopilot.maxConcurrentByState;
+      ? (() => {
+        const caps = stored.caps.stageWip;
+        if (!profileStageWip && totalWipCeiling === undefined) return caps;
+        const clampField = (field: "implement" | "fix" | "review" | "preflight"): number => {
+          const bounds = [caps[field]];
+          if (profileStageWip?.[field] !== undefined) bounds.push(profileStageWip[field]);
+          if (totalWipCeiling !== undefined) bounds.push(totalWipCeiling);
+          return Math.max(1, Math.min(...bounds));
+        };
+        const implement = clampField("implement");
+        const fix = clampField("fix");
+        const review = clampField("review");
+        const preflight = clampField("preflight");
+        const maxTotalConcurrent = caps.maxTotalConcurrent !== undefined && totalWipCeiling !== undefined
+          ? Math.max(1, Math.min(caps.maxTotalConcurrent, totalWipCeiling))
+          : (caps.maxTotalConcurrent ?? totalWipCeiling);
+        const reservedCap = Math.min(
+          caps.reservedReviewSlots,
+          review,
+          maxTotalConcurrent ?? review,
+          profileStageWip?.reservedReviewSlots ?? review,
+        );
+        return {
+          implement,
+          fix,
+          review,
+          preflight,
+          reservedReviewSlots: Math.max(0, reservedCap),
+          ...(maxTotalConcurrent !== undefined ? { maxTotalConcurrent } : {}),
+        };
+      })()
+      : profileStageWip;
     // Security boundary: repo-committed .pwragent/FACTORY.md may supply shared
     // intake defaults (linearTeam, label, trackers, redMain, triage threshold)
     // and tighten placement isolation, but can NEVER grant enrollment, live
@@ -2152,6 +2191,7 @@ export function createFactoryDeliveryLoopRuntime(
     let githubFullSync = false;
     let syncedReadyFrontIds: string[] | undefined;
     let commitDagSync: FactoryDeliveryLoopSyncResult["commitDagSync"];
+    let observedActiveTaskIdSet: Set<string> | undefined;
     if (input.issues) {
       currentIssues = [...input.issues];
     } else if (options.syncProjectIssues) {
@@ -2172,6 +2212,7 @@ export function createFactoryDeliveryLoopRuntime(
       githubFullSync = synced.githubFullSync === true;
       syncedReadyFrontIds = synced.readyFrontIds;
       commitDagSync = synced.commitDagSync;
+      observedActiveTaskIdSet = new Set(synced.observedActiveTaskIds ?? []);
     } else {
       const projected = projectIssuesWithDag(input.projectKey, persistedIssues ?? []);
       currentIssues = projected.issues;
@@ -2204,17 +2245,25 @@ export function createFactoryDeliveryLoopRuntime(
     );
 
     const evaluatedAt = now();
-    // Extend execution leases strictly in-memory for healthy active turns observed
-    // during sync/hydration: zero SQLite commits and zero background timers.
-    for (const issue of currentIssues) {
-      if (issue.executionLease && issue.liveTask?.status === "running") {
-        heartbeatTracker.recordHeartbeat({
-          projectKey: input.projectKey,
-          issueId: issue.id,
-          generation: issue.executionLease.generation,
-          now: evaluatedAt,
-          ttlMs: leaseTtlMs,
-        });
+    // Extend execution leases strictly in-memory ONLY for turns freshly observed
+    // actively running on their executing host during sync (zero SQLite commits).
+    // Unverified or stale persisted `liveTask.status === "running"` rows are NOT
+    // extended so expired leases past grace can be reclaimed automatically.
+    if (observedActiveTaskIdSet && observedActiveTaskIdSet.size > 0) {
+      for (const issue of currentIssues) {
+        if (
+          issue.executionLease
+          && issue.liveTask?.status === "running"
+          && observedActiveTaskIdSet.has(issue.liveTask.taskId)
+        ) {
+          heartbeatTracker.recordHeartbeat({
+            projectKey: input.projectKey,
+            issueId: issue.id,
+            generation: issue.executionLease.generation,
+            now: evaluatedAt,
+            ttlMs: leaseTtlMs,
+          });
+        }
       }
     }
 
@@ -2223,7 +2272,7 @@ export function createFactoryDeliveryLoopRuntime(
       issues: currentIssues,
       now: evaluatedAt,
       dryRunOverride: effectiveDryRunOverride,
-      ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
+      ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
     });
     let tick: FactoryDeliveryLoopTickResult = syncWarnings.length > 0
       ? {
@@ -2426,7 +2475,7 @@ export function createFactoryDeliveryLoopRuntime(
         issues: currentIssues,
         now: evaluatedAt,
         dryRunOverride: effectiveDryRunOverride,
-        ...(policy?.placement ? { repoPlacementPolicy: policy.placement } : {}),
+        ...(policy?.repoPlacement ? { repoPlacementPolicy: policy.repoPlacement } : {}),
       });
       tick = {
         ...refreshed,
@@ -2932,6 +2981,30 @@ export function createFactoryDeliveryLoopRuntime(
         return [...mergedById.values()];
       })()
       : currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
+
+    // Recompute wipOccupancy.active strictly from actual post-execution running tasks
+    // so placement-blocked or failed dispatches never inflate displayed active slots.
+    if (tick.wipOccupancy) {
+      const actualActive = { implement: 0, fix: 0, review: 0, preflight: 0 };
+      for (const item of updatedIssues) {
+        if (item.liveTask?.status !== "running") continue;
+        if (item.liveTask.role === "reviewer") actualActive.review += 1;
+        else if (item.liveTask.role === "researcher" || item.liveTask.category === "preflight") actualActive.preflight += 1;
+        else if (item.liveTask.role === "fixer") actualActive.fix += 1;
+        else actualActive.implement += 1;
+      }
+      tick = {
+        ...tick,
+        wipOccupancy: {
+          ...tick.wipOccupancy,
+          active: {
+            ...actualActive,
+            total: actualActive.implement + actualActive.fix + actualActive.review + actualActive.preflight,
+          },
+        },
+      };
+    }
+
     lastTickByProject.set(input.projectKey, tick);
     lastSyncedIssuesByProject.delete(input.projectKey);
 
@@ -3367,15 +3440,16 @@ export function createFactoryDeliveryLoopRuntime(
       }
       case "set_placement_policy": {
         nextConfig = { ...current, updatedAt };
+        const repoOnlyPlacement = currentPolicy?.repoPlacement;
         if (cmd.placement === null) {
           clearedPolicyKeys.add("placement");
           delete nextConfig.placement;
-          if (currentPolicy?.placement !== undefined) {
-            nextConfig.placement = mergePlacementPoliciesWithRatchet(undefined, currentPolicy.placement);
+          if (repoOnlyPlacement !== undefined) {
+            nextConfig.placement = mergePlacementPoliciesWithRatchet(undefined, repoOnlyPlacement);
           }
         } else {
           explicitPolicyKeys.add("placement");
-          nextConfig.placement = mergePlacementPoliciesWithRatchet(cmd.placement, currentPolicy?.placement);
+          nextConfig.placement = mergePlacementPoliciesWithRatchet(cmd.placement, repoOnlyPlacement);
         }
         break;
       }

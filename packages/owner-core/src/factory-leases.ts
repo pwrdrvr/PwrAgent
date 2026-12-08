@@ -633,6 +633,9 @@ export async function reconcileLeasesOnRefineryHandoff(
       // Leave liveTask for normal completion observation; clear lease only if no liveTask.
       if (!issue.liveTask || issue.liveTask.status !== "running") {
         input.heartbeatTracker?.clear(input.projectKey, issue.id, lease.generation);
+        if (input.releaseCpuCheckout) {
+          await input.releaseCpuCheckout(lease).catch(() => undefined);
+        }
         const cleared = clearLeaseWithoutStealingWorktree(issue, lease, input.now);
         nextIssues[i] = cleared;
         mutatedIssues.push(cleared);

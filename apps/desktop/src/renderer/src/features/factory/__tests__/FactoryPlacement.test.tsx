@@ -186,7 +186,17 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
       <FactoryLocalAutopilotPanel
         projects={[PROJECT]}
         selectedProject={PROJECT}
-        snapshot={makeAutopilotSnapshot({ repoPolicyFound: true, policySource: "repo" })}
+        snapshot={makeAutopilotSnapshot({
+          repoPolicyFound: true,
+          policySource: "repo",
+          policy: {
+            ...makeAutopilotSnapshot().policy,
+            repoPlacement: {
+              executionTarget: "outpost_contained",
+              requireOutpostForExternalPrs: true,
+            },
+          },
+        })}
         deliveryLoopSnapshot={loopWithoutOutposts}
         onSelectProject={vi.fn()}
         onUpdateLocalPolicy={onUpdateLocalPolicy}
@@ -200,6 +210,8 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     expect(screen.getByTestId("factory-outpost-fail-closed-alert")).toHaveTextContent(/1 item is waiting, 1 of them external PRs/i);
     expect(screen.getByTestId("factory-placement-repo-lock")).toHaveTextContent(/can tighten isolation but never loosen it/i);
     expect(screen.getByTestId("factory-require-outpost-external-toggle")).toBeDisabled();
+    // StageCapsTable does not double-count reservedReviewSlots into total (2+2+2+1 = 7, not 8).
+    expect(screen.getByTestId("factory-stage-caps-section")).toHaveTextContent("7 of 16 slots");
 
     // Stepping Builders cap updates both profile policy and delivery loop command.
     fireEvent.click(screen.getByRole("button", { name: "Raise Builders cap" }));
@@ -330,8 +342,11 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
     const loopCard = screen.getByTestId("factory-delivery-loop");
     expect(within(loopCard).getByText("1 of 6 slots in use")).toBeVisible();
     expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/Builders/);
-    expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/\+1 reserved/);
+    expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/\(1 reserved\)/);
     expect(within(loopCard).getByTestId("factory-loop-capacity-strip")).toHaveTextContent(/2 hosts · 1 Contained/);
+    // Reviewers meter renders exactly `cap` (2) slot boxes, never `cap + reserved` (3).
+    const reviewerMeter = within(loopCard).getByLabelText(/Reviewers: 0 of 2 busy \(1 reserved, 1 free\)/);
+    expect(reviewerMeter.querySelectorAll(".factory-stage-slot")).toHaveLength(2);
     expect(within(loopCard).getByText("Contained")).toBeVisible();
     expect(within(loopCard).getByText(/Lease 4m/)).toBeVisible();
 
@@ -356,5 +371,61 @@ describe("PWR-301 Factory placement, isolation, leases, and stage WIP caps UI", 
       issueId: "iss-backlog",
       override: { executionTarget: "outpost_contained" },
     });
+  });
+
+  it("keeps external-PR toggle editable when FACTORY.md exists without repo placement, and serializes async policy writes before delivery-loop updates", async () => {
+    const callOrder: string[] = [];
+    let resolvePolicyWrite!: () => void;
+    const onUpdateLocalPolicy = vi.fn(() => new Promise<void>((resolve) => {
+      callOrder.push("settings:start");
+      resolvePolicyWrite = () => {
+        callOrder.push("settings:done");
+        resolve();
+      };
+    }));
+    const onDeliveryLoopCommand = vi.fn(async () => {
+      callOrder.push("deliveryLoop");
+    });
+
+    render(
+      <FactoryLocalAutopilotPanel
+        projects={[PROJECT]}
+        selectedProject={PROJECT}
+        snapshot={makeAutopilotSnapshot({
+          repoPolicyFound: true,
+          policySource: "repo",
+          // repoPolicyFound is true, but FACTORY.md did NOT declare repoPlacement.
+          policy: {
+            ...makeAutopilotSnapshot().policy,
+            placement: { executionTarget: "any", requireOutpostForExternalPrs: true },
+          },
+        })}
+        deliveryLoopSnapshot={makeLoopSnapshot()}
+        onSelectProject={vi.fn()}
+        onUpdateLocalPolicy={onUpdateLocalPolicy}
+        onDeliveryLoopCommand={onDeliveryLoopCommand}
+        onOpenBacklog={vi.fn()}
+      />,
+    );
+
+    // Must remain enabled (Profile provenance) so operator can turn it off!
+    const toggle = screen.getByTestId("factory-require-outpost-external-toggle");
+    expect(toggle).not.toBeDisabled();
+    expect(screen.queryByTestId("factory-placement-repo-lock")).toBeNull();
+
+    fireEvent.click(toggle);
+    // Delivery loop update must wait until config.toml write finishes.
+    expect(callOrder).toEqual(["settings:start"]);
+    expect(onDeliveryLoopCommand).not.toHaveBeenCalled();
+
+    resolvePolicyWrite();
+    await vi.waitFor(() => {
+      expect(onDeliveryLoopCommand).toHaveBeenCalledWith({
+        action: "set_placement_policy",
+        projectKey: PROJECT.key,
+        placement: expect.objectContaining({ requireOutpostForExternalPrs: false }),
+      });
+    });
+    expect(callOrder).toEqual(["settings:start", "settings:done", "deliveryLoop"]);
   });
 });

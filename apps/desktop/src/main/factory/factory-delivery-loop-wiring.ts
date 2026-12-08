@@ -1116,12 +1116,17 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       && fetchWarningsCount === 0,
     );
 
+    const observedActiveTaskIds = [...taskStatuses.entries()]
+      .filter(([, observed]) => observed.status === "running")
+      .map(([taskId]) => taskId);
+
     return {
       issues: dagHydrated.issues,
       warnings,
       fullLinearSync,
       githubFullSync,
       readyFrontIds: dagHydrated.readyFrontIds,
+      ...(observedActiveTaskIds.length > 0 ? { observedActiveTaskIds } : {}),
       ...(canDeferCommit
         ? {
           commitDagSync: () => {

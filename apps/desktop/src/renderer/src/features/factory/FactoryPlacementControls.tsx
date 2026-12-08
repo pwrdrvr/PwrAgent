@@ -290,7 +290,7 @@ const STAGE_ROWS: ReadonlyArray<{
   { key: "fix", name: "Fixers", desc: "CI failures and review feedback" },
   { key: "review", name: "Reviewers", desc: "Independent review passes" },
   { key: "preflight", name: "Preflight", desc: "Checks before Ready to land" },
-  { key: "reservedReviewSlots", name: "Reserved review slots", desc: "Held for Reviewers and Preflight", reserved: true },
+  { key: "reservedReviewSlots", name: "Reserved review slots", desc: "Subset of Reviewer slots held from builds", reserved: true },
 ];
 
 export function StageCapsTable(props: {
@@ -309,7 +309,9 @@ export function StageCapsTable(props: {
 }) {
   const { caps, ceilings, repoRequestedCaps, disabled, onCapChange } = props;
   const headingId = useId();
-  const total = STAGE_ROWS.reduce((sum, stage) => sum + (caps[stage.key] ?? 0), 0);
+  // reservedReviewSlots is carved out of maxTotalConcurrent (and capped by review),
+  // not additive on top of stage caps.
+  const total = caps.implement + caps.fix + caps.review + caps.preflight;
   const clamped = STAGE_ROWS.filter((stage) => (repoRequestedCaps?.[stage.key] ?? 0) > ceilings[stage.key]);
 
   return (
@@ -368,7 +370,7 @@ export function StageCapsTable(props: {
         </div>
       </div>
       <div className="factory-ap-help">
-        Caps count work across every host. Reserved slots stay free for review and preflight, so a burst of new builds never stalls PRs that are close to ready.
+        Caps count work across every host. Reserved review slots stay held out of total concurrency for Reviewers, so a burst of new builds never stalls PR reviews.
       </div>
     </div>
   );
@@ -718,17 +720,20 @@ function StageMeter(props: {
   busy: number;
   cap: number;
   reserved?: number;
-  reservedBusy?: number;
 }) {
-  const { name, busy, cap, reserved = 0, reservedBusy = 0 } = props;
+  const { name, busy, cap, reserved = 0 } = props;
   const visibleCap = Math.min(cap, 12);
-  const visibleReserved = Math.min(reserved, 6);
+  // Reserved review slots are a subset of the stage cap (not additive extra boxes).
+  const effectiveReserved = Math.min(visibleCap, Math.max(0, reserved));
+  const sharedCap = Math.max(0, visibleCap - effectiveReserved);
+  const sharedBusy = Math.min(busy, sharedCap);
+  const reservedBusy = Math.min(effectiveReserved, Math.max(0, busy - sharedCap));
   const slots = [
-    ...Array.from({ length: visibleCap }, (_, i) => (i < busy ? "busy" : undefined)),
-    ...Array.from({ length: visibleReserved }, (_, i) => (i < reservedBusy ? "reserved-busy" : "reserved")),
+    ...Array.from({ length: sharedCap }, (_, i) => (i < sharedBusy ? "busy" : undefined)),
+    ...Array.from({ length: effectiveReserved }, (_, i) => (i < reservedBusy ? "reserved-busy" : "reserved")),
   ];
-  const freeReserved = Math.max(0, reserved - reservedBusy);
-  const label = `${name}: ${busy} of ${cap} busy${reserved > 0 ? `, plus ${freeReserved} reserved ${freeReserved === 1 ? "slot" : "slots"} free` : ""}`;
+  const freeReserved = Math.max(0, effectiveReserved - reservedBusy);
+  const label = `${name}: ${busy} of ${cap} busy${effectiveReserved > 0 ? ` (${effectiveReserved} reserved, ${freeReserved} free)` : ""}`;
   return (
     <span className="factory-stage-meter" data-full={busy >= cap && cap > 0 ? "true" : "false"} aria-label={label}>
       {name}
@@ -736,7 +741,7 @@ function StageMeter(props: {
         {slots.map((state, idx) => <span key={idx} className="factory-stage-slot" data-state={state} />)}
       </span>
       <span className="factory-stage-meter__count factory-num">{busy}/{cap}</span>
-      {reserved > 0 ? <span className="factory-stage-meter__reserved">+{reserved} reserved</span> : null}
+      {effectiveReserved > 0 ? <span className="factory-stage-meter__reserved">({effectiveReserved} reserved)</span> : null}
     </span>
   );
 }
@@ -748,7 +753,6 @@ export function DeliveryLoopCapacityStrip(props: {
   containedCount: number;
 }) {
   const { occupancy, caps, hostCount, containedCount } = props;
-  const reviewReservedBusy = Math.max(0, occupancy.review - Math.max(0, caps.review - caps.reservedReviewSlots));
   return (
     <div className="factory-loop-card__stages" role="group" aria-label="Stage capacity" data-testid="factory-loop-capacity-strip">
       <span className="factory-loop-card__stages-lbl">Capacity</span>
@@ -759,7 +763,6 @@ export function DeliveryLoopCapacityStrip(props: {
         busy={occupancy.review}
         cap={caps.review}
         reserved={caps.reservedReviewSlots}
-        reservedBusy={Math.min(caps.reservedReviewSlots, reviewReservedBusy)}
       />
       <StageMeter name="Preflight" busy={occupancy.preflight} cap={caps.preflight} />
       <span className="factory-loop-card__hosts">

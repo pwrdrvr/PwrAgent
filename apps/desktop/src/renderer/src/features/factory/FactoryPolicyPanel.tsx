@@ -432,26 +432,24 @@ export function FactoryLocalAutopilotPanel(props: {
   const effectivePlacementPolicy = useMemo<FactoryPlacementPolicy>(() => {
     const fromLoop = deliveryLoopSnapshot?.config.placement;
     const fromPolicy = snapshot?.policy.placement;
+    const repoEnforced = snapshot?.policy.repoPlacement?.requireOutpostForExternalPrs === true;
+    const hasLoopPin = fromLoop !== undefined && ("executionTarget" in fromLoop || "pinnedInstanceId" in fromLoop);
+    const pinnedInstanceId = hasLoopPin ? fromLoop.pinnedInstanceId : fromPolicy?.pinnedInstanceId;
+    const pinnedHostLabel = hasLoopPin ? fromLoop.pinnedHostLabel : fromPolicy?.pinnedHostLabel;
     return {
       executionTarget: fromLoop?.executionTarget ?? fromPolicy?.executionTarget ?? "any",
-      ...(fromLoop?.pinnedInstanceId ?? fromPolicy?.pinnedInstanceId
-        ? { pinnedInstanceId: fromLoop?.pinnedInstanceId ?? fromPolicy?.pinnedInstanceId }
-        : {}),
-      ...(fromLoop?.pinnedHostLabel ?? fromPolicy?.pinnedHostLabel
-        ? { pinnedHostLabel: fromLoop?.pinnedHostLabel ?? fromPolicy?.pinnedHostLabel }
-        : {}),
-      requireOutpostForExternalPrs: Boolean(
-        fromLoop?.requireOutpostForExternalPrs || fromPolicy?.requireOutpostForExternalPrs,
+      ...(pinnedInstanceId ? { pinnedInstanceId } : {}),
+      ...(pinnedHostLabel ? { pinnedHostLabel } : {}),
+      requireOutpostForExternalPrs: repoEnforced || Boolean(
+        fromLoop?.requireOutpostForExternalPrs ?? fromPolicy?.requireOutpostForExternalPrs,
       ),
     };
-  }, [deliveryLoopSnapshot?.config.placement, snapshot?.policy.placement]);
+  }, [deliveryLoopSnapshot?.config.placement, snapshot?.policy.placement, snapshot?.policy.repoPlacement]);
 
-  const placementRequirementSource: "profile" | "repo" = (
-    Boolean(snapshot?.repoPolicyFound || snapshot?.policy.source.found)
-    && snapshot?.policy.placement?.requireOutpostForExternalPrs === true
-  )
-    ? "repo"
-    : "profile";
+  const placementRequirementSource: "profile" | "repo" =
+    snapshot?.policy.repoPlacement?.requireOutpostForExternalPrs === true
+      ? "repo"
+      : "profile";
 
   const waitingOutpostStats = useMemo(() => {
     let waitingCount = 0;
@@ -492,21 +490,19 @@ export function FactoryLocalAutopilotPanel(props: {
     fix: Math.max(8, effectiveStageCaps.fix),
     review: Math.max(8, effectiveStageCaps.review),
     preflight: Math.max(4, effectiveStageCaps.preflight),
-    reservedReviewSlots: Math.max(4, effectiveStageCaps.reservedReviewSlots),
+    reservedReviewSlots: Math.max(effectiveStageCaps.reservedReviewSlots, Math.min(4, effectiveStageCaps.review)),
     total: Math.max(
       16,
       effectiveStageCaps.maxTotalConcurrent ?? 0,
       effectiveStageCaps.implement
         + effectiveStageCaps.fix
         + effectiveStageCaps.review
-        + effectiveStageCaps.preflight
-        + effectiveStageCaps.reservedReviewSlots,
+        + effectiveStageCaps.preflight,
     ),
   }), [effectiveStageCaps]);
 
-  const applyPatch = (patch: FactoryLocalProjectPolicy) => {
-    void onUpdateLocalPolicy(selectedProject.key, patch);
-  };
+  const applyPatch = (patch: FactoryLocalProjectPolicy): Promise<void> | void =>
+    onUpdateLocalPolicy(selectedProject.key, patch);
 
   if (libraryOpen && workflowLibrary && onSaveWorkflowLibrary) {
     return (
@@ -748,23 +744,37 @@ export function FactoryLocalAutopilotPanel(props: {
           ceilings={stageCapCeilings}
           disabled={Boolean(busy)}
           onUpdatePlacement={(nextPlacement) => {
-            applyPatch({ placement: nextPlacement });
-            if (onDeliveryLoopCommand && deliveryLoopSnapshot?.projectKey === selectedProject.key) {
-              void onDeliveryLoopCommand({
-                action: "set_placement_policy",
-                projectKey: selectedProject.key,
-                placement: nextPlacement,
-              });
+            const runLoopUpdate = () => {
+              if (onDeliveryLoopCommand && deliveryLoopSnapshot?.projectKey === selectedProject.key) {
+                void onDeliveryLoopCommand({
+                  action: "set_placement_policy",
+                  projectKey: selectedProject.key,
+                  placement: nextPlacement,
+                });
+              }
+            };
+            const patchResult = applyPatch({ placement: nextPlacement });
+            if (patchResult && typeof patchResult.then === "function") {
+              void patchResult.then(runLoopUpdate, runLoopUpdate);
+            } else {
+              runLoopUpdate();
             }
           }}
           onUpdateStageCaps={(nextCaps) => {
-            applyPatch({ stageWipCaps: nextCaps });
-            if (onDeliveryLoopCommand && deliveryLoopSnapshot?.projectKey === selectedProject.key) {
-              void onDeliveryLoopCommand({
-                action: "update_caps",
-                projectKey: selectedProject.key,
-                caps: { stageWip: nextCaps },
-              });
+            const runLoopUpdate = () => {
+              if (onDeliveryLoopCommand && deliveryLoopSnapshot?.projectKey === selectedProject.key) {
+                void onDeliveryLoopCommand({
+                  action: "update_caps",
+                  projectKey: selectedProject.key,
+                  caps: { stageWip: nextCaps },
+                });
+              }
+            };
+            const patchResult = applyPatch({ stageWipCaps: nextCaps });
+            if (patchResult && typeof patchResult.then === "function") {
+              void patchResult.then(runLoopUpdate, runLoopUpdate);
+            } else {
+              runLoopUpdate();
             }
           }}
           onShowWaiting={onOpenBacklog}

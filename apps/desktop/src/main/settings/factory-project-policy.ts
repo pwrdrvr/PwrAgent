@@ -34,10 +34,12 @@ const reviewValidators = {
   twoTierEnabled: bool, tier1Provider: oneOf("auto", "local_clef", "typesafe_jev", "openai_decisions"),
 } satisfies Record<keyof NonNullable<FactoryLocalProjectPolicy["reviewPolicy"]>, Validator>;
 
+const optionalClearableText: Validator = (value) => value === undefined || value === "" || text(value);
+
 const placementValidators = {
   executionTarget: oneOf(...FACTORY_EXECUTION_TARGETS),
-  pinnedInstanceId: text,
-  pinnedHostLabel: text,
+  pinnedInstanceId: optionalClearableText,
+  pinnedHostLabel: optionalClearableText,
   requireOutpostForExternalPrs: bool,
 } satisfies Record<keyof NonNullable<FactoryLocalProjectPolicy["placement"]>, Validator>;
 const stageWipValidators = {
@@ -152,18 +154,40 @@ export function factoryProjectSettingsEdit(
   for (const [field, key] of fields) if (patch[field] !== undefined) row[key] = patch[field];
   for (const [field, key] of reviewFields) if (patch.reviewPolicy?.[field] !== undefined) row[key] = patch.reviewPolicy[field];
   for (const [field, key] of riskFields) if (patch.riskRouting?.[field] !== undefined) row[key] = patch.riskRouting[field];
+  let clearPlacementPins = false;
   if (patch.placement) {
+    const normalizedPin = typeof patch.placement.pinnedInstanceId === "string"
+      ? patch.placement.pinnedInstanceId.trim()
+      : "";
+    const normalizedLabel = typeof patch.placement.pinnedHostLabel === "string"
+      ? patch.placement.pinnedHostLabel.trim()
+      : "";
     for (const [field, key] of placementFields) {
-      if (patch.placement[field] !== undefined) row[key] = patch.placement[field];
+      const value = patch.placement[field];
+      if (field === "pinnedInstanceId") {
+        if (normalizedPin) row[key] = normalizedPin;
+      } else if (field === "pinnedHostLabel") {
+        if (normalizedLabel) row[key] = normalizedLabel;
+      } else if (value !== undefined) {
+        row[key] = value;
+      }
     }
-    // Switching executionTarget to local/any clears any stale pinned peer unless pinnedInstanceId was explicitly provided.
-    if (
+    // Clear any stale pinned host when the caller explicitly clears pinnedInstanceId
+    // (undefined or "") or specifies an executionTarget without a pinnedInstanceId
+    // (covering local, any, "Any Contained Outpost", and target switches across IPC).
+    const explicitPinCleared = Boolean(
+      local?.placement
+      && "pinnedInstanceId" in local.placement
+      && !normalizedPin,
+    );
+    const targetWithoutPin = Boolean(
       patch.placement.executionTarget
-      && (patch.placement.executionTarget === "local" || patch.placement.executionTarget === "any")
-      && patch.placement.pinnedInstanceId === undefined
-    ) {
+      && !normalizedPin,
+    );
+    if (explicitPinCleared || targetWithoutPin) {
       delete row.placement_pinned_instance_id;
       delete row.placement_pinned_host_label;
+      clearPlacementPins = true;
     }
   }
   for (const [field, key] of stageWipFields) if (patch.stageWipCaps?.[field] !== undefined) row[key] = patch.stageWipCaps[field];
@@ -175,7 +199,21 @@ export function factoryProjectSettingsEdit(
   if (tracked !== undefined) row.tracked = tracked;
   if (index === -1) rows.push(row);
   else rows[index] = row;
-  return { op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key", value: rows };
+  return {
+    op: "setTableArray",
+    path: ["factory", "projects"],
+    identityKey: "project_key",
+    value: rows,
+    ...(clearPlacementPins
+      ? {
+        replaceRowsWhere: {
+          field: "project_key",
+          equals: projectKey,
+          ownedFields: ["placement_pinned_instance_id", "placement_pinned_host_label"],
+        },
+      }
+      : {}),
+  };
 }
 
 const REFINERY_MODES = new Set<FactoryRefineryMode>(["auto", "pinned", "disabled"]);
