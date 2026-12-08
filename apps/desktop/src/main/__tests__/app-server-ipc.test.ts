@@ -3655,9 +3655,17 @@ describe("app server ipc", () => {
         lifecycleState: terminal ? "merged" : "open", explicitlyAttached: true,
         url: `https://github.com/fixture/project/pull/${index + 1}` })],
     }));
-    resolveGitHubRepoForDirectory.mockImplementation((cwd, options) => readOrigin(cwd!, {
-      ...options, resolveSshHostname: async () => "github.com",
-    }));
+    // Make the missing checkout finish before the two valid checkouts. PR
+    // ownership must follow each thread's checkout regardless of completion order.
+    const missingCheckoutRead = Promise.withResolvers<void>();
+    resolveGitHubRepoForDirectory.mockImplementation(async (cwd, options) => {
+      if (cwd !== restoredPath) await missingCheckoutRead.promise;
+      try {
+        return await readOrigin(cwd!, { ...options, resolveSshHostname: async () => "github.com" });
+      } finally {
+        if (cwd === restoredPath) missingCheckoutRead.resolve();
+      }
+    });
     overlayStoreFixture.stable = getDesktopOverlayStore();
     getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
     listThreads.mockResolvedValue(rows as never);

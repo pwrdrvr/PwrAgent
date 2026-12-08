@@ -3309,9 +3309,11 @@ class DesktopAppServerService {
       // when the owner lists thousands of attached threads at startup.
       primaryRepoKeys = [];
       const reads = new IterableMapper(threads.entries(), async ([index, thread]) => ({
+        index,
         key: await resolvePrimaryRepo(thread, index),
       }), { concurrency: 32, maxUnread: 32 });
-      for await (const { key } of reads) primaryRepoKeys.push(key);
+      // Reads can finish out of order. Keep each result with its original thread.
+      for await (const { index, key } of reads) primaryRepoKeys[index] = key;
     } else {
       primaryRepoKeys = await Promise.all(threads.map(resolvePrimaryRepo));
     }
