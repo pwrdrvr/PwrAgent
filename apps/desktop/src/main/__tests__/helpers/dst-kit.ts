@@ -105,6 +105,6 @@ export async function drainSchedulerUntil(
 export function dstRunCount(defaultRuns: number): number {
   const raw = process.env.MBT_RUNS;
   if (!raw) return defaultRuns;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : defaultRuns;
+  const count = Math.trunc(Number(raw));
+  return Number.isFinite(count) && count >= 1 ? count : defaultRuns;
 }

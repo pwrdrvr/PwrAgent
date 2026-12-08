@@ -178,6 +178,7 @@ class FederationEventStreamDstHarness {
   readonly framesToViewer = new SimulatedEnvelopeQueue<QueuedFrameEnvelope>();
 
   readonly delivered: Array<{ epoch: number; seq: number; isNav: boolean; navGen: number }> = [];
+  readonly acceptedStreamSeqs: Array<{ epoch: number; prevSeq: number; nextSeq: number }> = [];
   readonly traceSteps: TraceStep[] = [];
   readonly clock: SimulatedClock;
 
@@ -495,10 +496,24 @@ class FederationEventStreamDstHarness {
     const item = duplicate ? this.framesToViewer.peek(index) : this.framesToViewer.take(index);
     if (!item) return false;
     this.clock.advance(5);
+    const beforeStream = this.viewer.receivedEventStreams.get("owner_one");
+    const beforeEpoch = beforeStream ? this.mapEpoch(beforeStream.epoch) : 0;
+    const beforeSeq = beforeStream?.sequence ?? 0;
     this.viewer.publishRemoteBackendEvent(
       structuredClone(item.envelope),
       this.viaGateway ? "gateway_one" : "owner_one",
     );
+    const afterStream = this.viewer.receivedEventStreams.get("owner_one");
+    if (afterStream) {
+      const afterEpoch = this.mapEpoch(afterStream.epoch);
+      if (afterEpoch === beforeEpoch && afterStream.sequence !== beforeSeq) {
+        this.acceptedStreamSeqs.push({
+          epoch: afterEpoch,
+          prevSeq: beforeSeq,
+          nextSeq: afterStream.sequence,
+        });
+      }
+    }
     if (!duplicate) {
       this.recordStep("viewerReceiveFrame", { frame: item.traceFrame });
     }
@@ -536,12 +551,19 @@ class FederationEventStreamDstHarness {
   }
 
   assertInvariants(): void {
-    // I1: Strictly consecutive sequences per epoch (no gaps, no duplicates)
-    const maxSeqByEpoch = new Map<number, number>();
+    // I1a: Stream-level sequence acceptance is strictly consecutive (+1 per epoch, no gaps or duplicates).
+    for (const transition of this.acceptedStreamSeqs) {
+      expect(transition.nextSeq).toBe(transition.prevSeq + 1);
+    }
+
+    // I1b: Post-filter publisher deliveries are strictly increasing per epoch
+    // (a frame whose thread was unsubscribed between emit and receive advances
+    // stream.sequence before wantsRemoteEvent filters it out).
+    const maxDeliveredSeqByEpoch = new Map<number, number>();
     for (const ev of this.delivered) {
-      const prev = maxSeqByEpoch.get(ev.epoch) ?? 0;
-      expect(ev.seq).toBe(prev + 1);
-      maxSeqByEpoch.set(ev.epoch, ev.seq);
+      const prev = maxDeliveredSeqByEpoch.get(ev.epoch) ?? 0;
+      expect(ev.seq).toBeGreaterThan(prev);
+      maxDeliveredSeqByEpoch.set(ev.epoch, ev.seq);
     }
 
     // I2: Viewer sequence never exceeds owner sequence on the same active epoch
@@ -616,42 +638,53 @@ describe("Federation event-stream DST & Quint trace validation evaluation", () =
             harness.viewerReceiveAck(0);
             harness.assertInvariants();
 
-            for (const op of ops) {
-              scheduler.scheduleFunction(async () => {
-                switch (op.kind) {
-                  case "subscribe":
-                    harness.viewerSubscribe(op.wantTranscript, op.wantNav, op.tSel, op.nSel);
-                    break;
-                  case "gwForward":
-                    harness.gatewayForwardSub(op.pick);
-                    break;
-                  case "ownerApply":
-                    harness.ownerApplySub(op.pick);
-                    break;
-                  case "emit":
-                    harness.ownerEmitEvent(op.isNav, op.threadSel);
-                    break;
-                  case "recvAck":
-                    harness.viewerReceiveAck(op.pick, op.duplicate);
-                    break;
-                  case "recvFrame":
-                    harness.viewerReceiveFrame(op.pick, op.duplicate);
-                    break;
-                  case "dropFrame":
-                    harness.networkDropFrame(op.pick);
-                    break;
-                  case "disconnect":
-                    harness.ownerGatewayDisconnect();
-                    break;
-                  case "reconnect":
-                    harness.ownerGatewayReconnect();
-                    break;
+            let firstError: unknown;
+            const tasks = ops.map((op, index) =>
+              scheduler.schedule(Promise.resolve(), `${index}:${op.kind}`).then(() => {
+                if (firstError !== undefined) return;
+                try {
+                  switch (op.kind) {
+                    case "subscribe":
+                      harness.viewerSubscribe(op.wantTranscript, op.wantNav, op.tSel, op.nSel);
+                      break;
+                    case "gwForward":
+                      harness.gatewayForwardSub(op.pick);
+                      break;
+                    case "ownerApply":
+                      harness.ownerApplySub(op.pick);
+                      break;
+                    case "emit":
+                      harness.ownerEmitEvent(op.isNav, op.threadSel);
+                      break;
+                    case "recvAck":
+                      harness.viewerReceiveAck(op.pick, op.duplicate);
+                      break;
+                    case "recvFrame":
+                      harness.viewerReceiveFrame(op.pick, op.duplicate);
+                      break;
+                    case "dropFrame":
+                      harness.networkDropFrame(op.pick);
+                      break;
+                    case "disconnect":
+                      harness.ownerGatewayDisconnect();
+                      break;
+                    case "reconnect":
+                      harness.ownerGatewayReconnect();
+                      break;
+                  }
+                  harness.assertInvariants();
+                } catch (error) {
+                  firstError = error;
+                  throw error;
                 }
-                harness.assertInvariants();
-              })();
-            }
+              }),
+            );
+            const allTasks = Promise.all(tasks);
+            // Prevent unhandled-rejection noise while waitAll drains remaining tasks.
+            void allTasks.catch(() => undefined);
 
             await scheduler.waitAll();
+            await allTasks;
             harness.assertInvariants();
           } finally {
             harness.restore();
@@ -660,6 +693,36 @@ describe("Federation event-stream DST & Quint trace validation evaluation", () =
       ),
       { numRuns: dstRunCount(35) },
     );
+  });
+
+  it("handles in-flight threadSelection filtering without false consecutive-delivery failures", () => {
+    const harness = new FederationEventStreamDstHarness(true);
+    try {
+      harness.viewerSubscribe(true, true, "t1", "all");
+      harness.gatewayForwardSub(0);
+      harness.ownerApplySub(0);
+      harness.viewerReceiveAck(0);
+
+      // Owner emits seq 1 (transcript t1) and seq 2 (navigation) while both are in flight.
+      expect(harness.ownerEmitEvent(false, "t1")).toBe(true);
+      expect(harness.ownerEmitEvent(true, "t1")).toBe(true);
+
+      // Viewer narrows transcript selection to t2 before epoch 1 frames land.
+      harness.viewerSubscribe(true, true, "t2", "all");
+
+      // Seq 1 advances stream.sequence to 1 then is filtered out by wantsRemoteEvent;
+      // seq 2 advances stream.sequence to 2 and is delivered to the publisher.
+      harness.viewerReceiveFrame(0);
+      harness.viewerReceiveFrame(0);
+      harness.assertInvariants();
+      expect(harness.acceptedStreamSeqs).toEqual([
+        { epoch: 1, prevSeq: 0, nextSeq: 1 },
+        { epoch: 1, prevSeq: 1, nextSeq: 2 },
+      ]);
+      expect(harness.delivered.map((ev) => ev.seq)).toEqual([2]);
+    } finally {
+      harness.restore();
+    }
   });
 
   it("exports a real DesktopFederationRuntime multi-epoch gap & reconnect execution trace for Quint trace validation", () => {
