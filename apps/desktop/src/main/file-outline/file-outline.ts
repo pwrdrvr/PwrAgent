@@ -46,7 +46,8 @@ async function typescriptSpans(filename: string, source: string): Promise<Span[]
   function collect(items: readonly ts.NavigationTree[] = [], parent = "") {
     for (const item of items) {
       if (item.kind === "alias") continue;
-      const name = parent ? parent + "." + item.text : item.text;
+      const text = item.text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+      const name = parent ? parent + "." + text : text;
       for (const { start, length } of item.spans) {
         if (parent && ["property", "const", "let", "var"].includes(item.kind)) {
           // Stay syntactic: asking the service for a Program would construct a
@@ -189,7 +190,7 @@ export async function outlinePages(
   const parsedSource = language === "typescript" ? source : source.replace(/\r\n?/g, "\n");
   const spans = (language === "typescript" ? await typescriptSpans(file, source) : await grammarSpans(language, parsedSource))
     .filter(({ name }) => name.toLowerCase().includes(filter)).sort((a, b) => a.start - b.start);
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset > spans.length) throw new Error("Offset exceeds the matching span count.");
+  if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && offset >= spans.length)) throw new Error("Offset exceeds the matching span count.");
   const starts = [0];
   for (const newline of parsedSource.matchAll(/\r\n|[\r\n]/g)) starts.push(newline.index + newline[0].length);
   function lineAt(position: number): number {
@@ -211,7 +212,13 @@ export async function outlinePages(
   for (let index = offset; index < spans.length; index++) {
     const { start, end, kind, name } = spans[index];
     const row = `${lineAt(start)}-${lineAt(Math.max(start, end - 1))} ${kind} ${name}`.replace(/\s+/g, " ");
-    const label = row.length > 200 ? row.slice(0, 199) + "…" : row;
+    let label = row;
+    if (row.length > 200) {
+      let cut = 199;
+      const high = row.charCodeAt(cut - 1);
+      if (high >= 0xd800 && high <= 0xdbff) cut--;
+      label = row.slice(0, cut) + "…";
+    }
     const size = Buffer.byteLength(label);
     if (pageBytes + size + 32 > 4096) {
       pages.push({ offset: pageStart, text: output + `next --offset ${index}\n` });

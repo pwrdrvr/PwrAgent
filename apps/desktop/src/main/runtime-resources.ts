@@ -10,15 +10,32 @@ export interface NodeRuntimeMetadata {
 }
 const metadata = new Map<string, NodeRuntimeMetadata | undefined>();
 
+/** Normalize a bundled module directory when Rolldown code-splits it into `chunks/`. */
+export function resolveMainEntryDirectory(fromDirectory: string): string {
+  return path.basename(fromDirectory) === "chunks" ? path.dirname(fromDirectory) : fromDirectory;
+}
+
 /** The build writes this manifest beside every Node entry, including workers. */
 export function readNodeRuntimeMetadata(moduleUrl = import.meta.url): NodeRuntimeMetadata | undefined {
   if (metadata.has(moduleUrl)) return metadata.get(moduleUrl);
-  const directory = path.dirname(fileURLToPath(moduleUrl));
-  let parsed: { version: number; appVersion: string; appRoot: string; resources: string };
-  try { parsed = JSON.parse(readFileSync(path.join(directory, "runtime.json"), "utf8")); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") { metadata.set(moduleUrl, undefined); return undefined; }
-    throw error;
+  const moduleDirectory = path.dirname(fileURLToPath(moduleUrl));
+  const candidates = path.basename(moduleDirectory) === "chunks"
+    ? [moduleDirectory, path.dirname(moduleDirectory)]
+    : [moduleDirectory];
+  let directory = moduleDirectory;
+  let parsed: { version: number; appVersion: string; appRoot: string; resources: string } | undefined;
+  for (const candidate of candidates) {
+    try {
+      parsed = JSON.parse(readFileSync(path.join(candidate, "runtime.json"), "utf8"));
+      directory = candidate;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  if (!parsed) {
+    metadata.set(moduleUrl, undefined);
+    return undefined;
   }
   if (parsed.version !== 1 || typeof parsed.appVersion !== "string" || typeof parsed.appRoot !== "string" || typeof parsed.resources !== "string") {
     throw new Error("The Node runtime manifest is invalid. Rebuild or reinstall PwrAgent.");
@@ -47,8 +64,8 @@ export function runtimeResourcesPath(moduleUrl = import.meta.url): string | unde
   return undefined;
 }
 
-export function isDevelopmentRuntime(): boolean {
-  return process.defaultApp === true || readNodeRuntimeMetadata()?.isPackaged === false;
+export function isDevelopmentRuntime(moduleUrl = import.meta.url): boolean {
+  return process.defaultApp === true || readNodeRuntimeMetadata(moduleUrl)?.isPackaged === false;
 }
 
 /**
