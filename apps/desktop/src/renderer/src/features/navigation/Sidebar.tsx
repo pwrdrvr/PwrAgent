@@ -202,6 +202,7 @@ import { MergePullRequestDialog } from "../pr-status/MergePullRequestDialog";
 import { type PullRequestMergeSubject, usePullRequestMergeService, useThreadPullRequestMerge } from "../pr-status/pull-request-merge-context";
 import { PullRequestWatchMenuItems } from "../pr-watches/PullRequestWatchMenuItems";
 import { SidebarSearchPopup } from "./SidebarSearchPopup";
+import type { JumpPaletteSettingsSource } from "./useJumpPaletteSettings";
 import {
   formatRateLimitLine,
   selectVisibleRateLimits,
@@ -669,6 +670,8 @@ type SidebarProps = {
   onOpenThreadSearch?: () => void;
   /** ⌘K's "search all": run this query in the search screen. */
   onSearchAllThreads?: (query: string) => void;
+  /** ⌘K's Settings results: what they search and what choosing one opens. */
+  jumpPaletteSettings?: JumpPaletteSettingsSource;
   /** Quick-jump popup (⌘F while the sidebar is focused), owned by App. */
   threadJumpOpen?: boolean;
   onThreadJumpOpenChange?: (open: boolean) => void;
@@ -4616,6 +4619,7 @@ function SidebarContent(props: SidebarProps) {
               props.onJumpToRemoteThread?.(thread);
             } : undefined}
             onSearchAllThreads={props.onSearchAllThreads}
+            settings={props.jumpPaletteSettings}
             onClose={() => props.onThreadJumpOpenChange?.(false)}
           />
         ) : null}

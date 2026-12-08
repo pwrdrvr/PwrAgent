@@ -3,11 +3,15 @@ import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contra
 import { SidebarSearchPopup } from "../src/renderer/src/features/navigation/SidebarSearchPopup";
 import { ThreadSearchPicker, type ThreadSearchCandidate } from "../src/renderer/src/features/thread-search/ThreadSearchPicker";
 import type { ThreadJumpSearchApi } from "../src/renderer/src/features/navigation/useThreadJumpSearch";
+import type { JumpPaletteSettingsSource } from "../src/renderer/src/features/navigation/useJumpPaletteSettings";
+import { createSettingsSnapshot } from "../src/renderer/src/test/settings-snapshot";
 import "../src/renderer/src/styles/app.css";
 
 // The jump palette (⌘K) and the inline thread search (the to-do card's and
 // Continue After's picker), each with rows that carry focusable PR chips.
-// `?surface=palette|picker` picks one; `?theme=light` switches the theme.
+// `?surface=palette|picker` picks one; `?theme=light` switches the theme;
+// `?settings=1` gives the palette Settings results and a thread a query can
+// find beside them.
 
 const params = new URLSearchParams(window.location.search);
 if (params.get("theme") === "light") document.documentElement.setAttribute("data-theme", "light");
@@ -47,6 +51,7 @@ function thread(id: string, title: string, minutesAgo: number, prs: PrSummary[])
   };
 }
 
+const withSettings = params.get("settings") === "1";
 const threads = [
   thread("relay", "Relay sensor readings", 4, [pr(4371, "Relay sensor readings")]),
   thread("calibrate", "Calibrate the north bed probes", 25, [
@@ -54,7 +59,11 @@ const threads = [
     pr(4375, "Serve calibration sessions"),
   ]),
   thread("docs", "Document the watering schedule", 90, []),
+  ...(withSettings ? [thread("theme", "Match the dashboard to the dark theme", 140, [])] : []),
 ];
+const settings: JumpPaletteSettingsSource | undefined = withSettings
+  ? { snapshot: createSettingsSnapshot(), onOpen: () => undefined, onSearch: () => undefined }
+  : undefined;
 
 const noApi: ThreadJumpSearchApi = {};
 const toCandidates = (rows: readonly NavigationThreadSummary[]): ThreadSearchCandidate<string>[] =>
@@ -92,6 +101,7 @@ function Fixture() {
       onJumpToProject={() => undefined}
       onJumpToThread={() => undefined}
       onSearchAllThreads={() => undefined}
+      settings={settings}
       onClose={() => undefined}
     />
   );

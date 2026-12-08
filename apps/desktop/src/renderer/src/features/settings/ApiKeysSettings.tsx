@@ -25,9 +25,10 @@ import {
   SettingsSection,
   SettingsSectionStack,
 } from "./SettingsLayout";
+import { API_KEYS_FOCUS } from "./settings-nav";
 import "./api-keys-settings.css";
 
-export const API_KEYS_FOCUS = "api-keys";
+export { API_KEYS_FOCUS };
 
 export type LegacySlotEntry = {
   feature: ApiKeyFeatureId;

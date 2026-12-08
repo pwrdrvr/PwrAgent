@@ -85,3 +85,35 @@ test("palette: Tab enters the active row's PR chips from the field and returns t
   await page.keyboard.press("Shift+Tab");
   await expect(page.getByRole("button", { name: /^Open example\/greenhouse#4375 / })).toBeFocused();
 });
+
+test("palette: Settings results are grid rows that pass axe in dark and light", async ({ page }) => {
+  await page.setViewportSize({ width: 1200, height: 840 });
+  for (const theme of ["dark", "light"] as const) {
+    await test.step(theme, async () => {
+      await page.goto(`/jump-palette.html?surface=palette&settings=1&theme=${theme}`);
+      const input = page.getByRole("combobox", { name: "Jump to thread or project", exact: true });
+      await input.fill("theme");
+      const results = page.getByRole("grid", { name: "Threads, projects, and settings", exact: true });
+      await expect(results.getByRole("row").filter({ hasText: "General" }).first()).toBeVisible();
+      // The thread leads; Settings follow under their divider, after it.
+      await expect(results.getByRole("row", { selected: true })).toContainText("Match the dashboard to the dark theme");
+      await expect(results.locator(".jump-palette__section-divider", { hasText: "Settings" })).toHaveAttribute("aria-hidden", "true");
+
+      // A Settings row's title cell is the active descendant, described by
+      // where the setting lives.
+      const settingRow = results.getByRole("row").filter({ hasText: "General" }).first();
+      const rows = results.getByRole("row");
+      const rowCount = await rows.count();
+      for (let step = 0; step < rowCount; step += 1) {
+        if (await settingRow.getAttribute("aria-selected") === "true") break;
+        await input.press("ArrowDown");
+      }
+      await expect(settingRow).toHaveAttribute("aria-selected", "true");
+      const activeCell = page.locator(`[id="${await input.getAttribute("aria-activedescendant")}"]`);
+      await expect(activeCell).toHaveAttribute("role", "gridcell");
+      await expect(activeCell).toHaveAccessibleDescription(/^General .*Settings$/);
+
+      expect(await axeViolations(page), `WCAG 2.2 AA violations (settings, ${theme})`).toEqual([]);
+    });
+  }
+});

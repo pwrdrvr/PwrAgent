@@ -16,6 +16,29 @@ which takes its timers as an argument; `settings-reveal.dst.property.test.ts`
 drives it on a virtual clock against an oracle of these promises, under any
 order of results, loads and time.
 
+## In the jump palette
+
+⌘K lists Settings matches for a typed query, as their own group after the
+threads and projects and before other instances' threads, which arrive last
+and append below. The palette searches the same corpus with the same scoring
+(`buildSettingsSearchCorpus` in `settings-search-corpus.ts`), so a result that
+waits on a state shows the same reason. It shows the first five and a "Show
+all N Settings matches" row, which opens Settings searching for the query.
+Nothing is listed for an empty query or one narrowed with `@project`, and the
+group waits for the thread search to answer, as trailing projects do, so it
+never becomes the row Enter opens before a thread could.
+
+Choosing a result opens Settings at its route with a `SettingsOpenRequest`
+(`useSettingsRouteRequests`), and `SettingsScreen` issues the reveal once the
+route opens, behind the same unsaved-changes prompt as any route change. Each
+request has a new id, so choosing the same result twice reveals it twice.
+
+The sections, categories and nav pages both surfaces need live in
+`settings-nav.ts`, which imports no pane. The corpus module holds the
+generated index (about 100 kB), so the palette imports it lazily on first open
+and the index stays out of the window's first chunk; Settings shares the same
+chunk.
+
 ## Where the index comes from
 
 Nobody keeps a list of settings. `scripts/settings-search-index.mjs` reads the
@@ -82,7 +105,7 @@ runtime.
 - `searchKeywords={["dark mode", "light mode"]}`: words that find the setting
   besides its label, its card and page, and its `sub` and `help` text.
 - `searchRequires="linear-connection"`: something that has to exist before
-  the setting shows. `settingsSearchRequirements` in `SettingsScreen.tsx`
+  the setting shows. `settingsSearchRequirements` in `settings-search-corpus.ts`
   decides whether it holds and where to fix it. While it does not, the result
   says so ("Connect Linear first") and opens that place instead. A
   `searchRequires` on a card applies to every setting in it. Add a new

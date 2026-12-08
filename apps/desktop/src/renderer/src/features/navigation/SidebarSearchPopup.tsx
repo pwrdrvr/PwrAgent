@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useId,
   useLayoutEffect,
@@ -15,7 +16,7 @@ import { isSubthreadLaunchpadKey, type NavigationThreadSummary } from "@pwragent
 import { isWindowsFilesystemPath } from "@pwragent/shared/path-display";
 import { parseThreadJumpQuery } from "@pwragent/shared/thread-jump-match";
 import { textMatchesJumpQuery } from "@pwragent/shared/jump-search-text";
-import { FolderIcon, SearchIcon } from "../../icons";
+import { FolderIcon, SearchIcon, SettingsIcon } from "../../icons";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
@@ -23,6 +24,8 @@ import { insertProjectMention, projectMentionAtCursor } from "../thread-search/P
 import { InstanceChip } from "../federation/InstanceGlyph";
 import { JumpPaletteRowTime, JumpPaletteThreadRow } from "./JumpPaletteThreadRow";
 import { JUMP_MAX_RESULTS, useThreadJumpSearch } from "./useThreadJumpSearch";
+import { useJumpPaletteSettings, type JumpPaletteSettingsSource } from "./useJumpPaletteSettings";
+import type { SettingsSearchItem } from "../settings/settings-search";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
@@ -38,10 +41,18 @@ function foreignProjectPlatform(path: string | undefined, platform: string | und
 }
 
 type JumpResult = { kind: "project"; directory: NavigationDirectoryView }
-  | { kind: "thread"; thread: NavigationThreadSummary };
+  | { kind: "thread"; thread: NavigationThreadSummary }
+  | { kind: "setting"; item: SettingsSearchItem }
+  /** Every Settings match, in Settings search: the row after the first few. */
+  | { kind: "settings-all"; total: number };
 
 function jumpResultKey(row: JumpResult): string {
-  return row.kind === "project" ? `project:${row.directory.key}` : threadSummaryIdentityKey(row.thread);
+  switch (row.kind) {
+    case "project": return `project:${row.directory.key}`;
+    case "thread": return threadSummaryIdentityKey(row.thread);
+    case "setting": return `setting:${row.item.id}`;
+    case "settings-all": return "settings-all";
+  }
 }
 
 type SidebarSearchPopupProps = {
@@ -70,6 +81,11 @@ type SidebarSearchPopupProps = {
    */
   label?: string;
   placeholder?: string;
+  /**
+   * Given, a typed query also lists matching Settings entries, as Settings
+   * search finds them, after the threads and projects.
+   */
+  settings?: JumpPaletteSettingsSource;
 };
 
 /**
@@ -209,15 +225,38 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   );
   const projectCount = leadProjects.length + trailingProjects.length;
 
+  // Settings answer a typed query that is not narrowing to a project. They
+  // follow the threads and projects, so like the trailing projects they wait
+  // for the thread search rather than become the row Enter opens before it
+  // answers. Peer threads, which arrive last, append below them.
+  const settingsQuery = props.settings && !mention && parsedQuery.projects.length === 0 ? trimmed : "";
+  const settingsSearch = useJumpPaletteSettings({
+    source: props.settings,
+    query: settingsQuery,
+    desktopApi: getDesktopApi(),
+  });
+  const settingRows = useMemo((): JumpResult[] => {
+    if (holdTrailingProjects || settingsSearch.results.length === 0) return [];
+    return [
+      ...settingsSearch.results.map((item): JumpResult => ({ kind: "setting", item })),
+      ...(settingsSearch.total > settingsSearch.results.length
+        ? [{ kind: "settings-all", total: settingsSearch.total } as const]
+        : []),
+    ];
+  }, [holdTrailingProjects, settingsSearch]);
+
   const combinedRows = useMemo(
     (): JumpResult[] => [
       ...leadProjects.map((directory): JumpResult => ({ kind: "project", directory })),
       ...results.map((thread): JumpResult => ({ kind: "thread", thread })),
       ...trailingProjects.map((directory): JumpResult => ({ kind: "project", directory })),
+      ...settingRows,
       ...remoteRows.map((thread): JumpResult => ({ kind: "thread", thread })),
     ],
-    [leadProjects, results, trailingProjects, remoteRows],
+    [leadProjects, results, trailingProjects, settingRows, remoteRows],
   );
+  // The "every match" row is a way into Settings search, not a result.
+  const resultCount = combinedRows.length - (settingRows.at(-1)?.kind === "settings-all" ? 1 : 0);
 
   const combinedRowKeys = useMemo(
     () => combinedRows.map(jumpResultKey),
@@ -305,6 +344,16 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
     }
     row.scrollIntoView({ block: "nearest" });
   }, [activeIndex, combinedRows.length]);
+
+  const openSetting = (item: SettingsSearchItem): void => {
+    props.settings?.onOpen(item.target);
+    props.onClose();
+  };
+
+  const openSettingsSearch = (): void => {
+    props.settings?.onSearch(trimmed);
+    props.onClose();
+  };
 
   const jump = (thread: NavigationThreadSummary): void => {
     const remote = Boolean(thread.federation);
@@ -410,6 +459,10 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
         return;
       } else if (active.kind === "project") {
         chooseProject(active.directory);
+      } else if (active.kind === "setting") {
+        openSetting(active.item);
+      } else if (active.kind === "settings-all") {
+        openSettingsSearch();
       } else {
         jump(active.thread);
       }
@@ -441,10 +494,80 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   // The grid is only in the DOM once it has rows, so `aria-controls` has to
   // come and go with it — a dangling idref is an invalid attribute value, not
   // a harmless one.
-  const listVisible = projectCount > 0 || results.length > 0 || showRemoteSection;
+  const listVisible = projectCount > 0 || results.length > 0 || settingRows.length > 0 || showRemoteSection;
   // Trailing projects sit under their own divider once anything precedes them,
-  // as peer threads do under "Other instances".
+  // as peer threads do under "Other instances", and so do Settings.
   const showProjectSection = trailingProjects.length > 0 && leadProjects.length + results.length > 0;
+  const showSettingsSection = settingRows.length > 0 && projectCount + results.length > 0;
+  const settingsStart = projectCount + results.length;
+  const remoteStart = settingsStart + settingRows.length;
+  const renderSettingRow = (row: JumpResult, offset: number): ReactElement | null => {
+    const index = settingsStart + offset;
+    const id = rowId(index);
+    if (row.kind === "settings-all") {
+      return (
+        // A row like the rest, so the arrows reach it; it opens Settings
+        // searching for the query, where every match is listed.
+        <li
+          key="settings-all"
+          role="row"
+          aria-selected={index === activeIndex}
+          className={`jump-palette__row${index === activeIndex ? " is-active" : ""}`}
+          onMouseMove={(event) => pointAtRow(event, index)}
+          onClick={openSettingsSearch}
+        >
+          <SearchIcon size={14} aria-hidden />
+          <span id={id} role="gridcell" className="jump-palette__row-title jump-palette__row-title--quiet">
+            Show all {row.total} Settings matches
+          </span>
+        </li>
+      );
+    }
+    if (row.kind !== "setting") return null;
+    const { item } = row;
+    return (
+      // A grid row like the project rows: the title cell is the field's
+      // aria-activedescendant, described by the cell with where it lives.
+      <li
+        key={`setting:${item.id}`}
+        role="row"
+        aria-selected={index === activeIndex}
+        className={`jump-palette__row${index === activeIndex ? " is-active" : ""}`}
+        onMouseMove={(event) => pointAtRow(event, index)}
+        onClick={() => openSetting(item)}
+      >
+        <SettingsIcon size={14} aria-hidden />
+        <span id={id} role="gridcell" aria-describedby={`${id}-meta`} className="jump-palette__row-title">
+          {item.label}
+        </span>
+        <span id={`${id}-meta`} role="gridcell" className="jump-palette__row-meta">
+          {/* Spaces between the parts, so the description reads as words. */}
+          {item.unavailableReason ? (
+            <>
+              <span className="jump-palette__row-reason">{item.unavailableReason}</span>
+              {" "}
+            </>
+          ) : null}
+          <span className="jump-palette__row-path">
+            {item.path.map((segment, segmentIndex) => (
+              <Fragment key={segmentIndex}>
+                {segmentIndex > 0 ? (
+                  <>
+                    {" "}
+                    <span aria-hidden="true">›</span>
+                    {" "}
+                  </>
+                ) : null}
+                {segment}
+              </Fragment>
+            ))}
+          </span>
+          {" "}
+          <span className="jump-palette__row-repo">Settings</span>
+        </span>
+      </li>
+    );
+  };
   const renderProjectRow = (directory: NavigationDirectoryView, index: number): ReactElement => (
     // A grid row like the thread rows (see JumpPaletteThreadRow): the title
     // cell is the field's aria-activedescendant, the rest is one meta cell.
@@ -557,7 +680,10 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
             id={listId}
             ref={listRef}
             role="grid"
-            aria-label={mention ? "Projects" : props.onJumpToProject ? "Threads and projects" : "Threads"}
+            aria-label={mention ? "Projects"
+              : settingRows.length > 0
+                ? props.onJumpToProject ? "Threads, projects, and settings" : "Threads and settings"
+                : props.onJumpToProject ? "Threads and projects" : "Threads"}
           >
             {leadProjects.map((directory, index) => renderProjectRow(directory, index))}
             {results.map((thread, index) => renderRow(thread, leadProjects.length + index))}
@@ -582,15 +708,25 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
                 Other instances
               </li>
             ) : null}
-            {remoteRows.map((thread, index) =>
-              renderRow(thread, projectCount + results.length + index),
-            )}
+            {showSettingsSection ? (
+              <li
+                aria-hidden="true"
+                className="jump-palette__section-divider"
+                role="presentation"
+              >
+                Settings
+              </li>
+            ) : null}
+            {settingRows.map(renderSettingRow)}
+            {remoteRows.map((thread, index) => renderRow(thread, remoteStart + index))}
           </ul>
         ) : showEmpty ? (
           <div className="jump-palette__empty">
             <p role="status">{mention
               ? projectSearch.state?.error ? "Projects unavailable" : "No matching projects"
-              : props.onJumpToProject ? "No threads or projects match" : "No threads match"}</p>
+              : props.settings
+                ? props.onJumpToProject ? "No threads, projects, or settings match" : "No threads or settings match"
+                : props.onJumpToProject ? "No threads or projects match" : "No threads match"}</p>
             {canSearchAll ? (
               <button type="button" tabIndex={-1} className="jump-palette__search-all" onClick={searchAll}>
                 <SearchIcon size={14} aria-hidden />
@@ -648,8 +784,8 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
           ) : null}
           {trimmed ? (
             <span className="jump-palette__foot-count">
-              {combinedRows.length}
-              {combinedRows.length === 1 ? " result" : " results"}
+              {resultCount}
+              {resultCount === 1 ? " result" : " results"}
             </span>
           ) : null}
         </div>

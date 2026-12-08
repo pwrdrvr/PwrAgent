@@ -3060,6 +3060,39 @@ textarea,
   font-weight: 600;
 }
 
+/* A Settings result's place: AI Providers › Codex › Agent dispatch. It
+   shrinks before the label does and ends in an ellipsis. */
+.jump-palette__row-path {
+  flex: 0 2 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jump-palette__row.is-active .jump-palette__row-path {
+  color: var(--text-secondary);
+}
+
+/* Why a Settings result is not on screen yet ("Connect Linear first"). Words,
+   not a colour, as in Settings search. */
+.jump-palette__row-reason {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* The row into Settings search reads as a way on, not one more result. */
+.jump-palette__row-title--quiet {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
 /* The sidebar row's time column, in its type. It never shrinks, so the title
    and branch give way first. Its minimum fits the widest date label ("May 28",
    41.7px in Geist at 12px), so the project chips beside it line up down the

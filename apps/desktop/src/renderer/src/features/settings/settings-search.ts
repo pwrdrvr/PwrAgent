@@ -1,4 +1,4 @@
-import type { SettingsSection } from "./SettingsScreen";
+import type { SettingsSection } from "./settings-nav";
 
 /**
  * Something that has to exist before a setting shows, named on the field
@@ -43,6 +43,17 @@ export type SettingsSearchTarget = {
   section: SettingsSection;
   sub?: string;
   reveal?: SettingsRevealTarget;
+};
+
+/**
+ * A request from outside Settings (the jump palette): reveal a setting once
+ * the route Settings was opened at renders, or search for a query. Settings
+ * acts on each `id` once, so the same result chosen twice reveals twice.
+ */
+export type SettingsOpenRequest = {
+  id: number;
+  reveal?: SettingsRevealTarget;
+  query?: string;
 };
 
 /** One thing a search can find, with everything its result row shows. */
