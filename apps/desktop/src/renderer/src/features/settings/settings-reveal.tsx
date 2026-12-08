@@ -1,14 +1,25 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
   type RefObject,
 } from "react";
 import type { SettingsRevealTarget } from "./settings-search";
+import {
+  SettingsRevealController,
+  settingsFieldRevealMatches,
+  settingsSectionRevealMatches,
+  type SettingsRevealClaim,
+  type SettingsRevealRequest,
+} from "./settings-reveal-controller";
+
+export type { SettingsRevealClaim, SettingsRevealRequest } from "./settings-reveal-controller";
 
 /** How long a revealed row or field keeps its outline. */
 export const REVEAL_HIGHLIGHT_MS = 2_400;
@@ -43,19 +54,49 @@ export function flashRevealed(element: HTMLElement) {
 }
 const revealTimers = new WeakMap<HTMLElement, number>();
 
-/** A search result for the open page to bring into view. */
-export type SettingsRevealRequest = SettingsRevealTarget & {
-  id: number;
-  /**
-   * A field that has not rendered in time: its card reveals meanwhile, and
-   * the field still takes over if it renders before the request expires (a
-   * pane that loads its rows).
-   */
-  sectionFallback?: boolean;
-};
+/** A card opens over 120 ms (`.settings-section__body-clip`); scroll after. */
+const OPEN_SETTLE_MS = 160;
+/** Frames to wait for an opened card to stop being `inert`. */
+const INTERACTIVE_WAIT_FRAMES = 20;
 
-/** Field and card each reveal a request at most once. */
-export type SettingsRevealClaim = `${number}:${"field" | "section"}`;
+/**
+ * Run `then` once `element` is out of every collapsed card and group: a
+ * card that was just told to open is still `inert` until React commits it,
+ * and focus asked for before that is silently refused. On the open page that
+ * commit can land after the next frame.
+ */
+export function whenInteractive(element: HTMLElement, then: () => void) {
+  const attempt = (frame: number) => {
+    if (element.closest("[inert]") && frame < INTERACTIVE_WAIT_FRAMES) {
+      window.requestAnimationFrame(() => attempt(frame + 1));
+      return;
+    }
+    then();
+  };
+  window.requestAnimationFrame(() => attempt(0));
+}
+
+/**
+ * The screen's reveal requests: the live one, a way to claim it, and a way to
+ * issue a new one. The lifecycle (card fallback, expiry, replacement) is
+ * `SettingsRevealController`'s, on the window's timers.
+ */
+export function useSettingsRevealRequests() {
+  const [request, setRequest] = useState<SettingsRevealRequest>();
+  const [controller] = useState(() => new SettingsRevealController(
+    {
+      setTimeout: (run, ms) => window.setTimeout(run, ms),
+      clearTimeout: (handle) => window.clearTimeout(handle),
+    },
+    setRequest,
+  ));
+  useEffect(() => () => controller.dispose(), [controller]);
+  const claim = useCallback((key: SettingsRevealClaim) => controller.claim(key), [controller]);
+  const issue = useCallback((target: SettingsRevealTarget) => {
+    controller.issue(target);
+  }, [controller]);
+  return { request, claim, issue };
+}
 
 type SettingsRevealContextValue = {
   request: SettingsRevealRequest | undefined;
@@ -155,20 +196,32 @@ export function useSettingsFieldReveal(
   });
   const request = reveal?.request;
   useEffect(() => {
-    if (!request || !reveal || inField || request.kind !== "field" || request.label !== label) return;
-    if (request.sectionSlug !== undefined && nearestSlug(scope) !== request.sectionSlug) return;
+    if (!request || !reveal || inField || !settingsFieldRevealMatches(request, label, nearestSlug(scope))) return;
     const element = ref.current;
     if (!element || !reveal.claim(`${request.id}:field`)) return;
+    // Inside a collapsed card or group now, so one is about to animate open.
+    const opening = Boolean(element.closest("[inert]"));
     expandSettingsRevealScopes(scope);
     // Not cancelled on cleanup: opening the card re-renders this field, and
     // a claimed request has to finish or nothing reveals it.
-    window.requestAnimationFrame(() => {
-      scrollUnderPinnedHeader(element);
-      // A card that was closed animates open; settle the scroll once it has.
-      window.setTimeout(() => scrollUnderPinnedHeader(element), 200);
-      flashRevealed(highlightRef.current(element));
+    whenInteractive(element, () => {
+      // One scroll, once the opening card has its full height: scrolling
+      // during its transition landed short and jumped again after.
+      if (opening) window.setTimeout(() => scrollUnderPinnedHeader(element), OPEN_SETTLE_MS);
+      else scrollUnderPinnedHeader(element);
+      const row = highlightRef.current(element);
+      flashRevealed(row);
       const control = element.matches(FOCUSABLE) ? element : element.querySelector<HTMLElement>(FOCUSABLE);
-      control?.focus({ preventScroll: true });
+      if (control) {
+        control.focus({ preventScroll: true });
+      } else {
+        // Its control is disabled (a parent switch is off), and a disabled
+        // control takes no focus. The row takes it instead, so the setting
+        // and its reason are read out and Tab continues from here rather
+        // than from the search field.
+        if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+        row.focus({ preventScroll: true });
+      }
     });
   }, [inField, label, ref, request, reveal, scope]);
 }
@@ -189,18 +242,11 @@ export function useSettingsSectionReveal(
     focusRef.current = focus;
   });
   useEffect(() => {
-    if (!request || !reveal) return;
     // A card answers its own result, and stands in for a field that has not
     // rendered in time.
-    const asFallback = request.kind === "field" && request.sectionFallback === true;
-    if (request.kind !== "section" && !asFallback) return;
-    const matches = asFallback
-      ? !match.group && request.sectionSlug !== undefined && request.sectionSlug === match.slug
-      : match.group
-      ? request.group === true && request.label === match.title
-      : request.group !== true
-        && (request.sectionSlug !== undefined ? request.sectionSlug === match.slug : request.label === match.title);
-    if (!matches || !ref.current || !reveal.claim(`${request.id}:section`)) return;
+    const card = { slug: match.slug, title: match.title, group: match.group };
+    if (!request || !reveal || !settingsSectionRevealMatches(request, card)) return;
+    if (!ref.current || !reveal.claim(`${request.id}:section`)) return;
     focusRef.current();
     flashRevealed(ref.current);
   }, [match.group, match.slug, match.title, ref, request, reveal]);

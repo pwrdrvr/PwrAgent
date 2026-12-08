@@ -25,6 +25,7 @@ import {
   useSettingsFieldReveal,
   useSettingsRevealScope,
   useSettingsSectionReveal,
+  whenInteractive,
   type SettingsRevealScope,
 } from "./settings-reveal";
 import type { SettingsSearchRequirement } from "./settings-search";
@@ -513,11 +514,16 @@ export function SettingsSection(props: {
       // nav's last request, and the nav row for this card would then read as
       // a repeat and stop scrolling to it.
       expandSettingsRevealScopes(parentScope);
-      if (!revealSection?.(slug)) {
-        expandSection?.(sectionId);
-        sectionRef.current?.scrollIntoView?.({ block: "start" });
-        headerRef.current?.focus({ preventScroll: true });
-      }
+      const card = sectionRef.current;
+      if (!card) return;
+      // A card inside a collapsed group is inert until the group opens.
+      whenInteractive(card, () => {
+        if (!revealSection?.(slug)) {
+          expandSection?.(sectionId);
+          card.scrollIntoView?.({ block: "start" });
+          headerRef.current?.focus({ preventScroll: true });
+        }
+      });
     },
   );
 
@@ -683,8 +689,12 @@ export function SettingsSectionGroup(props: {
   }), [groupId, parentScope]);
   useSettingsSectionReveal({ title: props.title, group: true }, groupRef, () => {
     expandSettingsRevealScopes(revealScope);
-    groupRef.current?.scrollIntoView?.({ block: "start" });
-    headerRef.current?.focus({ preventScroll: true });
+    const group = groupRef.current;
+    if (!group) return;
+    whenInteractive(group, () => {
+      group.scrollIntoView?.({ block: "start" });
+      headerRef.current?.focus({ preventScroll: true });
+    });
   });
   if (Children.toArray(props.children).length === 0) return null;
   const headingId = `settings-group-${props.groupId}-heading`;

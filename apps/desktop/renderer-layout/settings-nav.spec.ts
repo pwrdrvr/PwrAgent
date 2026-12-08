@@ -303,3 +303,66 @@ test("a connection's switch is found on its row and outlined there", async ({ pa
   await expect(control).toBeFocused();
   await expect(control.locator("xpath=..")).toHaveAttribute("data-search-revealed", "");
 });
+
+// A collapsed card is `inert` until React commits it open, and Chromium
+// refuses focus inside it. On the page already open, that commit came after
+// the reveal's frame, so the setting was outlined but focus stayed in the
+// search field. jsdom has no inert focus rule, so only Chromium shows it.
+async function revealedFocus(page: Page, switchName: RegExp) {
+  const control = page.getByRole("switch", { name: switchName });
+  await expect(control).toBeFocused();
+  return control.evaluate((element) => {
+    const pane = element.closest(".settings-content")!.getBoundingClientRect();
+    const box = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return {
+      inert: Boolean(element.closest("[inert]")),
+      inPane: box.top >= pane.top && box.bottom <= pane.bottom,
+      onTop: hit === element || element.contains(hit),
+      revealed: element.closest(".settings-field")?.hasAttribute("data-search-revealed") ?? false,
+    };
+  });
+}
+
+for (const height of [900, 640]) {
+  test(`a result on the open page reveals into a card the operator collapsed, at ${height}px`, async ({ page }) => {
+    const field = await openSearch(page, { pane: "general", height });
+    await page.getByRole("button", { name: /Quit confirmation/ }).click();
+    await expect(page.getByRole("button", { name: /Quit confirmation/ })).toHaveAttribute("aria-expanded", "false");
+    await field.fill("confirm quit");
+    await field.press("Enter");
+    expect(await revealedFocus(page, /^Confirm quit when threads or terminals are active/))
+      .toEqual({ inert: false, inPane: true, onTop: true, revealed: true });
+  });
+
+  test(`a result two collapsed levels deep opens both, and its row takes focus when its control is disabled, at ${height}px`, async ({ page }) => {
+    // "Soon to be removed" starts collapsed and holds Token Miser (Legacy),
+    // whose switches are disabled while legacy Token Miser is off.
+    const field = await openSearch(page, { pane: "general", height });
+    await field.fill("capture diagnostic samples");
+    await field.press("Enter");
+    const control = page.getByRole("switch", { name: /^Capture diagnostic samples/ });
+    await expect(control).toBeDisabled();
+    const row = control.locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' settings-field ')][1]");
+    await expect(row).toBeFocused();
+    // One scroll to the settled place: no jump once the group has opened.
+    const topAt = () => row.evaluate((element) =>
+      Math.round(element.getBoundingClientRect().top - element.closest(".settings-content")!.getBoundingClientRect().top));
+    await page.waitForTimeout(250);
+    const settled = await topAt();
+    await page.waitForTimeout(400);
+    expect(await topAt()).toBe(settled);
+    expect(await row.evaluate((element) => {
+      const pane = element.closest(".settings-content")!.getBoundingClientRect();
+      const box = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return {
+        inert: Boolean(element.closest("[inert]")),
+        topInPane: box.top >= pane.top && box.top < pane.bottom,
+        revealed: element.hasAttribute("data-search-revealed"),
+        // Keyboard focus is drawn, not left to the 2.4 s outline.
+        focusRing: element.matches(":focus-visible") && style.outlineStyle !== "none",
+      };
+    })).toEqual({ inert: false, topInPane: true, revealed: true, focusRing: true });
+  });
+}

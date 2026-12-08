@@ -13127,3 +13127,77 @@ describe("SettingsScreen search: states and handoffs", () => {
     }
   });
 });
+
+describe("SettingsScreen search: keyboard model", () => {
+  type Step =
+    | { kind: "type"; text: string }
+    | { kind: "key"; key: "ArrowDown" | "ArrowUp" | "Enter" | "Escape" }
+    | { kind: "clear" };
+  const stepArbitrary: fc.Arbitrary<Step> = fc.oneof(
+    fc.record({ kind: fc.constant("type" as const), text: fc.constantFrom("codex", "linear", "quit", "zzqx", "  ", "!!", "git token", "Théme") }),
+    fc.record({ kind: fc.constant("key" as const), key: fc.constantFrom("ArrowDown", "ArrowUp", "Enter", "Escape") }),
+    fc.constant({ kind: "clear" as const }),
+  );
+
+  // After every step the combobox describes what is on screen: expanded
+  // exactly when a listbox renders, its active descendant the one selected
+  // option, and the section list hidden exactly while a query is showing.
+  function checkCombobox(label: string) {
+    const field = screen.getByRole("combobox", { name: "Search settings" });
+    const query = (field as HTMLInputElement).value;
+    const listbox = screen.queryByRole("listbox", { name: "Settings search results" });
+    const selected = listbox ? within(listbox).getAllByRole("option").filter((option) => option.getAttribute("aria-selected") === "true") : [];
+    const active = field.getAttribute("aria-activedescendant");
+    expect({
+      label,
+      expanded: field.getAttribute("aria-expanded") === "true",
+      controls: field.getAttribute("aria-controls") ?? undefined,
+      activeIsSelected: active ? selected.length === 1 && selected[0]!.id === active : selected.length === 0,
+      sectionsHidden: document.querySelector(".settings-nav__sections")!.hasAttribute("hidden"),
+    }).toEqual({
+      label,
+      expanded: listbox !== null,
+      controls: listbox?.id,
+      activeIsSelected: true,
+      sectionsHidden: query.trim() !== "",
+    });
+  }
+
+  async function replaySteps(steps: readonly Step[]) {
+    const view = render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    try {
+      const field = screen.getByRole("combobox", { name: "Search settings" });
+      field.focus();
+      for (const [index, step] of steps.entries()) {
+        if (step.kind === "type") {
+          fireEvent.change(field, { target: { value: step.text } });
+        } else if (step.kind === "clear") {
+          const clear = screen.queryByRole("button", { name: "Clear search" });
+          if (clear) fireEvent.click(clear);
+        } else {
+          const active = field.getAttribute("aria-activedescendant");
+          fireEvent.keyDown(field, { key: step.key });
+          if (step.key === "Enter" && active) {
+            // Enter opens the active result, and only that one.
+            expect([...document.querySelectorAll(".settings-search-results__option.is-opened")].map((option) => option.id))
+              .toEqual([active]);
+          }
+        }
+        checkCombobox(`${index}: ${JSON.stringify(step)}`);
+      }
+    } finally {
+      view.unmount();
+    }
+  }
+
+  // Shrunk from a mutant that kept `aria-expanded` on while a punctuation-only
+  // query matched nothing: the field then pointed at a listbox that was not
+  // rendered (axe aria-valid-attr-value).
+  it("does not claim a listbox for a query that matches nothing", async () => {
+    await replaySteps([{ kind: "type", text: "!!" }, { kind: "type", text: "codex" }]);
+  });
+
+  it("keeps the combobox truthful through any sequence of typing and keys", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(stepArbitrary, { minLength: 1, maxLength: 12 }), replaySteps), { numRuns: 5 });
+  });
+});

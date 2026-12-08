@@ -108,7 +108,9 @@ export function buildSettingsSearchItems(input: SettingsSearchCorpusInput): Sett
   };
   const indexBySection = new Map<SettingsSection, SettingsSearchIndexEntry[]>();
   for (const entry of input.index) {
-    indexBySection.set(entry.section, [...(indexBySection.get(entry.section) ?? []), entry]);
+    const entries = indexBySection.get(entry.section);
+    if (entries) entries.push(entry);
+    else indexBySection.set(entry.section, [entry]);
   }
 
   for (const section of input.sections) {

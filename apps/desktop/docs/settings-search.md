@@ -4,9 +4,17 @@ The search field under Exit Settings finds a page, a card or a single
 setting, opens its page, and brings the setting into view: its card opens if
 it was collapsed, it scrolls under the card's pinned header, its control takes
 focus, and it is outlined for a moment (the same outline as a revealed
-connection row on Plugins & MCPs). A setting a pane renders late (rows
-that load) has its card revealed after 1.2 s, and takes the reveal over when
-it appears, for up to 5 s.
+connection row on Plugins & MCPs). A setting whose control is disabled (a
+parent switch is off) cannot take focus, so its row takes it instead. Focus
+and the scroll wait until an opening card or group is no longer `inert` and
+has finished opening, so one scroll lands in place.
+
+A setting a pane renders late (rows that load) has its card revealed after
+1.2 s, and takes the reveal over when it appears, for up to 5 s. That
+lifecycle is `SettingsRevealController` (`settings-reveal-controller.ts`),
+which takes its timers as an argument; `settings-reveal.dst.property.test.ts`
+drives it on a virtual clock against an oracle of these promises, under any
+order of results, loads and time.
 
 ## Where the index comes from
 

@@ -25287,6 +25287,19 @@ button.stack-display__thread,
   box-shadow: 0 0 0 1px var(--accent-border), 0 0 0 3px var(--accent-soft);
 }
 
+/* A revealed row whose control is disabled takes focus itself. */
+.settings-field:focus,
+.settings-mcp-row__policy-item:focus {
+  outline: none;
+}
+
+.settings-field:focus-visible,
+.settings-mcp-row__policy-item:focus-visible {
+  border-radius: 6px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .settings-panel[data-search-revealed] {
   border-color: var(--accent-border);
   box-shadow: 0 0 0 2px var(--accent-soft);

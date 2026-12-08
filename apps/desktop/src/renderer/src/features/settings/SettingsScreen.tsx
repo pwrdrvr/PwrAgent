@@ -69,11 +69,7 @@ import {
   type SettingsSearchRequirementState,
 } from "./settings-search";
 import { SETTINGS_SEARCH_INDEX } from "./settings-search-index.generated";
-import {
-  SettingsRevealProvider,
-  type SettingsRevealClaim,
-  type SettingsRevealRequest,
-} from "./settings-reveal";
+import { SettingsRevealProvider, useSettingsRevealRequests } from "./settings-reveal";
 import {
   PLUGINS_CODEX_MCP_SECTION_ID,
   PLUGINS_MCP_GATEWAY_SECTION_ID,
@@ -239,13 +235,6 @@ const SETTINGS_SECTION_SEARCH_KEYWORDS: Partial<Record<SettingsSection, readonly
   pricing: ["cost", "spend", "credits"],
   troubleshooting: ["logs", "diagnostics", "debug"],
 };
-
-/** How long a search result waits for its field to mount before its card
- *  is revealed meanwhile. The field can still take over until expiry. */
-const SEARCH_REVEAL_FALLBACK_MS = 1_200;
-/** How long a reveal request stays live: long enough for a pane that loads
- *  its rows, short enough that a later visit is not hijacked. */
-const SEARCH_REVEAL_EXPIRY_MS = 5_000;
 
 /** Sections whose nav row expands into a sub-list (thread-list caret). */
 const SETTINGS_NAV_GROUPS = new Set<SettingsSection>([
@@ -849,52 +838,16 @@ export function SettingsScreen(props: {
     searchList.reset();
   };
 
-  // A result reveals its field once the page holding it renders. The first
-  // field (or card) that matches claims the request; if none does in time,
-  // the card the field belongs in is revealed instead.
-  const [revealRequest, setRevealRequest] = useState<SettingsRevealRequest>();
-  const revealIdRef = useRef(0);
-  const claimedRevealsRef = useRef(new Set<SettingsRevealClaim>());
-  const claimReveal = useCallback((key: SettingsRevealClaim) => {
-    if (claimedRevealsRef.current.has(key)) return false;
-    claimedRevealsRef.current.add(key);
-    return true;
-  }, []);
-  useEffect(() => {
-    if (!revealRequest) return;
-    const request = revealRequest;
-    const fallback = request.kind === "field" && request.sectionSlug !== undefined && !request.sectionFallback
-      ? window.setTimeout(() => {
-          if (claimedRevealsRef.current.has(`${request.id}:field`)) return;
-          setRevealRequest((current) => (
-            current?.id === request.id ? { ...current, sectionFallback: true } : current
-          ));
-        }, SEARCH_REVEAL_FALLBACK_MS)
-      : undefined;
-    return () => {
-      if (fallback !== undefined) window.clearTimeout(fallback);
-    };
-  }, [revealRequest]);
-  // Keyed on the id, so turning on the card fallback does not restart it.
-  const revealRequestId = revealRequest?.id;
-  useEffect(() => {
-    if (revealRequestId === undefined) return;
-    const expiry = window.setTimeout(() => {
-      setRevealRequest((current) => (current?.id === revealRequestId ? undefined : current));
-    }, SEARCH_REVEAL_EXPIRY_MS);
-    return () => window.clearTimeout(expiry);
-  }, [revealRequestId]);
+  // A result reveals its field once the page holding it renders; see
+  // `SettingsRevealController` for the card fallback and expiry.
+  const reveals = useSettingsRevealRequests();
+  const issueReveal = reveals.issue;
 
   const openSearchResult = useCallback((item: SettingsSearchItem) => {
     setOpenedSearchId(item.id);
     const { section: target, sub, reveal } = item.target;
-    openRoute(target, sub, reveal
-      ? () => {
-          revealIdRef.current += 1;
-          setRevealRequest({ ...reveal, id: revealIdRef.current });
-        }
-      : undefined);
-  }, [openRoute]);
+    openRoute(target, sub, reveal ? () => issueReveal(reveal) : undefined);
+  }, [issueReveal, openRoute]);
 
   const onSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     // Keys that compose text in an input method are the IME's: Enter there
@@ -1249,7 +1202,7 @@ export function SettingsScreen(props: {
           ) : snapshot ? (
             unsaved.provide(
               <GuidedSetupLaunchProvider launch={setGuidedSetup}>
-                <SettingsRevealProvider claim={claimReveal} request={revealRequest}>
+                <SettingsRevealProvider claim={reveals.claim} request={reveals.request}>
                   <SettingsSectionBody
                     acpAgents={acpCatalog.entries}
                     skillProfileDirectories={props.skillProfileDirectories}
