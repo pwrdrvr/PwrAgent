@@ -18,8 +18,9 @@ import { isThreadActive, isThreadRemoteWorkHere, ThreadRowStatus } from "./Threa
  * searches threads the palette's way. The results are a `grid` steered by its
  * field (in the picker, the ARIA 1.2 combobox-with-grid pattern): each result
  * is a `row` whose title `gridcell` carries `id` and is the field's
- * `aria-activedescendant`, and the row carries `aria-selected`. Nothing in
- * the row is a tab stop except its PR chips, so typing never leaves the field.
+ * `aria-activedescendant` (described by the row's meta cell), and the row
+ * carries `aria-selected`. Nothing in the row is a tab stop except its PR
+ * chips, so typing never leaves the field.
  *
  * The PR chips are real controls, so they live in a `gridcell`, which may
  * hold widgets. An `option` may not: its children are presentational, and a
@@ -58,13 +59,20 @@ export function JumpPaletteThreadRow(props: {
       onMouseMove={props.onPoint}
       onClick={props.onChoose}
     >
-      <span id={props.id} role="gridcell" className="jump-palette__row-title">
+      <span
+        id={props.id}
+        role="gridcell"
+        // The active descendant is this cell alone, so the row's branch,
+        // project, age and PRs reach a screen reader as its description.
+        aria-describedby={`${props.id}-meta`}
+        className="jump-palette__row-title"
+      >
         {isThreadActive(thread, props.thinkingThreadKeys) ? (
           <ThreadRowStatus status="thinking" remoteWork={isThreadRemoteWorkHere(thread)} />
         ) : null}
         {thread.title}
       </span>
-      <span role="gridcell" className="jump-palette__row-meta">
+      <span id={`${props.id}-meta`} role="gridcell" className="jump-palette__row-meta">
         {thread.federation ? (
           <InstanceChip
             icon={thread.federation.celestialIcon}

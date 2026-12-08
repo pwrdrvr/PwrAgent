@@ -458,10 +458,11 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
       title={directory.path}
     >
       <FolderIcon size={14} aria-hidden />
-      <span id={rowId(index)} role="gridcell" className="jump-palette__row-title">
+      <span id={rowId(index)} role="gridcell" aria-describedby={`${rowId(index)}-meta`}
+        className="jump-palette__row-title">
         {formatDirectoryDisplayLabel(directory) ?? directory.label}
       </span>
-      <span role="gridcell" className="jump-palette__row-meta">
+      <span id={`${rowId(index)}-meta`} role="gridcell" className="jump-palette__row-meta">
         {ownerInstanceId ? (
           <InstanceChip instanceId={ownerInstanceId}
             label={readRendererFederationLabel() ?? ownerInstanceId} />

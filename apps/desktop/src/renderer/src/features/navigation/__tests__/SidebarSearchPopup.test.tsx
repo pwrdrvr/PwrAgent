@@ -888,6 +888,11 @@ describe("SidebarSearchPopup", () => {
       .map((row) => within(row).getAllByRole("gridcell")[0]!);
     expect(titleCells[0]).toHaveTextContent("First fix");
     expect(input).toHaveAttribute("aria-activedescendant", titleCells[0]?.id);
+    // The active descendant is the title cell alone, so the rest of its row is its description.
+    for (const cell of titleCells) {
+      const [, meta] = within(cell.closest<HTMLElement>('[role="row"]')!).getAllByRole("gridcell");
+      expect(cell).toHaveAttribute("aria-describedby", meta!.id);
+    }
 
     fireEvent.keyDown(input, { key: "ArrowDown" });
 

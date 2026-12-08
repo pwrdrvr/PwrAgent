@@ -45,6 +45,8 @@ for (const { surface, field, grid } of SURFACES) {
         const activeId = await input.getAttribute("aria-activedescendant");
         const activeCell = page.locator(`[id="${activeId}"]`);
         await expect(activeCell).toHaveAttribute("role", "gridcell");
+        // Only the title cell is active, so the rest of the row is its description.
+        await expect(activeCell).toHaveAccessibleDescription(/agent\/relay.*Greenhouse/);
         await expect(results.getByRole("row", { selected: true })).toContainText("Relay sensor readings");
 
         expect(await axeViolations(page), `WCAG 2.2 AA violations (${surface}, ${theme})`).toEqual([]);
@@ -59,9 +61,12 @@ test("palette: Tab enters the active row's PR chips from the field and returns t
   await expect(input).toBeFocused();
   // Move to the two-PR row.
   const selected = page.getByRole("row", { selected: true });
-  while (!(await selected.textContent())?.includes("Calibrate the north bed probes")) {
+  const rowCount = await page.getByRole("row").count();
+  for (let step = 0; step < rowCount; step += 1) {
+    if ((await selected.textContent())?.includes("Calibrate the north bed probes")) break;
     await input.press("ArrowDown");
   }
+  await expect(selected).toContainText("Calibrate the north bed probes");
 
   await page.keyboard.press("Tab");
   const first = page.getByRole("button", { name: /^Open example\/greenhouse#4372 / });

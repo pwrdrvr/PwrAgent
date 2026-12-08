@@ -267,8 +267,10 @@ the control out of the option fails `aria-required-children` instead.
   [`JumpPaletteThreadRow`](../src/renderer/src/features/navigation/JumpPaletteThreadRow.tsx):
   each result is a `row` with `aria-selected`; its title `gridcell` carries
   the id the field publishes as `aria-activedescendant`, and its PR chips
-  sit in a sibling `gridcell`, which may hold widgets. Project rows in the
-  palette follow the same two-cell shape.
+  sit in a sibling `gridcell`, which may hold widgets. Only the title cell is
+  active, so it names that meta cell in `aria-describedby`; without it a
+  screen reader hears the title alone, with no branch, project, age or PR.
+  Project rows in the palette follow the same two-cell shape.
 - **Focus stays in the field.** The arrows steer the active row, Enter opens
   it, and only the PR chips are tab stops. In the palette, Tab walks the
   active row's chips and then returns to the field.
