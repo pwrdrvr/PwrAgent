@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import fc from "fast-check";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -26,7 +26,7 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
-import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
+import { waitForWorkspaceTurn } from "./helpers/model-request-workspace-turn";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { contentText, deliveredProjectRules, projectInstructionFile } from "./fixtures/model-request-project-rules";
 
@@ -1154,92 +1154,21 @@ async function exerciseToolReuse({
   } finally { stop(); }
 }
 
-function waitForWorkspaceTurn(
-  owner: Pick<ReturnType<typeof createDesktopBackendRegistry>, "isThreadTurnOccupied">,
-  identity: Parameters<typeof owner.isThreadTurnOccupied>[0],
-  terminal: Map<string, string[]>,
-  index: number,
-): Promise<void> {
-  return vi.waitFor(() => {
-    expect(terminal.get(identity.threadId)?.[index]).toBe("turn/completed");
-    // The terminal retires the turn, but the owner can still have a newer
-    // provider activity observation. The next phase needs both signals.
-    expect(owner.isThreadTurnOccupied(identity), `${identity.backend} workspace turn ${index + 1} settled`).toBe(false);
-  }, { timeout: 15_000 });
-}
+describe("workspace benchmark Git configuration", () => {
+  const overrides = { GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" };
 
-it("waits for owner admission after a workspace turn completes", async () => {
-  const identity = { backend: "codex" as const, threadId: "workspace" };
-  const codexClient = new MockBackendClient({
-    initializeResult: { methods: ["turn/start"] },
-    startTurnResults: [
-      { threadId: identity.threadId, turnId: "turn-1" },
-      { threadId: identity.threadId, turnId: "turn-2" },
-    ],
-  });
-  const owner = createDesktopBackendRegistry({
-    codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
-  });
-  const terminal = new Map<string, string[]>();
-  owner.onEvent(({ backend, notification }) => {
-    if (backend === identity.backend && notification.method === "turn/completed") {
-      terminal.set(notification.params.threadId, [notification.method]);
-    }
-  });
-  const completionEntered = Promise.withResolvers<void>();
-  const releaseCompletion = Promise.withResolvers<void>();
-  const admissionChecked = Promise.withResolvers<void>();
-  const context = owner as unknown as {
-    withThreadMessageContext: (event: { notification: { method: string } }) => Promise<unknown>;
-  };
-  const addContext = context.withThreadMessageContext.bind(owner);
-  vi.spyOn(context, "withThreadMessageContext").mockImplementation(async (event) => {
-    if (event.notification.method === "turn/completed") {
-      completionEntered.resolve();
-      await releaseCompletion.promise;
-    }
-    return addContext(event);
-  });
-  const occupied = owner.isThreadTurnOccupied.bind(owner);
-  vi.spyOn(owner, "isThreadTurnOccupied").mockImplementation((thread) => {
-    const busy = occupied(thread);
-    if (busy) admissionChecked.resolve();
-    return busy;
+  beforeAll(() => {
+    for (const [key, value] of Object.entries(overrides)) vi.stubEnv(key, value);
   });
 
-  let completion: Promise<void> | undefined;
-  try {
-    const first = await owner.startTurn({ ...identity, input: [{ type: "text", text: "First" }] });
-    completion = codexClient.emit({
-      method: "turn/completed",
-      params: { threadId: first.threadId, turnId: first.turnId, turn: { id: first.turnId, status: "completed", output: [] } },
-    });
-    await completionEntered.promise;
-    // A newer provider status can remain active until its idle notification.
-    await codexClient.emit({
-      method: "thread/status/changed",
-      params: { threadId: identity.threadId, status: { type: "active", activeFlags: [] } },
-    });
-    releaseCompletion.resolve();
-    await completion;
-    expect(terminal.get(identity.threadId)).toEqual(["turn/completed"]);
-    expect(owner.getActiveTurnForThread(identity)).toBeUndefined();
-    expect(occupied(identity)).toBe(true);
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
 
-    const followUp = waitForWorkspaceTurn(owner, identity, terminal, 0).then(() =>
-      owner.startTurn({ ...identity, input: [{ type: "text", text: "Follow-up" }] }));
-    await Promise.race([admissionChecked.promise, followUp]);
-    expect(codexClient.startTurnCalls).toHaveLength(1);
-
-    await codexClient.emit({
-      method: "thread/status/changed", params: { threadId: identity.threadId, status: { type: "idle" } },
-    });
-    await expect(followUp).resolves.toMatchObject({ turnId: "turn-2" });
-  } finally {
-    releaseCompletion.resolve();
-    await completion?.catch(() => undefined);
-    await owner.close();
-  }
+  it("preserves caller overrides through benchmark setup", () => {
+    const { GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM } = process.env;
+    expect({ GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM }).toEqual(overrides);
+  });
 });
 
 async function captureModelRequests(
