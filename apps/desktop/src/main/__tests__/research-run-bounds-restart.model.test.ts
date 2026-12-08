@@ -168,7 +168,9 @@ it("ends a run at its total worker time across a restart", async () => {
       }
       end(service, shared, crash);
       shared.now += closed * MINUTE;
-      service = launch(store, shared);
+      service = launch(store, shared, {
+        notify: async (_actor, target) => ({ queueEntryId: `resume-${target.threadId}` }),
+      });
       await advance(shared, shared.now);
       const counted = 2 * (before + closed) * MINUTE;
       expect(store.header(id)!.status).toBe(counted >= total * MINUTE ? "deadline" : "running");
@@ -410,6 +412,41 @@ it("budgets retrying an exact admitted resume turn after a failed interrupt", as
     expectSqliteWriteBudget({ scenario: "research-resume-withdrawal-retry", note: "One run stop fences admission, binds the exact resumed turn, records a failed interrupt, then records the successful retry and closes the run.", writes });
     expect(shared.errors).toEqual([]);
     service.close();
+  } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
+});
+
+it("budgets stopping after an empty resume receipt and ignores the cut-off turn's events", async () => {
+  const fixture = createTempStateDb("pwragent-research-resume-unconfirmed-");
+  const db = StateDb.open(fixture.dbPath);
+  try {
+    const store = new ResearchStore(db);
+    const shared = world();
+    const first = launch(store, shared);
+    const { id } = await first.start(request(1), agent);
+    end(first, shared, false);
+    const service = launch(store, shared, { notify: async () => ({}) });
+    const worker = workerThread(1);
+    try {
+      await service.update(id, "resume", { action: "resume" }, operator);
+      const { writes } = await measureSqliteWrites(async () => {
+        await service.stop(id, operator, "stopped", "Stop");
+        await service.observeStart(worker, "turn-1-0");
+        service.observeEnd(worker, "turn-1-0");
+        await service.stop(id, operator, "deadline", "Later stop");
+      });
+      expect(store.header(id)).toMatchObject({ status: "stopping", reason: "stopped: Stop", activeWorkers: 1 });
+      expect(store.readItem(id, "a1")).toMatchObject({ record: { state: "unknown" } });
+      expect(shared.stopped).toEqual([]);
+      expectSqliteWriteBudget({
+        scenario: "research-stop-unconfirmed-resume",
+        note: "One stop intent and one unconfirmed worker outcome. Stale turn observations and a repeated stop add no writes.",
+        writes,
+      });
+      await service.observeStart(worker, "resumed-turn");
+      expect(shared.stopped).toEqual(["worker-1:resumed-turn"]);
+      expect(store.header(id)).toMatchObject({ status: "stopped", reason: "stopped: Stop", activeWorkers: 0 });
+      expect(shared.errors).toEqual([]);
+    } finally { service.close(); }
   } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
 });
 
