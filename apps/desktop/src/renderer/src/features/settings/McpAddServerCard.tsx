@@ -267,6 +267,14 @@ export function McpAddServerCard(props: {
   const [parseError, setParseError] = useState<string>();
   const [pending, setPending] = useState<Pending>();
   const [error, setError] = useState<string>();
+  /**
+   * A field to focus once the open card has rendered. Opening is a state
+   * change, and a frame can run before React renders it, so focus waits for
+   * the commit instead of a requestAnimationFrame.
+   */
+  const [focusRequest, setFocusRequest] = useState<{ field: "source" | "name"; select: boolean }>();
+  const pendingFocusRef = useRef<(() => { focus: () => void } | null | undefined) | undefined>(undefined);
+  const [focusTick, setFocusTick] = useState(0);
 
   const probeSeqRef = useRef(0);
   const probeWaitersRef = useRef<Array<{ seq: number; resolve: (result: ProbeMcpConnectionResponse) => void }>>([]);
@@ -383,6 +391,25 @@ export function McpAddServerCard(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [probeResult]);
 
+  useEffect(() => {
+    if (!open || !focusRequest) return;
+    const node = focusRequest.field === "source" ? sourceRef.current : nameRef.current;
+    if (!node) return;
+    setFocusRequest(undefined);
+    rootRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    node.focus();
+    if (focusRequest.select) node.select();
+    else node.setSelectionRange(node.value.length, node.value.length);
+  }, [focusRequest, open]);
+
+  useEffect(() => {
+    const get = pendingFocusRef.current;
+    const node = get?.();
+    if (!node) return;
+    pendingFocusRef.current = undefined;
+    node.focus();
+  }, [focusTick, kind, oauthExpanded, headersExpanded]);
+
   // ---- opening and prefill ----------------------------------------------
 
   const handledSeqRef = useRef(0);
@@ -420,15 +447,8 @@ export function McpAddServerCard(props: {
       }
     }
     setOpen(true);
-    window.requestAnimationFrame(() => {
-      rootRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-      if (prefill?.kind === "remote" && prefill.selectName) {
-        nameRef.current?.focus();
-        nameRef.current?.select();
-      } else if (!prefill || prefill.kind === "text") {
-        sourceRef.current?.focus();
-      }
-    });
+    if (prefill?.kind === "remote" && prefill.selectName) setFocusRequest({ field: "name", select: true });
+    else if (!prefill || prefill.kind === "text") setFocusRequest({ field: "source", select: false });
     // Only a new request opens the card.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.request.seq]);
@@ -512,7 +532,7 @@ export function McpAddServerCard(props: {
     setKind("remote");
     setSource(text);
     setLocalTest(undefined);
-    window.requestAnimationFrame(() => sourceRef.current?.focus());
+    focusSource();
   };
 
   const convertToLocal = (text: string) => {
@@ -527,19 +547,17 @@ export function McpAddServerCard(props: {
 
   // ---- submitting ---------------------------------------------------------
 
-  const focusLater = (node: { focus: () => void } | null | undefined) => {
-    window.requestAnimationFrame(() => node?.focus());
+  /**
+   * Focus a field after the render this change starts: a section opened in
+   * the same update (Custom OAuth client, a header row) has no node yet.
+   */
+  const focusLater = (get: () => { focus: () => void } | null | undefined) => {
+    pendingFocusRef.current = get;
+    setFocusTick((tick) => tick + 1);
   };
 
-  /** Focus Server with the caret after what is already there. */
-  const focusSource = () => {
-    window.requestAnimationFrame(() => {
-      const node = sourceRef.current;
-      if (!node) return;
-      node.focus();
-      node.setSelectionRange(node.value.length, node.value.length);
-    });
-  };
+  /** Focus Server, with the caret after what is already there, once the card is open. */
+  const focusSource = () => setFocusRequest({ field: "source", select: false });
 
   const resolvedName = (fallback: string | undefined) => (name.trim() || fallback?.trim() || "");
 
@@ -548,7 +566,7 @@ export function McpAddServerCard(props: {
       .find((connection) => connection.displayName.trim().toLowerCase() === displayName.trim().toLowerCase());
     if (!clash) return false;
     setNameError(clash.displayName);
-    focusLater(nameRef.current);
+    focusLater(() => nameRef.current);
     return true;
   };
 
@@ -568,7 +586,7 @@ export function McpAddServerCard(props: {
       setError(source.trim()
         ? "That isn't a server address PwrAgent can reach. Use https://, unix:// or pipe://, or paste a command."
         : "Enter a server URL or command.");
-      focusLater(sourceRef.current);
+      focusLater(() => sourceRef.current);
       return;
     }
     if (!ipc && (hasFlaggedRemoteHeaders(remoteDraft.headers) || hasUnfilledSecretHeaders(remoteDraft.headers))) {
@@ -598,7 +616,7 @@ export function McpAddServerCard(props: {
       return;
     }
     if (result.needsIpcBearer && !ipcToken.trim()) {
-      focusLater(tokenRef.current?.querySelector<HTMLElement>("input, textarea"));
+      focusLater(() => tokenRef.current?.querySelector<HTMLElement>("input, textarea"));
       return;
     }
     if (result.requiresHeaders) {
@@ -610,14 +628,14 @@ export function McpAddServerCard(props: {
     if (result.requiresCustomOAuthClient && !remoteDraft.oauthClient.clientId.trim()) {
       setOAuthExpanded(true);
       setOAuthRevealed(true);
-      focusLater(clientIdRef.current);
+      focusLater(() => clientIdRef.current);
       return;
     }
     if (issuerPinHost(result, remoteDraft)) return;
     const displayName = resolvedName(result.serverName ?? suggestMcpConnectionNameFromUrl(result.serverUrl));
     if (!displayName) {
       setNameError("");
-      focusLater(nameRef.current);
+      focusLater(() => nameRef.current);
       return;
     }
     if (checkNameClash(displayName, result.serverUrl)) return;
@@ -673,7 +691,7 @@ export function McpAddServerCard(props: {
     const displayName = resolvedName(fallbackName);
     if (!displayName) {
       setNameError("");
-      focusLater(nameRef.current);
+      focusLater(() => nameRef.current);
       return;
     }
     setPending("create");
@@ -770,7 +788,7 @@ export function McpAddServerCard(props: {
       const parsed = parseMcpPaste(source.trim());
       if (!parsed.ok && !convertToLocal(source)) {
         setError(parsed.error);
-        focusLater(sourceRef.current);
+        focusLater(() => sourceRef.current);
       }
       return;
     }
@@ -1088,7 +1106,7 @@ export function McpAddServerCard(props: {
                         setName(suggestDistinctConnectionName(name, sameAddress));
                         setNameTouched(true);
                         setNameError(undefined);
-                        focusLater(primaryRef.current);
+                        focusLater(() => primaryRef.current);
                       }}
                     >
                       Use &ldquo;{suggestDistinctConnectionName(name, sameAddress)}&rdquo;

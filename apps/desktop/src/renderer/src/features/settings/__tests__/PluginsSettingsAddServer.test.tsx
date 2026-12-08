@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "../../../test/phase-probes";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -118,6 +118,52 @@ function pasteInto(element: HTMLElement, text: string) {
 }
 
 describe("Add server card", () => {
+  it("opens from the page header with Server focused, whatever the frame timing", async () => {
+    // Electron can run a frame before React renders the opened card; jsdom
+    // under act() never does. Running frame callbacks at once reproduces the
+    // order the app sees, so focus must not hang on a frame.
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      callback(0);
+      return 0;
+    });
+    onTestFinished(() => raf.mockRestore());
+    const api = createApi([]);
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    const header = document.querySelector<HTMLElement>(".settings-head")!;
+    fireEvent.click(within(header).getByRole("button", { name: "Add server" }));
+    const card = await screen.findByRole("form", { name: "Add MCP server" });
+    await waitFor(() => expect(within(card).getByLabelText("Server")).toHaveFocus());
+  });
+
+  it("focuses Client ID when a press before the probe learns the server needs one", async () => {
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      callback(0);
+      return 0;
+    });
+    onTestFinished(() => raf.mockRestore());
+    const api = createApi([], {
+      probeMcpConnection: vi.fn(async ({ serverUrl }: { serverUrl: string }) => ({
+        ok: true as const,
+        serverUrl,
+        authMode: "oauth" as const,
+        requiresCustomOAuthClient: true,
+        issuer: "https://login.example.com",
+      })),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    pasteInto(frontDoor(), "https://mcp.internal.example.com/mcp");
+    const card = addCard();
+    // Pressed at once: the Custom OAuth client section opens in the same
+    // update that asks for focus, so its field has to exist first.
+    fireEvent.click(within(card).getByRole("button", { name: "Add & sign in" }));
+    await waitFor(() => expect(within(card).getByLabelText("Client ID")).toHaveFocus());
+    expect(api.createMcpConnection).not.toHaveBeenCalled();
+  });
+
   it("adds a second account at an address that already has one", async () => {
     const api = createApi([remote({ displayName: "Atlassian Rovo", id: "atlassian-rovo" })]);
     render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
