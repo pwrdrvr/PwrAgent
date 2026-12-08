@@ -1,4 +1,4 @@
-import { access, readFile, realpath, stat } from "node:fs/promises";
+import { access, realpath } from "node:fs/promises";
 import { BrowserWindow, ipcMain, shell } from "electron";
 import { filePreviewKind, isFilePreviewPath, MAX_TEXT_FILE_PREVIEW_BYTES } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
@@ -58,6 +58,12 @@ import {
   transcriptThreadDirectories,
 } from "../../transcript-files";
 import {
+  checkHostFilePathSafety,
+  readSafeRegularFileBounded,
+  resolveCanonicalPwragentRoots,
+  SafeFileReadError,
+} from "../../host-path-safety";
+import {
   MAX_HTML_PREVIEW_FILE_BYTES,
   readHtmlPreviewAssets,
 } from "../../html-preview-assets";
@@ -115,6 +121,35 @@ async function revealPathInFolder(
   return { opened: true };
 }
 
+async function resolveApprovedThreadRootsForTarget(
+  target: string,
+  threadRef: ReadMarkdownFileRequest["thread"] | undefined,
+): Promise<{
+  approvedRoots: string[];
+  resolvedThread: Awaited<ReturnType<typeof resolveFilePullThread>>;
+  threadLookedUp: boolean;
+}> {
+  if (!threadRef || (!/^[\\/]{2}/.test(target) && !/^file:/i.test(target))) {
+    return { approvedRoots: [], resolvedThread: undefined, threadLookedUp: false };
+  }
+  try {
+    // Search both live and archived threads so archived WSL/UNC thread previews
+    // remain consistent with `TRANSCRIPT_FILES_RESOLVE_CHANNEL`.
+    const resolvedThread = await resolveFilePullThread(
+      getDesktopBackendRegistry(),
+      threadRef.backend,
+      threadRef.threadId,
+    );
+    return {
+      approvedRoots: resolvedThread ? transcriptThreadDirectories(resolvedThread) : [],
+      resolvedThread,
+      threadLookedUp: true,
+    };
+  } catch {
+    return { approvedRoots: [], resolvedThread: undefined, threadLookedUp: true };
+  }
+}
+
 // The existing file-viewer channel serves every preview kind, not only
 // Markdown. Keep the channel name stable for preload and federation clients.
 async function readMarkdownFile(
@@ -139,34 +174,62 @@ async function readMarkdownFile(
     return { path: target, error: "This file type cannot be previewed." };
   }
 
+  const { approvedRoots, resolvedThread, threadLookedUp } = await resolveApprovedThreadRootsForTarget(
+    target,
+    request.thread,
+  );
+
+  const preCheck = checkHostFilePathSafety(target, { approvedRoots });
+  if (!preCheck.ok) {
+    return { path: target, error: "This file type cannot be previewed." };
+  }
+
   try {
     // Gate the file a symlink resolves to as well, so a previewable name
-    // cannot reach a `.env` file or a Codex session log.
+    // cannot reach a `.env` file, PwrAgent state, device, or Codex session log.
     const resolved = await realpath(target);
     if (!isFilePreviewPath(resolved)) {
       return { path: target, error: "This file type cannot be previewed." };
     }
-    const fileStat = await stat(resolved);
-    if (!fileStat.isFile()) {
-      return { path: target, error: `Path is not a file: ${target}` };
+    const canonicalPwragentRoots = await resolveCanonicalPwragentRoots();
+    const canonicalApprovedRoots = (
+      await Promise.all(approvedRoots.map((root) => realpath(root).catch(() => undefined)))
+    ).filter((root): root is string => root !== undefined);
+    const postCheck = checkHostFilePathSafety(resolved, {
+      approvedRoots: [...approvedRoots, ...canonicalApprovedRoots],
+      canonicalPwragentRoots,
+    });
+    if (!postCheck.ok) {
+      return { path: target, error: "This file type cannot be previewed." };
     }
+
     const html = filePreviewKind(resolved) === "html";
     const maxBytes = html
       ? MAX_HTML_PREVIEW_FILE_BYTES
       : MAX_TEXT_FILE_PREVIEW_BYTES;
-    if (fileStat.size > maxBytes) {
-      return { path: target, error: "File is too large to preview." };
-    }
-
-    const content = await readFile(resolved, "utf8");
+    const { bytes } = await readSafeRegularFileBounded(resolved, { maxBytes });
+    const content = bytes.toString("utf8");
+    const isWorkspaceHtml = request.thread && html
+      ? threadLookedUp
+        ? (resolvedThread
+            ? await isThreadWorkspaceFile(resolved, resolvedThread, { canonicalPwragentRoots }).catch(() => false)
+            : false)
+        : await readsThreadWorkspaceFile(resolved, request.thread, canonicalPwragentRoots)
+      : false;
     return {
       path: target,
       content,
-      ...(request.thread && html && await readsThreadWorkspaceFile(resolved, request.thread)
-        ? { threadWorkspace: true }
-        : {}),
+      ...(isWorkspaceHtml ? { threadWorkspace: true } : {}),
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof SafeFileReadError) {
+      if (error.code === "not-regular-file") {
+        return { path: target, error: `Path is not a file: ${target}` };
+      }
+      if (error.code === "too-large") {
+        return { path: target, error: "File is too large to preview." };
+      }
+    }
     return { path: target, error: `Path does not exist: ${target}` };
   }
 }
@@ -174,6 +237,7 @@ async function readMarkdownFile(
 async function readsThreadWorkspaceFile(
   resolved: string,
   request: NonNullable<ReadMarkdownFileRequest["thread"]>,
+  canonicalPwragentRoots?: readonly string[],
 ): Promise<boolean> {
   try {
     // Live threads only: an archived thread's lookup would force a listing on
@@ -182,7 +246,7 @@ async function readsThreadWorkspaceFile(
       backend: request.backend,
       threadId: request.threadId,
     });
-    return thread ? await isThreadWorkspaceFile(resolved, thread) : false;
+    return thread ? await isThreadWorkspaceFile(resolved, thread, { canonicalPwragentRoots }) : false;
   } catch {
     // An unknown thread only loses the default; the operator can still run scripts.
     return false;
@@ -290,7 +354,14 @@ export function registerApplicationIpcHandlers(): void {
     async (
       _event,
       request: ReadHtmlPreviewAssetsRequest,
-    ): Promise<ReadHtmlPreviewAssetsResponse> => readHtmlPreviewAssets(request),
+    ): Promise<ReadHtmlPreviewAssetsResponse> => {
+      const target = request.path?.trim() ?? "";
+      const { approvedRoots } = await resolveApprovedThreadRootsForTarget(target, request.thread);
+      return await readHtmlPreviewAssets(
+        request,
+        approvedRoots.length > 0 ? { approvedRoots } : undefined,
+      );
+    },
   );
 
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_OPEN_CHANNEL);

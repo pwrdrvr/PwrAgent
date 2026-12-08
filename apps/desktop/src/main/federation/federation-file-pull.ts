@@ -1,4 +1,3 @@
-import { constants } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { isAppServerBackendKind, type NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
@@ -12,6 +11,11 @@ import {
 
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { resolveThreadWorkspaceCwd } from "../app-server/linked-directory-identity";
+import {
+  checkHostFilePathSafety,
+  resolveCanonicalPwragentRoots,
+  SAFE_READ_OPEN_FLAGS,
+} from "../host-path-safety";
 import { resolveTranscriptFiles, transcriptThreadDirectories } from "../transcript-files";
 
 export const FILE_PULL_MARKDOWN_METHOD = "file.pull.markdown";
@@ -67,13 +71,25 @@ export async function readFederatedAcpSkills(
   }
   if (!cwds.length) return { data: [] };
 
+  const canonicalPwragentRoots = await resolveCanonicalPwragentRoots();
   const roots = permissions.filePullOutsideThreadDirectories ? undefined : await Promise.all(
     directories.map((directory) => realpath(directory).catch(() => undefined)),
   );
+  const canonicalApprovedRoots = (roots ?? []).filter((root): root is string => root !== undefined);
   const resolvePath = roots && (async (file: string) => {
     if (!path.isAbsolute(file)) return undefined;
+    if (!checkHostFilePathSafety(file, { approvedRoots: directories }).ok) return undefined;
     const target = await realpath(file).catch(() => undefined);
-    return target && roots.some((root) => root && isWithin(root, target)) ? target : undefined;
+    if (
+      !target
+      || !checkHostFilePathSafety(target, {
+        approvedRoots: [...directories, ...canonicalApprovedRoots],
+        canonicalPwragentRoots,
+      }).ok
+    ) {
+      return undefined;
+    }
+    return roots.some((root) => root && isWithin(root, target)) ? target : undefined;
   });
   const result = await options.listSkills({
     backend,
@@ -205,25 +221,47 @@ export class FederationFilePullReader {
     }
     const thread = await this.options.resolveThread(identity.backend, identity.threadId);
     if (!thread) throw new Error("File pull thread was not found on the owning machine.");
+    const rawDirectories = thread.linkedDirectories.flatMap((directory) =>
+      [directory.path, directory.worktreePath]);
+    if (thread.projectKey) rawDirectories.push(thread.projectKey);
+    const threadDirectories = rawDirectories.filter((directory): directory is string =>
+      Boolean(directory && path.isAbsolute(directory)));
+
+    // Reject network/UNC/WSL shares (outside thread directories), device
+    // namespaces/reserved names, POSIX virtual paths, and PwrAgent internal
+    // state/config/secrets BEFORE `realpath` touches the OS.
+    const preCheck = checkHostFilePathSafety(request.path, {
+      approvedRoots: threadDirectories,
+    });
+    if (!preCheck.ok) {
+      throw new Error("Select an absolute path to a file type that can be previewed.");
+    }
+
     const target = await realpath(request.path);
     // A previewable name can be a symlink to a file that must stay out.
     if (!isFilePreviewPath(target)) {
       throw new Error("Select an absolute path to a file type that can be previewed.");
     }
+    const roots = await Promise.all(
+      threadDirectories.map((directory) => realpath(directory).catch(() => undefined)),
+    );
+    const canonicalRoots = roots.filter((root): root is string => root !== undefined);
+    const canonicalPwragentRoots = await resolveCanonicalPwragentRoots();
+    const postCheck = checkHostFilePathSafety(target, {
+      approvedRoots: [...threadDirectories, ...canonicalRoots],
+      canonicalPwragentRoots,
+    });
+    if (!postCheck.ok) {
+      throw new Error("Select an absolute path to a file type that can be previewed.");
+    }
     if (!permissions.filePullOutsideThreadDirectories) {
-      const directories = thread.linkedDirectories.flatMap((directory) =>
-        [directory.path, directory.worktreePath]);
-      if (thread.projectKey) directories.push(thread.projectKey);
-      const roots = await Promise.all(directories.filter((directory): directory is string =>
-        Boolean(directory && path.isAbsolute(directory)))
-        .map((directory) => realpath(directory).catch(() => undefined)));
       if (!roots.some((root) => root && isWithin(root, target))) {
         throw new Error("File is outside the thread’s directories. The owning machine has not allowed file pull outside thread directories.");
       }
     }
     // NOFOLLOW rejects a substituted final symlink; NONBLOCK prevents special
     // files such as FIFOs from hanging before the regular-file check.
-    const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const file = await open(target, SAFE_READ_OPEN_FLAGS);
     try {
       const before = await file.stat();
       if (!before.isFile()) throw new Error("File pull requires a regular file.");

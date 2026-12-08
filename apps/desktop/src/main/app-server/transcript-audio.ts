@@ -1,6 +1,10 @@
-import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import path from "node:path";
+import {
+  checkHostFilePathSafety,
+  resolveCanonicalPwragentRoots,
+  SAFE_READ_OPEN_FLAGS,
+} from "../host-path-safety";
 import { isThreadAssetPath, threadAssetRoot } from "./thread-assets";
 
 // The base64 reply must fit in a single 16 MiB Federation frame.
@@ -58,16 +62,26 @@ function hasOnlyAudioTracks(bytes: Buffer): boolean {
 
 export async function readRetainedTranscriptAudio(request: { path: string }): Promise<string> {
   if (typeof request?.path !== "string" || !path.isAbsolute(request.path)) throw new Error("Audio has no retained copy.");
+  if (!checkHostFilePathSafety(request.path, { allowProfileAssetSubdirectories: true }).ok) {
+    throw new Error("Audio was not retained with this thread.");
+  }
   const candidate = path.resolve(request.path);
   if (!isThreadAssetPath(candidate)) throw new Error("Audio was not retained with this thread.");
-  const [root, resolved] = await Promise.all([realpath(threadAssetRoot()), realpath(candidate)]);
+  const [root, resolved, canonicalPwragentRoots] = await Promise.all([
+    realpath(threadAssetRoot()),
+    realpath(candidate),
+    resolveCanonicalPwragentRoots(),
+  ]);
+  if (!checkHostFilePathSafety(resolved, { allowProfileAssetSubdirectories: true, canonicalPwragentRoots }).ok) {
+    throw new Error("Audio was not retained with this thread.");
+  }
   // Only immutable <backend>/<thread>/<digest>/<name> attachments in the active profile.
   const relative = path.relative(root, resolved);
   const segments = relative.split(path.sep);
   if (path.isAbsolute(relative) || segments.length !== 4 || segments[0] === ".." || !/^[a-f0-9]{64}$/u.test(segments[2])) {
     throw new Error("Audio was not retained with this thread.");
   }
-  const file = await open(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  const file = await open(resolved, SAFE_READ_OPEN_FLAGS);
   try {
     const info = await file.stat();
     if (!info.isFile() || info.size < 12 || info.size > MAX_PLAYBACK_BYTES) {

@@ -23,7 +23,7 @@ import type {
 import type { FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -32,6 +32,22 @@ import type { PwrSnapMediaRead } from "./mcp-connections/pwrsnap-media-links";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { existingThreadAssetAlias, isThreadAssetPath, storeThreadAsset, type ThreadAssetOwner } from "./app-server/thread-assets";
 import { createCachedImageDimensionReader, type ImageDimensionReader, type ImageDimensions } from "./image-dimensions";
+import {
+  checkHostFilePathSafety,
+  isAllowedPwrAgentProfileImagePath,
+  isNetworkUncPrefix,
+  isWslUncPrefix,
+  openSafeRegularFile,
+  readSafeRegularFileBounded,
+  readSafeRegularFilePrefix,
+  resolveCanonicalPwragentRoots,
+  SafeFileReadError,
+} from "./host-path-safety";
+import {
+  isValidImageContentForMimeType,
+  RASTER_HEADER_PROBE_BYTES,
+  SVG_HEADER_PROBE_BYTES,
+} from "./image-content-validation";
 
 export const TRANSCRIPT_IMAGE_PROTOCOL_SCHEME = "pwragent-image";
 
@@ -379,9 +395,17 @@ async function retainLegacyThreadImage(sourcePath: string, owner: ThreadAssetOwn
   if (alias) return alias;
   const resolved = await resolveTranscriptImageFile(sourcePath);
   if (!resolved.ok) return undefined;
-  const info = await stat(resolved.path);
-  if (info.size === 0 || info.size > MAX_TRANSCRIPT_IMAGE_BYTES) return undefined;
-  return await storeThreadAsset(owner, await readFile(resolved.path), path.basename(sourcePath), resolved.path);
+  let bytes: Buffer;
+  try {
+    ({ bytes } = await readSafeRegularFileBounded(resolved.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
+  } catch {
+    return undefined;
+  }
+  if (!isValidImageContentForMimeType(bytes, resolved.mimeType)) return undefined;
+  return await storeThreadAsset(owner, bytes, path.basename(sourcePath), resolved.path);
 }
 
 /** One read is one thread, so every missed image shares one profile scan. */
@@ -616,7 +640,17 @@ export async function materializeTranscriptImageUrlsForRenderer(
   dependencies: Partial<TranscriptImageMaterializerDependencies> = {},
   options: TranscriptImageMaterializationOptions = {},
 ): Promise<AppServerReadThreadResponse> {
-  const deps = withMemoizedSiblingRoots({ ...defaultMaterializerDependencies, ...dependencies });
+  const mergedDeps = { ...defaultMaterializerDependencies, ...dependencies };
+  const rootCache = createTranscriptImageRootCache();
+  const deps = withMemoizedSiblingRoots(
+    mergedDeps.resolveLocalImageLink === resolveTranscriptImageFile
+      ? {
+          ...mergedDeps,
+          resolveLocalImageLink: (sourcePath, resolveOptions) =>
+            resolveTranscriptImageFile(sourcePath, resolveOptions, rootCache),
+        }
+      : mergedDeps,
+  );
   const resolveApprovedLocalImageRoots = createApprovedLocalImageRootResolver(options);
   const materializedFileWrites = new Map<string, Promise<void>>();
   const pwrSnapImages: PwrSnapImageMaterializations = new Map();
@@ -922,14 +956,14 @@ async function transcriptImageUrlForMessaging(
   }
   let buffer: Buffer;
   try {
-    buffer = await readFile(resolution.path);
+    ({ bytes: buffer } = await readSafeRegularFileBounded(resolution.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
   } catch {
     return undefined;
   }
-  if (
-    buffer.byteLength === 0
-    || buffer.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
-  ) {
+  if (!isValidImageContentForMimeType(buffer, resolution.mimeType)) {
     return undefined;
   }
   return `data:${resolution.mimeType};base64,${buffer.toString("base64")}`;
@@ -1364,7 +1398,12 @@ async function materializeMarkdownLinkedImageOnce(
   resolutions: Map<string, Promise<TranscriptImageFileResolution>>,
   resolveApprovedLocalImageRoots: ApprovedLocalImageRootResolver,
 ): Promise<MaterializedMarkdownLinkedImage | undefined> {
-  const sourceUrl = pathToFileURL(sourcePath).toString();
+  let sourceUrl: string;
+  try {
+    sourceUrl = pathToFileURL(sourcePath).toString();
+  } catch {
+    return undefined;
+  }
   const cachedImage = await readCachedMarkdownLinkedImage(
     messageId,
     sourceUrl,
@@ -1435,20 +1474,13 @@ async function readCachedMarkdownLinkedImage(
   };
 }
 
-async function isRegularFile(filePath: string): Promise<boolean> {
-  try {
-    return (await lstat(filePath)).isFile();
-  } catch {
-    return false;
-  }
-}
-
 async function isUsableCachedImage(filePath: string): Promise<boolean> {
   try {
-    const fileStat = await stat(filePath);
-    return fileStat.isFile()
-      && fileStat.size > 0
-      && fileStat.size <= MAX_TRANSCRIPT_IMAGE_BYTES;
+    const { handle, stats } = await openSafeRegularFile(filePath);
+    await handle.close().catch(() => undefined);
+    return stats.isFile()
+      && stats.size > 0
+      && stats.size <= MAX_TRANSCRIPT_IMAGE_BYTES;
   } catch {
     return false;
   }
@@ -1466,21 +1498,34 @@ async function adoptSiblingCachedMarkdownLinkedImage(
   response: AppServerReadThreadResponse,
   deps: TranscriptImageMaterializerDependencies,
 ): Promise<boolean> {
+  const expectedMimeType = mimeTypeForImagePath(filePath);
+  if (!expectedMimeType) {
+    return false;
+  }
   const request = { backend: response.backend, threadId: response.threadId };
   const siblingRoots = await deps.resolveSiblingRoots?.(request) ?? [];
   for (const siblingRoot of siblingRoots) {
     const siblingPath = path.join(siblingRoot, path.basename(filePath));
-    // A regular file only: a symlink here could name any file on disk, and
-    // the copy would launder it past the protocol's root containment.
-    if (!await isRegularFile(siblingPath) || !await isUsableCachedImage(siblingPath)) {
+    // Open with O_NOFOLLOW | O_NONBLOCK and validate the bytes: a symlink or
+    // disguised non-image here must never be laundered into the active cache.
+    let bytes: Buffer;
+    try {
+      ({ bytes } = await readSafeRegularFileBounded(siblingPath, {
+        maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+        minBytes: 1,
+      }));
+    } catch {
+      continue;
+    }
+    if (!isValidImageContentForMimeType(bytes, expectedMimeType)) {
       continue;
     }
     // Staged and renamed, so a concurrent read never finds a partial copy at
     // the cache path and serves it as complete.
-    const stagingPath = `${filePath}.${process.pid}.${Date.now()}.adopting`;
+    const stagingPath = `${filePath}.${randomUUID()}.adopting`;
     try {
       await deps.mkdir(path.dirname(filePath), { recursive: true });
-      await copyFile(siblingPath, stagingPath);
+      await writeFile(stagingPath, bytes, { mode: 0o600, flag: "wx" });
       await rename(stagingPath, filePath);
       return true;
     } catch {
@@ -1562,14 +1607,14 @@ async function readMarkdownLinkedTranscriptImage(
 
   let buffer: Buffer;
   try {
-    buffer = await readFile(resolution.path);
+    ({ bytes: buffer } = await readSafeRegularFileBounded(resolution.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
   } catch {
     return undefined;
   }
-  if (
-    buffer.byteLength === 0
-    || buffer.byteLength > MAX_TRANSCRIPT_IMAGE_BYTES
-  ) {
+  if (!isValidImageContentForMimeType(buffer, resolution.mimeType)) {
     return undefined;
   }
 
@@ -1794,14 +1839,31 @@ function localImageLinkPath(destination: string): string | undefined {
         parsed.hostname = "";
       }
       const filePath = stripOptionalFileLineSuffix(fileURLToPath(parsed));
+      // Keep Windows device-namespace paths raw so the safety guard rejects
+      // them instead of letting `path.resolve` alter their prefix.
+      if (/^[\\/]{2}[?.](?:[\\/]|$)/.test(filePath)) {
+        return filePath;
+      }
       return path.resolve(filePath);
     } catch {
       return undefined;
     }
   }
 
+  const decoded = safelyDecodeUriComponent(trimmed);
+  if (/^\\\\/.test(trimmed) || /^\/\/(?!\/)/.test(trimmed) || /^[\\/]{2}(?!\/)/.test(decoded)) {
+    // Reject protocol-relative, mixed-slash, and UNC paths on POSIX before
+    // `path.posix.resolve` can collapse `//host/share` (or `/%2fhost/share`)
+    // into `/host/share`. On Windows, preserve the UNC/device path so the
+    // pre-FS guard checks approved share/WSL roots and rejects device prefixes.
+    if (process.platform !== "win32") {
+      return undefined;
+    }
+    return stripOptionalFileLineSuffix(decoded);
+  }
+
   if (path.isAbsolute(trimmed)) {
-    return path.resolve(stripOptionalFileLineSuffix(safelyDecodeUriComponent(trimmed)));
+    return path.resolve(stripOptionalFileLineSuffix(decoded));
   }
 
   if (trimmed.startsWith("~/")) {
@@ -1969,24 +2031,6 @@ export async function resolveTranscriptImageProtocolRequest(
   return await resolveTranscriptImageFile(sourcePath, options);
 }
 
-/** Opens a resolved local transcript image without following symlinks and enforces size bounds. */
-export async function readLocalTranscriptImageBytes(filePath: string): Promise<Buffer> {
-  const file = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const fileStat = await file.stat();
-    if (
-      !fileStat.isFile()
-      || fileStat.size === 0
-      || fileStat.size > MAX_TRANSCRIPT_IMAGE_BYTES
-    ) {
-      throw new Error("Transcript image size is not supported");
-    }
-    return await file.readFile();
-  } finally {
-    await file.close();
-  }
-}
-
 export async function readTranscriptImageProtocolRequest(
   requestUrl: string,
   options?: TranscriptImageProtocolOptions,
@@ -1999,7 +2043,21 @@ export async function readTranscriptImageProtocolRequest(
     throw new Error(resolution.message);
   }
 
-  const bytes = await readLocalTranscriptImageBytes(resolution.path);
+  let bytes: Buffer;
+  try {
+    ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
+  } catch (error) {
+    if (error instanceof SafeFileReadError) {
+      throw new Error("transcript image size is not supported", { cause: error });
+    }
+    throw error;
+  }
+  if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
+    throw new Error("unsupported transcript image content");
+  }
   return {
     dataBase64: bytes.toString("base64"),
     mimeType: resolution.mimeType,
@@ -2033,7 +2091,21 @@ export async function readTranscriptImageForRenderer(
   const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
   if (!resolution.ok) throw new Error(resolution.message);
 
-  const bytes = await readLocalTranscriptImageBytes(resolution.path);
+  let bytes: Buffer;
+  try {
+    ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
+      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+      minBytes: 1,
+    }));
+  } catch (error) {
+    if (error instanceof SafeFileReadError) {
+      throw new Error("Transcript image size is not supported", { cause: error });
+    }
+    throw error;
+  }
+  if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
+    throw new Error("Unsupported transcript image content");
+  }
   return {
     dataBase64: bytes.toString("base64"),
     mimeType: resolution.mimeType,
@@ -2078,13 +2150,69 @@ function decodeTranscriptImageProtocolRequest(requestUrl: string): string | unde
   }
 }
 
+type TranscriptImageRootCache = {
+  canonicalPwragentRoots?: Promise<string[]>;
+  canonicalCodexRoots?: Promise<string[]>;
+  canonicalRootByPath: Map<string, Promise<string | undefined>>;
+};
+
+function createTranscriptImageRootCache(): TranscriptImageRootCache {
+  return {
+    canonicalRootByPath: new Map(),
+  };
+}
+
+function getCachedCanonicalPwragentRoots(
+  options?: TranscriptImageProtocolOptions,
+  cache?: TranscriptImageRootCache,
+): Promise<string[]> {
+  if (!cache || options?.env !== undefined || options?.homeDir !== undefined) {
+    return resolveCanonicalPwragentRoots({
+      env: options?.env,
+      homeDir: options?.homeDir,
+    });
+  }
+  cache.canonicalPwragentRoots ??= resolveCanonicalPwragentRoots();
+  return cache.canonicalPwragentRoots;
+}
+
+function getCachedCanonicalCodexRoots(
+  options?: TranscriptImageProtocolOptions,
+  cache?: TranscriptImageRootCache,
+): Promise<string[]> {
+  const resolveCodexRoots = async (): Promise<string[]> => {
+    const roots = collectTranscriptImageRoots(options);
+    const resolved = await Promise.all(
+      roots.map((root) => realpath(root).catch(() => undefined)),
+    );
+    return resolved.filter((root): root is string => root !== undefined);
+  };
+  if (!cache || options?.env !== undefined || options?.homeDir !== undefined) {
+    return resolveCodexRoots();
+  }
+  cache.canonicalCodexRoots ??= resolveCodexRoots();
+  return cache.canonicalCodexRoots;
+}
+
 async function resolveTranscriptImageFile(
   sourcePath: string,
   options?: TranscriptImageProtocolOptions,
+  rootCache?: TranscriptImageRootCache,
 ): Promise<TranscriptImageFileResolution> {
   const mimeType = mimeTypeForImagePath(sourcePath);
   if (!mimeType) {
     return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+
+  const approvedRoots = options?.additionalAllowedRoots;
+  const preCheck = checkHostFilePathSafety(sourcePath, {
+    approvedRoots,
+    allowProfileAssetSubdirectories: true,
+    env: options?.env,
+    homeDir: options?.homeDir,
+  });
+  if (!preCheck.ok) {
+    return { ok: false, status: 403, message: "transcript image path is not allowed" };
   }
 
   let resolvedPath: string;
@@ -2094,37 +2222,128 @@ async function resolveTranscriptImageFile(
     return { ok: false, status: 404, message: "transcript image not found" };
   }
 
-  let fileStat;
-  try {
-    fileStat = await stat(resolvedPath);
-  } catch {
-    return { ok: false, status: 404, message: "transcript image not found" };
+  const canonicalPwragentRoots = await getCachedCanonicalPwragentRoots(options, rootCache);
+  // Only canonicalize `approvedRoots` prior to `postCheck` when `resolvedPath`
+  // itself is a UNC/WSL path that needs share/distro root matching. Local
+  // profile assets skip root canonicalization altogether.
+  let canonicalApprovedRoots: string[] | undefined;
+  if (approvedRoots?.length && (isWslUncPrefix(resolvedPath) || isNetworkUncPrefix(resolvedPath))) {
+    canonicalApprovedRoots = await resolveCanonicalSafeRoots(approvedRoots, rootCache);
   }
-
-  if (!fileStat.isFile()) {
-    return { ok: false, status: 404, message: "transcript image not found" };
-  }
-
-  if (!(await isAllowedTranscriptImagePath(resolvedPath, options))) {
+  const postCheck = checkHostFilePathSafety(resolvedPath, {
+    approvedRoots: canonicalApprovedRoots
+      ? [...(approvedRoots ?? []), ...canonicalApprovedRoots]
+      : approvedRoots,
+    allowProfileAssetSubdirectories: true,
+    env: options?.env,
+    homeDir: options?.homeDir,
+    canonicalPwragentRoots,
+  });
+  if (!postCheck.ok) {
     return { ok: false, status: 403, message: "transcript image path is not allowed" };
   }
 
-  return { ok: true, path: resolvedPath, mimeType };
+  // Symlinks must also resolve to a supported image extension so a `.png` or
+  // `.svg` link cannot point at a secret file or SQLite database.
+  const resolvedMimeType = mimeTypeForImagePath(resolvedPath);
+  if (!resolvedMimeType) {
+    return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+
+  if (
+    !(await isAllowedTranscriptImagePath(
+      resolvedPath,
+      options,
+      canonicalPwragentRoots,
+      canonicalApprovedRoots,
+      rootCache,
+    ))
+  ) {
+    return { ok: false, status: 403, message: "transcript image path is not allowed" };
+  }
+
+  // Probe the header via O_RDONLY | O_NOFOLLOW | O_NONBLOCK + fstat().isFile()
+  // so FIFOs/devices cannot hang and disguised non-image files are rejected.
+  // Read `SVG_HEADER_PROBE_BYTES + 1` for SVGs so `isValidSvgContent` can tell
+  // when a valid opening `<svg ...>` tag continues past the 4 KiB window.
+  const probeBytes = resolvedMimeType === "image/svg+xml"
+    ? SVG_HEADER_PROBE_BYTES + 1
+    : RASTER_HEADER_PROBE_BYTES;
+  let probe: { bytes: Buffer; stats: Awaited<ReturnType<typeof stat>> };
+  try {
+    probe = await readSafeRegularFilePrefix(resolvedPath, probeBytes);
+  } catch {
+    return { ok: false, status: 404, message: "transcript image not found" };
+  }
+  if (probe.stats.size === 0 || probe.stats.size > MAX_TRANSCRIPT_IMAGE_BYTES) {
+    return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+  if (!isValidImageContentForMimeType(probe.bytes, resolvedMimeType)) {
+    return { ok: false, status: 415, message: "unsupported transcript image type" };
+  }
+
+  return { ok: true, path: resolvedPath, mimeType: resolvedMimeType };
+}
+
+async function resolveCanonicalSafeRoots(
+  roots?: readonly string[],
+  cache?: TranscriptImageRootCache,
+): Promise<string[]> {
+  if (!roots?.length) {
+    return [];
+  }
+  const resolved = await Promise.all(
+    roots.map((root) => {
+      const trimmed = root.trim();
+      if (!trimmed) return Promise.resolve(undefined);
+      const cached = cache?.canonicalRootByPath.get(trimmed);
+      if (cached) {
+        return cached;
+      }
+      const safety = checkHostFilePathSafety(trimmed, {
+        approvedRoots: [trimmed],
+        allowProfileAssetSubdirectories: true,
+      });
+      if (!safety.ok) {
+        const denied = Promise.resolve(undefined);
+        cache?.canonicalRootByPath.set(trimmed, denied);
+        return denied;
+      }
+      const pending = realpath(trimmed).catch(() => undefined);
+      cache?.canonicalRootByPath.set(trimmed, pending);
+      return pending;
+    }),
+  );
+  return resolved.filter((root): root is string => root !== undefined);
 }
 
 async function isAllowedTranscriptImagePath(
   resolvedPath: string,
   options?: TranscriptImageProtocolOptions,
+  canonicalPwragentRoots?: readonly string[],
+  canonicalApprovedRoots?: readonly string[],
+  rootCache?: TranscriptImageRootCache,
 ): Promise<boolean> {
-  const roots = collectTranscriptImageRoots(options);
-  for (const root of roots) {
-    let resolvedRoot: string;
-    try {
-      resolvedRoot = await realpath(root);
-    } catch {
-      continue;
-    }
+  if (
+    isAllowedPwrAgentProfileImagePath(resolvedPath, {
+      env: options?.env,
+      homeDir: options?.homeDir,
+      canonicalPwragentRoots,
+    })
+  ) {
+    return true;
+  }
 
+  const approvedCanonical = canonicalApprovedRoots
+    ?? await resolveCanonicalSafeRoots(options?.additionalAllowedRoots, rootCache);
+  for (const resolvedRoot of approvedCanonical) {
+    if (isPathInsideRoot(resolvedPath, resolvedRoot)) {
+      return true;
+    }
+  }
+
+  const codexRoots = await getCachedCanonicalCodexRoots(options, rootCache);
+  for (const resolvedRoot of codexRoots) {
     if (isPathInsideRoot(resolvedPath, resolvedRoot)) {
       return true;
     }
@@ -2138,16 +2357,12 @@ function collectTranscriptImageRoots(options?: TranscriptImageProtocolOptions): 
   const homeDir = options?.homeDir ?? os.homedir();
   const roots = new Set<string>();
 
-  roots.add(path.join(resolvePwragentRoot({ env, homeDir }), "profiles"));
-  roots.add(path.join(resolvePwragentRoot({ env: {}, homeDir }), "profiles"));
+  // Built-in PwrAgent roots are scoped to designated profile asset/image
+  // subdirectories by `isAllowedPwrAgentProfileImagePath`, never the broad
+  // `profiles/` tree. `additionalAllowedRoots` are canonicalized safely in
+  // `resolveCanonicalSafeRoots`.
   roots.add(resolveDefaultCodexHome({ env, homeDir }));
   roots.add(resolveDefaultCodexHome({ env: {}, homeDir }));
-  for (const root of options?.additionalAllowedRoots ?? []) {
-    const trimmed = root.trim();
-    if (trimmed) {
-      roots.add(trimmed);
-    }
-  }
 
   return [...roots];
 }
@@ -2155,10 +2370,10 @@ function collectTranscriptImageRoots(options?: TranscriptImageProtocolOptions): 
 function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
   const relativePath = path.relative(rootPath, targetPath);
   return (
-    relativePath === "" ||
-    (relativePath !== "" &&
-      !relativePath.startsWith("..") &&
-      !path.isAbsolute(relativePath))
+    relativePath === ""
+    || (relativePath !== ".."
+      && !relativePath.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relativePath))
   );
 }
 
