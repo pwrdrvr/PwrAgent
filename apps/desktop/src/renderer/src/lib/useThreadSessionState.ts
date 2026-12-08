@@ -1976,9 +1976,14 @@ function normalizeMessageImageBoundaryText<
   return nextMessage;
 }
 
+const normalizedReadResponses = new WeakSet<AppServerReadThreadResponse>();
+
 function normalizeResponseImageBoundaryText(
   response: AppServerReadThreadResponse
 ): AppServerReadThreadResponse {
+  if (normalizedReadResponses.has(response)) {
+    return response;
+  }
   let changed = Boolean(response.display);
   const entries = response.replay.entries.map((entry) => {
     if (entry.type !== "message") {
@@ -1996,10 +2001,11 @@ function normalizeResponseImageBoundaryText(
   });
 
   if (!changed) {
+    normalizedReadResponses.add(response);
     return response;
   }
 
-  return {
+  const normalized: AppServerReadThreadResponse = {
     ...response,
     replay: {
       ...response.replay,
@@ -2007,6 +2013,8 @@ function normalizeResponseImageBoundaryText(
       messages,
     },
   };
+  normalizedReadResponses.add(normalized);
+  return normalized;
 }
 
 export function resolveConditionalThreadReadResponse(
@@ -2020,12 +2028,17 @@ export function resolveConditionalThreadReadResponse(
     ) {
       throw new Error("Thread owner returned an unchanged page without a matching cached revision.");
     }
-    return normalizeResponseImageBoundaryText({
-      ...previousResponse,
+    const base = normalizedReadResponses.has(previousResponse)
+      ? previousResponse
+      : normalizeResponseImageBoundaryText(previousResponse);
+    const resolved: AppServerReadThreadResponse = {
+      ...base,
       fetchedAt: fetchedResponse.fetchedAt,
       readDurationMs: fetchedResponse.readDurationMs,
       unchanged: false,
-    });
+    };
+    normalizedReadResponses.add(resolved);
+    return resolved;
   }
   if (fetchedResponse.replayDelta) {
     const { preservedPrefixCount, prefixHash } = fetchedResponse.replayDelta;
@@ -2041,16 +2054,36 @@ export function resolveConditionalThreadReadResponse(
     ) {
       throw new Error("Thread owner returned a transcript delta without a matching cached prefix.");
     }
+    const base = normalizedReadResponses.has(previousResponse)
+      ? previousResponse
+      : normalizeResponseImageBoundaryText(previousResponse);
     const { replayDelta: _replayDelta, ...normalizedDelta } =
       normalizeResponseImageBoundaryText(fetchedResponse);
-    const entries = [
-      ...previousResponse.replay.entries.slice(0, preservedPrefixCount),
-      ...normalizedDelta.replay.entries,
-    ];
-    const messages = normalizedDelta.display
-      ? entries.filter((entry): entry is AppServerThreadMessageEntry => entry.type === "message")
-      : normalizedDelta.replay.messages;
-    return {
+    const preservesWholePreviousEntries = preservedPrefixCount === base.replay.entries.length;
+    const entries = preservesWholePreviousEntries && normalizedDelta.replay.entries.length === 0
+      ? base.replay.entries
+      : [
+          ...base.replay.entries.slice(0, preservedPrefixCount),
+          ...normalizedDelta.replay.entries,
+        ];
+    let messages: AppServerReadThreadResponse["replay"]["messages"];
+    if (normalizedDelta.display) {
+      if (preservesWholePreviousEntries) {
+        const appendedMessages = normalizedDelta.replay.entries.filter(
+          (entry): entry is AppServerThreadMessageEntry => entry.type === "message",
+        );
+        messages = appendedMessages.length === 0
+          ? base.replay.messages
+          : [...base.replay.messages, ...appendedMessages];
+      } else {
+        messages = entries.filter(
+          (entry): entry is AppServerThreadMessageEntry => entry.type === "message",
+        );
+      }
+    } else {
+      messages = normalizedDelta.replay.messages;
+    }
+    const resolved: AppServerReadThreadResponse = {
       ...normalizedDelta,
       replay: {
         ...normalizedDelta.replay,
@@ -2058,6 +2091,8 @@ export function resolveConditionalThreadReadResponse(
         messages,
       },
     };
+    normalizedReadResponses.add(resolved);
+    return resolved;
   }
   return normalizeResponseImageBoundaryText(fetchedResponse);
 }

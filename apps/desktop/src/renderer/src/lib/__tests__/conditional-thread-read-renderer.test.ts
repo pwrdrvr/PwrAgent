@@ -72,4 +72,63 @@ describe("resolveConditionalThreadReadResponse", () => {
       /without a matching cached prefix/,
     );
   });
+
+  it("preserves replay array references on unchanged, metadata-only, and non-message delta revisits", () => {
+    const previous = resolveConditionalThreadReadResponse(
+      makeDisplayResponse([
+        { type: "message", id: "e-0", role: "user", text: "Hello" },
+        { type: "activity", id: "e-1", summary: "Ran check", details: [] },
+      ]),
+      undefined,
+    );
+
+    const unchanged = resolveConditionalThreadReadResponse(
+      {
+        backend: "acp:antigravity",
+        threadId: "ag-1",
+        fetchedAt: 2_000,
+        replayRevision: previous.replayRevision,
+        unchanged: true,
+        replay: {
+          entries: [],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      },
+      previous,
+    );
+    expect(unchanged.replay.entries).toBe(previous.replay.entries);
+    expect(unchanged.replay.messages).toBe(previous.replay.messages);
+
+    const metadataOnly = resolveConditionalThreadReadResponse(
+      {
+        ...makeDisplayResponse([]),
+        fetchedAt: 3_000,
+        replayRevision: "c".repeat(64),
+        replayPrefixCheckpoints: previous.replayPrefixCheckpoints,
+        pendingRequest: {
+          method: "item/tool/requestUserInput",
+          params: { threadId: "ag-1", requestId: "req-meta", prompt: "Approve?" },
+        },
+        replayDelta: { preservedPrefixCount: 2, prefixHash: "b".repeat(64) },
+      },
+      previous,
+    );
+    expect(metadataOnly.replay.entries).toBe(previous.replay.entries);
+    expect(metadataOnly.replay.messages).toBe(previous.replay.messages);
+    expect(metadataOnly.pendingRequest?.params.requestId).toBe("req-meta");
+
+    const activityDelta = resolveConditionalThreadReadResponse(
+      {
+        ...makeDisplayResponse([{ type: "activity", id: "e-2", summary: "Next check", details: [] }]),
+        fetchedAt: 4_000,
+        replayRevision: "d".repeat(64),
+        replayPrefixCheckpoints: [{ count: 3, lastEntryId: "e-2", hash: "e".repeat(64) }],
+        replayDelta: { preservedPrefixCount: 2, prefixHash: "b".repeat(64) },
+      },
+      previous,
+    );
+    expect(activityDelta.replay.entries.map((entry) => entry.id)).toEqual(["e-0", "e-1", "e-2"]);
+    expect(activityDelta.replay.messages).toBe(previous.replay.messages);
+  });
 });

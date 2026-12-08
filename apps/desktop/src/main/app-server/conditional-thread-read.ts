@@ -19,18 +19,33 @@ function selectPrefixCheckpointCounts(entries: readonly AppServerThreadEntry[]):
   const length = entries.length;
   if (length === 0) return [];
   const counts = new Set<number>([length]);
-  const firstInProgress = entries.findIndex(isInProgressEntry);
-  if (firstInProgress > 0) {
-    counts.add(firstInProgress);
-  } else if (length > 1) {
+  // Always guard the last entry so streaming updates or final-entry edits
+  // resend 1 entry even if an earlier turn left an unsettled in_progress row.
+  if (length > 1) {
     counts.add(length - 1);
   }
-  const lastTurn = entries[length - 1]?.turn;
-  if (lastTurn?.id && lastTurn.status === "in_progress") {
-    const firstTurnIndex = entries.findIndex((entry) => entry.turn?.id === lastTurn.id);
-    if (firstTurnIndex > 0) {
-      counts.add(firstTurnIndex);
+  const lastTurnId = entries[length - 1]?.turn?.id;
+  let firstLastTurnIndex = -1;
+  if (lastTurnId) {
+    firstLastTurnIndex = entries.findIndex((entry) => entry.turn?.id === lastTurnId);
+    if (firstLastTurnIndex > 0) {
+      counts.add(firstLastTurnIndex);
     }
+  }
+  let firstInProgress = -1;
+  if (firstLastTurnIndex >= 0) {
+    for (let index = firstLastTurnIndex; index < length; index += 1) {
+      if (isInProgressEntry(entries[index]!)) {
+        firstInProgress = index;
+        break;
+      }
+    }
+  }
+  if (firstInProgress < 0) {
+    firstInProgress = entries.findIndex(isInProgressEntry);
+  }
+  if (firstInProgress > 0 && counts.size < MAX_KNOWN_PREFIX_CHECKPOINTS) {
+    counts.add(firstInProgress);
   }
   return [...counts].sort((left, right) => left - right);
 }
@@ -69,15 +84,16 @@ function evaluateReplayPrefixes(
   entries: readonly AppServerThreadEntry[],
   knownPrefixes: readonly ThreadReplayPrefixCheckpoint[] | undefined,
 ): {
+  entriesHash: string;
   checkpoints?: ThreadReplayPrefixCheckpoint[];
   matched?: { count: number; hash: string };
 } {
-  if (entries.length === 0) return {};
   const checkpointCounts = new Set(selectPrefixCheckpointCounts(entries));
   const candidates = sanitizeKnownPrefixes(knownPrefixes, entries);
   const hash = createHash("sha256");
   const checkpoints: ThreadReplayPrefixCheckpoint[] = [];
   let matched: { count: number; hash: string } | undefined;
+  let finalDigest: string | undefined;
 
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]!;
@@ -86,10 +102,14 @@ function evaluateReplayPrefixes(
     hash.update(serialized);
     hash.update("\n");
     const count = index + 1;
+    const isLast = count === entries.length;
     const needCheckpoint = checkpointCounts.has(count);
     const candidate = candidates.get(count);
-    if (!needCheckpoint && !candidate) continue;
-    const digest = hash.copy().digest("hex");
+    if (!isLast && !needCheckpoint && !candidate) continue;
+    const digest = isLast ? hash.digest("hex") : hash.copy().digest("hex");
+    if (isLast) {
+      finalDigest = digest;
+    }
     if (needCheckpoint) {
       checkpoints.push({ count, lastEntryId: entry.id, hash: digest });
     }
@@ -98,6 +118,7 @@ function evaluateReplayPrefixes(
     }
   }
   return {
+    entriesHash: finalDigest ?? hash.digest("hex"),
     ...(checkpoints.length > 0 ? { checkpoints } : {}),
     ...(matched ? { matched } : {}),
   };
@@ -119,6 +140,38 @@ export function conditionalThreadRead(
   knownPrefixes?: readonly ThreadReplayPrefixCheckpoint[],
 ): AppServerReadThreadResponse {
   if (knownRevision === undefined) return response;
+  const supportsPrefixDelta = response.replay.messages.length === 0 && response.replay.entries.length > 0;
+  if (!supportsPrefixDelta) {
+    const revision = createHash("sha256").update(JSON.stringify({
+      ...response,
+      fetchedAt: undefined,
+      readDurationMs: undefined,
+      replayRevision: undefined,
+      replayPrefixCheckpoints: undefined,
+      replayDelta: undefined,
+      unchanged: undefined,
+    })).digest("hex");
+    if (revision === knownRevision) {
+      return {
+        backend: response.backend,
+        threadId: response.threadId,
+        fetchedAt: response.fetchedAt,
+        readDurationMs: response.readDurationMs,
+        replayRevision: revision,
+        unchanged: true,
+        replay: {
+          entries: [],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      };
+    }
+    return { ...response, replayRevision: revision };
+  }
+
+  // Stream-hash entries once to compute both the full-page revision and prefix
+  // checkpoints without allocating a second whole-response JSON string.
+  const { entriesHash, checkpoints, matched } = evaluateReplayPrefixes(response.replay.entries, knownPrefixes);
   const revision = createHash("sha256").update(JSON.stringify({
     ...response,
     fetchedAt: undefined,
@@ -127,6 +180,10 @@ export function conditionalThreadRead(
     replayPrefixCheckpoints: undefined,
     replayDelta: undefined,
     unchanged: undefined,
+    replay: {
+      ...response.replay,
+      entries: entriesHash,
+    },
   })).digest("hex");
   if (revision === knownRevision) {
     return {
@@ -143,10 +200,6 @@ export function conditionalThreadRead(
       },
     };
   }
-  if (response.replay.messages.length > 0 || response.replay.entries.length === 0) {
-    return { ...response, replayRevision: revision };
-  }
-  const { checkpoints, matched } = evaluateReplayPrefixes(response.replay.entries, knownPrefixes);
   if (matched) {
     return {
       ...response,

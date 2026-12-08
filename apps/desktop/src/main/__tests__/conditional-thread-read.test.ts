@@ -153,3 +153,102 @@ it("sends only the appended suffix on a one-entry transcript revisit and preserv
   expect(slid.replayDelta).toBeUndefined();
   expect(slid.replay.entries).toHaveLength(250);
 });
+
+it("serializes transcript entries in a single pass instead of hashing the full page twice", () => {
+  const entries = Array.from({ length: 200 }, (_, i) => ({
+    type: "activity" as const,
+    id: `call_${i}`,
+    summary: `Step ${i}`,
+    status: "completed" as const,
+    turn: { id: `turn-${Math.floor(i / 20) + 1}`, status: "completed" as const },
+    details: [{ id: `d_${i}`, kind: "command" as const, label: `Step ${i}`, command: { displayCommand: "echo", output: "y".repeat(300) } }],
+  }));
+  const base: AppServerReadThreadResponse = {
+    backend: "acp:antigravity",
+    fetchedAt: 100,
+    threadId: "ag-scale",
+    display: { revision: "rev-1", pricing: buildThreadPricingDisplay({}) },
+    replay: {
+      entries,
+      messages: [],
+      pagination: { supportsPagination: true, hasPreviousPage: false },
+    },
+  };
+  const baseBytes = Buffer.byteLength(JSON.stringify(base), "utf8");
+  const measureBytes = <T>(fn: () => T): { result: T; serializedBytes: number } => {
+    const orig = JSON.stringify;
+    let serializedBytes = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      const text = orig(...args);
+      if (typeof text === "string") serializedBytes += Buffer.byteLength(text, "utf8");
+      return text;
+    }) as typeof JSON.stringify;
+    try {
+      return { result: fn(), serializedBytes };
+    } finally {
+      JSON.stringify = orig;
+    }
+  };
+
+  const initial = measureBytes(() => conditionalThreadRead(base, ""));
+  expect(initial.serializedBytes).toBeLessThanOrEqual(Math.ceil(baseBytes * 1.15));
+
+  const added = {
+    ...entries[0]!,
+    id: "call_200",
+    summary: "Step 200",
+  };
+  const delta = measureBytes(() =>
+    conditionalThreadRead(
+      { ...base, fetchedAt: 200, replay: { ...base.replay, entries: [...entries, added] } },
+      initial.result.replayRevision,
+      initial.result.replayPrefixCheckpoints,
+    ),
+  );
+  expect(delta.result.replayDelta?.preservedPrefixCount).toBe(200);
+  expect(delta.serializedBytes).toBeLessThanOrEqual(Math.ceil(baseBytes * 1.15));
+});
+
+it("keeps tail-entry and last-turn checkpoints even with an earlier stale in_progress row or completed last turn", () => {
+  const entries = Array.from({ length: 40 }, (_, i) => ({
+    type: "activity" as const,
+    id: `call_${i}`,
+    summary: `Step ${i}`,
+    // Counterexample: index 2 left stale in_progress from an interrupted earlier turn.
+    status: i === 2 ? ("in_progress" as const) : ("completed" as const),
+    turn: { id: `turn-${Math.floor(i / 10) + 1}`, status: "completed" as const },
+    details: [{ id: `d_${i}`, kind: "command" as const, label: `Step ${i}`, command: { displayCommand: "echo", output: "ok" } }],
+  }));
+  const base: AppServerReadThreadResponse = {
+    backend: "acp:antigravity",
+    fetchedAt: 100,
+    threadId: "ag-checkpoints",
+    display: { revision: "rev-1", pricing: buildThreadPricingDisplay({}) },
+    replay: {
+      entries,
+      messages: [],
+      pagination: { supportsPagination: true, hasPreviousPage: false },
+    },
+  };
+  const initial = conditionalThreadRead(base, "");
+
+  // Mutating only the final entry must still resend 1 entry, not fall back to index 2.
+  const lastMutated = entries.map((entry, idx) => (idx === 39 ? { ...entry, summary: "Step 39 updated" } : entry));
+  const tailDelta = conditionalThreadRead(
+    { ...base, fetchedAt: 200, replay: { ...base.replay, entries: lastMutated } },
+    initial.replayRevision,
+    initial.replayPrefixCheckpoints,
+  );
+  expect(tailDelta.replayDelta?.preservedPrefixCount).toBe(39);
+  expect(tailDelta.replay.entries).toHaveLength(1);
+
+  // Reconciling an earlier entry inside the completed last turn must preserve turns 1-3 (30 entries).
+  const turnReconciled = entries.map((entry, idx) => (idx === 35 ? { ...entry, summary: "Step 35 reconciled" } : entry));
+  const turnDelta = conditionalThreadRead(
+    { ...base, fetchedAt: 300, replay: { ...base.replay, entries: turnReconciled } },
+    initial.replayRevision,
+    initial.replayPrefixCheckpoints,
+  );
+  expect(turnDelta.replayDelta?.preservedPrefixCount).toBe(30);
+  expect(turnDelta.replay.entries).toHaveLength(10);
+});

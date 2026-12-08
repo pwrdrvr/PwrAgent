@@ -216,7 +216,7 @@ function isDeferredActivityInlineCard(
   return entry.details.some((detail) => detail.command?.subAgent
     || (entry.details.length === 1
       && detail.label.trim().toLowerCase() === entry.summary.trim().toLowerCase()
-      && /(?:^|[/.]|__)(?:read_thread|send_message_to_thread|watch_thread_pull_request)$/i.test(detail.command?.rawCommand ?? "")));
+      && /(?:^|[/.]|__)(?:read_thread|send_message_to_thread|watch_thread_pull_request)$/i.test(detail.command?.rawCommand?.trim() ?? "")));
 }
 
 function isDeferrableAcpActivity(
@@ -229,6 +229,8 @@ function isDeferrableAcpActivity(
     || entry.tone
     || isOverlayOwnedTranscriptEntry(entry)
     || entry.id.startsWith("live-")
+    || entry.id.startsWith("turn-failed:")
+    || entry.id.startsWith("acp-retry:")
     || entry.id.startsWith("context-compaction-")
     || entry.id.startsWith("acp-compaction:")
     || entry.id.startsWith("acp-compact:")
@@ -238,7 +240,8 @@ function isDeferrableAcpActivity(
     return false;
   }
   return !entry.details.some((detail) =>
-    Boolean(detail.mcpAppResourceUri)
+    detail.status === "in_progress"
+    || Boolean(detail.mcpAppResourceUri)
     || Boolean(detail.images?.length)
     || Boolean(detail.imageGeneration)
     || Boolean(detail.guardianReview)

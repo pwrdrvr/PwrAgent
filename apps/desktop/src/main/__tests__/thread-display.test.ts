@@ -711,3 +711,53 @@ it("defers completed ACP/Antigravity activity details while keeping inline cards
     expect(projected).not.toHaveProperty("detailsRef");
   }
 });
+
+it("keeps ACP activities inline when any detail is still in_progress or rawCommand has trailing whitespace on an inline card", () => {
+  const bigOutput = "output line\n".repeat(300);
+  const request = {
+    backend: "acp:antigravity" as const,
+    threadId: "ag-thread",
+    display: { resource: "transcript" as const, deferActivityDetails: true },
+  };
+  // Pinned MBT counterexample (seed 1015032540): completed entry shell containing an in_progress detail.
+  const partialActivity = {
+    type: "activity" as const,
+    id: "call_partial_live",
+    summary: "Run command",
+    status: "completed" as const,
+    turn: { id: "turn-1", status: "in_progress" as const },
+    details: [{
+      id: "call_partial_live:d",
+      kind: "command" as const,
+      label: "Run command",
+      status: "in_progress" as const,
+      command: { displayCommand: "pnpm test", rawCommand: "pnpm test", output: bigOutput },
+    }],
+  };
+  const inlineCardWithWhitespace = {
+    type: "activity" as const,
+    id: "call_read_thread",
+    summary: "Read thread",
+    status: "completed" as const,
+    turn: { id: "turn-1", status: "completed" as const },
+    details: [{
+      id: "call_read_thread:d",
+      kind: "read" as const,
+      label: "Read thread",
+      status: "completed" as const,
+      command: {
+        source: "tool" as const,
+        displayCommand: "read_thread",
+        rawCommand: "mcp__pwragent__read_thread ",
+        output: bigOutput,
+      },
+    }],
+  };
+  const data = snapshot(0);
+  data.backend = "acp:antigravity";
+  data.replay.entries = [partialActivity, inlineCardWithWhitespace];
+  data.replay.messages = [];
+  const projected = projectThreadDisplay(data, request).replay.entries;
+  expect(projected[0]).not.toHaveProperty("detailsRef");
+  expect(projected[1]).not.toHaveProperty("detailsRef");
+});
