@@ -14,6 +14,25 @@ import {
   type ParsedTranscriptImageUrl,
 } from "../transcript-image-sources";
 
+it.each([
+  ["C:\\shots\\chart #%25.png", "file:///C:/shots/chart%20%23%2525.png"],
+  ["d:/shots/chart.png", "file:///d:/shots/chart.png"],
+])("normalizes the drive-qualified tool image path %s only for materialization", (input, expected) => {
+  expect(normalizeRenderableDynamicToolImageUrl(input)).toBe(expected);
+  expect(normalizeLiveFallbackDynamicToolImageUrl(input)).toBeUndefined();
+});
+
+it.each([
+  "C:chart.png",
+  "\\shots\\chart.png",
+  "\\\\server\\share\\chart.png",
+  "\\\\?\\C:\\shots\\chart.png",
+  "\tC:\\shots\\chart.png",
+  "C:\\shots\\bad\nchart.png",
+])("rejects the ambiguous or unsafe drive-path input %j", (input) => {
+  expect(normalizeRenderableDynamicToolImageUrl(input)).toBeUndefined();
+});
+
 // Shared has no DOM or Node types. Use the runtime's WHATWG parser as the oracle.
 declare const URL: new (value: string) => {
   origin: string;

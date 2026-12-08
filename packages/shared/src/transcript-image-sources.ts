@@ -497,6 +497,18 @@ export function normalizeSafeToolImageUrl(
   if (options.allowFile && trimmed.startsWith("/")) {
     return hasAsciiControlChar(trimmed) ? undefined : `file://${trimmed}`;
   }
+  if (options.allowFile && /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    // Drive-qualified paths have no URL authority. Escape filename characters
+    // before the main process decodes the URL and applies host path checks.
+    try {
+      const encoded = encodeURI(trimmed.replaceAll("\\", "/"))
+        .replaceAll("#", "%23")
+        .replaceAll("?", "%3F");
+      return `file:///${encoded}`;
+    } catch {
+      return undefined;
+    }
+  }
   if (options.allowPwrSnap && (isPwrSnapResourceUri(trimmed) || isLegacyPwrSnapMediaUrl(trimmed))) {
     return trimmed;
   }
@@ -537,7 +549,7 @@ export function normalizeSafeToolImageUrl(
  * Normalizes renderable `dynamicToolCall` `inputImage` URLs for main-process
  * materialization and hydrated replay (accepts `http://`, `https://`,
  * `file://`, safe raster `data:image/`, `pwragent-image://`, `pwrsnap://`,
- * and POSIX absolute paths converted to `file://`).
+ * and POSIX absolute and Windows drive-qualified paths converted to `file://`).
  */
 export function normalizeRenderableDynamicToolImageUrl(
   value: string | undefined,
