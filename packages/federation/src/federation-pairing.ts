@@ -61,6 +61,7 @@ export const PAIRING_MAX_BODY_BYTES = 2 * 1024;
 export const PAIRING_HANDSHAKE_TTL_MS = 30_000;
 export const PAIRING_MAX_PENDING_HANDSHAKES = 4;
 export const PAIRING_MAX_STARTS_PER_IP_PER_MINUTE = 10;
+export const PAIRING_MAX_RATE_LIMIT_KEYS = 256;
 export const PAIRING_RATE_WINDOW_MS = 60_000;
 export const PAIRING_HKDF_INFO = "pwragent-pair v2";
 
@@ -277,6 +278,7 @@ export class FederationPairingSessions {
   private readonly generateCode: () => string;
   private readonly listeners = new Set<(event: FederationPairingEvent) => void>();
   private session?: ActivePairingSession;
+  private disposed = false;
   private readonly pendingHandshakes = new Map<string, PendingHandshake>();
   private readonly startsByIp = new Map<string, number[]>();
   private claimChain: Promise<void> = Promise.resolve();
@@ -412,6 +414,9 @@ export class FederationPairingSessions {
     fullInvite: string;
     replacedEnrollmentId?: string;
   } {
+    if (this.disposed) {
+      throw new Error("Pairing coordinator is disposed.");
+    }
     this.expireIfNeeded();
     let replacedEnrollmentId: string | undefined;
     if (
@@ -543,13 +548,29 @@ export class FederationPairingSessions {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.listeners.clear();
     this.clearExpiryTimer();
     this.clearPendingHandshakes();
     this.startsByIp.clear();
-    this.listeners.clear();
+    if (
+      this.session
+      && (this.session.state === "open" || this.session.state === "claimed")
+    ) {
+      this.session.state = "cancelled";
+    }
+    this.session = undefined;
   }
 
   handleHello(): PairingHttpResponse {
+    if (this.disposed) {
+      return {
+        status: 404,
+        headers: {
+          [PAIRING_CLOSED_HEADER]: PAIRING_CLOSED_HEADER_VALUE,
+        },
+      };
+    }
     this.expireIfNeeded();
     if (this.session && this.session.state === "open") {
       return {
@@ -572,19 +593,40 @@ export class FederationPairingSessions {
     const now = this.now();
     const key = sanitizeRemoteAddress(remoteAddress) ?? "unknown";
     const cutoff = now - PAIRING_RATE_WINDOW_MS;
-    const recent = (this.startsByIp.get(key) ?? []).filter((ts) => ts > cutoff);
+    const existing = this.startsByIp.get(key);
+    const recent = existing
+      ? existing.filter((ts) => ts > cutoff && ts <= now)
+      : [];
     if (recent.length >= PAIRING_MAX_STARTS_PER_IP_PER_MINUTE) {
+      // Refresh recency so actively rate-limited IPs stay at the tail.
+      this.startsByIp.delete(key);
       this.startsByIp.set(key, recent);
       return false;
     }
     recent.push(now);
+    this.startsByIp.delete(key);
     this.startsByIp.set(key, recent);
-    // Keep rate-limit map bounded against distinct spoofed keys.
-    if (this.startsByIp.size > 256) {
+    // Keep rate-limit map strictly bounded (<= PAIRING_MAX_RATE_LIMIT_KEYS) in
+    // O(1) amortized work: inspect a small prefix for expired keys, then evict
+    // the oldest key if still over budget.
+    if (this.startsByIp.size > PAIRING_MAX_RATE_LIMIT_KEYS) {
+      let scanned = 0;
       for (const [ip, timestamps] of this.startsByIp) {
-        const fresh = timestamps.filter((ts) => ts > cutoff);
-        if (fresh.length === 0) this.startsByIp.delete(ip);
-        else this.startsByIp.set(ip, fresh);
+        scanned += 1;
+        const fresh = timestamps.filter((ts) => ts > cutoff && ts <= now);
+        if (fresh.length === 0) {
+          this.startsByIp.delete(ip);
+        } else if (fresh.length !== timestamps.length) {
+          this.startsByIp.set(ip, fresh);
+        }
+        if (this.startsByIp.size <= PAIRING_MAX_RATE_LIMIT_KEYS || scanned >= 8) {
+          break;
+        }
+      }
+      while (this.startsByIp.size > PAIRING_MAX_RATE_LIMIT_KEYS) {
+        const oldestKey = this.startsByIp.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.startsByIp.delete(oldestKey);
       }
     }
     return true;
@@ -594,13 +636,14 @@ export class FederationPairingSessions {
     body: unknown;
     remoteAddress?: string;
   }): PairingHttpResponse {
-    this.expireIfNeeded();
-    if (!this.recordStartRateLimit(params.remoteAddress)) {
+    if (this.disposed) {
       return {
-        status: 429,
-        body: { error: "rate-limited" },
+        status: 410,
+        headers: { [PAIRING_CLOSED_HEADER]: PAIRING_CLOSED_HEADER_VALUE },
+        body: { error: "closed" },
       };
     }
+    this.expireIfNeeded();
     const session = this.session;
     if (!session) {
       return {
@@ -622,7 +665,13 @@ export class FederationPairingSessions {
         body: { error: "closed" },
       };
     }
-    if (!params.body || typeof params.body !== "object") {
+    if (!this.recordStartRateLimit(params.remoteAddress)) {
+      return {
+        status: 429,
+        body: { error: "rate-limited" },
+      };
+    }
+    if (!params.body || typeof params.body !== "object" || Array.isArray(params.body)) {
       return { status: 400, body: { error: "invalid-request" } };
     }
     const payload = params.body as Record<string, unknown>;
@@ -643,22 +692,26 @@ export class FederationPairingSessions {
     let sidBytes: Buffer | undefined;
     let hostScalar: Buffer | undefined;
     let hostPublic: Buffer | null = null;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const candidateSid = randomBytes(SESSION_ID_BYTES);
-      const generator = calculateCpace255Generator({
-        prs,
-        ci: PAIRING_CPACE_CI,
-        sid: candidateSid,
-      });
-      const candidateScalar = sampleCpace255Scalar();
-      const candidatePublic = cpace255ScalarMultVfy(candidateScalar, generator);
-      if (candidatePublic) {
-        sidBytes = candidateSid;
-        hostScalar = candidateScalar;
-        hostPublic = candidatePublic;
-        break;
+    try {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const candidateSid = randomBytes(SESSION_ID_BYTES);
+        const generator = calculateCpace255Generator({
+          prs,
+          ci: PAIRING_CPACE_CI,
+          sid: candidateSid,
+        });
+        const candidateScalar = sampleCpace255Scalar();
+        const candidatePublic = cpace255ScalarMultVfy(candidateScalar, generator);
+        if (candidatePublic) {
+          sidBytes = candidateSid;
+          hostScalar = candidateScalar;
+          hostPublic = candidatePublic;
+          break;
+        }
+        candidateScalar.fill(0);
       }
-      candidateScalar.fill(0);
+    } finally {
+      prs.fill(0);
     }
     if (!sidBytes || !hostScalar || !hostPublic) {
       return { status: 500, body: { error: "internal-error" } };
@@ -710,8 +763,11 @@ export class FederationPairingSessions {
     body: unknown;
     remoteAddress?: string;
   }): Promise<PairingHttpResponse> {
+    if (this.disposed) {
+      return { status: 410, body: { error: "closed" } };
+    }
     this.expireIfNeeded();
-    if (!params.body || typeof params.body !== "object") {
+    if (!params.body || typeof params.body !== "object" || Array.isArray(params.body)) {
       return { status: 400, body: { error: "invalid-request" } };
     }
     const payload = params.body as Record<string, unknown>;
@@ -794,8 +850,11 @@ export class FederationPairingSessions {
         sid: handshake.sidBytes,
       }));
 
-      // Re-check session liveness after awaiting HKDF (a cancel, restart, or
-      // expiry could have landed while KDF ran).
+      // Re-check session liveness after awaiting HKDF (a cancel, restart,
+      // dispose, or expiry could have landed while KDF ran).
+      if (this.disposed) {
+        return { status: 410, body: { error: "closed" } };
+      }
       this.expireIfNeeded();
       const liveSession = this.session;
       if (liveSession !== session) {
@@ -987,7 +1046,7 @@ export function classifyPairingHelloResponse(params: {
   } catch {
     return { kind: "wrong-server" };
   }
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { kind: "wrong-server" };
   }
   const obj = parsed as Record<string, unknown>;
@@ -1154,7 +1213,7 @@ export async function runFederationPairingHandshake(params: {
   let startJson: Record<string, unknown> | undefined;
   try {
     const parsed: unknown = JSON.parse(startRes.text);
-    if (parsed && typeof parsed === "object") {
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       startJson = parsed as Record<string, unknown>;
     }
   } catch {
@@ -1185,6 +1244,9 @@ export async function runFederationPairingHandshake(params: {
   if (startRes.response.status !== 200 || !startJson) {
     return { ok: false, errorCode: "wrong-server" };
   }
+  if (typeof startJson.v !== "number") {
+    return { ok: false, errorCode: "wrong-server" };
+  }
   if (startJson.v !== FEDERATION_PAIRING_PROTOCOL_VERSION) {
     return { ok: false, errorCode: "version" };
   }
@@ -1207,11 +1269,17 @@ export async function runFederationPairingHandshake(params: {
     return { ok: false, errorCode: "wrong-server" };
   }
 
-  const generator = calculateCpace255Generator({
-    prs: Buffer.from(normalized.normalized, "utf8"),
-    ci: PAIRING_CPACE_CI,
-    sid: sidBytes,
-  });
+  const prs = Buffer.from(normalized.normalized, "utf8");
+  let generator: Buffer;
+  try {
+    generator = calculateCpace255Generator({
+      prs,
+      ci: PAIRING_CPACE_CI,
+      sid: sidBytes,
+    });
+  } finally {
+    prs.fill(0);
+  }
   const clientScalar = sampleCpace255Scalar();
   let clientPublic: Buffer | null = null;
   let sharedPoint: Buffer | null = null;
@@ -1270,7 +1338,7 @@ export async function runFederationPairingHandshake(params: {
     let claimJson: Record<string, unknown> | undefined;
     try {
       const parsed: unknown = JSON.parse(claimRes.text);
-      if (parsed && typeof parsed === "object") {
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         claimJson = parsed as Record<string, unknown>;
       }
     } catch {

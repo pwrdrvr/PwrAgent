@@ -318,11 +318,14 @@ export function calculateCpace255Generator(params: {
     sid: params.sid,
     blockSizeBytes: CPACE255_HASH_BLOCK_BYTES,
   });
-  const hash32 = createHash("sha512")
-    .update(genStr)
-    .digest()
-    .subarray(0, CPACE255_FIELD_SIZE_BYTES);
-  return elligator2Curve25519(hash32);
+  let digest: Buffer | undefined;
+  try {
+    digest = createHash("sha512").update(genStr).digest();
+    return elligator2Curve25519(digest.subarray(0, CPACE255_FIELD_SIZE_BYTES));
+  } finally {
+    genStr.fill(0);
+    digest?.fill(0);
+  }
 }
 
 export function sampleCpace255Scalar(): Buffer {
@@ -346,9 +349,10 @@ export function cpace255ScalarMultVfy(
   ) {
     return null;
   }
+  const pkcs8Der = Buffer.concat([X25519_PKCS8_PREFIX, scalar]);
   try {
     const privateKey = createPrivateKey({
-      key: Buffer.concat([X25519_PKCS8_PREFIX, scalar]),
+      key: pkcs8Der,
       format: "der",
       type: "pkcs8",
     });
@@ -364,6 +368,8 @@ export function cpace255ScalarMultVfy(
     return out;
   } catch {
     return null;
+  } finally {
+    pkcs8Der.fill(0);
   }
 }
 
@@ -381,9 +387,12 @@ export function deriveCpace255Isk(params: {
   adb: Buffer;
 }): Buffer {
   const transcriptIr = lvCat(params.ya, params.ada, params.yb, params.adb);
-  const iskInput = Buffer.concat([
-    lvCat(CPACE255_DSI_ISK, params.sid, params.k),
-    transcriptIr,
-  ]);
-  return createHash("sha512").update(iskInput).digest();
+  const header = lvCat(CPACE255_DSI_ISK, params.sid, params.k);
+  const iskInput = Buffer.concat([header, transcriptIr]);
+  try {
+    return createHash("sha512").update(iskInput).digest();
+  } finally {
+    header.fill(0);
+    iskInput.fill(0);
+  }
 }

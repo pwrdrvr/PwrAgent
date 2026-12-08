@@ -14,6 +14,8 @@ import {
   cpace255ScalarMultVfy,
   deriveCpace255Isk,
   elligator2Curve25519,
+  lvCat,
+  prependLen,
   sampleCpace255Scalar,
 } from "@pwragent/federation/cpace-x25519";
 import {
@@ -1616,5 +1618,212 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
       headers: { Authorization: "Bearer expired" },
     });
     expect(startAuthFail).toEqual({ ok: false, errorCode: "auth-required" });
+  });
+
+  it("matches draft-irtf-cfrg-cpace-21 Appendix A.1.2/A.1.4 prepend_len, lv_cat, and zero-padding boundary", () => {
+    expect(prependLen(Buffer.alloc(0)).toString("hex")).toBe("00");
+    expect(prependLen(Buffer.from("1234", "ascii")).toString("hex")).toBe("0431323334");
+    const seq127 = Buffer.from(Array.from({ length: 127 }, (_, i) => i));
+    const enc127 = prependLen(seq127);
+    expect(enc127.length).toBe(128);
+    expect(enc127[0]).toBe(0x7f);
+    expect(enc127.subarray(1).equals(seq127)).toBe(true);
+
+    const seq128 = Buffer.from(Array.from({ length: 128 }, (_, i) => i));
+    const enc128 = prependLen(seq128);
+    expect(enc128.length).toBe(130);
+    expect(enc128[0]).toBe(0x80);
+    expect(enc128[1]).toBe(0x01);
+    expect(enc128.subarray(2).equals(seq128)).toBe(true);
+
+    expect(
+      lvCat(
+        Buffer.from("1234", "ascii"),
+        Buffer.from("5", "ascii"),
+        Buffer.alloc(0),
+        Buffer.from("678", "ascii"),
+      ).toString("hex"),
+    ).toBe("043132333401350003363738");
+
+    // Long PRS (> blockSizeBytes - dsiEncoded.length - 1) produces zero-length zpad (0x00).
+    const longPrs = Buffer.alloc(120, 0x41);
+    const genStr = buildCpaceGeneratorString({
+      prs: longPrs,
+      ci: Buffer.from("ci", "ascii"),
+      sid: Buffer.from("sid", "ascii"),
+    });
+    expect(genStr.equals(
+      lvCat(
+        Buffer.from("CPace255", "ascii"),
+        longPrs,
+        Buffer.alloc(0),
+        Buffer.from("ci", "ascii"),
+        Buffer.from("sid", "ascii"),
+      ),
+    )).toBe(true);
+  });
+
+  it("scaling audit: bounds startsByIp table to <= 256 active keys in O(1) per request and skips allocation when closed", () => {
+    const clock = { now: 1_700_000_000_000 };
+    const coordinator = new FederationPairingSessions({
+      now: () => clock.now,
+    });
+    const internal = coordinator as unknown as {
+      startsByIp: Map<string, number[]>;
+      pendingHandshakes: Map<string, unknown>;
+    };
+    try {
+      // Closed session: 500 distinct IPs must not allocate any rate-limit state.
+      for (let i = 0; i < 500; i += 1) {
+        const res = coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: `2001:db8::${i.toString(16)}`,
+        });
+        expect(res.status).toBe(410);
+      }
+      expect(internal.startsByIp.size).toBe(0);
+
+      // Open session: burst of 1,000 distinct IPs in a single 60s window must keep
+      // startsByIp strictly bounded to <= 256 entries (no unbounded growth or O(N^2) scan).
+      coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      for (let i = 0; i < 1_000; i += 1) {
+        coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: `2001:db8:1::${i.toString(16)}`,
+        });
+      }
+      expect(internal.startsByIp.size).toBeLessThanOrEqual(256);
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("DST backward clock jump: NTP step-back does not pin rate-limit timestamps in the future", () => {
+    const clock = { now: 1_700_000_120_000 };
+    const coordinator = new FederationPairingSessions({
+      now: () => clock.now,
+    });
+    try {
+      coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      // Send 10 malformed/version-mismatched /start requests from the same IP to fill its 10/min quota.
+      for (let i = 0; i < 10; i += 1) {
+        const res = coordinator.handleStart({
+          body: { v: 1 },
+          remoteAddress: "100.64.8.1",
+        });
+        expect(res.status).toBe(400);
+      }
+      // 11th request at same timestamp is rate-limited.
+      expect(
+        coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: "100.64.8.1",
+        }).status,
+      ).toBe(429);
+
+      // Simulate backward clock jump of 2 minutes (e.g. NTP step-back).
+      clock.now -= 120_000;
+      const afterStepBack = coordinator.handleStart({
+        body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+        remoteAddress: "100.64.8.1",
+      });
+      expect(afterStepBack.status).toBe(200);
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("DST async seam: dispose() before or during in-flight handleClaim aborts invite release and closes post-dispose routes", async () => {
+    for (const yieldBeforeDispose of [false, true]) {
+      const coordinator = new FederationPairingSessions();
+      const started = coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      const startRes = coordinator.handleStart({
+        body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+        remoteAddress: "100.64.7.1",
+      });
+      expect(startRes.status).toBe(200);
+      const prepared = await prepareClientClaim({
+        startBody: startRes.body!,
+        code: started.session.code,
+      });
+
+      const claimPromise = coordinator.handleClaim({
+        body: {
+          v: FEDERATION_PAIRING_PROTOCOL_VERSION,
+          sessionId: prepared.sessionId,
+          clientPublic: prepared.clientPublic.toString("base64url"),
+          mac: prepared.claimMac.toString("base64url"),
+        },
+        remoteAddress: "100.64.7.1",
+      });
+      if (yieldBeforeDispose) {
+        // Yield a microtask so evaluateClaimSerialized advances past
+        // deletePendingHandshake and suspends inside async HKDF.
+        await Promise.resolve();
+      }
+      coordinator.dispose();
+
+      const claimRes = await claimPromise;
+      expect(claimRes).toEqual({ status: 410, body: { error: "closed" } });
+      expect(coordinator.handleHello().status).toBe(404);
+      expect(
+        coordinator.handleStart({
+          body: { v: FEDERATION_PAIRING_PROTOCOL_VERSION },
+          remoteAddress: "100.64.7.2",
+        }).status,
+      ).toBe(410);
+      expect(() =>
+        coordinator.start({
+          invite: makeSampleInvite(),
+          permissionRole: "contained",
+        }),
+      ).toThrow(/disposed/i);
+    }
+  });
+
+  it("boundary parity: non-PwrAgent 200 JSON responses on /start classify as wrong-server (not version) and reject arrays", async () => {
+    const nonPwrAgentBodies = ["{}", '{"ok":true}', "[]", '{"v":"2"}', "null"];
+    for (const body of nonPwrAgentBodies) {
+      const fetchImpl: PairingFetch = async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      const res = await runFederationPairingHandshake({
+        baseUrl: "http://100.64.0.1:47830/pwragent-pair",
+        code: "K7M4-R9T2",
+        fetchImpl,
+      });
+      expect(res).toEqual({ ok: false, errorCode: "wrong-server" });
+    }
+
+    // Server-side /start and /claim reject arrays and missing-v payloads as invalid-request (not unsupported-version).
+    const coordinator = new FederationPairingSessions();
+    try {
+      coordinator.start({
+        invite: makeSampleInvite(),
+        permissionRole: "contained",
+      });
+      expect(
+        coordinator.handleStart({ body: [], remoteAddress: "100.64.6.1" }),
+      ).toEqual({ status: 400, body: { error: "invalid-request" } });
+      expect(
+        coordinator.handleStart({ body: {}, remoteAddress: "100.64.6.2" }),
+      ).toEqual({ status: 400, body: { error: "invalid-request" } });
+      expect(
+        await coordinator.handleClaim({ body: [], remoteAddress: "100.64.6.3" }),
+      ).toEqual({ status: 400, body: { error: "invalid-request" } });
+    } finally {
+      coordinator.dispose();
+    }
   });
 });
