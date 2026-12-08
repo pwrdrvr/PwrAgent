@@ -43,6 +43,8 @@ export type ServiceInboundForward = { serviceId: string; peerLabels: string[] };
 export type ServiceUiResponse = {
   services: ThreadService[];
   forwards: ServiceForward[];
+  /** True when a background watch was superseded or closed before it finished. */
+  cancelled?: boolean;
   /** Whether the owning machine allows peers to forward its ports. "unknown"
    * covers owners that predate the permission summary. */
   forwarding?: "allowed" | "blocked" | "unknown";

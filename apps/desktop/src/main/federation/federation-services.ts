@@ -88,6 +88,7 @@ function id(value: unknown): string {
 export class FederationServices {
   private readonly services = new Map<string, ThreadService>();
   private readonly leases = new Map<string, Lease>();
+  private readonly leasesByService = new Map<string, Set<Lease>>();
   private readonly streams = new Map<string, Stream>();
   private readonly sessionId = randomUUID();
   private readonly timer: ReturnType<typeof setInterval>;
@@ -145,7 +146,11 @@ export class FederationServices {
     this.prune();
     // Ordinary thread viewers poll too. Only declarations need authoritative
     // membership checks; an empty inventory must not scan provider history.
-    if (![...this.services.values()].some((entry) => sameThread(entry, thread))) return [];
+    let hasThreadService = false;
+    for (const entry of this.services.values()) {
+      if (sameThread(entry, thread)) { hasThreadService = true; break; }
+    }
+    if (!hasThreadService) return [];
     if (!await this.options.threadExists(thread)) {
       for (const service of this.services.values()) if (sameThread(service, thread)) this.remove(thread, service.serviceId);
       return [];
@@ -160,7 +165,7 @@ export class FederationServices {
     if (!service) return;
     if (!sameThread(service, thread)) throw new Error("Service does not belong to this thread.");
     this.services.delete(serviceId);
-    for (const lease of this.leases.values()) if (lease.service.serviceId === serviceId) this.release(lease.peerId, lease.leaseId);
+    for (const lease of [...(this.leasesByService.get(serviceId) ?? [])]) this.release(lease.peerId, lease.leaseId);
   }
 
   async lease(peerId: string, thread: ServiceThread, serviceId: string): Promise<{ leaseId: string }> {
@@ -172,16 +177,24 @@ export class FederationServices {
       throw new Error("Service forwarding lease limit reached.");
     }
     const leaseId = randomUUID();
-    this.leases.set(leaseId, { leaseId, service, peerId, expiresAt: this.now() + SERVICE_LEASE_MS });
+    const record: Lease = { leaseId, service, peerId, expiresAt: this.now() + SERVICE_LEASE_MS };
+    this.leases.set(leaseId, record);
+    let serviceLeases = this.leasesByService.get(service.serviceId);
+    if (!serviceLeases) this.leasesByService.set(service.serviceId, serviceLeases = new Set());
+    serviceLeases.add(record);
     return { leaseId };
   }
 
   /** Distinct peers that currently hold a lease on the service. */
   leaseHolders(serviceId: string): string[] {
+    const serviceLeases = this.leasesByService.get(serviceId);
+    if (!serviceLeases?.size) return [];
     const now = this.now();
-    return [...new Set([...this.leases.values()]
-      .filter((lease) => lease.service.serviceId === serviceId && lease.expiresAt > now)
-      .map((lease) => lease.peerId))];
+    const holders = new Set<string>();
+    for (const lease of serviceLeases) {
+      if (lease.expiresAt > now) holders.add(lease.peerId);
+    }
+    return [...holders];
   }
 
   renew(peerId: string, leaseId: string): void {
@@ -193,6 +206,11 @@ export class FederationServices {
     if (!lease) return;
     if (lease.peerId !== peerId) throw new Error("Service lease belongs to another viewer.");
     this.leases.delete(leaseId);
+    const serviceLeases = this.leasesByService.get(lease.service.serviceId);
+    if (serviceLeases) {
+      serviceLeases.delete(lease);
+      if (!serviceLeases.size) this.leasesByService.delete(lease.service.serviceId);
+    }
     for (const stream of this.streams.values()) {
       if (stream.lease === lease) this.close(peerId, stream.streamId, "Service forwarding permission expired or was revoked.");
     }
@@ -391,6 +409,7 @@ export class FederationServices {
     this.disposed = true;
     clearInterval(this.timer);
     for (const lease of this.leases.values()) this.release(lease.peerId, lease.leaseId);
+    this.leasesByService.clear();
     this.services.clear();
   }
 
@@ -417,7 +436,7 @@ export class FederationServices {
     return stream;
   }
   private prune(): void {
-    if (!this.options.allowForwarding()) this.revokeForwards();
+    if (this.leases.size > 0 && !this.options.allowForwarding()) this.revokeForwards();
     for (const service of this.services.values()) if (service.expiresAt <= this.now()) this.remove(service, service.serviceId);
     for (const lease of this.leases.values()) if (lease.expiresAt <= this.now()) this.release(lease.peerId, lease.leaseId);
     for (const stream of this.streams.values()) {

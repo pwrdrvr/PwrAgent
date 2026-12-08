@@ -469,3 +469,42 @@ it("passes HTTPS through to the app and retains normal certificate validation", 
   await expect(read()).rejects.toThrow();
   expect(await read(tls.cert)).toBe("TLS fixture");
 });
+
+it("avoids reading allowForwarding when idle and indexes lease holders per service", async () => {
+  let allowChecks = 0;
+  let now = 10_000;
+  const service = new FederationServices({
+    instanceId: "owner",
+    allowForwarding: () => { allowChecks += 1; return true; },
+    threadExists: async () => true,
+    now: () => now,
+  });
+  cleanups.push(() => service.dispose());
+
+  // Repeated idle list() polls on threads with no leases must not read forwarding settings.
+  for (let i = 0; i < 10; i++) {
+    await expect(service.list(thread)).resolves.toEqual([]);
+  }
+  expect(allowChecks).toBe(0);
+
+  // Advertising and leasing indexes holders per service and clears them on release, expiry, and remove.
+  const first = await service.advertise(thread, { port: 4100, name: "One", protocol: "http" });
+  const second = await service.advertise(thread, { port: 4101, name: "Two", protocol: "http" });
+  const lease1a = await service.lease("peer-a", thread, first.serviceId);
+  const lease1b = await service.lease("peer-b", thread, first.serviceId);
+  const lease2 = await service.lease("peer-c", thread, second.serviceId);
+  expect(service.leaseHolders(first.serviceId).sort()).toEqual(["peer-a", "peer-b"]);
+  expect(service.leaseHolders(second.serviceId)).toEqual(["peer-c"]);
+
+  service.release("peer-a", lease1a.leaseId);
+  expect(service.leaseHolders(first.serviceId)).toEqual(["peer-b"]);
+  expect(service.leaseHolders(second.serviceId)).toEqual(["peer-c"]);
+
+  service.remove(thread, second.serviceId);
+  expect(service.leaseHolders(second.serviceId)).toEqual([]);
+  expect(() => service.renew("peer-c", lease2.leaseId)).toThrow("revoked");
+
+  now += 60_000;
+  expect(service.leaseHolders(first.serviceId)).toEqual([]);
+  expect(() => service.renew("peer-b", lease1b.leaseId)).toThrow("expired");
+});

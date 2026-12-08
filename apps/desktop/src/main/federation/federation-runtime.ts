@@ -70,6 +70,7 @@ import type {
   ServiceThread,
   ServiceUiRequest,
   ServiceUiResponse,
+  ThreadService,
 } from "@pwragent/shared/contracts/federation-services";
 import {
   FEDERATION_SERVICE_METHODS,
@@ -3652,10 +3653,13 @@ export class DesktopFederationRuntime {
       this.serviceViews.set(windowId, { viewId: input.viewId, instanceId, thread });
     }
     const view = this.serviceViews.get(windowId);
+    const isViewing = (): boolean => Boolean(
+      view && view.viewId === input.viewId && view.instanceId === instanceId
+      && view.thread.backend === thread.backend && view.thread.threadId === thread.threadId
+      && this.serviceViews.get(windowId) === view,
+    );
     const assertViewing = (): void => {
-      if (!view || view.viewId !== input.viewId || view.instanceId !== instanceId
-        || view.thread.backend !== thread.backend || view.thread.threadId !== thread.threadId
-        || this.serviceViews.get(windowId) !== view) throw new Error("Service viewer closed or changed thread.");
+      if (!isViewing()) throw new Error("Service viewer closed or changed thread.");
     };
     if (input.action === "leave") {
       if (view?.viewId === input.viewId) this.leaveThreadServices(windowId);
@@ -3666,63 +3670,79 @@ export class DesktopFederationRuntime {
       if (typeof input.forwardId !== "string") throw new Error("Select a forward to disconnect.");
       this.serviceForwarder.disconnect(windowId, input.forwardId);
     }
+    const remotePeer = remote ? this.visiblePeers().find((candidate) => candidate.id === instanceId) : undefined;
     if (remote) {
-      const peer = this.visiblePeers().find((candidate) => candidate.id === instanceId);
-      if (peer?.status !== "connected" || !this.viewerCapabilitiesFor(instanceId, peer).includes(FEDERATION_SERVICE_CAPABILITY)) {
+      if (remotePeer?.status !== "connected" || !this.viewerCapabilitiesFor(instanceId, remotePeer).includes(FEDERATION_SERVICE_CAPABILITY)) {
         throw new Error("Service forwarding requires a connected owner and gateway with service_forward_v1 support.");
       }
     }
-    if (remote && input.action === "connect"
-      && this.visiblePeers().find((peer) => peer.id === instanceId)?.receiverPermissions?.portForwarding === false) {
+    if (remote && input.action === "connect" && remotePeer?.receiverPermissions?.portForwarding === false) {
       throw new Error("Port forwarding is disabled on the owning machine. Enable Allow port forwarding in its Federation settings.");
     }
     const rpc = remote ? this.rpcFor({ scope: "remote", instanceId }) : undefined;
     if (input.action === "remove") {
       if (typeof input.serviceId !== "string") throw new Error("Select a service to remove.");
-      if (rpc) await rpc.request({ method: FEDERATION_SERVICE_METHODS.remove, params: { ...thread, serviceId: input.serviceId } });
-      else this.threadServices().remove(thread, input.serviceId);
+      if (rpc) {
+        await rpc.request({ method: FEDERATION_SERVICE_METHODS.remove, params: { ...thread, serviceId: input.serviceId } });
+        assertViewing();
+      } else {
+        this.threadServices().remove(thread, input.serviceId);
+      }
     }
-    const services = rpc
-      ? await rpc.request<import("@pwragent/shared/contracts/federation-services").ThreadService[]>({ method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: 5000 })
-      : await this.threadServices().list(thread);
+    let services: ThreadService[];
+    try {
+      services = rpc
+        ? await rpc.request<ThreadService[]>({ method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: 5000 })
+        : await this.threadServices().list(thread);
+    } catch (error) {
+      if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
+      throw error;
+    }
+    if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
     assertViewing();
     // Never use caller-supplied owner/address/protocol to construct a listener or URL.
     if (!Array.isArray(services) || services.length > 64 || services.some((service) => service.ownerInstanceId !== instanceId
       || service.backend !== thread.backend || service.threadId !== thread.threadId
       || !["http", "https", "tcp"].includes(service.protocol))) throw new Error("Invalid service inventory from owner.");
+    const serviceIds = new Set(services.map((service) => service.serviceId));
     for (const forward of this.serviceForwarder.list(windowId, instanceId, thread)) {
-      if (!services.some((service) => service.serviceId === forward.service.serviceId)) this.serviceForwarder.disconnect(windowId, forward.forwardId);
+      if (!serviceIds.has(forward.service.serviceId)) this.serviceForwarder.disconnect(windowId, forward.forwardId);
     }
     if (input.action === "connect") {
       if (!rpc) throw new Error("This service already runs on this machine. Connect from a remote thread viewer.");
       const service = services.find((entry) => entry.serviceId === input.serviceId);
       if (!service) throw new Error("Service is no longer advertised.");
       // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
-      const streams = this.viewerCapabilitiesFor(instanceId, this.visiblePeers().find((peer) => peer.id === instanceId))
+      const streams = this.viewerCapabilitiesFor(instanceId, remotePeer)
         .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
       const forward = await this.serviceForwarder.connect(windowId, service, rpc, { streams });
       try { assertViewing(); }
       catch (error) { this.serviceForwarder.disconnect(windowId, forward.forwardId); throw error; }
     }
-    const forwards = this.serviceForwarder.list(windowId, instanceId, thread);
+    const forwards = this.serviceForwarder.list(windowId, instanceId, thread).filter((forward) => forward.localPort > 0);
     // Most threads advertise nothing; their viewers poll without reading
     // permissions or peers.
     if (!services.length) return { services, forwards };
     if (remote) {
-      const allowed = this.visiblePeers().find((peer) => peer.id === instanceId)?.receiverPermissions?.portForwarding;
+      const allowed = remotePeer?.receiverPermissions?.portForwarding;
       return { services, forwards, forwarding: allowed === undefined ? "unknown" : allowed ? "allowed" : "blocked" };
     }
     // The owner shows which peers hold a lease, so its operator can see that
     // a port is in use. Lease state is in memory; this reads no storage.
-    const peers = this.visiblePeers();
-    const peerLabel = (peerId: string): string => {
-      const peer = peers.find((candidate) => candidate.id === peerId);
-      return peer?.shortLabel ?? peer?.label ?? "Federation peer";
-    };
-    const inbound = services.flatMap((service) => {
+    const serviceHolders = services.flatMap((service) => {
       const holders = this.threadServices().leaseHolders(service.serviceId);
-      return holders.length ? [{ serviceId: service.serviceId, peerLabels: holders.map(peerLabel) }] : [];
+      return holders.length ? [{ serviceId: service.serviceId, holders }] : [];
     });
+    const peersById = serviceHolders.length
+      ? new Map(this.visiblePeers().map((candidate) => [candidate.id, candidate]))
+      : undefined;
+    const inbound = serviceHolders.map(({ serviceId, holders }) => ({
+      serviceId,
+      peerLabels: holders.map((peerId) => {
+        const peer = peersById?.get(peerId);
+        return peer?.shortLabel ?? peer?.label ?? "Federation peer";
+      }),
+    }));
     return {
       services,
       forwards,

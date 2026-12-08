@@ -624,6 +624,41 @@ describe("DesktopFederationRuntime", () => {
     } finally { await runtime.stop(); }
   });
 
+  it("cancels an in-flight watch superseded by a newer view without disturbing the newer view", async () => {
+    const runtime = new DesktopFederationRuntime();
+    (runtime as unknown as RuntimeHarness).localInstanceId = "service-owner";
+    const firstList = Promise.withResolvers<never[]>();
+    const secondService = {
+      backend: "codex" as const, threadId: "thread-2", serviceId: "svc-2", ownerInstanceId: "service-owner",
+      ownerSessionId: "session", address: "127.0.0.1" as const, port: 3001, name: "Second", description: "",
+      protocol: "http" as const, createdAt: 1, expiresAt: 2,
+    };
+    vi.spyOn(runtime, "threadServices").mockReturnValue({
+      list: async (thread: { threadId: string }) => thread.threadId === "thread-1" ? await firstList.promise : [secondService],
+      leaseHolders: () => [],
+    } as never);
+    vi.spyOn(runtime as unknown as { visiblePeers: () => unknown[] }, "visiblePeers").mockReturnValue([]);
+    vi.spyOn(runtime, "receiverPermissions").mockReturnValue({
+      remoteShells: false, portForwarding: true, filePush: false, filePull: false, filePullOutsideThreadDirectories: false,
+    });
+    const leave = vi.spyOn(runtime, "leaveThreadServices");
+    try {
+      const watch1 = runtime.threadServiceAction(1, { action: "watch", viewId: "view-1", backend: "codex", threadId: "thread-1" });
+      await runtime.threadServiceAction(1, { action: "leave", viewId: "view-1", backend: "codex", threadId: "thread-1" });
+      const watch2 = await runtime.threadServiceAction(1, { action: "watch", viewId: "view-2", backend: "codex", threadId: "thread-2" });
+      expect(watch2.services).toEqual([secondService]);
+      const leaveCallsBeforeStale = leave.mock.calls.length;
+
+      firstList.resolve([]);
+      await expect(watch1).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      expect(leave.mock.calls.length).toBe(leaveCallsBeforeStale);
+      await expect(runtime.threadServiceAction(1, { action: "list", viewId: "view-2", backend: "codex", threadId: "thread-2" }))
+        .resolves.toMatchObject({ services: [secondService] });
+      await expect(runtime.threadServiceAction(1, { action: "list", viewId: "view-1", backend: "codex", threadId: "thread-1" }))
+        .rejects.toThrow("Service viewer closed or changed thread.");
+    } finally { await runtime.stop(); }
+  });
+
   it("collates family pricing on the owner from its recursive membership and stored summaries", async () => {
     const threads = [
       { id: "parent", title: "Parent" },
