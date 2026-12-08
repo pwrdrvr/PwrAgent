@@ -1,0 +1,833 @@
+import { decodeFederationInvite } from "@pwragent/federation/federation-enrollment";
+import {
+  FederationPairingSessions,
+  probePairingHello,
+  runFederationPairingHandshake,
+  type PairingFetch,
+  type PairingHelloProbeResult,
+} from "@pwragent/federation/federation-pairing";
+import type { CloudflareOriginProbes } from "@pwragent/federation/cloudflare-origin-probes";
+import type {
+  CheckFederationRoutesResponse,
+  ClaimFederationPairingRequest,
+  ClaimFederationPairingResponse,
+  FederationEndpointStatus,
+  FederationHealthStatus,
+  FederationInstanceId,
+  FederationPairCandidate,
+  FederationPairClaimProgressEvent,
+  FederationPairingEvent,
+  FederationPairingSessionSnapshot,
+  FederationPeerRole,
+  FederationRouteCheckFailureReason,
+  FederationRouteProbeKind,
+  FederationRouteProbeResult,
+  FederationTailscaleStatus,
+  ListFederationPairCandidatesResponse,
+} from "@pwragent/shared/contracts/federation";
+import {
+  FEDERATION_PAIRING_DEFAULT_PORT,
+  FEDERATION_PAIRING_TTL_MS,
+  normalizePairAddress,
+  normalizePairingCode,
+} from "@pwragent/shared/federation-pairing";
+import { redactFederationDiagnostic } from "./federation-redaction";
+import type { TailscaleOnlinePeer, TailscaleOnlinePeersResult } from "./federation-tailscale";
+
+const CANDIDATE_MAX_PROBED_PEERS = 16;
+const CANDIDATE_PROBE_CONCURRENCY = 8;
+const CANDIDATE_PROBE_PER_REQUEST_MS = 1_500;
+const CANDIDATE_PROBE_TOTAL_MS = 3_000;
+const CLAIM_HELLO_PER_REQUEST_MS = 3_000;
+const CLAIM_HELLO_TOTAL_MS = 6_000;
+const CLAIM_CONNECT_WAIT_MS = 10_000;
+const CLAIM_CONNECT_POLL_MS = 200;
+const ROUTE_CHECK_TIMEOUT_MS = 3_000;
+const ROUTE_CHECK_CACHE_TTL_MS = 60_000;
+
+const MOBILE_OS_NAMES = new Set(["ios", "android"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
+const WILDCARD_HOSTS = new Set(["", "0.0.0.0", "::", "[::]", "*"]);
+
+type CachedCandidate = {
+  id: string;
+  hostName: string;
+  probeUrls: string[];
+};
+
+export type FederationPairingServiceOptions = {
+  generateInvite: (params: {
+    permissionRole: FederationPeerRole;
+    ttlMs: number;
+  }) => Promise<{ invite: string; expiresAt: number; enrollmentId: string }>;
+  revokeEnrollment: (enrollmentId: string) => Promise<void>;
+  importInvite: (invite: string) => Promise<{
+    accepted: boolean;
+    gatewayInstanceId: FederationInstanceId;
+    gatewayUrl: string;
+    gatewayEndpoints: string[];
+  }>;
+  readHealth: () => Promise<FederationHealthStatus>;
+  readTailscaleStatus: () => Promise<{
+    status: FederationTailscaleStatus;
+    advertisedEndpointsPreview?: string[];
+  }>;
+  listOnlineTailscalePeers: () => Promise<TailscaleOnlinePeersResult>;
+  readListenConfig: () => {
+    mode: string;
+    listenHost: string;
+    listenPort: number;
+  };
+  getGatewaySecurityProbes: () => CloudflareOriginProbes | undefined;
+  fetchImpl?: PairingFetch;
+  now?: () => number;
+  connectWaitMs?: number;
+  connectPollMs?: number;
+  pairingSessions?: FederationPairingSessions;
+  onPairingEvent?: (event: FederationPairingEvent) => void;
+  onClaimProgress?: (event: FederationPairClaimProgressEvent) => void;
+};
+
+function isMobileOs(os: string | undefined): boolean {
+  return Boolean(os && MOBILE_OS_NAMES.has(os.trim().toLowerCase()));
+}
+
+function isDesktopOs(os: string | undefined): boolean {
+  if (!os) return false;
+  const lower = os.trim().toLowerCase();
+  return (
+    lower === "macos"
+    || lower === "darwin"
+    || lower === "linux"
+    || lower === "windows"
+    || lower === "win32"
+  );
+}
+
+function peerProbeUrls(peer: TailscaleOnlinePeer): string[] {
+  const urls: string[] = [];
+  if (peer.ipv4) {
+    urls.push(`http://${peer.ipv4}:${FEDERATION_PAIRING_DEFAULT_PORT}/pwragent-pair`);
+  }
+  if (peer.dnsName) {
+    urls.push(`https://${peer.dnsName}/pwragent-federation/pair`);
+  }
+  return urls;
+}
+
+function displayHostFromUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.host;
+  } catch {
+    return url;
+  }
+}
+
+function isPrivateLanIpv4(host: string): boolean {
+  const parts = host.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts as [number, number, number, number];
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  return false;
+}
+
+function firstLanIpv4FromPreview(
+  preview: readonly string[] | undefined,
+  tailnetIPv4: string | undefined,
+): string | undefined {
+  if (!preview) return undefined;
+  for (const endpoint of preview) {
+    try {
+      const parsed = new URL(endpoint);
+      const host = parsed.hostname;
+      if (host !== tailnetIPv4 && isPrivateLanIpv4(host)) {
+        return host;
+      }
+    } catch {
+      // Ignore unparseable entries.
+    }
+  }
+  return undefined;
+}
+
+export function classifyRouteProbeFailure(error: unknown): FederationRouteCheckFailureReason {
+  const text = (
+    error instanceof Error
+      ? `${error.name} ${error.message} ${String((error as { cause?: unknown }).cause ?? "")}`
+      : String(error)
+  ).toLowerCase();
+  if (text.includes("timeout") || text.includes("abort") || text.includes("etimedout")) {
+    return "timeout";
+  }
+  if (
+    text.includes("cert")
+    || text.includes("tls")
+    || text.includes("ssl")
+    || text.includes("unable_to_verify")
+    || text.includes("self_signed")
+    || text.includes("err_tls")
+  ) {
+    return "tls";
+  }
+  if (text.includes("econnrefused") || text.includes("econnreset") || text.includes("refused")) {
+    return "refused";
+  }
+  return "error";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      results[idx] = await worker(items[idx]!);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+export class FederationPairingService {
+  readonly sessions: FederationPairingSessions;
+  private readonly options: FederationPairingServiceOptions;
+  private readonly now: () => number;
+  private readonly fetchImpl: PairingFetch;
+  private readonly cachedCandidates = new Map<string, CachedCandidate>();
+  private lastTailnetSuffix?: string;
+  private inFlightCandidateList?: Promise<ListFederationPairCandidatesResponse>;
+  private inFlightRouteCheck?: Promise<CheckFederationRoutesResponse>;
+  private routeCheckCache?: {
+    key: string;
+    expiresAt: number;
+    response: CheckFederationRoutesResponse;
+  };
+  private probeGeneration = 0;
+
+  constructor(options: FederationPairingServiceOptions) {
+    this.options = options;
+    this.now = options.now ?? (() => Date.now());
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.sessions =
+      options.pairingSessions
+      ?? new FederationPairingSessions({
+        now: this.now,
+        onEvent: options.onPairingEvent,
+      });
+    if (options.pairingSessions && options.onPairingEvent) {
+      this.sessions.subscribe(options.onPairingEvent);
+    }
+  }
+
+  invalidateRouteCheckCache(): void {
+    this.probeGeneration += 1;
+    this.routeCheckCache = undefined;
+  }
+
+  async startPairing(params?: {
+    permissionRole?: FederationPeerRole;
+  }): Promise<{
+    session: FederationPairingSessionSnapshot;
+    fullInvite: string;
+  }> {
+    const permissionRole: FederationPeerRole =
+      params?.permissionRole === "full" ? "full" : "contained";
+    const minted = await this.options.generateInvite({
+      permissionRole,
+      ttlMs: FEDERATION_PAIRING_TTL_MS,
+    });
+    const decoded = decodeFederationInvite(minted.invite);
+    const started = this.sessions.start({
+      invite: decoded,
+      permissionRole,
+      enrollmentId: minted.enrollmentId,
+    });
+    if (started.replacedEnrollmentId) {
+      void this.options.revokeEnrollment(started.replacedEnrollmentId).catch(() => undefined);
+    }
+    return {
+      session: started.session,
+      fullInvite: started.fullInvite,
+    };
+  }
+
+  async updatePairing(params: {
+    permissionRole: FederationPeerRole;
+  }): Promise<{
+    session: FederationPairingSessionSnapshot;
+    fullInvite: string;
+  }> {
+    const current = this.sessions.getSnapshot().session;
+    if (!current || current.state !== "open") {
+      throw new Error("No open pairing session to update.");
+    }
+    const remainingMs = Math.max(60_000, current.expiresAt - this.now());
+    const minted = await this.options.generateInvite({
+      permissionRole: params.permissionRole,
+      ttlMs: remainingMs,
+    });
+    const decoded = decodeFederationInvite(minted.invite);
+    const updated = this.sessions.updateRole({
+      invite: decoded,
+      permissionRole: params.permissionRole,
+      enrollmentId: minted.enrollmentId,
+    });
+    if (updated.replacedEnrollmentId) {
+      void this.options.revokeEnrollment(updated.replacedEnrollmentId).catch(() => undefined);
+    }
+    return {
+      session: updated.session,
+      fullInvite: updated.fullInvite,
+    };
+  }
+
+  async cancelPairing(): Promise<{ cancelled: boolean }> {
+    const result = this.sessions.cancel();
+    if (result.cancelledEnrollmentId) {
+      void this.options.revokeEnrollment(result.cancelledEnrollmentId).catch(() => undefined);
+    }
+    return { cancelled: result.cancelled };
+  }
+
+  readPairing(): {
+    session: FederationPairingSessionSnapshot | null;
+    fullInvite?: string;
+  } {
+    return this.sessions.getSnapshot();
+  }
+
+  /**
+   * Lists online Tailscale peers on demand and probes up to 16 desktop-first
+   * peers (<= 32 HTTP hello requests total, concurrency 8, 3 s cap) to flag
+   * devices currently showing a pairing code. Single-flight.
+   */
+  async listPairCandidates(): Promise<ListFederationPairCandidatesResponse> {
+    if (this.inFlightCandidateList) {
+      return await this.inFlightCandidateList;
+    }
+    const pending = this.listPairCandidatesUncached().finally(() => {
+      if (this.inFlightCandidateList === pending) {
+        this.inFlightCandidateList = undefined;
+      }
+    });
+    this.inFlightCandidateList = pending;
+    return await pending;
+  }
+
+  private async listPairCandidatesUncached(): Promise<ListFederationPairCandidatesResponse> {
+    const listed = await this.options.listOnlineTailscalePeers();
+    if (!listed.ok) {
+      this.cachedCandidates.clear();
+      return {
+        candidates: [],
+        offlineCount: 0,
+        unavailable: {
+          deviceState: listed.deviceState,
+          ...(listed.diagnosticCode ? { diagnosticCode: listed.diagnosticCode } : {}),
+          ...(listed.appVariant ? { appVariant: listed.appVariant } : {}),
+        },
+      };
+    }
+
+    this.lastTailnetSuffix = listed.magicDnsSuffix;
+
+    // Order desktop OSes first for probing, skip mobile OSes from probing but
+    // keep them listed.
+    const probeOrder = listed.peers
+      .map((peer, index) => ({ peer, index }))
+      .filter(({ peer }) => !isMobileOs(peer.os))
+      .sort((a, b) => {
+        const aDesktop = isDesktopOs(a.peer.os) ? 0 : 1;
+        const bDesktop = isDesktopOs(b.peer.os) ? 0 : 1;
+        if (aDesktop !== bDesktop) return aDesktop - bDesktop;
+        return a.peer.hostName.localeCompare(b.peer.hostName);
+      })
+      .slice(0, CANDIDATE_MAX_PROBED_PEERS);
+
+    const showingByIndex = new Set<number>();
+    const totalController = new AbortController();
+    const totalTimer = setTimeout(
+      () => totalController.abort(new Error("candidate-probe-timeout")),
+      CANDIDATE_PROBE_TOTAL_MS,
+    );
+    try {
+      const probeTasks: Array<{ index: number; url: string }> = [];
+      for (const { peer, index } of probeOrder) {
+        for (const url of peerProbeUrls(peer)) {
+          probeTasks.push({ index, url });
+        }
+      }
+      await mapWithConcurrency(
+        probeTasks,
+        CANDIDATE_PROBE_CONCURRENCY,
+        async (task) => {
+          if (showingByIndex.has(task.index) || totalController.signal.aborted) {
+            return;
+          }
+          const result = await probePairingHello({
+            baseUrl: task.url,
+            fetchImpl: this.fetchImpl,
+            timeoutMs: CANDIDATE_PROBE_PER_REQUEST_MS,
+            signal: totalController.signal,
+          });
+          if (result.kind === "open") {
+            showingByIndex.add(task.index);
+          }
+        },
+      );
+    } finally {
+      clearTimeout(totalTimer);
+    }
+
+    this.cachedCandidates.clear();
+    const candidates: FederationPairCandidate[] = listed.peers.map((peer, index) => {
+      const id = `ts-peer-${index}`;
+      const urls = peerProbeUrls(peer);
+      this.cachedCandidates.set(id, {
+        id,
+        hostName: peer.hostName,
+        probeUrls: urls,
+      });
+      return {
+        id,
+        hostName: peer.hostName,
+        ...(peer.dnsName ? { dnsName: peer.dnsName } : {}),
+        ...(peer.ipv4 ? { ipv4: peer.ipv4 } : {}),
+        ...(peer.os ? { os: peer.os } : {}),
+        showingCode: showingByIndex.has(index),
+      };
+    });
+
+    candidates.sort((a, b) => {
+      if (a.showingCode !== b.showingCode) {
+        return a.showingCode ? -1 : 1;
+      }
+      return a.hostName.localeCompare(b.hostName);
+    });
+
+    return {
+      candidates,
+      offlineCount: listed.offlineCount,
+      ...(listed.tailnetName ? { tailnetName: listed.tailnetName } : {}),
+      ...(listed.magicDnsSuffix ? { magicDnsSuffix: listed.magicDnsSuffix } : {}),
+    };
+  }
+
+  async claimPairing(
+    request: ClaimFederationPairingRequest,
+  ): Promise<ClaimFederationPairingResponse> {
+    const normalizedCode = normalizePairingCode(request.code);
+    if (normalizedCode.kind !== "code" || !normalizedCode.valid) {
+      return { ok: false, errorCode: "bad-format" };
+    }
+
+    let candidateUrls: string[] = [];
+    let hostLabel = "";
+    if ("candidateId" in request.target) {
+      const cached = this.cachedCandidates.get(request.target.candidateId);
+      if (cached) {
+        candidateUrls = cached.probeUrls;
+        hostLabel = cached.hostName;
+      } else if (request.target.hostName) {
+        const normalizedAddr = normalizePairAddress(request.target.hostName, {
+          tailnetSuffix: this.lastTailnetSuffix,
+        });
+        if (normalizedAddr.kind === "candidates") {
+          candidateUrls = normalizedAddr.candidates;
+          hostLabel = normalizedAddr.displayHost;
+        }
+      }
+    } else {
+      const normalizedAddr = normalizePairAddress(request.target.address, {
+        tailnetSuffix: this.lastTailnetSuffix,
+      });
+      if (normalizedAddr.kind !== "candidates") {
+        return {
+          ok: false,
+          errorCode: "unreachable",
+          triedUrls: [],
+          hostDisplay: request.target.address.trim(),
+        };
+      }
+      candidateUrls = normalizedAddr.candidates;
+      hostLabel = normalizedAddr.displayHost;
+    }
+
+    if (candidateUrls.length === 0) {
+      return {
+        ok: false,
+        errorCode: "unreachable",
+        triedUrls: [],
+        hostDisplay: hostLabel,
+      };
+    }
+
+    // Race candidate hellos in parallel: 3 s per candidate, 6 s total.
+    const totalController = new AbortController();
+    const totalTimer = setTimeout(
+      () => totalController.abort(new Error("hello-timeout")),
+      CLAIM_HELLO_TOTAL_MS,
+    );
+    let winningUrl: string | undefined;
+    let probeResults: Array<{ url: string; result: PairingHelloProbeResult }>;
+    try {
+      let resolveFirstOpen: ((url: string) => void) | undefined;
+      const firstOpenPromise = new Promise<string | undefined>((resolve) => {
+        resolveFirstOpen = resolve;
+      });
+      const allProbes = Promise.all(
+        candidateUrls.map(async (url) => {
+          const result = await probePairingHello({
+            baseUrl: url,
+            fetchImpl: this.fetchImpl,
+            timeoutMs: CLAIM_HELLO_PER_REQUEST_MS,
+            signal: totalController.signal,
+          });
+          if (result.kind === "open" && !winningUrl) {
+            winningUrl = url;
+            resolveFirstOpen?.(url);
+          }
+          return { url, result };
+        }),
+      );
+      const raceWinner = await Promise.race([
+        firstOpenPromise,
+        allProbes.then(() => undefined),
+      ]);
+      if (raceWinner) {
+        winningUrl = raceWinner;
+        totalController.abort(new Error("winner-selected"));
+      }
+      probeResults = await allProbes;
+    } finally {
+      clearTimeout(totalTimer);
+    }
+
+    if (!winningUrl) {
+      const versionHit = probeResults.find((entry) => entry.result.kind === "version");
+      if (versionHit) {
+        return {
+          ok: false,
+          errorCode: "version",
+          hostDisplay: hostLabel || displayHostFromUrl(versionHit.url),
+          triedUrls: candidateUrls,
+        };
+      }
+      const closedHit = probeResults.find((entry) => entry.result.kind === "not-open");
+      if (closedHit) {
+        return {
+          ok: false,
+          errorCode: "not-open",
+          hostDisplay: hostLabel || displayHostFromUrl(closedHit.url),
+          triedUrls: candidateUrls,
+        };
+      }
+      const wrongServerHit = probeResults.find((entry) => entry.result.kind === "wrong-server");
+      if (wrongServerHit) {
+        return {
+          ok: false,
+          errorCode: "wrong-server",
+          hostDisplay: displayHostFromUrl(wrongServerHit.url),
+          triedUrls: candidateUrls,
+        };
+      }
+      return {
+        ok: false,
+        errorCode: "unreachable",
+        hostDisplay: hostLabel,
+        triedUrls: candidateUrls,
+      };
+    }
+
+    const foundHostDisplay = displayHostFromUrl(winningUrl);
+    if (request.claimId) {
+      this.options.onClaimProgress?.({
+        claimId: request.claimId,
+        stage: "found",
+        hostDisplay: foundHostDisplay,
+      });
+    }
+
+    const handshake = await runFederationPairingHandshake({
+      baseUrl: winningUrl,
+      code: normalizedCode.normalized,
+      fetchImpl: this.fetchImpl,
+    });
+    if (!handshake.ok) {
+      return {
+        ok: false,
+        errorCode: handshake.errorCode,
+        ...(handshake.attemptsLeft !== undefined
+          ? { attemptsLeft: handshake.attemptsLeft }
+          : {}),
+        hostDisplay: hostLabel || foundHostDisplay,
+        triedUrls: candidateUrls,
+        ...(handshake.reason ? { reason: handshake.reason } : {}),
+      };
+    }
+
+    if (request.claimId) {
+      this.options.onClaimProgress?.({
+        claimId: request.claimId,
+        stage: "code-accepted",
+        hostDisplay: foundHostDisplay,
+      });
+      this.options.onClaimProgress?.({
+        claimId: request.claimId,
+        stage: "connecting",
+        hostDisplay: foundHostDisplay,
+      });
+    }
+
+    let imported: {
+      accepted: boolean;
+      gatewayInstanceId: FederationInstanceId;
+      gatewayUrl: string;
+      gatewayEndpoints: string[];
+    };
+    try {
+      imported = await this.options.importInvite(handshake.encodedInvite);
+    } catch (error) {
+      return {
+        ok: false,
+        errorCode: "enroll-failed",
+        hostDisplay: hostLabel || foundHostDisplay,
+        reason: redactFederationDiagnostic(
+          error instanceof Error ? error.message : String(error),
+        ),
+      };
+    }
+
+    const connectWaitMs = this.options.connectWaitMs ?? CLAIM_CONNECT_WAIT_MS;
+    const connectPollMs = this.options.connectPollMs ?? CLAIM_CONNECT_POLL_MS;
+    const deadline = this.now() + connectWaitMs;
+    let lastHealth: FederationHealthStatus | undefined;
+    let connectedEndpoint: FederationEndpointStatus | undefined;
+
+    while (true) {
+      try {
+        lastHealth = await this.options.readHealth();
+        connectedEndpoint = lastHealth.gatewayEndpoints?.find(
+          (entry) => entry.state === "active",
+        );
+        if (connectedEndpoint) break;
+      } catch {
+        // Keep waiting until deadline.
+      }
+      if (this.now() >= deadline) break;
+      await sleep(Math.min(connectPollMs, Math.max(10, deadline - this.now())));
+    }
+
+    const peer = lastHealth?.peers.find(
+      (entry) => entry.id === imported.gatewayInstanceId,
+    );
+    const gatewayLabel =
+      peer?.label?.trim() || hostLabel || imported.gatewayInstanceId;
+    const permissionRole =
+      lastHealth?.memberContainment?.gatewayAssignedRole
+      ?? lastHealth?.memberContainment?.effectiveRole
+      ?? peer?.permissionRole;
+
+    if (connectedEndpoint) {
+      return {
+        ok: true,
+        result: "connected",
+        gatewayInstanceId: imported.gatewayInstanceId,
+        gatewayLabel,
+        ...(permissionRole ? { permissionRole } : {}),
+        endpoint: connectedEndpoint.url,
+        endpointStatuses: lastHealth?.gatewayEndpoints,
+        helloReachedHost: true,
+      };
+    }
+
+    return {
+      ok: true,
+      result: "enrolled-not-connected",
+      gatewayInstanceId: imported.gatewayInstanceId,
+      gatewayLabel,
+      ...(permissionRole ? { permissionRole } : {}),
+      endpointStatuses: lastHealth?.gatewayEndpoints,
+      helloReachedHost: true,
+    };
+  }
+
+  /**
+   * Probes up to 4 configured local gateway routes using an armed
+   * `X-PwrAgent-Security-Probe` challenge. Single-flight with 60 s in-memory
+   * cache. Never probes Funnel. Zero SQLite writes.
+   */
+  async checkRoutes(options?: {
+    force?: boolean;
+  }): Promise<CheckFederationRoutesResponse> {
+    if (!options?.force && this.inFlightRouteCheck) {
+      return await this.inFlightRouteCheck;
+    }
+    const pending = this.checkRoutesUncached(options).finally(() => {
+      if (this.inFlightRouteCheck === pending) {
+        this.inFlightRouteCheck = undefined;
+      }
+    });
+    this.inFlightRouteCheck = pending;
+    return await pending;
+  }
+
+  private async checkRoutesUncached(options?: {
+    force?: boolean;
+  }): Promise<CheckFederationRoutesResponse> {
+    const config = this.options.readListenConfig();
+    const isGateway = config.mode === "gateway" || config.mode === "dual";
+    if (!isGateway) {
+      return { checkedAt: new Date(this.now()).toISOString(), results: [] };
+    }
+
+    const [health, tailscaleRead] = await Promise.all([
+      this.options.readHealth().catch(() => undefined),
+      this.options.readTailscaleStatus().catch(() => undefined),
+    ]);
+
+    const ts = tailscaleRead?.status;
+    const preview = tailscaleRead?.advertisedEndpointsPreview;
+    const listenHostLower = config.listenHost.trim().toLowerCase();
+    const listenPort =
+      (() => {
+        const m = /:(\d+)$/.exec(health?.listenUrl ?? "");
+        return m ? Number(m[1]) : config.listenPort;
+      })();
+    const isWildcard = WILDCARD_HOSTS.has(listenHostLower);
+    const isLoopback = LOOPBACK_HOSTS.has(listenHostLower);
+
+    const targets: Array<{ kind: FederationRouteProbeKind; url: string }> = [];
+    if (isWildcard || (!isLoopback && listenHostLower.length > 0)) {
+      if (ts?.connected && ts.dnsName) {
+        targets.push({
+          kind: "direct-dns",
+          url: `http://${ts.dnsName}:${listenPort}/`,
+        });
+      }
+      if (ts?.tailnetIPv4 && (ts.connected || ts.addressSource === "interface")) {
+        targets.push({
+          kind: "direct-ipv4",
+          url: `http://${ts.tailnetIPv4}:${listenPort}/`,
+        });
+      }
+      const lanIp = firstLanIpv4FromPreview(preview, ts?.tailnetIPv4);
+      if (lanIp) {
+        targets.push({
+          kind: "direct-lan",
+          url: `http://${lanIp}:${listenPort}/`,
+        });
+      }
+    }
+    if (
+      ts?.connected
+      && ts.dnsName
+      && (ts.serve.state === "on" || ts.serve.state === "stale-port")
+    ) {
+      targets.push({
+        kind: "serve",
+        url: `https://${ts.dnsName}/pwragent-federation`,
+      });
+    }
+
+    const checkedAt = new Date(this.now()).toISOString();
+    if (targets.length === 0) {
+      return { checkedAt, results: [] };
+    }
+
+    const cacheKey = `${health?.listenUrl ?? ""}|${this.probeGeneration}|${targets
+      .map((t) => `${t.kind}:${t.url}`)
+      .join(",")}`;
+    if (
+      !options?.force
+      && this.routeCheckCache
+      && this.routeCheckCache.key === cacheKey
+      && this.routeCheckCache.expiresAt > this.now()
+    ) {
+      return this.routeCheckCache.response;
+    }
+
+    const securityProbes = this.options.getGatewaySecurityProbes();
+    if (!securityProbes) {
+      const results: FederationRouteProbeResult[] = targets.map((target) => ({
+        kind: target.kind,
+        url: target.url,
+        status: "not-answering",
+        reason: "refused",
+        checkedAt,
+      }));
+      return { checkedAt, results };
+    }
+
+    const probe = securityProbes.arm();
+    try {
+      const results = await Promise.all(
+        targets.map(async (target): Promise<FederationRouteProbeResult> => {
+          const controller = new AbortController();
+          const timer = setTimeout(
+            () => controller.abort(new Error("timeout")),
+            ROUTE_CHECK_TIMEOUT_MS,
+          );
+          try {
+            const response = await this.fetchImpl(target.url, {
+              method: "GET",
+              headers: {
+                "X-PwrAgent-Security-Probe": probe.id,
+              },
+              signal: controller.signal,
+            });
+            const proof = response.headers.get("X-PwrAgent-Probe-Proof")?.trim();
+            if (response.status === 204 && proof === probe.proof) {
+              return {
+                kind: target.kind,
+                url: target.url,
+                status: "verified",
+                checkedAt,
+              };
+            }
+            return {
+              kind: target.kind,
+              url: target.url,
+              status: "wrong-server",
+              checkedAt,
+            };
+          } catch (error) {
+            return {
+              kind: target.kind,
+              url: target.url,
+              status: "not-answering",
+              reason: classifyRouteProbeFailure(error),
+              checkedAt,
+            };
+          } finally {
+            clearTimeout(timer);
+          }
+        }),
+      );
+      const response: CheckFederationRoutesResponse = { checkedAt, results };
+      this.routeCheckCache = {
+        key: cacheKey,
+        expiresAt: this.now() + ROUTE_CHECK_CACHE_TTL_MS,
+        response,
+      };
+      return response;
+    } finally {
+      probe.close();
+    }
+  }
+}

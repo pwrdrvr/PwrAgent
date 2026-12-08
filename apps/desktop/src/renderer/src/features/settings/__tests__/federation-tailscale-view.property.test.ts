@@ -6,9 +6,12 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import type { DesktopFederationMode } from "@pwragent/shared/contracts/settings";
 import {
+  attributeActiveConnections,
   classifyGatewayEndpoint,
   directRouteView,
   funnelRouteView,
+  normalizeObservedIpAddress,
+  routeCheckView,
   serveRouteView,
   tailscaleDeviceNotice,
   tailscaleExampleDnsSuffix,
@@ -188,5 +191,121 @@ describe("federation-tailscale-view properties", () => {
       ),
     ).toBe("Cloudflare");
     expect(classifyGatewayEndpoint("wss://relay.example.org")).toBe("Other");
+  });
+
+  it("attributes incoming connections accurately across CGNAT, Tailscale ULA, RFC 1918, link-local, ULA, loopback, ::ffff:, and proxy via headers", () => {
+    expect(normalizeObservedIpAddress("[::ffff:100.64.0.9]:51234")).toBe("100.64.0.9");
+    expect(normalizeObservedIpAddress("[fd7a:115c:a1e0::1]:47830")).toBe("fd7a:115c:a1e0::1");
+
+    const attributed = attributeActiveConnections({
+      peers: [
+        { id: "p-serve", label: "MacBook Pro", role: "client", status: "connected", capabilities: [] },
+        { id: "p-funnel", label: "Travel Air", role: "client", status: "connected", capabilities: [] },
+        { id: "p-cf", label: "CF Client", role: "client", status: "connected", capabilities: [] },
+        { id: "p-ts4", label: "Tailnet v4", role: "client", status: "connected", capabilities: [] },
+        { id: "p-ts6", label: "Tailnet v6", role: "client", status: "connected", capabilities: [] },
+        { id: "p-lan", label: "Office LAN", role: "client", status: "connected", capabilities: [] },
+        { id: "p-local", label: "Same Host Profile", role: "client", status: "connected", capabilities: [] },
+      ] as never,
+      activeConnections: [
+        { peerId: "p-serve", direction: "incoming", remoteAddress: "127.0.0.1:41000", via: "tailscale-serve" },
+        { peerId: "p-funnel", direction: "incoming", remoteAddress: "127.0.0.1:41001", via: "tailscale-funnel" },
+        { peerId: "p-cf", direction: "incoming", remoteAddress: "127.0.0.1:41002", via: "cloudflare-tunnel" },
+        { peerId: "p-ts4", direction: "incoming", remoteAddress: "[::ffff:100.101.7.23]:52000" },
+        { peerId: "p-ts6", direction: "incoming", remoteAddress: "[fd7a:115c:a1e0::42]:52001" },
+        { peerId: "p-lan", direction: "incoming", remoteAddress: "192.168.1.42:52002" },
+        // Bare loopback without `via` is ignored (another profile on this computer).
+        { peerId: "p-local", direction: "incoming", remoteAddress: "127.0.0.1:52003" },
+        // Outgoing connections are ignored.
+        { peerId: "p-ts4", direction: "outgoing", remoteAddress: "100.64.0.1:47830" },
+      ],
+    });
+
+    expect(attributed.map((entry) => [entry.peerId, entry.route])).toEqual([
+      ["p-serve", "serve"],
+      ["p-funnel", "funnel"],
+      ["p-cf", "cloudflare"],
+      ["p-ts4", "direct-tailnet"],
+      ["p-ts6", "direct-tailnet"],
+      ["p-lan", "direct-lan"],
+    ]);
+  });
+
+  it("routeCheckView chip precedence invariant: never claims In use without a connection, never claims Verified on mismatch, and Configured is always muted", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("direct" as const, "serve" as const),
+        fc.boolean(),
+        fc.boolean(),
+        fc.array(
+          fc.constantFrom(
+            "verified" as const,
+            "wrong-server" as const,
+            "not-answering" as const,
+          ),
+          { maxLength: 3 },
+        ),
+        fc.integer({ min: 0, max: 3 }),
+        (routeKind, stalePort, checking, probeStatuses, connCount) => {
+          const probes = probeStatuses.map((status, idx) => ({
+            kind: routeKind === "serve" ? ("serve" as const) : ("direct-ipv4" as const),
+            url: `http://100.64.0.${idx + 1}:47830/`,
+            status,
+            checkedAt: "2026-12-08T17:00:00.000Z",
+          }));
+          const attributedConnections = Array.from({ length: connCount }, (_, idx) => ({
+            peerId: `peer-${idx}`,
+            label: `Peer ${idx}`,
+            route: routeKind === "serve" ? ("serve" as const) : ("direct-tailnet" as const),
+            address: `100.64.1.${idx + 1}`,
+          }));
+
+          const view = routeCheckView({
+            routeKind,
+            listenPort: 47830,
+            stalePort,
+            checking,
+            probes,
+            attributedConnections,
+          });
+
+          if (connCount > 0) {
+            expect(view.chipLabel).toBe(`In use · ${connCount} connected`);
+            expect(view.chipTone).toBe("ok");
+            return;
+          }
+          expect(view.chipLabel.startsWith("In use")).toBe(false);
+          if (routeKind === "serve" && stalePort) {
+            expect(view.chipLabel).toBe("Out of date");
+            expect(view.chipTone).toBe("warn");
+            return;
+          }
+          if (probeStatuses.includes("wrong-server")) {
+            expect(view.chipLabel).toBe("Wrong server");
+            expect(view.chipTone).toBe("err");
+            expect(view.chipLabel).not.toBe("Verified here");
+            return;
+          }
+          if (probeStatuses.includes("not-answering")) {
+            expect(view.chipLabel).toBe("Not answering");
+            expect(view.chipTone).toBe("warn");
+            return;
+          }
+          if (probeStatuses.includes("verified")) {
+            expect(view.chipLabel).toBe("Verified here");
+            expect(view.chipTone).toBe("ok");
+            return;
+          }
+          if (checking) {
+            expect(view.chipLabel).toBe("Checking…");
+            expect(view.chipTone).toBe("muted");
+            return;
+          }
+          expect(view.chipLabel).toBe("Configured");
+          expect(view.chipTone).toBe("muted");
+        },
+      ),
+      { numRuns: 100 },
+    );
   });
 });

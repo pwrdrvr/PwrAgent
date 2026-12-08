@@ -1,5 +1,6 @@
 import type {
   FederationConnectionVia,
+  FederationPeerRole,
   FederationReceiverPermissions,
 } from "@pwragent/shared/contracts/federation";
 import { federationTrafficCaptureUntil, recordFederationTraffic } from "./observability";
@@ -41,6 +42,13 @@ import {
   type NoiseKeyPair,
   type NoiseTransport,
 } from "./federation-noise";
+import {
+  PAIRING_CLOSED_HEADER,
+  PAIRING_CLOSED_HEADER_VALUE,
+  PAIRING_MAX_BODY_BYTES,
+  type FederationPairingSessions,
+  type PairingHttpResponse,
+} from "./federation-pairing";
 import {
   decodeFederationFramePayload,
   encodeFederationFramePayload,
@@ -390,6 +398,17 @@ export type FederationGatewayWebSocketServerOptions = {
   maxDecodedFrameBytes?: number;
   /** Deadline for a connected socket to finish Noise + identity auth. */
   authTimeoutMs?: number;
+  /** Optional in-memory short-code pairing coordinator served over HTTP. */
+  pairingSessions?: FederationPairingSessions;
+  /** Called once a peer finishes Noise IK enrollment with a one-time invite token. */
+  onEnrollmentCompleted?: (info: {
+    inviteToken: string;
+    peerId: FederationInstanceId;
+    label: string;
+    permissionRole: FederationPeerRole;
+    remoteAddress?: string;
+    via?: FederationConnectionVia;
+  }) => void;
   onConnection?: (connection: FederationGatewayConnection) => void;
   onDisconnect?: (connection: FederationGatewayConnection) => void;
   /**
@@ -422,6 +441,107 @@ export type FederationGatewayWebSocketServerOptions = {
 };
 
 const WILDCARD_HOSTS = new Set(["", "0.0.0.0", "::", "[::]"]);
+
+type PairingHttpAction = "hello" | "start" | "claim";
+
+const PAIRING_BASE_PATHS = new Set([
+  "/pwragent-pair",
+  "/pwragent-federation/pair",
+  "/pair",
+]);
+
+export function matchPairingHttpRoute(
+  rawUrl: string | undefined,
+): PairingHttpAction | undefined {
+  if (!rawUrl) return undefined;
+  let pathname: string;
+  try {
+    pathname = new URL(rawUrl, "http://localhost").pathname;
+  } catch {
+    return undefined;
+  }
+  const normalized = pathname.length > 1 && pathname.endsWith("/")
+    ? pathname.slice(0, -1)
+    : pathname;
+  if (PAIRING_BASE_PATHS.has(normalized)) return "hello";
+  for (const base of PAIRING_BASE_PATHS) {
+    if (normalized === `${base}/start`) return "start";
+    if (normalized === `${base}/claim`) return "claim";
+  }
+  return undefined;
+}
+
+function hasCloudflareIngressHeaders(request: http.IncomingMessage): boolean {
+  return (
+    typeof request.headers["cf-ray"] === "string"
+    || typeof request.headers["cf-access-jwt-assertion"] === "string"
+    || typeof request.headers["cf-connecting-ip"] === "string"
+  );
+}
+
+function writePairingHttpResponse(
+  response: http.ServerResponse,
+  result: PairingHttpResponse,
+): void {
+  const headers: Record<string, string> = {
+    "Cache-Control": "no-store",
+    ...(result.headers ?? {}),
+  };
+  if (result.body !== undefined) {
+    const encoded = JSON.stringify(result.body);
+    headers["Content-Type"] = "application/json; charset=utf-8";
+    headers["Content-Length"] = String(Buffer.byteLength(encoded, "utf8"));
+    response.writeHead(result.status, headers);
+    response.end(encoded);
+    return;
+  }
+  response.writeHead(result.status, headers);
+  response.end();
+}
+
+function readPairingJsonBody(
+  request: http.IncomingMessage,
+): Promise<{ ok: true; body: unknown } | { ok: false; status: number }> {
+  return new Promise((resolve) => {
+    const contentType = request.headers["content-type"];
+    if (
+      typeof contentType === "string"
+      && !contentType.toLowerCase().includes("application/json")
+    ) {
+      resolve({ ok: false, status: 415 });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (outcome: { ok: true; body: unknown } | { ok: false; status: number }) => {
+      if (settled) return;
+      settled = true;
+      resolve(outcome);
+    };
+    request.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      total += buf.length;
+      if (total > PAIRING_MAX_BODY_BYTES) {
+        finish({ ok: false, status: 413 });
+        request.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    request.on("end", () => {
+      if (settled) return;
+      try {
+        const text = Buffer.concat(chunks).toString("utf8");
+        finish({ ok: true, body: JSON.parse(text) });
+      } catch {
+        finish({ ok: false, status: 400 });
+      }
+    });
+    request.on("error", () => finish({ ok: false, status: 400 }));
+  });
+}
 
 function isLoopbackAddress(address: string | undefined): boolean {
   return Boolean(address && (address === "::1" || /^(?:::ffff:)?127\./.test(address)));
@@ -465,12 +585,18 @@ export class FederationGatewayWebSocketServer {
     FederationInstanceId,
     FederationGatewayConnection
   >();
+  private pairingSessions?: FederationPairingSessions;
 
   /** Recent eviction timestamps per peer id, for duplicate-id detection. */
   private readonly replacementsByPeerId = new Map<FederationInstanceId, number[]>();
 
   constructor(private readonly options: FederationGatewayWebSocketServerOptions) {
     this.sessions = options.sessions ?? new FederationSessionRegistry();
+    this.pairingSessions = options.pairingSessions;
+  }
+
+  setPairingSessions(sessions: FederationPairingSessions | undefined): void {
+    this.pairingSessions = sessions;
   }
 
   async start(): Promise<{ url: string; port: number }> {
@@ -484,6 +610,11 @@ export class FederationGatewayWebSocketServer {
       if (this.cloudflareDisabled(request)) {
         response.writeHead(403, { "Cache-Control": "no-store" });
         response.end();
+        return;
+      }
+      const pairingAction = matchPairingHttpRoute(request.url);
+      if (pairingAction) {
+        void this.handlePairingHttpRequest(request, response, pairingAction);
         return;
       }
       const proof = this.securityProbes.observe(request);
@@ -607,6 +738,67 @@ export class FederationGatewayWebSocketServer {
     // Cloudflare supplies them on traffic forwarded by an external connector too.
     return this.options.cloudflareEnabled?.() === false
       && (typeof request.headers["cf-ray"] === "string" || typeof request.headers["cf-connecting-ip"] === "string");
+  }
+
+  private async handlePairingHttpRequest(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    action: PairingHttpAction,
+  ): Promise<void> {
+    if (hasCloudflareIngressHeaders(request)) {
+      writePairingHttpResponse(response, { status: 404 });
+      return;
+    }
+    const method = (request.method ?? "GET").toUpperCase();
+    const coordinator = this.pairingSessions;
+    if (action === "hello") {
+      if (method !== "GET") {
+        writePairingHttpResponse(response, {
+          status: 405,
+          headers: { Allow: "GET" },
+        });
+        return;
+      }
+      if (!coordinator) {
+        writePairingHttpResponse(response, {
+          status: 404,
+          headers: { [PAIRING_CLOSED_HEADER]: PAIRING_CLOSED_HEADER_VALUE },
+        });
+        return;
+      }
+      writePairingHttpResponse(response, coordinator.handleHello());
+      return;
+    }
+    if (method !== "POST") {
+      writePairingHttpResponse(response, {
+        status: 405,
+        headers: { Allow: "POST" },
+      });
+      return;
+    }
+    if (!coordinator) {
+      writePairingHttpResponse(response, {
+        status: 410,
+        headers: { [PAIRING_CLOSED_HEADER]: PAIRING_CLOSED_HEADER_VALUE },
+        body: { error: "closed" },
+      });
+      return;
+    }
+    const parsed = await readPairingJsonBody(request);
+    if (response.writableEnded || response.destroyed) return;
+    if (!parsed.ok) {
+      writePairingHttpResponse(response, {
+        status: parsed.status,
+        body: { error: parsed.status === 413 ? "body-too-large" : "invalid-request" },
+      });
+      return;
+    }
+    const remoteAddress = request.socket.remoteAddress;
+    const result = action === "start"
+      ? coordinator.handleStart({ body: parsed.body, remoteAddress })
+      : await coordinator.handleClaim({ body: parsed.body, remoteAddress });
+    if (response.writableEnded || response.destroyed) return;
+    writePairingHttpResponse(response, result);
   }
 
   closeCloudflareConnections(): void {
@@ -989,6 +1181,18 @@ export class FederationGatewayWebSocketServer {
       this.sessions.heartbeat(sessionId, Date.now());
     };
     this.options.onConnection?.(connection);
+    if (message.mode === "enroll" && message.inviteToken) {
+      const enrolledInfo = {
+        inviteToken: message.inviteToken,
+        peerId: decision.peer.id,
+        label: decision.peer.label,
+        permissionRole: decision.peer.permissionRole ?? ("full" as const),
+        remoteAddress: connection.remoteAddress,
+        via: connection.via,
+      };
+      this.pairingSessions?.notifyEnrollmentCompleted(enrolledInfo);
+      this.options.onEnrollmentCompleted?.(enrolledInfo);
+    }
     socket.once("close", () => {
       this.sessions.closeSession({
         sessionId,

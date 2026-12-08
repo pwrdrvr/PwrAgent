@@ -2,7 +2,12 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Select } from "../../components/Select";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationTailscaleSection } from "./FederationTailscaleSection";
-import { tailscaleExampleDnsSuffix } from "./federation-tailscale-view";
+import {
+  isLoopbackListenHost,
+  tailscaleExampleDnsSuffix,
+} from "./federation-tailscale-view";
+import { formatCountdownMmSs } from "./guided-setup/federation-pair-flow";
+import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
 import { CloudflareSetup } from "./CloudflareSetup";
 import { FederationConnections } from "../federation-activity/FederationConnections";
 import type { CelestialIconId } from "@pwragent/shared/contracts/celestial";
@@ -21,6 +26,8 @@ import type {
   FederationHealthStatus,
   FederationInstanceRole,
   FederationMemberContainment,
+  FederationPairingEvent,
+  FederationPairingSessionSnapshot,
   FederationPeerRole,
   FederationPinDisposition,
   FederationPinImpactScope,
@@ -87,12 +94,21 @@ export function FederationSettings(props: FederationSettingsProps) {
   const [tailscaleRefreshNonce, setTailscaleRefreshNonce] = useState(0);
   const [inviteRole, setInviteRole] = useState<"full" | "contained">("contained");
   const [generatedInvite, setGeneratedInvite] = useState("");
+  const [generatedInviteExpiresAt, setGeneratedInviteExpiresAt] = useState<number>();
   const [inviteCopied, setInviteCopied] = useState(false);
   const inviteCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
   const [inviteToImport, setInviteToImport] = useState("");
   const [importNotice, setImportNotice] = useState<string>();
+  const [pairingSession, setPairingSession] =
+    useState<FederationPairingSessionSnapshot | null>(null);
+  const [pairingNowMs, setPairingNowMs] = useState<number>(() => Date.now());
+  const [fullInvitesOpen, setFullInvitesOpen] = useState<boolean>(
+    () => props.focusSectionId === "invites",
+  );
+  const fullInvitesPanelId = useId();
+  const launchGuidedSetup = useGuidedSetupLauncher();
   const [revokingPeerId, setRevokingPeerId] = useState<string>();
   const [settingRoleFor, setSettingRoleFor] = useState<string>();
   const [settingIconFor, setSettingIconFor] = useState<string>();
@@ -551,11 +567,133 @@ export function FederationSettings(props: FederationSettingsProps) {
       ].filter(Boolean).join(" - ")
     : undefined;
 
+  useEffect(() => {
+    if (props.focusSectionId === "invites") {
+      setFullInvitesOpen(true);
+    }
+  }, [props.focusSectionId]);
+
+  useEffect(() => {
+    let active = true;
+    void props.desktopApi
+      ?.readFederationPairing?.({})
+      .then((res) => {
+        if (!active) return;
+        setPairingSession(res.session);
+        setPairingNowMs(Date.now());
+      })
+      .catch(() => undefined);
+    if (!props.desktopApi?.onFederationPairingEvent) {
+      return () => {
+        active = false;
+      };
+    }
+    const unsub = props.desktopApi.onFederationPairingEvent(
+      (event: FederationPairingEvent) => {
+        if (!active) return;
+        setPairingSession(event.session);
+        setPairingNowMs(Date.now());
+        if (event.kind === "enrolled") {
+          void loadHealth();
+        }
+      },
+    );
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [props.desktopApi]);
+
+  // Update the Pairing chip countdown at minute boundaries and the 30 s mark
+  // (never every second).
+  useEffect(() => {
+    if (!pairingSession || pairingSession.state !== "open") return;
+    const remaining = pairingSession.expiresAt - Date.now();
+    if (remaining <= 0) return;
+    const nextTickMs =
+      remaining > 60_000
+        ? (remaining % 60_000) || 60_000
+        : remaining > 30_000
+          ? remaining - 30_000
+          : remaining;
+    const timer = window.setTimeout(() => {
+      setPairingNowMs(Date.now());
+    }, Math.max(250, nextTickMs + 50));
+    return () => window.clearTimeout(timer);
+  }, [pairingSession, pairingNowMs]);
+
+  const activePairingCodeOpen =
+    pairingSession?.state === "open" && pairingSession.expiresAt > pairingNowMs;
+  const pairingRemainingMs = activePairingCodeOpen
+    ? Math.max(0, pairingSession.expiresAt - pairingNowMs)
+    : 0;
+  const connectedPeerCount = effectiveHealth.peers.filter(
+    (peer) => peer.status === "connected",
+  ).length;
+  const clientConnected = Boolean(
+    effectiveHealth.clientEnrollment
+      && gatewayEndpointStatuses.some((entry) => entry.state === "active"),
+  );
+  const enrolledGatewayLabel = effectiveHealth.clientEnrollment
+    ? peerDisplayName(
+        effectiveHealth.clientEnrollment.gatewayInstanceId,
+        effectiveHealth.peers,
+      )
+    : undefined;
+  const isUnpairedClient =
+    federation.mode.value === "client" && !effectiveHealth.clientEnrollment;
+  const savedGatewayMode =
+    federation.mode.value === "gateway" || federation.mode.value === "dual";
+  const savedDirectRoute =
+    savedGatewayMode && !isLoopbackListenHost(federation.listenHost.value);
+  const savedServeRoute =
+    savedGatewayMode
+    && (tailscaleStatus?.serve.state === "on"
+      || tailscaleStatus?.serve.state === "stale-port");
+  const savedGatewayRouteLabel = savedServeRoute && savedDirectRoute
+    ? "Direct over tailnet and Tailscale Serve"
+    : savedServeRoute
+      ? "Tailscale Serve"
+      : savedDirectRoute
+        ? "Direct over tailnet"
+        : undefined;
+
+  const pairingChip = activePairingCodeOpen
+    ? {
+        label: `Code open · ${formatCountdownMmSs(pairingRemainingMs)}`,
+        kind: "warn" as const,
+      }
+    : connectedPeerCount > 0
+      ? { label: `${connectedPeerCount} connected`, kind: "ok" as const }
+      : clientConnected
+        ? { label: "Connected", kind: "ok" as const }
+        : { label: "Not paired", kind: "muted" as const };
+
+  const hostTaskMeta = activePairingCodeOpen
+    ? `Code ${pairingSession.formattedCode} expires in ${formatCountdownMmSs(pairingRemainingMs)}.`
+    : federation.mode.value === "disabled"
+      ? "Federation is off. You'll choose how other computers reach this one before anything turns on."
+      : savedGatewayRouteLabel
+        ? `Accepts computers over ${savedGatewayRouteLabel}.`
+        : savedGatewayMode
+          ? "This computer only accepts connections from itself. You'll choose a route first."
+          : "Turns on dual mode so this computer can accept connections too.";
+
+  const effectiveFocusSectionId =
+    props.focusSectionId === "invites" ? "pairing" : props.focusSectionId;
+
+  const generatedInviteExpiryLabel = generatedInviteExpiresAt
+    ? new Date(generatedInviteExpiresAt).toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : undefined;
+
   return (
     <SettingsSectionStack
       paneId="federation"
       aria-label="Federation settings"
-      focusSectionId={props.focusSectionId}
+      focusSectionId={effectiveFocusSectionId}
     >
       <SettingsPanelHead
         eyebrow="Federation"
@@ -584,6 +722,247 @@ export function FederationSettings(props: FederationSettingsProps) {
       {actionError ? (
         <p className="settings-row__error">{actionError}</p>
       ) : null}
+
+      <SettingsSection
+        sectionId="pairing"
+        eyebrow="Connect computers"
+        title="Pairing"
+        description="Connect this computer and another one with a short code."
+        chip={pairingChip.label}
+        chipKind={pairingChip.kind}
+      >
+        <div className="settings-fields">
+          <SettingsField
+            label="Let another computer connect"
+            sub="Shows a code to type on the other computer."
+            control={
+              <div className="pairing-task">
+                <div className="settings-button-row">
+                  <button
+                    className={
+                      isUnpairedClient
+                        ? "button button--secondary"
+                        : "button button--primary"
+                    }
+                    type="button"
+                    disabled={!launchGuidedSetup}
+                    onClick={() =>
+                      launchGuidedSetup?.({
+                        flow: "federation-pair-host",
+                        startAt: activePairingCodeOpen ? "code" : undefined,
+                      })
+                    }
+                  >
+                    {activePairingCodeOpen ? "Show code" : "Show a pairing code"}
+                  </button>
+                  {activePairingCodeOpen ? (
+                    <button
+                      className="button button--ghost"
+                      type="button"
+                      onClick={() => {
+                        void props.desktopApi
+                          ?.cancelFederationPairing?.({})
+                          .then(() => setPairingSession(null))
+                          .catch((err: unknown) =>
+                            setActionError(
+                              err instanceof Error ? err.message : String(err),
+                            ),
+                          );
+                      }}
+                    >
+                      Stop
+                    </button>
+                  ) : null}
+                </div>
+                <p className="pairing-task__meta">
+                  {activePairingCodeOpen ? (
+                    <>
+                      Code <strong>{pairingSession.formattedCode}</strong> expires
+                      in {formatCountdownMmSs(pairingRemainingMs)}.
+                    </>
+                  ) : (
+                    hostTaskMeta
+                  )}
+                </p>
+              </div>
+            }
+          />
+          <SettingsField
+            label="Connect to another computer"
+            sub="Type the code shown on the other computer."
+            control={
+              <div className="pairing-task">
+                <div className="settings-button-row">
+                  <button
+                    className={
+                      isUnpairedClient
+                        ? "button button--primary"
+                        : "button button--secondary"
+                    }
+                    type="button"
+                    disabled={!launchGuidedSetup}
+                    onClick={() =>
+                      launchGuidedSetup?.({ flow: "federation-pair-join" })
+                    }
+                  >
+                    Enter a pairing code
+                  </button>
+                </div>
+                {enrolledGatewayLabel ? (
+                  <p className="pairing-task__meta">
+                    Connected to {enrolledGatewayLabel}.
+                  </p>
+                ) : null}
+              </div>
+            }
+          />
+        </div>
+
+        <button
+          className="tailscale-setup__disclosure"
+          type="button"
+          aria-expanded={fullInvitesOpen}
+          aria-controls={fullInvitesPanelId}
+          onClick={() => setFullInvitesOpen((open) => !open)}
+        >
+          <span className="tailscale-setup__chevron" aria-hidden="true" />
+          <span>Full invites</span>
+          <span className="tailscale-setup__disclosure-meta">
+            For Outpost, SSH, or no network path yet
+          </span>
+        </button>
+
+        {fullInvitesOpen ? (
+          <div id={fullInvitesPanelId} className="settings-fields">
+            <SettingsField
+              label="Invite access"
+              help="Choose the peer's access before it connects. Contained peers can communicate with their users but cannot reach other instances."
+              control={
+                <Select
+                  className="settings-select"
+                  aria-label="Invite access"
+                  value={inviteRole}
+                  options={[
+                    { value: "contained", label: "Contained" },
+                    { value: "full", label: "Full" },
+                  ]}
+                  onChange={(role) => {
+                    if (role === "full" || role === "contained") {
+                      setInviteRole(role);
+                    }
+                  }}
+                />
+              }
+            />
+            <SettingsField
+              label="Generate invite"
+              sub={
+                listensForPeers
+                  ? "Copies a one-time invite. On the other computer, paste it under Federation → Pairing → Full invites."
+                  : "Invites are issued by the gateway. Switch Mode to gateway or dual to enroll clients from this instance."
+              }
+              control={
+                <div className="federation-invite">
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    disabled={
+                      !listensForPeers
+                      || !props.desktopApi?.generateFederationInvite
+                    }
+                    onClick={() => {
+                      setActionError(undefined);
+                      props.desktopApi
+                        ?.generateFederationInvite?.({
+                          permissionRole: inviteRole,
+                        })
+                        .then(async (response) => {
+                          setGeneratedInvite(response.invite);
+                          setGeneratedInviteExpiresAt(response.expiresAt);
+                          await copyGeneratedInvite(response.invite, {
+                            silent: true,
+                          });
+                        })
+                        .catch((err: unknown) =>
+                          setActionError(
+                            err instanceof Error ? err.message : String(err),
+                          ),
+                        );
+                    }}
+                  >
+                    Generate invite
+                  </button>
+                  {generatedInvite ? (
+                    <div className="federation-invite__message" role="status">
+                      <span>
+                        Copied · works once
+                        {generatedInviteExpiryLabel
+                          ? ` · expires ${generatedInviteExpiryLabel}`
+                          : ""}
+                      </span>
+                      <button
+                        className="button button--ghost"
+                        type="button"
+                        onClick={() => void copyGeneratedInvite()}
+                      >
+                        {inviteCopied ? "Copied" : "Copy again"}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              }
+            />
+            <SettingsField
+              label="Import invite"
+              sub="Paste the one-time invite from the computer you want to connect to."
+              control={
+                <textarea
+                  className="settings-input settings-input--multiline"
+                  rows={4}
+                  aria-label="Import invite"
+                  value={inviteToImport}
+                  disabled={!props.desktopApi?.importFederationInvite}
+                  onChange={(event) => setInviteToImport(event.target.value)}
+                />
+              }
+              actions={
+                <button
+                  className="button button--secondary"
+                  type="button"
+                  disabled={
+                    !props.desktopApi?.importFederationInvite
+                    || !inviteToImport.trim()
+                  }
+                  onClick={() => {
+                    setActionError(undefined);
+                    setImportNotice(undefined);
+                    props.desktopApi
+                      ?.importFederationInvite?.({ invite: inviteToImport })
+                      .then(async (response) => {
+                        setInviteToImport("");
+                        setImportNotice(
+                          `Invite imported. Connecting to ${response.gatewayInstanceId}...`,
+                        );
+                        await props.onSettingsChanged();
+                        await loadHealth();
+                      })
+                      .catch((err: unknown) =>
+                        setActionError(
+                          err instanceof Error ? err.message : String(err),
+                        ),
+                      );
+                  }}
+                >
+                  Import invite
+                </button>
+              }
+            />
+            {importNotice ? (
+              <p className="federation-security-note">{importNotice}</p>
+            ) : null}
+          </div>
+        ) : null}
+      </SettingsSection>
 
       <SettingsSection
         sectionId="configuration"
@@ -941,6 +1320,9 @@ export function FederationSettings(props: FederationSettingsProps) {
         listenPort={federation.listenPort.value}
         gatewayEndpoints={federation.gatewayEndpoints.value}
         gatewayEndpointStatuses={gatewayEndpointStatuses}
+        activeConnections={effectiveHealth.activeConnections}
+        peers={effectiveHealth.peers}
+        listenUrl={effectiveHealth.listenUrl}
         cloudflareEndpoint={federation.cloudflareEndpoint.value}
         advertisedEndpoints={federation.advertisedEndpoints.value}
         saving={props.saving}
@@ -1003,114 +1385,6 @@ export function FederationSettings(props: FederationSettingsProps) {
             Cloudflare, Tailscale, SSH, and TLS can add outer transport controls,
             but they do not replace this application-level encryption.
           </p>
-        </div>
-      </SettingsSection>
-
-      <SettingsSection
-        sectionId="invites"
-        eyebrow="Enrollment"
-        title="Invites"
-        chip={generatedInvite ? "Generated" : "Ready"}
-        chipKind={generatedInvite ? "ok" : "muted"}
-      >
-        <div className="settings-fields">
-          <SettingsField label="Invite access"
-            help="Choose the peer's access before it connects. Contained peers can communicate with their users but cannot reach other instances."
-            control={<Select aria-label="Invite access" value={inviteRole}
-              options={[{ value: "contained", label: "Contained" }, { value: "full", label: "Full" }]}
-              onChange={(role) => { if (role === "full" || role === "contained") setInviteRole(role); }} />} />
-          <SettingsField
-            label="Generate invite"
-            sub={
-              listensForPeers
-                ? "Copies a one-time invite. On the other computer, paste it in Settings → Federation → Invites."
-                : "Invites are issued by the gateway. Switch Mode to gateway or dual to enroll clients from this instance."
-            }
-            control={
-              <div className="federation-invite">
-                <button
-                  className="button button--secondary"
-                  type="button"
-                  disabled={
-                    !listensForPeers ||
-                    !props.desktopApi?.generateFederationInvite
-                  }
-                  onClick={() => {
-                    setActionError(undefined);
-                    props.desktopApi?.generateFederationInvite?.({ permissionRole: inviteRole })
-                      .then(async (response) => {
-                        setGeneratedInvite(response.invite);
-                        // Auto-copy so the operator can paste straight into
-                        // the client instance; best-effort with the Copy
-                        // button as the manual fallback.
-                        await copyGeneratedInvite(response.invite, {
-                          silent: true,
-                        });
-                      })
-                      .catch((err: unknown) =>
-                        setActionError(err instanceof Error ? err.message : String(err)),
-                      );
-                  }}
-                >
-                  Generate invite
-                </button>
-                {generatedInvite ? (
-                  <div className="federation-invite__message">
-                    <code>{generatedInvite}</code>
-                    <button
-                      className="button button--ghost"
-                      type="button"
-                      onClick={() => void copyGeneratedInvite()}
-                    >
-                      {inviteCopied ? "Copied" : "Copy"}
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-            }
-          />
-          <SettingsField
-            label="Import invite"
-            sub="Paste the one-time invite from the computer you want to connect to."
-            control={
-              <textarea
-                className="settings-input settings-input--multiline"
-                rows={4}
-                aria-label="Import invite"
-                value={inviteToImport}
-                disabled={!props.desktopApi?.importFederationInvite}
-                onChange={(event) => setInviteToImport(event.target.value)}
-              />
-            }
-          />
-          <div className="settings-button-row">
-            <button
-              className="button button--secondary"
-              type="button"
-              disabled={!props.desktopApi?.importFederationInvite || !inviteToImport.trim()}
-              onClick={() => {
-                setActionError(undefined);
-                setImportNotice(undefined);
-                props.desktopApi?.importFederationInvite?.({ invite: inviteToImport })
-                  .then(async (response) => {
-                    setInviteToImport("");
-                    setImportNotice(
-                      `Invite imported. Connecting to ${response.gatewayInstanceId}...`,
-                    );
-                    await props.onSettingsChanged();
-                    await loadHealth();
-                  })
-                  .catch((err: unknown) =>
-                    setActionError(err instanceof Error ? err.message : String(err)),
-                  );
-              }}
-            >
-              Import invite
-            </button>
-          </div>
-          {importNotice ? (
-            <p className="federation-security-note">{importNotice}</p>
-          ) : null}
         </div>
       </SettingsSection>
 
@@ -1351,7 +1625,22 @@ export function FederationSettings(props: FederationSettingsProps) {
           files stay on that machine.
         </p>
         {effectiveHealth.peers.length === 0 ? (
-          <p className="settings-empty">No federation instances.</p>
+          <div className="pairing-task">
+            <p className="settings-empty">No computers yet.</p>
+            {launchGuidedSetup ? (
+              <div className="settings-button-row">
+                <button
+                  className="button button--secondary"
+                  type="button"
+                  onClick={() =>
+                    launchGuidedSetup({ flow: "federation-pair-host" })
+                  }
+                >
+                  Show a pairing code
+                </button>
+              </div>
+            ) : null}
+          </div>
         ) : (
           <dl className="settings-aboutkv">
             {effectiveHealth.peers.map((peer) => (

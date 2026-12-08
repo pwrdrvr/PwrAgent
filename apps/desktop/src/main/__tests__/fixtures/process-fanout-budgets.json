@@ -1,4 +1,6 @@
 {
+  "federation-route-check-gateway": {"counts": {"coldRouteProbes":4,"forcedRouteProbes":4,"warmRouteProbes":0}, "note": "Gateway route probe across Direct DNS, Direct IPv4, Direct LAN, and Serve (never Funnel): cold + 30s cached warm + forced refresh"},
+  "federation-pair-candidates-25-peers": {"counts": {"helloProbes":32,"peakConcurrency":8,"tailscaleSpawns":1}, "note": "25 Tailscale peers (1 mobile skipped + 24 desktop, capped at 16 probed x 2 routes, 2 overlapping single-flight calls)"},
   "factory-fleet-pr-status-100x": {"counts": {"coldForgeRequests":100,"sharedBucketConsumed":0,"warmForgeRequests":0}, "note": "100 Factory GitHub projects: cold batch read + warm cached batch read (within 256-repo cache)"},
   "factory-fleet-pr-status-10x": {"counts": {"coldForgeRequests":10,"sharedBucketConsumed":0,"warmForgeRequests":0}, "note": "10 Factory GitHub projects: cold batch read + warm cached batch read"},
   "directory-status-hydration-100x": {"counts": {"bundledHeadCalls":100,"coldGitSpawns":900,"peakConcurrency":24,"warmGitSpawns":0}, "note": "100 tracked directories via readDirectoryStatusEntries + bundled head probe: 2 concurrent cold waves + 1 warm wave"},

@@ -18401,6 +18401,7 @@ button.stack-display__thread,
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel);
+  scroll-margin-top: 20px;
 }
 
 .settings-panel--collapsible {
@@ -30807,6 +30808,30 @@ button.stack-display__thread,
   text-transform: uppercase;
 }
 .tailscale-route__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.pairing-task {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.pairing-task .settings-button-row {
+  padding: 0;
+}
+.pairing-task__meta {
   margin: 0;
   color: var(--text-muted);
   font-size: 12px;

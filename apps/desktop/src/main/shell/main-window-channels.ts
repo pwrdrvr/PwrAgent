@@ -19,6 +19,8 @@ import {
   FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
   FEDERATION_HANDOFF_THREAD_PROGRESS_CHANNEL,
   FEDERATION_JUMP_SEARCH_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_EVENT_CHANNEL,
   GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL,
   GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL,
   HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL,
@@ -134,6 +136,10 @@ export const MAIN_WINDOW_EVENT_CHANNEL_SCOPES = {
   // Moving this machine's threads elsewhere: only its own windows run it.
   [FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL]: "local_only",
   [WINDOW_OPEN_EVACUATION_CHANNEL]: "local_only",
+  // Local short-code pairing sessions and claim progress belong strictly to
+  // this machine's own main windows; remote viewers must never see open codes.
+  [FEDERATION_PAIRING_EVENT_CHANNEL]: "local_only",
+  [FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL]: "local_only",
   // Managed runtime downloads (Codex, Antigravity, Grok, Git) and launchpad
   // installers run on this machine only.
   [MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL]: "local_only",

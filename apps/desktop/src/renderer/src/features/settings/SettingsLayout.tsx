@@ -267,7 +267,44 @@ export function SettingsSectionStack(props: {
     // focusing the section is the part that has to happen. Throwing here
     // would abort both, which is what it did once the Messaging nav became
     // the first live caller of this path.
-    target.scrollTarget.scrollIntoView?.({ block: "start", behavior: "smooth" });
+    const alignCardClearOfStickyHeader = () => {
+      const card = target.scrollTarget;
+      let scroller: HTMLElement | null = card.parentElement;
+      while (scroller) {
+        const overflowY =
+          typeof window !== "undefined"
+            ? window.getComputedStyle?.(scroller)?.overflowY
+            : "";
+        if (
+          (overflowY === "auto" || overflowY === "scroll")
+          && scroller.scrollHeight > scroller.clientHeight
+        ) {
+          break;
+        }
+        scroller = scroller.parentElement;
+      }
+      if (scroller && typeof card.getBoundingClientRect === "function") {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        const paddingTop =
+          Number.parseFloat(
+            window.getComputedStyle?.(scroller)?.paddingTop ?? "0",
+          ) || 0;
+        const delta = cardRect.top - scrollerRect.top - paddingTop;
+        const targetScrollTop = Math.max(0, scroller.scrollTop + delta);
+        if (typeof scroller.scrollTo === "function") {
+          scroller.scrollTo({ top: targetScrollTop, behavior: "auto" });
+        } else {
+          scroller.scrollTop = targetScrollTop;
+        }
+        return;
+      }
+      card.scrollIntoView?.({ block: "start", behavior: "auto" });
+    };
+    alignCardClearOfStickyHeader();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => alignCardClearOfStickyHeader());
+    }
     target.element.focus({ preventScroll: true });
     return true;
   }, [props.paneId, registeredSections, rememberSectionVisit, updateCollapsedSections]);
