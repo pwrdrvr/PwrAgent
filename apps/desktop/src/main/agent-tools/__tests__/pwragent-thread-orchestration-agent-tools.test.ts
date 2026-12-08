@@ -201,6 +201,14 @@ describe("pwragent thread orchestration agent tools", () => {
                 runMode: expect.objectContaining({
                   enum: ["codex-sub-agent", "pwragent-sub-agent", "claude-code-review"],
                 }),
+                afterReview: expect.objectContaining({
+                  enum: ["auto-fix", "wait"],
+                }),
+                reviewBackend: expect.objectContaining({ type: "string" }),
+                model: expect.objectContaining({ type: "string" }),
+                reasoningEffort: expect.objectContaining({ type: "string" }),
+                serviceTier: expect.objectContaining({ type: "string" }),
+                fastMode: expect.objectContaining({ type: "boolean" }),
                 target: expect.objectContaining({
                   required: ["type"],
                   properties: expect.objectContaining({
@@ -212,6 +220,8 @@ describe("pwragent thread orchestration agent tools", () => {
                         "pullRequests",
                         "commit",
                         "custom",
+                        "branch",
+                        "path",
                       ],
                     }),
                     pullRequests: expect.objectContaining({

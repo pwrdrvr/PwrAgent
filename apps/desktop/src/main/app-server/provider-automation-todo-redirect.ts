@@ -164,6 +164,10 @@ export function buildReviewRedirectTodoInput(params: {
   reviewBackend: AppServerBackendKind;
   target: AppServerReviewTarget;
   reason: string;
+  runMode?: string;
+  afterReview?: string;
+  model?: string;
+  reasoningEffort?: string;
 }): AddThreadTodoInput {
   const providerLabel = providerAutomationDisplayName(params.reviewBackend);
   const pullRequest =
@@ -174,8 +178,17 @@ export function buildReviewRedirectTodoInput(params: {
     `Start review on ${providerLabel}`,
     THREAD_TODO_TITLE_MAX_LENGTH,
   );
+  const requestedParts = [
+    params.runMode ? `mode=${params.runMode}` : undefined,
+    params.model ? `model=${params.model}` : undefined,
+    params.reasoningEffort ? `effort=${params.reasoningEffort}` : undefined,
+    params.afterReview ? `afterReview=${params.afterReview}` : undefined,
+  ].filter((part): part is string => Boolean(part));
+  const settingsSuffix = requestedParts.length > 0
+    ? ` Requested settings: ${requestedParts.join(", ")}.`
+    : "";
   const detail = clampText(
-    `${params.reason} Click Start review in Desktop or Messaging to launch the review directly.`,
+    `${params.reason}${settingsSuffix} Click Start review in Desktop or Messaging to launch the review directly.`,
     THREAD_TODO_DETAIL_MAX_LENGTH,
   );
   return {

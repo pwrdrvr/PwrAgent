@@ -16,10 +16,13 @@ import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
+import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
+import { modelOptionFor, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import {
   buildPullRequestStatusKey,
   buildThreadIdentityKey,
   isAcpBackendId,
+  isAppServerBackendKind,
   type ThreadOverlayState,
   type ThreadSubAgentSummary,
 } from "@pwragent/shared/contracts/navigation";
@@ -40,6 +43,8 @@ import {
   type CodexThreadEnvironmentRuntime,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  START_REVIEW_TOOL_ARG_KEYS,
+  type PwrAgentThreadOrchestrationErrorCode,
   type PwrAgentThreadOrchestrationRequest,
   type PwrAgentThreadOrchestrationResponse,
   type StartReviewToolResult,
@@ -60,6 +65,8 @@ import type {
   ThreadSource as CodexThreadSource,
 } from "@pwrdrvr/codex-app-server-protocol/v2";
 import {
+  CLAUDE_CODE_REVIEW_LEVELS,
+  claudeCodeReviewCommand,
   defaultClaudeCodeReviewLevel,
   prefersClaudeCodeReview,
   type NamedReviewPullRequest,
@@ -572,10 +579,10 @@ export class ManagedReviewService {
   }
 
   /**
-   * Reviewer for a review an agent schedules with `start_review`. The tool
-   * has no reviewer argument, so this matches the composer's default: the
-   * thread's own provider when it can review, else the first provider that
-   * can. Undefined means no provider can.
+   * Default reviewer for a review an agent schedules with `start_review` when
+   * `reviewBackend` is omitted. Matches the composer's default: the thread's
+   * own provider when it can review, else the first provider that can.
+   * Undefined means no provider can.
    */
   private async resolveAgentToolReviewBackend(
     threadBackend: AppServerBackendKind,
@@ -2204,15 +2211,23 @@ export class ManagedReviewService {
           "review-start",
         );
         const availableModels = launchpadOptions?.models ?? [];
-        if (
-          availableModels.length > 0
-          && !availableModels.some((model) => model.id === settings.model)
-        ) {
-          throw new Error(formatUnavailableModelMessage({
-            backend,
-            model: settings.model,
-            availableModels: availableModels.map((model) => model.id),
-          }));
+        if (availableModels.length > 0) {
+          const reference = resolveModelOptionReference(availableModels, settings.model);
+          if (reference.candidates.length > 1) {
+            throw new Error(
+              `Selected review model "${settings.model}" matches several models for ${backend}: ${reference.candidates.map((model) => model.id).join(", ")}. Pass one exact model id.`,
+            );
+          }
+          if (!reference.id) {
+            throw new Error(formatUnavailableModelMessage({
+              backend,
+              model: settings.model,
+              availableModels: availableModels.map((model) => model.id),
+            }));
+          }
+          if (reference.id !== settings.model) {
+            settings = { ...settings, model: reference.id };
+          }
         }
       }
       return await this.host().resolveModelSettings(backend, settings, "review-start");
@@ -2223,16 +2238,24 @@ export class ManagedReviewService {
       allowFallbackModels: false,
     });
     const availableModels = launchpadOptions?.models ?? [];
-    if (
-      settings.model !== undefined &&
-      !availableModels.some((model) => model.id === settings.model)
-    ) {
-      const available = availableModels.map((model) => model.id).join(", ");
-      throw new Error(
-        available
-          ? `Selected review model is not available for ${backend}: ${settings.model}. Available models: ${available}`
-          : `Selected review model is not available for ${backend}: ${settings.model}. Model discovery returned no available models.`,
-      );
+    if (settings.model !== undefined) {
+      const reference = resolveModelOptionReference(availableModels, settings.model);
+      if (reference.candidates.length > 1) {
+        throw new Error(
+          `Selected review model "${settings.model}" matches several models for ${backend}: ${reference.candidates.map((model) => model.id).join(", ")}. Pass one exact model id.`,
+        );
+      }
+      if (!reference.id) {
+        const available = availableModels.map((model) => model.id).join(", ");
+        throw new Error(
+          available
+            ? `Selected review model is not available for ${backend}: ${settings.model}. Available models: ${available}`
+            : `Selected review model is not available for ${backend}: ${settings.model}. Model discovery returned no available models.`,
+        );
+      }
+      if (reference.id !== settings.model) {
+        settings = { ...settings, model: reference.id };
+      }
     }
 
     return resolveModelSettingsFromOptions(backend, launchpadOptions, settings);
@@ -2847,6 +2870,226 @@ export class ManagedReviewService {
     return immutableReviewDiffHash({ ...request, cwd });
   }
 
+  private async validateAgentToolReviewModelSettings(params: {
+    reviewBackend: AppServerBackendKind;
+    parentBackend: AppServerBackendKind;
+    parentThreadId: string;
+    runMode?: StartReviewRequest["runMode"];
+    target: AppServerReviewTarget;
+    afterReview?: StartReviewRequest["afterReview"];
+    model?: string;
+    reasoningEffort?: string;
+    serviceTier?: string;
+    fastMode?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        value: {
+          model?: string;
+          reasoningEffort?: string;
+          serviceTier?: string;
+          fastMode?: boolean;
+        };
+      }
+    | {
+        ok: false;
+        code: PwrAgentThreadOrchestrationErrorCode;
+        message: string;
+      }
+  > {
+    const {
+      reviewBackend,
+      parentBackend,
+      parentThreadId,
+      runMode,
+      target,
+      afterReview,
+      model,
+      reasoningEffort,
+      serviceTier,
+      fastMode,
+    } = params;
+    if (runMode === "claude-code-review") {
+      if (model !== undefined || serviceTier !== undefined || fastMode !== undefined) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message:
+            "Claude Code's /code-review uses this thread's model and does not accept model, serviceTier, or fastMode overrides. Use runMode pwragent-sub-agent with a supported reviewBackend to pick another model.",
+        };
+      }
+      let resolvedEffort: string | undefined;
+      if (reasoningEffort !== undefined) {
+        const matched = CLAUDE_CODE_REVIEW_LEVELS.find(
+          (level) => level.toLowerCase() === reasoningEffort.toLowerCase(),
+        );
+        if (!matched) {
+          return {
+            ok: false,
+            code: "invalid_arguments",
+            message: `Claude Code's /code-review does not accept reasoningEffort "${reasoningEffort}". Available levels: ${CLAUDE_CODE_REVIEW_LEVELS.join(", ")}.`,
+          };
+        }
+        resolvedEffort = matched;
+      }
+      if (target.type === "branch" || target.type === "path") {
+        try {
+          claudeCodeReviewCommand({
+            target,
+            ...(resolvedEffort ? { level: resolvedEffort } : {}),
+            ...(afterReview === "auto-fix" ? { fix: true } : {}),
+          });
+        } catch (error) {
+          return {
+            ok: false,
+            code: "invalid_arguments",
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+        },
+      };
+    }
+
+    if (
+      model === undefined
+      && reasoningEffort === undefined
+      && serviceTier === undefined
+      && fastMode === undefined
+    ) {
+      return { ok: true, value: {} };
+    }
+
+    if (reviewBackend !== "codex") {
+      if (fastMode === true) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `fastMode is only supported for Codex reviews, not ${reviewBackend}.`,
+        };
+      }
+      if (serviceTier !== undefined) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `serviceTier is only supported for Codex reviews, not ${reviewBackend}.`,
+        };
+      }
+    }
+
+    const launchpadOptions = reviewBackend === "codex"
+      ? buildLaunchpadOptions(
+          "codex",
+          await this.host().readCodexDefaultModelsOnce("review-start"),
+          { allowFallbackModels: false },
+        )
+      : await this.host().getBackendLaunchpadOptions(reviewBackend, "review-start");
+    const availableModels = launchpadOptions?.models ?? [];
+    const describeModel = (option: { id: string; label?: string }) =>
+      option.label && option.label !== option.id
+        ? `${option.id} (${option.label})`
+        : option.id;
+
+    let resolvedModel = model;
+    if (model !== undefined) {
+      const reference = resolveModelOptionReference(availableModels, model);
+      if (reference.candidates.length > 1) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `model="${model}" matches several models for ${reviewBackend}: ${reference.candidates.map(describeModel).join(", ")}. Pass one exact model id.`,
+        };
+      }
+      if ((reviewBackend === "codex" || availableModels.length > 0) && !reference.id) {
+        const available = availableModels.map(describeModel).join(", ");
+        const grokGuidance =
+          /grok/i.test(model) && reviewBackend !== "acp:grok"
+            ? ' To review with Grok, pass reviewBackend="acp:grok" and a Grok model id.'
+            : "";
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: available
+            ? `model="${model}" is not available for reviewBackend="${reviewBackend}". Available models: ${available}.${grokGuidance}`
+            : `model="${model}" is not available for reviewBackend="${reviewBackend}". Model discovery returned no available models.${grokGuidance}`,
+        };
+      }
+      resolvedModel = reference.id ?? model;
+    }
+
+    const overlay =
+      resolvedModel === undefined && reviewBackend === parentBackend
+        ? await this.context.stores.threads.getThreadOverlayState({
+            backend: parentBackend,
+            threadId: parentThreadId,
+          })
+        : undefined;
+    const selectedOption = resolvedModel !== undefined
+      ? availableModels.find((option) => option.id === resolvedModel)
+      : modelOptionFor(reviewBackend, launchpadOptions, [overlay?.model]);
+
+    let resolvedReasoningEffort = reasoningEffort;
+    if (reasoningEffort !== undefined) {
+      if (selectedOption?.supportsReasoning === false) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `${describeModel(selectedOption)} does not support reasoningEffort.`,
+        };
+      }
+      const efforts = selectedOption
+        ? reasoningEffortsForModel(launchpadOptions, selectedOption)
+        : (launchpadOptions?.reasoningEfforts ?? []);
+      if (efforts.length > 0) {
+        const matched = efforts.find(
+          (entry) => entry.toLowerCase() === reasoningEffort.toLowerCase(),
+        );
+        if (!matched) {
+          return {
+            ok: false,
+            code: "invalid_arguments",
+            message: `${selectedOption ? describeModel(selectedOption) : reviewBackend} does not offer reasoningEffort "${reasoningEffort}". Available efforts: ${efforts.join(", ")}.`,
+          };
+        }
+        resolvedReasoningEffort = matched;
+      }
+    }
+
+    if (reviewBackend === "codex" && fastMode === true && selectedOption && !selectedOption.supportsFast) {
+      return {
+        ok: false,
+        code: "invalid_arguments",
+        message: `${describeModel(selectedOption)} does not support fastMode.`,
+      };
+    }
+    if (
+      reviewBackend === "codex"
+      && serviceTier === "ultrafast"
+      && selectedOption
+      && !selectedOption.serviceTiers?.includes("ultrafast")
+    ) {
+      return {
+        ok: false,
+        code: "invalid_arguments",
+        message: `${describeModel(selectedOption)} does not support serviceTier "ultrafast".`,
+      };
+    }
+
+    return {
+      ok: true,
+      value: {
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
+        ...(serviceTier ? { serviceTier } : {}),
+        ...(fastMode !== undefined ? { fastMode } : {}),
+      },
+    };
+  }
+
   async startReviewFromAgentTool(
     request: PwrAgentThreadOrchestrationRequest<"start_review">,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
@@ -2879,10 +3122,21 @@ export class ManagedReviewService {
       // queued review.
       const caller = backend === "acp:antigravity"
         ? this.context.providers.acp.getSession(backend, threadId) : undefined;
-      const { target, cwd, runMode: requestedRunMode } = request.args;
+      const {
+        target,
+        cwd,
+        runMode: requestedRunMode,
+        afterReview,
+        reviewBackend: requestedReviewBackend,
+        model: requestedModel,
+        reasoningEffort: requestedReasoningEffort,
+        serviceTier: requestedServiceTier,
+        fastMode: requestedFastMode,
+      } = request.args;
       const turn = { backend, threadId, turnId: invokingTurnId };
       const idempotencyKey = JSON.stringify(["agent-review", invokingTurnId]);
-      const requestKey = JSON.stringify([target, cwd, requestedRunMode]);
+      // Derived from the compile-time policy key list so no option can be dropped from deduping.
+      const requestKey = JSON.stringify(START_REVIEW_TOOL_ARG_KEYS.map((key) => request.args[key]));
       const isOperatorTurn = (): boolean =>
         !this.host().isReviewFixTurn(turn)
         && isOperatorReviewInput(this.host().currentTurnInputSource(turn));
@@ -2913,19 +3167,55 @@ export class ManagedReviewService {
       if (refusal) return this.agentReviewRefused(refusal);
 
       const combined = target.type === "pullRequests";
+      const claudeOnlyTarget = target.type === "branch" || target.type === "path";
+      if (combined && afterReview === "auto-fix") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "Auto-fix is not supported for a combined multi-PR review.",
+        );
+      }
       if (combined && requestedRunMode === "codex-sub-agent") {
         return threadOrchestrationFailure("invalid_arguments", "A combined review requires PwrAgent Sub Agent or Claude Code.");
       }
-      const claudeCodeReview = (combined || requestedRunMode === "claude-code-review") && prefersClaudeCodeReview({
-        ownerSummary: backend === "claude" ? this.context.providers.claude.summary() : undefined,
-        requestedRunMode,
-        thread: { source: backend },
-      });
+      if (claudeOnlyTarget && requestedRunMode && requestedRunMode !== "claude-code-review") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "A branch or path review runs only as Claude Code's /code-review.",
+        );
+      }
+      if (requestedReviewBackend !== undefined && !isAppServerBackendKind(requestedReviewBackend)) {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          `Unknown reviewBackend "${requestedReviewBackend}". Pass a registered backend id such as codex, acp:grok, acp:gemini, or acp:antigravity.`,
+        );
+      }
+      if (requestedRunMode === "claude-code-review" && requestedReviewBackend && requestedReviewBackend !== "claude") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "Claude Code's /code-review runs only in a Claude thread, as its own reviewer.",
+        );
+      }
+      const claudeCodeReview =
+        (combined || claudeOnlyTarget || requestedRunMode === "claude-code-review")
+        && (!requestedReviewBackend || requestedReviewBackend === "claude")
+        && prefersClaudeCodeReview({
+          ownerSummary: backend === "claude" ? this.context.providers.claude.summary() : undefined,
+          requestedRunMode: claudeOnlyTarget && !requestedRunMode ? "claude-code-review" : requestedRunMode,
+          thread: { source: backend },
+        });
       if (requestedRunMode === "claude-code-review" && !claudeCodeReview) {
         return threadOrchestrationFailure("unsupported_backend", "Claude Code's /code-review runs only in a compatible Claude thread.");
       }
+      if (claudeOnlyTarget && !claudeCodeReview) {
+        return threadOrchestrationFailure(
+          "unsupported_backend",
+          "A branch or path review runs only as Claude Code's /code-review in a compatible Claude thread.",
+        );
+      }
       let runMode = requestedRunMode;
-      if (combined && runMode === undefined) {
+      if (claudeOnlyTarget && runMode === undefined) {
+        runMode = "claude-code-review";
+      } else if (combined && runMode === undefined) {
         const primaryCwd = claudeCodeReview && cwd
           ? await this.host().resolveThreadEnvironmentCwd(
               backend, threadId, await this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
@@ -2933,16 +3223,44 @@ export class ManagedReviewService {
           : undefined;
         const anotherWorkspace = primaryCwd && cwd
           && normalizeWorkspacePath(primaryCwd) !== normalizeWorkspacePath(cwd);
-        runMode = claudeCodeReview && !anotherWorkspace ? "claude-code-review" : "pwragent-sub-agent";
+        runMode = claudeCodeReview && !anotherWorkspace && !requestedReviewBackend
+          ? "claude-code-review"
+          : "pwragent-sub-agent";
+      } else if (requestedReviewBackend && requestedReviewBackend !== backend && runMode === undefined) {
+        runMode = "pwragent-sub-agent";
       }
 
       // Choose the reviewer before queuing, while the tool can report an unavailable engine.
-      const reviewBackend = runMode === "claude-code-review" ? backend
-        : await this.resolveAgentToolReviewBackend(backend, combined);
+      let reviewBackend: AppServerBackendKind | undefined;
+      if (runMode === "claude-code-review") {
+        reviewBackend = backend;
+      } else if (requestedReviewBackend) {
+        try {
+          this.assertReviewBackendSupported(requestedReviewBackend);
+        } catch (error) {
+          return threadOrchestrationFailure(
+            "unsupported_backend",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        reviewBackend = requestedReviewBackend;
+      } else {
+        reviewBackend = await this.resolveAgentToolReviewBackend(
+          backend,
+          combined || runMode === "pwragent-sub-agent",
+        );
+      }
       if (!reviewBackend) {
         return threadOrchestrationFailure(
           "unsupported_backend",
           `${backend} cannot run reviews, and no other installed provider can run one for this thread.`,
+        );
+      }
+      const reviewBackendDiffers = reviewBackend !== backend;
+      if (reviewBackendDiffers && runMode === "codex-sub-agent") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          `This thread's reviews run on ${reviewBackend}, which requires runMode pwragent-sub-agent.`,
         );
       }
       const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
@@ -2968,6 +3286,10 @@ export class ManagedReviewService {
                 reviewBackend,
                 target,
                 reason,
+                ...(runMode ? { runMode } : {}),
+                ...(afterReview ? { afterReview } : {}),
+                ...(requestedModel ? { model: requestedModel } : {}),
+                ...(requestedReasoningEffort ? { reasoningEffort: requestedReasoningEffort } : {}),
               }),
             );
             const providerLabel = providerAutomationDisplayName(reviewBackend);
@@ -3003,29 +3325,54 @@ export class ManagedReviewService {
           { backend, reviewBackend, threadId },
         );
       }
+      const validatedModel = await this.validateAgentToolReviewModelSettings({
+        reviewBackend,
+        parentBackend: backend,
+        parentThreadId: threadId,
+        runMode,
+        target,
+        afterReview,
+        model: requestedModel,
+        reasoningEffort: requestedReasoningEffort,
+        serviceTier: requestedServiceTier,
+        fastMode: requestedFastMode,
+      });
+      if (!validatedModel.ok) {
+        return threadOrchestrationFailure(validatedModel.code, validatedModel.message);
+      }
       const agentAntigravityAccess = reviewBackend === "acp:antigravity" ? {
         fullAccess: caller?.executionMode === "full-access" && caller.antigravityFullAccessConfirmed === true,
       } : undefined;
-      const reviewBackendDiffers = reviewBackend !== backend;
-      if (reviewBackendDiffers && runMode === "codex-sub-agent") {
-        return threadOrchestrationFailure(
-          "invalid_arguments",
-          `This thread's reviews run on ${reviewBackend}, which requires runMode pwragent-sub-agent.`,
-        );
-      }
       const origin = runMode === "claude-code-review" ? await this.host().readTurnCausalMessagingOrigin(request.context) : undefined;
       if (origin?.causalMessagingAmbiguous || ((origin?.kind === "messaging" || origin?.messaging) && !origin.causalMessagingSource)) {
         return threadOrchestrationFailure("forbidden", "Claude Code review could not preserve the requesting contact's permissions.");
       }
+      // Stamp reviewBackend whenever the agent explicitly picked a reviewer or
+      // model settings so one-off review choices do not mutate the parent
+      // thread's overlay settings.
+      const hasExplicitReviewerSettings = Boolean(
+        requestedReviewBackend
+        || validatedModel.value.model
+        || validatedModel.value.reasoningEffort
+        || validatedModel.value.serviceTier
+        || validatedModel.value.fastMode !== undefined,
+      );
+      const includeReviewBackend =
+        runMode !== "claude-code-review" && (reviewBackendDiffers || hasExplicitReviewerSettings);
       const [prepared, ancestry] = await Promise.all([
         this.prepareReviewRequest({
           backend,
           threadId,
           target,
           runMode,
+          ...(afterReview ? { afterReview } : {}),
           delivery: "inline",
           ...(origin?.causalMessagingSource ? { messagingSource: origin.causalMessagingSource } : {}),
-          ...(reviewBackendDiffers ? { reviewBackend } : {}),
+          ...(includeReviewBackend ? { reviewBackend } : {}),
+          ...(validatedModel.value.model ? { model: validatedModel.value.model } : {}),
+          ...(validatedModel.value.reasoningEffort ? { reasoningEffort: validatedModel.value.reasoningEffort } : {}),
+          ...(validatedModel.value.serviceTier ? { serviceTier: validatedModel.value.serviceTier } : {}),
+          ...(validatedModel.value.fastMode !== undefined ? { fastMode: validatedModel.value.fastMode } : {}),
           ...(cwd ? { cwd } : {}),
         }),
         this.host().readDelegatedTurnAncestry(request.context),
@@ -3077,7 +3424,21 @@ export class ManagedReviewService {
   }
 
   private scheduledAgentReviewResult(pending: PendingReviewStartRecord): PwrAgentThreadOrchestrationResponse {
-    const { reviewBackend, cwd, target } = pending.request;
+    const {
+      reviewBackend,
+      runMode,
+      afterReview,
+      model,
+      reasoningEffort,
+      serviceTier,
+      fastMode,
+      cwd,
+      target,
+    } = pending.request;
+    const providerDiffers = Boolean(reviewBackend && reviewBackend !== pending.backend);
+    const providerName = reviewBackend
+      ? (isAcpBackendId(reviewBackend) ? reviewBackend : BACKEND_LABELS[reviewBackend])
+      : undefined;
     return {
       ok: true,
       data: {
@@ -3086,11 +3447,18 @@ export class ManagedReviewService {
         pendingReviewId: pending.pendingReviewId,
         status: "scheduled",
         target,
+        ...(runMode ? { runMode } : {}),
+        ...(afterReview ? { afterReview } : {}),
+        ...(reviewBackend ? { reviewBackend } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(serviceTier ? { serviceTier } : {}),
+        ...(fastMode !== undefined ? { fastMode } : {}),
         ...(cwd ? { cwd } : {}),
         invokingTurnId: pending.invokingTurnId,
         createdAt: pending.createdAt,
-        message: reviewBackend && reviewBackend !== pending.backend
-          ? `Review scheduled to run on ${isAcpBackendId(reviewBackend) ? reviewBackend : BACKEND_LABELS[reviewBackend]}, because ${pending.backend} cannot run reviews. Stop work and let this turn complete; PwrAgent will start the review automatically.`
+        message: providerDiffers && providerName
+          ? `Review scheduled to run on ${providerName}. Stop work and let this turn complete; PwrAgent will start the review automatically.`
           : "Review scheduled. Stop work and let this turn complete; PwrAgent will start the review automatically.",
       } satisfies StartReviewToolResult,
     };

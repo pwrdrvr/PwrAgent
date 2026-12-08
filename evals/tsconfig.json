@@ -15,7 +15,8 @@
   "include": [
     "env.d.ts",
     "shared/**/*.ts",
-    "managed-review/**/*.ts"
+    "managed-review/**/*.ts",
+    "start-review-tool/**/*.ts"
   ],
   "exclude": [
     "runs",

@@ -31,6 +31,9 @@ import {
   HANDOFF_TASK_SEED_MODES,
   HANDOFF_TASK_WORKSPACE_MODES,
   PWRAGENT_THREAD_ORCHESTRATION_OPERATION_NAMES,
+  START_REVIEW_AFTER_ACTIONS,
+  START_REVIEW_RUN_MODES,
+  START_REVIEW_TARGET_TYPES,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { parseInitialThreadContinueAfter } from "@pwragent/shared/contracts/thread-dependencies";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
@@ -184,15 +187,17 @@ export function buildPwrAgentThreadOrchestrationToolDefinitions(
       }
       const normalizedArgs = normalizeArgsForOperation(operation, args);
       if (!normalizedArgs) {
-        const continueAfterError =
+        const specificError =
           operation === "handoff_task" && args.continueAfter !== undefined
             ? parseInitialThreadContinueAfter(args.continueAfter)
-            : undefined;
+            : operation === "start_review"
+              ? validateStartReviewArgs(args)
+              : undefined;
         return agentToolFailure({
           code: "invalid_arguments",
           message:
-            continueAfterError && !continueAfterError.ok
-              ? continueAfterError.message
+            specificError && !specificError.ok
+              ? specificError.message
               : invalidArgumentsMessageForOperation(operation),
         });
       }
@@ -233,7 +238,7 @@ function descriptionForOperation(
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":
-      return "Schedule a review of this PwrAgent thread after the current turn ends successfully. Use this only after an explicit operator request. Select one target type. Use pullRequests with a list of attached PR URLs to review them together. After success, stop work and end the turn. Do not poll or call this tool again.";
+      return "Schedule a code review of this PwrAgent thread after the current turn ends successfully. Supports the full Review composer option set: target (uncommittedChanges, baseBranch, pullRequest, pullRequests, commit, custom, branch, path), runMode (codex-sub-agent, pwragent-sub-agent, claude-code-review), reviewBackend, model (exact id or display name such as Astra 6.2), reasoningEffort (e.g. low, medium, high, xhigh, max), afterReview (auto-fix to automatically fix findings after review, or wait), serviceTier, fastMode, and cwd. Use this only after an explicit operator request. Do not use computer use to click the Review composer. After success, stop work and end the turn. Do not poll or call this tool again.";
   }
 }
 
@@ -512,8 +517,33 @@ function inputSchemaForOperation(
         properties: {
           runMode: {
             type: "string",
-            enum: ["codex-sub-agent", "pwragent-sub-agent", "claude-code-review"],
-            description: "Combined reviews default to PwrAgent Sub Agent, or Claude Code's /code-review in its own Claude thread and workspace. For other targets, Codex Sub Agent is the default where supported. ACP and secondary workspaces require PwrAgent Sub Agent.",
+            enum: START_REVIEW_RUN_MODES,
+            description: "Review engine: `codex-sub-agent` (Codex Sub Agent), `pwragent-sub-agent` (PwrAgent Sub Agent), or `claude-code-review` (Claude Code `/code-review`). Combined `pullRequests` reviews default to PwrAgent Sub Agent, or Claude Code in its own Claude thread and workspace. Cross-provider, ACP, and secondary-workspace reviews require `pwragent-sub-agent`. `branch` and `path` targets require `claude-code-review`.",
+          },
+          afterReview: {
+            type: "string",
+            enum: START_REVIEW_AFTER_ACTIONS,
+            description: "What happens after the review lands: `auto-fix` turns Auto-fix findings on (automatically dispatches findings to this thread's agent, or passes `--fix` in `claude-code-review`); `wait` (default when omitted) leaves findings on the To-do card for the operator. Not supported for combined `pullRequests` reviews.",
+          },
+          reviewBackend: {
+            type: "string",
+            description: "Optional reviewer provider override (e.g. `codex`, `acp:grok`, `acp:gemini`, `acp:antigravity`). Omit to review with this thread's provider (or the first installed managed reviewer when the thread's provider cannot review). Picking a different provider runs via `pwragent-sub-agent`.",
+          },
+          model: {
+            type: "string",
+            description: "Optional reviewer model ID or display name for the selected reviewBackend (for example `gpt-6.2-astra`, `GPT-6.2-Astra`, or `Astra 6.2`). Applies to this review only without changing the parent thread's model. Validated immediately against the reviewer's catalog; unknown names return the available models.",
+          },
+          reasoningEffort: {
+            type: "string",
+            description: "Optional reasoning effort for the reviewer (for example `low`, `medium`, `high`, `xhigh`, `max`). In `claude-code-review`, sets the `/code-review` effort level (`low`, `medium`, `high`, `xhigh`, `max`).",
+          },
+          serviceTier: {
+            type: "string",
+            description: "Optional Codex service tier for the review (for example `fast`, `priority`, `flex`, `ultrafast`).",
+          },
+          fastMode: {
+            type: "boolean",
+            description: "Optional Codex fast mode toggle for the review.",
           },
           cwd: {
             type: "string",
@@ -527,21 +557,14 @@ function inputSchemaForOperation(
             properties: {
               type: {
                 type: "string",
-                enum: [
-                  "uncommittedChanges",
-                  "baseBranch",
-                  "pullRequest",
-                  "pullRequests",
-                  "commit",
-                  "custom",
-                ],
+                enum: START_REVIEW_TARGET_TYPES,
               },
-              url: { type: "string", description: "Attached pull request URL. Base and head commits are pinned at submission." },
+              url: { type: "string", description: "Attached pull request URL for `pullRequest`. Base and head commits are pinned at submission." },
               pullRequests: {
                 type: "array",
                 minItems: PULL_REQUEST_SET_MIN,
                 maxItems: PULL_REQUEST_SET_MAX,
-                description: "Distinct GitHub.com PRs from one repository, all attached to this thread. Required for the pullRequests target.",
+                description: "Distinct GitHub.com PRs from one repository, all attached to this thread. Required for the `pullRequests` target.",
                 items: {
                   type: "object",
                   additionalProperties: false,
@@ -549,12 +572,14 @@ function inputSchemaForOperation(
                   properties: { url: { type: "string" } },
                 },
               },
-              branch: { type: "string" },
-              sha: { type: "string" },
+              branch: { type: "string", description: "Base branch name for `baseBranch`, or target branch name for `branch` (`claude-code-review`)." },
+              path: { type: "string", description: "File or directory path for `path` (`claude-code-review`)." },
+              sha: { type: "string", description: "Commit SHA for `commit`." },
               title: {
                 anyOf: [{ type: "string" }, { type: "null" }],
+                description: "Optional commit title for `commit`.",
               },
-              instructions: { type: "string" },
+              instructions: { type: "string", description: "Custom review instructions for `custom`." },
             },
           },
         },
@@ -990,71 +1015,169 @@ function normalizeThreadTurnControlArgs(
 function normalizeStartReviewArgs(
   args: Record<string, unknown>,
 ): StartReviewToolArgs | undefined {
-  const runMode = args.runMode;
-  if (runMode !== undefined
-    && runMode !== "codex-sub-agent" && runMode !== "pwragent-sub-agent" && runMode !== "claude-code-review") {
-    return undefined;
+  const parsed = validateStartReviewArgs(args);
+  return parsed.ok ? parsed.value : undefined;
+}
+
+function validateStartReviewArgs(
+  args: Record<string, unknown>,
+): { ok: true; value: StartReviewToolArgs } | { ok: false; message: string } {
+  const runMode =
+    args.runMode === undefined
+      ? undefined
+      : readChoice(args.runMode, START_REVIEW_RUN_MODES);
+  if (args.runMode !== undefined && !runMode) {
+    return {
+      ok: false,
+      message: `start_review runMode must be one of: ${START_REVIEW_RUN_MODES.join(", ")}.`,
+    };
+  }
+  const afterReview =
+    args.afterReview === undefined
+      ? undefined
+      : readChoice(args.afterReview, START_REVIEW_AFTER_ACTIONS);
+  if (args.afterReview !== undefined && !afterReview) {
+    return {
+      ok: false,
+      message: `start_review afterReview must be one of: ${START_REVIEW_AFTER_ACTIONS.join(", ")}.`,
+    };
   }
   const targetRecord =
     args.target && typeof args.target === "object" && !Array.isArray(args.target)
       ? args.target as Record<string, unknown>
       : undefined;
   if (!targetRecord) {
-    return undefined;
+    return {
+      ok: false,
+      message: "start_review requires a structured target object with a valid type.",
+    };
   }
 
   let target: StartReviewToolArgs["target"] | undefined;
-  if (targetRecord.type === "uncommittedChanges") {
-    target = { type: "uncommittedChanges" };
-  } else if (targetRecord.type === "pullRequest") {
-    const url = readTrimmedString(targetRecord.url);
-    if (url) target = { type: "pullRequest", url };
-  } else if (targetRecord.type === "pullRequests") {
-    const members: unknown = targetRecord.pullRequests;
-    if (!Array.isArray(members) || members.length < PULL_REQUEST_SET_MIN
-      || members.length > PULL_REQUEST_SET_MAX) return undefined;
-    const urls: string[] = [];
-    for (const member of members as unknown[]) {
-      const url = member && typeof member === "object" && "url" in member
-        ? readTrimmedString(member.url) : undefined;
-      if (!url) return undefined;
-      urls.push(normalizePullRequestUrl(url));
+  switch (targetRecord.type) {
+    case "uncommittedChanges":
+      target = { type: "uncommittedChanges" };
+      break;
+    case "pullRequest": {
+      const url = readTrimmedString(targetRecord.url);
+      if (url) target = { type: "pullRequest", url: normalizePullRequestUrl(url) };
+      break;
     }
-    if (!pullRequestSetProblem(urls)) {
-      target = { type: "pullRequests", pullRequests: urls.map(url => ({ url })) };
+    case "pullRequests": {
+      const members: unknown = targetRecord.pullRequests;
+      if (!Array.isArray(members) || members.length < PULL_REQUEST_SET_MIN
+        || members.length > PULL_REQUEST_SET_MAX) {
+        return {
+          ok: false,
+          message: `start_review pullRequests target requires ${PULL_REQUEST_SET_MIN} to ${PULL_REQUEST_SET_MAX} distinct GitHub.com pull request URLs.`,
+        };
+      }
+      const urls: string[] = [];
+      for (const member of members as unknown[]) {
+        const url = member && typeof member === "object" && "url" in member
+          ? readTrimmedString(member.url) : undefined;
+        if (!url) {
+          return {
+            ok: false,
+            message: "Each entry in start_review target.pullRequests requires a non-empty url.",
+          };
+        }
+        urls.push(normalizePullRequestUrl(url));
+      }
+      const problem = pullRequestSetProblem(urls);
+      if (problem) {
+        return { ok: false, message: `start_review target.pullRequests is invalid: ${problem}` };
+      }
+      target = { type: "pullRequests", pullRequests: urls.map((url) => ({ url })) };
+      break;
     }
-  } else if (targetRecord.type === "baseBranch") {
-    const branch = readTrimmedString(targetRecord.branch);
-    if (branch) {
-      target = { type: "baseBranch", branch };
+    case "baseBranch": {
+      const branch = readTrimmedString(targetRecord.branch);
+      if (branch) {
+        target = { type: "baseBranch", branch };
+      }
+      break;
     }
-  } else if (targetRecord.type === "commit") {
-    const sha = readTrimmedString(targetRecord.sha);
-    if (sha) {
-      target = {
-        type: "commit",
-        sha,
-        title: readTrimmedString(targetRecord.title) ?? null,
+    case "branch": {
+      const branch = readTrimmedString(targetRecord.branch);
+      if (branch) {
+        target = { type: "branch", branch };
+      }
+      break;
+    }
+    case "path": {
+      const targetPath = readTrimmedString(targetRecord.path);
+      if (targetPath) {
+        target = { type: "path", path: targetPath };
+      }
+      break;
+    }
+    case "commit": {
+      const sha = readTrimmedString(targetRecord.sha);
+      if (sha) {
+        target = {
+          type: "commit",
+          sha,
+          title: readTrimmedString(targetRecord.title) ?? null,
+        };
+      }
+      break;
+    }
+    case "custom": {
+      const instructions = readTrimmedString(targetRecord.instructions);
+      if (instructions) {
+        target = { type: "custom", instructions };
+      }
+      break;
+    }
+    default:
+      return {
+        ok: false,
+        message: `start_review target.type must be one of: ${START_REVIEW_TARGET_TYPES.join(", ")}.`,
       };
-    }
-  } else if (targetRecord.type === "custom") {
-    const instructions = readTrimmedString(targetRecord.instructions);
-    if (instructions) {
-      target = { type: "custom", instructions };
-    }
   }
   if (!target) {
-    return undefined;
+    return {
+      ok: false,
+      message: `start_review target of type "${String(targetRecord.type)}" is missing its required non-empty field.`,
+    };
+  }
+
+  for (const field of ["cwd", "reviewBackend", "model", "reasoningEffort", "serviceTier"] as const) {
+    if (Object.hasOwn(args, field) && args[field] !== undefined && !readTrimmedString(args[field])) {
+      return {
+        ok: false,
+        message: `start_review ${field} must be a non-empty string when provided.`,
+      };
+    }
+  }
+  if (Object.hasOwn(args, "fastMode") && args.fastMode !== undefined && typeof args.fastMode !== "boolean") {
+    return {
+      ok: false,
+      message: "start_review fastMode must be a boolean when provided.",
+    };
   }
 
   const cwd = readTrimmedString(args.cwd);
-  if (Object.hasOwn(args, "cwd") && !cwd) {
-    return undefined;
-  }
+  const reviewBackend = readTrimmedString(args.reviewBackend);
+  const model = readTrimmedString(args.model);
+  const reasoningEffort = readTrimmedString(args.reasoningEffort);
+  const serviceTier = readTrimmedString(args.serviceTier);
+  const fastMode = typeof args.fastMode === "boolean" ? args.fastMode : undefined;
+
   return {
-    target,
-    ...(runMode ? { runMode } : {}),
-    ...(cwd ? { cwd } : {}),
+    ok: true,
+    value: {
+      target,
+      ...(runMode ? { runMode } : {}),
+      ...(afterReview ? { afterReview } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(reviewBackend ? { reviewBackend: reviewBackend as StartReviewToolArgs["reviewBackend"] } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
+      ...(fastMode !== undefined ? { fastMode } : {}),
+    },
   };
 }
 

@@ -8,9 +8,11 @@ import {
   PWRAGENT_ADVISORY_RESOURCE_CHECKOUT_TOOLS,
   PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS,
   PWRAGENT_CURRENT_THREAD_METADATA_TOOLS,
+  PWRAGENT_CURRENT_THREAD_REVIEW_START_TOOLS,
 } from "../agent-tools/pwragent-host-approved-tools";
 import { buildResourceCheckoutToolDefinitions } from "../agent-tools/pwragent-resource-checkout-agent-tools";
 import { buildPwrAgentThreadToolDefinitions } from "../agent-tools/pwragent-thread-agent-tools";
+import { buildPwrAgentThreadOrchestrationToolDefinitions } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { buildPwrAgentThreadReviewToolDefinitions } from "../agent-tools/pwragent-thread-review-agent-tools";
 import { buildPwrAgentThreadTodoToolDefinitions } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import { buildTerminalOutputToolDefinitions } from "../agent-tools/pwragent-terminal-output-tools";
@@ -91,6 +93,9 @@ function makeMemoryStore() {
 const SELF_GOVERNED_TOOL_DEFINITIONS = [
   ...buildPwrAgentThreadTodoToolDefinitions(undefined),
   ...buildPwrAgentThreadReviewToolDefinitions(undefined),
+  ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined).filter((def) =>
+    (PWRAGENT_CURRENT_THREAD_REVIEW_START_TOOLS as readonly string[]).includes(def.name),
+  ),
   ...buildResourceCheckoutToolDefinitions(async () => ({}), "enabled").filter((def) =>
     (PWRAGENT_ADVISORY_RESOURCE_CHECKOUT_TOOLS as readonly string[]).includes(def.name),
   ),
