@@ -240,7 +240,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
     setSelectionCursor({ query, index, ...(key !== undefined ? { chosenKey: key } : {}) });
   };
 
-  const pointAtRow = (event: ReactMouseEvent<HTMLButtonElement>, index: number): void => {
+  const pointAtRow = (event: ReactMouseEvent<HTMLElement>, index: number): void => {
     const previous = lastPointer.current;
     lastPointer.current = { x: event.clientX, y: event.clientY };
     if (!previous || (previous.x === event.clientX && previous.y === event.clientY)) return;
@@ -358,16 +358,16 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
       const target = event.target instanceof HTMLElement
         ? event.target
         : undefined;
-      const targetRow = target?.closest<HTMLElement>('[role="option"]');
+      const targetRow = target?.closest<HTMLElement>('[role="row"]');
       const activeRow = listRef.current?.querySelector<HTMLElement>(
-        '[role="option"][aria-selected="true"]',
+        '[role="row"][aria-selected="true"]',
       );
       const row = targetRow ?? activeRow;
       const chips = Array.from(
         row?.querySelectorAll<HTMLElement>("[data-pr-chip]") ?? [],
       );
 
-      // The field owns listbox steering through aria-activedescendant. Tab
+      // The field owns grid steering through aria-activedescendant. Tab
       // temporarily enters the active row's PR actions; once the row's chips
       // are exhausted, focus returns to the field instead of escaping the
       // modal into the dimmed app.
@@ -438,7 +438,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   // a section header standing over nothing.
   const showRemoteSection =
     Boolean(trimmed) && remoteSearchAvailable && remoteRows.length > 0;
-  // The listbox is only in the DOM once it has rows, so `aria-controls` has to
+  // The grid is only in the DOM once it has rows, so `aria-controls` has to
   // come and go with it — a dangling idref is an invalid attribute value, not
   // a harmless one.
   const listVisible = projectCount > 0 || results.length > 0 || showRemoteSection;
@@ -446,17 +446,23 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   // as peer threads do under "Other instances".
   const showProjectSection = trailingProjects.length > 0 && leadProjects.length + results.length > 0;
   const renderProjectRow = (directory: NavigationDirectoryView, index: number): ReactElement => (
-    <li key={`project:${directory.key}`} id={rowId(index)} role="option" aria-selected={index === activeIndex}>
-      <button type="button" tabIndex={-1}
-        className={`jump-palette__row${index === activeIndex ? " is-active" : ""}`}
-        onMouseMove={(event) => pointAtRow(event, index)}
-        onClick={() => chooseProject(directory)}
-        title={directory.path}
-      >
-        <FolderIcon size={14} aria-hidden />
-        <span className="jump-palette__row-title">
-          {formatDirectoryDisplayLabel(directory) ?? directory.label}
-        </span>
+    // A grid row like the thread rows (see JumpPaletteThreadRow): the title
+    // cell is the field's aria-activedescendant, the rest is one meta cell.
+    <li
+      key={`project:${directory.key}`}
+      role="row"
+      aria-selected={index === activeIndex}
+      className={`jump-palette__row${index === activeIndex ? " is-active" : ""}`}
+      onMouseMove={(event) => pointAtRow(event, index)}
+      onClick={() => chooseProject(directory)}
+      title={directory.path}
+    >
+      <FolderIcon size={14} aria-hidden />
+      <span id={rowId(index)} role="gridcell" aria-describedby={`${rowId(index)}-meta`}
+        className="jump-palette__row-title">
+        {formatDirectoryDisplayLabel(directory) ?? directory.label}
+      </span>
+      <span id={`${rowId(index)}-meta`} role="gridcell" className="jump-palette__row-meta">
         {ownerInstanceId ? (
           <InstanceChip instanceId={ownerInstanceId}
             label={readRendererFederationLabel() ?? ownerInstanceId} />
@@ -469,7 +475,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
         <span className="jump-palette__row-branch">{directory.path}</span>
         <span className="jump-palette__row-repo">{mention ? "Filter" : "Project"}</span>
         {directory.latestUpdatedAt ? <JumpPaletteRowTime timestamp={directory.latestUpdatedAt} /> : null}
-      </button>
+      </span>
     </li>
   );
 
@@ -546,7 +552,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
             className="jump-palette__results"
             id={listId}
             ref={listRef}
-            role="listbox"
+            role="grid"
             aria-label={mention ? "Projects" : props.onJumpToProject ? "Threads and projects" : "Threads"}
           >
             {leadProjects.map((directory, index) => renderProjectRow(directory, index))}

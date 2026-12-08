@@ -72,13 +72,29 @@ export function ArchiveSettledMenu(props: ArchiveSettledMenuProps) {
 
   useEffect(() => {
     const close = (): void => onClose();
+    const closeOnOutsidePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      const trigger = triggerRef.current;
+      if (
+        menuRef.current?.contains(target)
+        || (trigger !== null
+          && trigger !== document.body
+          && trigger !== document.documentElement
+          && trigger.contains(target))
+      ) {
+        return;
+      }
+      onClose();
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
     window.addEventListener("click", close);
     window.addEventListener("contextmenu", close, true);
     return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
       window.removeEventListener("click", close);
       window.removeEventListener("contextmenu", close, true);
     };
-  }, [onClose]);
+  }, [onClose, triggerRef]);
 
   useMenuNavigation({
     open: position !== undefined,
@@ -401,7 +417,12 @@ export function useSidebarArchiveSettled(
       return;
     }
     onBeforeOpen();
-    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement;
+    openerRef.current = active instanceof HTMLElement
+      && active !== document.body
+      && active !== document.documentElement
+      ? active
+      : null;
     setMenu({
       directory: {
         key: directory.key,

@@ -262,7 +262,7 @@ async function flyToThread(query: string) {
     target: { value: query },
   });
   fireEvent.click(
-    await within(palette).findByRole("button", {
+    await within(palette).findByRole("row", {
       name: new RegExp(`Thread ${query}`),
     }),
   );

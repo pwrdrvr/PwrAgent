@@ -1580,7 +1580,6 @@
   display: inline-flex;
   align-items: center;
   margin-right: 4px;
-  pointer-events: auto;
 }
 
 :root[data-density="minimal"] .thread-row__title-reactions:not(:is(.density-preview, [data-xray-target]) *),
@@ -1590,11 +1589,11 @@
   align-items: center;
   gap: 2px;
   margin-right: var(--thread-row-action-gap, 4px);
-  pointer-events: auto;
 }
 
 .thread-row__pr-rollup .pr-chip {
   height: 20px;
+  pointer-events: auto;
 }
 
 /* Mission Control's `+N PRs` chip, after the lead PR's chip in the flow.
@@ -1611,6 +1610,7 @@
 
 .thread-row__title-reactions .thread-row__chip--reaction {
   height: 20px;
+  pointer-events: auto;
 }
 
 :root[data-density="minimal"] .thread-row__chips:not(:is(.density-preview, [data-xray-target]) *) > :not(.thread-row__chip--essential),
@@ -5809,8 +5809,11 @@ textarea,
 }
 
 .sidebar__menu--profile {
+  position: fixed;
   right: auto;
-  left: 0;
+  z-index: 50;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
 }
 
 .runtime-identity__button {
@@ -6327,8 +6330,12 @@ textarea,
 }
 
 .sidebar__menu--view {
-  top: calc(100% + 6px);
+  position: fixed;
+  right: auto;
+  z-index: 50;
   min-width: 248px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   gap: 2px;
   padding: 6px;
 }
