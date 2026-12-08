@@ -220,13 +220,13 @@ const SETTINGS_NAV_GROUPS = new Set<SettingsSection>([
  */
 const FEDERATION_NAV_SECTIONS: ReadonlyArray<{ sub: string; label: string }> = [
   { sub: "configuration", label: "Configuration" },
+  { sub: "tailscale", label: "Tailscale" },
   { sub: "capabilities", label: "Capabilities" },
   { sub: "encryption", label: "Encryption" },
   { sub: "invites", label: "Invites" },
   { sub: "connection", label: "Connection" },
   { sub: "instances", label: "Instances" },
   { sub: "activity", label: "Activity" },
-  { sub: "tailscale", label: "Tailscale" },
   { sub: "cloudflare", label: "Cloudflare Access" },
 ];
 
@@ -1553,6 +1553,7 @@ function SettingsSectionBody(props: {
       <FederationSettings
         desktopApi={props.desktopApi}
         focusSectionId={props.sub}
+        onOpenInvites={() => props.onOpenRoute("federation", "invites")}
         saving={props.settings.saving}
         snapshot={props.snapshot}
         onClearSecret={props.settings.clearSecret}

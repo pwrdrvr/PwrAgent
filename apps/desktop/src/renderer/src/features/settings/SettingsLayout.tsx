@@ -73,6 +73,7 @@ type SettingsSectionPaneContextValue = {
   collapseAll: () => void;
   collapsedSections: Record<string, boolean>;
   expandAll: () => void;
+  focusSection: (slug: string) => boolean;
   paneId: string;
   registerSection: (section: SettingsSectionRegistration) => () => void;
   registeredSections: SettingsSectionRegistration[];
@@ -82,6 +83,10 @@ type SettingsSectionPaneContextValue = {
 
 const SettingsSectionPaneContext =
   createContext<SettingsSectionPaneContextValue | null>(null);
+
+export function useFocusSettingsSection() {
+  return useContext(SettingsSectionPaneContext)?.focusSection;
+}
 
 const savedCollapsedSectionsByPane = new Map<string, Record<string, boolean>>();
 const savedVisitedSectionByPane = new Map<string, string>();
@@ -244,23 +249,11 @@ export function SettingsSectionStack(props: {
     }
   }, [props.paneId, registeredSections]);
 
-  // Runs after the restore effect above, which only fires once per pane.
-  // A nav-driven focus is an explicit request and must win over the
-  // remembered section, so it re-runs on every change of the request.
-  useEffect(() => {
-    const requested = props.focusSectionId;
-    // Leaving for the pane's own label ends the request, so asking for the
-    // same section again afterwards is a new request, not a repeat.
-    if (!requested) {
-      requestedFocusRef.current = undefined;
-      return;
-    }
-    if (registeredSections.length === 0) return;
-    if (requestedFocusRef.current === requested) return;
+  const focusSection = useCallback((requested: string) => {
     const target = registeredSections.find(
       (entry) => entry.id === `${props.paneId}-${requested}`,
     );
-    if (!target) return;
+    if (!target) return false;
     requestedFocusRef.current = requested;
     didRestoreFocusRef.current = true;
     rememberSectionVisit(target.id);
@@ -276,7 +269,18 @@ export function SettingsSectionStack(props: {
     // the first live caller of this path.
     target.scrollTarget.scrollIntoView?.({ block: "start", behavior: "smooth" });
     target.element.focus({ preventScroll: true });
-  }, [props.focusSectionId, props.paneId, registeredSections, rememberSectionVisit]);
+    return true;
+  }, [props.paneId, registeredSections, rememberSectionVisit, updateCollapsedSections]);
+
+  // An explicit nav request wins over the remembered section.
+  useEffect(() => {
+    const requested = props.focusSectionId;
+    if (!requested) {
+      requestedFocusRef.current = undefined;
+    } else if (requestedFocusRef.current !== requested) {
+      focusSection(requested);
+    }
+  }, [focusSection, props.focusSectionId]);
 
   const value = useMemo<SettingsSectionPaneContextValue>(
     () => ({
@@ -285,6 +289,7 @@ export function SettingsSectionStack(props: {
       collapseAll,
       collapsedSections,
       expandAll,
+      focusSection,
       paneId: props.paneId,
       registerSection,
       registeredSections,
@@ -297,6 +302,7 @@ export function SettingsSectionStack(props: {
       collapseAll,
       collapsedSections,
       expandAll,
+      focusSection,
       props.paneId,
       registerSection,
       registeredSections,
