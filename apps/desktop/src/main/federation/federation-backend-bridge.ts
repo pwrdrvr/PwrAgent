@@ -113,7 +113,9 @@ import type {
   SetProjectForgeAutomationResponse,
 } from "@pwragent/shared/project-forge-automation";
 import {
-  projectFederationThreadRead, materializeFederationThreadRead,
+  federationReadThreadDedupKey,
+  projectFederationThreadRead,
+  materializeFederationThreadRead,
   type FederationThreadReadData, type FederationThreadReadRequest, type FederationThreadReadResponse,
 } from "./federation-thread-read";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
@@ -3078,9 +3080,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async readThread(
     request: FederationThreadReadRequest,
   ): Promise<FederationThreadReadData> {
-    const key = JSON.stringify([request.backend, request.threadId, request.before, request.limit,
-      request.includeTurns, request.includeAccounting, request.includeEvaluation, request.includeAllToolInvocations, request.viewOnly,
-      request.knownRevision, request.knownPrefixes, request.readReason, request.display]);
+    const key = federationReadThreadDedupKey(request);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
     const read = this.rpc.request<FederationThreadReadResponse>({

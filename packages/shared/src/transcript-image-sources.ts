@@ -5,12 +5,207 @@ import type { AppServerThreadImagePart } from "./contracts/normalized-app-server
 type ParsedUrl = {
   protocol: string;
   host: string;
+  hostname: string;
   origin: string;
   pathname: string;
   username: string;
   password: string;
 };
 declare const URL: new (input: string) => ParsedUrl;
+
+/** Custom Electron protocol scheme for owner- and federation-served transcript images. */
+export const TRANSCRIPT_IMAGE_PROTOCOL_SCHEME = "pwragent-image";
+
+export type ParsedLocalTranscriptImageUrl = {
+  kind: "local-file";
+  /** Decoded single path segment (for main-process file reads, `fileUrl` must also be defined). */
+  source: string;
+  /** Set only when `source` is a `file://` URL. */
+  fileUrl?: string;
+  rawUrl: string;
+};
+
+export type ParsedFederatedTranscriptImageUrl = {
+  kind: "federated";
+  instanceId: string;
+  /** Decoded second segment targeting the owner's image. */
+  ownerImageUrl: string;
+  /** Present only when `ownerImageUrl` itself parses as a valid `pwragent-image://file/...` URL. */
+  ownerImage?: ParsedLocalTranscriptImageUrl;
+  rawUrl: string;
+};
+
+export type ParsedTranscriptImageUrl =
+  | ParsedLocalTranscriptImageUrl
+  | ParsedFederatedTranscriptImageUrl
+  | {
+      /** Any `pwragent-image:` URL that fails strict `local-file` or `federated` validation. */
+      kind: "malformed-protocol";
+      rawUrl: string;
+    }
+  | {
+      kind: "inline-data";
+      mimeType: string;
+      rawUrl: string;
+    }
+  | {
+      kind: "remote-http";
+      protocol: "http:" | "https:";
+      rawUrl: string;
+    }
+  | {
+      kind: "blob";
+      rawUrl: string;
+    }
+  | {
+      kind: "other";
+      rawUrl: string;
+    };
+
+/** Exhaustiveness helper for discriminated-union `switch` statements. */
+export function assertNever(value: never, context?: string): never {
+  throw new Error(
+    context
+      ? `Unhandled variant in ${context}: ${String(value)}`
+      : `Unhandled variant: ${String(value)}`,
+  );
+}
+
+const TRANSCRIPT_IMAGE_PROTOCOL_PREFIX = `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`;
+
+function parseLocalTranscriptImageUrl(
+  rawUrl: string,
+): ParsedLocalTranscriptImageUrl | undefined {
+  if (rawUrl.slice(0, TRANSCRIPT_IMAGE_PROTOCOL_PREFIX.length).toLowerCase() !== TRANSCRIPT_IMAGE_PROTOCOL_PREFIX) {
+    return undefined;
+  }
+  let parsed: ParsedUrl;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+  if (
+    parsed.protocol !== TRANSCRIPT_IMAGE_PROTOCOL_PREFIX
+    || parsed.hostname !== "file"
+    || parsed.username
+    || parsed.password
+  ) {
+    return undefined;
+  }
+  const segments = parsed.pathname.replace(/^\//, "").split("/");
+  if (segments.length !== 1 || !segments[0]) {
+    return undefined;
+  }
+  let source: string;
+  try {
+    source = decodeURIComponent(segments[0]);
+  } catch {
+    return undefined;
+  }
+  if (!source) {
+    return undefined;
+  }
+  return {
+    kind: "local-file",
+    source,
+    ...(source.startsWith("file://") ? { fileUrl: source } : {}),
+    rawUrl,
+  };
+}
+
+/**
+ * Canonical discriminated-union parser for transcript image URLs shared across
+ * main process, federation, and renderer. Prefer switching exhaustively over
+ * `parsed.kind` with `assertNever` instead of ad-hoc `startsWith("pwragent-image://...")`.
+ */
+export function parseTranscriptImageUrl(rawUrl: string): ParsedTranscriptImageUrl {
+  const lowerPrefix = rawUrl.slice(0, 16).toLowerCase();
+  if (lowerPrefix.startsWith("data:")) {
+    const mimeType = /^data:([^;,]*)/i.exec(rawUrl)?.[1]?.toLowerCase() ?? "";
+    return { kind: "inline-data", mimeType, rawUrl };
+  }
+  if (lowerPrefix.startsWith("blob:")) {
+    return { kind: "blob", rawUrl };
+  }
+  if (lowerPrefix.startsWith(TRANSCRIPT_IMAGE_PROTOCOL_PREFIX)) {
+    const local = parseLocalTranscriptImageUrl(rawUrl);
+    if (local) {
+      return local;
+    }
+    let parsed: ParsedUrl;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { kind: "malformed-protocol", rawUrl };
+    }
+    if (
+      parsed.protocol !== TRANSCRIPT_IMAGE_PROTOCOL_PREFIX
+      || parsed.hostname !== "federation"
+      || parsed.username
+      || parsed.password
+    ) {
+      return { kind: "malformed-protocol", rawUrl };
+    }
+    const segments = parsed.pathname.replace(/^\//, "").split("/");
+    if (segments.length !== 2 || !segments[0] || !segments[1]) {
+      return { kind: "malformed-protocol", rawUrl };
+    }
+    try {
+      const instanceId = decodeURIComponent(segments[0]);
+      const ownerImageUrl = decodeURIComponent(segments[1]);
+      if (!instanceId || !ownerImageUrl) {
+        return { kind: "malformed-protocol", rawUrl };
+      }
+      const ownerImage = parseLocalTranscriptImageUrl(ownerImageUrl);
+      return {
+        kind: "federated",
+        instanceId,
+        ownerImageUrl,
+        ...(ownerImage ? { ownerImage } : {}),
+        rawUrl,
+      };
+    } catch {
+      return { kind: "malformed-protocol", rawUrl };
+    }
+  }
+  if (lowerPrefix.startsWith("http://") || lowerPrefix.startsWith("https://")) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return { kind: "remote-http", protocol: parsed.protocol, rawUrl };
+      }
+    } catch {
+      return { kind: "other", rawUrl };
+    }
+  }
+  return { kind: "other", rawUrl };
+}
+
+/**
+ * Unwraps a `pwragent-image://file/...` or `pwragent-image://federation/...`
+ * URL to its underlying source URL/label for display or extension inspection.
+ * Returns `undefined` when the input is not a valid local or federated protocol URL.
+ */
+export function unwrapTranscriptImageProtocolSourceUrl(
+  rawUrl: string,
+): string | undefined {
+  const parsed = parseTranscriptImageUrl(rawUrl);
+  switch (parsed.kind) {
+    case "local-file":
+      return parsed.source;
+    case "federated":
+      return parsed.ownerImage ? parsed.ownerImage.source : parsed.ownerImageUrl;
+    case "malformed-protocol":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return undefined;
+    default:
+      return assertNever(parsed, "unwrapTranscriptImageProtocolSourceUrl");
+  }
+}
 
 /** The largest transcript image PwrAgent copies, decoded. */
 export const MAX_TRANSCRIPT_IMAGE_BYTES = 64 * 1024 * 1024;

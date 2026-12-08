@@ -1,9 +1,12 @@
 import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
 import {
+  assertNever,
   isLegacyPwrSnapMediaUrl,
   isPwrSnapResourceUri,
   MAX_TRANSCRIPT_IMAGE_BYTES,
+  parseTranscriptImageUrl,
   pwrSnapToolImageParts,
+  TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
 } from "@pwragent/shared/transcript-image-sources";
 import {
   extractInlineMarkdownDestination,
@@ -49,7 +52,7 @@ import {
   SVG_HEADER_PROBE_BYTES,
 } from "./image-content-validation";
 
-export const TRANSCRIPT_IMAGE_PROTOCOL_SCHEME = "pwragent-image";
+export { TRANSCRIPT_IMAGE_PROTOCOL_SCHEME };
 
 const IMAGE_MIME_TYPES = new Map<string, string>([
   [".avif", "image/avif"],
@@ -498,7 +501,7 @@ export function rewriteFederatedTranscriptImageUrlForRenderer(
   url: string,
   instanceId: FederationInstanceId,
 ): string {
-  return isFederationOwnerImageUrl(url)
+  return isLocalTranscriptImageUrl(url)
     ? toFederatedTranscriptImageProtocolUrl(instanceId, url)
     : url;
 }
@@ -527,18 +530,29 @@ export function sanitizeFederatedRendererImageParts(
       continue;
     }
     let url = part.url;
-    if (isLocalTranscriptImageUrl(url)) {
-      url = toFederatedTranscriptImageProtocolUrl(sourceInstanceId, url);
-    } else if (url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/`)) {
-      const decoded = decodeFederatedTranscriptImageProtocolRequest(url);
-      if (!decoded || decoded.instanceId !== sourceInstanceId) {
+    const parsed = parseTranscriptImageUrl(url);
+    switch (parsed.kind) {
+      case "local-file":
+        url = toFederatedTranscriptImageProtocolUrl(sourceInstanceId, url);
+        break;
+      case "federated":
+        if (!parsed.ownerImage || parsed.instanceId !== sourceInstanceId) {
+          continue;
+        }
+        break;
+      case "malformed-protocol":
         continue;
-      }
-    } else if (
-      url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://`)
-      || isFileImageUrl(url)
-    ) {
-      continue;
+      case "inline-data":
+      case "remote-http":
+      case "blob":
+        break;
+      case "other":
+        if (isFileImageUrl(url)) {
+          continue;
+        }
+        break;
+      default:
+        assertNever(parsed, "sanitizeFederatedRendererImageParts");
     }
     sanitized.push({
       type: "image",
@@ -932,15 +946,26 @@ async function transcriptImageUrlForMessaging(
   url: string,
   resolveApprovedLocalImageRoots: ApprovedLocalImageRootResolver,
 ): Promise<string | undefined> {
-  if (url.startsWith("data:image/") || /^https:\/\//iu.test(url)) {
-    return url;
+  const parsed = parseTranscriptImageUrl(url);
+  let sourcePath: string | undefined;
+  switch (parsed.kind) {
+    case "inline-data":
+      return parsed.mimeType.startsWith("image/") ? url : undefined;
+    case "remote-http":
+      return parsed.protocol === "https:" ? url : undefined;
+    case "local-file":
+      sourcePath = decodeTranscriptImageProtocolRequest(url);
+      break;
+    case "federated":
+    case "malformed-protocol":
+    case "blob":
+      return undefined;
+    case "other":
+      sourcePath = isFileImageUrl(url) ? localImageLinkPath(url) : undefined;
+      break;
+    default:
+      return assertNever(parsed, "transcriptImageUrlForMessaging");
   }
-
-  const sourcePath = url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://`)
-    ? decodeTranscriptImageProtocolRequest(url)
-    : isFileImageUrl(url)
-      ? localImageLinkPath(url)
-      : undefined;
   if (!sourcePath) {
     return undefined;
   }
@@ -1947,11 +1972,7 @@ function rewriteTranscriptMessageImageUrls<T extends AppServerThreadMessage>(
 }
 
 function isLocalTranscriptImageUrl(url: string): boolean {
-  return url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`);
-}
-
-function isFederationOwnerImageUrl(url: string): boolean {
-  return isLocalTranscriptImageUrl(url);
+  return parseTranscriptImageUrl(url).kind === "local-file";
 }
 
 function isFileImageUrl(url: string): boolean {
@@ -1959,13 +1980,23 @@ function isFileImageUrl(url: string): boolean {
 }
 
 function isMaterializableImageUrl(url: string): boolean {
-  return (
-    isFileImageUrl(url)
-    || url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`)
-    || url.startsWith("data:image/")
-    || isPwrSnapResourceUri(url)
-    || isLegacyPwrSnapMediaUrl(url)
-  );
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+      return true;
+    case "inline-data":
+      return parsed.mimeType.startsWith("image/");
+    case "federated":
+    case "malformed-protocol":
+    case "blob":
+      return false;
+    case "remote-http":
+      return isLegacyPwrSnapMediaUrl(url);
+    case "other":
+      return isFileImageUrl(url) || isPwrSnapResourceUri(url);
+    default:
+      return assertNever(parsed, "isMaterializableImageUrl");
+  }
 }
 
 export function transcriptImageResponse(
@@ -1986,37 +2017,11 @@ export function transcriptImageResponse(
 export function decodeFederatedTranscriptImageProtocolRequest(
   requestUrl: string,
 ): FederatedTranscriptImageRequest | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(requestUrl);
-  } catch {
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  if (parsed.kind !== "federated" || !parsed.ownerImage) {
     return undefined;
   }
-
-  if (
-    parsed.protocol !== `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`
-    || parsed.hostname !== "federation"
-  ) {
-    return undefined;
-  }
-
-  const [encodedInstanceId, encodedUrl, ...unexpected] = parsed.pathname
-    .replace(/^\//, "")
-    .split("/");
-  if (!encodedInstanceId || !encodedUrl || unexpected.length > 0) {
-    return undefined;
-  }
-
-  try {
-    const instanceId = decodeURIComponent(encodedInstanceId);
-    const url = decodeURIComponent(encodedUrl);
-    if (!instanceId || !isFederationOwnerImageUrl(url)) {
-      return undefined;
-    }
-    return { instanceId, url };
-  } catch {
-    return undefined;
-  }
+  return { instanceId: parsed.instanceId, url: parsed.ownerImageUrl };
 }
 
 export async function resolveTranscriptImageProtocolRequest(
@@ -2069,82 +2074,72 @@ export async function readTranscriptImageForRenderer(
   requestUrl: string,
   options?: TranscriptImageProtocolOptions & TranscriptImageProtocolInstallOptions,
 ): Promise<FederatedTranscriptImageResponse> {
-  const federatedRequest = decodeFederatedTranscriptImageProtocolRequest(requestUrl);
-  if (federatedRequest) {
-    if (!options?.resolveFederatedImage) {
-      throw new Error("Federated transcript image transport unavailable");
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  switch (parsed.kind) {
+    case "federated": {
+      if (!parsed.ownerImage) {
+        throw new Error("Only local or federated transcript images can be read");
+      }
+      if (!options?.resolveFederatedImage) {
+        throw new Error("Federated transcript image transport unavailable");
+      }
+      const image = decodeFederatedTranscriptImageResponse(
+        await options.resolveFederatedImage({
+          instanceId: parsed.instanceId,
+          url: parsed.ownerImageUrl,
+        }),
+      );
+      if (!image) {
+        throw new Error("Invalid federated transcript image response");
+      }
+      return {
+        dataBase64: image.bytes.toString("base64"),
+        mimeType: image.mimeType,
+      };
     }
-    const image = decodeFederatedTranscriptImageResponse(
-      await options.resolveFederatedImage(federatedRequest),
-    );
-    if (!image) {
-      throw new Error("Invalid federated transcript image response");
-    }
-    return {
-      dataBase64: image.bytes.toString("base64"),
-      mimeType: image.mimeType,
-    };
-  }
-  if (!requestUrl.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://file/`)) {
-    throw new Error("Only local or federated transcript images can be read");
-  }
-  const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
-  if (!resolution.ok) throw new Error(resolution.message);
+    case "local-file": {
+      const resolution = await resolveTranscriptImageProtocolRequest(requestUrl, options);
+      if (!resolution.ok) throw new Error(resolution.message);
 
-  let bytes: Buffer;
-  try {
-    ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
-      maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
-      minBytes: 1,
-    }));
-  } catch (error) {
-    if (error instanceof SafeFileReadError) {
-      throw new Error("Transcript image size is not supported", { cause: error });
+      let bytes: Buffer;
+      try {
+        ({ bytes } = await readSafeRegularFileBounded(resolution.path, {
+          maxBytes: MAX_TRANSCRIPT_IMAGE_BYTES,
+          minBytes: 1,
+        }));
+      } catch (error) {
+        if (error instanceof SafeFileReadError) {
+          throw new Error("Transcript image size is not supported", { cause: error });
+        }
+        throw error;
+      }
+      if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
+        throw new Error("Unsupported transcript image content");
+      }
+      return {
+        dataBase64: bytes.toString("base64"),
+        mimeType: resolution.mimeType,
+      };
     }
-    throw error;
+    case "malformed-protocol":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      throw new Error("Only local or federated transcript images can be read");
+    default:
+      return assertNever(parsed, "readTranscriptImageForRenderer");
   }
-  if (!isValidImageContentForMimeType(bytes, resolution.mimeType)) {
-    throw new Error("Unsupported transcript image content");
-  }
-  return {
-    dataBase64: bytes.toString("base64"),
-    mimeType: resolution.mimeType,
-  };
 }
 
 function decodeTranscriptImageProtocolRequest(requestUrl: string): string | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(requestUrl);
-  } catch {
-    return undefined;
-  }
-
-  if (
-    parsed.protocol !== `${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:` ||
-    parsed.hostname !== "file"
-  ) {
-    return undefined;
-  }
-
-  const encodedSource = parsed.pathname.replace(/^\//, "");
-  if (!encodedSource) {
-    return undefined;
-  }
-
-  let sourceUrl: string;
-  try {
-    sourceUrl = decodeURIComponent(encodedSource);
-  } catch {
-    return undefined;
-  }
-
-  if (!sourceUrl.startsWith("file://")) {
+  const parsed = parseTranscriptImageUrl(requestUrl);
+  if (parsed.kind !== "local-file" || !parsed.fileUrl) {
     return undefined;
   }
 
   try {
-    return fileURLToPath(sourceUrl);
+    return fileURLToPath(parsed.fileUrl);
   } catch {
     return undefined;
   }

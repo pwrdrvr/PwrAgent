@@ -1,19 +1,43 @@
+import {
+  assertNever,
+  parseTranscriptImageUrl,
+} from "@pwragent/shared/transcript-image-sources";
 import { getDesktopApi } from "./desktop-api";
 
-const TRANSCRIPT_IMAGE_SCHEME_PREFIX = "pwragent-image://";
-const TRANSCRIPT_LOCAL_IMAGE_PREFIX = "pwragent-image://file/";
-const TRANSCRIPT_FEDERATED_IMAGE_PREFIX = "pwragent-image://federation/";
-
 export function isTranscriptImageProtocolUrl(src: string): boolean {
-  return src.startsWith(TRANSCRIPT_IMAGE_SCHEME_PREFIX);
+  const parsed = parseTranscriptImageUrl(src);
+  switch (parsed.kind) {
+    case "local-file":
+    case "federated":
+    case "malformed-protocol":
+      return true;
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return false;
+    default:
+      return assertNever(parsed, "isTranscriptImageProtocolUrl");
+  }
 }
 
 /** Local and federated transcript protocol images support scoped main-process reads. */
 export function supportsRendererTranscriptImageRead(src: string): boolean {
-  return (
-    src.startsWith(TRANSCRIPT_LOCAL_IMAGE_PREFIX)
-    || src.startsWith(TRANSCRIPT_FEDERATED_IMAGE_PREFIX)
-  );
+  const parsed = parseTranscriptImageUrl(src);
+  switch (parsed.kind) {
+    case "local-file":
+      return true;
+    case "federated":
+      return parsed.ownerImage !== undefined;
+    case "malformed-protocol":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return false;
+    default:
+      return assertNever(parsed, "supportsRendererTranscriptImageRead");
+  }
 }
 
 /** Chromium can display our image protocol, but renderer fetch is CORS-blocked. */

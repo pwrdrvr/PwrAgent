@@ -14,6 +14,97 @@ export type FederationThreadReadRequest = AppServerReadThreadRequest & {
   includeEvaluation?: true;
 };
 
+export type FederationThreadReadRequestFieldPolicy =
+  /** Forwarded across RPC and into `registry.readThread`, and part of in-flight dedup keys. */
+  | "forward"
+  /** Forwarded across RPC and part of dedup keys; applied by `conditionalThreadRead` rather than `registry.readThread`. */
+  | "conditional"
+  /** Owner-side evaluation projection handled by `readThreadForPeer`, and part of dedup keys. */
+  | "owner_evaluation"
+  /** Viewer-side routing only; stripped before RPC, registry read, and dedup keys. */
+  | "viewer_routing";
+
+/**
+ * Exhaustive transport and deduplication policy for every `FederationThreadReadRequest`
+ * (and therefore every `AppServerReadThreadRequest`) field. Adding a new request field
+ * fails typecheck until its forwarding and dedup disposition is declared here.
+ */
+export const FEDERATION_THREAD_READ_REQUEST_POLICY = {
+  backend: "forward",
+  threadId: "forward",
+  display: "forward",
+  countsAsActivity: "forward",
+  readReason: "forward",
+  includeTurns: "forward",
+  includeAccounting: "forward",
+  includeAllToolInvocations: "forward",
+  before: "forward",
+  limit: "forward",
+  viewOnly: "forward",
+  knownRevision: "conditional",
+  knownPrefixes: "conditional",
+  includeEvaluation: "owner_evaluation",
+  federationTarget: "viewer_routing",
+} as const satisfies Record<
+  keyof FederationThreadReadRequest,
+  FederationThreadReadRequestFieldPolicy
+>;
+
+type PolicyKeys<P extends FederationThreadReadRequestFieldPolicy> = {
+  [K in keyof typeof FEDERATION_THREAD_READ_REQUEST_POLICY]: (typeof FEDERATION_THREAD_READ_REQUEST_POLICY)[K] extends P
+    ? K
+    : never;
+}[keyof typeof FEDERATION_THREAD_READ_REQUEST_POLICY];
+
+const ALL_THREAD_READ_REQUEST_KEYS = Object.keys(
+  FEDERATION_THREAD_READ_REQUEST_POLICY,
+) as Array<keyof FederationThreadReadRequest>;
+
+const REGISTRY_READ_THREAD_KEYS = ALL_THREAD_READ_REQUEST_KEYS.filter(
+  (key): key is PolicyKeys<"forward"> =>
+    FEDERATION_THREAD_READ_REQUEST_POLICY[key] === "forward",
+);
+
+const REMOTE_RPC_READ_THREAD_KEYS = ALL_THREAD_READ_REQUEST_KEYS.filter(
+  (key): key is PolicyKeys<"forward" | "conditional" | "owner_evaluation"> =>
+    FEDERATION_THREAD_READ_REQUEST_POLICY[key] !== "viewer_routing",
+);
+
+/** Picks every request field that crosses a remote `backend.readThread` RPC call. */
+export function pickRemoteReadThreadRequest(
+  request: FederationThreadReadRequest,
+): Omit<FederationThreadReadRequest, PolicyKeys<"viewer_routing">> {
+  const picked: Record<string, unknown> = {};
+  for (const key of REMOTE_RPC_READ_THREAD_KEYS) {
+    const value = request[key];
+    if (value !== undefined) {
+      picked[key] = value;
+    }
+  }
+  return picked as Omit<FederationThreadReadRequest, PolicyKeys<"viewer_routing">>;
+}
+
+/** Picks every request field forwarded into `DesktopBackendRegistry.readThread`. */
+export function pickRegistryReadThreadRequest(
+  request: FederationThreadReadRequest,
+): Pick<FederationThreadReadRequest, PolicyKeys<"forward">> {
+  const picked: Record<string, unknown> = {};
+  for (const key of REGISTRY_READ_THREAD_KEYS) {
+    const value = request[key];
+    if (value !== undefined) {
+      picked[key] = value;
+    }
+  }
+  return picked as Pick<FederationThreadReadRequest, PolicyKeys<"forward">>;
+}
+
+/** Stable in-flight deduplication key covering every non-routing request field. */
+export function federationReadThreadDedupKey(
+  request: FederationThreadReadRequest,
+): string {
+  return JSON.stringify(REMOTE_RPC_READ_THREAD_KEYS.map((key) => request[key]));
+}
+
 export type FederationThreadReadData = AppServerReadThreadResponse & {
   evaluation?: ThreadReadResult["evaluation"];
 };

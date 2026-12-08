@@ -1,4 +1,5 @@
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
+import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
 import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
@@ -778,7 +779,7 @@ function rewriteLiveTranscriptImagesForFederation(
       || !("url" in part)
       || part.type !== "image"
       || typeof part.url !== "string"
-      || !part.url.startsWith("pwragent-image://file/")
+      || parseTranscriptImageUrl(part.url).kind !== "local-file"
     ) {
       return part;
     }

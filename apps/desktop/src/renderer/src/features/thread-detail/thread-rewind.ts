@@ -4,6 +4,10 @@ import type {
   AppServerThreadMessageEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationLaunchpadImageAttachment } from "@pwragent/shared/contracts/navigation";
+import {
+  assertNever,
+  parseTranscriptImageUrl,
+} from "@pwragent/shared/transcript-image-sources";
 
 /**
  * The user messages a rewind can go back before: the first prompt of each
@@ -85,8 +89,6 @@ export type RewoundPrompt = {
   droppedAttachmentCount: number;
 };
 
-const TRANSCRIPT_LOCAL_IMAGE_PREFIX = "pwragent-image://file/";
-
 /**
  * What a rewind puts back in the composer: the prompt's text, and each image
  * it can send again. A local image the transcript shows through
@@ -135,18 +137,27 @@ export function rewoundPrompt(message: AppServerThreadMessageEntry): RewoundProm
 }
 
 function transcriptLocalImagePath(url: string): string | undefined {
-  if (!url.startsWith(TRANSCRIPT_LOCAL_IMAGE_PREFIX)) {
-    return undefined;
-  }
-  try {
-    const source = decodeURIComponent(url.slice(TRANSCRIPT_LOCAL_IMAGE_PREFIX.length));
-    if (!source.startsWith("file:")) {
-      return source || undefined;
-    }
-    const pathname = decodeURIComponent(new URL(source).pathname);
-    // file:///C:/Users/... parses to /C:/Users/...
-    return /^\/[A-Za-z]:\//.test(pathname) ? pathname.slice(1) : pathname;
-  } catch {
-    return undefined;
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+      if (!parsed.fileUrl) {
+        return parsed.source || undefined;
+      }
+      try {
+        const pathname = decodeURIComponent(new URL(parsed.fileUrl).pathname);
+        // file:///C:/Users/... parses to /C:/Users/...
+        return /^\/[A-Za-z]:\//.test(pathname) ? pathname.slice(1) : pathname;
+      } catch {
+        return undefined;
+      }
+    case "federated":
+    case "malformed-protocol":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return undefined;
+    default:
+      return assertNever(parsed, "transcriptLocalImagePath");
   }
 }

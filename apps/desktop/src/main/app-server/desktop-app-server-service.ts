@@ -552,6 +552,10 @@ import {
   type FederationRemoteBackendClient,
 } from "../federation/federation-backend-bridge";
 import {
+  pickRegistryReadThreadRequest,
+  pickRemoteReadThreadRequest,
+} from "../federation/federation-thread-read";
+import {
   assertProjectHeldWakeupResolutions,
   readProjectForgeDirectoryKey,
 } from "../app-server/project-forge-automation-requests";
@@ -1845,33 +1849,13 @@ class DesktopAppServerService {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       return await getDesktopFederationRuntime()
         .remoteBackend(request.federationTarget)
-        .readThread({
-          backend: request.backend,
-          display: request.display,
-          ...(request.countsAsActivity !== undefined ? { countsAsActivity: request.countsAsActivity } : {}),
-          threadId: request.threadId,
-          before: request.before,
-          includeAllToolInvocations: request.includeAllToolInvocations,
-          includeTurns: request.includeTurns,
-          limit: request.limit,
-          viewOnly: request.viewOnly,
-          knownRevision: request.knownRevision,
-          ...(request.knownPrefixes ? { knownPrefixes: request.knownPrefixes } : {}),
-          readReason: request.readReason,
-        });
+        .readThread(pickRemoteReadThreadRequest(request));
     }
     const backend = request.backend ?? "codex";
     const registry = getDesktopBackendRegistry();
     const response = await registry.readThread({
+      ...pickRegistryReadThreadRequest(request),
       backend,
-      display: request.display,
-      ...(request.countsAsActivity !== undefined ? { countsAsActivity: request.countsAsActivity } : {}),
-      threadId: request.threadId,
-      includeAllToolInvocations: request.includeAllToolInvocations,
-      includeTurns: request.includeTurns,
-      before: request.before,
-      limit: request.limit,
-      viewOnly: request.viewOnly,
     });
 
     logDebug("readThread", {

@@ -1,11 +1,12 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerBackendKind,
   AppServerNotification,
   AppServerThreadActivityEntry,
   AppServerThreadImagePart,
+  AppServerThreadMessage,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   AGENT_EVENT_FEDERATION_POLICY,
@@ -14,9 +15,24 @@ import {
   type AgentEventFederationPolicy,
 } from "../federation/federation-event-stream";
 import {
+  pickTurnAssistantReplyMessage,
+  readThreadForPeer,
+  TURN_ASSISTANT_REPLY_MESSAGE_POLICY,
+  type FederationOwnerThreadReadRegistry,
+  type TurnAssistantReplyMessageFieldPolicy,
+} from "../federation/federation-owner-thread-reads";
+import {
   projectLocalEventForFederation,
   unsequencedFederationEventPayload,
 } from "../federation/federation-runtime";
+import {
+  FEDERATION_THREAD_READ_REQUEST_POLICY,
+  federationReadThreadDedupKey,
+  pickRegistryReadThreadRequest,
+  pickRemoteReadThreadRequest,
+  type FederationThreadReadRequest,
+  type FederationThreadReadRequestFieldPolicy,
+} from "../federation/federation-thread-read";
 import {
   decodeFederatedTranscriptImageProtocolRequest,
   sanitizeFederatedRendererImageParts,
@@ -233,5 +249,243 @@ describe("AgentEvent Federation boundary contracts", () => {
     for (const key of NON_FEDERATED_KEYS) {
       expect((picked as Record<string, unknown>)[key]).toBeUndefined();
     }
+  });
+});
+
+const THREAD_READ_REQUEST_SCHEMA_ARBITRARY: SchemaArbitrary<FederationThreadReadRequest> = {
+  backend: arbBackend,
+  threadId: arbSafeSegment,
+  display: fc.record({
+    resource: fc.constantFrom("transcript" as const, "accounting" as const, "pricing" as const),
+    limit: fc.integer({ min: 1, max: 200 }),
+  }),
+  countsAsActivity: fc.boolean(),
+  readReason: fc.constantFrom("thread-view" as const, "star-map-card" as const),
+  knownRevision: arbSafeSegment,
+  knownPrefixes: fc.array(
+    fc.record({
+      count: fc.integer({ min: 1, max: 50 }),
+      lastEntryId: arbSafeSegment,
+      hash: arbSafeSegment,
+    }),
+    { minLength: 1, maxLength: 2 },
+  ),
+  federationTarget: fc.oneof(
+    fc.constant({ scope: "local" as const }),
+    arbSafeSegment.map((instanceId) => ({
+      scope: "remote" as const,
+      instanceId,
+    })),
+  ),
+  includeTurns: fc.boolean(),
+  before: arbSafeSegment,
+  limit: fc.integer({ min: 0, max: 200 }),
+  includeAllToolInvocations: fc.boolean(),
+  viewOnly: fc.boolean(),
+  includeAccounting: fc.boolean(),
+  includeEvaluation: fc.constant(true as const),
+};
+
+const arbFullyPopulatedThreadReadRequest: fc.Arbitrary<FederationThreadReadRequest> =
+  schemaCompleteRecord(THREAD_READ_REQUEST_SCHEMA_ARBITRARY, { alwaysPopulate: true });
+
+const ALL_THREAD_READ_KEYS = Object.keys(
+  FEDERATION_THREAD_READ_REQUEST_POLICY,
+) as Array<keyof FederationThreadReadRequest>;
+const REGISTRY_FORWARD_KEYS = ALL_THREAD_READ_KEYS.filter(
+  (key) => FEDERATION_THREAD_READ_REQUEST_POLICY[key] === "forward",
+);
+const REMOTE_RPC_KEYS = ALL_THREAD_READ_KEYS.filter(
+  (key) => FEDERATION_THREAD_READ_REQUEST_POLICY[key] !== "viewer_routing",
+);
+const VIEWER_ROUTING_KEYS = ALL_THREAD_READ_KEYS.filter(
+  (key) => FEDERATION_THREAD_READ_REQUEST_POLICY[key] === "viewer_routing",
+);
+
+// Compile-time proofs for FederationThreadReadRequest:
+type ThreadReadRequestWithExtraField = FederationThreadReadRequest & {
+  hypotheticalNewFlag?: boolean;
+};
+
+const _missingThreadReadPolicyFails = {
+  ...FEDERATION_THREAD_READ_REQUEST_POLICY,
+  // @ts-expect-error Adding a field to FederationThreadReadRequest fails until classified in policy.
+} satisfies Record<
+  keyof ThreadReadRequestWithExtraField,
+  FederationThreadReadRequestFieldPolicy
+>;
+
+// @ts-expect-error Adding a field to FederationThreadReadRequest fails until SchemaArbitrary populates it.
+const _missingThreadReadArbitraryFails: SchemaArbitrary<ThreadReadRequestWithExtraField> =
+  THREAD_READ_REQUEST_SCHEMA_ARBITRARY;
+
+void _missingThreadReadPolicyFails;
+void _missingThreadReadArbitraryFails;
+
+describe("FederationThreadReadRequest boundary contracts", () => {
+  it("forwards every declared policy field across remote RPC and registry reads, and includes every non-routing field in dedup keys", () => {
+    fc.assert(
+      fc.property(arbFullyPopulatedThreadReadRequest, (request) => {
+        const remote = pickRemoteReadThreadRequest(request);
+        const registry = pickRegistryReadThreadRequest(request);
+
+        for (const key of REMOTE_RPC_KEYS) {
+          expect((remote as Partial<FederationThreadReadRequest>)[key]).toEqual(request[key]);
+        }
+        for (const key of VIEWER_ROUTING_KEYS) {
+          expect((remote as Record<string, unknown>)[key]).toBeUndefined();
+        }
+
+        for (const key of REGISTRY_FORWARD_KEYS) {
+          expect((registry as Partial<FederationThreadReadRequest>)[key]).toEqual(request[key]);
+        }
+        for (const key of ALL_THREAD_READ_KEYS) {
+          if (FEDERATION_THREAD_READ_REQUEST_POLICY[key] !== "forward") {
+            expect((registry as Record<string, unknown>)[key]).toBeUndefined();
+          }
+        }
+
+        // Dedup key is invariant to viewer_routing (`federationTarget`)...
+        const withOtherTarget: FederationThreadReadRequest = {
+          ...request,
+          federationTarget: { scope: "remote", instanceId: "other-peer-target" },
+        };
+        expect(federationReadThreadDedupKey(withOtherTarget)).toBe(
+          federationReadThreadDedupKey(request),
+        );
+
+        // ...and changes when `countsAsActivity`, `includeAccounting`, or `readReason` changes.
+        expect(
+          federationReadThreadDedupKey({
+            ...request,
+            countsAsActivity: !request.countsAsActivity,
+          }),
+        ).not.toBe(federationReadThreadDedupKey(request));
+        expect(
+          federationReadThreadDedupKey({
+            ...request,
+            includeAccounting: !request.includeAccounting,
+          }),
+        ).not.toBe(federationReadThreadDedupKey(request));
+        expect(
+          federationReadThreadDedupKey({
+            ...request,
+            readReason: request.readReason === "thread-view" ? "star-map-card" : "thread-view",
+          }),
+        ).not.toBe(federationReadThreadDedupKey(request));
+      }),
+    );
+  });
+
+  it("forwards readReason, countsAsActivity, and includeAccounting through readThreadForPeer", async () => {
+    const readThread = vi.fn<FederationOwnerThreadReadRegistry["readThread"]>(
+      async (req) => ({
+        backend: req.backend ?? "codex",
+        fetchedAt: 1_700_000_000_000,
+        threadId: req.threadId,
+        replay: {
+          entries: [],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      }),
+    );
+    const registry: FederationOwnerThreadReadRegistry = {
+      readThread,
+      readThreadTurnReplay: vi.fn(async () => undefined),
+      getThreadTranscriptImageRoots: vi.fn(async () => []),
+    };
+
+    await readThreadForPeer(registry, {
+      backend: "codex",
+      threadId: "thread-1",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+      knownRevision: "rev-1",
+      federationTarget: { scope: "remote", instanceId: OWNER_ID },
+    });
+
+    expect(readThread).toHaveBeenCalledTimes(1);
+    const forwarded = readThread.mock.calls[0]![0];
+    expect(forwarded).toMatchObject({
+      backend: "codex",
+      threadId: "thread-1",
+      countsAsActivity: false,
+      readReason: "star-map-card",
+      includeAccounting: false,
+    });
+    expect((forwarded as Record<string, unknown>).knownRevision).toBeUndefined();
+    expect((forwarded as Record<string, unknown>).federationTarget).toBeUndefined();
+  });
+});
+
+const THREAD_MESSAGE_SCHEMA_ARBITRARY: SchemaArbitrary<AppServerThreadMessage> = {
+  id: arbSafeSegment,
+  role: fc.constantFrom("user" as const, "assistant" as const),
+  text: fc.string({ minLength: 1, maxLength: 64 }),
+  parts: fc.array(arbLiveImagePart, { minLength: 1, maxLength: 2 }),
+  delivery: fc.constant("async" as const),
+  questions: fc.array(
+    fc.record({
+      title: fc.string({ minLength: 1, maxLength: 24 }),
+      options: fc.constant(null),
+    }),
+    { minLength: 1, maxLength: 2 },
+  ),
+  origin: fc.record({
+    kind: fc.constant("pwragent" as const),
+    instanceId: arbSafeSegment,
+  }),
+  createdAt: fc.integer({ min: 1_700_000_000_000, max: 1_900_000_000_000 }),
+  memoryCitation: fc.record({
+    entries: fc.constant([]),
+    threadIds: fc.array(arbSafeSegment, { minLength: 1, maxLength: 2 }),
+  }),
+  startedAtMs: fc.integer({ min: 1_700_000_000_000, max: 1_900_000_000_000 }),
+  completedAtMs: fc.integer({ min: 1_700_000_000_000, max: 1_900_000_000_000 }),
+};
+
+const arbFullyPopulatedThreadMessage: fc.Arbitrary<AppServerThreadMessage> =
+  schemaCompleteRecord(THREAD_MESSAGE_SCHEMA_ARBITRARY, { alwaysPopulate: true });
+
+const ALL_THREAD_MESSAGE_KEYS = Object.keys(
+  TURN_ASSISTANT_REPLY_MESSAGE_POLICY,
+) as Array<keyof AppServerThreadMessage>;
+
+// Compile-time proofs for AppServerThreadMessage turn-reply projection:
+type ThreadMessageWithExtraField = AppServerThreadMessage & {
+  hypotheticalAttachment?: string;
+};
+
+const _missingTurnReplyPolicyFails = {
+  ...TURN_ASSISTANT_REPLY_MESSAGE_POLICY,
+  // @ts-expect-error Adding a field to AppServerThreadMessage fails until classified in policy.
+} satisfies Record<
+  keyof ThreadMessageWithExtraField,
+  TurnAssistantReplyMessageFieldPolicy
+>;
+
+// @ts-expect-error Adding a field to AppServerThreadMessage fails until SchemaArbitrary populates it.
+const _missingTurnReplyArbitraryFails: SchemaArbitrary<ThreadMessageWithExtraField> =
+  THREAD_MESSAGE_SCHEMA_ARBITRARY;
+
+void _missingTurnReplyPolicyFails;
+void _missingTurnReplyArbitraryFails;
+
+describe("TurnAssistantReplyMessage boundary contract", () => {
+  it("projects every included field and omits every omitted field from TURN_ASSISTANT_REPLY_MESSAGE_POLICY", () => {
+    fc.assert(
+      fc.property(arbFullyPopulatedThreadMessage, (message) => {
+        const projected = pickTurnAssistantReplyMessage(message);
+        for (const key of ALL_THREAD_MESSAGE_KEYS) {
+          if (TURN_ASSISTANT_REPLY_MESSAGE_POLICY[key] === "include") {
+            expect(projected[key]).toEqual(message[key]);
+          } else {
+            expect((projected as Record<string, unknown>)[key]).toBeUndefined();
+          }
+        }
+      }),
+    );
   });
 });
