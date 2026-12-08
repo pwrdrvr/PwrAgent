@@ -32,20 +32,13 @@ export async function readFactoryProjectsBatch(
     project: FactoryProjectsBatchRequest["projects"][number],
     waitForReviewCoverage: boolean,
     refresh: boolean,
-    scope: { includeBots: boolean; includeOtherAuthors: boolean },
   ) => Promise<FactoryProjectProjection>,
 ): Promise<FactoryProjectsBatchResult> {
   if (!Array.isArray(request?.projects) || request.projects.length > FACTORY_PROJECTS_BATCH_LIMIT
     || (request.refresh !== undefined && typeof request.refresh !== "boolean")
-    || (request.waitForReviewCoverage !== undefined && typeof request.waitForReviewCoverage !== "boolean")
-    || (request.includeBots !== undefined && typeof request.includeBots !== "boolean")
-    || (request.includeOtherAuthors !== undefined && typeof request.includeOtherAuthors !== "boolean")) {
+    || (request.waitForReviewCoverage !== undefined && typeof request.waitForReviewCoverage !== "boolean")) {
     throw new Error(`Expected a Factory batch of up to ${FACTORY_PROJECTS_BATCH_LIMIT} projects.`);
   }
-  const scope = {
-    includeBots: request.includeBots === true,
-    includeOtherAuthors: request.includeOtherAuthors === true,
-  };
   const results: FactoryProjectsBatchResult = [];
   let next = 0;
   async function worker() {
@@ -59,7 +52,6 @@ export async function readFactoryProjectsBatch(
           project,
           request.waitForReviewCoverage !== false,
           request.refresh === true,
-          scope,
         ));
         results[index] = { ok: true, projectKey, projection };
       } catch (error) {

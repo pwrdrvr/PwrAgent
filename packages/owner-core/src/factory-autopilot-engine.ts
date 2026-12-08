@@ -316,6 +316,7 @@ export function createManualPrRun(input: {
   changedFiles?: string[];
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
+  importedAt?: number;
   now: number;
 }): FactoryRun {
   const source: FactoryRunSource = {
@@ -324,6 +325,7 @@ export function createManualPrRun(input: {
     repositoryId: input.repositoryId,
     prNumber: input.prNumber,
     url: input.url,
+    ...(input.importedAt !== undefined ? { importedAt: input.importedAt } : {}),
   };
   const run: FactoryRun = {
     id: input.id ?? randomUUID(),
@@ -2706,14 +2708,26 @@ export class FactoryAutopilotEngine {
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
     queuedInMergeQueue?: boolean;
+    /** The operator imported this PR explicitly; mark the run so scope pruning keeps it. */
+    imported?: boolean;
     guards?: Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>;
   }): FactoryAutopilotTransitionResult {
     const now = this.now();
     const sourceKey = `pr:${input.repositoryId}:${input.prNumber}`;
-    const existing = this.store.readRunBySource(input.projectKey, sourceKey)
+    let existing = this.store.readRunBySource(input.projectKey, sourceKey)
       ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber
         && factoryRunMatchesRepository(run, input.repository, input.repositoryId));
     const guards = this.computeGuards(input.projectKey, input.guards);
+    if (input.imported && existing?.source.kind === "manual_pr" && existing.source.importedAt === undefined) {
+      const marked: FactoryRun = {
+        ...existing,
+        source: { ...existing.source, importedAt: now },
+        updatedAt: now,
+        revision: existing.revision + 1,
+      };
+      this.store.saveRunAndObserveEntries(existing.revision, marked, []);
+      existing = marked;
+    }
 
     if (!existing) {
       const created = createManualPrRun({
@@ -2733,6 +2747,7 @@ export class FactoryAutopilotEngine {
         changedFiles: input.changedFiles,
         checksState: input.checksState,
         reviewDecision: input.reviewDecision,
+        ...(input.imported ? { importedAt: now } : {}),
         now,
       });
       const reduced = reduceFactoryRun(created, {
@@ -3053,11 +3068,12 @@ export class FactoryAutopilotEngine {
 /**
  * True only when a persisted run is a passive `manual_pr` row with zero
  * PwrAgent thread ownership, zero recorded spend, and no active operator action.
- * Never returns true for issue/red-main runs, thread-linked runs, paused/taken-over
- * runs, or runs armed in a merge queue / conditional merge gate.
+ * Never returns true for issue/red-main runs, explicitly imported PRs, thread-linked
+ * runs, paused/taken-over runs, or runs armed in a merge queue / conditional merge gate.
  */
 export function isPrunableOverbroadFactoryRun(run: FactoryRun): boolean {
   if (run.source.kind !== "manual_pr") return false;
+  if (run.source.importedAt !== undefined) return false;
   if (
     run.threads?.spec
     || run.threads?.builder

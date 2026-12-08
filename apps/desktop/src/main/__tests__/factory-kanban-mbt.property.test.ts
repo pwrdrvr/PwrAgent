@@ -354,7 +354,7 @@ function makePorts(world: WorldState, forgeCache: FactoryForgeCache) {
         (review) => review.backend === identity.backend && review.threadId === identity.threadId,
       ),
     }),
-    readReview: () => undefined,
+    readReview: () => undefined, prImportPolicy: () => "all" as const,
     now: () => world.now,
   };
 }
@@ -1016,7 +1016,7 @@ describe("Factory Kanban cross-layer MBT", () => {
             iterateThreadReviews: () => [],
           });
         },
-        readReview: () => undefined,
+        readReview: () => undefined, prImportPolicy: () => "all" as const,
         now: () => 50_000,
       },
     );

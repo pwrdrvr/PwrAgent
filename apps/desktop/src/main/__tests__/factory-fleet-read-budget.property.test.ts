@@ -119,7 +119,7 @@ function makeFleetFixture(count: number, initialSharedTokens: number) {
             forgeCache,
             resolveProject: async () => ({ path: project.path, origin: project.origin }),
             cachedStatuses: () => new Map(),
-            readReview: () => undefined,
+            readReview: () => undefined, prImportPolicy: () => "all" as const,
             github: (...args) => ci.requestGithubForFactoryBoard(...args),
           },
         );

@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type MutableRefObject } from "react";
 import type { FactoryQueueDecision } from "@pwragent/shared/factory-proof";
-import { BranchIcon, CheckIcon, ClockIcon, MergeIcon } from "../../icons";
+import { BranchIcon, CheckIcon, ClockIcon, MergeIcon, PlusIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { formatRelativeTime } from "../navigation/thread-time";
@@ -205,14 +205,14 @@ export interface FactoryQueueRailProps {
   runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>;
   hideBots?: boolean;
   onToggleHideBots?: (hide: boolean) => void;
-  showBots?: boolean;
-  onToggleShowBots?: (show: boolean) => void;
-  excludedBotCount?: number;
-  showOtherAuthors?: boolean;
-  onToggleShowOtherAuthors?: (show: boolean) => void;
-  excludedOtherAuthorCount?: number;
+  /** Open PRs in scope that are not Factory items (browsed and imported explicitly). */
+  remotePrCount?: number;
+  onBrowseRemotePrs?: () => void;
+  /** Sidebar repositories offered when Factory tracks nothing yet. */
   untrackedProjects?: readonly { key: string; label: string; slug?: string }[];
+  trackingProjectKey?: string;
   onTrackUntrackedProject?: (projectKey: string) => void;
+  onAddProject?: () => void;
   needsGroups: ReturnType<typeof groupFactoryRailNeeds>;
   showQuiet: boolean;
   onToggleQuiet: () => void;
@@ -233,14 +233,12 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     runtime,
     hideBots = false,
     onToggleHideBots,
-    showBots,
-    onToggleShowBots,
-    excludedBotCount = 0,
-    showOtherAuthors = false,
-    onToggleShowOtherAuthors,
-    excludedOtherAuthorCount = 0,
+    remotePrCount = 0,
+    onBrowseRemotePrs,
     untrackedProjects,
+    trackingProjectKey,
     onTrackUntrackedProject,
+    onAddProject,
     needsGroups: { visibleNeeds, quietNeeds, botNeedsCount },
     showQuiet,
     onToggleQuiet,
@@ -275,11 +273,6 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const hasRemotePrePr = prePr.some((item) => Boolean(item.localItem?.peer));
   const waitingCount = readyOpenCount + needsOpenCount;
-  const effectiveShowBots = showBots ?? !hideBots;
-  const effectiveBotToggle = onToggleShowBots ?? (onToggleHideBots ? (show: boolean) => onToggleHideBots(!show) : undefined);
-  const showBotScopeControl = Boolean(effectiveBotToggle && (excludedBotCount > 0 || effectiveShowBots));
-  const showOtherAuthorsControl = Boolean(onToggleShowOtherAuthors && (excludedOtherAuthorCount > 0 || showOtherAuthors));
-  const hasScopeFilters = showBotScopeControl || showOtherAuthorsControl;
   const showTrackPrompt = Boolean(untrackedProjects && untrackedProjects.length > 0);
   const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
 
@@ -290,20 +283,35 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
           <div className="factory-rail-empty" data-testid="factory-queue-empty">
             {showTrackPrompt ? (
               <>
-                <h3>Choose repositories to watch</h3>
-                <p>Factory only watches projects you explicitly track. Pick a repository from your sidebar to begin.</p>
-                <div className="factory-rail-empty__actions">
-                  {untrackedProjects!.slice(0, 5).map((repo) => (
-                    <button
-                      key={repo.key}
-                      type="button"
-                      className="button button--secondary factory-btn--sm"
-                      onClick={() => onTrackUntrackedProject?.(repo.key)}
-                    >
-                      Track {repo.label}
-                    </button>
-                  ))}
-                </div>
+                <h3>Choose a project for Factory to track</h3>
+                <p>Factory reads a repository&apos;s pull requests and sorts them by what each needs from you. Start with a folder your threads already use.</p>
+                <ul className="factory-rail-track-list" data-testid="factory-track-list">
+                  {untrackedProjects!.slice(0, 6).map((repo) => {
+                    const busy = trackingProjectKey === repo.key;
+                    return (
+                      <li key={repo.key} className="factory-rail-track-row">
+                        <span className="factory-rail-track-row__name">{repo.label}</span>
+                        {repo.slug ? <span className="factory-rail-track-row__slug factory-mono">{repo.slug}</span> : null}
+                        <button
+                          type="button"
+                          className="button button--secondary factory-btn--sm"
+                          aria-label={`Track ${repo.label}`}
+                          aria-disabled={busy || trackingProjectKey !== undefined ? "true" : undefined}
+                          onClick={() => {
+                            if (trackingProjectKey === undefined) onTrackUntrackedProject?.(repo.key);
+                          }}
+                        >
+                          {busy ? "Tracking…" : "Track"}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {onAddProject ? (
+                  <button type="button" className="factory-rail-track-add" onClick={onAddProject}>
+                    <PlusIcon size={12} /> Add directory…
+                  </button>
+                ) : null}
               </>
             ) : (
               <>
@@ -311,9 +319,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
                 <p>
                   {activeBackgroundCount > 0
                     ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
-                    : excludedBotCount > 0 || excludedOtherAuthorCount > 0
-                      ? "Nothing of yours needs a decision right now."
-                      : "Nothing needs your decision right now."}
+                    : "Nothing needs your decision right now."}
                 </p>
                 <div className="factory-rail-empty__actions">
                   <button
@@ -374,7 +380,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
             <div className="factory-rail-section__head">
               <span>Needs you</span>
               <span className="factory-rail-section__count">{needsOpenCount}</span>
-              {!onToggleShowBots && botNeedsCount > 0 && onToggleHideBots ? (
+              {botNeedsCount > 0 && onToggleHideBots ? (
                 <label className="factory-rail-bot-filter" data-testid="factory-hide-bots">
                   <input
                     type="checkbox"
@@ -477,33 +483,27 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         ) : null}
       </div>
 
-      {hasScopeFilters ? (
-        <div className="factory-rail-scope-filters" data-testid="factory-scope-filters">
-          {showBotScopeControl ? (
-            <label className="factory-rail-bot-filter" data-testid="factory-show-bots">
-              <input
-                type="checkbox"
-                checked={effectiveShowBots}
-                onChange={(event) => effectiveBotToggle?.(event.target.checked)}
-              />
-              <span>
-                {effectiveShowBots ? "Showing bots" : `Show bots (${excludedBotCount})`}
-              </span>
-            </label>
-          ) : null}
-          {showOtherAuthorsControl ? (
-            <label className="factory-rail-bot-filter" data-testid="factory-show-other-authors">
-              <input
-                type="checkbox"
-                checked={showOtherAuthors}
-                onChange={(event) => onToggleShowOtherAuthors?.(event.target.checked)}
-              />
-              <span>
-                {showOtherAuthors ? "Showing team PRs" : `Show team PRs (${excludedOtherAuthorCount})`}
-              </span>
-            </label>
-          ) : null}
-        </div>
+      {remotePrCount > 0 && onBrowseRemotePrs ? (
+        <button
+          type="button"
+          className="factory-rail-remote"
+          data-testid="factory-remote-prs-open"
+          onClick={onBrowseRemotePrs}
+        >
+          <span className="factory-num">{remotePrCount}</span>
+          <span>{remotePrCount === 1 ? "open PR isn't in Factory" : "open PRs aren't in Factory"}</span>
+          <span className="factory-rail-remote__action">Browse…</span>
+        </button>
+      ) : onBrowseRemotePrs ? (
+        <button
+          type="button"
+          className="factory-rail-remote"
+          data-testid="factory-remote-prs-open"
+          onClick={onBrowseRemotePrs}
+        >
+          <span>Find a pull request to import</span>
+          <span className="factory-rail-remote__action">Browse…</span>
+        </button>
       ) : null}
 
       <div className="factory-pacing" data-testid="factory-pacing">

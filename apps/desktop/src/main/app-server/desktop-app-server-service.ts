@@ -48,6 +48,7 @@ import {
   isFactoryProjectTracked,
   trackedFactoryPath,
 } from "../factory/factory-local-authority";
+import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import type {
   FactoryMergeRequest,
@@ -59,7 +60,12 @@ import type {
 import { readFactoryProjectsBatch } from "../factory/factory-projects-batch";
 import { mergeFactoryGithubHead, performFactoryPullRequestAction } from "../factory/factory-pull-request-actions";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
-import { collectFactoryProject, FactoryForgeCache, rethrowFactoryGitThrottleError } from "../factory/factory-evidence-collector";
+import {
+  collectFactoryProject,
+  FactoryForgeCache,
+  rethrowFactoryGitThrottleError,
+  searchFactoryRemotePullRequests,
+} from "../factory/factory-evidence-collector";
 import {
   collectFactoryLocalPrStates,
   createFactoryActivitySnapshot,
@@ -77,6 +83,7 @@ import {
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import {
+  createFactoryAutopilotStorage,
   createFactoryQueueSnoozeStorage,
   createFactoryReviewCoverageStorage,
   createFactoryThreadContinuationStorage,
@@ -5766,7 +5773,7 @@ class DesktopAppServerService {
     const activity = createFactoryActivitySnapshot();
     const resolveSsh = createScopedSshResolver();
     const refreshedRepos = new Set<string>();
-    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh, scope) => {
+    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
       let project: Awaited<ReturnType<DesktopAppServerService["resolveFactoryProject"]>>;
       try {
         project = await this.resolveFactoryProject(item.projectKey, resolveSsh, {
@@ -5786,8 +5793,6 @@ class DesktopAppServerService {
           repository,
           waitForReviewCoverage,
           ...(shouldRefresh ? { refresh: true } : {}),
-          ...(scope.includeBots ? { includeBots: true } : {}),
-          ...(scope.includeOtherAuthors ? { includeOtherAuthors: true } : {}),
         },
         { ...project, activity },
       );
@@ -5820,6 +5825,58 @@ class DesktopAppServerService {
     return undefined;
   }
 
+  /**
+   * What decides which open PRs are Factory items: the profile-local import
+   * policy, the operator's explicit imports (marked manual-PR runs), and the
+   * PRs this owner's threads have attached. All local reads; no writes.
+   */
+  private factoryImportPorts() {
+    let autopilotStore: ReturnType<typeof createFactoryAutopilotStorage> | undefined;
+    return {
+      prImportPolicy: (projectKey: string) =>
+        getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[projectKey]?.prImport,
+      importedPullRequestNumbers: (projectKey: string, repository: string) => {
+        let runs: FactoryRun[];
+        try {
+          runs = (autopilotStore ??= createFactoryAutopilotStorage()).listRuns(projectKey, 200);
+        } catch {
+          // No profile state (a read before the owner opened it): nothing is imported yet.
+          return [];
+        }
+        const numbers: number[] = [];
+        for (const run of runs) {
+          if (run.source.kind !== "manual_pr" || run.source.importedAt === undefined) continue;
+          if (run.status === "completed" || run.status === "cancelled") continue;
+          if (run.source.repository.toLowerCase() !== repository.toLowerCase()) continue;
+          numbers.push(run.source.prNumber);
+        }
+        return numbers;
+      },
+      linkedPullRequestNumbers: (repositoryKey: string) => {
+        const prefix = `${repositoryKey.toLowerCase()}#`;
+        const numbers: number[] = [];
+        for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
+          if (!prKey.toLowerCase().startsWith(prefix)) continue;
+          const number = Number(prKey.slice(prefix.length));
+          if (Number.isSafeInteger(number) && number > 0) numbers.push(number);
+        }
+        // Newest first: older attachments are the likeliest to be merged already.
+        return numbers.sort((a, b) => b - a);
+      },
+    };
+  }
+
+  /** The explicit remote PR lookup: reads GitHub, never persists. */
+  async searchFactoryRemotePullRequests(request: unknown) {
+    return await searchFactoryRemotePullRequests(request, {
+      resolveProject: async (key) => await this.resolveFactoryProject(key, undefined, {
+        fallbackToCachedOriginOnThrottle: true,
+      }),
+      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+      ...this.factoryImportPorts(),
+    });
+  }
+
   factoryAllowsBackgroundPolling(projectKey: string): boolean {
     return this.backgroundPrPollingEnabled && projectAllowsForgePolling(getProjectForgeAutomationIndex().get(projectKey));
   }
@@ -5846,6 +5903,7 @@ class DesktopAppServerService {
           reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
         }),
       readReview: () => undefined,
+      ...this.factoryImportPorts(),
       github: (...args) => {
         if (!active()) throw new Error("Factory background polling paused.");
         return this.getForgeCiClient().requestGithub(...args);
@@ -5856,6 +5914,7 @@ class DesktopAppServerService {
   readFactoryProject(request: unknown, fleetProject?: { path: string; origin?: GitHubRepoRef; activity: ReturnType<typeof createFactoryActivitySnapshot> }) {
     let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
     return collectFactoryProject(request, {
+      ...this.factoryImportPorts(),
       forgeCache: this.factoryForgeCache,
       resolveProject: async (key) => fleetProject ?? await this.resolveFactoryProject(key, undefined, {
         fallbackToCachedOriginOnThrottle: true,

@@ -41,6 +41,8 @@ export type GithubRequest = {
   graphql?: boolean;
   /** Allow a missing `repository.selected` pull request in a partial GraphQL response. */
   allowMissingSelectedPullRequest?: boolean;
+  /** Further `repository.<alias>` pull requests that may be missing in a partial GraphQL response. */
+  allowMissingPullRequestAliases?: readonly string[];
   /** Archive path to write the ZIP response to. */
   downloadArtifact?: string;
   /** Apply a profile’s enterprise account selection for Continue After. */
@@ -492,13 +494,17 @@ export class ForgeCiClient {
     const parsed = JSON.parse(body) as unknown;
     if (request.graphql) {
       const { data, errors } = parsed as {
-        data?: { repository?: { selected?: unknown } };
+        data?: { repository?: Record<string, unknown> | null };
         errors?: Array<{ message?: unknown; type?: unknown; path?: unknown }>;
       };
       if (Array.isArray(errors) && errors.length) {
-        if (request.allowMissingSelectedPullRequest && data?.repository?.selected === null
+        const missable = new Set(request.allowMissingPullRequestAliases ?? []);
+        if (request.allowMissingSelectedPullRequest) missable.add("selected");
+        const repository = data?.repository;
+        if (missable.size > 0 && repository
           && errors.every((entry) => entry?.type === "NOT_FOUND" && Array.isArray(entry.path)
-            && entry.path.length === 2 && entry.path[0] === "repository" && entry.path[1] === "selected")) {
+            && entry.path.length === 2 && entry.path[0] === "repository" && typeof entry.path[1] === "string"
+            && missable.has(entry.path[1]) && repository[entry.path[1]] === null)) {
           return { data };
         }
         const error = new ForgeReadError("rejected", `GitHub GraphQL refused the request: ${redactForgeLog(String(errors[0]?.message ?? "unknown error")).slice(0, 600)}`);

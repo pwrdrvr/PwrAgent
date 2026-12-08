@@ -27,6 +27,7 @@ export function hasExplicitFactoryPolicy(policy: FactoryLocalProjectPolicy | und
   if (!policy) return false;
   return (
     (policy.autopilotMode !== undefined && policy.autopilotMode !== "off")
+    || (policy.prImport !== undefined && policy.prImport !== "linked")
     || policy.preferredBackend !== undefined
     || policy.linearTeam !== undefined
     || policy.dailySpendUsd !== undefined

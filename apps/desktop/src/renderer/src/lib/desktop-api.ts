@@ -27,7 +27,13 @@ import type {
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+  FactoryProjectReadRequest,
+  FactoryRemotePrSearchRequest,
+  FactoryRemotePrSearchResult,
+} from "@pwragent/shared/factory-projection";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
@@ -1749,6 +1755,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   unsnoozeFactoryPullRequest?: (request: FactoryQueueUnsnoozeRequest) => Promise<{ removed: boolean }>;
   markFactoryPullRequestReady?: (request: FactoryPullRequestAction) => Promise<FactoryReadyResult>;
   readFactoryProjectsBatch?: (request: FactoryProjectsBatchRequest) => Promise<FactoryProjectsBatchResult>;
+  searchFactoryRemotePullRequests?: (request: FactoryRemotePrSearchRequest) => Promise<FactoryRemotePrSearchResult>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   readFactoryLocalItems?: (request: FactoryReadLocalItemsRequest) => Promise<FactoryLocalItem[]>;
   advanceFactoryLocalStep?: (request: FactoryAdvanceLocalStepRequestPayload) => Promise<FactoryAdvanceLocalStepResultPayload>;

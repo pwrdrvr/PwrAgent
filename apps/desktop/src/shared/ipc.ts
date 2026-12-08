@@ -1186,6 +1186,7 @@ export const FACTORY_SNOOZE_PR_CHANNEL = "factory:snooze-pr";
 export const FACTORY_UNSNOOZE_PR_CHANNEL = "factory:unsnooze-pr";
 export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
 export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
+export const FACTORY_REMOTE_PR_SEARCH_CHANNEL = "factory:searchRemotePullRequests";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";

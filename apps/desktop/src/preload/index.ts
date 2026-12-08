@@ -171,7 +171,7 @@ import {
   FACTORY_SNOOZE_PR_CHANNEL,
   FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
-  FACTORY_PROJECTS_BATCH_CHANNEL,
+  FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
@@ -181,7 +181,13 @@ import {
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryProjectOption,
+  FactoryProjectProjection,
+  FactoryProjectReadRequest,
+  FactoryRemotePrSearchRequest,
+  FactoryRemotePrSearchResult,
+} from "@pwragent/shared/factory-projection";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
@@ -3177,6 +3183,7 @@ const desktopApi = Object.freeze({
   unsnoozeFactoryPullRequest: (request: FactoryQueueUnsnoozeRequest): Promise<{ removed: boolean }> => ipcRenderer.invoke(FACTORY_UNSNOOZE_PR_CHANNEL, request),
   markFactoryPullRequestReady: (request: FactoryPullRequestAction): Promise<FactoryReadyResult> => ipcRenderer.invoke(FACTORY_READY_PR_CHANNEL, request),
   readFactoryProjectsBatch: (request: FactoryProjectsBatchRequest): Promise<FactoryProjectsBatchResult> => ipcRenderer.invoke(FACTORY_PROJECTS_BATCH_CHANNEL, request),
+  searchFactoryRemotePullRequests: (request: FactoryRemotePrSearchRequest): Promise<FactoryRemotePrSearchResult> => ipcRenderer.invoke(FACTORY_REMOTE_PR_SEARCH_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
     await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
   readFactoryLocalItems: (request: FactoryReadLocalItemsRequest): Promise<FactoryLocalItem[]> =>

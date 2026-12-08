@@ -1,6 +1,6 @@
 import type { FederationConnectionState } from "./contracts/federation";
 import type { PrMergeQueueStatus } from "./contracts/navigation";
-import type { FactoryAutopilotSyncPrInput, FactoryPrMergeableState } from "./factory-autopilot";
+import type { FactoryAutopilotSyncPrInput, FactoryPrImportPolicy, FactoryPrMergeableState } from "./factory-autopilot";
 import type { FactoryReviewCoverageSummary } from "./factory-review-coverage";
 import type { FactoryWorkItem } from "./factory-work-item";
 
@@ -183,10 +183,6 @@ export interface FactoryProjectReadRequest {
    * are still in flight. Defaults to true.
    */
   waitForReviewCoverage?: boolean;
-  /** Opt-in to include bot-authored PRs that have no linked PwrAgent thread. Default: false. */
-  includeBots?: boolean;
-  /** Opt-in to include other developers' PRs that have no linked PwrAgent thread. Default: false. */
-  includeOtherAuthors?: boolean;
   candidate?: FactoryBranchSelection;
   selection?: {
     /** Immutable ID returned by an earlier project read. */
@@ -396,19 +392,18 @@ export type FactoryPrScopeCategory =
   | "other_author"
   | "unattributed";
 
-export interface FactoryPrScopePolicy {
-  /** Include bot-authored PRs even when no PwrAgent thread owns them. Default: false. */
-  includeBots?: boolean;
-  /** Include other developers' PRs even when no PwrAgent thread owns them. Default: false. */
-  includeOtherAuthors?: boolean;
+export const DEFAULT_FACTORY_PR_IMPORT_POLICY: FactoryPrImportPolicy = "linked";
+
+export function normalizeFactoryPrImportPolicy(value: unknown): FactoryPrImportPolicy {
+  return value === "mine" || value === "all" ? value : DEFAULT_FACTORY_PR_IMPORT_POLICY;
 }
 
-export interface FactoryExcludedPullRequestsSummary {
-  bots: number;
-  otherAuthors: number;
-  /** Open PR numbers excluded by default scope so Autopilot can safely prune stale unowned manual runs. */
-  prNumbers?: number[];
-}
+/** Why an open pull request is a Factory item rather than a remote PR to browse. */
+export type FactoryPrImportReason = "linked_thread" | "imported" | "policy_mine" | "policy_all";
+
+export type FactoryPrImportDecision =
+  | { imported: true; reason: FactoryPrImportReason }
+  | { imported: false };
 
 export function isFactoryBotAuthor(author?: string, explicitIsBot?: boolean): boolean {
   if (explicitIsBot === true) return true;
@@ -422,13 +417,13 @@ export function isFactoryBotAuthor(author?: string, explicitIsBot?: boolean): bo
 }
 
 /**
- * Classifies one pull request for Factory scope filtering.
+ * Classifies who an open pull request belongs to.
  *
  * Precedence:
- * 1. Linked local or federated PwrAgent thread (or active/settled managed review) -> always in scope.
- * 2. Bot author (`__typename === "Bot"`, `*[bot]`, dependabot, renovate, github-actions) -> excluded by default.
- * 3. Non-bot PR when `viewerLogin` is known -> `viewer_authored` iff author matches `viewerLogin`, else `other_author`.
- * 4. Non-bot PR when `viewerLogin` is unknown -> `unattributed`.
+ * 1. Linked local or federated PwrAgent thread (or a managed review) -> `linked_thread`.
+ * 2. Bot author (`__typename === "Bot"`, `*[bot]`, `app/*`, dependabot, renovate, ...) -> `bot`.
+ * 3. Author matches the authenticated GitHub viewer -> `viewer_authored`, else `other_author`.
+ * 4. Viewer unknown -> `unattributed`.
  */
 export function classifyFactoryPrScope(input: {
   author?: string;
@@ -446,22 +441,27 @@ export function classifyFactoryPrScope(input: {
   return "unattributed";
 }
 
-export function isFactoryPrInScope(
-  category: FactoryPrScopeCategory,
-  policy?: FactoryPrScopePolicy,
-  options?: { allowUnattributed?: boolean },
-): boolean {
-  switch (category) {
-    case "linked_thread":
-    case "viewer_authored":
-      return true;
-    case "bot":
-      return policy?.includeBots === true;
-    case "other_author":
-      return policy?.includeOtherAuthors === true;
-    case "unattributed":
-      return policy?.includeOtherAuthors === true || options?.allowUnattributed === true;
-  }
+/**
+ * The one rule that decides whether an open PR becomes a Factory item.
+ *
+ * - A PR attached to a local or federated PwrAgent thread always imports.
+ * - A PR the operator imported explicitly always imports, whoever wrote it.
+ * - `mine` also imports PRs the authenticated viewer wrote (never bots, never
+ *   PRs whose author could not be compared with a known viewer).
+ * - `all` imports every open PR, bots included: the operator owns the repo.
+ * - Everything else stays remote: browsable and importable, never persisted.
+ */
+export function factoryPrImportDecision(input: {
+  category: FactoryPrScopeCategory;
+  policy?: FactoryPrImportPolicy;
+  explicitlyImported?: boolean;
+}): FactoryPrImportDecision {
+  if (input.category === "linked_thread") return { imported: true, reason: "linked_thread" };
+  if (input.explicitlyImported) return { imported: true, reason: "imported" };
+  const policy = normalizeFactoryPrImportPolicy(input.policy);
+  if (policy === "all") return { imported: true, reason: "policy_all" };
+  if (policy === "mine" && input.category === "viewer_authored") return { imported: true, reason: "policy_mine" };
+  return { imported: false };
 }
 
 export function factoryPullRequestHasLinkedThread(
@@ -470,27 +470,113 @@ export function factoryPullRequestHasLinkedThread(
   return Boolean(pr.localState?.threads.length || pr.localState?.managedReview);
 }
 
+/** An open PR GitHub reported that is not a Factory item. Never persisted. */
+export interface FactoryRemotePullRequest {
+  number: number;
+  title: string;
+  url: string;
+  author?: string;
+  isBot?: boolean;
+  draft: boolean;
+  category: Exclude<FactoryPrScopeCategory, "linked_thread">;
+  headRefName?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export const FACTORY_REMOTE_PR_SEARCH_LIMIT = 30;
+
+export type FactoryRemotePrAuthorFilter = "mine" | "others" | "bots" | "any";
+
+export interface FactoryRemotePrSearchRequest {
+  projectKey: string;
+  /** Explicit GitHub repository name of the registered project’s origin. */
+  repository: string;
+  /** `#123`, `123`, a pull request URL in this repository, or free text. */
+  query?: string;
+  author?: FactoryRemotePrAuthorFilter;
+}
+
+/** A lookup row. `importReason` is present when the PR is already a Factory item. */
+export interface FactoryRemotePrSearchRow extends Omit<FactoryRemotePullRequest, "category"> {
+  category: FactoryPrScopeCategory;
+  importReason?: FactoryPrImportReason;
+}
+
+export interface FactoryRemotePrSearchResult {
+  projectKey: string;
+  repository: { id: string; owner: string; name: string; repositoryKey: string };
+  viewerLogin?: string;
+  pullRequests: FactoryRemotePrSearchRow[];
+  /** True when GitHub reported more matches than were returned. */
+  truncated: boolean;
+  /** Set when the lookup named a PR that is not open (merged, closed, or missing). */
+  notice?: string;
+}
+
+export type FactoryRemotePrQuery =
+  | { kind: "all" }
+  | { kind: "number"; number: number }
+  | { kind: "text"; text: string }
+  | { kind: "invalid"; reason: string };
+
+/**
+ * Parses what an operator typed into the remote PR lookup. A pull request URL
+ * must name this repository; free text is reduced to search words so it can
+ * never smuggle GitHub search qualifiers (`repo:`, `author:`, `is:`) past the
+ * fixed `repo:<owner>/<name> is:pr is:open` scope.
+ */
+export function parseFactoryRemotePrQuery(
+  raw: string | undefined,
+  repository: { owner: string; name: string },
+): FactoryRemotePrQuery {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return { kind: "all" };
+  const numberMatch = /^#?(\d{1,9})$/.exec(trimmed);
+  if (numberMatch) {
+    const number = Number(numberMatch[1]);
+    return number > 0 ? { kind: "number", number } : { kind: "invalid", reason: "Pull request numbers start at 1." };
+  }
+  const url = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d{1,9})(?:[/?#].*)?$/i.exec(trimmed);
+  if (url) {
+    if (url[1]!.toLowerCase() !== repository.owner.toLowerCase() || url[2]!.toLowerCase() !== repository.name.toLowerCase()) {
+      return { kind: "invalid", reason: `That pull request is not in ${repository.owner}/${repository.name}.` };
+    }
+    const number = Number(url[3]);
+    return number > 0 ? { kind: "number", number } : { kind: "invalid", reason: "Pull request numbers start at 1." };
+  }
+  // Strip quotes and backslashes first: `"repo:x` must not slip past the
+  // qualifier check and then become `repo:x` once its quote is removed.
+  const words = trimmed
+    .split(/\s+/)
+    .map((word) => word.replace(/["\\]/g, ""))
+    .filter((word) => word.length > 0 && !/^-?[a-z][a-z-]*:/i.test(word))
+    .slice(0, 8);
+  const text = words.join(" ").slice(0, 120);
+  return text ? { kind: "text", text } : { kind: "invalid", reason: "Search by number, URL, or words from the title." };
+}
+
+/** The fixed GitHub search string for a remote PR lookup. Qualifiers come only from here. */
+export function factoryRemotePrSearchString(
+  repository: { owner: string; name: string },
+  query: Extract<FactoryRemotePrQuery, { kind: "all" | "text" }>,
+  author: FactoryRemotePrAuthorFilter = "any",
+): string {
+  const parts = [`repo:${repository.owner}/${repository.name}`, "is:pr", "is:open"];
+  if (author === "mine") parts.push("author:@me");
+  else if (author === "others") parts.push("-author:@me");
+  // GitHub search cannot select "any bot"; the owner filters `bots` by author type.
+  if (query.kind === "text") parts.push(`${query.text} in:title,body`);
+  parts.push("sort:updated-desc");
+  return parts.join(" ");
+}
+
 /** One inventory projection feeds both the local board and unattended owner polls. */
 export function factoryInventorySyncInputs(
   pullRequests: readonly FactoryProjectPullRequest[],
-  options?: { viewerLogin?: string },
 ): FactoryAutopilotSyncPrInput[] {
   return pullRequests
-    .filter((pr) => {
-      if (!pr.firstParty) return false;
-      const hasLinkedThread = factoryPullRequestHasLinkedThread(pr);
-      const category = classifyFactoryPrScope({
-        author: pr.activity?.author,
-        isBot: pr.activity?.isBot,
-        viewerLogin: options?.viewerLogin,
-        hasLinkedThread,
-      });
-      // Passive inventory sync NEVER materializes runs for bots or unowned other-developer PRs.
-      // When viewerLogin is absent (e.g. an installation token that omits viewer), still reject
-      // bots while avoiding dropping the operator's own unattributed human PRs.
-      const allowUnattributed = options?.viewerLogin === undefined;
-      return isFactoryPrInScope(category, undefined, { allowUnattributed });
-    })
+    .filter((pr) => pr.firstParty)
     .map((pr) => {
       const hasLinkedThread = factoryPullRequestHasLinkedThread(pr);
       const isBot = isFactoryBotAuthor(pr.activity?.author, pr.activity?.isBot);
@@ -583,8 +669,13 @@ export interface FactoryProjectProjection {
   /** Bounded newest-open-PR snapshot. One row never triggers another read. */
   inventory: "observed" | "unobserved";
   pullRequests: FactoryProjectPullRequest[];
-  /** Counts and numbers of open PRs hidden by default Factory scope (bots, other developers). */
-  excludedPullRequests?: FactoryExcludedPullRequestsSummary;
+  /** The project's PR import policy the projection was filtered with. */
+  prImport?: FactoryPrImportPolicy;
+  /**
+   * Open PRs GitHub reported that are not Factory items (bounded, newest first).
+   * They are browsed and imported explicitly; nothing persists them.
+   */
+  remotePullRequests?: FactoryRemotePullRequest[];
   /** Confirmed terminal PRs are omitted from the open page, even when it is truncated. */
   terminalPullRequestNumbers?: number[];
   truncated: boolean;

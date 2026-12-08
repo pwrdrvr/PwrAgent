@@ -4,16 +4,17 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createManualPrRun } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import {
-  factoryInventorySyncInputs,
-  type FactoryProjectPullRequest,
-} from "@pwragent/shared/factory-projection";
+import type { FactoryPrImportPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { factoryInventorySyncInputs } from "@pwragent/shared/factory-projection";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
 import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
-import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
+import {
+  collectFactoryProject,
+  FactoryForgeCache,
+  searchFactoryRemotePullRequests,
+} from "../factory/factory-evidence-collector";
 import { StateDb } from "../state/state-db";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
 
@@ -46,119 +47,244 @@ function makeManualRun(overrides: Partial<FactoryRun> & { id: string; projectKey
   return { ...base, ...overrides };
 }
 
-describe("Factory collector, cache, Autopilot, and ThreadTodo scope enforcement", () => {
-  it("filters bots and unowned teammate PRs using viewer login, preserves federated-thread PRs, serves opt-in toggles from warm cache, and safely prunes stale runs and notices", async () => {
-    const projectKey = "directory:/synthetic/pwragnt";
-    const remote = { host: "github.com" as const, owner: "pwrdrvr", repo: "PwrAgnt" };
-    const headOid = "a".repeat(40);
-    const baseOid = "b".repeat(40);
-    const prNode = (number: number, author: { login: string; __typename: string }, title: string) => ({
-      number,
-      title,
-      url: `https://github.com/pwrdrvr/PwrAgnt/pull/${number}`,
-      state: "OPEN",
-      isDraft: false,
-      baseRefName: "main",
-      headRefName: `branch-${number}`,
-      headRefOid: headOid,
-      baseRefOid: baseOid,
-      baseRef: { target: { oid: baseOid } },
-      headRepository: { id: "R_repo" },
-      author,
-      mergeable: "MERGEABLE",
-      mergeStateStatus: "CLEAN",
-      updatedAt: "2026-12-08T12:00:00Z",
-      additions: 10,
-      deletions: 2,
-      changedFiles: 1,
-      reviewDecision: null,
-      commits: { nodes: [{ commit: { oid: headOid, statusCheckRollup: { state: "SUCCESS" } } }] },
-      files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "src/app.ts", additions: 10, deletions: 2 }] },
-    });
+const projectKey = "directory:/synthetic/pwragnt";
+const remote = { host: "github.com" as const, owner: "pwrdrvr", repo: "PwrAgnt" };
+const headOid = "a".repeat(40);
+const baseOid = "b".repeat(40);
 
-    const fixture = {
-      data: {
-        viewer: { login: "huntharo" },
-        repository: {
-          id: "R_repo",
-          nameWithOwner: "pwrdrvr/PwrAgnt",
-          pullRequests: {
-            pageInfo: { hasNextPage: false },
-            nodes: [
-              prNode(101, { login: "huntharo", __typename: "User" }, "feat: operator PR"),
-              prNode(102, { login: "dependabot[bot]", __typename: "Bot" }, "chore(deps): bump vitest"),
-              prNode(103, { login: "teammate", __typename: "User" }, "feat: teammate unowned PR"),
-              prNode(104, { login: "teammate", __typename: "User" }, "feat: teammate PR with federated thread"),
-            ],
-          },
+function prNode(number: number, author: { login: string; __typename: string }, title: string, state = "OPEN") {
+  return {
+    number,
+    title,
+    url: `https://github.com/pwrdrvr/PwrAgnt/pull/${number}`,
+    state,
+    isDraft: false,
+    createdAt: "2026-12-01T12:00:00Z",
+    baseRefName: "main",
+    headRefName: `branch-${number}`,
+    headRefOid: headOid,
+    baseRefOid: baseOid,
+    baseRef: { target: { oid: baseOid } },
+    headRepository: { id: "R_repo" },
+    author,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    updatedAt: "2026-12-08T12:00:00Z",
+    additions: 10,
+    deletions: 2,
+    changedFiles: 1,
+    reviewDecision: null,
+    commits: { nodes: [{ commit: { oid: headOid, statusCheckRollup: { state: "SUCCESS" } } }] },
+    files: { pageInfo: { hasNextPage: false }, nodes: [{ path: "src/app.ts", additions: 10, deletions: 2 }] },
+  };
+}
+
+const viewer = { login: "huntharo", __typename: "User" };
+const teammate = { login: "teammate", __typename: "User" };
+const dependabot = { login: "dependabot", __typename: "Bot" };
+
+function fixture(extra: Record<string, unknown> = {}, viewerNodes: unknown[] = []) {
+  return {
+    data: {
+      viewer: { login: "huntharo" },
+      viewerPullRequests: { nodes: viewerNodes },
+      repository: {
+        id: "R_repo",
+        nameWithOwner: "pwrdrvr/PwrAgnt",
+        ...extra,
+        pullRequests: {
+          pageInfo: { hasNextPage: false },
+          nodes: [
+            prNode(101, viewer, "feat: operator PR without a thread"),
+            prNode(102, dependabot, "chore(deps): bump vitest"),
+            prNode(103, teammate, "feat: teammate PR"),
+            prNode(104, teammate, "feat: teammate PR with federated thread"),
+          ],
         },
       },
-    };
+    },
+  };
+}
 
-    const github = vi.fn(async () => fixture);
-    const ports = {
+function federatedThreadState() {
+  return new Map([
+    [104, {
+      threads: [{
+        threadRef: "pwragent://thread/peer-thread-104?backend=codex&instanceId=peer-mac",
+        running: false,
+        snoozed: false,
+        settled: false,
+        instanceId: "peer-mac",
+        instanceLabel: "Mac Studio",
+        peerStatus: "connected" as const,
+      }],
+      agentRunning: false,
+      snoozed: false,
+      settled: false,
+    }],
+  ]);
+}
+
+function makePorts(options: {
+  response?: unknown;
+  prImport?: FactoryPrImportPolicy;
+  imported?: number[];
+  linked?: number[];
+} = {}) {
+  const state = { prImport: options.prImport, imported: options.imported ?? [], linked: options.linked ?? [] };
+  const github = vi.fn(async (..._args: unknown[]) => options.response ?? fixture());
+  return {
+    state,
+    github,
+    ports: {
       forgeCache: new FactoryForgeCache(),
       resolveProject: vi.fn(async () => ({ path: "/synthetic/pwragnt", origin: remote })),
       github,
       cachedStatuses: vi.fn(() => new Map()),
       readReview: vi.fn(() => undefined),
-      readLocalPrStates: vi.fn(async () => new Map([
-        [104, {
-          threads: [{
-            threadRef: "pwragent://thread/peer-thread-104?backend=codex&instanceId=peer-mac",
-            running: false,
-            snoozed: false,
-            settled: false,
-            instanceId: "peer-mac",
-            instanceLabel: "Mac Studio",
-            peerStatus: "connected" as const,
-          }],
-          agentRunning: false,
-          snoozed: false,
-          settled: false,
-        }],
-      ])),
+      readLocalPrStates: vi.fn(async () => federatedThreadState()),
+      prImportPolicy: () => state.prImport,
+      importedPullRequestNumbers: () => state.imported,
+      linkedPullRequestNumbers: () => state.linked,
       now: () => 500_000,
+    },
+  };
+}
+
+const numbers = (prs: readonly { number: number }[] | undefined) => (prs ?? []).map((pr) => pr.number);
+
+describe("Factory PR import policy: projection", () => {
+  it("imports only thread-linked PRs by default and lists the rest as remote PRs", async () => {
+    const { ports, github } = makePorts();
+    const projection = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(github).toHaveBeenCalledTimes(1);
+    expect(projection.viewerLogin).toBe("huntharo");
+    expect(projection.prImport).toBe("linked");
+    expect(numbers(projection.pullRequests)).toEqual([104]);
+    expect(projection.remotePullRequests?.map((pr) => [pr.number, pr.category])).toEqual([
+      [101, "viewer_authored"],
+      [102, "bot"],
+      [103, "other_author"],
+    ]);
+  });
+
+  it("switches between linked, mine, and all from the warm forge cache with no extra GitHub reads", async () => {
+    const { ports, github, state } = makePorts();
+    await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    state.prImport = "mine";
+    const mine = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(numbers(mine.pullRequests)).toEqual([101, 104]);
+    expect(numbers(mine.remotePullRequests)).toEqual([102, 103]);
+    state.prImport = "all";
+    const all = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(numbers(all.pullRequests)).toEqual([101, 102, 103, 104]);
+    expect(all.remotePullRequests).toBeUndefined();
+    expect(github).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an explicitly imported teammate PR under the default policy", async () => {
+    const { ports } = makePorts({ imported: [103] });
+    const projection = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(numbers(projection.pullRequests)).toEqual([103, 104]);
+    expect(numbers(projection.remotePullRequests)).toEqual([101, 102]);
+  });
+
+  it("finds the operator's own PRs and pinned imports that a busy repository pushed off page one", async () => {
+    const response = fixture(
+      { pinned200: prNode(200, teammate, "feat: imported contributor PR from long ago"), pinned7: null },
+      [prNode(150, viewer, "fix: my older PR"), prNode(101, viewer, "feat: operator PR without a thread")],
+    );
+    const { ports, github } = makePorts({ response, prImport: "mine", imported: [200, 7] });
+    const projection = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(numbers(projection.pullRequests)).toEqual([101, 104, 150, 200]);
+    const request = github.mock.calls[0]![1] as {
+      allowMissingPullRequestAliases?: string[];
+      body: { query: string; variables: Record<string, unknown> };
     };
+    expect(request.body.variables.viewerQuery).toBe("repo:pwrdrvr/PwrAgnt is:pr is:open author:@me sort:created-desc");
+    expect(request.body.query).toContain("pinned200: pullRequest(number: 200)");
+    expect(request.allowMissingPullRequestAliases).toEqual(["pinned200", "pinned7"]);
+  });
 
-    // 1. Default read excludes bot (#102) and unowned teammate (#103), keeps viewer (#101) and federated-thread (#104).
-    const defaultProjection = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
-    expect(github).toHaveBeenCalledTimes(1);
-    expect(defaultProjection.viewerLogin).toBe("huntharo");
-    expect(defaultProjection.pullRequests.map((pr) => pr.number)).toEqual([101, 104]);
-    expect(defaultProjection.excludedPullRequests).toEqual({
-      bots: 1,
-      otherAuthors: 1,
-      prNumbers: [102, 103],
-    });
+  it("drops a pinned PR that has since merged instead of importing it", async () => {
+    const response = fixture({ pinned300: prNode(300, viewer, "feat: merged since", "MERGED") });
+    const { ports } = makePorts({ response, imported: [300] });
+    const projection = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(numbers(projection.pullRequests)).toEqual([104]);
+    expect(projection.terminalPullRequestNumbers).toContain(300);
+  });
+});
 
-    // 2. Opting into bots or team PRs reuses the warm Forge cache with ZERO extra GitHub queries.
-    const withBots = await collectFactoryProject(
-      { projectKey, repository: remote.repo, includeBots: true },
-      ports,
-    );
-    expect(github).toHaveBeenCalledTimes(1);
-    expect(withBots.pullRequests.map((pr) => pr.number)).toEqual([101, 102, 104]);
-    expect(withBots.excludedPullRequests).toEqual({ bots: 0, otherAuthors: 1, prNumbers: [102, 103] });
+describe("Factory PR import policy: remote lookup", () => {
+  const searchPorts = (github: ReturnType<typeof vi.fn>, extra: Partial<{ imported: number[]; linked: number[] }> = {}) => ({
+    resolveProject: vi.fn(async () => ({ path: "/synthetic/pwragnt", origin: remote })),
+    github: github as never,
+    prImportPolicy: () => undefined,
+    importedPullRequestNumbers: () => extra.imported ?? [],
+    linkedPullRequestNumbers: () => extra.linked ?? [],
+  });
 
-    const withTeam = await collectFactoryProject(
-      { projectKey, repository: remote.repo, includeOtherAuthors: true },
-      ports,
-    );
-    expect(github).toHaveBeenCalledTimes(1);
-    expect(withTeam.pullRequests.map((pr) => pr.number)).toEqual([101, 103, 104]);
-    expect(withTeam.excludedPullRequests).toEqual({ bots: 1, otherAuthors: 0, prNumbers: [102, 103] });
+  it("reads a PR by number or URL and says when it is not open", async () => {
+    const github = vi.fn(async () => ({
+      data: {
+        viewer: { login: "huntharo" },
+        repository: { id: "R_repo", nameWithOwner: "pwrdrvr/PwrAgnt", selected: prNode(4000, teammate, "feat: contributor") },
+      },
+    }));
+    const byUrl = await searchFactoryRemotePullRequests({
+      projectKey, repository: remote.repo, query: "https://github.com/pwrdrvr/PwrAgnt/pull/4000",
+    }, searchPorts(github));
+    expect(byUrl.pullRequests.map((pr) => [pr.number, pr.category, pr.importReason])).toEqual([[4000, "other_author", undefined]]);
+    expect((github.mock.calls[0] as unknown[])[1]).toMatchObject({ allowMissingSelectedPullRequest: true, body: { variables: { number: 4000 } } });
 
-    // 3. Even if the operator opted into viewing all PRs, passive inventory sync inputs exclude bots & unowned teammate PRs.
-    const allProjection = await collectFactoryProject(
-      { projectKey, repository: remote.repo, includeBots: true, includeOtherAuthors: true },
-      ports,
-    );
-    expect(allProjection.pullRequests.map((pr: FactoryProjectPullRequest) => pr.number)).toEqual([101, 102, 103, 104]);
-    const syncInputs = factoryInventorySyncInputs(allProjection.pullRequests, { viewerLogin: allProjection.viewerLogin });
-    expect(syncInputs.map((pr) => pr.prNumber)).toEqual([101, 104]);
+    const merged = vi.fn(async () => ({
+      data: {
+        viewer: { login: "huntharo" },
+        repository: { id: "R_repo", nameWithOwner: "pwrdrvr/PwrAgnt", selected: prNode(12, viewer, "old", "MERGED") },
+      },
+    }));
+    const result = await searchFactoryRemotePullRequests({ projectKey, repository: remote.repo, query: "#12" }, searchPorts(merged));
+    expect(result.pullRequests).toEqual([]);
+    expect(result.notice).toBe("#12 is merged. Factory imports open pull requests.");
+  });
 
-    // 4. Autopilot runtime + SQLite store + ThreadTodoService cleanup regression.
+  it("refuses a URL from another repository without calling GitHub", async () => {
+    const github = vi.fn();
+    await expect(searchFactoryRemotePullRequests({
+      projectKey, repository: remote.repo, query: "https://github.com/evil/repo/pull/1",
+    }, searchPorts(github))).rejects.toThrow("not in pwrdrvr/PwrAgnt");
+    expect(github).not.toHaveBeenCalled();
+  });
+
+  it("pins free-text search to this repository's open PRs and marks rows already in Factory", async () => {
+    const github = vi.fn(async () => ({
+      data: {
+        viewer: { login: "huntharo" },
+        repository: { id: "R_repo", nameWithOwner: "pwrdrvr/PwrAgnt" },
+        search: { issueCount: 3, nodes: [prNode(101, viewer, "a"), prNode(103, teammate, "b"), prNode(104, teammate, "c")] },
+      },
+    }));
+    const result = await searchFactoryRemotePullRequests({
+      projectKey, repository: remote.repo, query: "flaky repo:evil/other author:someone",
+    }, searchPorts(github, { imported: [103], linked: [104] }));
+    const search = ((github.mock.calls[0] as unknown[])[1] as { body: { variables: { search: string } } }).body.variables.search;
+    expect(search).toBe("repo:pwrdrvr/PwrAgnt is:pr is:open flaky in:title,body sort:updated-desc");
+    expect(result.pullRequests.map((pr) => [pr.number, pr.importReason])).toEqual([
+      [101, undefined],
+      [103, "imported"],
+      [104, "linked_thread"],
+    ]);
+  });
+});
+
+describe("Factory PR import policy: Autopilot runs and notices", () => {
+  it("creates runs only for imported PRs, keeps explicit imports, and prunes stale passive runs and notices", async () => {
+    const { ports } = makePorts();
+    const projection = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    const syncInputs = factoryInventorySyncInputs(projection.pullRequests);
+    expect(syncInputs.map((pr) => pr.prNumber)).toEqual([104]);
+    const outOfScopePrNumbers = numbers(projection.remotePullRequests);
+
     const dir = await mkdtemp(path.join(tmpdir(), "pwragent-scope-cleanup-"));
     const db = StateDb.open(path.join(dir, "state.db"));
     cleanups.push(async () => {
@@ -168,135 +294,109 @@ describe("Factory collector, cache, Autopilot, and ThreadTodo scope enforcement"
     const autopilotStore = new SqliteFactoryAutopilotStore(db);
     const todoService = new ThreadTodoService({ store: new ThreadTodoStore(db), now: () => 500_000 });
 
-    // Pre-seed stale over-broad runs (#102 bot, #103 teammate) + protected runs (#104 linked, #105 paused/spend>0).
+    // Stale over-broad runs (#101 viewer draft-era, #102 bot, #103 teammate) + protected runs.
+    const viewerRun = makeManualRun({ id: "run-viewer-101", projectKey, prNumber: 101 });
     const botRun = makeManualRun({ id: "run-bot-102", projectKey, prNumber: 102 });
     const teamRun = makeManualRun({ id: "run-team-103", projectKey, prNumber: 103 });
-    const linkedRun = makeManualRun({
-      id: "run-linked-104",
-      projectKey,
-      prNumber: 104,
-      linkedThread: {
-        threadId: "peer-thread-104",
-        backend: "codex",
-        threadRef: "pwragent://thread/peer-thread-104?backend=codex&instanceId=peer-mac",
-        running: false,
-        openPrCount: 1,
-        canCloseAndSettle: true,
-      },
-    });
-    const pausedRun = makeManualRun({
-      id: "run-paused-105",
-      projectKey,
-      prNumber: 105,
-      status: "paused",
-      spendUsd: 0.25,
-    });
-    for (const run of [botRun, teamRun, linkedRun, pausedRun]) {
+    const pausedRun = makeManualRun({ id: "run-paused-105", projectKey, prNumber: 105, status: "paused", spendUsd: 0.25 });
+    for (const run of [viewerRun, botRun, teamRun, pausedRun]) {
       autopilotStore.saveRunAndObserveEntries(undefined, run, []);
     }
 
-    // Pre-seed factory-notice cards for each run + one user-authored To-do card.
     const sourceProject = { key: projectKey, label: "PwrAgnt", path: "/synthetic/pwragnt" };
-    todoService.raiseFactoryNotice({
-      sourceProject,
-      key: "factory-merged-run-bot-102",
-      title: "Dependabot PR notice",
-      detail: "Stale bot notice",
-    });
-    todoService.raiseFactoryNotice({
-      sourceProject,
-      key: "factory-revert-run-team-103-abc1234",
-      title: "Teammate PR notice",
-      detail: "Stale teammate notice",
-    });
-    todoService.raiseFactoryNotice({
-      sourceProject,
-      key: "factory-merged-run-linked-104",
-      title: "Linked PR notice",
-      detail: "Should stay open while tracked",
-    });
+    todoService.raiseFactoryNotice({ sourceProject, key: "factory-merged-run-bot-102", title: "Dependabot PR notice", detail: "Stale" });
+    todoService.raiseFactoryNotice({ sourceProject, key: "factory-revert-run-team-103-abc1234", title: "Teammate PR notice", detail: "Stale" });
     const { todo: userTodo } = todoService.add({
       threadId: "thread-user-1",
       backend: "codex",
       sourceProject,
-      input: {
-        title: "Operator follow-up",
-        detail: "Never withdraw operator cards",
-      },
+      input: { title: "Operator follow-up", detail: "Never withdraw operator cards" },
     });
 
     const trackingState = new Map<string, boolean>([[projectKey, true]]);
+    const localPolicy: { prImport?: FactoryPrImportPolicy } = {};
     const runtime = createOwnerFactoryAutopilot({
       store: autopilotStore,
       leaseHeld: () => true,
       resolveProjectDir: async () => "/synthetic/pwragnt",
-      policyReader: {
-        readDefaultBranchPolicy: async () => ({
-          policy: defaultPolicy(),
-          warnings: [],
-        }),
-      },
+      readLocalPolicy: () => localPolicy,
+      policyReader: { readDefaultBranchPolicy: async () => ({ policy: defaultPolicy(), warnings: [] }) },
       setProjectTracking: async (key, tracked) => {
         trackingState.set(key, tracked);
       },
       onRunsPruned: (_key, prunedRuns) => {
-        todoService.withdrawFactoryNotices({
-          runIds: prunedRuns.map((run) => run.id),
-          result: "Withdrawn: PR is outside default Factory scope.",
-        });
+        todoService.withdrawFactoryNotices({ runIds: prunedRuns.map((run) => run.id), result: "Withdrawn: outside Factory scope" });
       },
       onProjectUntracked: (key, prunedRuns) => {
         todoService.withdrawFactoryNotices({
           projectKey: key,
           runIds: prunedRuns.map((run) => run.id),
-          result: "Withdrawn: project is no longer tracked by Factory.",
+          result: "Withdrawn: project untracked from Factory",
         });
       },
     });
 
-    // Sync inventory prunes stale bot/teammate runs & notices while creating #101 and preserving #104/#105/userTodo.
-    const synced = await runtime.command({
+    const sync = (pullRequests = syncInputs) => runtime.command({
       action: "sync_inventory",
       projectKey,
       repository: "pwrdrvr/PwrAgnt",
       repositoryId: "R_repo",
       viewerLogin: "huntharo",
-      outOfScopePrNumbers: defaultProjection.excludedPullRequests?.prNumbers,
-      pullRequests: syncInputs,
-    }) as { runs: FactoryRun[] };
-    expect(synced.runs.map((r) => r.prNumber).sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([101, 104, 105]);
+      outOfScopePrNumbers,
+      pullRequests,
+    }) as Promise<{ runs: FactoryRun[]; prImport?: FactoryPrImportPolicy }>;
 
-    const afterSyncTodos = todoService.list({ status: "open" });
-    expect(afterSyncTodos.map((t) => t.title)).not.toContain("Dependabot PR notice");
-    expect(afterSyncTodos.map((t) => t.title)).not.toContain("Teammate PR notice");
-    expect(afterSyncTodos.map((t) => t.title)).toContain("Linked PR notice");
-    expect(afterSyncTodos.map((t) => t.id)).toContain(userTodo.id);
+    // A stale, overbroad inventory (read under `all`) creates nothing for remote PRs:
+    // the owner applies the same import rule before it writes.
+    const everything = await collectFactoryProject(
+      { projectKey, repository: remote.repo },
+      { ...ports, prImportPolicy: () => "all" as const },
+    );
+    const synced = await sync(factoryInventorySyncInputs(everything.pullRequests));
+    expect(synced.prImport).toBe("linked");
+    const runNumbers = (runs: readonly FactoryRun[]) => runs.map((run) => run.prNumber ?? 0).sort((a, b) => a - b);
+    expect(runNumbers(synced.runs)).toEqual([104, 105]);
+    const openTitles = todoService.list({ status: "open" }).map((t) => t.title);
+    expect(openTitles).not.toContain("Dependabot PR notice");
+    expect(openTitles).not.toContain("Teammate PR notice");
+    expect(todoService.list({ status: "open" }).map((t) => t.id)).toContain(userTodo.id);
 
-    // Steady-state re-sync performs ZERO SQLite writes once stale runs are cleaned.
+    // An explicit import must name this repository's PR.
+    await expect(runtime.command({
+      action: "attach_pr", projectKey, repository: "pwrdrvr/PwrAgnt", repositoryId: "R_repo",
+      prNumber: 103, title: "feat: teammate PR", url: "https://github.com/evil/repo/pull/103", imported: true,
+    })).rejects.toThrow("not in this project's repository");
+    const imported = await runtime.command({
+      action: "attach_pr", projectKey, repository: "pwrdrvr/PwrAgnt", repositoryId: "R_repo",
+      prNumber: 103, title: "feat: teammate PR", url: "https://github.com/pwrdrvr/PwrAgnt/pull/103",
+      lifecycle: "open", imported: true,
+    }) as FactoryRun;
+    expect(imported.source).toMatchObject({ kind: "manual_pr", prNumber: 103, importedAt: expect.any(Number) });
+
+    // A sync that still lists #103 as remote (an inventory read before the import) keeps it.
+    const afterImport = await sync(factoryInventorySyncInputs(everything.pullRequests));
+    expect(runNumbers(afterImport.runs)).toEqual([103, 104, 105]);
+
+    // Steady state: a repeat sync writes nothing.
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
-    const { writes: steadyWrites } = await measureSqliteWrites(async () => {
+    const { writes } = await measureSqliteWrites(async () => {
       await runtime.syncInventory({
         action: "sync_inventory",
         projectKey,
         repository: "pwrdrvr/PwrAgnt",
         repositoryId: "R_repo",
         viewerLogin: "huntharo",
-        outOfScopePrNumbers: defaultProjection.excludedPullRequests?.prNumbers,
+        outOfScopePrNumbers,
         pullRequests: syncInputs,
       });
     });
-    expect(steadyWrites.commits).toBe(0);
+    expect(writes.commits).toBe(0);
 
-    // Untracking the project prunes remaining unowned zero-spend manual_pr runs (#101)
-    // and withdraws project-level factory notices while preserving linked (#104), paused (#105), and userTodo.
-    await runtime.command({
-      action: "set_project_tracking",
-      projectKey,
-      tracked: false,
-    });
+    // Untracking keeps explicit imports, paused runs with spend, and the operator's own card.
+    // The passive run for the thread-linked PR goes too; the thread re-imports it on re-track.
+    await runtime.command({ action: "set_project_tracking", projectKey, tracked: false });
     expect(trackingState.get(projectKey)).toBe(false);
-    expect(autopilotStore.listRuns(projectKey, 50).map((r) => r.prNumber).sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([104, 105]);
-    const afterUntrackTodos = todoService.list({ status: "open" });
-    expect(afterUntrackTodos.map((t) => t.id)).toEqual([userTodo.id]);
+    expect(runNumbers(autopilotStore.listRuns(projectKey, 50))).toEqual([103, 105]);
+    expect(todoService.list({ status: "open" }).map((t) => t.id)).toEqual([userTodo.id]);
   });
 });

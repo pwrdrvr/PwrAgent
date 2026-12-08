@@ -35,7 +35,8 @@ import type {
 } from "@pwragent/shared/factory-autopilot";
 import {
   classifyFactoryPrScope,
-  isFactoryPrInScope,
+  factoryPrImportDecision,
+  normalizeFactoryPrImportPolicy,
 } from "@pwragent/shared/factory-projection";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import {
@@ -582,7 +583,16 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
       const repository = requireText(input.repository, "repository", 256);
       const repositoryId = requireText(input.repositoryId, "repositoryId", 256);
       const pr = parseSyncPrInput(input);
-      return { action: "attach_pr", projectKey, repository, repositoryId, ...pr };
+      if (input.imported !== undefined && typeof input.imported !== "boolean") throw new Error("Invalid import flag.");
+      // An explicit import names a PR in this repository; the URL is never trusted on its own.
+      if (input.imported === true
+        && pr.url.toLowerCase() !== `https://github.com/${repository}/pull/${pr.prNumber}`.toLowerCase()) {
+        throw new Error("That pull request is not in this project's repository.");
+      }
+      return {
+        action: "attach_pr", projectKey, repository, repositoryId, ...pr,
+        ...(input.imported === true ? { imported: true } : {}),
+      };
     }
     case "pause":
       return {
@@ -1319,6 +1329,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         }).todaySpendUsd;
       }
     }
+    snapshot.prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(projectKey)?.prImport);
     return snapshot;
   }
 
@@ -1364,6 +1375,14 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     requireLease();
     rememberProject(parsed.projectKey, parsed.repository, parsed.repository);
     const prunePrNumbers = new Set<number>(parsed.outOfScopePrNumbers ?? []);
+    const prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(parsed.projectKey)?.prImport);
+    const importedPrNumbers = new Set<number>();
+    for (const run of engine.listRuns(parsed.projectKey, 200)) {
+      if (run.source.kind === "manual_pr" && run.source.importedAt !== undefined
+        && factoryRunMatchesRepository(run, parsed.repository, parsed.repositoryId)) {
+        importedPrNumbers.add(run.source.prNumber);
+      }
+    }
     const eligiblePrs: FactoryAutopilotSyncPrInput[] = [];
     for (const pr of parsed.pullRequests) {
       if (pr.firstParty === false) continue;
@@ -1371,14 +1390,20 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       // so headless outcome sync can close them cleanly.
       const isTerminal = pr.lifecycle === "merged" || pr.lifecycle === "closed";
       if (!isTerminal) {
+        // Defense in depth: the same import rule as the projection, so a stale
+        // or overbroad inventory never materializes runs for remote PRs.
         const category = classifyFactoryPrScope({
           author: pr.author,
           isBot: pr.isBot,
           viewerLogin: parsed.viewerLogin,
           hasLinkedThread: pr.hasLinkedThread,
         });
-        const allowUnattributed = parsed.viewerLogin === undefined;
-        if (!isFactoryPrInScope(category, undefined, { allowUnattributed })) {
+        const decision = factoryPrImportDecision({
+          category,
+          policy: prImport,
+          explicitlyImported: importedPrNumbers.has(pr.prNumber),
+        });
+        if (!decision.imported) {
           prunePrNumbers.add(pr.prNumber);
           continue;
         }
@@ -1507,6 +1532,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           changedFiles: parsed.changedFiles,
           checksState: parsed.checksState,
           reviewDecision: parsed.reviewDecision,
+          ...(parsed.imported ? { imported: true } : {}),
           guards,
         });
         if (transition.changed) await options.onTransition?.(transition);

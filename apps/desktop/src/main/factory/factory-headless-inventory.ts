@@ -100,11 +100,11 @@ export async function syncFactoryHeadlessInventory(
   if (!active() || !inventory?.repository.id || inventory.inventory !== "observed") return;
   const repository = `${inventory.repository.owner}/${inventory.repository.name}`;
   const repositoryId = inventory.repository.id;
-  const outOfScopePrNumbers = inventory.excludedPullRequests?.prNumbers;
+  const outOfScopePrNumbers = inventory.remotePullRequests?.map((pr) => pr.number);
   await runtime.syncInventory({
     action: "sync_inventory", projectKey,
     repository, repositoryId,
-    pullRequests: factoryInventorySyncInputs(inventory.pullRequests, { viewerLogin: inventory.viewerLogin }),
+    pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
     ...(inventory.viewerLogin ? { viewerLogin: inventory.viewerLogin } : {}),
     ...(outOfScopePrNumbers && outOfScopePrNumbers.length > 0 ? { outOfScopePrNumbers } : {}),
   }, active);

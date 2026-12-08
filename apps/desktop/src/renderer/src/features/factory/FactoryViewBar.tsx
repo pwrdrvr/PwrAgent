@@ -5,6 +5,7 @@ import {
 } from "@pwragent/shared/factory-projection";
 import {
   CheckIcon,
+  CloseIcon,
   ChevronDownIcon,
   HelpCircleIcon,
   PackageIcon,
@@ -501,13 +502,14 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         className="factory-scope-row__untrack tooltip-target"
                         data-testid="factory-scope-untrack"
                         data-tooltip={`Stop tracking ${project.label} in Factory`}
-                        aria-label={`Untrack ${project.label}`}
-                        aria-disabled={isUntracking ? "true" : undefined}
+                        aria-label={`Stop tracking ${project.label}`}
+                        aria-disabled={trackingProjectKey !== undefined ? "true" : undefined}
+                        data-busy={isUntracking ? "true" : undefined}
                         onClick={() => {
-                          if (!isUntracking) onUntrackProject(project);
+                          if (trackingProjectKey === undefined) onUntrackProject(project);
                         }}
                       >
-                        ×
+                        <CloseIcon size={12} />
                       </button>
                     </div>
                   );

@@ -145,8 +145,6 @@ export interface FactoryProjectsBatchRequest {
   projects: Array<{ projectKey: string; repository?: string }>;
   refresh?: boolean;
   waitForReviewCoverage?: boolean;
-  includeBots?: boolean;
-  includeOtherAuthors?: boolean;
 }
 
 export type FactoryProjectsBatchResult = Array<
