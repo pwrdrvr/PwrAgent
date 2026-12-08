@@ -804,6 +804,8 @@ export class ClaudeBackend {
   private readonly subAgentTranscriptSources = new Map<string, { sessionId: string; dir?: string }>();
   /** Threads whose first turn is reading its session, before a query exists. */
   private readonly starting = new Map<string, AbortController>();
+  /** Threads currently admitting/continuing or relaunching a turn before `live.turn` is set. */
+  private readonly continuing = new Set<string>();
   /** Turn starts can still read the store before they enter sessions. */
   private readonly turnStarts = new Set<Promise<ClaudeTurnStart>>();
   /**
@@ -820,11 +822,6 @@ export class ClaudeBackend {
    * for them to close, so two CLI processes never resume one session.
    */
   private readonly rewindQueries = new Map<string, Promise<void>>();
-  /**
-   * Releases a relaunched session hands to its successor: the turn that
-   * relaunched it registered the thread's MCP grants again, sharing them.
-   */
-  private readonly carriedReleases = new Map<string, (() => void)[]>();
   private installation: ClaudeInstallation = { authStatus: "unknown" };
   private installationCheckFinished = false;
   private authSequence = 0;
@@ -1429,7 +1426,7 @@ export class ClaudeBackend {
   }
 
   private threadDeletionBusy(threadId: string): boolean {
-    return this.sessions.has(threadId) || this.starting.has(threadId)
+    return this.sessions.has(threadId) || this.starting.has(threadId) || this.continuing.has(threadId)
       || this.rewinding.has(threadId) || this.rewindQueries.has(threadId);
   }
 
@@ -1685,7 +1682,8 @@ export class ClaudeBackend {
     onSessionClosed?: () => void;
   }): Promise<ClaudeTurnStart> {
     const { onSessionClosed, ...turnParams } = params;
-    const starting = this.startTurnInSession(turnParams);
+    const carriedReleases: (() => void)[] = [];
+    const starting = this.startTurnInSession(turnParams, carriedReleases);
     this.turnStarts.add(starting);
     try {
       return await starting;
@@ -1693,9 +1691,7 @@ export class ClaudeBackend {
       this.turnStarts.delete(starting);
       // A live session uses the thread's MCP grants, so it keeps them too.
       if (onSessionClosed) this.releaseWithSession(params.threadId, onSessionClosed);
-      const carried = this.carriedReleases.get(params.threadId);
-      this.carriedReleases.delete(params.threadId);
-      for (const release of carried ?? []) this.releaseWithSession(params.threadId, release);
+      for (const release of carriedReleases) this.releaseWithSession(params.threadId, release);
     }
   }
 
@@ -1705,28 +1701,43 @@ export class ClaudeBackend {
     else release();
   }
 
-  private async startTurnInSession(params: ClaudeTurnParams): Promise<ClaudeTurnStart> {
-    for (;;) {
-      if (this.closing) throw new Error("Claude backend is closing.");
-      if (this.rewinding.has(params.threadId)) {
-        throw new ClaudeTurnActiveError("Claude is rewinding this thread.");
+  private async startTurnInSession(
+    params: ClaudeTurnParams,
+    carriedReleases: (() => void)[],
+  ): Promise<ClaudeTurnStart> {
+    if (this.closing) throw new Error("Claude backend is closing.");
+    if (this.rewinding.has(params.threadId)) {
+      throw new ClaudeTurnActiveError("Claude is rewinding this thread.");
+    }
+    if (this.continuing.has(params.threadId)) {
+      throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
+    }
+    this.continuing.add(params.threadId);
+    try {
+      for (;;) {
+        if (this.closing) throw new Error("Claude backend is closing.");
+        if (this.rewinding.has(params.threadId)) {
+          throw new ClaudeTurnActiveError("Claude is rewinding this thread.");
+        }
+        const control = this.rewindQueries.get(params.threadId);
+        if (control) {
+          await control;
+          continue;
+        }
+        const live = this.sessions.get(params.threadId);
+        if (live?.turn || (!live && this.starting.has(params.threadId))) {
+          throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
+        }
+        if (!live) return await this.startSession(params);
+        if (live.closing) {
+          await live.done;
+          continue;
+        }
+        const started = await this.continueSession(live, params, carriedReleases);
+        if (started) return started;
       }
-      const control = this.rewindQueries.get(params.threadId);
-      if (control) {
-        await control;
-        continue;
-      }
-      const live = this.sessions.get(params.threadId);
-      if (live?.turn || (!live && this.starting.has(params.threadId))) {
-        throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
-      }
-      if (!live) return await this.startSession(params);
-      if (live.closing) {
-        await live.done;
-        continue;
-      }
-      const started = await this.continueSession(live, params);
-      if (started) return started;
+    } finally {
+      this.continuing.delete(params.threadId);
     }
   }
 
@@ -1993,7 +2004,11 @@ export class ClaudeBackend {
    * Send the turn's message into the thread's live session, so its tasks keep
    * running. Returns undefined when the session must be relaunched first.
    */
-  private async continueSession(live: LiveSession, params: ClaudeTurnParams): Promise<ClaudeTurnStart | undefined> {
+  private async continueSession(
+    live: LiveSession,
+    params: ClaudeTurnParams,
+    carriedReleases: (() => void)[],
+  ): Promise<ClaudeTurnStart | undefined> {
     const { threadId } = params;
     const session = await this.store.read(threadId);
     if (session.thread.archivedAt) throw new Error("Restore this Claude thread before sending a message.");
@@ -2001,10 +2016,14 @@ export class ClaudeBackend {
     // A message that cannot be sent must not change the session's settings.
     if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
     if (!live.closing && !await this.reconfigure(live, this.resolveTurnConfig(params, session))) {
+      // A native follow-up turn may have opened while reconfigure() awaited the CLI.
+      // Never close the session out from under an active turn.
+      if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
+      if (live.closing || this.sessions.get(threadId) !== live) return undefined;
       // Only a new process takes this setting, and this one runs no task.
       claudeBackendLog.info("Relaunching Claude to apply the turn's settings", { threadId });
       // This turn registered the thread's MCP grants again; the new session uses them.
-      this.carriedReleases.set(threadId, [...this.carriedReleases.get(threadId) ?? [], ...live.onClosed.splice(0)]);
+      carriedReleases.push(...live.onClosed.splice(0));
       await this.closeSession(live);
       return undefined;
     }
@@ -2824,13 +2843,13 @@ export class ClaudeBackend {
 
   /** End the desktop turn; the session stays open for the tasks it runs. */
   private async endTurn(live: LiveSession, turn: RunningTurn): Promise<void> {
+    turn.ending = true;
     let failure: string | undefined;
     try {
       failure = await this.turnFailure(live, turn);
     } catch (error) {
       failure = claudeExceptionMessage(error, live.stderr);
     }
-    turn.ending = true;
     await this.settleInputWrites(live);
     await live.contextRefresh?.promise;
     await turn.titleUpdate;
@@ -3316,6 +3335,7 @@ export class ClaudeBackend {
     const live = this.sessions.get(threadId);
     return Boolean(
       live?.turn
+      || this.continuing.has(threadId)
       || (!live && this.starting.has(threadId))
       || this.rewinding.has(threadId)
       || this.rewindQueries.has(threadId),
@@ -4746,6 +4766,7 @@ export class ClaudeBackend {
     if (!live || !turn) throw new Error("Claude has no active turn. Queue the message instead.");
     const assertActive = () => {
       if (this.sessions.get(params.threadId) !== live || live.turn !== turn || turn.ending
+        || turn.interrupted || turn.abandoned
         || live.closing || live.controller.signal.aborted) {
         throw new Error("Claude has no active turn. Queue the message instead.");
       }

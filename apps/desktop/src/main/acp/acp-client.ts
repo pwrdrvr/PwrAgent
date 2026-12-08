@@ -487,6 +487,7 @@ type AcpActiveTurn = {
   cancelBeforePrompt?: () => void;
   onTerminalUpdate?: () => void;
   terminalResponseGraceStarted?: boolean;
+  terminalResponseGraceTimer?: ReturnType<typeof setTimeout>;
   turnId: string;
   promptDispatched?: boolean;
   promptGeneration: number;
@@ -1461,6 +1462,9 @@ export class AcpAgentClient {
       this.activeTurns.has(sessionId)
       || this.hasActiveSessionOperations(sessionId)
       || this.hasNativeBackgroundWork(sessionId)
+      || Boolean(this.idleClosedSessions.get(sessionId)?.reopening)
+      || this.sessionLoadsInFlight.has(sessionId)
+      || this.pendingPermissionRequests.has(sessionId)
     );
   }
 
@@ -1504,6 +1508,7 @@ export class AcpAgentClient {
     return await this.withOperation(async () => {
       const idleClosed = this.idleClosedSessions.get(sessionId);
       await idleClosed?.closed;
+      await idleClosed?.reopening?.catch(() => undefined);
       // An idle close already released it, unless a request reloaded it.
       if (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed) {
         await this.options.transport.request("session/close", { sessionId: protocolSessionId }, timeoutMs);
@@ -1640,12 +1645,18 @@ export class AcpAgentClient {
       return false;
     }
     const lastActiveAt = this.sessionLastActivityAt.get(sessionId);
+    const now = this.now();
     if (lastActiveAt === undefined) {
       // Loaded before tracking saw it; start its clock now.
-      this.touchSession(sessionId);
+      this.sessionLastActivityAt.set(sessionId, now);
       return false;
     }
-    return this.now() - lastActiveAt >= idleMs;
+    if (now < lastActiveAt) {
+      // Re-anchor across backward wall-clock jumps so idle reclamation never stalls.
+      this.sessionLastActivityAt.set(sessionId, now);
+      return false;
+    }
+    return now - lastActiveAt >= idleMs;
   }
 
   private async closeIdleSession(sessionId: string): Promise<boolean> {
@@ -1730,6 +1741,7 @@ export class AcpAgentClient {
       const suppressTranscriptReplay = options.suppressTranscriptReplay ?? true;
       const reopening = (async () => {
         await idleClosed.closed;
+        if (this.disposed) return;
         // The close failed, or the session was archived meanwhile.
         if (this.idleClosedSessions.get(sessionId) !== idleClosed) {
           if (options.antigravityModeSelection !== undefined) {
@@ -1752,20 +1764,32 @@ export class AcpAgentClient {
             ? { additionalDirectories: options.additionalDirectories }
             : {}),
         });
+        if (this.disposed) return;
         if (this.idleClosedSessions.get(sessionId) === idleClosed) {
           this.idleClosedSessions.delete(sessionId);
+          this.touchSession(sessionId);
         }
-        this.touchSession(sessionId);
       })();
       idleClosed.reopening = reopening;
       idleClosed.reopeningSuppressed = suppressTranscriptReplay;
-      // A failed load leaves the session unready; the next request retries.
-      reopening.catch(() => {
-        if (idleClosed.reopening === reopening) {
-          idleClosed.reopening = undefined;
-          idleClosed.reopeningSuppressed = undefined;
-        }
-      });
+      // Clear the in-flight marker on completion or failure so retries and
+      // transfer waiters never observe a settled reopen as active work.
+      void reopening.then(
+        () => {
+          if (idleClosed.reopening === reopening) {
+            idleClosed.reopening = undefined;
+            idleClosed.reopeningSuppressed = undefined;
+          }
+          this.resolveReadyTransfers();
+        },
+        () => {
+          if (idleClosed.reopening === reopening) {
+            idleClosed.reopening = undefined;
+            idleClosed.reopeningSuppressed = undefined;
+          }
+          this.resolveReadyTransfers();
+        },
+      );
     }
     await idleClosed.reopening;
   }
@@ -1898,6 +1922,7 @@ export class AcpAgentClient {
     this.appSessionIdsByAgentSessionId.clear();
     this.retainableSessionIds.clear();
     this.loadedSessionCwds.clear();
+    this.loadingSessions.clear();
     this.antigravityPrimaryCwds.clear();
     this.sessionConfigOptions.clear();
     this.sessionModeMenus.clear();
@@ -1917,6 +1942,19 @@ export class AcpAgentClient {
     this.sessionTerminalGrants.clear();
     this.sessionAdditionalDirectories.clear();
     this.openUrlElicitations.clear();
+    for (const activeTurn of this.activeTurns.values()) {
+      if (activeTurn.terminalResponseGraceTimer) {
+        clearTimeout(activeTurn.terminalResponseGraceTimer);
+        activeTurn.terminalResponseGraceTimer = undefined;
+      }
+      if (activeTurn.pendingSteerHandoff) {
+        const handoff = activeTurn.pendingSteerHandoff;
+        activeTurn.pendingSteerHandoff = undefined;
+        handoff.reject(new Error("ACP client disposed before steering was accepted"));
+      }
+      activeTurn.cancelBeforePrompt?.();
+    }
+    this.activeTurns.clear();
     this.rejectPendingV2PromptWaiters(new Error("ACP client disposed before prompt settled"));
     this.embeddedTerminalToolCalls.clear();
     this.embeddedToolCallBindings.clear();
@@ -3174,7 +3212,21 @@ export class AcpAgentClient {
               handoff.accept();
             };
             if (await handoff.replacementReady) {
-              if (activeTurn.pendingSteerHandoff === handoff) handoff.confirm();
+              if (
+                !this.disposed
+                && this.activeTurns.get(sessionId) === activeTurn
+                && activeTurn.promptGeneration === generation
+                && activeTurn.pendingSteerHandoff === handoff
+              ) {
+                handoff.confirm();
+              }
+              return;
+            }
+            if (
+              this.disposed
+              || this.activeTurns.get(sessionId) !== activeTurn
+              || activeTurn.promptGeneration !== generation
+            ) {
               return;
             }
           } else {
@@ -3255,10 +3307,18 @@ export class AcpAgentClient {
       })
       .catch(async (error) => {
         if (params.isDispatched && !params.isDispatched()) {
-          this.activeTurns.delete(sessionId);
-          this.resolveReadyTransfers();
-          this.touchSession(sessionId);
-          this.updateSessionStatus(sessionId, "idle");
+          if (this.activeTurns.get(sessionId) === activeTurn) {
+            if (activeTurn.terminalResponseGraceTimer) {
+              clearTimeout(activeTurn.terminalResponseGraceTimer);
+              activeTurn.terminalResponseGraceTimer = undefined;
+            }
+            this.activeTurns.delete(sessionId);
+            this.resolveReadyTransfers();
+            if (!this.disposed) {
+              this.touchSession(sessionId);
+              this.updateSessionStatus(sessionId, "idle");
+            }
+          }
           this.drainDeferredGrokUpdates(activeTurn);
           params.rejectPreDispatch?.(error);
           return;
@@ -3282,6 +3342,12 @@ export class AcpAgentClient {
           await this.cancelSessionOperation(sessionId).catch(
             () => undefined,
           );
+          if (
+            this.activeTurns.get(sessionId) !== activeTurn
+            || activeTurn.promptGeneration !== generation
+          ) {
+            return;
+          }
         }
         const quotaHeldUntil = observeQuota?.({ error });
         const finished = this.finishTrackedTurn(sessionId, this.now());
@@ -5241,6 +5307,9 @@ export class AcpAgentClient {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (this.disposed) {
+      throw new Error("ACP client has been disposed.");
+    }
     this.pendingPermissionRequests.set(
       sessionId,
       (this.pendingPermissionRequests.get(sessionId) ?? 0) + 1,
@@ -5252,7 +5321,8 @@ export class AcpAgentClient {
       const remaining = (this.pendingPermissionRequests.get(sessionId) ?? 1) - 1;
       if (remaining > 0) this.pendingPermissionRequests.set(sessionId, remaining);
       else this.pendingPermissionRequests.delete(sessionId);
-      this.touchSession(sessionId);
+      if (!this.disposed) this.touchSession(sessionId);
+      this.resolveReadyTransfers();
     }
   }
 
@@ -5736,7 +5806,12 @@ export class AcpAgentClient {
       cwd,
       sessionId: metadata.sessionId,
     });
+    if (this.disposed) {
+      mcpRegistration.releaseSessionRegistration?.();
+      return undefined;
+    }
     if (this.supportsJobMonitorControl(metadata.sessionId) && !mcpRegistration.readListedJobMonitorCreation) {
+      mcpRegistration.releaseSessionRegistration?.();
       throw new Error("Couldn't reconnect PwrAgent's Job Monitor tools. Try sending the prompt again.");
     }
     const requestedMode = options.antigravityModeSelection;
@@ -5757,10 +5832,20 @@ export class AcpAgentClient {
     } else {
       this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
-    const wireAdditionalDirectories = await this.wireAdditionalDirectories(
-      cwd,
-      additionalDirectories,
-    );
+    let wireAdditionalDirectories: string[] | undefined;
+    try {
+      wireAdditionalDirectories = await this.wireAdditionalDirectories(
+        cwd,
+        additionalDirectories,
+      );
+    } catch (error) {
+      mcpRegistration.releaseSessionRegistration?.();
+      throw error;
+    }
+    if (this.disposed) {
+      mcpRegistration.releaseSessionRegistration?.();
+      return undefined;
+    }
     const baseSessionParams: Record<string, unknown> = {
       cwd,
       mcpServers: mcpServerWireConfigs,
@@ -5823,7 +5908,7 @@ export class AcpAgentClient {
         }
         modeConfirmMs = performance.now() - requestStartedAt - requestMs;
       }
-      loaded = true;
+      loaded = !this.disposed;
     } finally {
       if (!loaded) mcpRegistration.releaseSessionRegistration?.();
       this.loadingSessions.delete(protocolSessionId);
@@ -5839,6 +5924,9 @@ export class AcpAgentClient {
           replayedUpdates: loadState.replayedUpdates,
         });
       }
+    }
+    if (this.disposed) {
+      return undefined;
     }
     if (loadState.replayedTranscript && !loadState.suppressTranscriptReplay) {
       this.sessionLoadReplays.set(protocolSessionId, {
@@ -5859,6 +5947,9 @@ export class AcpAgentClient {
     this.rememberSessionModeMenu(protocolSessionId, result);
     this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs);
     await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
+    if (this.disposed) {
+      return undefined;
+    }
     const loadedRuntime = this.runtimeStateFromResponse(result, this.now());
     const runtimeState = fullAccessWorker && loadedRuntime
       && (loadedRuntime.configValues?.mode ?? loadedRuntime.currentModeId) === "default"
@@ -6182,6 +6273,9 @@ export class AcpAgentClient {
   }
 
   private startTrackedTurn(sessionId: string, turnId: string): AcpActiveTurn {
+    if (this.disposed) {
+      throw new Error("ACP client has been disposed.");
+    }
     if (!isGrokWakePrompt(turnId) && (this.activeTurns.get(sessionId)?.grokWakeEvents || this.grokPrompts.get(sessionId)?.awaited.size)) {
       throw new ThreadTurnQueueDispatchBusy("A native Grok turn is already active or awaiting dispatch.");
     }
@@ -6210,25 +6304,41 @@ export class AcpAgentClient {
     onDispatch?: () => void;
   }): Promise<unknown> {
     const activeTurn = this.activeTurns.get(params.sessionId);
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearGraceTimer = () => {
+      if (!graceTimer) return;
+      clearTimeout(graceTimer);
+      if (activeTurn?.terminalResponseGraceTimer === graceTimer) {
+        activeTurn.terminalResponseGraceTimer = undefined;
+      }
+      graceTimer = undefined;
+    };
     const terminalResponseGuard = new Promise<never>((_resolve, reject) => {
       if (!activeTurn || activeTurn.turnId !== params.turnId) return;
       activeTurn.onTerminalUpdate = () => {
-        if (activeTurn.terminalResponseGraceStarted) return;
+        if (activeTurn.terminalResponseGraceStarted || this.disposed) return;
         activeTurn.terminalResponseGraceStarted = true;
         const timer = setTimeout(() => {
-          if (this.activeTurns.get(params.sessionId) !== activeTurn) return;
+          graceTimer = undefined;
+          if (activeTurn.terminalResponseGraceTimer === timer) {
+            activeTurn.terminalResponseGraceTimer = undefined;
+          }
+          if (this.disposed || this.activeTurns.get(params.sessionId) !== activeTurn) return;
           const displayName = this.options.agentDisplayName?.trim() || "ACP agent";
           reject(new AcpPromptNotClosedError(
             `${displayName} reported that the turn ended, but its ACP prompt request did not close. The provider connection may be unavailable.`,
           ));
         }, ACP_TERMINAL_RESPONSE_GRACE_MS);
         timer.unref?.();
+        graceTimer = timer;
+        activeTurn.terminalResponseGraceTimer = timer;
       };
     });
     const cancelled = { stopReason: "cancelled" };
     let cancelledBeforePrompt = false;
     const localCancellation = new Promise<typeof cancelled>((resolve) => {
       if (activeTurn) activeTurn.cancelBeforePrompt = () => {
+        clearGraceTimer();
         cancelledBeforePrompt = true;
         resolve(cancelled);
       };
@@ -6334,6 +6444,7 @@ export class AcpAgentClient {
           }
         }
       } finally {
+        clearGraceTimer();
         if (v2Waiter && this.v2PromptWaiters.get(params.sessionId) === v2Waiter) {
           this.v2PromptWaiters.delete(params.sessionId);
         }
@@ -6372,12 +6483,16 @@ export class AcpAgentClient {
     turnId?: string;
   } {
     const activeTurn = this.activeTurns.get(sessionId);
+    if (activeTurn?.terminalResponseGraceTimer) {
+      clearTimeout(activeTurn.terminalResponseGraceTimer);
+      activeTurn.terminalResponseGraceTimer = undefined;
+    }
     if (activeTurn?.grokPromptId) this.grokPrompts.get(sessionId)?.settled.add(activeTurn.grokPromptId);
     this.activeTurns.delete(sessionId);
     this.resolveReadyTransfers();
     this.retireManagedReviewSession(sessionId);
     // The idle clock starts when the turn ends, not when it began.
-    this.touchSession(sessionId);
+    if (!this.disposed) this.touchSession(sessionId);
     const normalizer = this.normalizerFor(sessionId);
     const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
     const previousActiveReasoningId = normalizer.readActiveReasoningId();
@@ -6692,6 +6807,9 @@ export class AcpAgentClient {
   }
 
   private assertPromptAccess(sessionId: string): void {
+    if (this.disposed) {
+      throw new Error("ACP client has been disposed.");
+    }
     this.options.assertQuotaAvailable?.(sessionId);
     const fullAccess = this.options.antigravityFullAccess;
     if (fullAccess !== undefined) {
