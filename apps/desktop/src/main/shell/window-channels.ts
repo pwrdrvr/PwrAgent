@@ -83,6 +83,11 @@ interface Entry {
 }
 
 const entries = new Map<WebContents, Entry>();
+let localMainRegistrationEpoch = 0;
+
+export function getLocalMainWindowRegistrationEpoch(): number {
+  return localMainRegistrationEpoch;
+}
 
 export function registerWindowChannels(
   window: BrowserWindow,
@@ -101,6 +106,9 @@ export function registerWindowChannels(
     webContents,
     ...(federationTarget ? { federationTarget } : {}),
   });
+  if (kind === WINDOW_KIND_MAIN && !federationTarget) {
+    localMainRegistrationEpoch += 1;
+  }
   if ((kind === WINDOW_KIND_MAIN && !federationTarget) || kind === WINDOW_KIND_FACTORY) {
     setActiveOperatorWindowResolver(() => {
       const focused = typeof BrowserWindow?.getFocusedWindow === "function"

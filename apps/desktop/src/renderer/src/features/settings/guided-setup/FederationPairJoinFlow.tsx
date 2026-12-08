@@ -105,6 +105,12 @@ export function FederationPairJoinFlow(props: {
   const activeClaimIdRef = useRef<string | undefined>(undefined);
   const prefillActiveRef = useRef<boolean>(hasInitialPrefill);
   const prefillHostRef = useRef<string>(initialPrefillHost);
+  const selectedCandidateIdRef = useRef<string | "manual" | undefined>(
+    hasInitialPrefill ? "manual" : undefined,
+  );
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const pendingFocusRafRef = useRef<number | undefined>(undefined);
   const deviceListRef = useRef<HTMLDivElement>(null);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const codeInputRef = useRef<HTMLInputElement>(null);
@@ -112,18 +118,56 @@ export function FederationPairJoinFlow(props: {
   const connectBtnRef = useRef<HTMLButtonElement>(null);
   const doneBtnRef = useRef<HTMLButtonElement>(null);
 
+  const cancelPendingFocus = useCallback(() => {
+    if (pendingFocusRafRef.current !== undefined) {
+      cancelAnimationFrame(pendingFocusRafRef.current);
+      pendingFocusRafRef.current = undefined;
+    }
+  }, []);
+
+  const scheduleFocus = useCallback(
+    (fn: () => void) => {
+      cancelPendingFocus();
+      pendingFocusRafRef.current = requestAnimationFrame(() => {
+        pendingFocusRafRef.current = undefined;
+        if (mountedRef.current) {
+          fn();
+        }
+      });
+    },
+    [cancelPendingFocus],
+  );
+
+  const selectCandidate = useCallback((next: string | "manual" | undefined) => {
+    selectedCandidateIdRef.current = next;
+    setSelectedCandidateId(next);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelPendingFocus();
+    };
+  }, [cancelPendingFocus]);
+
   const loadCandidates = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    cancelPendingFocus();
     if (!desktopApi?.listFederationPairCandidates) {
       setLoadingCandidates(false);
       setUnavailable({ deviceState: "not-installed" });
       if (prefillActiveRef.current) {
-        requestAnimationFrame(() => connectBtnRef.current?.focus());
+        scheduleFocus(() => connectBtnRef.current?.focus());
       }
       return;
     }
     setLoadingCandidates(true);
     try {
       const response = await desktopApi.listFederationPairCandidates({});
+      if (!mountedRef.current || seq !== loadSeqRef.current) {
+        return;
+      }
       setCandidates(response.candidates);
       setOfflineCount(response.offlineCount);
       setTailnetName(response.tailnetName);
@@ -139,28 +183,22 @@ export function FederationPairJoinFlow(props: {
                 || c.ipv4?.toLowerCase() === prefillLower,
             )
           : undefined;
-        setSelectedCandidateId(matching ? matching.id : "manual");
-        requestAnimationFrame(() => connectBtnRef.current?.focus());
+        selectCandidate(matching ? matching.id : "manual");
+        scheduleFocus(() => connectBtnRef.current?.focus());
         return;
       }
       if (!response.unavailable) {
         const autoSelected = autoSelectJoinCandidate(response.candidates);
-        let preservedUserSelection = false;
-        setSelectedCandidateId((prev) => {
-          if (
-            prev === "manual"
-            || (prev && response.candidates.some((c) => c.id === prev))
-          ) {
-            preservedUserSelection = true;
-            return prev;
-          }
-          return autoSelected;
-        });
+        const prev = selectedCandidateIdRef.current;
+        const preservedUserSelection =
+          prev === "manual"
+          || Boolean(prev && response.candidates.some((c) => c.id === prev));
         if (!preservedUserSelection) {
+          selectCandidate(autoSelected);
           if (autoSelected) {
-            requestAnimationFrame(() => codeInputRef.current?.focus());
+            scheduleFocus(() => codeInputRef.current?.focus());
           } else {
-            requestAnimationFrame(() => {
+            scheduleFocus(() => {
               const firstRadio = deviceListRef.current?.querySelector<HTMLButtonElement>(
                 '[role="radio"]',
               );
@@ -169,14 +207,19 @@ export function FederationPairJoinFlow(props: {
           }
         }
       } else {
-        requestAnimationFrame(() => addressInputRef.current?.focus());
+        scheduleFocus(() => addressInputRef.current?.focus());
       }
     } catch {
+      if (!mountedRef.current || seq !== loadSeqRef.current) {
+        return;
+      }
       setUnavailable({ deviceState: "unknown" });
     } finally {
-      setLoadingCandidates(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoadingCandidates(false);
+      }
     }
-  }, [desktopApi]);
+  }, [cancelPendingFocus, desktopApi, scheduleFocus, selectCandidate]);
 
   useEffect(() => {
     void loadCandidates();
@@ -589,16 +632,18 @@ export function FederationPairJoinFlow(props: {
           selectedCandidateId={selectedCandidateId}
           onSelectCandidate={(id) => {
             prefillActiveRef.current = false;
-            setSelectedCandidateId(id);
+            cancelPendingFocus();
+            selectCandidate(id);
             setError((prev) => (prev?.field === "computer" ? undefined : prev));
             if (id === "manual") {
-              requestAnimationFrame(() => addressInputRef.current?.focus());
+              scheduleFocus(() => addressInputRef.current?.focus());
             }
           }}
           onRefreshCandidates={() => void loadCandidates()}
           manualAddress={manualAddress}
           onChangeManualAddress={(value) => {
             prefillActiveRef.current = false;
+            cancelPendingFocus();
             setManualAddress(value);
             setError((prev) => (prev?.field === "computer" ? undefined : prev));
           }}
@@ -619,7 +664,7 @@ export function FederationPairJoinFlow(props: {
           onPastePairingUri={({ host, code }) => {
             prefillActiveRef.current = true;
             prefillHostRef.current = host;
-            setSelectedCandidateId("manual");
+            selectCandidate("manual");
             setManualAddress(host);
             setCodeValue(formatPairingCode(code));
             setPrefilledFromLink(true);

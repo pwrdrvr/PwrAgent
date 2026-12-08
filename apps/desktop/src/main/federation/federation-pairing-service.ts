@@ -80,40 +80,117 @@ const PEER_ROUTE_PROBE_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
 const PEER_ROUTE_PROBE_ALLOWED_PATHS = new Set(["/", "/pwragent-federation"]);
 
 function normalizeHostForProbeAllowlist(host: string): string {
-  const lower = host.trim().toLowerCase().replace(/\.$/, "");
+  const lower = host.trim().toLowerCase().replace(/\.+$/, "");
   if (lower.startsWith("[") && lower.endsWith("]")) {
     return lower.slice(1, -1);
   }
   return lower;
 }
 
-function extractMappedIpv4FromIpv6(normalizedHost: string): string | undefined {
-  const dotted = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(
-    normalizedHost,
-  );
-  if (dotted) {
-    return dotted[1];
+function parseIpv4Octets(ipv4: string): [number, number, number, number] | undefined {
+  const parts = ipv4.split(".");
+  if (parts.length !== 4) return undefined;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return undefined;
+    const value = Number(part);
+    if (!Number.isInteger(value) || value < 0 || value > 255) return undefined;
+    octets.push(value);
   }
-  const hex = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(
-    normalizedHost,
-  );
-  if (hex) {
-    const hi = Number.parseInt(hex[1]!, 16);
-    const lo = Number.parseInt(hex[2]!, 16);
-    if (hi >= 0 && hi <= 0xffff && lo >= 0 && lo <= 0xffff) {
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    }
-  }
-  return undefined;
+  return octets as [number, number, number, number];
+}
+
+function isDisallowedIpv4Octets(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  return a === 0 || a === 127 || (a === 169 && b === 254);
 }
 
 function isDisallowedIpv4Host(ipv4: string): boolean {
-  const parts = ipv4.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return false;
+  const octets = parseIpv4Octets(ipv4);
+  return octets ? isDisallowedIpv4Octets(octets) : false;
+}
+
+/**
+ * Parses an IPv6 literal (with optional `::` compression and optional trailing
+ * dotted IPv4) into its canonical 8 x 16-bit hextets.
+ */
+function parseIpv6Hextets(raw: string): number[] | undefined {
+  if (!raw.includes(":")) return undefined;
+  const doubleColonParts = raw.split("::");
+  if (doubleColonParts.length > 2) return undefined;
+
+  const parseSide = (side: string, allowTrailingIpv4: boolean): number[] | undefined => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const result: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]!;
+      if (allowTrailingIpv4 && i === tokens.length - 1 && token.includes(".")) {
+        const octets = parseIpv4Octets(token);
+        if (!octets) return undefined;
+        result.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return undefined;
+        result.push(Number.parseInt(token, 16));
+      }
+    }
+    return result;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const hextets = parseSide(doubleColonParts[0]!, true);
+    return hextets && hextets.length === 8 ? hextets : undefined;
   }
-  const [a, b] = parts as [number, number, number, number];
-  return a === 0 || a === 127 || (a === 169 && b === 254);
+
+  const left = parseSide(doubleColonParts[0]!, false);
+  const right = parseSide(doubleColonParts[1]!, true);
+  if (!left || !right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function isDisallowedIpv6Hextets(h: readonly number[]): boolean {
+  if (h.length !== 8) return true;
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  // Unspecified `::` and loopback `::1`.
+  const allLeadingZero6 =
+    h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0;
+  if (allLeadingZero6 && h6 === 0 && (h7 === 0 || h7 === 1)) {
+    return true;
+  }
+  // Link-local `fe80::/10` and multicast `ff00::/8`.
+  if ((h0 & 0xffc0) === 0xfe80 || (h0 & 0xff00) === 0xff00) {
+    return true;
+  }
+  // Embedded IPv4 in IPv4-mapped (`::ffff:0:0/96`), SIIT (`::ffff:0:0:0/96`),
+  // or deprecated IPv4-compatible (`::/96`).
+  const isIpv4Mapped =
+    h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff;
+  const isSiit =
+    h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0;
+  const isIpv4Compatible = allLeadingZero6 && (h6 !== 0 || h7 > 1);
+  if (isIpv4Mapped || isSiit || isIpv4Compatible) {
+    const embedded: [number, number, number, number] = [
+      (h6 >> 8) & 0xff,
+      h6 & 0xff,
+      (h7 >> 8) & 0xff,
+      h7 & 0xff,
+    ];
+    if (isDisallowedIpv4Octets(embedded)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isDisallowedRemoteProbeHost(host: string): boolean {
@@ -122,20 +199,15 @@ function isDisallowedRemoteProbeHost(host: string): boolean {
     !normalized
     || normalized === "localhost"
     || normalized.endsWith(".localhost")
-    || normalized === "::1"
-    || normalized === "::"
-    || normalized === "0:0:0:0:0:0:0:0"
-    || normalized === "0:0:0:0:0:0:0:1"
-    || /^fe[89ab][0-9a-f]:/.test(normalized)
   ) {
     return true;
   }
   if (isDisallowedIpv4Host(normalized)) {
     return true;
   }
-  const mappedIpv4 = extractMappedIpv4FromIpv6(normalized);
-  if (mappedIpv4 && isDisallowedIpv4Host(mappedIpv4)) {
-    return true;
+  const ipv6 = parseIpv6Hextets(normalized);
+  if (ipv6) {
+    return isDisallowedIpv6Hextets(ipv6);
   }
   return false;
 }
@@ -474,10 +546,12 @@ export class FederationPairingService {
   private inFlightRouteCheck?: Promise<CheckFederationRoutesResponse>;
   private routeCheckCache?: {
     key: string;
+    cachedAt: number;
     expiresAt: number;
     response: CheckFederationRoutesResponse;
   };
   private probeGeneration = 0;
+  private routeCheckSeq = 0;
   private sessionGeneration = 0;
   private inFlightStarts = 0;
 
@@ -498,7 +572,9 @@ export class FederationPairingService {
 
   invalidateRouteCheckCache(): void {
     this.probeGeneration += 1;
+    this.routeCheckSeq += 1;
     this.routeCheckCache = undefined;
+    this.inFlightRouteCheck = undefined;
   }
 
   async startPairing(params?: {
@@ -561,7 +637,7 @@ export class FederationPairingService {
     if (!current || current.state !== "open") {
       throw new Error("No open pairing session to update.");
     }
-    const expectedGeneration = this.sessionGeneration;
+    const expectedGeneration = ++this.sessionGeneration;
     const expectedSessionId = current.id;
     const remainingMs = Math.max(60_000, current.expiresAt - this.now());
     const minted = await this.options.generateInvite({
@@ -1037,6 +1113,8 @@ export class FederationPairingService {
   private async checkRoutesUncached(options?: {
     force?: boolean;
   }): Promise<CheckFederationRoutesResponse> {
+    const checkSeq = ++this.routeCheckSeq;
+    const startGeneration = this.probeGeneration;
     const config = this.options.readListenConfig();
     const isGateway = config.mode === "gateway" || config.mode === "dual";
     if (!isGateway) {
@@ -1141,14 +1219,16 @@ export class FederationPairingService {
       return { checkedAt, results: [] };
     }
 
-    const cacheKey = `${health?.listenUrl ?? ""}|${this.probeGeneration}|${targets
+    const cacheKey = `${health?.listenUrl ?? ""}|${startGeneration}|${targets
       .map((t) => `${t.kind}:${t.url}`)
       .join(",")}`;
+    const cacheCheckNow = this.now();
     if (
       !options?.force
       && this.routeCheckCache
       && this.routeCheckCache.key === cacheKey
-      && this.routeCheckCache.expiresAt > this.now()
+      && this.routeCheckCache.cachedAt <= cacheCheckNow
+      && this.routeCheckCache.expiresAt > cacheCheckNow
     ) {
       return this.routeCheckCache.response;
     }
@@ -1264,11 +1344,18 @@ export class FederationPairingService {
       });
 
       const response: CheckFederationRoutesResponse = { checkedAt, results };
-      this.routeCheckCache = {
-        key: cacheKey,
-        expiresAt: this.now() + ROUTE_CHECK_CACHE_TTL_MS,
-        response,
-      };
+      if (
+        this.routeCheckSeq === checkSeq
+        && this.probeGeneration === startGeneration
+      ) {
+        const cachedAt = this.now();
+        this.routeCheckCache = {
+          key: cacheKey,
+          cachedAt,
+          expiresAt: cachedAt + ROUTE_CHECK_CACHE_TTL_MS,
+          response,
+        };
+      }
       return response;
     } finally {
       probe.close();

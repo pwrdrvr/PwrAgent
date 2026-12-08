@@ -728,4 +728,189 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
       await screen.findByRole("heading", { name: "Connected to Mac Studio" }),
     ).toBeTruthy();
   });
+
+  it("does not revert Host flow back to Step 1 if initial mount IPC resolves after the user clicks Start pairing", async () => {
+    const settings = makeSettingsState({ mode: "disabled", listenHost: "127.0.0.1" });
+    let resolveInitialTailscale!: (value: { status: FederationTailscaleStatus }) => void;
+    const initialTailscalePromise = new Promise<{ status: FederationTailscaleStatus }>(
+      (resolve) => {
+        resolveInitialTailscale = resolve;
+      },
+    );
+    const readFederationTailscaleStatus = vi
+      .fn()
+      .mockReturnValueOnce(initialTailscalePromise)
+      .mockResolvedValue({
+        status: makeRunningTailscale({ serve: { state: "off", funnel: false } }),
+      });
+
+    const session: FederationPairingSessionSnapshot = {
+      id: "pair-race-1",
+      code: "K7M9P4X2",
+      formattedCode: "K7M9-P4X2",
+      permissionRole: "contained",
+      state: "open",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 300_000,
+      attemptsLeft: 5,
+    };
+
+    const desktopApi: Partial<DesktopApi> = {
+      readFederationTailscaleStatus,
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: {
+          mode: "gateway",
+          listenUrl: "ws://0.0.0.0:47830",
+          peers: [],
+        },
+      }),
+      readFederationPairing: vi.fn().mockResolvedValue({ session: null }),
+      configureFederationCloudflare: vi.fn().mockResolvedValue({
+        connected: false,
+        connectorRunning: false,
+        connectorInstalled: false,
+        clients: [],
+      }),
+      startFederationPairing: vi.fn().mockResolvedValue({
+        session,
+        fullInvite: "pwragent-invite://v1/race",
+      }),
+      checkFederationRoutes: vi.fn().mockResolvedValue({
+        checkedAt: new Date().toISOString(),
+        results: [],
+      }),
+      onFederationPairingEvent: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairHostFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Click Start pairing immediately while the initial mount tailscale read is still pending.
+    fireEvent.click(screen.getByRole("button", { name: "Start pairing" }));
+    expect(
+      await screen.findByRole("heading", { name: "Type this code on the other computer" }),
+    ).toBeTruthy();
+
+    // Now the slow initial mount probe finally resolves.
+    act(() => {
+      resolveInitialTailscale({
+        status: makeRunningTailscale({ serve: { state: "off", funnel: false } }),
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Must remain on Step 2 ("Type this code on the other computer"), never reverted to Step 1.
+    expect(
+      screen.getByRole("heading", { name: "Type this code on the other computer" }),
+    ).toBeTruthy();
+  });
+
+  it("preserves user focus and selection when Refresh resolves after the user selects a device", async () => {
+    const settings = makeSettingsState({ mode: "disabled" });
+    let resolveRefresh!: (value: unknown) => void;
+    const listFederationPairCandidates = vi
+      .fn()
+      .mockResolvedValueOnce({
+        candidates: [
+          {
+            id: "ts-peer-0",
+            hostName: "mac-studio",
+            dnsName: "mac-studio.tail4f2a.ts.net",
+            ipv4: "100.64.0.9",
+            os: "macOS",
+            showingCode: true,
+          },
+          {
+            id: "ts-peer-1",
+            hostName: "work-mini",
+            dnsName: "work-mini.tail4f2a.ts.net",
+            ipv4: "100.64.0.10",
+            os: "macOS",
+            showingCode: false,
+          },
+        ],
+        offlineCount: 0,
+        tailnetName: "example.ts.net",
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+
+    const desktopApi: Partial<DesktopApi> = {
+      listFederationPairCandidates,
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "disabled", role: "disabled", peers: [] },
+      }),
+      onFederationPairClaimProgress: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairJoinFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const workMiniRadio = await screen.findByRole("radio", { name: /work-mini/i });
+    fireEvent.click(workMiniRadio);
+    expect(workMiniRadio.getAttribute("aria-checked")).toBe("true");
+
+    // Trigger Refresh, then move focus to Cancel (stays mounted/enabled during
+    // loading) so any erroneous post-refresh rAF focus steal to codeInput or the
+    // first radio is caught.
+    const refreshBtn = screen.getByRole("button", { name: "Refresh" });
+    fireEvent.click(refreshBtn);
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+
+    await act(async () => {
+      resolveRefresh({
+        candidates: [
+          {
+            id: "ts-peer-0",
+            hostName: "mac-studio",
+            dnsName: "mac-studio.tail4f2a.ts.net",
+            ipv4: "100.64.0.9",
+            os: "macOS",
+            showingCode: true,
+          },
+          {
+            id: "ts-peer-1",
+            hostName: "work-mini",
+            dnsName: "work-mini.tail4f2a.ts.net",
+            ipv4: "100.64.0.10",
+            os: "macOS",
+            showingCode: true,
+          },
+        ],
+        offlineCount: 0,
+        tailnetName: "example.ts.net",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Wait a frame so any erroneous rAF focus steal (React 18 batched updater bug
+    // or uncanceled initial-load rAF) would execute.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(document.activeElement).toBe(cancelBtn);
+    expect(
+      screen.getByRole("radio", { name: /work-mini/i }).getAttribute("aria-checked"),
+    ).toBe("true");
+  });
 });

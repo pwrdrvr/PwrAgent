@@ -10,6 +10,8 @@ const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
 const JWKS_REFRESH_COOLDOWN_MS = 30 * 1000;
 const JWKS_FETCH_TIMEOUT_MS = 4 * 1000;
 const MAX_JWKS_KEYS = 32;
+const MAX_JWKS_BYTES = 256 * 1024;
+const MAX_CACHED_TEAMS = 16;
 
 const ALLOWED_JWT_ALGS: Record<string, string> = {
   RS256: "RSA-SHA256",
@@ -124,6 +126,9 @@ function verifySignatureWithKey(params: {
   if (!algorithm) return false;
   try {
     if (params.alg === "ES256") {
+      if (params.key.asymmetricKeyType !== "ec" || params.signature.length !== 64) {
+        return false;
+      }
       return verify(
         algorithm,
         params.signingInput,
@@ -131,10 +136,50 @@ function verifySignatureWithKey(params: {
         params.signature,
       );
     }
+    if (params.key.asymmetricKeyType !== "rsa") {
+      return false;
+    }
     return verify(algorithm, params.signingInput, params.key, params.signature);
   } catch {
     return false;
   }
+}
+
+async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return undefined;
+    }
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      return undefined;
+    }
+    return JSON.parse(text) as unknown;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const text = Buffer.concat(chunks, total).toString("utf8");
+  return JSON.parse(text) as unknown;
 }
 
 /**
@@ -165,11 +210,17 @@ export class CloudflareAccessJwtVerifier {
   ): Promise<CachedJwksEntry | undefined> {
     const now = this.now();
     const existing = this.cache.get(teamDomain);
-    if (existing) {
-      if (!forceRefresh && existing.expiresAt > now) {
+    // Require non-negative elapsed time so a backward system clock jump
+    // invalidates stale cache entries instead of locking out key rotation.
+    const elapsed = existing ? now - existing.fetchedAt : -1;
+    const existingUnexpired = Boolean(
+      existing && elapsed >= 0 && existing.expiresAt > now,
+    );
+    if (existing && existingUnexpired) {
+      if (!forceRefresh) {
         return existing;
       }
-      if (forceRefresh && now - existing.fetchedAt < JWKS_REFRESH_COOLDOWN_MS) {
+      if (elapsed < JWKS_REFRESH_COOLDOWN_MS) {
         return existing;
       }
     }
@@ -177,6 +228,8 @@ export class CloudflareAccessJwtVerifier {
     if (active) {
       return await active;
     }
+    const fetchStartedAt = this.now();
+    const fallbackIfUnexpired = existingUnexpired ? existing : undefined;
     const url = `https://${teamDomain}/cdn-cgi/access/certs`;
     const fetchPromise = (async (): Promise<CachedJwksEntry | undefined> => {
       const controller = new AbortController();
@@ -189,23 +242,31 @@ export class CloudflareAccessJwtVerifier {
           signal: controller.signal,
         });
         if (!response.ok) {
-          return existing;
+          return fallbackIfUnexpired;
         }
-        const json: unknown = await response.json();
+        const json = await readBoundedJson(response, MAX_JWKS_BYTES);
         const parsed = parseJwksKeys(json);
         if (parsed.allKeys.length === 0) {
-          return existing;
+          return fallbackIfUnexpired;
         }
-        const fetchedAt = this.now();
+        // Stamp fetchedAt at request start so a slow pre-rotation fetch cannot
+        // suppress a post-rotation forceRefresh under the cooldown window.
+        const fetchedAt = fetchStartedAt;
         const entry: CachedJwksEntry = {
           ...parsed,
           fetchedAt,
           expiresAt: fetchedAt + JWKS_CACHE_TTL_MS,
         };
+        if (!this.cache.has(teamDomain) && this.cache.size >= MAX_CACHED_TEAMS) {
+          const oldest = this.cache.keys().next().value;
+          if (oldest !== undefined) {
+            this.cache.delete(oldest);
+          }
+        }
         this.cache.set(teamDomain, entry);
         return entry;
       } catch {
-        return existing;
+        return fallbackIfUnexpired;
       } finally {
         clearTimeout(timer);
       }

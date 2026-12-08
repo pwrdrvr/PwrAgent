@@ -191,19 +191,27 @@ export function FederationPairHostFlow(props: {
       if (tsRes) {
         setTailscaleStatus(tsRes.status);
         setAdvertisedPreview(tsRes.advertisedEndpointsPreview);
-        setRouteChoice((prev) =>
-          step === "route"
-            ? defaultHostRouteChoice({
-                listenHost,
-                serveState: tsRes.status.serve.state,
-              })
-            : prev,
-        );
+        if (!startedCodeStepRef.current) {
+          setRouteChoice((prev) =>
+            step === "route"
+              ? defaultHostRouteChoice({
+                  listenHost,
+                  serveState: tsRes.status.serve.state,
+                })
+              : prev,
+          );
+        }
       }
       if (healthRes?.health.clientEnrollment) {
         const gwId = healthRes.health.clientEnrollment.gatewayInstanceId;
         const peer = healthRes.health.peers.find((p) => p.id === gwId);
         setCurrentGatewayLabel(peer?.label || gwId);
+      }
+
+      // If the operator already clicked "Start pairing" while initial IPC
+      // reads were in flight, never revert or override the active step.
+      if (startedCodeStepRef.current) {
+        return;
       }
 
       const existing = pairRes?.session;
@@ -314,9 +322,11 @@ export function FederationPairHostFlow(props: {
 
   const handleStartPairing = async () => {
     if (starting) return;
+    startedCodeStepRef.current = true;
     setStarting(true);
     setRouteError(undefined);
     let wroteConfig = false;
+    let reachedCodeStep = false;
     try {
       const nextMode =
         currentMode === "client" || currentMode === "dual" ? "dual" : "gateway";
@@ -392,6 +402,7 @@ export function FederationPairHostFlow(props: {
 
       startedCodeStepRef.current = true;
       await startFreshCode(permissionRole);
+      reachedCodeStep = true;
       setStep("code");
     } catch (err) {
       const msg = stripIpcPrefix(err, "Couldn't start pairing.");
@@ -402,6 +413,9 @@ export function FederationPairHostFlow(props: {
         offerDirectFallback: routeChoice === "serve",
       });
     } finally {
+      if (!reachedCodeStep) {
+        startedCodeStepRef.current = false;
+      }
       setStarting(false);
     }
   };
@@ -565,6 +579,8 @@ export function FederationPairHostFlow(props: {
           type="button"
           className="guided-setup__btn guided-setup__btn--ghost"
           onClick={() => {
+            setQrOpen(false);
+            setFallbackOpen(false);
             setStep("code");
             void startFreshCode("contained");
           }}

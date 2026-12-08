@@ -172,7 +172,10 @@ import type { CloudflareClientConnection } from "@pwragent/shared/contracts/fede
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { cloudflareConnector } from "./cloudflare-connector";
 import { CloudflareGateway } from "./cloudflare-gateway";
-import { loadCloudflareSetup } from "./cloudflare-setup-storage";
+import {
+  CloudflareAccessVerificationTargetCache,
+  loadCloudflareSetup,
+} from "./cloudflare-setup-storage";
 import { getCloudflareAccessSignIn } from "./cloudflare-access-sign-in";
 import { CloudflareAccessRefusedError, CloudflareSignInRequiredError } from "./cloudflare-access-oauth";
 import type {
@@ -2046,6 +2049,8 @@ export class DesktopFederationRuntime {
   private lastConnectionError?: string;
   private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
   private readonly cloudflareJwtVerifier = new CloudflareAccessJwtVerifier();
+  private readonly cloudflareVerificationTargetCache =
+    new CloudflareAccessVerificationTargetCache();
   private pairingSessions?: FederationPairingSessions;
   private cloudflareSignInRequiredEndpoint?: string;
   private cloudflareSignInPending = false;
@@ -5377,19 +5382,14 @@ export class DesktopFederationRuntime {
         verifyCloudflareAccessAssertion: async ({ token }) => {
           const cfg = getDesktopSettingsService().readFederationConfig();
           if (cfg.cloudflareGatewayEnabled === false) return false;
-          const setup = await loadCloudflareSetup().catch(() => undefined);
-          if (
-            !setup?.dnsId
-            || !setup.applicationId
-            || !setup.applicationAud
-            || !setup.teamDomain
-          ) {
+          const target = await this.cloudflareVerificationTargetCache.resolve();
+          if (!target) {
             return false;
           }
           return await this.cloudflareJwtVerifier.verify({
             token,
-            expectedAud: setup.applicationAud,
-            teamDomain: setup.teamDomain,
+            expectedAud: target.applicationAud,
+            teamDomain: target.teamDomain,
           });
         },
         store: this.store(),

@@ -892,8 +892,10 @@ export function startProfileFocusRequestWatcher(
     } catch {
       return;
     }
+    const livePaths = new Set<string>();
     for (const entry of entries) {
       const requestPath = path.join(requestDir, entry);
+      livePaths.add(requestPath);
       if (seen.has(requestPath)) {
         continue;
       }
@@ -907,6 +909,11 @@ export function startProfileFocusRequestWatcher(
         continue;
       }
       options.onFocus(request);
+    }
+    for (const tracked of seen) {
+      if (!livePaths.has(tracked)) {
+        seen.delete(tracked);
+      }
     }
   };
   scan();

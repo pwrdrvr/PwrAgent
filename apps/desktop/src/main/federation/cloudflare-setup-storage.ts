@@ -17,6 +17,96 @@ const SETUP_FILE = "cloudflare-federation.enc";
 const SESSION_FILE = "cloudflare-access-session.enc";
 const DRAFT_FILE = "cloudflare-federation-draft.json";
 
+let cloudflareSetupStorageVersion = 0;
+
+export function getCloudflareSetupStorageVersion(): number {
+  return cloudflareSetupStorageVersion;
+}
+
+export type CloudflareAccessVerificationTarget = {
+  applicationAud: string;
+  teamDomain: string;
+};
+
+const VERIFICATION_TARGET_CACHE_TTL_MS = 30_000;
+
+/**
+ * Single-flight, version-checked, TTL-bounded in-memory cache of the gateway's
+ * Cloudflare Access JWT verification metadata (`applicationAud`, `teamDomain`).
+ * Prevents per-request disk reads and OS keychain decryptions when verifying
+ * Cloudflare-proxied pairing HTTP requests.
+ */
+export class CloudflareAccessVerificationTargetCache {
+  private cached?: {
+    version: number;
+    fetchedAt: number;
+    target: CloudflareAccessVerificationTarget | undefined;
+  };
+  private inFlight?: Promise<CloudflareAccessVerificationTarget | undefined>;
+  private readonly loadSetup: () => Promise<CloudflareSetupState | undefined>;
+  private readonly getVersion: () => number;
+  private readonly now: () => number;
+  private readonly ttlMs: number;
+
+  constructor(options?: {
+    loadSetup?: () => Promise<CloudflareSetupState | undefined>;
+    getVersion?: () => number;
+    now?: () => number;
+    ttlMs?: number;
+  }) {
+    this.loadSetup = options?.loadSetup ?? loadCloudflareSetup;
+    this.getVersion = options?.getVersion ?? getCloudflareSetupStorageVersion;
+    this.now = options?.now ?? (() => Date.now());
+    this.ttlMs = options?.ttlMs ?? VERIFICATION_TARGET_CACHE_TTL_MS;
+  }
+
+  invalidate(): void {
+    this.cached = undefined;
+    this.inFlight = undefined;
+  }
+
+  async resolve(): Promise<CloudflareAccessVerificationTarget | undefined> {
+    const version = this.getVersion();
+    const now = this.now();
+    if (
+      this.cached
+      && this.cached.version === version
+      && now >= this.cached.fetchedAt
+      && now - this.cached.fetchedAt < this.ttlMs
+    ) {
+      return this.cached.target;
+    }
+    if (this.inFlight) {
+      return await this.inFlight;
+    }
+    const startVersion = version;
+    const pending = (async (): Promise<CloudflareAccessVerificationTarget | undefined> => {
+      const setup = await this.loadSetup().catch(() => undefined);
+      const target: CloudflareAccessVerificationTarget | undefined =
+        setup?.dnsId && setup.applicationId && setup.applicationAud && setup.teamDomain
+          ? {
+              applicationAud: setup.applicationAud,
+              teamDomain: setup.teamDomain,
+            }
+          : undefined;
+      if (this.getVersion() === startVersion) {
+        this.cached = {
+          version: startVersion,
+          fetchedAt: this.now(),
+          target,
+        };
+      }
+      return target;
+    })().finally(() => {
+      if (this.inFlight === pending) {
+        this.inFlight = undefined;
+      }
+    });
+    this.inFlight = pending;
+    return await pending;
+  }
+}
+
 function requireSecureStorage() {
   if (!secretEncryption.isEncryptionAvailable()
     || (process.platform === "linux" && secretEncryption.getSelectedStorageBackend?.() === "basic_text")
@@ -64,11 +154,13 @@ export async function loadCloudflareSetup(): Promise<CloudflareSetupState | unde
 export async function saveCloudflareSetup(state: CloudflareSetupState): Promise<void> {
   requireSecureStorage();
   await writeAtomic(SETUP_FILE, secretEncryption.encryptString(JSON.stringify(state)));
+  cloudflareSetupStorageVersion += 1;
 }
 
 /** Forget the gateway setup record. Callers delete what it names in Cloudflare first. */
 export async function clearCloudflareSetup(): Promise<void> {
   await fs.rm(stateFile(SETUP_FILE), { force: true });
+  cloudflareSetupStorageVersion += 1;
 }
 
 /**

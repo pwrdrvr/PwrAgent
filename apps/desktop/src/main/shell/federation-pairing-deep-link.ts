@@ -3,10 +3,14 @@ import type { FederationPairingDeepLinkPayload } from "@pwragent/shared/contract
 import { parseFederationPairingUri } from "@pwragent/shared/federation-pairing";
 import { FEDERATION_PAIRING_DEEP_LINK_CHANNEL } from "../../shared/ipc";
 import { isFederationWindowWebContents } from "./federation-window-registry";
-import { subscribersForChannel } from "./window-channels";
+import {
+  getLocalMainWindowRegistrationEpoch,
+  subscribersForChannel,
+} from "./window-channels";
 
 let pendingDeepLink: FederationPairingDeepLinkPayload | null = null;
 let mainWindowOpener: (() => void) | undefined;
+let windowOpenPendingEpoch: number | undefined;
 const readyWebContentsIds = new Set<number>();
 const observedWebContentsIds = new Set<number>();
 
@@ -31,6 +35,7 @@ export function markFederationPairingDeepLinkListenerReady(
 ): FederationPairingDeepLinkPayload | null {
   if (webContents && !webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
     const id = webContents.id;
+    windowOpenPendingEpoch = undefined;
     readyWebContentsIds.add(id);
     if (!observedWebContentsIds.has(id) && typeof webContents.on === "function") {
       observedWebContentsIds.add(id);
@@ -96,6 +101,13 @@ export function handleFederationPairingDeepLinkUrl(rawUrl: string): boolean {
   const localSubscribers = subscribersForChannel(
     FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
   ).filter((subscriber) => !isFederationWindowWebContents(subscriber));
+  const currentEpoch = getLocalMainWindowRegistrationEpoch();
+  if (
+    localSubscribers.length > 0
+    || (windowOpenPendingEpoch !== undefined && windowOpenPendingEpoch !== currentEpoch)
+  ) {
+    windowOpenPendingEpoch = undefined;
+  }
 
   const readySubscribers = localSubscribers.filter(isSubscriberReadyForPush);
 
@@ -125,8 +137,23 @@ export function handleFederationPairingDeepLinkUrl(rawUrl: string): boolean {
 
   // Keep queued until a loading or newly-created local main window mounts.
   pendingDeepLink = payload;
-  if (localSubscribers.length === 0) {
-    mainWindowOpener?.();
+  if (localSubscribers.length === 0 && windowOpenPendingEpoch === undefined && mainWindowOpener) {
+    windowOpenPendingEpoch = currentEpoch;
+    try {
+      mainWindowOpener();
+    } catch (error) {
+      windowOpenPendingEpoch = undefined;
+      throw error;
+    }
+    const afterOpenSubscribers = subscribersForChannel(
+      FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
+    ).filter((subscriber) => !isFederationWindowWebContents(subscriber));
+    if (
+      afterOpenSubscribers.length > 0
+      || getLocalMainWindowRegistrationEpoch() !== currentEpoch
+    ) {
+      windowOpenPendingEpoch = undefined;
+    }
   }
   return true;
 }
@@ -140,6 +167,7 @@ export function consumePendingFederationPairingDeepLink(): FederationPairingDeep
 export function _resetFederationPairingDeepLinkForTests(): void {
   pendingDeepLink = null;
   mainWindowOpener = undefined;
+  windowOpenPendingEpoch = undefined;
   readyWebContentsIds.clear();
   observedWebContentsIds.clear();
 }
