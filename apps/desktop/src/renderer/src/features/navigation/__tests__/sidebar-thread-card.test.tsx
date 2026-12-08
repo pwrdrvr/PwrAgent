@@ -1875,14 +1875,21 @@ describe("sidebar hover cards with a PR list, modeled", () => {
     return row("a").querySelector<HTMLElement>(".thread-row__pr-overflow [data-pr-rollup]")!;
   }
 
-  /** Every sidebar layer up now, by what it is about. */
+  /**
+   * Every sidebar layer up now, by what it is about. The list's own row card
+   * (`row N`) is the one a list row names in `aria-describedby`; any other PR
+   * card (`pr N`), the lead chip's for a listed PR included, is a sidebar card.
+   */
   function layers(): string[] {
     const shown = [...document.querySelectorAll<HTMLElement>(".pr-status-card")].map((layer) => {
       if (layer.classList.contains("sidebar-thread-card")) {
         return `thread ${["a", "b"].find((id) => layer.textContent?.includes(`Thread ${id}`)) ?? "?"}`;
       }
       const number = [...LIST_PRS, CHIP_PR].find((value) => layer.textContent?.includes(`#${value}`));
-      return `pr ${number ?? "?"}`;
+      const rowCard = layer.id !== "" && Boolean(list()?.querySelector(
+        `.pr-rollup-popover__row[aria-describedby~="${layer.id}"]`,
+      ));
+      return `${rowCard ? "row" : "pr"} ${number ?? "?"}`;
     });
     if (list()) shown.push("list");
     return shown.sort();
@@ -1903,7 +1910,9 @@ describe("sidebar hover cards with a PR list, modeled", () => {
       // closed until the pointer comes back to the chip.
       let pinned = false;
       let dismissed = false;
-      // The PR of the list row the pointer is on: the list orders its rows.
+      // The PR whose row card is up: the list orders its rows. A row's card
+      // stays while the pointer is anywhere in the list, so it can cross the
+      // list to reach the card; leaving the list closes it.
       let rowPr: string | undefined;
       const elementFor = (to: Spot): Element | null => {
         if (to.kind === "outside") return document.body;
@@ -1914,17 +1923,18 @@ describe("sidebar hover cards with a PR list, modeled", () => {
         return list()?.querySelector(".pr-rollup-popover__chip .pr-chip__label") ?? null;
       };
       const expected = (): string[] => {
+        const inList = spotNow.kind === "listRow" || spotNow.kind === "list";
+        const rowCard = inList && rowPr ? [`row ${rowPr}`] : [];
         if (pinned) {
           // A clicked list holds its place wherever the pointer rests.
-          return spotNow.kind === "listRow" ? ["list", `pr ${rowPr}`] : ["list"];
+          return ["list", ...rowCard];
         }
         switch (spotNow.kind) {
           case "outside": return [];
           case "row": return [`thread ${spotNow.id}`];
           case "chip": return [`pr ${CHIP_PR}`];
           case "more": return dismissed ? [] : ["list"];
-          case "list": return ["list"];
-          case "listRow": return ["list", `pr ${rowPr}`];
+          case "list": case "listRow": return ["list", ...rowCard];
         }
       };
       const check = (label: string): void => {
@@ -1951,9 +1961,10 @@ describe("sidebar hover cards with a PR list, modeled", () => {
           spotNow = next.to;
           dismissed = false;
           if (next.to.kind === "listRow") rowPr = /#(\d+)/.exec(to.textContent ?? "")?.[1];
+          else if (next.to.kind !== "list") rowPr = undefined;
         }
         const now = layers();
-        const sidebarCards = now.filter((layer) => layer !== "list" && !(list() && LIST_PRS.some((n) => layer === `pr ${n}`)));
+        const sidebarCards = now.filter((layer) => layer !== "list" && !layer.startsWith("row "));
         expect({ step: index, layers: now }, "the list never shows with another sidebar card")
           .toSatisfy(() => !(list() && sidebarCards.length > 0) && sidebarCards.length <= 1);
       });

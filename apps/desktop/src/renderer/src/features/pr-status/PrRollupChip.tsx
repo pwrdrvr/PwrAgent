@@ -14,7 +14,7 @@ import { createPortal } from "react-dom";
 import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { CloseIcon, EyeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
-import { TOOLTIP_GAP } from "../../lib/tooltip-placement";
+import { TOOLTIP_GAP, tooltipBridgeRect } from "../../lib/tooltip-placement";
 import { portalViewportTop, TOOLTIP_HOVER_DELAY_MS } from "../../lib/useViewportTooltip";
 import { statusPulseRef } from "../../lib/status-pulse";
 import { useThreadPullRequestAttachments, type PullRequestAttachmentThread } from "../../lib/useThreadPullRequestAttachments";
@@ -216,6 +216,12 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     maxHeight: number;
     /** The side the chip that opened the list is on: each row's PR chip sits there. */
     chipSide: "left" | "right";
+    /**
+     * Beside the sidebar, the strip that fills the gap to its edge
+     * (`tooltipBridgeRect`), as the sidebar's other cards draw, so the
+     * pointer crosses into the list over nothing else.
+     */
+    bridge?: { left: number; top: number; width: number; height: number };
   }>();
   // The list is one of the sidebar's enterable cards: showing it closes the
   // thread's card, and the bridge's grace keeps it while the pointer heads
@@ -233,6 +239,13 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     (): void => sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current),
     [],
   );
+  // Join the bridge in the update that opens the list, not in an effect after
+  // it: the visible card closes before the list paints, and a pointer leaving
+  // in the frame before effects run still starts the list's grace.
+  const showOnBridge = (mode: OpenMode): void => {
+    openModeRef.current = mode;
+    sidebarPrCardBridge.shown(bridgeCardRef.current);
+  };
   // `hide` is `close`, set once it exists below.
   const dismissImmediately = useCallback((): void => {
     const card = bridgeCardRef.current;
@@ -331,15 +344,26 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       ? popover.offsetHeight - list.clientHeight + list.scrollHeight
       : popover.offsetHeight;
     const chip = trigger.getBoundingClientRect();
-    const region = hoverCardRegion(trigger);
-    const placed = (region && placeRollupPopoverBeside({
-      region: region.getBoundingClientRect(),
+    const region = hoverCardRegion(trigger)?.getBoundingClientRect();
+    const beside = region && placeRollupPopoverBeside({
+      region,
       chip,
       width: popover.offsetWidth,
       contentHeight,
       gap: TOOLTIP_GAP,
       viewport: { top: portalViewportTop(), width: window.innerWidth, height: window.innerHeight },
-    })) ?? placeRollupPopover({
+    });
+    // Measured from the popover's border box; the strip is placed from its padding box.
+    const gap = beside && tooltipBridgeRect(region, {
+      left: beside.left,
+      right: beside.left + popover.offsetWidth,
+      top: beside.top,
+      bottom: beside.top + Math.min(contentHeight, beside.maxHeight),
+    });
+    const bridge = gap
+      ? { ...gap, left: gap.left - popover.clientLeft, top: gap.top - popover.clientTop }
+      : undefined;
+    const placed = beside ?? placeRollupPopover({
       chip,
       width: popover.offsetWidth,
       contentHeight,
@@ -348,6 +372,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     // The rows' chips, and their ✕, sit on the side nearest the pointer.
     const next = {
       ...placed,
+      bridge,
       chipSide: (chip.left + chip.right) / 2 < placed.left + popover.offsetWidth / 2
         ? "left" as const
         : "right" as const,
@@ -358,6 +383,10 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       && current.left === next.left
       && current.maxHeight === next.maxHeight
       && current.chipSide === next.chipSide
+      && current.bridge?.left === next.bridge?.left
+      && current.bridge?.top === next.bridge?.top
+      && current.bridge?.width === next.bridge?.width
+      && current.bridge?.height === next.bridge?.height
         ? current
         : next);
   }, [open, groupCount, ordered.length, incomplete]);
@@ -425,7 +454,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     clearHoverTimer();
     cancelHoverDismiss();
     // The thread's card closes in the same update, so the two never paint together.
-    if (!open) sidebarPrCardBridge.takeOver(bridgeCardRef.current);
+    showOnBridge("pinned");
     setOpenMode("pinned");
     if (focusFirst) {
       // The rows exist after this commit.
@@ -718,7 +747,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             hoverTimerRef.current = null;
             if (sidebarPrCardBridge.hasPinnedCard()) return;
             // Close the thread's card in this update, not after the list's first paint.
-            sidebarPrCardBridge.takeOver(bridgeCardRef.current);
+            showOnBridge("hover");
             setOpenMode((current) => current ?? "hover");
           }, wait);
         }}
@@ -794,6 +823,9 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
               if (event.button === 0) setMenuTargetUrl(undefined);
             }}
           >
+            {position?.bridge ? (
+              <div aria-hidden="true" className="tooltip-hover-bridge" style={position.bridge} />
+            ) : null}
             <div className="pr-rollup-popover__head">
               <span className="pr-rollup-popover__eyebrow">
                 {countLabel} pull requests

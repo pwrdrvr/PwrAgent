@@ -570,6 +570,13 @@ describe("PrRollupChip", () => {
       expect(list.style.top).toBe("400px");
       // The rows' chips sit on the side the pointer comes from.
       expect(list).toHaveClass("pr-rollup-popover--chips-left");
+      // A strip fills the 10px gap from the sidebar's edge, as the sidebar's
+      // other cards draw it, so the way in crosses nothing else.
+      const strip = list.querySelector<HTMLElement>(":scope > .tooltip-hover-bridge")!;
+      expect(strip).not.toBeNull();
+      expect(strip).toHaveAttribute("aria-hidden", "true");
+      expect([strip.style.left, strip.style.width, strip.style.top, strip.style.height])
+        .toEqual(["-10px", "10px", "-400px", "900px"]);
     });
 
     // The list beside the sidebar is a row's width from its chip. A pointer
