@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -9,6 +8,12 @@ import type {
   RenderTranscriptPdfCoverResponse,
 } from "@pwragent/shared/contracts/agent";
 import { isResolvedThreadAssetPath } from "../app-server/thread-assets";
+import {
+  checkHostFilePathSafety,
+  readSafeRegularFileBounded,
+  resolveCanonicalPwragentRoots,
+  SAFE_READ_OPEN_FLAGS,
+} from "../host-path-safety";
 import { renderComposerPdfPreview } from "./composer-pdf-preview";
 
 const PDF_MAGIC = Buffer.from("%PDF-");
@@ -49,8 +54,7 @@ export type ReadRetainedTranscriptPdfChunkResponse = {
 type RetainedPdf = { resolvedPath: string; size: number; mtimeMs: number; fileVersion: string };
 type OpenRetainedPdf = RetainedPdf & { file: FileHandle };
 
-const READ_OPEN_FLAGS =
-  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const READ_OPEN_FLAGS = SAFE_READ_OPEN_FLAGS;
 
 function retainedFileVersion(info: {
   dev: number;
@@ -111,8 +115,19 @@ async function withRetainedPdf<T>(
   if (!candidate || !path.isAbsolute(candidate)) {
     throw new Error("This attachment has no retained copy.");
   }
+  if (!checkHostFilePathSafety(candidate, { allowProfileAssetSubdirectories: true }).ok) {
+    throw new Error("Only attachments retained with a thread can be previewed.");
+  }
   const resolvedPath = await realpath(candidate).catch(() => undefined);
-  if (!resolvedPath || !await isResolvedThreadAssetPath(resolvedPath)) {
+  const canonicalPwragentRoots = resolvedPath ? await resolveCanonicalPwragentRoots() : [];
+  if (
+    !resolvedPath
+    || !checkHostFilePathSafety(resolvedPath, {
+      allowProfileAssetSubdirectories: true,
+      canonicalPwragentRoots,
+    }).ok
+    || !await isResolvedThreadAssetPath(resolvedPath)
+  ) {
     throw new Error("Only attachments retained with a thread can be previewed.");
   }
   // NOFOLLOW rejects a symlink swapped in after realpath; NONBLOCK avoids
@@ -209,12 +224,12 @@ async function renderRetainedPdf({ resolvedPath, size }: RetainedPdf): Promise<R
   if (size > MAX_TRANSCRIPT_PDF_COVER_FILE_BYTES) {
     throw new Error("This PDF is too large to preview.");
   }
-  const file = await open(resolvedPath, "r");
-  let data: Buffer;
-  try {
-    data = await file.readFile();
-  } finally {
-    await file.close();
+  const { bytes: data } = await readSafeRegularFileBounded(resolvedPath, {
+    maxBytes: MAX_TRANSCRIPT_PDF_COVER_FILE_BYTES,
+    minBytes: PDF_MAGIC.byteLength,
+  });
+  if (!data.subarray(0, PDF_MAGIC.byteLength).equals(PDF_MAGIC)) {
+    throw new Error("The retained attachment is not a PDF.");
   }
   return await renderComposerPdfPreview({ data });
 }

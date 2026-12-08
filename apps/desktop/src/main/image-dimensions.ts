@@ -1,4 +1,5 @@
-import { open, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
+import { openSafeRegularFile } from "./host-path-safety";
 
 /**
  * An image's size as a browser reports it (`naturalWidth`/`naturalHeight`).
@@ -188,7 +189,7 @@ function i32le(bytes: Uint8Array, at: number): number {
  * opened or read, so a cache does not keep a transient failure.
  */
 export async function readImageFileDimensions(filePath: string): Promise<ImageDimensions | undefined> {
-  const handle = await open(filePath, "r");
+  const { handle } = await openSafeRegularFile(filePath);
   try {
     return await readImageDimensions(async (offset, length) => {
       const buffer = Buffer.alloc(length);
