@@ -740,7 +740,8 @@ function toRedactedCandidate(
     ...(githubStdio
       ? {
           githubHint: {
-            host: githubStdio.host,
+            ...(githubStdio.host ? { host: githubStdio.host } : {}),
+            enterprise: githubStdio.enterprise,
             server: "local" as const,
             ...(githubStdio.command ? { command: githubStdio.command } : {}),
           },
@@ -921,9 +922,11 @@ function buildCopyCreateRequestForEntry(
   });
   if (githubStdio) {
     throw new Error(
-      githubStdio.host === GITHUB_MCP_PUBLIC_HOST
+      !githubStdio.enterprise
         ? "GitHub's MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins & MCPs instead."
-        : `GitHub's MCP server for ${githubStdio.host} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.`,
+        : githubStdio.host
+          ? `GitHub's MCP server for ${githubStdio.host} is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.`
+          : "GitHub's Enterprise MCP server is built into PwrAgent. Use Set up GitHub Enterprise in Settings → Plugins & MCPs instead.",
     );
   }
 

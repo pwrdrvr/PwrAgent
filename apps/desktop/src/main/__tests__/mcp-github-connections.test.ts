@@ -500,8 +500,17 @@ describe("GitHub MCP connections", () => {
     });
     expect(describeGithubMcpConnection(connection)).toContain("Enterprise Server.");
 
-    // Removing the binary marks the saved row as Server missing.
+    // Removing the binary marks the saved row as Server missing, and testing by connectionId
+    // without repeating `host` still reports the Enterprise Server missing-binary guidance.
     fs.rmSync(path.join(fixture.binDir, "github-mcp-server"));
+    expect(await service.testGithubConnection({
+      connectionId: connection.id,
+      github: { account: "gh_cli", server: "local", toolsets: ["repos", "issues"], readOnly: false, skills: true },
+    })).toMatchObject({
+      ok: false,
+      problem: "not_found",
+      message: expect.stringContaining("Enterprise Server needs it on this computer"),
+    });
     const rows = await service.listConnections();
     const missingRow = rows.find((item) => item.id === connection.id)!;
     expect(missingRow).toMatchObject({ configured: false, githubSetupProblem: "server_missing" });

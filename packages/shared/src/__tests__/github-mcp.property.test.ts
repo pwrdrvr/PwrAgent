@@ -315,20 +315,31 @@ describe("GitHub Enterprise host parsing and deployment classification", () => {
     expect(extractGithubMcpStdioHost({
       command: "/opt/homebrew/bin/github-mcp-server",
       args: ["stdio", "--gh-host=https://github.acme.com"],
-    })).toEqual({ host: "github.acme.com", command: "/opt/homebrew/bin/github-mcp-server" });
+    })).toEqual({ host: "github.acme.com", enterprise: true, command: "/opt/homebrew/bin/github-mcp-server" });
     expect(extractGithubMcpStdioHost({
       command: "github-mcp-server",
       args: ["stdio", "--gh-host", "https://acme.ghe.com"],
-    })).toEqual({ host: "acme.ghe.com", command: "github-mcp-server" });
+    })).toEqual({ host: "acme.ghe.com", enterprise: true, command: "github-mcp-server" });
     expect(extractGithubMcpStdioHost({
       command: "github-mcp-server",
       args: ["stdio"],
       env: [{ name: "GITHUB_HOST", value: "https://git.corp.internal:8443" }],
-    })).toEqual({ host: "git.corp.internal:8443", command: "github-mcp-server" });
+    })).toEqual({ host: "git.corp.internal:8443", enterprise: true, command: "github-mcp-server" });
     expect(extractGithubMcpStdioHost({
       command: "github-mcp-server",
       args: ["stdio"],
-    })).toEqual({ host: "github.com", command: "github-mcp-server" });
+    })).toEqual({ host: "github.com", enterprise: false, command: "github-mcp-server" });
+    // Unexpanded env placeholders or invalid enterprise host values stay Enterprise with no host
+    // rather than silently collapsing to public github.com.
+    expect(extractGithubMcpStdioHost({
+      command: "github-mcp-server",
+      args: ["stdio", "--gh-host=${GITHUB_HOST}"],
+    })).toEqual({ enterprise: true, command: "github-mcp-server" });
+    expect(extractGithubMcpStdioHost({
+      command: "github-mcp-server",
+      args: ["stdio"],
+      env: [{ name: "GITHUB_HOST", value: "$GHE_HOST" }],
+    })).toEqual({ enterprise: true, command: "github-mcp-server" });
     expect(extractGithubMcpStdioHost({
       command: "npx",
       args: ["-y", "@modelcontextprotocol/server-filesystem"],

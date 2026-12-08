@@ -2151,7 +2151,8 @@ export type AgentMcpImportCandidate = {
   importHint?: AgentMcpImportHint;
   /** Prefill metadata when `importHint === "github_builtin"`. */
   githubHint?: {
-    host: string;
+    host?: string;
+    enterprise?: boolean;
     server: GithubMcpServerLocation;
     command?: string;
   };

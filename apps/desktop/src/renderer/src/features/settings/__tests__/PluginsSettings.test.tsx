@@ -2522,9 +2522,8 @@ describe("PluginsSettings GitHub connection", () => {
     expect(within(form).queryByText("api.githubcopilot.com")).not.toBeInTheDocument();
     expect(within(form).queryByText(/Signed in as/)).not.toBeInTheDocument();
 
-    // Empty host keeps Test enabled and reports Choose a host.
-    fireEvent.click(within(form).getByRole("button", { name: "Test" }));
-    expect(await within(form).findByRole("alert")).toHaveTextContent("Choose a host.");
+    // Empty host disables Test until a valid Enterprise host is chosen.
+    expect(within(form).getByRole("button", { name: "Test" })).toBeDisabled();
 
     // Rapid partial keystrokes do NOT trigger inspect for partial hosts (`github.a`, `github.ac`).
     const hostInput = within(form).getByRole("textbox", { name: "Host" });
@@ -2534,10 +2533,12 @@ describe("PluginsSettings GitHub connection", () => {
     fireEvent.change(hostInput, { target: { value: "github.acme.com" } });
     expect(inspectGithubMcpSetup).not.toHaveBeenCalled();
 
-    // Blurring commits immediately and triggers one host-scoped inspect + fixed local server card.
-    fireEvent.blur(hostInput);
+    // Pressing Enter during the debounce commits the typed host without submitting stale host state.
+    fireEvent.keyDown(hostInput, { key: "Enter" });
+    expect(desktopApi.testGithubMcpConnection).not.toHaveBeenCalled();
     await waitFor(() => expect(inspectGithubMcpSetup).toHaveBeenCalledWith({ host: "github.acme.com" }));
     expect(inspectGithubMcpSetup).toHaveBeenCalledTimes(1);
+    expect(within(form).getByRole("button", { name: "Test" })).toBeEnabled();
     expect(within(form).queryByRole("radiogroup", { name: "Server" })).not.toBeInTheDocument();
     expect(within(form).getByText(/GitHub hosts MCP servers for github\.com and GHE\.com tenants only/)).toBeInTheDocument();
     expect(await within(form).findByText(/Enterprise Server needs/)).toBeInTheDocument();
@@ -2545,6 +2546,13 @@ describe("PluginsSettings GitHub connection", () => {
     // Expanding "Use a copy at another path" reveals the Program input.
     fireEvent.click(within(form).getByRole("button", { name: "Use a copy at another path" }));
     expect(within(form).getByLabelText("Program")).toBeInTheDocument();
+
+    // A host with an explicit port switches to Personal access token and disables GitHub CLI sign-in.
+    fireEvent.change(hostInput, { target: { value: "git.acme.internal:8443" } });
+    fireEvent.blur(hostInput);
+    const cliRadio = await within(form).findByRole("radio", { name: /GitHub CLI sign-in/ });
+    expect(cliRadio).toBeDisabled();
+    expect(within(form).getByRole("radio", { name: /Personal access token/ })).toHaveAttribute("aria-checked", "true");
 
     // Typing github.com + blur flags public GitHub and offers switching to the public GitHub view.
     fireEvent.change(hostInput, { target: { value: "github.com" } });
@@ -2639,6 +2647,13 @@ describe("PluginsSettings GitHub connection", () => {
     fireEvent.click(within(hostGroup).getByRole("radio", { name: /acme\.ghe\.com/ }));
     expect(await within(dialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
 
+    // Switching to Another host (empty) and then re-selecting acme.ghe.com must re-inspect
+    // and settle instead of hanging permanently on "Checking…".
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /Another host/ }));
+    expect(within(dialog).getByText("Choose a host to see the account and server options.")).toBeInTheDocument();
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /acme\.ghe\.com/ }));
+    expect(await within(dialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+
     fireEvent.click(within(hostGroup).getByRole("radio", { name: /github\.acme\.com/ }));
     expect(within(dialog).getByRole("radio", { name: /GitHub CLI sign-in/ })).toHaveTextContent("Checking…");
     expect(within(dialog).queryByText("Couldn't check")).not.toBeInTheDocument();
@@ -2649,6 +2664,24 @@ describe("PluginsSettings GitHub connection", () => {
       discovery: "ready",
     });
     expect(await within(dialog).findByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
+
+    // Closing Enterprise modal and switching between two Edit dialogs clears stale githubInspect.cli.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(within(customRow).getByRole("button", { name: "Edit" }));
+    const editTenant = screen.getByRole("dialog", { name: /Edit/ });
+    expect(await within(editTenant).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+    fireEvent.click(within(editTenant).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(within(defaultRow).getByRole("button", { name: "Edit" }));
+    const editGhes = screen.getByRole("dialog", { name: /Edit/ });
+    expect(within(editGhes).getByRole("radio", { name: /GitHub CLI sign-in/ })).toHaveTextContent("Checking…");
+    expect(within(editGhes).queryByText("Signed in as @slee_acme")).not.toBeInTheDocument();
+    resolveSecondInspect({
+      cli: { source: "gh_cli", state: "signed_out" },
+      enterpriseHosts: discovered,
+      discovery: "ready",
+    });
+    expect(await within(editGhes).findByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
   });
 
   it("hands off a probed GHE.com tenant URL from Custom server into GitHub Enterprise setup", async () => {

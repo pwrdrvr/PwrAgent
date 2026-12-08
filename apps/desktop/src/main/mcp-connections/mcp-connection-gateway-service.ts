@@ -1435,16 +1435,16 @@ export class McpConnectionGatewayService {
       return { ok: false, problem: "invalid", message: "That connection is not a GitHub connection." };
     }
     const startedAt = Date.now();
+    const effectiveInput = existing && request.github && request.github.host === undefined && existing.github?.host
+      ? { ...request.github, host: existing.github.host }
+      : request.github;
     let prepared: { github: GithubMcpSettings; token?: string };
     try {
-      const effectiveInput = existing && request.github && request.github.host === undefined && existing.github?.host
-        ? { ...request.github, host: existing.github.host }
-        : request.github;
       prepared = await this.prepareGithubSettings(effectiveInput);
     } catch (error) {
       const problem = error instanceof McpStdioLaunchError
         && (error.problem === "not_found" || error.problem === "not_executable") ? "not_found" : "invalid";
-      const requestedHost = githubMcpHost(request.github);
+      const requestedHost = githubMcpHost(effectiveInput);
       const message = problem === "not_found" && githubMcpDeployment(requestedHost) === "server"
         ? "github-mcp-server isn't installed. Enterprise Server needs it on this computer: install it from GitHub's releases, or point Program at your copy."
         : error instanceof Error ? error.message : String(error);

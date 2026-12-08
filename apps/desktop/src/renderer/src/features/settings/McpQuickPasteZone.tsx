@@ -122,10 +122,10 @@ export function McpQuickPasteZone(props: {
         : stdioGithub
           ? {
               name: draft.suggestedName,
-              host: stdioGithub.host,
+              ...(stdioGithub.host ? { host: stdioGithub.host } : {}),
               server: "local",
               ...(stdioGithub.command ? { command: stdioGithub.command } : {}),
-              enterprise: stdioGithub.host !== GITHUB_MCP_PUBLIC_HOST,
+              enterprise: stdioGithub.enterprise,
             }
           : undefined;
       setMultiDrafts(undefined);

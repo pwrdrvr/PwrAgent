@@ -406,7 +406,7 @@ export function extractGithubMcpStdioHost(input: {
   command?: string;
   args?: readonly string[];
   env?: ReadonlyArray<{ name: string; value?: string }>;
-}): { host: string; command?: string } | undefined {
+}): { host?: string; enterprise: boolean; command?: string } | undefined {
   const command = input.command?.trim();
   if (!command) return undefined;
   const base = command.split(/[\\/]/).pop()?.toLowerCase();
@@ -430,12 +430,15 @@ export function extractGithubMcpStdioHost(input: {
     rawHost = input.env?.find((entry) => entry.name === GITHUB_MCP_HOST_ENV)?.value;
   }
   if (!rawHost?.trim()) {
-    return { host: GITHUB_MCP_PUBLIC_HOST, command };
+    return { host: GITHUB_MCP_PUBLIC_HOST, enterprise: false, command };
   }
   const parsed = parseGithubHostInput(rawHost);
-  if ("host" in parsed) return { host: parsed.host, command };
-  if (parsed.error === "public") return { host: GITHUB_MCP_PUBLIC_HOST, command };
-  return { host: GITHUB_MCP_PUBLIC_HOST, command };
+  if ("host" in parsed) return { host: parsed.host, enterprise: true, command };
+  if (parsed.error === "public") return { host: GITHUB_MCP_PUBLIC_HOST, enterprise: false, command };
+  // A non-empty `--gh-host` or `GITHUB_HOST` that did not parse as public GitHub
+  // (e.g. an unexpanded `${GITHUB_HOST}` placeholder) targets Enterprise rather
+  // than public github.com; leave `host` unset so the Enterprise form asks for it.
+  return { enterprise: true, command };
 }
 
 /**

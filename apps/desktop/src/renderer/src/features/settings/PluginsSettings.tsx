@@ -623,8 +623,7 @@ export function PluginsSettings(props: {
     open: connectionEdit !== undefined,
     onClose: () => {
       if (!connectionPending) {
-        setConnectionEdit(undefined);
-        setConnectionEditTest(undefined);
+        closeConnectionEdit();
       }
     },
   });
@@ -1506,7 +1505,10 @@ export function PluginsSettings(props: {
       return;
     }
     const discoverOnly = githubEnterpriseOpen && !activeGithubInspectHost;
-    if (discoverOnly && githubEnterpriseDiscoveredRef.current) return;
+    if (discoverOnly && githubEnterpriseDiscoveredRef.current) {
+      lastInspectedKeyRef.current = undefined;
+      return;
+    }
     const key = discoverOnly
       ? "github-enterprise\u0000discover"
       : `${storeView ?? "edit"}\u0000${activeGithubInspectHost ?? ""}`;
@@ -1862,6 +1864,10 @@ export function PluginsSettings(props: {
     setConnectionEdit(undefined);
     setConnectionEditTest(undefined);
     setGithubEditTest(undefined);
+    githubInspectSeqRef.current += 1;
+    lastInspectedKeyRef.current = undefined;
+    setGithubInspect(undefined);
+    setGithubInspecting(false);
   };
 
   const saveConnectionEdit = async () => {
@@ -2273,6 +2279,13 @@ export function PluginsSettings(props: {
           ? remoteConnectionDraftFromRecord(connection)
           : undefined;
         setConnectionEditOAuthExpanded(Boolean(connection.oauthClient));
+        if (connection.github) {
+          githubInspectSeqRef.current += 1;
+          lastInspectedKeyRef.current = undefined;
+          setGithubInspect(undefined);
+          setGithubInspecting(true);
+          setGithubEditTest(undefined);
+        }
         setConnectionEdit({
           connectionId: connection.id,
           displayName: connection.displayName,
@@ -2603,11 +2616,17 @@ export function PluginsSettings(props: {
                   githubAutoFilledNameRef.current = undefined;
                   setGithubName("");
                 }
+                lastInspectedKeyRef.current = undefined;
                 setGithubInspect((current) => current ? {
                   ...current,
                   cli: undefined,
                 } : current);
-                if (next.host.trim()) setGithubInspecting(true);
+                if (next.host.trim()) {
+                  setGithubInspecting(true);
+                } else {
+                  githubInspectSeqRef.current += 1;
+                  setGithubInspecting(false);
+                }
               }
             }}
             onSwitchToPublicGithub={() => openGithubSetup({
@@ -2690,7 +2709,7 @@ export function PluginsSettings(props: {
           className="button button--secondary"
           disabled={
             Boolean(connectionPending)
-            || !githubConnectionDraftReady(githubDraft)
+            || !githubConnectionDraftReady(githubDraft, { requireHost: githubEnterpriseOpen })
           }
           type="submit"
         >

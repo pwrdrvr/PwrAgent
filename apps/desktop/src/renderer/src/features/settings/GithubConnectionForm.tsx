@@ -596,12 +596,12 @@ export function GithubEnterpriseHostField(props: {
               onChange={(event) => handleInputChange(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
-                  if (debounceTimerRef.current !== undefined) {
-                    commitHostInput(draft.hostInput);
-                  }
+                  const hadPendingDebounce = debounceTimerRef.current !== undefined;
                   const liveParsed = parseGithubHostInput(draft.hostInput);
-                  if ("error" in liveParsed && liveParsed.error !== "empty") {
+                  const committedMatches = "host" in liveParsed && liveParsed.host === draft.host;
+                  if (hadPendingDebounce || !committedMatches) {
                     event.preventDefault();
+                    commitHostInput(draft.hostInput);
                   }
                 }
               }}
@@ -667,7 +667,8 @@ export function GithubConnectionFields(props: {
   const hostedHost = githubMcpHostedHost(host) ?? GITHUB_MCP_HOSTED_HOST;
   const hasPort = githubMcpHostHasPort(host);
   const account = draftAccount(draft, props.inspect, props.test);
-  const accountGroup = useChoiceGroup(ACCOUNTS, draft.account, (next) => change({ account: next }));
+  const availableAccounts: readonly GithubMcpAccountSource[] = hasPort ? ["token"] : ACCOUNTS;
+  const accountGroup = useChoiceGroup(availableAccounts, draft.account, (next) => change({ account: next }));
   const serverGroup = useChoiceGroup(SERVERS, draft.server, (next) => change({ server: next }));
   const cli = props.test?.account?.source === "gh_cli" ? props.test.account : props.inspect?.cli;
   const cliLine = cliStatus(props.inspecting, cli, hasPort);
@@ -716,13 +717,15 @@ export function GithubConnectionFields(props: {
           <div aria-labelledby={`${id}-account`} className="settings-mcp-local__control" role="radiogroup">
             <ChoiceCard
               buttonRef={accountGroup.ref("gh_cli")}
-              disabled={disabled}
+              disabled={disabled || hasPort}
               selected={draft.account === "gh_cli"}
               status={cliLine?.text}
               statusTone={cliLine?.tone}
               title="GitHub CLI sign-in"
               onKeyDown={accountGroup.onKeyDown}
-              onSelect={() => change({ account: "gh_cli" })}
+              onSelect={() => {
+                if (!hasPort) change({ account: "gh_cli" });
+              }}
             >
               {hasPort ? (
                 <>
