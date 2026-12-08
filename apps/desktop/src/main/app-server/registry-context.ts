@@ -63,7 +63,9 @@ export type RegistryMessagingStore = Pick<BackendRegistryOverlayStoreLike, "appe
 export type RegistryLaunchpadStore = Pick<BackendRegistryOverlayStoreLike,
   "getDirectoryLaunchpad" | "getLaunchpadDefaults" | "mutateDirectoryLaunchpad" | "resetDirectoryLaunchpad"
   | "setLaunchpadDefaults"
-> & Partial<Pick<BackendRegistryOverlayStoreLike, "adoptLegacyRemoteDirectoryLaunchpad">>;
+> & Partial<Pick<BackendRegistryOverlayStoreLike,
+  "adoptLegacyRemoteDirectoryLaunchpad" | "rememberLaunchpadStickyState"
+>>;
 
 export type RegistryDirectoryStore = Pick<BackendRegistryOverlayStoreLike,
   "addLinkedDirectory" | "removeLinkedDirectory" | "replaceWorkspaceLinkedDirectory"

@@ -203,7 +203,12 @@ import { isDeepStrictEqual } from "node:util";
 import { RemoteNavigationPageBaselines } from "../federation/remote-navigation-page-baselines";
 import { readRemoteNavigationPageWithinBudget } from "../federation/federation-navigation-query";
 import { OneTimeProfileNotice } from "../notices/one-time-profile-notice";
-import { navigationLaunchpadProviderKey, type NavigationLaunchpadDefaults } from "@pwragent/shared/contracts/navigation";
+import {
+  isSubthreadLaunchpadKey,
+  navigationLaunchpadProviderKey,
+  projectNavigationLaunchpadProviderSettings,
+  type NavigationLaunchpadDefaults,
+} from "@pwragent/shared/contracts/navigation";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import type {
   MarkNavigationDirectorySeenRequest,
@@ -420,7 +425,6 @@ import {
   type SetThreadToolIncidentNoticeRequest,
   type SetThreadToolIncidentNoticeResponse,
 } from "@pwragent/shared/contracts/tool-output-incidents";
-import { type BackendSummary } from "@pwragent/shared/contracts/backend";
 import { type AutomationThreadSummary } from "@pwragent/shared/contracts/automations";
 import {
   type PrAutoDispatchBudgetConfig,
@@ -483,7 +487,6 @@ import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-
 import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { rankInboxThreadKeys } from "@pwragent/shared/inbox";
-import { resolveNewThreadBackend } from "@pwragent/shared/backend-selection";
 import { readLocalNavigationDirectoryIndex } from "./navigation-directory-index";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { readWorktreeImage } from "../app-server/worktree-image-reader";
@@ -799,93 +802,179 @@ function preferredBackendFallback(
     : {};
 }
 
+function hasViewerUnsentDraftContent(draft: NavigationLaunchpadDraft): boolean {
+  return (
+    draft.prompt.trim().length > 0
+    || (draft.imageAttachments?.length ?? 0) > 0
+    || (draft.fileAttachments?.length ?? 0) > 0
+    || draft.agent !== undefined
+    || draft.agentPresetId !== undefined
+  );
+}
+
 /**
- * The viewer's draft for a thread another instance runs, switched to a
- * provider that instance can start.
+ * Reconcile a viewer's peer launchpad draft against the owning instance's
+ * canonical sticky launchpad state.
  *
- * The viewer stores the draft and resolves its provider against its own
- * providers: its sticky default, the request's `preferredBackend`, or what
- * the draft already held. That can name one the owner lacks, such as this
- * instance's Claude on a peer without a Claude sign-in, and the thread could
- * not start. The owner resolves `preferredBackend` to itself whenever it can
- * start it, so its `defaults.backend` answers the question when the owner was
- * asked about the draft's provider. Otherwise the owner's provider list does,
- * by the rule the owner itself applies, without a second ensure there.
- *
- * A provider the owner can start stays. So does a draft whose settings the
- * operator picked (`settingsTouchedAt`): that choice is theirs to change.
+ * The viewer stores only its local unsent draft text/attachments and
+ * in-progress composer edits; sticky launchpad settings belong to the owning
+ * instance. Untouched viewer drafts always adopt the owner's sticky settings
+ * (provider, model, access, workspace mode, base branch, environment, and
+ * per-provider defaults). A viewer draft with unsent text keeps its local
+ * choices, while an empty viewer draft whose owner's sticky state changed
+ * since it last synced refreshes to the owner's newer sticky state.
  */
 async function resolveRemoteLaunchpadSettings(params: {
+  directoryKey: string;
+  directoryKind: EnsureDirectoryLaunchpadRequest["directoryKind"];
+  directoryPath: string | undefined;
   localResponse: EnsureDirectoryLaunchpadResponse;
   ownerResponse: EnsureDirectoryLaunchpadResponse;
+  ownerGitStatus: NavigationDirectoryGitStatus | null | undefined;
   preferredBackend: AppServerBackendKind | undefined;
-  listOwnerBackends: () => Promise<BackendSummary[]>;
-  /** Seeds the stored draft only while it still holds `from`, untouched. */
+  /** Seeds or refreshes the viewer's stored peer draft under an atomic guard. */
   updateDraftSettings: (
-    from: AppServerBackendKind,
     patch: Partial<NavigationLaunchpadDraft>,
     ownerProviderSettings: NavigationLaunchpadDefaults["providerSettings"],
+    options: {
+      clearSettingsTouched?: boolean;
+      onlyIf: (current: NavigationLaunchpadDraft) => boolean;
+    },
   ) => Promise<NavigationLaunchpadDraft>;
-}): Promise<EnsureDirectoryLaunchpadResponse> {
-  const { localResponse, ownerResponse } = params;
-  const draftBackend = localResponse.launchpad.backend;
-  if (localResponse.launchpad.settingsTouchedAt !== undefined) {
-    return localResponse;
-  }
-  let ownerBackend: AppServerBackendKind | undefined =
-    ownerResponse.defaults.backend;
-  if (ownerBackend !== draftBackend && params.preferredBackend !== draftBackend) {
-    try {
-      // Undefined while the owner can start nothing (discovery still
-      // running): keep the draft rather than guess.
-      ownerBackend = resolveNewThreadBackend(
-        await params.listOwnerBackends(),
-        draftBackend,
-      )?.kind;
-    } catch (error) {
-      // The draft is already stored; keep it rather than fail the open.
-      appServerLog.warn("remote_launchpad_backend_check_failed", {
-        backend: draftBackend,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return localResponse;
-    }
-  }
-  if (!ownerBackend) {
-    return localResponse;
-  }
-  // The viewer stores the prompt, but automatic model settings belong to the
-  // owner. Its independent draft may have edits, so take resolved defaults.
-  // Seed every provider from the owner's learned settings so switching
-  // providers in a fresh draft uses the owner's catalog and prior choices.
-  const ownerProviderSettings = ownerResponse.defaults.providerSettings;
-  const defaults = ownerResponse.defaults.backend === ownerBackend
-    ? ownerResponse.defaults
-    : ownerProviderSettings?.[ownerBackend];
-  const codexModelProviderId = ownerResponse.defaults.backend === ownerBackend
-    ? ownerResponse.defaults.codexModelProviderId
+}): Promise<{ response: EnsureDirectoryLaunchpadResponse; ownerSettingsKey: string }> {
+  const { localResponse, ownerResponse, ownerGitStatus } = params;
+  const ownerLaunchpad = projectNavigationLaunchpadProviderSettings(ownerResponse.launchpad);
+  const ownerDefaults = projectNavigationLaunchpadProviderSettings(ownerResponse.defaults);
+  const isSubthread = isSubthreadLaunchpadKey(params.directoryKey);
+  const useDirectorySticky =
+    !isSubthread
+    && ownerLaunchpad.settingsTouchedAt !== undefined
+    && (params.preferredBackend === undefined || ownerLaunchpad.backend === ownerDefaults.backend);
+  const providerSource = useDirectorySticky ? ownerLaunchpad : ownerDefaults;
+  const ownerBackend = providerSource.backend;
+  const ownerProviderSettings = {
+    ...(ownerDefaults.providerSettings ?? {}),
+    ...(useDirectorySticky ? (ownerLaunchpad.providerSettings ?? {}) : {}),
+  };
+  const codexModelProviderId = ownerBackend === "codex" ? providerSource.codexModelProviderId : undefined;
+  const codexSkillProfileId = ownerBackend === "codex" ? providerSource.codexSkillProfileId : undefined;
+  const isDirectory = params.directoryKind === "directory" && Boolean(params.directoryPath);
+  const ownerWorkMode = isDirectory
+    ? (providerSource.workMode ?? ownerLaunchpad.workMode ?? ownerDefaults.workMode ?? "local")
+    : "local";
+  const localDraft = localResponse.launchpad;
+  const hasUnsentContent = hasViewerUnsentDraftContent(localDraft);
+  const ownerBranchName = isDirectory
+    ? reconcileRemoteLaunchpadBranch(ownerLaunchpad.branchName, ownerGitStatus)
     : undefined;
-  const activeProvider = navigationLaunchpadProviderKey({ backend: ownerBackend, model: defaults?.model, codexModelProviderId });
+  const effectiveBranchName =
+    hasUnsentContent && localDraft.branchName !== undefined
+      ? reconcileRemoteLaunchpadBranch(localDraft.branchName, ownerGitStatus)
+      : ownerBranchName;
+  const ownerEnvironmentId = ownerLaunchpad.codexEnvironmentId;
+  const stickyPatch: Partial<NavigationLaunchpadDraft> = {
+    backend: ownerBackend,
+    codexModelProviderId,
+    codexSkillProfileId,
+    executionMode: providerSource.executionMode,
+    model: providerSource.model,
+    reasoningEffort: providerSource.reasoningEffort,
+    serviceTier: providerSource.serviceTier,
+    fastMode: providerSource.fastMode,
+    acpRuntime: providerSource.acpRuntime,
+    workMode: ownerWorkMode,
+    ...(!hasUnsentContent ? { branchName: effectiveBranchName } : {}),
+    ...(ownerEnvironmentId !== undefined
+      ? {
+          codexEnvironmentId: ownerEnvironmentId,
+          codexEnvironmentExecutionTarget: ownerLaunchpad.codexEnvironmentExecutionTarget ?? "local",
+          codexEnvironmentActionId: ownerLaunchpad.codexEnvironmentActionId,
+        }
+      : localDraft.codexEnvironmentId !== undefined
+        && ownerLaunchpad.settingsTouchedAt !== undefined
+        ? {
+            codexEnvironmentId: undefined,
+            codexEnvironmentExecutionTarget: undefined,
+            codexEnvironmentActionId: undefined,
+          }
+        : {}),
+    ...(ownerLaunchpad.prAutoDispatchEnabled !== undefined
+      ? { prAutoDispatchEnabled: ownerLaunchpad.prAutoDispatchEnabled }
+      : {}),
+    ...(ownerLaunchpad.tokenMiserEnabled !== undefined
+      ? { tokenMiserEnabled: ownerLaunchpad.tokenMiserEnabled }
+      : {}),
+    ...(ownerLaunchpad.mcpConnectionIds !== undefined
+      ? {
+          mcpConnectionIds: ownerLaunchpad.mcpConnectionIds,
+          mcpConnectionIdsFromDefaults: ownerLaunchpad.mcpConnectionIdsFromDefaults,
+        }
+      : {}),
+    ...(ownerLaunchpad.mcpProviderServersEnabled !== undefined
+      ? { mcpProviderServersEnabled: ownerLaunchpad.mcpProviderServersEnabled }
+      : {}),
+  };
+  const ownerSettingsKey = JSON.stringify({
+    ...stickyPatch,
+    branchName: ownerBranchName,
+    providerSettings: ownerProviderSettings,
+  });
+
+  const isUntouched = localDraft.settingsTouchedAt === undefined;
+  const ownerMovedForwardOnEmptyDraft =
+    !isUntouched
+    && !hasUnsentContent
+    && localDraft.syncedOwnerSettingsKey !== undefined
+    && localDraft.syncedOwnerSettingsKey !== ownerSettingsKey;
+  if (!isUntouched && !ownerMovedForwardOnEmptyDraft) {
+    return { response: localResponse, ownerSettingsKey };
+  }
+
+  const activeProvider = navigationLaunchpadProviderKey({
+    backend: ownerBackend,
+    model: stickyPatch.model,
+    codexModelProviderId,
+  });
   const inactive = (settings: NavigationLaunchpadDefaults["providerSettings"]) =>
     Object.fromEntries(Object.entries(settings ?? {}).filter(([provider]) => provider !== activeProvider));
-  const providerSettingsChanged = ownerProviderSettings !== undefined
-    && !isDeepStrictEqual(inactive(ownerProviderSettings), inactive(localResponse.launchpad.providerSettings));
-  const patch: Partial<NavigationLaunchpadDraft> = {
-    ...(ownerBackend !== draftBackend ? { backend: ownerBackend } : {}),
-    ...(codexModelProviderId !== localResponse.launchpad.codexModelProviderId ? { codexModelProviderId } : {}),
-    model: defaults?.model,
-    reasoningEffort: defaults?.reasoningEffort,
-    serviceTier: defaults?.serviceTier,
-    fastMode: defaults?.fastMode,
-    acpRuntime: defaults?.acpRuntime,
-  };
-  if (!providerSettingsChanged && Object.entries(patch).every(([key, value]) =>
-    isDeepStrictEqual(localResponse.launchpad[key as keyof NavigationLaunchpadDraft], value))) {
-    return localResponse;
+  const hasOwnerProviders = Object.keys(ownerProviderSettings).length > 0;
+  const providerSettingsChanged =
+    !isDeepStrictEqual(inactive(ownerProviderSettings), inactive(localDraft.providerSettings));
+  const fieldsChanged = Object.entries(stickyPatch).some(([key, value]) => {
+    const currentValue = key === "workMode"
+      ? (localDraft.workMode ?? "local")
+      : localDraft[key as keyof NavigationLaunchpadDraft];
+    return !isDeepStrictEqual(currentValue, value);
+  });
+  if (!ownerMovedForwardOnEmptyDraft && !providerSettingsChanged && !fieldsChanged) {
+    return { response: localResponse, ownerSettingsKey };
   }
+
+  const patch: Partial<NavigationLaunchpadDraft> = {
+    ...stickyPatch,
+    syncedOwnerSettingsKey: ownerSettingsKey,
+  };
+  const previousSyncedKey = localDraft.syncedOwnerSettingsKey;
+  const updated = await params.updateDraftSettings(
+    patch,
+    hasOwnerProviders || Object.keys(localDraft.providerSettings ?? {}).length > 0
+      ? ownerProviderSettings
+      : undefined,
+    {
+      clearSettingsTouched: ownerMovedForwardOnEmptyDraft,
+      onlyIf: ownerMovedForwardOnEmptyDraft
+        ? (current) =>
+            !hasViewerUnsentDraftContent(current)
+            && current.syncedOwnerSettingsKey === previousSyncedKey
+        : (current) => current.settingsTouchedAt === undefined,
+    },
+  );
   return {
-    ...localResponse,
-    launchpad: await params.updateDraftSettings(draftBackend, patch, ownerProviderSettings),
+    response: {
+      ...localResponse,
+      launchpad: updated,
+    },
+    ownerSettingsKey,
   };
 }
 
@@ -11047,15 +11136,18 @@ class DesktopAppServerService {
           ? { currentBranch: request.currentBranch }
           : undefined);
       const registry = getDesktopBackendRegistry();
+      const resolvedDirectoryKind =
+        ownerResponse?.launchpad.directoryKind ?? request.directoryKind;
+      const resolvedDirectoryLabel =
+        ownerResponse?.launchpad.directoryLabel ?? request.directoryLabel;
+      const resolvedDirectoryPath =
+        ownerResponse?.launchpad.directoryPath ?? request.directoryPath;
       const localResponse = await registry.ensureDirectoryLaunchpad(
         {
           ...ownerRequest,
-          directoryKind:
-            ownerResponse?.launchpad.directoryKind ?? request.directoryKind,
-          directoryLabel:
-            ownerResponse?.launchpad.directoryLabel ?? request.directoryLabel,
-          directoryPath:
-            ownerResponse?.launchpad.directoryPath ?? request.directoryPath,
+          directoryKind: resolvedDirectoryKind,
+          directoryLabel: resolvedDirectoryLabel,
+          directoryPath: resolvedDirectoryPath,
           currentBranch: undefined,
         },
         {
@@ -11064,49 +11156,49 @@ class DesktopAppServerService {
           owner: federationTarget,
         },
       );
-      const resolvedLocalResponse = ownerResponse
+      const resolved = ownerResponse
         ? await resolveRemoteLaunchpadSettings({
+            directoryKey: request.directoryKey,
+            directoryKind: resolvedDirectoryKind,
+            directoryPath: resolvedDirectoryPath,
             localResponse,
             ownerResponse,
+            ownerGitStatus,
             preferredBackend: request.preferredBackend,
-            listOwnerBackends: async () =>
-              (await federationRuntime
-                .remoteBackend(federationTarget)
-                .listBackends({ includeUnavailable: true })).backends,
-            updateDraftSettings: async (from, patch, ownerProviderSettings) =>
+            updateDraftSettings: async (patch, ownerProviderSettings, options) =>
               (await registry.updateDirectoryLaunchpad(
                 { directoryKey: request.directoryKey, patch },
                 {
                   skipFilesystemInspection: true,
                   ...(ownerProviderSettings ? { ownerProviderSettings } : {}),
-                  // The owner was asked over the wire; an operator pick made
-                  // meanwhile, here or in another window, is theirs.
-                  onlyIf: (current) =>
-                    current.backend === from
-                    && current.settingsTouchedAt === undefined,
+                  ...(options.clearSettingsTouched ? { clearSettingsTouched: true } : {}),
+                  onlyIf: options.onlyIf,
                   owner: federationTarget,
                 },
               )).launchpad,
           })
-        : localResponse;
+        : { response: localResponse, ownerSettingsKey: undefined };
+      const resolvedLocalResponse = resolved.response;
       const branchName = reconcileRemoteLaunchpadBranch(
         resolvedLocalResponse.launchpad.branchName,
         ownerGitStatus,
       );
       return {
         ...resolvedLocalResponse,
+        defaults: ownerResponse?.defaults ?? resolvedLocalResponse.defaults,
         launchpad: {
           ...resolvedLocalResponse.launchpad,
           federationTarget,
-          directoryKind:
-            ownerResponse?.launchpad.directoryKind ?? request.directoryKind,
-          directoryLabel:
-            ownerResponse?.launchpad.directoryLabel ?? request.directoryLabel,
-          directoryPath:
-            ownerResponse?.launchpad.directoryPath ?? request.directoryPath,
+          directoryKind: resolvedDirectoryKind,
+          directoryLabel: resolvedDirectoryLabel,
+          directoryPath: resolvedDirectoryPath,
           codexEnvironmentOptions:
             ownerResponse?.launchpad.codexEnvironmentOptions,
           branchName,
+          ...(resolved.ownerSettingsKey !== undefined
+            && resolvedLocalResponse.launchpad.syncedOwnerSettingsKey === undefined
+            ? { syncedOwnerSettingsKey: resolved.ownerSettingsKey }
+            : {}),
         },
         gitStatus: ownerGitStatus,
         // The owner resolved its defaults from `preferredBackend` against its

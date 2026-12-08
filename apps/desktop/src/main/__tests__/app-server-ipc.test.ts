@@ -16816,7 +16816,10 @@ describe("app server ipc", () => {
     expect(federationMock.remoteBackend.ensureDirectoryLaunchpad).toHaveBeenCalledTimes(1);
     expect(federationMock.remoteBackend.listBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
-      { directoryKey: request.directoryKey, patch: { backend: "codex" } },
+      {
+        directoryKey: request.directoryKey,
+        patch: expect.objectContaining({ backend: "codex" }),
+      },
       expect.objectContaining({ skipFilesystemInspection: true }),
     );
 
@@ -16861,9 +16864,15 @@ describe("app server ipc", () => {
       expect(await ensure({}, request)).toMatchObject({ launchpad: {
         model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, prompt: "Investigate", providerSettings,
       } });
-      expect(updateDirectoryLaunchpad).toHaveBeenCalledWith({ directoryKey, patch: {
-        model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, acpRuntime: undefined,
-      } }, expect.objectContaining({ owner: federationTarget, ownerProviderSettings: providerSettings, onlyIf: expect.any(Function) }));
+      expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
+        {
+          directoryKey,
+          patch: expect.objectContaining({
+            model: "owner-model", reasoningEffort: "low", fastMode: false, serviceTier: undefined, acpRuntime: undefined,
+          }),
+        },
+        expect.objectContaining({ owner: federationTarget, ownerProviderSettings: providerSettings, onlyIf: expect.any(Function) }),
+      );
       const onlyIf = (updateDirectoryLaunchpad.mock.calls[0] as unknown as [unknown,
         { onlyIf: (current: object) => boolean }])[1].onlyIf;
       expect(onlyIf({ ...local.launchpad, settingsTouchedAt: 200 })).toBe(false);
@@ -16938,13 +16947,13 @@ describe("app server ipc", () => {
     }
   });
 
-  it("resolves a remote draft's provider against the owner's providers", async () => {
+  it("adopts the owner's sticky provider and settings for untouched remote drafts", async () => {
     const { NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL } = await import("../../shared/ipc");
     const federationTarget = { scope: "remote" as const, instanceId: "owner_one" };
     const directoryKey = "workspace:/Users/fixture/.pwragent/projects";
     const draft = (
       backend: "claude" | "codex",
-      extra: { settingsTouchedAt?: number } = {},
+      extra: { settingsTouchedAt?: number; prompt?: string } = {},
     ) => ({
       launchpad: {
         directoryKey,
@@ -16961,15 +16970,8 @@ describe("app server ipc", () => {
       },
       defaults: { backend, executionMode: "auto" },
     });
-    const backend = (kind: "claude" | "codex", available = true) => ({
-      kind,
-      label: kind,
-      available,
-      capabilities: { createThread: true },
-      executionModes: [{ mode: "default", label: "Default", available: true }],
-    });
-    // A new top-level draft names no provider: each side takes its own
-    // sticky default, Claude on this viewer and Codex on the owner.
+    // A new top-level draft names no provider: the owner's sticky launchpad
+    // state (Codex) is authoritative over this viewer's local default (Claude).
     const request = {
       federationTarget,
       directoryKey,
@@ -16982,19 +16984,18 @@ describe("app server ipc", () => {
     registerAppServerIpcHandlers();
     const ensure = handlers.get(NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL)!;
 
-    // The owner's default says nothing about Claude, so its provider list
-    // is read, not a second ensure. Without a Claude sign-in it has Codex.
+    // Untouched viewer draft holding viewer-local Claude adopts the owner's
+    // sticky Codex without an extra listBackends round-trip.
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex"), backend("claude", false)],
-    });
     ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
     const switched = await ensure({}, request);
     expect(ownerEnsure).toHaveBeenCalledTimes(1);
-    expect(ownerBackends).toHaveBeenCalledWith({ includeUnavailable: true });
+    expect(ownerBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
-      { directoryKey, patch: { backend: "codex" } },
+      {
+        directoryKey,
+        patch: expect.objectContaining({ backend: "codex" }),
+      },
       expect.objectContaining({ skipFilesystemInspection: true }),
     );
     expect(switched).toMatchObject({
@@ -17008,69 +17009,28 @@ describe("app server ipc", () => {
       { onlyIf: (current: object) => boolean },
     ])[1].onlyIf;
     expect(onlyIf(draft("claude").launchpad)).toBe(true);
-    expect(onlyIf(draft("codex").launchpad)).toBe(false);
     expect(onlyIf(draft("claude", { settingsTouchedAt: 60 }).launchpad)).toBe(false);
 
-    // An owner that can start Claude keeps it, whatever its own default.
+    // When the viewer already matches the owner's sticky settings, no write runs.
     ownerEnsure.mockReset();
     ownerBackends.mockReset();
     updateDirectoryLaunchpad.mockClear();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex"), backend("claude")],
-    });
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // An owner that can start nothing yet (discovery still running) is
-    // no reason to replace the draft's provider.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockResolvedValueOnce({
-      fetchedAt: 1,
-      backends: [backend("codex", false), backend("claude", false)],
-    });
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // A provider the owner already resolved to needs no second question.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
     ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("codex"));
     await ensure({}, request);
     expect(ownerBackends).not.toHaveBeenCalled();
     expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
 
-    // Settings the operator picked in this draft are theirs to change.
+    // Settings the operator picked in an active viewer draft are theirs to keep.
     ownerEnsure.mockReset();
     ownerEnsure.mockResolvedValueOnce(draft("codex"));
     ensureDirectoryLaunchpad.mockResolvedValueOnce(
-      draft("claude", { settingsTouchedAt: 50 }),
+      draft("claude", { settingsTouchedAt: 50, prompt: "viewer wip" }),
     );
     await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
+      launchpad: { backend: "claude", prompt: "viewer wip" },
     });
     expect(ownerBackends).not.toHaveBeenCalled();
-    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
-
-    // If the owner cannot be asked, the stored draft still opens.
-    ownerEnsure.mockReset();
-    ownerBackends.mockReset();
-    ownerEnsure.mockResolvedValueOnce(draft("codex"));
-    ownerBackends.mockRejectedValueOnce(new Error("peer went away"));
-    ensureDirectoryLaunchpad.mockResolvedValueOnce(draft("claude"));
-    await expect(ensure({}, request)).resolves.toMatchObject({
-      launchpad: { backend: "claude" },
-    });
     expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
   });
 

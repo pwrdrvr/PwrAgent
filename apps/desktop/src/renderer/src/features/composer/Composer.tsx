@@ -12046,6 +12046,7 @@ function useComposerController(props: ComposerProps) {
           },
           {
             stickySettingsChanged: true,
+            ...(filesystemFederationTarget ? { owner: filesystemFederationTarget } : {}),
           },
         );
       },

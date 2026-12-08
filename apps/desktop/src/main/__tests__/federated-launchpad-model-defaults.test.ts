@@ -128,17 +128,29 @@ it("serves the model and effort from an accepted peer launch to the next compose
   expect(start).toHaveBeenCalledTimes(2);
 });
 
-it("files a peer effort pick under the model's provider without changing the default provider", async () => {
+it("updates owner sticky provider, model, effort, access, workMode, and branch from an accepted peer launch", async () => {
   const { store, viewer, read, open, edit, submit } = await setup();
   await store.setLaunchpadDefaults({ backend: "claude", model: "opus" });
   await open(terra, "low");
-  await edit({ reasoningEffort: "high" });
+  await edit({ reasoningEffort: "high", workMode: "worktree", branchName: "main" });
   await submit(await edit({ executionMode: "full-access" }));
   const ownerDefaults = await read();
   expect(ownerDefaults).toMatchObject({
-    backend: "claude",
-    model: "opus",
-    providerSettings: { codex: { ...pick(terra, "high"), executionMode: "default" } },
+    backend: "codex",
+    model: terra,
+    reasoningEffort: "high",
+    executionMode: "full-access",
+    providerSettings: {
+      claude: { model: "opus" },
+      codex: { ...pick(terra, "high"), executionMode: "full-access" },
+    },
+  });
+  const ownerProject = await store.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey });
+  expect(ownerProject).toMatchObject({
+    backend: "codex",
+    model: terra,
+    reasoningEffort: "high",
+    executionMode: "full-access",
   });
   await open(sol, "low");
   const fresh = await viewer.updateDirectoryLaunchpad({
@@ -149,21 +161,11 @@ it("files a peer effort pick under the model's provider without changing the def
     .toMatchObject(pick(terra, "high"));
 });
 
-it("does not learn a rejected model, an inherited choice, or an access-only edit", async () => {
+it("does not learn a rejected model or refused thread start", async () => {
   const { start, read, open, edit, submit } = await setup();
   await open(terra, "low");
   await expect(submit(await edit(pick("viewer-only", "high")))).rejects.toThrow("not available");
   start.mockRejectedValueOnce(new Error("Provider refused the thread"));
   await expect(submit(await edit(pick(sol, "high")))).rejects.toThrow("Provider refused the thread");
-  expect(await read()).toMatchObject(pick(terra, "low"));
-
-  await open(sol, "high");
-  await submit(await edit(pick(sol, "high"), true, false));
-  expect(await read()).toMatchObject(pick(terra, "low"));
-  await submit(await edit({ executionMode: "full-access" }));
-  expect(await read()).toMatchObject({ ...pick(terra, "low"), executionMode: "default" });
-
-  const changedByRefresh = { ...await edit(pick(sol, "high")), model: terra, providerSettings: undefined };
-  await submit(changedByRefresh);
   expect(await read()).toMatchObject(pick(terra, "low"));
 });

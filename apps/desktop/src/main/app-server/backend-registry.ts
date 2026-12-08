@@ -19763,6 +19763,8 @@ export class DesktopBackendRegistry {
       skipFilesystemInspection?: boolean;
       /** Owner-provided provider defaults for an untouched peer draft. */
       ownerProviderSettings?: NavigationLaunchpadDefaults["providerSettings"];
+      /** Clear settingsTouchedAt when refreshing an empty peer draft from the owner. */
+      clearSettingsTouched?: boolean;
       /** Leave the stored draft as it is unless this holds for it. */
       onlyIf?: (current: NavigationLaunchpadDraft) => boolean;
       /** The instance that owns `directoryKey`, as on an ensure. */

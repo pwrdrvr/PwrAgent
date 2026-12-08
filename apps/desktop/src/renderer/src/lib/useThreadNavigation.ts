@@ -8208,7 +8208,6 @@ export function useThreadNavigation(
           directoryPath: directory.path,
           ...(directory.gitStatus ? { gitStatus: directory.gitStatus } : {}),
           currentBranch: directory.gitStatus?.currentBranch,
-          preferredBackend: directory.launchpad?.backend,
         });
         if (federatedLaunchpadOpenRevisionRef.current !== openRevision) {
           return;
@@ -8919,7 +8918,17 @@ export function useThreadNavigation(
       const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       // Carry the same edit identity in optimistic state and the eventual owner write.
-      const patch = { ...changes, draftEditId: crypto.randomUUID() };
+      const syncedOwnerSettingsKey =
+        activeFederatedLaunchpad?.launchpad.directoryKey === directoryKey
+          ? activeFederatedLaunchpad.launchpad.syncedOwnerSettingsKey
+          : localLaunchpadsRef.current[directoryKey]?.syncedOwnerSettingsKey;
+      const patch = {
+        ...(syncedOwnerSettingsKey !== undefined && !("syncedOwnerSettingsKey" in changes)
+          ? { syncedOwnerSettingsKey }
+          : {}),
+        ...changes,
+        draftEditId: crypto.randomUUID(),
+      };
       const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
       const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
       // This window's own drafts: local in the main window, the peer's in a
