@@ -1812,7 +1812,9 @@ function createProviderCatalogRefresh(
       for (const webContents of subscribersForChannel(
         PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL,
       )) {
-        webContents.send(PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL, state);
+        if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
+          webContents.send(PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL, state);
+        }
       }
     },
     listAcpProviders: () => {
@@ -2005,15 +2007,25 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(PROVIDER_CATALOG_REFRESH_START_CHANNEL);
   ipcMain.handle(
     PROVIDER_CATALOG_REFRESH_START_CHANNEL,
-    async (): Promise<ProviderCatalogRefreshState> => catalogRefresh.start(),
+    async (event): Promise<ProviderCatalogRefreshState> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh this machine's provider catalog.",
+        );
+      }
+      return catalogRefresh.start();
+    },
   );
   ipcMain.removeHandler(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL);
   ipcMain.handle(
     PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
     async (
-      _event,
+      event,
       request: CancelProviderCatalogRefreshRequest,
     ): Promise<ReadProviderCatalogRefreshResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return {};
+      }
       const state = catalogRefresh.cancel(request.runId);
       return state ? { state } : {};
     },
@@ -2021,7 +2033,10 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(PROVIDER_CATALOG_REFRESH_READ_CHANNEL);
   ipcMain.handle(
     PROVIDER_CATALOG_REFRESH_READ_CHANNEL,
-    async (): Promise<ReadProviderCatalogRefreshResponse> => {
+    async (event): Promise<ReadProviderCatalogRefreshResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return {};
+      }
       const state = catalogRefresh.read();
       return state ? { state } : {};
     },
@@ -2343,7 +2358,12 @@ export function registerSettingsIpcHandlers(
     // Reads the named saved providers' `GET /models` again (every provider's
     // without names), with each one's saved key, and publishes the result to
     // every window's model menus.
-    async (_event, request?: { providerIds?: unknown }): Promise<void> => {
+    async (event, request?: { providerIds?: unknown }): Promise<void> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh this machine's Codex model providers.",
+        );
+      }
       const providerIds = Array.isArray(request?.providerIds)
         ? request.providerIds.filter((id): id is string => typeof id === "string")
         : undefined;
@@ -2354,12 +2374,14 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL);
   ipcMain.handle(
     SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL,
-    async (): Promise<CodexModelProviderImportScan> =>
-      // Main picks the Codex homes. The request names no path, so a
-      // renderer cannot use this to read an arbitrary file.
-      await scanCodexModelProviderImports(
-        codexConfigHomesFromProfiles(service.readCodexProfiles()),
-      ),
+    async (event): Promise<CodexModelProviderImportScan> =>
+      isFederationWindowWebContents(event?.sender)
+        ? { candidates: [], skipped: [] }
+        // Main picks the Codex homes. The request names no path, so a
+        // renderer cannot use this to read an arbitrary file.
+        : await scanCodexModelProviderImports(
+          codexConfigHomesFromProfiles(service.readCodexProfiles()),
+        ),
   );
 
   ipcMain.removeHandler(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL);
@@ -2698,7 +2720,12 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL);
   ipcMain.handle(
     SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
-    async (): Promise<ReadDesktopSettingsResponse> => {
+    async (event): Promise<ReadDesktopSettingsResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot refresh this machine's Git discovery.",
+        );
+      }
       const runtimeState = readMessagingRuntimeState();
       const snapshot = await service.refreshGitDiscovery();
       return { snapshot: applyRuntimeMessagingSnapshot(snapshot, messagingStateForReply(runtimeState)) };
@@ -2708,7 +2735,12 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_MANAGED_GIT_ACTION_CHANNEL);
   ipcMain.handle(
     SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
-    async (_event, request: ManagedGitActionRequest): Promise<ManagedGitActionResponse> => {
+    async (event, request: ManagedGitActionRequest): Promise<ManagedGitActionResponse> => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        throw new Error(
+          "A remote window cannot update or manage this machine's Git.",
+        );
+      }
       const runtimeState = readMessagingRuntimeState();
       const { snapshot, error } = await service.managedGitAction(request);
       return {

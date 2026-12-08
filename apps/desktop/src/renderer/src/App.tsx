@@ -1093,6 +1093,7 @@ function DesktopAppShell(props: {
     }, [desktopApi, refreshSettings]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onGithubPrSamlEnforcement?.((event) => {
         setGithubPrSamlEvents((current) => {
           const eventKey = githubPrAccessTargetKey(event.target);
@@ -1106,6 +1107,7 @@ function DesktopAppShell(props: {
     }, [desktopApi]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onGithubPrAuthenticationFailure?.((event) => {
         setGithubPrAuthenticationFailure(event);
       });
@@ -1114,12 +1116,14 @@ function DesktopAppShell(props: {
     // Raised where it happens rather than in Settings: the operator's own shell
     // is where the push fails, and nothing takes them past Settings first.
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onBundledGitLfsAdvisory?.((event) => {
         setBundledGitLfsAdvisory(event);
       });
     }, [desktopApi]);
 
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       let cancelled = false;
       const unsubscribe = desktopApi?.onPrAutoDispatchBudgetChanged?.((status) => {
         if (!cancelled) showPrAutoDispatchBudgetNotice(status);
@@ -1142,6 +1146,7 @@ function DesktopAppShell(props: {
     // On-demand heap snapshots. The capture (and its countdown) run in main, so
     // the result can land here even if Settings was closed to stage the scenario.
     useEffect(() => {
+      if (readRendererFederationTarget()) return;
       return desktopApi?.onHeapSnapshotCaptured?.((result) => {
         const failed = result.artifacts.length === 0;
         // A capture can half-succeed (main written, renderer window gone). Saying
@@ -1177,7 +1182,7 @@ function DesktopAppShell(props: {
     // couldn't load. Startup reconciliation runs before this window exists, so a
     // pushed event would be missed — we pull the result once the renderer is up.
     useEffect(() => {
-      if (!desktopApi?.listAutomationLoadIssues) {
+      if (readRendererFederationTarget() || !desktopApi?.listAutomationLoadIssues) {
         return;
       }
       let cancelled = false;
@@ -5210,12 +5215,12 @@ function DesktopAppShell(props: {
             onNoticeChanged={syncCloudflareSignInNotice}
             onRefreshHealth={refreshFederationHealth}
           />
-          <MessagingErrorNotices
-            desktopApi={desktopApi}
-            onNoticeChanged={syncMessagingErrorNotice}
-          />
           {!windowFederationTarget ? (
             <>
+              <MessagingErrorNotices
+                desktopApi={desktopApi}
+                onNoticeChanged={syncMessagingErrorNotice}
+              />
               <AgentUpdateNotices handlers={agentUpdateNotices} />
               <CodexVersionNotice
                 desktopApi={desktopApi}

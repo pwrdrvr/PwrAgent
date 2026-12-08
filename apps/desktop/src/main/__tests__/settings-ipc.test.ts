@@ -3353,7 +3353,14 @@ describe("settings ipc", () => {
         ACP_AGENTS_LIST_CHANNEL,
         ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
         MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
+        PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
+        PROVIDER_CATALOG_REFRESH_READ_CHANNEL,
+        PROVIDER_CATALOG_REFRESH_START_CHANNEL,
+        SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
         SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
+        SETTINGS_REFRESH_CODEX_MODEL_PROVIDER_CATALOGS_CHANNEL,
+        SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
+        SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL,
       } = await import("../../shared/ipc");
 
       initializeAppState("bootstrap");
@@ -3429,6 +3436,36 @@ describe("settings ipc", () => {
           }),
         ).rejects.toThrow("A remote window cannot refresh or install this machine's Codex.");
         expect(refreshCodexDiscovery).not.toHaveBeenCalled();
+
+        // Additional local-only provider-catalog, Git, and Codex provider-import channels
+        // are also refused or return empty results for remote viewer windows.
+        const refreshGitDiscovery = vi.spyOn(service, "refreshGitDiscovery");
+        const managedGitAction = vi.spyOn(service, "managedGitAction");
+        const refreshProviderCatalogs = vi.spyOn(service, "refreshCodexModelProviderCatalogs");
+        await expect(
+          handlers.get(PROVIDER_CATALOG_REFRESH_START_CHANNEL)?.(viewerEvent),
+        ).rejects.toThrow("A remote window cannot refresh this machine's provider catalog.");
+        await expect(
+          handlers.get(PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL)?.(viewerEvent, { runId: "run-1" }),
+        ).resolves.toEqual({});
+        await expect(
+          handlers.get(PROVIDER_CATALOG_REFRESH_READ_CHANNEL)?.(viewerEvent),
+        ).resolves.toEqual({});
+        await expect(
+          handlers.get(SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL)?.(viewerEvent),
+        ).rejects.toThrow("A remote window cannot refresh this machine's Git discovery.");
+        await expect(
+          handlers.get(SETTINGS_MANAGED_GIT_ACTION_CHANNEL)?.(viewerEvent, { action: "cancel" }),
+        ).rejects.toThrow("A remote window cannot update or manage this machine's Git.");
+        await expect(
+          handlers.get(SETTINGS_REFRESH_CODEX_MODEL_PROVIDER_CATALOGS_CHANNEL)?.(viewerEvent, {}),
+        ).rejects.toThrow("A remote window cannot refresh this machine's Codex model providers.");
+        await expect(
+          handlers.get(SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL)?.(viewerEvent),
+        ).resolves.toEqual({ candidates: [], skipped: [] });
+        expect(refreshGitDiscovery).not.toHaveBeenCalled();
+        expect(managedGitAction).not.toHaveBeenCalled();
+        expect(refreshProviderCatalogs).not.toHaveBeenCalled();
 
         // A local sender against the same seeded state observes all five non-empty results.
         const localAgents = (await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(localEvent, {

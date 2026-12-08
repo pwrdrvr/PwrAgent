@@ -18,6 +18,7 @@ import { captureHeapSnapshot } from "../diagnostics/manual-heap-snapshot";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { getMainLogger } from "../../log";
 import { resolveActiveProfilePath } from "../../profile";
+import { isFederationWindowWebContents } from "../federation-window-registry";
 import { isLocalMainWindowWebContents, subscribersForChannel } from "../window-channels";
 import { DIAGNOSTICS_CAPTURE_RENDERING_CHANNEL, DIAGNOSTICS_STOP_RENDERING_CHANNEL } from "../../../shared/rendering-diagnostics";
 import { captureRenderingDiagnostics, stopRenderingDiagnostics } from "../diagnostics/rendering-capture";
@@ -42,7 +43,9 @@ function broadcastCaptured(result: CaptureHeapSnapshotResult): void {
   for (const webContents of subscribersForChannel(
     DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   )) {
-    webContents.send(DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL, result);
+    if (!webContents.isDestroyed() && !isFederationWindowWebContents(webContents)) {
+      webContents.send(DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL, result);
+    }
   }
 }
 

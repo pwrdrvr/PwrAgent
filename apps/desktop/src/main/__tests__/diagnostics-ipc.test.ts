@@ -7,6 +7,8 @@ const registry = vi.hoisted(() => ({
   stopCodexProtocolCapture: vi.fn(),
 }));
 const isLocalMainWindowWebContents = vi.hoisted(() => vi.fn());
+const subscribersForChannel = vi.hoisted(() => vi.fn<() => unknown[]>(() => []));
+const captureHeapSnapshot = vi.hoisted(() => vi.fn());
 
 vi.mock("electron", () => ({
   ipcMain: {
@@ -24,7 +26,7 @@ vi.mock("../app-server/backend-registry", () => ({
 }));
 
 vi.mock("../shell/diagnostics/manual-heap-snapshot", () => ({
-  captureHeapSnapshot: vi.fn(),
+  captureHeapSnapshot,
 }));
 
 vi.mock("../profile", () => ({
@@ -33,7 +35,7 @@ vi.mock("../profile", () => ({
 
 vi.mock("../shell/window-channels", () => ({
   isLocalMainWindowWebContents,
-  subscribersForChannel: vi.fn(() => []),
+  subscribersForChannel,
 }));
 
 describe("diagnostics ipc", () => {
@@ -58,9 +60,55 @@ describe("diagnostics ipc", () => {
     isLocalMainWindowWebContents.mockImplementation((candidate) => candidate === sender);
 
     expect(invoke({ sender: { id: 2 } }, request)).toBe(false);
+    expect(invoke({ sender }, undefined)).toBe(false);
+    expect(invoke({ sender }, { ...request, sessionDirectoryName: 5 })).toBe(false);
     expect(invoke({ sender }, { ...request, profileFilename: 5 })).toBe(false);
     expect(invoke({ sender }, request)).toBe(true);
     expect(rearm).toHaveBeenCalledExactlyOnceWith(request.sessionDirectoryName, request.profileFilename);
+  });
+
+  it("broadcasts heap snapshot capture results only to non-destroyed local windows and never to remote viewers", async () => {
+    const { registerDiagnosticsIpcHandlers } = await import("../shell/ipc/diagnostics");
+    const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
+    const {
+      DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL,
+      DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
+    } = await import("../../shared/ipc");
+    const result = {
+      capturedAt: "2026-12-08T12:00:00.000Z",
+      sessionDirectory: "/diagnostics/heap-1",
+      sessionDirectoryName: "heap-1",
+      artifacts: [{ kind: "main", path: "/diagnostics/heap-1/main.heapsnapshot", sizeBytes: 128 }],
+      errors: [],
+    };
+    captureHeapSnapshot.mockResolvedValueOnce(result);
+
+    const localSend = vi.fn();
+    const destroyedSend = vi.fn();
+    const viewerSend = vi.fn();
+    const localWc = { id: 7001, isDestroyed: () => false, send: localSend, once: vi.fn() };
+    const destroyedWc = { id: 7002, isDestroyed: () => true, send: destroyedSend, once: vi.fn() };
+    const viewerWc = { id: 7003, isDestroyed: () => false, send: viewerSend, once: vi.fn() };
+    const unregisterViewer = registerFederationWindowWebContents(7003, {
+      scope: "remote",
+      instanceId: "pwr_peer_a",
+    });
+    subscribersForChannel.mockReturnValue([localWc, destroyedWc, viewerWc]);
+    registerDiagnosticsIpcHandlers();
+    try {
+      const schedule = handlers.get(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL)!;
+      expect(schedule({ sender: localWc }, { delayMs: 0 })).toEqual({ delayMs: 0 });
+      await vi.waitFor(() => {
+        expect(localSend).toHaveBeenCalledExactlyOnceWith(
+          DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
+          result,
+        );
+      });
+      expect(destroyedSend).not.toHaveBeenCalled();
+      expect(viewerSend).not.toHaveBeenCalled();
+    } finally {
+      unregisterViewer();
+    }
   });
 
   it("returns the current rearmable captures only to a local main window", async () => {
