@@ -1,9 +1,19 @@
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mainBoundaryTripwire } from "@pwragent/shared/boundary-tripwire";
 import { FACTORY_PROJECTS_BATCH_LIMIT } from "@pwragent/shared/factory-proof";
+import { STACK_DETAIL_REUSE_MS } from "@pwragent/shared/stacks/stack-status";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type {
+  NavigationThreadSummary,
+  PrSummary,
+} from "@pwragent/shared/contracts/navigation";
+import type {
+  AppServerReadThreadResponse,
+  AppServerThreadSummary,
+} from "@pwragent/shared/contracts/normalized-app-server";
 import { GitDirectoryService } from "../app-server/git-directory-service";
 import * as git from "../app-server/git-executable";
 import {
@@ -19,10 +29,16 @@ import {
   ForgeHostTokenBuckets,
   PR_STATUS_TOKEN_BUCKET_CAPACITY,
 } from "../pr-status/pr-status-token-bucket";
+import { StackReader, StackReadObservation } from "../stacks/stack-reader";
+import { ThreadSearchStore } from "../storage/thread-search-store";
+import { ProviderTranscriptThreadSearchAdapter } from "../thread-search/thread-search-provider-adapters";
+import { ThreadSearchService } from "../thread-search/thread-search-service";
 import {
   expectProcessFanoutBudget,
   expectSubquadraticScaling,
 } from "./fixtures/process-fanout-budget";
+import { isolateProcessGitEnvironment } from "./helpers/isolated-git";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const HEAD_OID = "a".repeat(40);
 const BASE_OID = "b".repeat(40);
@@ -506,5 +522,481 @@ describe("quantitative process and fanout budgets (10x / 100x topologies)", () =
     });
     expect(large.updateDeltaFrames).toBe(5);
     expect(large.updateFullFallbacks).toBe(0);
+  });
+
+  it("bounds sidebar stack-checkout Git launches across cold, warm, subset-flip, TTL-wave, and single-HEAD-move passes at 10x and 100x", async () => {
+    type SyntheticStackRepo = {
+      name: string;
+      primary: string;
+      commonDir: string;
+      configPath: string;
+      worktrees: Array<{ id: string; dir: string; adminDir: string; headOid: string }>;
+    };
+
+    const runTopology = async (repoCount: number, worktreesPerRepo: number) => {
+      const restoreGitEnv = isolateProcessGitEnvironment();
+      const sandbox = await realpath(
+        await mkdtemp(path.join(os.tmpdir(), `pwragent-stack-budget-${repoCount}x${worktreesPerRepo}-`)),
+      );
+      const fakeHome = path.join(sandbox, "home");
+      const fakeXdg = path.join(sandbox, "xdg");
+      await Promise.all([mkdir(fakeHome), mkdir(fakeXdg)]);
+      vi.stubEnv("HOME", fakeHome);
+      vi.stubEnv("USERPROFILE", fakeHome);
+      vi.stubEnv("XDG_CONFIG_HOME", fakeXdg);
+      try {
+        const repos: SyntheticStackRepo[] = [];
+        const byDir = new Map<string, { repo: SyntheticStackRepo; root: string }>();
+        const rows: NavigationThreadSummary[] = [];
+
+        for (let r = 0; r < repoCount; r += 1) {
+          const name = `repo-${r}`;
+          const primary = path.join(sandbox, `${name}-primary`);
+          const commonDir = path.join(primary, ".git");
+          const configPath = path.join(commonDir, "config");
+          const worktreesAdminRoot = path.join(commonDir, "worktrees");
+          await Promise.all([
+            mkdir(path.join(commonDir, "objects"), { recursive: true }),
+            mkdir(path.join(commonDir, "refs", "heads"), { recursive: true }),
+            mkdir(worktreesAdminRoot, { recursive: true }),
+          ]);
+          await Promise.all([
+            writeFile(path.join(commonDir, "HEAD"), "ref: refs/heads/main\n"),
+            writeFile(path.join(commonDir, "refs", "heads", "main"), `${BASE_OID}\n`),
+            writeFile(path.join(commonDir, "refs", "heads", "topic"), `${HEAD_OID}\n`),
+            writeFile(configPath, `[remote "origin"]\n\turl = https://github.com/fixture/${name}.git\n`),
+            writeFile(
+              path.join(commonDir, "gh-stack"),
+              JSON.stringify({
+                schemaVersion: 1,
+                repository: `github.com:fixture/${name}`,
+                stacks: [{
+                  trunk: { branch: "main", head: BASE_OID },
+                  branches: [{ branch: "topic", head: HEAD_OID, base: BASE_OID }],
+                }],
+              }),
+            ),
+          ]);
+
+          const repo: SyntheticStackRepo = { name, primary, commonDir, configPath, worktrees: [] };
+          byDir.set(primary, { repo, root: primary });
+          rows.push({
+            id: `${name}-primary`,
+            source: "codex",
+            title: `${name}-primary`,
+            titleSource: "explicit",
+            gitBranch: "main",
+            inbox: { inInbox: false },
+            linkedDirectories: [{ id: primary, path: primary, kind: "local", label: `${name}-primary` }],
+          });
+
+          for (let w = 0; w < worktreesPerRepo; w += 1) {
+            const wtId = `${name}-wt-${w}`;
+            const wtDir = path.join(sandbox, wtId);
+            const adminDir = path.join(worktreesAdminRoot, `wt-${w}`);
+            await Promise.all([
+              mkdir(wtDir, { recursive: true }),
+              mkdir(adminDir, { recursive: true }),
+            ]);
+            await Promise.all([
+              writeFile(path.join(wtDir, ".git"), `gitdir: ${adminDir}\n`),
+              writeFile(path.join(adminDir, "gitdir"), `${path.join(wtDir, ".git")}\n`),
+              writeFile(path.join(adminDir, "commondir"), "../..\n"),
+              writeFile(path.join(adminDir, "HEAD"), "ref: refs/heads/topic\n"),
+            ]);
+            repo.worktrees.push({ id: wtId, dir: wtDir, adminDir, headOid: HEAD_OID });
+            byDir.set(wtDir, { repo, root: wtDir });
+            rows.push({
+              id: wtId,
+              source: "codex",
+              title: wtId,
+              titleSource: "explicit",
+              gitBranch: "topic",
+              inbox: { inInbox: false },
+              linkedDirectories: [{ id: wtDir, path: wtDir, kind: "local", label: wtId }],
+            });
+          }
+          repos.push(repo);
+        }
+
+        let allSpawns = 0;
+        let sidebarSpawns = 0;
+        const spy = vi.spyOn(git, "runGitCommand").mockImplementation(async (cwd, args, options) => {
+          allSpawns += 1;
+          if (options?.purpose === "stack-checkout" && options.stackCheckoutSource === "sidebar") {
+            sidebarSpawns += 1;
+          }
+          const resolvedCwd = path.resolve(cwd);
+          const entry = byDir.get(resolvedCwd);
+          if (!entry) {
+            const err = new Error("not a git repository") as Error & { code?: number; stderr?: string };
+            err.code = 128;
+            err.stderr = "fatal: not a git repository";
+            throw err;
+          }
+          const { repo, root } = entry;
+          const verb = args[0];
+          if (verb === "rev-parse") {
+            return { stdout: `${root}\n${repo.commonDir}\n`, stderr: "" };
+          }
+          if (verb === "config") {
+            return {
+              stdout: ["local", `file:${repo.configPath}`, `remote.origin.url\nhttps://github.com/fixture/${repo.name}.git`, ""].join("\0"),
+              stderr: "",
+            };
+          }
+          if (verb === "worktree") {
+            const chunks = [
+              `worktree ${repo.primary}`,
+              `HEAD ${BASE_OID}`,
+              "branch refs/heads/main",
+              "",
+              ...repo.worktrees.flatMap((wt) => [
+                `worktree ${wt.dir}`,
+                `HEAD ${wt.headOid}`,
+                "branch refs/heads/topic",
+                "",
+              ]),
+              "",
+            ];
+            return { stdout: chunks.join("\0"), stderr: "" };
+          }
+          if (verb === "for-each-ref") {
+            const topicHead = repo.worktrees[0]?.headOid ?? HEAD_OID;
+            return {
+              stdout: [
+                `refs/heads/main\0${BASE_OID}\0refs/remotes/origin/main`,
+                `refs/heads/topic\0${topicHead}\0`,
+                `refs/remotes/origin/main\0${BASE_OID}\0`,
+              ].join("\n") + "\n",
+              stderr: "",
+            };
+          }
+          if (verb === "merge-base" || verb === "cherry") {
+            return { stdout: "", stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        });
+
+        try {
+          let now = 10_000;
+          const reader = new StackReader(() => now);
+
+          // 1. Cold owner-navigation sweep warms caches across all repos/worktrees.
+          const cold = await reader.read(
+            rows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation({}, { source: "owner-navigation" }),
+          );
+          expect(cold.stacks).toHaveLength(repoCount);
+          const coldGitSpawns = allSpawns;
+
+          // 2. Warm sidebar pass over full fleet.
+          allSpawns = 0;
+          sidebarSpawns = 0;
+          const warm = await reader.read(
+            rows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation({}, { source: "sidebar", backend: "all" }),
+          );
+          expect(warm.stacks).toHaveLength(repoCount);
+          const warmSidebarGitSpawns = sidebarSpawns;
+          const warmTotalGitSpawns = allSpawns;
+
+          // 3. Subset-flip + return-to-all sidebar passes (half of each repo's
+          // worktrees under `backend: "codex"`, then back to `backend: "all"`).
+          allSpawns = 0;
+          sidebarSpawns = 0;
+          const subsetRows = repos.flatMap((repo) => {
+            const primaryRow = rows.find((row) => row.id === `${repo.name}-primary`)!;
+            const halfWorktrees = repo.worktrees
+              .slice(0, Math.max(5, Math.ceil(repo.worktrees.length / 2)))
+              .map((wt) => rows.find((row) => row.id === wt.id)!);
+            return [primaryRow, ...halfWorktrees];
+          });
+          await reader.read(
+            subsetRows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation({}, { source: "sidebar", backend: "codex" }),
+          );
+          await reader.read(
+            rows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation({}, { source: "sidebar", backend: "all" }),
+          );
+          const subsetFlipSidebarCheckoutSpawns = sidebarSpawns;
+          const subsetFlipTotalGitSpawns = allSpawns;
+
+          // 4. Single worktree HEAD move while caches are fresh -> only that
+          // worktree's repo refreshes stack status; 0 sidebar checkout spawns.
+          const movedOid = "c".repeat(40);
+          const firstWt = repos[0]!.worktrees[0]!;
+          firstWt.headOid = movedOid;
+          await writeFile(path.join(firstWt.adminDir, "HEAD"), `${movedOid}\n`);
+          now += 5_000;
+          allSpawns = 0;
+          sidebarSpawns = 0;
+          await reader.read(
+            rows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation({}, { source: "sidebar", backend: "all" }),
+          );
+          const singleHeadMoveSidebarCheckoutSpawns = sidebarSpawns;
+          const singleHeadMoveTotalGitSpawns = allSpawns;
+
+          // 5. Synchronized TTL expiry wave without any repo mutation (#5114
+          // TTL storm guard caps sidebar checkout revalidation at 16/pass).
+          now += STACK_DETAIL_REUSE_MS + 60_000;
+          allSpawns = 0;
+          sidebarSpawns = 0;
+          await reader.read(
+            rows,
+            [],
+            undefined,
+            undefined,
+            new StackReadObservation({}, { source: "sidebar", backend: "all" }),
+          );
+          const ttlWaveSidebarCheckoutSpawns = sidebarSpawns;
+
+          return {
+            coldGitSpawns,
+            singleHeadMoveSidebarCheckoutSpawns,
+            singleHeadMoveTotalGitSpawns,
+            subsetFlipSidebarCheckoutSpawns,
+            subsetFlipTotalGitSpawns,
+            ttlWaveSidebarCheckoutSpawns,
+            warmSidebarCheckoutSpawns: warmSidebarGitSpawns,
+            warmTotalGitSpawns,
+          };
+        } finally {
+          spy.mockRestore();
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        restoreGitEnv();
+        await rm(sandbox, { recursive: true, force: true });
+      }
+    };
+
+    const small = await runTopology(1, 10);
+    const large = await runTopology(10, 10);
+
+    expectProcessFanoutBudget({
+      scenario: "sidebar-stack-checkout-scan-10x",
+      note: "1 repo x 10 worktrees (11 roots): cold owner pass + warm, subset-flip, single-HEAD-move, and TTL-wave sidebar passes",
+      counts: small,
+    });
+    expectProcessFanoutBudget({
+      scenario: "sidebar-stack-checkout-scan-100x",
+      note: "10 repos x 10 worktrees (110 roots): cold owner pass + warm, subset-flip, single-HEAD-move, and TTL-wave sidebar passes",
+      counts: large,
+    });
+
+    expect(large.ttlWaveSidebarCheckoutSpawns).toBeLessThanOrEqual(16);
+    expectSubquadraticScaling({
+      name: "sidebar-stack cold Git spawns",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.coldGitSpawns,
+      largeCount: large.coldGitSpawns,
+      maxRatio: 10,
+    });
+    expectSubquadraticScaling({
+      name: "sidebar-stack warm sidebar checkout spawns",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.warmSidebarCheckoutSpawns,
+      largeCount: large.warmSidebarCheckoutSpawns,
+      maxRatio: 1,
+    });
+    expectSubquadraticScaling({
+      name: "sidebar-stack subset-flip sidebar checkout spawns",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.subsetFlipSidebarCheckoutSpawns,
+      largeCount: large.subsetFlipSidebarCheckoutSpawns,
+      maxRatio: 1,
+    });
+    expectSubquadraticScaling({
+      name: "sidebar-stack single-HEAD-move total Git spawns",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.singleHeadMoveTotalGitSpawns,
+      largeCount: large.singleHeadMoveTotalGitSpawns,
+      maxRatio: 1,
+    });
+    expectSubquadraticScaling({
+      name: "sidebar-stack TTL-wave sidebar checkout spawns",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.ttlWaveSidebarCheckoutSpawns,
+      largeCount: large.ttlWaveSidebarCheckoutSpawns,
+      maxRatio: 5,
+    });
+  });
+
+  it("keeps metadata title lookups at 0 transcript reads and caps content-search reads at 10x and 100x", async () => {
+    const makeReadResponse = (threadId: string, text: string): AppServerReadThreadResponse => ({
+      backend: "codex",
+      fetchedAt: 1_000,
+      threadId,
+      replay: {
+        entries: [],
+        messages: [{ id: `msg-${threadId}`, role: "user", text }],
+        pagination: { hasPreviousPage: false, supportsPagination: false },
+      },
+    });
+
+    const runTopology = async (size: number) => {
+      const db = openInMemoryStateDb();
+      try {
+        const orchardCount = Math.max(1, Math.floor(size / 10));
+        const orchardStart = size - orchardCount;
+        const oldestOrchardId = `thread-${size - 1}`;
+        // Place /repos/Orchard threads at the OLDEST timestamps (behind 90
+        // newer /repos/Other threads at N=100) so dropping project scoping from
+        // buildContentCandidates fills the 50-candidate window with /repos/Other
+        // threads and fails both the result check and the read budget.
+        const threads: AppServerThreadSummary[] = Array.from({ length: size }, (_, index) => {
+          const isOrchard = index >= orchardStart;
+          const isTitleMatch = index === size - 1;
+          return {
+            id: `thread-${index}`,
+            title: isTitleMatch ? "Cobalt lantern title lookup" : `Routine thread ${index}`,
+            titleSource: "explicit",
+            summary: `Summary for thread ${index}`,
+            projectKey: isOrchard ? "/repos/Orchard" : "/repos/Other",
+            createdAt: 1_000 + index,
+            updatedAt: 10_000 - index,
+            linkedDirectories: [{
+              id: isOrchard ? "dir-orchard" : "dir-other",
+              label: isOrchard ? "Orchard" : "Other",
+              path: isOrchard ? "/repos/Orchard" : "/repos/Other",
+              kind: "local",
+            }],
+            source: "codex",
+            gitBranch: `feat/work-${index}`,
+            model: "gpt-5.5",
+          };
+        });
+        const readThread = vi.fn(async ({ threadId }: { threadId: string }) =>
+          makeReadResponse(
+            threadId,
+            threadId === oldestOrchardId ? "Contains rare needle token in transcript." : "Ordinary transcript text.",
+          ),
+        );
+        const service = new ThreadSearchService(
+          new ThreadSearchStore(db),
+          async () => threads,
+          new ProviderTranscriptThreadSearchAdapter(readThread),
+        );
+
+        // 1. Metadata title lookup (#5184) must read 0 transcripts regardless of N.
+        readThread.mockClear();
+        const titleResult = await service.search(
+          { query: "cobalt lantern", contentMode: "metadata" },
+          undefined,
+          { caller: "search_threads", callId: "budget-title" },
+        );
+        expect(titleResult.results.map((r) => r.threadId)).toEqual([oldestOrchardId]);
+        const titleLookupTranscriptReads = readThread.mock.calls.length;
+
+        // 2. Project-only query in available mode must also read 0 transcripts.
+        readThread.mockClear();
+        const projectOnly = await service.search(
+          { query: "@orchard", contentMode: "available" },
+          undefined,
+          { caller: "search_threads", callId: "budget-project" },
+        );
+        expect(projectOnly.results).toHaveLength(orchardCount);
+        const projectOnlyTranscriptReads = readThread.mock.calls.length;
+
+        // 3. Project-scoped content search restricts candidates to @orchard before reading.
+        readThread.mockClear();
+        const scopedContent = await service.search(
+          { query: "needle token @orchard", contentMode: "available", limit: 1 },
+          undefined,
+          { caller: "search_threads", callId: "budget-scoped" },
+        );
+        expect(scopedContent.results.map((r) => r.threadId)).toEqual([oldestOrchardId]);
+        const scopedContentTranscriptReads = readThread.mock.calls.length;
+
+        // 4. Unscoped content miss is bounded by MAX_TRANSCRIPT_CANDIDATES (50).
+        readThread.mockClear();
+        const unscopedMiss = await service.search(
+          { query: "nonexistent-needle-xyz", contentMode: "available" },
+          undefined,
+          { caller: "search_threads", callId: "budget-cap" },
+        );
+        expect(unscopedMiss.results).toEqual([]);
+        const unscopedCapTranscriptReads = readThread.mock.calls.length;
+
+        return {
+          projectOnlyTranscriptReads,
+          scopedContentTranscriptReads,
+          titleLookupTranscriptReads,
+          unscopedCapTranscriptReads,
+        };
+      } finally {
+        db.close();
+      }
+    };
+
+    const small = await runTopology(10);
+    const large = await runTopology(100);
+
+    expectProcessFanoutBudget({
+      scenario: "transcript-title-lookup-reads-10x",
+      note: "10 threads (1 @orchard): metadata title lookup, @project query, scoped content search, and unscoped content cap",
+      counts: small,
+    });
+    expectProcessFanoutBudget({
+      scenario: "transcript-title-lookup-reads-100x",
+      note: "100 threads (10 @orchard): metadata title lookup, @project query, scoped content search, and unscoped content cap (50)",
+      counts: large,
+    });
+
+    expectSubquadraticScaling({
+      name: "title-lookup metadata transcript reads",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.titleLookupTranscriptReads,
+      largeCount: large.titleLookupTranscriptReads,
+      maxRatio: 1,
+    });
+    expectSubquadraticScaling({
+      name: "project-only transcript reads",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.projectOnlyTranscriptReads,
+      largeCount: large.projectOnlyTranscriptReads,
+      maxRatio: 1,
+    });
+    expectSubquadraticScaling({
+      name: "scoped content transcript reads",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.scopedContentTranscriptReads,
+      largeCount: large.scopedContentTranscriptReads,
+      maxRatio: 10,
+    });
+    expectSubquadraticScaling({
+      name: "unscoped content-miss transcript reads",
+      smallN: 10,
+      largeN: 100,
+      smallCount: small.unscopedCapTranscriptReads,
+      largeCount: large.unscopedCapTranscriptReads,
+      maxRatio: 5,
+    });
   });
 });

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.13 - 2026-12-08
+
+- Factory - Run pre-PR threads, managed reviews, and workflow steps across Federation peers. Improve the layout of Factory controls and keep project scope consistent when reading Factory data.
+- Federation - Repair Tailscale CLI setup and make pairing easier to find. Keep remote viewer updates scoped to the correct window and handle Claude and ACP tool images consistently in live and restored transcripts.
+- Turn Reliability - Make durable turn requests, runtime lease handoffs, and recovery more reliable when operations overlap.
+- Thread Cards - See committed line counts for the branch directly on its thread card.
+
 ## v1.6.12 - 2026-12-08
 
 - Turn Queue and Research - Keep queued turns moving as capacity is freed, and make Research stop and resume more reliable when workers or owners disconnect.

@@ -55,11 +55,11 @@ function renderDialog(api: DesktopApi, subject = thread) {
 }
 
 /** The search row for `title`, once the recent threads have loaded. */
-const findOption = (title: string) => screen.findByRole("option", { name: new RegExp(title) });
+const findRow = (title: string) => screen.findByRole("row", { name: new RegExp(title) });
 
 async function pick(title: string) {
-  const option = await findOption(title);
-  await act(async () => { fireEvent.click(within(option).getByRole("button", { name: new RegExp(title) })); });
+  const row = await findRow(title);
+  await act(async () => { fireEvent.click(row); });
 }
 
 const dialog = () => screen.getByRole("dialog", { name: "Continue After" });
@@ -137,13 +137,13 @@ describe("Continue After dialog", () => {
     // the call alone does not mean the form has rendered.
     await waitFor(() => expect(dialog()).toHaveAccessibleDescription("Choose what “Dependencies” waits for, and what it does next."));
     expect(screen.getByRole("combobox", { name: "Find a thread to wait for" })).toHaveFocus();
-    await findOption("Foundation");
+    await findRow("Foundation");
     // The waiting thread itself is never offered.
-    expect(screen.queryByRole("option", { name: /Dependencies/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /Dependencies/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
     await pick("Foundation");
     // A picked thread leaves the search; its row is the only place it shows.
-    expect(screen.queryByRole("option", { name: /Foundation/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /Foundation/ })).not.toBeInTheDocument();
     expect(screen.getByText("Its PR can be attached later.")).toBeInTheDocument();
     // A single prerequisite has no all/any choice; a CI condition offers the failure policy.
     expect(screen.queryByRole("group", { name: "Continue when" })).not.toBeInTheDocument();
@@ -183,7 +183,7 @@ describe("Continue After dialog", () => {
 
   it("closes from the form with Cancel when there is no list to go back to", async () => {
     const { onClose } = renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [] })), [target]));
-    await findOption("Foundation");
+    await findRow("Foundation");
     expect(screen.queryByRole("button", { name: "Back" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -201,7 +201,7 @@ describe("Continue After dialog", () => {
     expect(manage).not.toHaveBeenCalledWith(expect.objectContaining({ action: "create" }));
     // The form starts empty again.
     fireEvent.click(screen.getByRole("button", { name: "Add Prerequisites…" }));
-    await findOption("Driver bump");
+    await findRow("Driver bump");
     expect(screen.queryByRole("button", { name: "Remove Driver bump" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
@@ -242,9 +242,9 @@ describe("Continue After dialog", () => {
     renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [] })), [target]));
     await pick("Foundation");
     fireEvent.change(instructions(), { target: { value: "Continue" } });
-    expect(screen.queryByRole("option", { name: /Foundation/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /Foundation/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Remove Foundation" }));
-    expect(await findOption("Foundation")).toBeInTheDocument();
+    expect(await findRow("Foundation")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
   });
 
@@ -293,8 +293,8 @@ describe("Continue After dialog", () => {
     // Only a marked-done wait can be marked done from here.
     expect(screen.queryByRole("button", { name: "Mark Done…" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add Prerequisites…" }));
-    await findOption("Foundation");
-    expect(screen.queryByRole("option", { name: /Downstream/ })).not.toBeInTheDocument();
+    await findRow("Foundation");
+    expect(screen.queryByRole("row", { name: /Downstream/ })).not.toBeInTheDocument();
   });
 
   it("shows per-prerequisite progress and the plan with saved titles instead of thread ids", async () => {
@@ -377,7 +377,7 @@ describe("Continue After dialog", () => {
   it("waits for something that is not a thread, and holds merging until it is marked done", async () => {
     const manage = vi.fn(async () => ({ dependencies: [] }));
     renderDialog(searchingApi(manage, [target]));
-    await findOption("Foundation");
+    await findRow("Foundation");
     fireEvent.click(screen.getByRole("button", { name: "Add Something Else" }));
     const subject = screen.getByRole("textbox", { name: "Something else to wait for" });
     fireEvent.change(instructions(), { target: { value: "Merge the fix" } });

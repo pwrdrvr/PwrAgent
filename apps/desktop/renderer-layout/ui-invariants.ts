@@ -256,6 +256,14 @@ export function checkInteractiveHitTests(
      * the overlay still has an unobscured hit region and no foreign occlusion.
      */
     overlayControlSelector?: string;
+    /**
+     * Optional selector for `position: sticky` chrome bands inside a vertical
+     * scroll container (e.g. `.directory-row__header, .directory-row__thread-divider`).
+     * Non-sticky controls scrolled under a sticky band in the same scrollport
+     * are legitimately covered by that band; the sticky bands themselves are
+     * still hit-tested so any occlusion of sticky chrome is caught.
+     */
+    stickyBandSelector?: string;
   },
 ): { violations: InvariantViolation[]; checked: number } {
   const violations: InvariantViolation[] = [];
@@ -283,12 +291,14 @@ export function checkInteractiveHitTests(
     // Stop at any `position: fixed` ancestor because fixed layers escape outer
     // scrolling ancestors.
     const computedStyle = getComputedStyle(control);
+    let scrollAncestor: Element | null = null;
     if (computedStyle.position !== "fixed") {
       for (let anc = control.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
         const ancStyle = getComputedStyle(anc);
         const clipsScrollX = ancStyle.overflowX === "auto" || ancStyle.overflowX === "scroll";
         const clipsScrollY = ancStyle.overflowY === "auto" || ancStyle.overflowY === "scroll";
         if (clipsScrollX || clipsScrollY) {
+          if (!scrollAncestor && clipsScrollY) scrollAncestor = anc;
           const ancRect = anc.getBoundingClientRect();
           if (clipsScrollX) {
             const innerLeft = ancRect.left + anc.clientLeft;
@@ -357,6 +367,16 @@ export function checkInteractiveHitTests(
         && !interactive.contains(control);
     };
 
+    const isStickyBandControl = Boolean(
+      options.stickyBandSelector && control.closest(options.stickyBandSelector),
+    );
+    const isScrolledBehindStickyBand = (hit: Element | null): boolean => {
+      if (!hit || !options.stickyBandSelector || isStickyBandControl || !scrollAncestor) return false;
+      const band = hit.closest(options.stickyBandSelector);
+      if (!band || !scrollAncestor.contains(band)) return false;
+      return getComputedStyle(band).position === "sticky";
+    };
+
     checked += 1;
     for (const probe of probes) {
       if (probe.x < minX + 0.5 || probe.x >= maxX - 0.5 || probe.y < minY + 0.5 || probe.y >= maxY - 0.5) continue;
@@ -364,7 +384,7 @@ export function checkInteractiveHitTests(
       // `control.contains(hit)` is reflexive (`hit === control` is true) and
       // accepts child icons/labels inside `control`, while rejecting ancestor
       // wrappers or overlays that occlude `control`.
-      if (isOwnControlHit(hit)) continue;
+      if (isOwnControlHit(hit) || isScrolledBehindStickyBand(hit)) continue;
 
       if (isOverlayControl && probe.label === "center" && isSiblingInteractiveHit(hit)) {
         const visLeft = Math.max(rect.left + 2, minX + 1);

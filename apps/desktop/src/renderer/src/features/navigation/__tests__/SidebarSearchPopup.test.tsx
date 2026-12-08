@@ -101,7 +101,7 @@ function recentPage(threads: NavigationThreadSummary[]): NavigationQueryPage {
 }
 
 function resultTitles(): Array<string | null | undefined> {
-  return screen.queryAllByRole("option").map((row) => row.querySelector(".jump-palette__row-title")?.textContent);
+  return screen.queryAllByRole("row").map((row) => row.querySelector(".jump-palette__row-title")?.textContent);
 }
 
 async function settleRemoteSearch(): Promise<void> {
@@ -144,8 +144,10 @@ describe("SidebarSearchPopup", () => {
     expect(resultTitles()).toEqual(Array.from({ length: 10 }, (_, index) => `Thread ${11 - index}`));
     const input = screen.getByRole("textbox");
     expect(input).toHaveFocus();
-    expect(document.getElementById(input.getAttribute("aria-controls")!)).toHaveAttribute("role", "listbox");
-    expect(document.getElementById(input.getAttribute("aria-activedescendant")!)).toHaveAttribute("aria-selected", "true");
+    expect(document.getElementById(input.getAttribute("aria-controls")!)).toHaveAttribute("role", "grid");
+    const activeCell = document.getElementById(input.getAttribute("aria-activedescendant")!);
+    expect(activeCell).toHaveAttribute("role", "gridcell");
+    expect(activeCell!.closest('[role="row"]')).toHaveAttribute("aria-selected", "true");
     await act(async () => {});
     expect(jumpSearchRemoteThreads).not.toHaveBeenCalled();
   });
@@ -236,8 +238,8 @@ describe("SidebarSearchPopup", () => {
     const select = vi.fn();
     render(<SidebarSearchPopup threads={[]} onJumpToThread={select} onClose={vi.fn()} />);
     await act(async () => {});
-    const row = screen.getByText("Thread 4").closest("button")!;
-    const selected = (): string | null | undefined => screen.getByRole("option", { selected: true })
+    const row = screen.getByText("Thread 4").closest('[role="row"]')!;
+    const selected = (): string | null | undefined => screen.getByRole("row", { selected: true })
       .querySelector(".jump-palette__row-title")?.textContent;
 
     // Rows that open under a resting pointer get hover events, and Chromium
@@ -266,7 +268,7 @@ describe("SidebarSearchPopup", () => {
     await act(async () => { finishRecent(recentPage([offPage, first!, second!, third!])); });
 
     expect(resultTitles()).toEqual([offPage.title, first!.title, second!.title, third!.title]);
-    expect(screen.getByRole("option", { selected: true })).toHaveTextContent(second!.title);
+    expect(screen.getByRole("row", { selected: true })).toHaveTextContent(second!.title);
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(select).toHaveBeenCalledWith(expect.objectContaining({ id: second!.id }));
   });
@@ -294,10 +296,10 @@ describe("SidebarSearchPopup", () => {
     expect(screen.queryByText("Loading recent threads…")).not.toBeInTheDocument();
   });
 
-  it("leaves no dangling listbox references when there are no recent threads", async () => {
+  it("leaves no dangling grid references when there are no recent threads", async () => {
     render(<SidebarSearchPopup threads={[]} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
     await act(async () => {});
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
     expect(screen.getByRole("textbox")).not.toHaveAttribute("aria-controls");
     expect(screen.getByRole("textbox")).not.toHaveAttribute("aria-activedescendant");
   });
@@ -340,7 +342,7 @@ describe("SidebarSearchPopup", () => {
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "focus" } });
     await settleRemoteSearch();
     const timeOf = (text: string) =>
-      screen.getAllByRole("option").find((row) => row.textContent?.includes(text))
+      screen.getAllByRole("row").find((row) => row.textContent?.includes(text))
         ?.querySelector(".jump-palette__row-time");
     expect(timeOf("Focus ring fix")).toHaveTextContent(/^1h$/);
     const olderTime = timeOf("Focus trap audit");
@@ -508,7 +510,7 @@ describe("SidebarSearchPopup", () => {
       target: { value: "49" },
     });
 
-    const rows = screen.getAllByRole("option");
+    const rows = screen.getAllByRole("row");
     expect(rows[0]).toHaveTextContent("Stacked PRs");
     expect(rows[0]).toHaveTextContent("#49");
     expect(rows[1]).toHaveTextContent("Newer substring");
@@ -684,9 +686,9 @@ describe("SidebarSearchPopup", () => {
 
     const selectedIndex = () =>
       screen
-        .getAllByRole("option")
-        .findIndex((option) => option.getAttribute("aria-selected") === "true");
-    const rowCount = screen.getAllByRole("option").length;
+        .getAllByRole("row")
+        .findIndex((row) => row.getAttribute("aria-selected") === "true");
+    const rowCount = screen.getAllByRole("row").length;
     expect(rowCount).toBe(3);
     expect(selectedIndex()).toBe(0);
 
@@ -867,7 +869,7 @@ describe("SidebarSearchPopup", () => {
     await settleRemoteSearch();
   });
 
-  it("publishes the arrowed-to row through aria-activedescendant", async () => {
+  it("publishes the arrowed-to row's title cell through aria-activedescendant", async () => {
     render(
       <SidebarSearchPopup
         threads={[
@@ -882,12 +884,20 @@ describe("SidebarSearchPopup", () => {
     const input = screen.getByRole("textbox", { name: "Jump to thread" });
     fireEvent.change(input, { target: { value: "fix" } });
 
-    const rows = screen.getAllByRole("option");
-    expect(input).toHaveAttribute("aria-activedescendant", rows[0]?.id);
+    const titleCells = screen.getAllByRole("row")
+      .map((row) => within(row).getAllByRole("gridcell")[0]!);
+    expect(titleCells[0]).toHaveTextContent("First fix");
+    expect(input).toHaveAttribute("aria-activedescendant", titleCells[0]?.id);
+    // The active descendant is the title cell alone, so the rest of its row is its description.
+    for (const cell of titleCells) {
+      const [, meta] = within(cell.closest<HTMLElement>('[role="row"]')!).getAllByRole("gridcell");
+      expect(cell).toHaveAttribute("aria-describedby", meta!.id);
+    }
 
     fireEvent.keyDown(input, { key: "ArrowDown" });
 
-    expect(input).toHaveAttribute("aria-activedescendant", rows[1]?.id);
+    expect(input).toHaveAttribute("aria-activedescendant", titleCells[1]?.id);
+    expect(screen.getByRole("row", { selected: true })).toHaveTextContent("Second fix");
     await settleRemoteSearch();
   });
 
@@ -1137,7 +1147,7 @@ describe("project destinations", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "pa" } });
     await settleRemoteSearch();
-    const rows = screen.getAllByRole("option");
+    const rows = screen.getAllByRole("row");
     expect(rows[0]).toHaveTextContent(localPath);
     expect(within(rows[1]).getByText(`Other machine · ${foreignPlatform}`)).toBeInTheDocument();
     expect(within(rows[0]).queryByText(/Other machine/)).not.toBeInTheDocument();
@@ -1156,8 +1166,8 @@ describe("project destinations", () => {
       onJumpToProject={vi.fn()} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "PwrAgnt" } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option")).toHaveLength(8);
-    expect(screen.getAllByRole("option")[0]).toHaveTextContent(local.path);
+    expect(screen.getAllByRole("row")).toHaveLength(8);
+    expect(screen.getAllByRole("row")[0]).toHaveTextContent(local.path);
   });
 
   it("labels project destinations with their known owner in a federation viewer", async () => {
@@ -1181,7 +1191,7 @@ describe("project destinations", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: query } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option")[0]).toHaveTextContent(name);
+    expect(screen.getAllByRole("row")[0]).toHaveTextContent(name);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(select).toHaveBeenCalledWith(destination);
   });
@@ -1196,7 +1206,7 @@ describe("project destinations", () => {
       onJumpToProject={vi.fn()} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "PwS" } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option")[0]).toHaveTextContent("PwrSuiteLab");
+    expect(screen.getAllByRole("row")[0]).toHaveTextContent("PwrSuiteLab");
   });
 
   it("ranks a case-insensitive exact project before prefix projects and thread metadata, and Enter opens it", async () => {
@@ -1211,7 +1221,7 @@ describe("project destinations", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "  pwragnt  " } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option")[0]).toHaveTextContent("PwrAgnt/repos/PwrAgntProject");
+    expect(screen.getAllByRole("row")[0]).toHaveTextContent("PwrAgnt/repos/PwrAgntProject");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onJumpToProject).toHaveBeenCalledWith(project);
     expect(onJumpToThread).not.toHaveBeenCalled();
@@ -1234,13 +1244,13 @@ describe("project destinations", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "pwr" } });
     await settleRemoteSearch();
-    const rows = screen.getAllByRole("option");
+    const rows = screen.getAllByRole("row");
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringContaining("PwrSuite release notes"),
       expect.stringContaining("/repos/PwrAgnt"),
       expect.stringContaining("/repos/pwrdrvr/docs"),
     ]);
-    // The divider is presentation, outside the options, as "Other instances" is.
+    // The divider is presentation, outside the rows, as "Other instances" is.
     expect(screen.getByText("Projects")).toHaveAttribute("role", "presentation");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onJumpToThread).toHaveBeenCalledWith(thread);
@@ -1272,14 +1282,14 @@ describe("project destinations", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "pwr" } });
 
-    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(screen.queryAllByRole("row")).toHaveLength(0);
     expect(screen.queryByText("No threads or projects match")).toBeNull();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onJumpToProject).not.toHaveBeenCalled();
 
     await settleRemoteSearch();
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+    expect(screen.getAllByRole("row").map((row) => row.textContent)).toEqual([
       expect.stringContaining("PwrSuite release notes"),
       expect.stringContaining("/repos/PwrAgnt"),
     ]);
@@ -1300,7 +1310,7 @@ describe("project destinations", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "PwrAgnt" } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option")[0]).toHaveTextContent("Project");
+    expect(screen.getAllByRole("row")[0]).toHaveTextContent("Project");
     fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onJumpToThread).toHaveBeenCalledWith(thread);
@@ -1324,8 +1334,8 @@ describe("project mentions", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "@pinecone-api mcp" } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option")).toHaveLength(1);
-    expect(screen.getByRole("option")).toHaveTextContent("MCP config");
+    expect(screen.getAllByRole("row")).toHaveLength(1);
+    expect(screen.getByRole("row")).toHaveTextContent("MCP config");
     expect(getNavigationQueryPage).not.toHaveBeenCalledWith(
       expect.objectContaining({ query: expect.objectContaining({ kind: "directory-index" }) }), expect.any(String));
     expect(getNavigationQueryPage).toHaveBeenCalledWith(expect.objectContaining({
@@ -1340,7 +1350,7 @@ describe("project mentions", () => {
     ]} onJumpToThread={vi.fn()} onClose={vi.fn()} />);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "in:@pine " } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option").map((row) => row.textContent)).toEqual([expect.stringContaining("Alpha")]);
+    expect(screen.getAllByRole("row").map((row) => row.textContent)).toEqual([expect.stringContaining("Alpha")]);
   });
 
   const directories = [
@@ -1356,15 +1366,15 @@ describe("project mentions", () => {
     const input = screen.getByRole("textbox") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "mcp in:@pin" } });
     await settleRemoteSearch();
-    expect(screen.getByRole("listbox", { name: "Projects" })).toBeInTheDocument();
-    expect(screen.getAllByRole("option").map((row) => row.textContent)).toEqual([expect.stringContaining("pinecone-api")]);
+    expect(screen.getByRole("grid", { name: "Projects" })).toBeInTheDocument();
+    expect(screen.getAllByRole("row").map((row) => row.textContent)).toEqual([expect.stringContaining("pinecone-api")]);
     expect(screen.getByText("↵ narrow to project")).toBeInTheDocument();
     fireEvent.keyDown(input, { key });
     expect(input.value).toBe("mcp in:@pinecone-api ");
     expect(input.selectionStart).toBe(input.value.length);
     expect(onJumpToProject).not.toHaveBeenCalled();
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option").map((row) => row.textContent)).toEqual([expect.stringContaining("MCP config")]);
+    expect(screen.getAllByRole("row").map((row) => row.textContent)).toEqual([expect.stringContaining("MCP config")]);
   });
 
   it("lists every project for a bare @ and says when none match", async () => {
@@ -1372,7 +1382,7 @@ describe("project mentions", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "@" } });
     await settleRemoteSearch();
-    expect(screen.getAllByRole("option")).toHaveLength(2);
+    expect(screen.getAllByRole("row")).toHaveLength(2);
     fireEvent.change(input, { target: { value: "@zzz" } });
     await settleRemoteSearch();
     expect(screen.getByText("No matching projects")).toBeInTheDocument();
@@ -1581,7 +1591,7 @@ describe("SidebarSearchPopup search all", () => {
     const input = screen.getByRole("textbox");
     fireEvent.change(input, { target: { value: "#123" } });
     fireEvent.keyDown(input, { key: "ArrowDown" });
-    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Match B");
+    expect(screen.getByRole("row", { selected: true })).toHaveTextContent("Match B");
 
     rerender(
       <SidebarSearchPopup
@@ -1590,13 +1600,13 @@ describe("SidebarSearchPopup search all", () => {
         onClose={vi.fn()}
       />,
     );
-    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Match C");
+    expect(screen.getByRole("row", { selected: true })).toHaveTextContent("Match C");
 
     await settleRemoteSearch();
     await act(async () => {
       resolveOwner(recentPage([a, c, b]));
       await Promise.resolve();
     });
-    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Match C");
+    expect(screen.getByRole("row", { selected: true })).toHaveTextContent("Match C");
   });
 });

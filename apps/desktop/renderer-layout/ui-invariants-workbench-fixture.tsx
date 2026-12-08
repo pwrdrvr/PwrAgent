@@ -43,7 +43,7 @@ export type WorkbenchConfig = {
   density: DesktopAppearanceDensity;
   sidebarWidth: number;
   sidebarHidden?: boolean;
-  lens: "directories" | "inbox" | "attention";
+  lens: "attention" | "drafts" | "inbox" | "recents" | "directories";
   composerMode: "thread" | "launchpad";
   /**
    * Renders the true launchpad layout (omitting `.transcript-panel` and
@@ -54,6 +54,14 @@ export type WorkbenchConfig = {
   composerReviewOpen?: boolean;
   composerMcpPanelOpen?: boolean;
   composerDictationEnabled?: boolean;
+  /**
+   * Populates 3 projects with Pinned, Unpinned, Snoozed, Settled, Draft, and
+   * Attention threads plus interactive SidebarViewMenu & ProjectIndex controls
+   * for full Sidebar & SelectedThreadDock invariant sweeps.
+   */
+  sidebarRich?: boolean;
+  selectedThreadId?: string;
+  projectIndexHidden?: boolean;
 };
 
 export type FaultInjectionKind =
@@ -67,12 +75,15 @@ export type FaultInjectionKind =
   | "sticky-before-clips-copy"
   | "focus-ring-bleeds-into-next-row"
   | "ancestor-occludes-control"
-  | "launchpad-mcp-floats";
+  | "launchpad-mcp-floats"
+  | "dock-occludes-stuck-divider"
+  | "sidebar-view-menu-overflow";
 
 const NOW = 1_795_700_000_000;
 const REPOSITORY = "github.com/example/pwragent-workbench";
 const PROJECT_PATH = "/projects/example/pwragent-workbench";
 const OTHER_PROJECT_PATH = "/projects/example/docs-site";
+const MOBILE_PROJECT_PATH = "/projects/example/mobile-client";
 
 const CODEX_BACKEND: BackendSummary = {
   kind: "codex",
@@ -288,7 +299,7 @@ const WORKBENCH_DESKTOP_API = {
   }),
 } as unknown as DesktopApi;
 
-function buildSidebarFixtures(): {
+function buildSidebarFixtures(rich = false): {
   directories: NavigationDirectorySummary[];
   threads: NavigationThreadSummary[];
   selectedKey: string;
@@ -311,11 +322,13 @@ function buildSidebarFixtures(): {
     ...overrides,
   });
 
-  const pinned = Array.from({ length: 5 }, (_, index) => makeThread(index, {
+  const pinnedCount = rich ? 10 : 5;
+  const pinned = Array.from({ length: pinnedCount }, (_, index) => makeThread(index, {
     title: index === 0
       ? "Audit geometric & interaction UI invariants across narrow-to-wide viewports"
       : `Pinned task ${index + 1} with long descriptive title for truncation verification`,
     pinnedRank: String(index + 1),
+    reactions: rich && index === 1 ? ["🚀", "👀"] : undefined,
     prs: index === 0
       ? [{
         provider: "github.com",
@@ -330,43 +343,100 @@ function buildSidebarFixtures(): {
       }]
       : undefined,
   }));
-  const unpinned = Array.from({ length: 8 }, (_, index) => makeThread(10 + index, {
-    title: `Active investigation ${index + 1}`,
+  const unpinnedCount = rich ? 12 : 8;
+  const unpinned = Array.from({ length: unpinnedCount }, (_, index) => makeThread(15 + index, {
+    title: `Active investigation ${index + 1}${rich && index === 1 ? " with extra detail for narrow density truncation" : ""}`,
+    reactions: rich && index === 0 ? ["🔥"] : undefined,
   }));
-  const settled = Array.from({ length: 3 }, (_, index) => makeThread(30 + index, {
+  const snoozed = rich
+    ? Array.from({ length: 2 }, (_, index) => makeThread(30 + index, {
+      title: `Snoozed follow-up ${index + 1}`,
+      snoozedUntil: NOW + (index + 2) * 3_600_000,
+      inbox: { inInbox: false },
+    }))
+    : [];
+  const settled = Array.from({ length: 3 }, (_, index) => makeThread(35 + index, {
     title: `Settled fix ${index + 1}`,
     settledAt: NOW - (index + 1) * 86_400_000,
+    inbox: { inInbox: false },
   }));
 
-  const threads = [...pinned, ...unpinned, ...settled];
-  const keys = threads.map(threadSummaryIdentityKey);
+  const mainThreads = [...pinned, ...unpinned, ...snoozed, ...settled];
+  const mainKeys = mainThreads.map(threadSummaryIdentityKey);
   const mainDirectory: NavigationDirectorySummary = {
     key: `directory:${PROJECT_PATH}`,
     kind: "directory",
     label: "PwrAgent",
     path: PROJECT_PATH,
-    threadKeys: keys,
-    needsAttentionCount: 1,
+    threadKeys: mainKeys,
+    needsAttentionCount: 2,
     latestUpdatedAt: NOW,
     directoryThreadsCollapsed: false,
     settledCollapsed: true,
+    snoozedCollapsed: true,
   };
-  const otherDirectory: NavigationDirectorySummary = {
+
+  if (!rich) {
+    const otherDirectory: NavigationDirectorySummary = {
+      key: `directory:${OTHER_PROJECT_PATH}`,
+      kind: "directory",
+      label: "Docs site",
+      path: OTHER_PROJECT_PATH,
+      threadKeys: [],
+      needsAttentionCount: 0,
+      latestUpdatedAt: NOW - 120_000,
+      directoryThreadsCollapsed: false,
+      settledCollapsed: true,
+    };
+    return {
+      directories: [mainDirectory, otherDirectory],
+      threads: mainThreads,
+      selectedKey: mainKeys[0]!,
+    };
+  }
+
+  const docsThreads = Array.from({ length: 4 }, (_, index) => makeThread(50 + index, {
+    title: `Docs guide update ${index + 1}`,
+    linkedDirectories: [{ id: "dir-docs", label: "Docs site", path: OTHER_PROJECT_PATH, kind: "local" }],
+    gitBranch: `docs/guide-${index + 1}`,
+    primaryGitRepository: "github.com/example/docs-site",
+    inbox: { inInbox: index === 0 },
+  }));
+  const mobileThreads = Array.from({ length: 4 }, (_, index) => makeThread(60 + index, {
+    title: `Mobile sync check ${index + 1}`,
+    linkedDirectories: [{ id: "dir-mobile", label: "Mobile client", path: MOBILE_PROJECT_PATH, kind: "local" }],
+    gitBranch: `mobile/sync-${index + 1}`,
+    primaryGitRepository: "github.com/example/mobile-client",
+    inbox: { inInbox: false },
+  }));
+  const docsDirectory: NavigationDirectorySummary = {
     key: `directory:${OTHER_PROJECT_PATH}`,
     kind: "directory",
     label: "Docs site",
     path: OTHER_PROJECT_PATH,
-    threadKeys: [],
-    needsAttentionCount: 0,
+    threadKeys: docsThreads.map(threadSummaryIdentityKey),
+    needsAttentionCount: 1,
     latestUpdatedAt: NOW - 120_000,
     directoryThreadsCollapsed: false,
     settledCollapsed: true,
   };
+  const mobileDirectory: NavigationDirectorySummary = {
+    key: `directory:${MOBILE_PROJECT_PATH}`,
+    kind: "directory",
+    label: "Mobile client",
+    path: MOBILE_PROJECT_PATH,
+    threadKeys: mobileThreads.map(threadSummaryIdentityKey),
+    needsAttentionCount: 0,
+    latestUpdatedAt: NOW - 240_000,
+    directoryThreadsCollapsed: false,
+    settledCollapsed: true,
+  };
 
+  const threads = [...mainThreads, ...docsThreads, ...mobileThreads];
   return {
-    directories: [mainDirectory, otherDirectory],
+    directories: [mainDirectory, docsDirectory, mobileDirectory],
     threads,
-    selectedKey: keys[0]!,
+    selectedKey: mainKeys[0]!,
   };
 }
 
@@ -456,8 +526,26 @@ function WorkbenchApp({
   entries: readonly AppServerThreadEntry[];
   activeTurnId?: string;
 }) {
-  const { directories, threads, selectedKey } = useRef(buildSidebarFixtures()).current;
-  const selectedThread = threads[0]!;
+  const { directories, threads, selectedKey: defaultSelectedKey } = useRef(
+    buildSidebarFixtures(Boolean(config.sidebarRich)),
+  ).current;
+  const initialSelectedKey = config.selectedThreadId
+    ? threadSummaryIdentityKey(
+      threads.find((t) => t.id === config.selectedThreadId) ?? threads[0]!,
+    )
+    : defaultSelectedKey;
+  const [browseMode, setBrowseMode] = useState(config.lens);
+  const [density, setDensity] = useState<DesktopAppearanceDensity>(config.density);
+  const [selectedKey, setSelectedKey] = useState(initialSelectedKey);
+  const [projectIndexHidden, setProjectIndexHidden] = useState(Boolean(config.projectIndexHidden));
+  const [projectIndexWidth, setProjectIndexWidth] = useState<number | null>(null);
+  const selectedThread = threads.find((t) => threadSummaryIdentityKey(t) === selectedKey) ?? threads[0]!;
+  const draftThreadKeys = config.sidebarRich
+    ? {
+        [defaultSelectedKey]: true,
+        [threadSummaryIdentityKey(threads[1]!)]: true,
+      }
+    : { [defaultSelectedKey]: true };
   const [launchpad, setLaunchpad] = useState<NavigationLaunchpadDraft>({
     directoryKey: directories[0]!.key,
     directoryKind: "directory",
@@ -517,22 +605,67 @@ function WorkbenchApp({
       style={shellStyle}
     >
       <div data-surface="sidebar" style={{ display: "contents" }}>
-        <ThreadRowDensityContext.Provider value={config.density}>
+        <ThreadRowDensityContext.Provider value={density}>
           <FixtureSidebar
             backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
-            browseMode={config.lens}
+            browseMode={browseMode}
+            density={density}
             directories={directories}
             threads={threads}
             loading={false}
             selectedItemKey={selectedKey}
-            draftThreadKeys={{ [selectedKey]: true }}
-            onBrowseModeChange={noop}
+            draftThreadKeys={draftThreadKeys}
+            snoozeClockNow={NOW}
+            onBrowseModeChange={setBrowseMode}
+            onDensityChange={config.sidebarRich
+              ? (next) => {
+                  document.documentElement.dataset.density = next;
+                  setDensity(next);
+                }
+              : undefined}
+            activeProfile={config.sidebarRich ? "default" : undefined}
+            profiles={config.sidebarRich
+              ? [
+                  { name: "default", displayName: "Default", active: true, default: true },
+                  { name: "work", displayName: "Workstation", active: false, default: false },
+                  { name: "staging", displayName: "Staging QA", active: false, default: false },
+                  { name: "release", displayName: "Release Ops", active: false, default: false },
+                  { name: "sandbox", displayName: "Sandbox Lab", active: false, default: false },
+                  { name: "review", displayName: "PR Review", active: false, default: false },
+                  { name: "docs", displayName: "Docs Preview", active: false, default: false },
+                ].map((profile) => ({
+                  ...profile,
+                  profileDir: `/home/example/.pwragent/profiles/${profile.name}`,
+                  canDelete: !profile.active,
+                  showInMenu: true,
+                  codexProfile: {
+                    name: profile.name,
+                    displayName: profile.displayName,
+                    codexHome: `/home/example/.codex/profiles/${profile.name}`,
+                    source: "directory" as const,
+                    exists: true,
+                    selected: profile.active,
+                    hasAuthFile: true,
+                    hasConfigFile: true,
+                  },
+                }))
+              : undefined}
+            onOpenFactory={config.sidebarRich ? noopAsync : undefined}
+            onOpenProfile={config.sidebarRich ? noopAsync : undefined}
+            projectIndexHidden={config.sidebarRich ? projectIndexHidden : undefined}
+            onProjectIndexHiddenChange={config.sidebarRich ? setProjectIndexHidden : undefined}
+            projectIndexWidth={config.sidebarRich ? projectIndexWidth : undefined}
+            onProjectIndexWidthChange={config.sidebarRich ? setProjectIndexWidth : undefined}
+            onOpenAppearanceSettings={config.sidebarRich ? noop : undefined}
             onCreateThread={noopAsync}
             onOpenLaunchpad={noopAsync}
-            onSelectThread={noop}
+            onSelectThread={(thread) => setSelectedKey(threadSummaryIdentityKey(thread))}
             onReorderThreadPins={noopAsync}
             onSetDirectoryThreadsCollapsed={noopAsync}
             onSetDirectorySettledCollapsed={noopAsync}
+            onSetThreadSettled={config.sidebarRich ? noopAsync : undefined}
+            onSetThreadSnooze={config.sidebarRich ? noopAsync : undefined}
+            onArchiveThread={config.sidebarRich ? noopAsync : undefined}
           />
         </ThreadRowDensityContext.Provider>
       </div>
@@ -708,6 +841,14 @@ function applyFaultStyle(fault: FaultInjectionKind): void {
     "launchpad-mcp-floats": `
       .thread-view__primary > .mcp-access-panel:has(+ .thread-view__launchpad-composer) { margin-top: 0 !important; }
       .thread-view__primary > .mcp-access-panel + .thread-view__launchpad-composer { margin-top: auto !important; }
+    `,
+    // Reproduces #5177: removing bottom dock lift causes bottom-stuck dividers to sit behind SelectedThreadDock.
+    "dock-occludes-stuck-divider": `
+      .sidebar__scroll-region.has-selected-thread-dock-bottom { --selected-thread-dock-lift: 0px !important; }
+    `,
+    // Reproduces narrow-sidebar SidebarViewMenu clipping/escaping past left viewport edge.
+    "sidebar-view-menu-overflow": `
+      .sidebar__menu--view { left: -40px !important; }
     `,
   };
 
@@ -1111,6 +1252,207 @@ const workbenchApi = {
       mcpHitCount,
       composerHitCount: composerHits.checked,
     };
+  },
+
+  checkSidebarSurface() {
+    const sidebar = document.querySelector<HTMLElement>(".sidebar");
+    if (!sidebar) {
+      return {
+        violations: [{
+          invariant: "layout-box-preserved" as const,
+          surface: "sidebar",
+          target: ".sidebar",
+          detail: "Sidebar element not found",
+        }],
+        checkedControls: 0,
+        hitTestedControls: 0,
+        lensButtonsChecked: 0,
+        projectIndexVisible: false,
+        projectIndexWidth: 0,
+      };
+    }
+    const overflow = checkNoHorizontalOverflow(sidebar, { surface: "sidebar" });
+    const hits = checkInteractiveHitTests(sidebar, {
+      surface: "sidebar",
+      clipElement: sidebar,
+      overlayControlSelector: ".thread-row__open",
+      stickyBandSelector: ".directory-row__header, .directory-row__thread-divider",
+    });
+    const violations: InvariantViolation[] = [...overflow.violations, ...hits.violations];
+
+    // Check lens row buttons' corner hit-tests and focus-ring containment.
+    const lensRow = sidebar.querySelector<HTMLElement>(".sidebar__lens-row");
+    let lensButtonsChecked = 0;
+    if (lensRow) {
+      violations.push(
+        ...checkInteractiveHitTests(lensRow, {
+          surface: "sidebar-lens-row",
+          clipElement: sidebar,
+          probeCorners: true,
+        }).violations,
+      );
+      const lensButtons = [...lensRow.querySelectorAll<HTMLElement>("button:not(:disabled)")].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      for (const btn of lensButtons) {
+        lensButtonsChecked += 1;
+        violations.push(
+          ...checkFocusRingContainment(btn, lensRow, {
+            surface: "sidebar-lens-row",
+            tolerancePx: 1.5,
+          }),
+        );
+      }
+    }
+
+    const projectIndexEl = sidebar.querySelector<HTMLElement>(".project-index");
+    const projectIndexRect = projectIndexEl?.getBoundingClientRect();
+    const projectIndexVisible = Boolean(
+      projectIndexEl
+      && projectIndexRect
+      && projectIndexRect.width > 0
+      && projectIndexRect.height > 0
+      && getComputedStyle(projectIndexEl.parentElement ?? projectIndexEl).display !== "none",
+    );
+
+    return {
+      violations,
+      checkedControls: overflow.checkedControls,
+      hitTestedControls: hits.checked,
+      lensButtonsChecked,
+      projectIndexVisible,
+      projectIndexWidth: projectIndexVisible && projectIndexRect ? Number(projectIndexRect.width.toFixed(1)) : 0,
+    };
+  },
+
+  async scrollSidebar(target: "top" | "bottom" | number) {
+    const scroller = document.querySelector<HTMLElement>(".sidebar-list--dense");
+    if (!scroller) return { ok: false, scrollTop: 0, maxScroll: 0 };
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    scroller.scrollTop = target === "top" ? 0 : target === "bottom" ? maxScroll : Math.min(maxScroll, Math.max(0, target));
+    scroller.dispatchEvent(new Event("scroll"));
+    await nextFrames(4);
+    return { ok: true, scrollTop: scroller.scrollTop, maxScroll };
+  },
+
+  checkSelectedThreadDock(expectedEdge: "top" | "bottom" | "none") {
+    const region = document.querySelector<HTMLElement>(".sidebar__scroll-region");
+    const scroller = document.querySelector<HTMLElement>(".sidebar-list--dense");
+    const dock = region?.querySelector<HTMLElement>(".selected-thread-dock") ?? null;
+    const dockBand = region?.querySelector<HTMLElement>(".selected-thread-dock-band") ?? null;
+    const violations: InvariantViolation[] = [];
+
+    if (expectedEdge === "none") {
+      if (dock) {
+        violations.push({
+          invariant: "layout-box-preserved",
+          surface: "selected-thread-dock",
+          target: ".selected-thread-dock",
+          detail: "Expected SelectedThreadDock to be hidden when selected row is in view",
+        });
+      }
+      return { violations, edge: dock ? "unexpected" : "none", stuckElementsChecked: 0, dividersChecked: 0 };
+    }
+
+    const expectedClass = expectedEdge === "top" ? "selected-thread-dock--top" : "selected-thread-dock--bottom";
+    if (!region || !scroller || !dock || !dock.classList.contains(expectedClass)) {
+      violations.push({
+        invariant: "layout-box-preserved",
+        surface: "selected-thread-dock",
+        target: `.${expectedClass}`,
+        detail: `Expected .${expectedClass} to be mounted (dock=${dock?.className ?? "<none>"})`,
+      });
+      return { violations, edge: "missing", stuckElementsChecked: 0, dividersChecked: 0 };
+    }
+
+    // 1. Dock stays inside the sidebar scroll region and receives pointer hits.
+    const regionRect = region.getBoundingClientRect();
+    const dockRect = dock.getBoundingClientRect();
+    const bandRect = dockBand?.getBoundingClientRect() ?? dockRect;
+    if (
+      dockRect.left < regionRect.left - 1.5
+      || dockRect.right > regionRect.right + 1.5
+      || dockRect.top < regionRect.top - 1.5
+      || dockRect.bottom > regionRect.bottom + 1.5
+    ) {
+      violations.push({
+        invariant: "control-clipped",
+        surface: "selected-thread-dock",
+        target: `.${expectedClass}`,
+        detail: `Dock [${dockRect.left.toFixed(1)}, ${dockRect.top.toFixed(1)}, ${dockRect.right.toFixed(1)}, ${dockRect.bottom.toFixed(1)}] escapes region [${regionRect.left.toFixed(1)}, ${regionRect.top.toFixed(1)}, ${regionRect.right.toFixed(1)}, ${regionRect.bottom.toFixed(1)}]`,
+      });
+    }
+    const dockHit = document.elementFromPoint(dockRect.left + dockRect.width / 2, dockRect.top + dockRect.height / 2);
+    if (!dockHit || !dock.contains(dockHit)) {
+      violations.push({
+        invariant: "interactive-hit-test",
+        surface: "selected-thread-dock",
+        target: `.${expectedClass}`,
+        detail: `Dock center hit ${dockHit?.className ?? "<null>"} instead of .selected-thread-dock`,
+      });
+    }
+
+    // 2. Non-occlusion against top-stuck headers or bottom-stuck Unpinned/Snoozed/Settled dividers (#5177).
+    const scrollerRect = scroller.getBoundingClientRect();
+    let stuckElementsChecked = 0;
+    let dividersChecked = 0;
+
+    if (expectedEdge === "top") {
+      const topStickies = [...scroller.querySelectorAll<HTMLElement>(".directory-row__header, .directory-row__thread-divider")];
+      for (const el of topStickies) {
+        const r = el.getBoundingClientRect();
+        if (r.height < 2 || r.bottom <= scrollerRect.top + 1 || r.top >= scrollerRect.bottom - 1) continue;
+        // Focus on headers/dividers near the top sticky band.
+        if (r.top > bandRect.bottom + 80) continue;
+        stuckElementsChecked += 1;
+        if (el.matches(".directory-row__thread-divider")) dividersChecked += 1;
+        if (r.top < bandRect.bottom - 1.5) {
+          violations.push({
+            invariant: "sticky-non-occlusion",
+            surface: "selected-thread-dock",
+            target: el.className,
+            detail: `Top sticky element top=${r.top.toFixed(1)} overlapped top dock band bottom=${bandRect.bottom.toFixed(1)}`,
+          });
+        }
+        const hit = document.elementFromPoint(r.left + Math.min(24, r.width / 2), r.top + r.height / 2);
+        if (!hit || !el.contains(hit)) {
+          violations.push({
+            invariant: "sticky-non-occlusion",
+            surface: "selected-thread-dock",
+            target: el.className,
+            detail: `Top sticky element hit-test landed on ${hit?.className ?? "<null>"} instead of itself`,
+          });
+        }
+      }
+    } else {
+      const bottomDividers = [...scroller.querySelectorAll<HTMLElement>(".directory-row__thread-divider")];
+      for (const divider of bottomDividers) {
+        const r = divider.getBoundingClientRect();
+        if (r.height < 2 || r.bottom <= scrollerRect.top + 1 || r.top >= scrollerRect.bottom - 1) continue;
+        stuckElementsChecked += 1;
+        dividersChecked += 1;
+        if (r.bottom > bandRect.top + 1.5) {
+          violations.push({
+            invariant: "sticky-non-occlusion",
+            surface: "selected-thread-dock",
+            target: divider.textContent?.trim() || divider.className,
+            detail: `Bottom-stuck divider "${divider.textContent?.trim()}" bottom=${r.bottom.toFixed(1)} overlapped bottom dock band top=${bandRect.top.toFixed(1)}`,
+          });
+        }
+        const hit = document.elementFromPoint(r.left + Math.min(32, r.width / 2), r.top + r.height / 2);
+        if (!hit || !divider.contains(hit)) {
+          violations.push({
+            invariant: "sticky-non-occlusion",
+            surface: "selected-thread-dock",
+            target: divider.textContent?.trim() || divider.className,
+            detail: `Bottom-stuck divider "${divider.textContent?.trim()}" hit-test landed on ${hit?.className ?? "<null>"} instead of itself`,
+          });
+        }
+      }
+    }
+
+    return { violations, edge: expectedEdge, stuckElementsChecked, dividersChecked };
   },
 };
 

@@ -773,7 +773,7 @@ describe("App", () => {
         name: "Jump to thread or project",
       });
       fireEvent.change(field, { target: { value: label } });
-      await within(quickSearch).findByRole("option", { name: new RegExp(label) });
+      await within(quickSearch).findByRole("row", { name: new RegExp(label) });
       await act(async () => {
         fireEvent.keyDown(field, { key: "Enter" });
       });
@@ -5540,7 +5540,7 @@ describe("App", () => {
         const dialog = await screen.findByRole("dialog", { name: "Jump to thread or project" });
         const input = within(dialog).getByRole("textbox", { name: "Jump to thread or project" });
         fireEvent.change(input, { target: { value: project.label } });
-        await within(dialog).findByRole("option", { name: /Example.*Project/ });
+        await within(dialog).findByRole("row", { name: /Example.*Project/ });
         await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
       } else {
         if (entryPoint === "relocated workspace menu") {
@@ -7774,7 +7774,7 @@ describe("App", () => {
     const field = within(dialog).getByRole("textbox", { name: "Jump to thread or project" });
     await waitFor(() => expect(field).toHaveFocus());
     fireEvent.change(field, { target: { value: "Jump target" } });
-    await within(dialog).findByRole("option", { name: /Jump target/ });
+    await within(dialog).findByRole("row", { name: /Jump target/ });
     await act(async () => {
       fireEvent.keyDown(field, { key: "Enter" });
     });

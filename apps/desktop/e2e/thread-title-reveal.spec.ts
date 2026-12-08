@@ -257,9 +257,9 @@ test("quick jump opens with ten recent threads and restores them after searching
     await expect(titles).toHaveText(["Hidden linked child thread"]);
     await input.fill("");
     await expect(titles).toHaveText(recentTitles);
-    await expect(dialog.getByRole("option", { selected: true })).toContainText("Pinned anchor thread");
+    await expect(dialog.getByRole("row", { selected: true })).toContainText("Pinned anchor thread");
     await input.press("ArrowUp");
-    await expect(dialog.getByRole("option", { selected: true })).toContainText("Parent thread with child link");
+    await expect(dialog.getByRole("row", { selected: true })).toContainText("Parent thread with child link");
     await input.press("Enter");
     await expect(dialog).toBeHidden();
     await expect(app.window.getByRole("heading", { level: 2, name: "Parent thread with child link" })).toBeVisible();
@@ -545,7 +545,7 @@ test("quick jump reveals a hidden child before restoring a hidden sidebar", asyn
       .getByRole("textbox", { name: "Jump to thread" })
       .fill("Hidden linked child thread");
     await jumpDialog
-      .getByRole("button", { name: /Hidden linked child thread/ })
+      .getByRole("row", { name: /Hidden linked child thread/ })
       .click();
 
     await expect(
