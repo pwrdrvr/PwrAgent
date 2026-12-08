@@ -1,3 +1,4 @@
+import path from "node:path";
 import { RUNTIME_LEASE_DEAD_OWNER_GRACE_MS } from "./runtime-lease-storage";
 import type {
   AppRuntimeInstanceRecord,
@@ -115,6 +116,9 @@ export class RuntimeLeaseManager {
     effectiveMessagingEnabled: boolean;
     disabledReason?: AppRuntimeMessagingDisabledReason;
   }): void {
+    if (this.instanceExited) {
+      return;
+    }
     const now = this.now();
     if (!this.instanceRecorded) {
       this.store.recordInstanceStart({
@@ -144,6 +148,7 @@ export class RuntimeLeaseManager {
       this.heldLeases.delete(kind);
       this.claims.delete(kind);
       const lease = this.readLease(kind);
+      const fallbackCwdHint = this.getInstance()?.cwdHint ?? sanitizeCwdHint(this.cwd);
       return {
         acquired: false,
         holder: lease?.status === "active"
@@ -151,7 +156,7 @@ export class RuntimeLeaseManager {
           : {
               instanceId: this.instanceId,
               processId: this.processId,
-              cwdHint: this.cwd,
+              ...(fallbackCwdHint ? { cwdHint: fallbackCwdHint } : {}),
               startedAt: this.startedAt,
             },
       };
@@ -269,7 +274,7 @@ export class RuntimeLeaseManager {
   }
 
   ensureInstanceRecorded(): void {
-    if (this.instanceRecorded) {
+    if (this.instanceExited || this.instanceRecorded) {
       return;
     }
     this.recordMessagingState({
@@ -344,5 +349,11 @@ export class RuntimeLeaseManager {
       ...(holder?.startedAt ? { startedAt: holder.startedAt } : {}),
     };
   }
+}
+
+function sanitizeCwdHint(cwd: string | undefined): string | undefined {
+  const value = cwd?.trim();
+  if (!value) return undefined;
+  return path.basename(value).slice(0, 120) || undefined;
 }
 

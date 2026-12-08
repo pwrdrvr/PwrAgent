@@ -8,7 +8,12 @@ import {
   type DesktopTurnRecoverySettings,
   type ThreadTurnRecoveryAction,
 } from "@pwragent/shared/turn-recovery";
-import type { TurnRecoveryContext } from "@pwragent/owner-core/turn-recovery-lifecycle";
+import {
+  DEFAULT_TURN_RECOVERY_POLICY,
+  stepTurnRecovery,
+  type TurnRecoveryContext,
+  type TurnRecoveryState,
+} from "@pwragent/owner-core/turn-recovery-lifecycle";
 import {
   ThreadTurnRecoveryController,
   type TurnRecoveryDispatchResult,
@@ -196,7 +201,8 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
           let disposed = false;
           let inFlightDispatches = 0;
           let maxInFlightDispatches = 0;
-          let episodeAutoDispatches = 0;
+          let acceptedAutoDispatches = 0;
+          let resetOpsEmitted = 0;
           let dispatchCursor = 0;
           let turnSeq = 1;
           let lastFailedTurnId = "t-fail-1";
@@ -220,12 +226,16 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
               }
               inFlightDispatches += 1;
               maxInFlightDispatches = Math.max(maxInFlightDispatches, inFlightDispatches);
-              if (!manual) {
-                episodeAutoDispatches += 1;
-                const cap = TURN_RECOVERY_TRANSIENT_MAX_ATTEMPTS + TURN_RECOVERY_RATE_LIMIT_MAX_ATTEMPTS;
-                if (episodeAutoDispatches > cap) {
-                  invariantErrors.push(`Auto dispatches in episode (${episodeAutoDispatches}) exceeded cap (${cap})`);
-                }
+              const stateDuringDispatch = controller.stateFor(BACKEND, THREAD_ID);
+              if ((stateDuringDispatch?.transientAttempts ?? 0) > TURN_RECOVERY_TRANSIENT_MAX_ATTEMPTS) {
+                invariantErrors.push(
+                  `transientAttempts (${stateDuringDispatch?.transientAttempts}) exceeded cap (${TURN_RECOVERY_TRANSIENT_MAX_ATTEMPTS})`,
+                );
+              }
+              if ((stateDuringDispatch?.rateLimitAttempts ?? 0) > TURN_RECOVERY_RATE_LIMIT_MAX_ATTEMPTS) {
+                invariantErrors.push(
+                  `rateLimitAttempts (${stateDuringDispatch?.rateLimitAttempts}) exceeded cap (${TURN_RECOVERY_RATE_LIMIT_MAX_ATTEMPTS})`,
+                );
               }
               const outcome = dispatchOutcomes[dispatchCursor++ % dispatchOutcomes.length] ?? "started";
               try {
@@ -237,7 +247,16 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
                   return { status: "busy", retryAfterMs: 2_000 };
                 }
                 if (manual) {
-                  episodeAutoDispatches = 0;
+                  resetOpsEmitted += 1;
+                } else {
+                  acceptedAutoDispatches += 1;
+                  const cap = TURN_RECOVERY_TRANSIENT_MAX_ATTEMPTS + TURN_RECOVERY_RATE_LIMIT_MAX_ATTEMPTS;
+                  const maxAllowed = (1 + resetOpsEmitted) * cap;
+                  if (acceptedAutoDispatches > maxAllowed) {
+                    invariantErrors.push(
+                      `Accepted auto dispatches (${acceptedAutoDispatches}) exceeded episode bound (${maxAllowed})`,
+                    );
+                  }
                 }
                 return { status: "started", turnId: `t-rec-${turnSeq++}` };
               } finally {
@@ -334,7 +353,7 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
                         },
                       },
                     });
-                    episodeAutoDispatches = 0;
+                    resetOpsEmitted += 1;
                   }
                   break;
                 }
@@ -343,7 +362,7 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
                     method: "turn/started",
                     params: { threadId: THREAD_ID, turnId: op.turnId, turn: { id: op.turnId } },
                   });
-                  episodeAutoDispatches = 0;
+                  resetOpsEmitted += 1;
                   break;
                 }
                 case "turnCompleted": {
@@ -356,7 +375,7 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
                       turn: { id: turnId, status: "completed", output: [] },
                     },
                   });
-                  episodeAutoDispatches = 0;
+                  resetOpsEmitted += 1;
                   break;
                 }
                 case "turnCancelled": {
@@ -369,17 +388,17 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
                       turn: { id: turnId, status: "cancelled" },
                     },
                   });
-                  episodeAutoDispatches = 0;
+                  resetOpsEmitted += 1;
                   break;
                 }
                 case "operatorActivity": {
                   controller.observeOperatorActivity({ backend: BACKEND, threadId: THREAD_ID });
-                  episodeAutoDispatches = 0;
+                  resetOpsEmitted += 1;
                   break;
                 }
                 case "control": {
                   await controller.control({ backend: BACKEND, threadId: THREAD_ID, action: op.action });
-                  if (op.action === "cancel") episodeAutoDispatches = 0;
+                  if (op.action === "cancel") resetOpsEmitted += 1;
                   break;
                 }
                 case "toggleSettings": {
@@ -387,6 +406,7 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
                     transientErrorAutoRetry: op.transientErrorAutoRetry,
                     rateLimitAutoContinue: op.rateLimitAutoContinue,
                   };
+                  if (!op.transientErrorAutoRetry) resetOpsEmitted += 1;
                   controller.observeSettingsChanged(settings);
                   break;
                 }
@@ -586,7 +606,7 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
     expect(wheel.activeCount).toBe(0);
   });
 
-  it("disarms a dispatching transient-error recovery when transientErrorAutoRetry is disabled mid-dispatch and dispatch returns busy", async () => {
+  it("transitions a dispatching rate-limit recovery to offered when rateLimitAutoContinue is disabled via observeSettingsChanged", async () => {
     const wheel = new VirtualTimerWheel(1_700_000_000_000);
     let settings: DesktopTurnRecoverySettings = {
       transientErrorAutoRetry: true,
@@ -616,12 +636,16 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
           method: "turn/failed",
           params: {
             threadId: THREAD_ID,
-            turnId: "t-fail-1",
+            turnId: "t-rl-1",
             turn: {
-            id: "t-fail-1",
-            status: "failed",
-            error: { message: "503 Service Unavailable", httpStatusCode: 503 },
-          },
+              id: "t-rl-1",
+              status: "failed",
+              error: {
+                message: "Rate limit exceeded",
+                codexErrorInfo: "usageLimitExceeded",
+                rateLimitResetAt: wheel.nowMs + 5_000,
+              },
+            },
           },
         },
       });
@@ -629,20 +653,260 @@ describe("ThreadTurnRecoveryController + TurnRecoveryLifecycle DST", () => {
       expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("armed");
 
       // Fire timer -> enters phase="dispatching" and awaits dispatchRecovery().
+      const scheduledAt = controller.stateFor(BACKEND, THREAD_ID)?.scheduledAt ?? wheel.nowMs;
+      wheel.advance(Math.max(0, scheduledAt - wheel.nowMs));
+      await new Promise<void>((r) => setImmediate(r));
+      expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("dispatching");
+
+      // Disabling rateLimitAutoContinue via observeSettingsChanged while dispatching must
+      // queue policy-updated so busy recovery lands in "offered", not "armed".
+      settings = { transientErrorAutoRetry: true, rateLimitAutoContinue: false };
+      controller.observeSettingsChanged({ rateLimitAutoContinue: false });
+      dispatchGate.resolve({ status: "busy", retryAfterMs: 2_000 });
+      await controller.idle();
+
+      expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("offered");
+      expect(wheel.activeCount).toBe(0);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("ignores a stale queued observeSettingsChanged false patch once the setting is re-enabled before dispatch settles", async () => {
+    const wheel = new VirtualTimerWheel(1_700_000_000_000);
+    let settings: DesktopTurnRecoverySettings = {
+      transientErrorAutoRetry: true,
+      rateLimitAutoContinue: true,
+    };
+    const dispatchGate = deferred<TurnRecoveryDispatchResult>();
+
+    const controller = new ThreadTurnRecoveryController({
+      onEvent: () => () => {},
+      resolveSettings: () => settings,
+      resolveBackendRateLimits: () => [],
+      resolveThreadModel: async () => "gpt-5.4",
+      resolveThreadContext: async () => ({ turnRunning: false }),
+      dispatchRecovery: async () => await dispatchGate.promise,
+      publish: async () => {},
+      log: { info: () => {}, warn: () => {} },
+      now: wheel.now,
+      random: () => 0,
+      setTimer: wheel.setTimer,
+      clearTimer: wheel.clearTimer,
+    });
+
+    try {
+      controller.observe({
+        backend: BACKEND,
+        notification: {
+          method: "turn/failed",
+          params: {
+            threadId: THREAD_ID,
+            turnId: "t-rl-toggle",
+            turn: {
+              id: "t-rl-toggle",
+              status: "failed",
+              error: {
+                message: "Rate limit exceeded",
+                codexErrorInfo: "usageLimitExceeded",
+                rateLimitResetAt: wheel.nowMs + 5_000,
+              },
+            },
+          },
+        },
+      });
+      await controller.idle();
+
+      const scheduledAt = controller.stateFor(BACKEND, THREAD_ID)?.scheduledAt ?? wheel.nowMs;
+      wheel.advance(Math.max(0, scheduledAt - wheel.nowMs));
+      await new Promise<void>((r) => setImmediate(r));
+      expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("dispatching");
+
+      // Operator toggles rateLimitAutoContinue off and then back on while dispatch is in flight.
+      settings = { transientErrorAutoRetry: true, rateLimitAutoContinue: false };
+      controller.observeSettingsChanged({ rateLimitAutoContinue: false });
+      settings = { transientErrorAutoRetry: true, rateLimitAutoContinue: true };
+      controller.observeSettingsChanged({ rateLimitAutoContinue: true });
+
+      dispatchGate.resolve({ status: "busy", retryAfterMs: 2_000 });
+      await controller.idle();
+
+      expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("armed");
+      expect(wheel.activeCount).toBe(1);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("disarms directly on busy dispatch-deferred when transientErrorAutoRetry is false without publishing armed", async () => {
+    const wheel = new VirtualTimerWheel(1_700_000_000_000);
+    let settings: DesktopTurnRecoverySettings = {
+      transientErrorAutoRetry: true,
+      rateLimitAutoContinue: true,
+    };
+    const dispatchGate = deferred<TurnRecoveryDispatchResult>();
+    const publishedPhasesAfterDispatching: string[] = [];
+    let sawDispatching = false;
+
+    const controller = new ThreadTurnRecoveryController({
+      onEvent: () => () => {},
+      resolveSettings: () => settings,
+      resolveBackendRateLimits: () => [],
+      resolveThreadModel: async () => "gpt-5.4",
+      resolveThreadContext: async () => ({ turnRunning: false }),
+      dispatchRecovery: async () => await dispatchGate.promise,
+      publish: async (event) => {
+        if (event.notification.method === "thread/turnRecovery/updated") {
+          const phase = event.notification.params.phase;
+          if (typeof phase === "string") {
+            if (sawDispatching) publishedPhasesAfterDispatching.push(phase);
+            if (phase === "dispatching") sawDispatching = true;
+          }
+        }
+      },
+      log: { info: () => {}, warn: () => {} },
+      now: wheel.now,
+      random: () => 0,
+      setTimer: wheel.setTimer,
+      clearTimer: wheel.clearTimer,
+    });
+
+    try {
+      controller.observe({
+        backend: BACKEND,
+        notification: {
+          method: "turn/failed",
+          params: {
+            threadId: THREAD_ID,
+            turnId: "t-fail-1",
+            turn: {
+              id: "t-fail-1",
+              status: "failed",
+              error: { message: "503 Service Unavailable", httpStatusCode: 503 },
+            },
+          },
+        },
+      });
+      await controller.idle();
+      expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("armed");
+
       wheel.advance(5_000);
       await new Promise<void>((r) => setImmediate(r));
       expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("dispatching");
 
-      // Operator disables transient auto-retry while dispatch is in flight, then dispatch returns busy.
+      // Flip policy directly without observeSettingsChanged() to independently falsify stepTurnRecovery().
       settings = { transientErrorAutoRetry: false, rateLimitAutoContinue: true };
-      controller.observeSettingsChanged(settings);
       dispatchGate.resolve({ status: "busy", retryAfterMs: 2_000 });
       await controller.idle();
 
+      expect(publishedPhasesAfterDispatching).toEqual(["idle"]);
       expect(controller.stateFor(BACKEND, THREAD_ID)).toBeUndefined();
       expect(wheel.activeCount).toBe(0);
     } finally {
       controller.dispose();
     }
+  });
+
+  it("disarms transient-error states when transientErrorAutoRetry is false on manual dispatch-deferred, dispatch-refused, and tick", () => {
+    const now = 1_700_000_000_000;
+    const disabledPolicy = {
+      ...DEFAULT_TURN_RECOVERY_POLICY,
+      transientErrorAutoRetry: false,
+    };
+    const armedTransient: TurnRecoveryState = {
+      phase: "armed",
+      mode: "transient-error",
+      attempt: 1,
+      maxAttempts: TURN_RECOVERY_TRANSIENT_MAX_ATTEMPTS,
+      transientAttempts: 1,
+      armedAt: now - 5_000,
+      scheduledAt: now,
+      waitDurationMs: 5_000,
+    };
+    const manualDispatchingTransient: TurnRecoveryState = {
+      ...armedTransient,
+      phase: "dispatching",
+      manualDispatch: true,
+      priorPhase: "armed",
+    };
+
+    const manualDeferred = stepTurnRecovery(
+      manualDispatchingTransient,
+      { kind: "dispatch-deferred", now, retryAfterMs: 2_000 },
+      disabledPolicy,
+    );
+    expect(manualDeferred.state.phase).toBe("idle");
+
+    const refused = stepTurnRecovery(
+      manualDispatchingTransient,
+      { kind: "dispatch-refused", now },
+      disabledPolicy,
+    );
+    expect(refused.state.phase).toBe("idle");
+
+    const ticked = stepTurnRecovery(
+      armedTransient,
+      { kind: "tick", now, context: { turnRunning: false } },
+      disabledPolicy,
+    );
+    expect(ticked.state.phase).toBe("idle");
+    expect(ticked.command).toBeUndefined();
+  });
+
+  it("returns { status: null } from control() when dispose() runs while apply() is suspended", async () => {
+    const wheel = new VirtualTimerWheel(1_700_000_000_000);
+    const dispatchGate = deferred<TurnRecoveryDispatchResult>();
+
+    const controller = new ThreadTurnRecoveryController({
+      onEvent: () => () => {},
+      resolveSettings: () => ({ transientErrorAutoRetry: true, rateLimitAutoContinue: false }),
+      resolveBackendRateLimits: () => [],
+      resolveThreadModel: async () => "gpt-5.4",
+      resolveThreadContext: async () => ({ turnRunning: false }),
+      dispatchRecovery: async () => await dispatchGate.promise,
+      publish: async () => {},
+      log: { info: () => {}, warn: () => {} },
+      now: wheel.now,
+      random: () => 0,
+      setTimer: wheel.setTimer,
+      clearTimer: wheel.clearTimer,
+    });
+
+    controller.observe({
+      backend: BACKEND,
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: THREAD_ID,
+          turnId: "t-ctrl-dispose",
+          turn: {
+            id: "t-ctrl-dispose",
+            status: "failed",
+            error: {
+              message: "Rate limit exceeded",
+              codexErrorInfo: "usageLimitExceeded",
+              rateLimitResetAt: wheel.nowMs + 30_000,
+            },
+          },
+        },
+      },
+    });
+    await controller.idle();
+    expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("offered");
+
+    const controlPromise = controller.control({
+      backend: BACKEND,
+      threadId: THREAD_ID,
+      action: "retry-now",
+    });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(controller.stateFor(BACKEND, THREAD_ID)?.phase).toBe("dispatching");
+
+    controller.dispose();
+    dispatchGate.resolve({ status: "started", turnId: "t-rec-late" });
+    const result = await controlPromise;
+
+    expect(result).toEqual({ status: null });
+    expect(wheel.activeCount).toBe(0);
   });
 });

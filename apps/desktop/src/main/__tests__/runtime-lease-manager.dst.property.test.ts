@@ -255,15 +255,28 @@ describe("RuntimeLeaseManager + AppRuntimeInstanceStore DST", () => {
         profileName: "default",
         processId: 1001,
         startedAt: nowMs,
-        cwd: "/tmp/a",
+        cwd: "/Users/alice/private/secret-workspace",
         now: () => nowMs,
         store,
         runtimeIdentityIsAlive: (owner) => alive.has(owner.instanceId),
         systemBootedAt: nowMs - 60_000,
       });
       unrecorded.markExited();
-      expect(unrecorded.acquire("messaging").acquired).toBe(false);
+      const exitedAcquire = unrecorded.acquire("messaging");
+      expect(exitedAcquire.acquired).toBe(false);
+      if (!exitedAcquire.acquired) {
+        expect(exitedAcquire.holder.cwdHint).toBe("secret-workspace");
+      }
       expect(unrecorded.snapshot("messaging").leaseHeld).toBe(false);
+
+      // Post-exit recordMessagingState / ensureInstanceRecorded must not resurrect an exited_at=NULL row.
+      unrecorded.recordMessagingState({
+        desiredMessagingEnabled: false,
+        effectiveMessagingEnabled: false,
+      });
+      unrecorded.ensureInstanceRecorded();
+      unrecorded.markExited();
+      expect(store.getInstance("inst-1")).toBeUndefined();
 
       const recorded = new RuntimeLeaseManager({
         instanceId: "inst-2",
@@ -378,6 +391,63 @@ describe("RuntimeLeaseManager + AppRuntimeInstanceStore DST", () => {
       nowMs += RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
       expect(challenger.shouldRetryAcquisition("background")).toBe(true);
       expect(challenger.acquire("background").acquired).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("re-anchors an orphaned lease expiry on a backward wall-clock jump without retry storms", () => {
+    const db = openInMemoryStateDb();
+    try {
+      const store = new AppRuntimeInstanceStore(db);
+      let nowMs = 1_700_000_000_000;
+      const alive = new Set(["owner-1", "challenger-1"]);
+
+      const owner1 = new RuntimeLeaseManager({
+        instanceId: "owner-1",
+        profileName: "default",
+        processId: 4001,
+        startedAt: nowMs,
+        cwd: "/tmp/a",
+        now: () => nowMs,
+        store,
+        runtimeIdentityIsAlive: (owner) => alive.has(owner.instanceId),
+        systemBootedAt: nowMs - 60_000,
+      });
+      expect(owner1.acquire("messaging").acquired).toBe(true);
+
+      // Orphan the active lease by removing its owner row from app_runtime_instances.
+      db.raw.prepare("DELETE FROM app_runtime_instances WHERE instance_id = ?").run("owner-1");
+
+      const challenger = new RuntimeLeaseManager({
+        instanceId: "challenger-1",
+        profileName: "default",
+        processId: 4002,
+        startedAt: nowMs,
+        cwd: "/tmp/b",
+        now: () => nowMs,
+        store,
+        runtimeIdentityIsAlive: (owner) => alive.has(owner.instanceId),
+        systemBootedAt: nowMs - 60_000,
+      });
+
+      // First acquisition anchors the orphan lease's finite expiresAt = nowMs + 60s.
+      expect(challenger.shouldRetryAcquisition("messaging")).toBe(true);
+      expect(challenger.acquire("messaging").acquired).toBe(false);
+      expect(challenger.shouldRetryAcquisition("messaging")).toBe(false);
+
+      // Wall clock steps backward by 1 hour while the orphan lease has a finite expiresAt.
+      nowMs -= 3_600_000;
+
+      // shouldRetryAcquisition triggers one re-anchoring acquire(), then stops retrying until grace elapses.
+      expect(challenger.shouldRetryAcquisition("messaging")).toBe(true);
+      expect(challenger.acquire("messaging").acquired).toBe(false);
+      expect(challenger.shouldRetryAcquisition("messaging")).toBe(false);
+
+      // After RUNTIME_LEASE_DEAD_OWNER_GRACE_MS from the stepped-back clock, challenger reclaims.
+      nowMs += RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
+      expect(challenger.shouldRetryAcquisition("messaging")).toBe(true);
+      expect(challenger.acquire("messaging").acquired).toBe(true);
     } finally {
       db.close();
     }

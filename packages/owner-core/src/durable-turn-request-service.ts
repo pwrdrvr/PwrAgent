@@ -166,12 +166,19 @@ export class DurableTurnRequestService {
     }
 
     const admitted = this.transaction(() => {
+      const admitNow = this.now();
       const existing = this.read(scope, clientRequest.id);
       if (existing) {
         if (existing.payloadHash !== clientRequest.payloadHash) this.fail("request_conflict");
+        if (
+          existing.state === "accepted"
+          && !existing.result
+          && (existing.expiresAt <= admitNow || expiresAt <= admitNow || (boundedStart && boundedStart.before <= admitNow))
+        ) {
+          this.fail("request_expired");
+        }
         return existing;
       }
-      const admitNow = this.now();
       if (expiresAt <= admitNow || (boundedStart && boundedStart.before <= admitNow)) {
         this.fail("request_expired");
       }

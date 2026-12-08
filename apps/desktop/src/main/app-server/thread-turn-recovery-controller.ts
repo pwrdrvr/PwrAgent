@@ -166,9 +166,20 @@ export class ThreadTurnRecoveryController {
       return;
     }
     for (const entry of this.threads.values()) {
-      this.enqueueKnown(entry.backend, entry.threadId, (target) =>
-        this.apply(target, { kind: "policy-updated", policy: effective }),
-      );
+      this.enqueueKnown(entry.backend, entry.threadId, (target) => {
+        const current = this.readSettings();
+        const policy: Partial<DesktopTurnRecoverySettings> = {};
+        if (effective.transientErrorAutoRetry === false && !current.transientErrorAutoRetry) {
+          policy.transientErrorAutoRetry = false;
+        }
+        if (effective.rateLimitAutoContinue === false && !current.rateLimitAutoContinue) {
+          policy.rateLimitAutoContinue = false;
+        }
+        if (policy.transientErrorAutoRetry !== false && policy.rateLimitAutoContinue !== false) {
+          return;
+        }
+        return this.apply(target, { kind: "policy-updated", policy });
+      });
     }
   }
 
@@ -196,6 +207,7 @@ export class ThreadTurnRecoveryController {
           const context = await this.safeContext(entry);
           if (this.disposed) return;
           const dispatched = await this.apply(entry, { kind: "arm", now: this.now(), context });
+          if (this.disposed) return;
           if (dispatched?.error) {
             controlError = dispatched.error;
             return;
@@ -216,6 +228,7 @@ export class ThreadTurnRecoveryController {
             return;
           }
           const dispatched = await this.apply(entry, { kind: "retry-now", now: this.now(), context });
+          if (this.disposed) return;
           if (dispatched?.error) {
             controlError = dispatched.error;
             return;
@@ -227,6 +240,7 @@ export class ThreadTurnRecoveryController {
           return;
         }
       }
+      if (this.disposed) return;
       result = {
         status: projectTurnRecoveryStatus(entry.threadId, entry.state) ?? null,
       };

@@ -685,4 +685,58 @@ describe("DurableTurnRequestService DST", () => {
     expect(settled.state).toBe("uncertain");
     expect(storage.monotonicityErrors).toEqual([]);
   });
+
+  it("refuses to claim or dispatch an unclaimed accepted replay when boundedStart.before expires during admitTurn", async () => {
+    const storage = new MemoryDurableTurnRequestStorage();
+    let nowMs = 1_700_000_000_000;
+    let dispatches = 0;
+    const admitGate = deferred<void>();
+
+    const service = new DurableTurnRequestService({
+      storage,
+      ownerInstanceId: OWNER_ID,
+      now: () => nowMs,
+      authorize: async () => {},
+      admitTurn: async () => {
+        await admitGate.promise;
+      },
+      dispatch: async (req) => {
+        dispatches += 1;
+        return {
+          backend: BACKEND,
+          threadId: THREAD_ID,
+          turnId: "t-late",
+          queueEntryId: req.queueEntryId,
+          queueStatus: "started",
+        };
+      },
+    });
+
+    const sub = makeTurnSubmission(makeUuid(51), nowMs, { boundedBefore: nowMs + 10_000 });
+    // Simulate a crash between the admit and claim transactions: an unclaimed accepted row without result.
+    storage.insert(SCOPE, {
+      version: 1,
+      id: sub.clientRequest.id,
+      payloadHash: sub.clientRequest.payloadHash,
+      ownerInstanceId: OWNER_ID,
+      backend: BACKEND,
+      threadId: THREAD_ID,
+      queueEntryId: "durable-turn:crashed-before-claim",
+      state: "accepted",
+      acceptedAt: nowMs,
+      updatedAt: nowMs,
+      expiresAt: nowMs + 24 * 60 * 60_000,
+    });
+
+    const replayPromise = service.submit(SCOPE, sub);
+    await new Promise<void>((r) => setImmediate(r));
+
+    // Deadline passes while admitTurn is suspended.
+    nowMs += 10_001;
+    admitGate.resolve();
+
+    await expect(replayPromise).rejects.toMatchObject({ code: "request_expired" });
+    expect(dispatches).toBe(0);
+    expect(storage.read(SCOPE, sub.clientRequest.id)?.state).toBe("accepted");
+  });
 });
