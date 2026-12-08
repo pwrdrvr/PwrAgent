@@ -189,6 +189,11 @@ export const FEDERATION_BACKEND_METHODS = {
   setCelestialIcon: "backend.setCelestialIcon",
   setFederationShortName: "backend.setFederationShortName",
   starMapIntake: "backend.starMapIntake",
+  // Owners advertising `factory_federation_v1`: Federated Factory reads & step execution.
+  readFactoryPeerLocalItems: "backend.readFactoryPeerLocalItems",
+  readFactoryPeerPrStates: "backend.readFactoryPeerPrStates",
+  advanceFactoryLocalStep: "backend.advanceFactoryLocalStep",
+  openFactoryLocalPullRequest: "backend.openFactoryLocalPullRequest",
 } as const;
 
 export type FederationBackendMethod =
@@ -410,6 +415,12 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Intake creates a thread and starts its first turn on the owning
   // instance — the same trust the materialize-launchpad path carries.
   [FEDERATION_BACKEND_METHODS.starMapIntake]: "environment_actions",
+  // Federated Factory projections are read-only summaries scoped by canonical repository key.
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "thread_navigation",
+  // Advancing a pre-PR step or opening a PR runs turns, managed reviews, and Git/GitHub actions on the owner.
+  [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "turn_control",
 };
 
 // Explicit deny decisions are exhaustive over the owner contract. Adding a new
@@ -584,6 +595,10 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.setCelestialIcon]: "deny",
   [FEDERATION_BACKEND_METHODS.setFederationShortName]: "deny",
   [FEDERATION_BACKEND_METHODS.starMapIntake]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems]: "deny",
+  [FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates]: "deny",
+  [FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep]: "deny",
+  [FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest]: "deny",
 } satisfies Record<(typeof FEDERATION_BACKEND_METHODS)[keyof typeof FEDERATION_BACKEND_METHODS], "deny" | "allow">;
 
 export const FEDERATION_PEER_ROLE_METHOD = "federation.peerRole.v1";

@@ -4,6 +4,18 @@ import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-
 import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
 import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
+import type {
+  FactoryPeerPrStatesRequest,
+  FactoryPeerPrStatesResponse,
+} from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryPeerLocalItemsRequest,
+  FactoryPeerLocalItemsResponse,
+} from "@pwragent/shared/factory-workflow";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
 import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
 import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
@@ -881,6 +893,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_settle_snooze",
   "thread_git_actions_v1",
   "questionnaire_answer_images_v1",
+  "factory_federation_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -1555,6 +1568,38 @@ export class DesktopFederationRuntime {
 
   setFactoryCpuHandler(handler: (gateway: string, request: unknown) => FactoryCpuStatus | null): void {
     this.factoryCpuHandler = handler;
+  }
+
+  private factoryPeerHandler?: {
+    readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
+    readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
+    advanceLocalStep: (
+      request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    ) => Promise<FactoryAdvanceLocalStepResultPayload>;
+    openLocalPullRequest: (
+      request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    ) => Promise<FactoryOpenLocalPrResultPayload>;
+  };
+
+  setFactoryPeerHandler(
+    handler:
+      | {
+          readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
+          readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
+          advanceLocalStep: (
+            request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+          ) => Promise<FactoryAdvanceLocalStepResultPayload>;
+          openLocalPullRequest: (
+            request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+          ) => Promise<FactoryOpenLocalPrResultPayload>;
+        }
+      | undefined,
+  ): void {
+    this.factoryPeerHandler = handler;
+  }
+
+  getFactoryPeerHandler() {
+    return this.factoryPeerHandler;
   }
 
   async requestFactoryCpu(instanceId: FederationInstanceId, request: FactoryCpuRequest): Promise<FactoryCpuStatus | null> {
@@ -9811,6 +9856,42 @@ function localBackendOperations(
       turnInputSource: "federation",
     ): Promise<StarMapIntakeResponse> {
       return await dispatchStarMapIntake(request, turnInputSource);
+    },
+    async readFactoryPeerLocalItems(
+      request: FactoryPeerLocalItemsRequest,
+    ): Promise<FactoryPeerLocalItemsResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler) {
+        throw new Error("Factory peer reads are unavailable on this instance.");
+      }
+      return await handler.readPeerLocalItems(request);
+    },
+    async readFactoryPeerPrStates(
+      request: FactoryPeerPrStatesRequest,
+    ): Promise<FactoryPeerPrStatesResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler) {
+        throw new Error("Factory peer PR state reads are unavailable on this instance.");
+      }
+      return await handler.readPeerPrStates(request);
+    },
+    async advanceFactoryLocalStep(
+      request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    ): Promise<FactoryAdvanceLocalStepResultPayload> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler) {
+        throw new Error("Factory remote step execution is unavailable on this instance.");
+      }
+      return await handler.advanceLocalStep(request);
+    },
+    async openFactoryLocalPullRequest(
+      request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    ): Promise<FactoryOpenLocalPrResultPayload> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler) {
+        throw new Error("Factory remote PR opening is unavailable on this instance.");
+      }
+      return await handler.openLocalPullRequest(request);
     },
   };
 }

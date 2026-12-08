@@ -252,6 +252,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   const readyOpenCount = ready.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const needsOpenCount = visibleNeeds.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
+  const hasRemotePrePr = prePr.some((item) => Boolean(item.localItem?.peer));
   const waitingCount = readyOpenCount + needsOpenCount;
   const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
 
@@ -385,9 +386,9 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         ) : null}
 
         {prePr.length > 0 ? (
-          <section aria-label="Pre-PR · local" data-testid="factory-prepr-section">
+          <section aria-label={hasRemotePrePr ? "Pre-PR" : "Pre-PR · local"} data-testid="factory-prepr-section">
             <div className="factory-rail-section__head">
-              <span>Pre-PR · local</span>
+              <span>{hasRemotePrePr ? "Pre-PR" : "Pre-PR · local"}</span>
               <span className="factory-rail-section__count">{prePrOpenCount}</span>
             </div>
             <ul className="factory-rail-list">
@@ -432,7 +433,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
         {prePrOpenCount > 0 ? (
           <>
             <button type="button" onClick={() => onJumpBoard("kanban")}>
-              {prePrOpenCount} local
+              {prePrOpenCount} {hasRemotePrePr ? "pre-PR" : "local"}
             </button>
             <span>·</span>
           </>

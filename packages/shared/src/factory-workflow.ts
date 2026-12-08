@@ -1,3 +1,4 @@
+import type { FederationCapability } from "./contracts/federation";
 import type { AppServerBackendKind, ThreadGitWorkingState } from "./contracts/normalized-app-server";
 import type { FactoryAutopilotMode } from "./factory-autopilot";
 import { classifyFactoryChangedFileGroup } from "./factory-proof";
@@ -193,11 +194,18 @@ export interface FactoryLocalGitSummary {
   changedFiles?: string[];
 }
 
+export const FACTORY_FEDERATION_CAPABILITY = "factory_federation_v1" satisfies FederationCapability;
+export const FACTORY_PEER_LOCAL_ITEMS_LIMIT = 100;
+
 export interface FactoryLocalItem {
   /** Stable row key (`thread:${backend}:${threadId}` or federated variant). */
   key: `thread:${string}`;
   projectKey: string;
   projectLabel: string;
+  /** Canonical repository key (`host/owner/repo`) for cross-machine matching. */
+  repositoryKey?: string;
+  /** Owning peer's local `directory:...` project key when projected from a remote peer. */
+  ownerProjectKey?: string;
   backend: AppServerBackendKind;
   threadId: string;
   threadRef: string;
@@ -273,6 +281,16 @@ export interface FactoryReadLocalItemsRequest {
   projectKeys: string[];
 }
 
+export interface FactoryPeerLocalItemsRequest {
+  /** Canonical `host/owner/repo` repository keys to match on the owning peer. */
+  repositoryKeys: string[];
+}
+
+export interface FactoryPeerLocalItemsResponse {
+  items: FactoryLocalItem[];
+  truncated?: boolean;
+}
+
 export interface FactoryAdvanceLocalStepRequestPayload {
   projectKey: string;
   backend: AppServerBackendKind;
@@ -282,6 +300,10 @@ export interface FactoryAdvanceLocalStepRequestPayload {
   commitMessage?: string;
   branchName?: string;
   draft?: boolean;
+  /** Owning Federation peer when advancing a remote pre-PR thread. */
+  instanceId?: string;
+  /** Owning peer's local `directory:...` project key when advancing remotely. */
+  ownerProjectKey?: string;
 }
 
 export interface FactoryAdvanceLocalStepResultPayload {
@@ -302,6 +324,10 @@ export interface FactoryOpenLocalPrRequestPayload {
   body?: string;
   branchName?: string;
   ignoreBehindBase?: boolean;
+  /** Owning Federation peer when opening a PR for a remote pre-PR thread. */
+  instanceId?: string;
+  /** Owning peer's local `directory:...` project key when opening remotely. */
+  ownerProjectKey?: string;
 }
 
 export interface FactoryOpenLocalPrResultPayload {

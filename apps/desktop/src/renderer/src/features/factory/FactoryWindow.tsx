@@ -839,9 +839,22 @@ function FactoryWorkspace(props: {
       const eventThreadId = typeof params?.threadId === "string" ? params.threadId : undefined;
       const { prThreadIds, localThreadIds } = knownFactoryThreadsRef.current;
 
+      if (method === "federation/peerStatus/changed") {
+        scheduleThreadProjectionRefresh();
+        scheduleLocalRefresh();
+        return;
+      }
       if (method === "thread/pullRequests/updated") {
         scheduleThreadProjectionRefresh();
-        if (!isRemote) scheduleLocalRefresh();
+        scheduleLocalRefresh();
+      } else if (method === "thread/todos/changed") {
+        // Managed review creations/settlements emit thread/todos/changed locally and across peers.
+        if (!eventThreadId || prThreadIds.has(eventThreadId) || isRemote) {
+          scheduleThreadProjectionRefresh();
+        }
+        if (!eventThreadId || localThreadIds.has(eventThreadId) || isRemote) {
+          scheduleLocalRefresh();
+        }
       } else if (
         method === "thread/lock/updated"
         || method === "thread/settled/updated"
@@ -853,7 +866,7 @@ function FactoryWorkspace(props: {
         if (!eventThreadId || prThreadIds.has(eventThreadId)) {
           scheduleThreadProjectionRefresh();
         }
-        if (!isRemote && (!eventThreadId || localThreadIds.has(eventThreadId))) {
+        if (!eventThreadId || localThreadIds.has(eventThreadId)) {
           scheduleLocalRefresh();
         }
       } else if (
@@ -866,15 +879,14 @@ function FactoryWorkspace(props: {
         if (eventThreadId && prThreadIds.has(eventThreadId)) {
           scheduleThreadProjectionRefresh();
         }
-        if (!isRemote && eventThreadId && localThreadIds.has(eventThreadId)) {
+        if (eventThreadId && (localThreadIds.has(eventThreadId) || isRemote)) {
           scheduleLocalRefresh();
         }
       } else if (
-        !isRemote && (
-          (method === "thread/started" && params?.navigationChanged !== false)
-          || method === "thread/gitWorkingState/updated"
-          || method === "factory/reviewCoverage/updated"
-        )
+        (method === "thread/started" && params?.navigationChanged !== false)
+        || method === "thread/gitWorkingState/updated"
+        || method === "navigation/threadGitWorkingState/updated"
+        || (!isRemote && method === "factory/reviewCoverage/updated")
       ) {
         scheduleLocalRefresh();
       }
@@ -932,19 +944,24 @@ function FactoryWorkspace(props: {
     };
   }, [api?.readFactoryWorkflowLibrary, workflowLibraryRefreshNonce]);
 
-  // Read local pre-PR threads across tracked projects (in-memory git state + SQLite workflow runs).
+  // Read local & federated pre-PR threads across tracked projects (owner-computed git state + workflow runs).
   useEffect(() => {
     const readLocals = api?.readFactoryLocalItems;
     if (!readLocals || props.projects.length === 0) return undefined;
     let active = true;
-    void readLocals({ projectKeys: props.projects.map((p) => p.key) }).then(
-      (items) => {
-        if (active) setLocalItems(items);
-      },
-      () => undefined,
-    );
+    const load = () => {
+      void readLocals({ projectKeys: props.projects.map((p) => p.key) }).then(
+        (items) => {
+          if (active) setLocalItems(items);
+        },
+        () => undefined,
+      );
+    };
+    load();
+    window.addEventListener("focus", load);
     return () => {
       active = false;
+      window.removeEventListener("focus", load);
     };
   }, [api?.readFactoryLocalItems, localRefreshNonce, props.projects]);
 
@@ -1711,6 +1728,8 @@ function FactoryWorkspace(props: {
         commitMessage: params.commitMessage,
         branchName: params.branchName,
         draft: params.draft,
+        ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
+        ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
       });
       if (result.prUrl) {
         showToast(`Opened PR for ${localItem.branch || localItem.title}`);

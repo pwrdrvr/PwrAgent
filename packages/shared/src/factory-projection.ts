@@ -278,6 +278,26 @@ export interface FactoryLocalPullRequestState {
   labels?: readonly string[];
 }
 
+export interface FactoryPeerPrSubject {
+  number: number;
+  headOid?: string;
+  baseOid?: string;
+}
+
+export interface FactoryPeerPrStatesRequest {
+  repository: {
+    host: "github.com";
+    owner: string;
+    name: string;
+  };
+  pullRequests: FactoryPeerPrSubject[];
+}
+
+export interface FactoryPeerPrStatesResponse {
+  /** Keyed by pull request number string (`String(prNumber)`). */
+  states: Record<string, FactoryLocalPullRequestState>;
+}
+
 export interface FactoryProjectPullRequest {
   number: number;
   title: string;
