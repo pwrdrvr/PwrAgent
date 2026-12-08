@@ -570,7 +570,7 @@ import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-
 import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { rankInboxThreadKeys } from "@pwragent/shared/inbox";
-import { readLocalNavigationDirectoryIndex } from "./navigation-directory-index";
+import { IncompleteNavigationDirectoryInventoryError, readLocalNavigationDirectoryIndex } from "./navigation-directory-index";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { readWorktreeImage } from "../app-server/worktree-image-reader";
 import {
@@ -6691,9 +6691,13 @@ class DesktopAppServerService {
     const config = getExistingDesktopConfigStore();
     const factoryConfig = config?.read("factory");
     const tracking = factoryConfig?.tracking;
-    const sidebarRows = [
-      ...(config ? await readLocalNavigationDirectoryIndex() : this.lastDirectoriesByKey.values()),
-    ];
+    const sidebarRows = config
+      ? await readLocalNavigationDirectoryIndex().catch((error: unknown) => {
+        if (!(error instanceof IncompleteNavigationDirectoryInventoryError)) throw error;
+        // Startup coverage limits sidebar discovery, while profile projects remain authoritative.
+        return [];
+      })
+      : [...this.lastDirectoriesByKey.values()];
     const sidebarByKey = new Map(sidebarRows.map((row) => [row.key, row]));
     const linkedPrCountsByRepo = new Map<string, number>();
     for (const prKey of this.primaryPrThreadsByKey.prKeys()) {
