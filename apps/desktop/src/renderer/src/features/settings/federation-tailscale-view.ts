@@ -1,4 +1,8 @@
 import type {
+  FederationActiveConnection,
+  FederationEndpointStatus,
+  FederationPeerSummary,
+  FederationRouteProbeResult,
   FederationTailscaleDiagnosticCode,
   FederationTailscaleDiagnosticCommand,
   FederationTailscaleLinkTarget,
@@ -148,13 +152,58 @@ function isDirectActive(
   return Boolean(status.tailnetIPv4 && host === status.tailnetIPv4.toLowerCase());
 }
 
+export type AttributedPeerRoute =
+  | "serve"
+  | "funnel"
+  | "cloudflare"
+  | "direct-tailnet"
+  | "direct-lan"
+  | "direct-other";
+
+export type AttributedConnection = {
+  peerId: string;
+  label: string;
+  route: AttributedPeerRoute;
+  address: string;
+};
+
+export type RouteCheckViewResult = {
+  chipLabel: string;
+  chipTone: SettingsChipTone;
+  verifyText?: string;
+  showCheckAgain: boolean;
+  severity:
+    | "in-use"
+    | "stale-port"
+    | "wrong-server"
+    | "not-answering"
+    | "verified"
+    | "checking"
+    | "configured";
+};
+
+export type ClientEndpointChipView = {
+  label: string;
+  tone: SettingsChipTone;
+  errorMeta?: string;
+};
+
 export function tailscaleSectionChip(params: {
   status: FederationTailscaleStatus | undefined;
   mode: DesktopFederationMode;
   listenHost: string;
   loading: boolean;
+  routeProbes?: readonly FederationRouteProbeResult[];
+  attributedConnections?: readonly AttributedConnection[];
 }): { label: string; tone: SettingsChipTone } {
-  const { status, mode, listenHost, loading } = params;
+  const {
+    status,
+    mode,
+    listenHost,
+    loading,
+    routeProbes,
+    attributedConnections,
+  } = params;
   if (loading || !status) {
     return { label: "Checking…", tone: "muted" };
   }
@@ -181,9 +230,35 @@ export function tailscaleSectionChip(params: {
     const labels: string[] = [];
     if (directOn) labels.push("Direct");
     if (serveOn) labels.push(status.serve.funnel ? "Funnel" : "Serve");
+    const routeNames = labels.join(" · ");
+
+    const relevantConnections = (attributedConnections ?? []).filter(
+      (entry) => entry.route !== "cloudflare",
+    );
+    if (relevantConnections.length > 0) {
+      return {
+        label: `${routeNames} · ${relevantConnections.length} connected`,
+        tone: "ok",
+      };
+    }
+    if (status.serve.state === "stale-port") {
+      return { label: routeNames, tone: "warn" };
+    }
+    const probes = routeProbes ?? [];
+    const wrongServer = probes.find((probe) => probe.status === "wrong-server");
+    if (wrongServer) {
+      const routeLabel = wrongServer.kind === "serve" ? "Serve" : "Direct";
+      return { label: `${routeLabel} · wrong server`, tone: "err" };
+    }
+    const notAnswering = probes.find((probe) => probe.status === "not-answering");
+    if (notAnswering) {
+      const routeLabel = notAnswering.kind === "serve" ? "Serve" : "Direct";
+      return { label: `${routeLabel} · not answering`, tone: "warn" };
+    }
+    const anyVerified = probes.some((probe) => probe.status === "verified");
     return {
-      label: labels.join(" · "),
-      tone: status.serve.state === "stale-port" ? "warn" : "ok",
+      label: routeNames,
+      tone: anyVerified ? "ok" : "muted",
     };
   }
 
@@ -193,7 +268,7 @@ export function tailscaleSectionChip(params: {
   if (status.deviceState !== "running") {
     return { label: "Action needed", tone: "warn" };
   }
-  return { label: "On tailnet", tone: "muted" };
+  return { label: "No route yet", tone: "muted" };
 }
 
 export function tailscaleDeviceNotice(
@@ -223,7 +298,7 @@ export function tailscaleDeviceNotice(
         const addressSentence = ip
           ? isClient
             ? ` This computer is on the tailnet at ${ip}, so it can still reach a gateway’s Direct address.`
-            : ` You can use Direct over tailnet with this computer’s address (${ip}). Resolve this permission only if you need Serve or Funnel.`
+            : ` You can use Direct over tailnet with this computer’s address (${ip}). Change this only if you need Serve or Funnel.`
           : isClient
             ? ""
             : " Serve and Funnel need the CLI.";
@@ -469,7 +544,7 @@ export function directRouteView(params: {
 
     return {
       chipLabel: "Configured",
-      chipTone: "ok",
+      chipTone: "muted",
       stateText: `Listener address: 0.0.0.0:${listenPort}`,
       active: true,
       urls,
@@ -483,7 +558,7 @@ export function directRouteView(params: {
   if (status.tailnetIPv4 && host.toLowerCase() === status.tailnetIPv4.toLowerCase()) {
     return {
       chipLabel: "Configured",
-      chipTone: "ok",
+      chipTone: "muted",
       stateText: `Listener address: ${status.tailnetIPv4}:${listenPort}`,
       active: true,
       urls: ipUrl ? [{ kind: "Address", url: ipUrl }] : [],
@@ -579,7 +654,7 @@ export function serveRouteView(params: {
     const funnelNote = status.serve.funnel ? " · also public through Funnel" : "";
     return {
       chipLabel: "Configured",
-      chipTone: "ok",
+      chipTone: "muted",
       stateText: `Forwards to 127.0.0.1:${listenPort}${funnelNote}`,
       active: true,
       stalePort: false,
@@ -881,4 +956,279 @@ export function formatTailscaleDiagnosticText(
     `version=${status.version ?? "unknown"}`,
     `checked=${diag?.checkedAt ?? ""}`,
   ].join("\n");
+}
+
+/**
+ * Strips port and `::ffff:` IPv4-mapped IPv6 prefix from an observed socket
+ * address (e.g. `[::ffff:100.64.0.9]:51234` → `100.64.0.9`).
+ */
+export function normalizeObservedIpAddress(raw: string | undefined): string {
+  if (!raw) return "";
+  let value = raw.trim();
+  if (!value) return "";
+  if (value.startsWith("[")) {
+    const closeBracket = value.indexOf("]");
+    if (closeBracket !== -1) {
+      value = value.slice(1, closeBracket);
+    }
+  } else {
+    const firstColon = value.indexOf(":");
+    const lastColon = value.lastIndexOf(":");
+    if (firstColon !== -1 && firstColon === lastColon) {
+      value = value.slice(0, firstColon);
+    }
+  }
+  const zoneIdx = value.indexOf("%");
+  if (zoneIdx !== -1) {
+    value = value.slice(0, zoneIdx);
+  }
+  if (value.toLowerCase().startsWith("::ffff:")) {
+    value = value.slice(7);
+  }
+  return value.toLowerCase();
+}
+
+function isIpv6Ula(ip: string): boolean {
+  // fc00::/7 => first byte 0xfc or 0xfd
+  return /^f[cd][0-9a-f]{2}:/i.test(ip);
+}
+
+function isIpv6LinkLocal(ip: string): boolean {
+  // fe80::/10 => fe80..febf
+  return /^fe[89ab][0-9a-f]:/i.test(ip);
+}
+
+function isLoopbackIp(ip: string): boolean {
+  return ip === "::1" || ip === "localhost" || /^127\./.test(ip);
+}
+
+/**
+ * Attributes incoming active gateway connections to their Tailscale/Direct
+ * route. Outgoing connections and bare loopback connections without a proxy
+ * `via` header are excluded.
+ */
+export function attributeActiveConnections(params: {
+  activeConnections?: readonly FederationActiveConnection[];
+  peers?: readonly FederationPeerSummary[];
+}): AttributedConnection[] {
+  const peerLabelById = new Map(
+    (params.peers ?? []).map((peer) => [peer.id, peer.label?.trim() || peer.id]),
+  );
+  const attributed: AttributedConnection[] = [];
+  for (const conn of params.activeConnections ?? []) {
+    if (conn.direction !== "incoming") continue;
+    const label = peerLabelById.get(conn.peerId) ?? conn.peerId;
+    const address = normalizeObservedIpAddress(
+      conn.reportedClientAddress || conn.remoteAddress,
+    );
+    if (conn.via === "tailscale-serve") {
+      attributed.push({ peerId: conn.peerId, label, route: "serve", address });
+      continue;
+    }
+    if (conn.via === "tailscale-funnel") {
+      attributed.push({ peerId: conn.peerId, label, route: "funnel", address });
+      continue;
+    }
+    if (conn.via === "cloudflare-tunnel") {
+      attributed.push({ peerId: conn.peerId, label, route: "cloudflare", address });
+      continue;
+    }
+    if (!address || isLoopbackIp(address)) {
+      continue;
+    }
+    if (isTailnetIpv4(address) || address.startsWith("fd7a:115c:a1e0:")) {
+      attributed.push({ peerId: conn.peerId, label, route: "direct-tailnet", address });
+      continue;
+    }
+    if (
+      isRfc1918OrLinkLocalIpv4(address)
+      || isIpv6LinkLocal(address)
+      || isIpv6Ula(address)
+    ) {
+      attributed.push({ peerId: conn.peerId, label, route: "direct-lan", address });
+      continue;
+    }
+    attributed.push({ peerId: conn.peerId, label, route: "direct-other", address });
+  }
+  return attributed;
+}
+
+function formatCheckTime(iso: string | undefined): string {
+  if (!iso) return "just now";
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return "just now";
+  try {
+    return new Date(parsed).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return "just now";
+  }
+}
+
+/**
+ * Computes the route chip and verify line for a configured Direct or Serve
+ * route using the exact precedence from the UX spec:
+ * 1. Attributed live peer connections -> `In use · N connected` (`ok`)
+ * 2. Stale Serve port -> `Out of date` (`warn`)
+ * 3. `wrong-server` probe -> `Wrong server` (`err`)
+ * 4. `not-answering` probe -> `Not answering` (`warn`)
+ * 5. `verified` probe -> `Verified here` (`ok`)
+ * 6. `checking` -> `Checking…` (`muted`)
+ * 7. Unchecked configured route -> `Configured` (`muted`)
+ */
+export function routeCheckView(params: {
+  routeKind: "direct" | "serve";
+  listenPort: number;
+  stalePort?: boolean;
+  checking: boolean;
+  probes: readonly FederationRouteProbeResult[];
+  attributedConnections: readonly AttributedConnection[];
+}): RouteCheckViewResult {
+  const {
+    routeKind,
+    listenPort,
+    stalePort,
+    checking,
+    probes,
+    attributedConnections,
+  } = params;
+
+  const matchingConnections = attributedConnections.filter((conn) =>
+    routeKind === "serve"
+      ? conn.route === "serve"
+      : conn.route === "direct-tailnet"
+        || conn.route === "direct-lan"
+        || conn.route === "direct-other",
+  );
+
+  const verifiedProbes = probes.filter((probe) => probe.status === "verified");
+  const wrongServerProbe = probes.find((probe) => probe.status === "wrong-server");
+  const notAnsweringProbe = probes.find((probe) => probe.status === "not-answering");
+
+  if (matchingConnections.length > 0) {
+    const count = matchingConnections.length;
+    let peerSummary: string;
+    if (count === 1) {
+      const only = matchingConnections[0]!;
+      const networkSuffix =
+        only.route === "direct-lan" ? " (local network)" : "";
+      peerSummary = only.address
+        ? `${only.label} is connected through this route from ${only.address}${networkSuffix}.`
+        : `${only.label} is connected through this route.`;
+    } else {
+      const parts = matchingConnections.map((conn) => {
+        const suffix = conn.route === "direct-lan" ? " (local network)" : "";
+        return conn.address
+          ? `${conn.label} from ${conn.address}${suffix}`
+          : conn.label;
+      });
+      const joined =
+        parts.length === 2
+          ? `${parts[0]} and ${parts[1]}`
+          : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+      peerSummary = `Connected through this route: ${joined}.`;
+    }
+    const verifiedSuffix =
+      verifiedProbes.length > 0
+        ? ` ${
+            verifiedProbes.length > 1
+              ? "Both addresses also answered"
+              : "This address also answered"
+          } a check from this computer at ${formatCheckTime(verifiedProbes[0]!.checkedAt)}.`
+        : "";
+    return {
+      chipLabel: `In use · ${count} connected`,
+      chipTone: "ok",
+      verifyText: `${peerSummary}${verifiedSuffix}`,
+      showCheckAgain: false,
+      severity: "in-use",
+    };
+  }
+
+  if (routeKind === "serve" && stalePort) {
+    return {
+      chipLabel: "Out of date",
+      chipTone: "warn",
+      showCheckAgain: false,
+      severity: "stale-port",
+    };
+  }
+
+  if (wrongServerProbe) {
+    return {
+      chipLabel: "Wrong server",
+      chipTone: "err",
+      verifyText: `Something answered at ${wrongServerProbe.url}, but not this PwrAgent. Another app or PwrAgent profile may be using port ${listenPort}.`,
+      showCheckAgain: true,
+      severity: "wrong-server",
+    };
+  }
+
+  if (notAnsweringProbe) {
+    let detail =
+      `Nothing answered at ${notAnsweringProbe.url} within 3 seconds. Federation may still be starting, or the port is blocked on this computer.`;
+    if (notAnsweringProbe.reason === "tls") {
+      detail = "Tailscale's HTTPS certificate wasn't accepted.";
+    } else if (routeKind === "serve") {
+      detail = "Tailscale Serve may point at an old port.";
+    }
+    return {
+      chipLabel: "Not answering",
+      chipTone: "warn",
+      verifyText: detail,
+      showCheckAgain: true,
+      severity: "not-answering",
+    };
+  }
+
+  if (verifiedProbes.length > 0) {
+    const scope =
+      verifiedProbes.length > 1 ? "both addresses" : "this address";
+    return {
+      chipLabel: "Verified here",
+      chipTone: "ok",
+      verifyText: `Answered as this PwrAgent at ${scope}, checked from this computer at ${formatCheckTime(verifiedProbes[0]!.checkedAt)}. A firewall can still block other computers; a connected peer is the final check.`,
+      showCheckAgain: false,
+      severity: "verified",
+    };
+  }
+
+  if (checking) {
+    return {
+      chipLabel: "Checking…",
+      chipTone: "muted",
+      showCheckAgain: false,
+      severity: "checking",
+    };
+  }
+
+  return {
+    chipLabel: "Configured",
+    chipTone: "muted",
+    verifyText: "Not checked yet.",
+    showCheckAgain: false,
+    severity: "configured",
+  };
+}
+
+export function clientEndpointChipView(
+  status: FederationEndpointStatus | undefined,
+): ClientEndpointChipView | undefined {
+  if (!status) return undefined;
+  if (status.state === "active") {
+    return { label: "In use", tone: "ok" };
+  }
+  if (status.state === "connecting") {
+    return { label: "Connecting…", tone: "muted" };
+  }
+  if (status.state === "failed") {
+    return {
+      label: "Not answering",
+      tone: "warn",
+      ...(status.lastError ? { errorMeta: status.lastError } : {}),
+    };
+  }
+  return undefined;
 }

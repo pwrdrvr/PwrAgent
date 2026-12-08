@@ -39,6 +39,8 @@ import {
   CODEX_USER_UPDATE_EVENT_CHANNEL,
   DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_EVENT_CHANNEL,
   GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL,
   GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL,
   HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL,
@@ -202,6 +204,8 @@ const EXPECTED_LOCAL_ONLY_PUSH_CHANNELS = [
   CODEX_USER_UPDATE_EVENT_CHANNEL,
   DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL,
   FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
+  FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_EVENT_CHANNEL,
   GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL,
   GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL,
   HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL,
@@ -307,7 +311,7 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
     _resetWindowChannelsForTests();
   });
 
-  it("exhaustively verifies remote viewer isolation across all 15 window kinds, all 46 main-window push channels, and defense-in-depth subscriber filtering", () => {
+  it("exhaustively verifies remote viewer isolation across all 15 window kinds, all 48 main-window push channels, and defense-in-depth subscriber filtering", () => {
     const localChannels = new Set(mainWindowEventChannels(undefined));
     const viewerChannels = new Set(mainWindowEventChannels(REMOTE_TARGET));
 

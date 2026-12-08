@@ -990,6 +990,221 @@ export type OpenFederationTailscaleLinkResponse = {
   opened: boolean;
 };
 
+export type FederationPairingSessionState =
+  | "open"
+  | "claimed"
+  | "enrolled"
+  | "expired"
+  | "locked"
+  | "cancelled";
+
+export type FederationPairingEnrolledPeer = {
+  peerId: FederationInstanceId;
+  label: string;
+  permissionRole: FederationPeerRole;
+  remoteAddress?: string;
+  via?: FederationConnectionVia;
+};
+
+export type FederationPairingSessionSnapshot = {
+  id: string;
+  /** Raw 8-character normalized code without hyphen. */
+  code: string;
+  /** Formatted 4-4 code (`XXXX-XXXX`). */
+  formattedCode: string;
+  permissionRole: FederationPeerRole;
+  createdAt: number;
+  expiresAt: number;
+  attemptsLeft: number;
+  state: FederationPairingSessionState;
+  lastWrongAttempt?: {
+    remoteAddress?: string;
+    at: number;
+  };
+  claimedBy?: {
+    remoteAddress?: string;
+    at: number;
+  };
+  enrolledPeer?: FederationPairingEnrolledPeer;
+};
+
+export type FederationPairingEvent =
+  | {
+      kind: "snapshot";
+      session: FederationPairingSessionSnapshot | null;
+      fullInvite?: string;
+    }
+  | {
+      kind: "attempt-failed";
+      session: FederationPairingSessionSnapshot;
+      attemptsLeft: number;
+      remoteAddress?: string;
+    }
+  | {
+      kind: "claimed";
+      session: FederationPairingSessionSnapshot;
+      remoteAddress?: string;
+    }
+  | {
+      kind: "enrolled";
+      session: FederationPairingSessionSnapshot;
+      peer: FederationPairingEnrolledPeer;
+    }
+  | {
+      kind: "expired";
+      session: FederationPairingSessionSnapshot;
+    }
+  | {
+      kind: "locked";
+      session: FederationPairingSessionSnapshot;
+    }
+  | {
+      kind: "cancelled";
+      session: FederationPairingSessionSnapshot;
+    };
+
+export type StartFederationPairingRequest = {
+  permissionRole?: FederationPeerRole;
+};
+
+export type StartFederationPairingResponse = {
+  session: FederationPairingSessionSnapshot;
+  fullInvite: string;
+};
+
+export type UpdateFederationPairingRequest = {
+  permissionRole: FederationPeerRole;
+};
+
+export type UpdateFederationPairingResponse = {
+  session: FederationPairingSessionSnapshot;
+  fullInvite: string;
+};
+
+export type CancelFederationPairingRequest = Record<string, never>;
+
+export type CancelFederationPairingResponse = {
+  cancelled: boolean;
+};
+
+export type ReadFederationPairingRequest = Record<string, never>;
+
+export type ReadFederationPairingResponse = {
+  session: FederationPairingSessionSnapshot | null;
+  fullInvite?: string;
+};
+
+export type FederationPairCandidate = {
+  /** Opaque per-call identifier for the selected tailnet device. */
+  id: string;
+  hostName: string;
+  dnsName?: string;
+  ipv4?: string;
+  os?: string;
+  showingCode: boolean;
+};
+
+export type ListFederationPairCandidatesRequest = Record<string, never>;
+
+export type ListFederationPairCandidatesResponse = {
+  candidates: FederationPairCandidate[];
+  offlineCount: number;
+  tailnetName?: string;
+  magicDnsSuffix?: string;
+  unavailable?: {
+    deviceState: FederationTailscaleDeviceState;
+    diagnosticCode?: FederationTailscaleDiagnosticCode;
+    appVariant?: FederationTailscaleAppVariant;
+  };
+};
+
+export type FederationPairClaimErrorCode =
+  | "unreachable"
+  | "wrong-server"
+  | "not-open"
+  | "version"
+  | "wrong-code"
+  | "locked"
+  | "expired"
+  | "rate-limited"
+  | "bad-format"
+  | "enroll-failed";
+
+export type FederationPairClaimTarget =
+  | { candidateId: string; hostName?: string }
+  | { address: string };
+
+export type ClaimFederationPairingRequest = {
+  target: FederationPairClaimTarget;
+  code: string;
+  claimId?: string;
+};
+
+export type FederationPairClaimProgressStage =
+  | "found"
+  | "code-accepted"
+  | "connecting";
+
+export type FederationPairClaimProgressEvent = {
+  claimId: string;
+  stage: FederationPairClaimProgressStage;
+  hostDisplay?: string;
+};
+
+export type ClaimFederationPairingResponse =
+  | {
+      ok: true;
+      result: "connected" | "enrolled-not-connected";
+      gatewayInstanceId: FederationInstanceId;
+      gatewayLabel: string;
+      permissionRole?: FederationPeerRole;
+      endpoint?: string;
+      endpointStatuses?: FederationEndpointStatus[];
+      helloReachedHost: boolean;
+    }
+  | {
+      ok: false;
+      errorCode: FederationPairClaimErrorCode;
+      attemptsLeft?: number;
+      triedUrls?: string[];
+      hostDisplay?: string;
+      reason?: string;
+    };
+
+export type FederationRouteProbeKind =
+  | "direct-dns"
+  | "direct-ipv4"
+  | "direct-lan"
+  | "serve";
+
+export type FederationRouteCheckStatus =
+  | "verified"
+  | "wrong-server"
+  | "not-answering";
+
+export type FederationRouteCheckFailureReason =
+  | "refused"
+  | "timeout"
+  | "tls"
+  | "error";
+
+export type FederationRouteProbeResult = {
+  kind: FederationRouteProbeKind;
+  url: string;
+  status: FederationRouteCheckStatus;
+  reason?: FederationRouteCheckFailureReason;
+  checkedAt: string;
+};
+
+export type CheckFederationRoutesRequest = {
+  force?: boolean;
+};
+
+export type CheckFederationRoutesResponse = {
+  checkedAt: string;
+  results: FederationRouteProbeResult[];
+};
+
 export type FederationDiagnosticEventKind =
   | "connect_attempt"
   | "connected"

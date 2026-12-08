@@ -784,10 +784,26 @@ import type {
   ThreadMaintenanceScanStep,
 } from "@pwragent/shared/thread-maintenance";
 import type {
+  CancelFederationPairingRequest,
+  CancelFederationPairingResponse,
+  CheckFederationRoutesRequest,
+  CheckFederationRoutesResponse,
+  ClaimFederationPairingRequest,
+  ClaimFederationPairingResponse,
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  FederationPairClaimProgressEvent,
+  FederationPairingEvent,
+  ListFederationPairCandidatesRequest,
+  ListFederationPairCandidatesResponse,
   OpenFederationTailscaleLinkRequest,
   OpenFederationTailscaleLinkResponse,
+  ReadFederationPairingRequest,
+  ReadFederationPairingResponse,
+  StartFederationPairingRequest,
+  StartFederationPairingResponse,
+  UpdateFederationPairingRequest,
+  UpdateFederationPairingResponse,
   OpenFederationWindowRequest,
   OpenFederationWindowResponse,
   ReadFederationActivityRequest,
@@ -1348,6 +1364,33 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFederationTailscaleLink?: (
     request: OpenFederationTailscaleLinkRequest,
   ) => Promise<OpenFederationTailscaleLinkResponse>;
+  startFederationPairing?: (
+    request?: StartFederationPairingRequest,
+  ) => Promise<StartFederationPairingResponse>;
+  updateFederationPairing?: (
+    request: UpdateFederationPairingRequest,
+  ) => Promise<UpdateFederationPairingResponse>;
+  cancelFederationPairing?: (
+    request?: CancelFederationPairingRequest,
+  ) => Promise<CancelFederationPairingResponse>;
+  readFederationPairing?: (
+    request?: ReadFederationPairingRequest,
+  ) => Promise<ReadFederationPairingResponse>;
+  listFederationPairCandidates?: (
+    request?: ListFederationPairCandidatesRequest,
+  ) => Promise<ListFederationPairCandidatesResponse>;
+  claimFederationPairing?: (
+    request: ClaimFederationPairingRequest,
+  ) => Promise<ClaimFederationPairingResponse>;
+  checkFederationRoutes?: (
+    request?: CheckFederationRoutesRequest,
+  ) => Promise<CheckFederationRoutesResponse>;
+  onFederationPairingEvent?: (
+    callback: (event: FederationPairingEvent) => void,
+  ) => () => void;
+  onFederationPairClaimProgress?: (
+    callback: (event: FederationPairClaimProgressEvent) => void,
+  ) => () => void;
   setCelestialIcon?: (
     request: SetCelestialIconRequest,
   ) => Promise<SetCelestialIconResponse>;

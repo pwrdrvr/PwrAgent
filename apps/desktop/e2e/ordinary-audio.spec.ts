@@ -82,6 +82,7 @@ test("plays an owner-only clip across a remote viewer connection", async () => {
     const { window, electronApp } = app;
     await window.getByRole("button", { name: "Open settings" }).click();
     await window.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Federation", exact: true }).click();
+    await window.getByText("Full invites", { exact: true }).click();
     await window.getByLabel("Import invite").fill(gateway.invite);
     await window.getByRole("button", { name: "Import invite" }).click();
     await gateway.waitForConnection(30_000);

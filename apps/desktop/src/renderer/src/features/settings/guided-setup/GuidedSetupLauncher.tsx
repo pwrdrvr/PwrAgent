@@ -5,7 +5,9 @@ import type { GuidedMessagingProvider } from "./messaging-setup-flow";
 export type GuidedSetupRequest =
   | { flow: "agents"; agent?: AgentTabId }
   | { flow: "codex-profiles" }
-  | { flow: "messaging"; provider?: GuidedMessagingProvider };
+  | { flow: "messaging"; provider?: GuidedMessagingProvider }
+  | { flow: "federation-pair-host"; startAt?: "route" | "code" }
+  | { flow: "federation-pair-join" };
 
 type Launch = (request: GuidedSetupRequest) => void;
 
