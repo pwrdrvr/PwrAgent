@@ -65275,16 +65275,14 @@ select.composer__review-input {
   inset: 0;
   /* Replay Get Started can open while Settings or Automations (120) is active;
      stay above those full-window layers and below the strip titlebar (130),
-     notices (140), and Select popovers (150). */
+     notices (140), and Select popovers (150). Keep `inset: 0` on every
+     platform so the `.get-started` card stays centered in the viewport while
+     `.app-titlebar` (130) remains unobstructed above the scrim. */
   z-index: 125;
   display: flex;
   align-items: center;
   justify-content: center;
   -webkit-app-region: no-drag;
-}
-
-:root:is([data-platform="win32"], [data-platform="linux"]) .get-started-overlay {
-  top: var(--win-titlebar-h);
 }
 /* Focused as a whole on open, ahead of its first control. Its ring would
    outline the entire window. */

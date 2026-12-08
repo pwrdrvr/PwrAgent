@@ -278,7 +278,7 @@ test.describe("App shell responsive breakpoints, context rail, and overlay stack
       });
     });
 
-    await test.step("GetStarted overlay paints above Settings layer and starts below win32 titlebar", async () => {
+    await test.step("GetStarted overlay paints above Settings layer, stays viewport-centered, and leaves win32 titlebar unobstructed", async () => {
       await page.evaluate(() => {
         window.appShellWorkbench!.configure({
           platform: "win32",
@@ -294,12 +294,17 @@ test.describe("App shell responsive breakpoints, context rail, and overlay stack
       );
       expect(report.targetHit, `GetStarted continue hit-test (hit=${report.targetHitTag})`).toBe(true);
       expect(report.titlebarHit, "win32 titlebar close button remains hit-testable").toBe(true);
-      const overlayTop = await page.locator("[data-testid=get-started-overlay]").evaluate(
-        (el) => el.getBoundingClientRect().top,
-      );
-      expect(overlayTop, "get-started-overlay starts below win32 titlebar").toBeGreaterThanOrEqual(
+      const cardRect = await page.locator("[data-testid=get-started-overlay] .settings-confirm-dialog").evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return { top: rect.top, centerY: rect.top + rect.height / 2, viewportCenterY: window.innerHeight / 2 };
+      });
+      expect(cardRect.top, "get-started card clears win32 titlebar").toBeGreaterThanOrEqual(
         report.titlebarBottom - 0.5,
       );
+      expect(
+        Math.abs(cardRect.centerY - cardRect.viewportCenterY),
+        "get-started card stays vertically centered in viewport",
+      ).toBeLessThanOrEqual(1);
     });
 
     await test.step("CodexConfigWarningBanner paints above Settings layer and below win32 titlebar", async () => {

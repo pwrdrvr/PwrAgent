@@ -126,7 +126,7 @@ it("lets the manual toast expire at nine seconds while the report survives until
     receive(complete("deferred", true));
     await vi.advanceTimersByTimeAsync(60_000);
   });
-  const report = screen.getByText("Background worktree cleanup").closest("aside")!;
+  const report = screen.getByText("Background worktree cleanup").closest<HTMLElement>(".app-notice-toast")!;
   expect(report.querySelector(".app-notice-toast__timer")).toBeNull();
   fireEvent.click(within(report).getByRole("button", { name: "Dismiss notice" }));
   await act(async () => {

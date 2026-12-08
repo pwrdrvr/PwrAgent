@@ -29,9 +29,10 @@ const APP_CSS_PATH = resolve(import.meta.dirname, "../../styles/app.css");
 const API_KEYS_CSS_PATH = resolve(import.meta.dirname, "../../features/settings/api-keys-settings.css");
 
 function readZIndex(css: string, selector: string): number {
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = new RegExp(`(?:^|\\n)${escaped}\\s*\\{[^}]*?z-index:\\s*(\\d+)`, "m");
-  const match = css.match(pattern);
+  const match = withoutComments.match(pattern);
   if (!match) {
     throw new Error(`Could not find z-index for selector "${selector}"`);
   }
