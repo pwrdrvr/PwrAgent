@@ -25269,17 +25269,22 @@ button.stack-display__thread,
 
 /* A field, switch row or card a Settings search result opened: the
    connection row's reveal outline, held for REVEAL_HIGHLIGHT_MS
-   (settings-reveal.tsx), then faded. */
+   (settings-reveal.tsx), then faded. An outline, never a fill: a tinted
+   row is the large orange panel the style guide rules out. A field spans
+   its card, so its outline is inset, where the card cannot clip it. */
 .settings-field,
 .settings-mcp-row__policy-item {
-  transition: box-shadow 600ms ease, background-color 600ms ease;
+  transition: box-shadow 600ms ease;
 }
 
-.settings-field[data-search-revealed],
+.settings-field[data-search-revealed] {
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--accent-border), inset 0 0 0 3px var(--accent-soft);
+}
+
 .settings-mcp-row__policy-item[data-search-revealed] {
   border-radius: 6px;
-  background: var(--accent-soft);
-  box-shadow: 0 0 0 1px var(--accent-border), 0 0 0 4px var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent-border), 0 0 0 3px var(--accent-soft);
 }
 
 .settings-panel[data-search-revealed] {

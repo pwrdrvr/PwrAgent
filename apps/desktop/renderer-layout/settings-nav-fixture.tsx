@@ -15,6 +15,8 @@ import "../src/renderer/src/styles/app.css";
 const params = new URLSearchParams(window.location.search);
 if (params.get("theme") === "light") document.documentElement.setAttribute("data-theme", "light");
 document.documentElement.setAttribute("data-platform", "darwin");
+// The same platform through the bridge, so chord hints read as on a Mac.
+(window as Window & { pwragent?: DesktopApi }).pwragent = { platform: "darwin" };
 
 const pane = params.get("pane") as SettingsSection | null;
 const snapshot = pane ? createSettingsSnapshot() : undefined;
