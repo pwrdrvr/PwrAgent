@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect } from "vitest";
+import type processFanoutBudgetsJson from "./process-fanout-budgets.json";
 
 /**
  * Checked-in process-launch and fanout budgets, asserted per scenario.
@@ -19,6 +20,9 @@ const BUDGETS_PATH = path.join(import.meta.dirname, "process-fanout-budgets.json
 
 export type ProcessFanoutCounts = Record<string, number>;
 
+type ProcessFanoutBudgetsSchema = typeof processFanoutBudgetsJson;
+export type ProcessFanoutScenario = keyof ProcessFanoutBudgetsSchema;
+
 type BudgetEntry = {
   counts: ProcessFanoutCounts;
   note: string;
@@ -26,10 +30,43 @@ type BudgetEntry = {
 
 type BudgetFile = Record<string, BudgetEntry>;
 
+function validatedBudgetCounts<T extends ProcessFanoutCounts>(
+  scenario: string,
+  counts: T,
+): Readonly<T> {
+  return new Proxy(counts, {
+    get(target, property, receiver) {
+      if (typeof property === "symbol" || property in Object.prototype) {
+        return Reflect.get(target, property, receiver);
+      }
+      if (!Object.hasOwn(target, property)) {
+        throw new Error(
+          `Unknown process/fanout budget counter "${property}" in scenario "${scenario}". `
+            + `Available keys: ${Object.keys(target).sort().join(", ") || "(none)"}.`,
+        );
+      }
+      const value = target[property];
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        throw new Error(
+          `Invalid process/fanout budget counter "${property}" in scenario "${scenario}": expected a finite number, got ${String(value)}.`,
+        );
+      }
+      return value;
+    },
+  });
+}
+
+export function readProcessFanoutBudget<S extends ProcessFanoutScenario>(
+  scenario: S,
+): Readonly<ProcessFanoutBudgetsSchema[S]["counts"]>;
+export function readProcessFanoutBudget(
+  scenario: string,
+  budgetFile: string,
+): Readonly<ProcessFanoutCounts>;
 export function readProcessFanoutBudget(
   scenario: string,
   budgetFile?: string,
-): ProcessFanoutCounts {
+): Readonly<ProcessFanoutCounts> {
   const budgetPath = budgetFile
     ? path.join(import.meta.dirname, budgetFile)
     : BUDGETS_PATH;
@@ -41,7 +78,7 @@ export function readProcessFanoutBudget(
         + "Record it with UPDATE_PROCESS_FANOUT_BUDGETS=1 and commit the result.",
     );
   }
-  return entry.counts;
+  return validatedBudgetCounts(scenario, entry.counts);
 }
 
 export function expectProcessFanoutBudget(params: {

@@ -6,7 +6,7 @@
  * Usage:
  *   pnpm test:process-budgets
  *   pnpm test:process-budgets --update
- *   pnpm test:process-budgets --maxWorkers=4 -t "sidebar"
+ *   pnpm test:process-budgets --max-workers 4 -t "sidebar"
  *   pnpm test:process-budgets apps/desktop/src/main/__tests__/factory-pr-chip-fanout-budget.test.ts
  */
 import { spawnSync } from "node:child_process";
@@ -18,20 +18,26 @@ import { buildBudgetThreadEnv, resolveLocalCpuBudget } from "./local-cpu-budget.
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(import.meta.url);
-const vitestEntry = path.resolve(path.dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+const vitestEntry = path.resolve(dirnameOfVitest(), "vitest.mjs");
 const budgetsPath = path.join(
   repositoryRoot,
   "apps/desktop/src/main/__tests__/fixtures/process-fanout-budgets.json",
 );
 
-const DEFAULT_BUDGET_SUITES = [
+function dirnameOfVitest() {
+  return path.dirname(require.resolve("vitest/package.json"));
+}
+
+export const DEFAULT_BUDGET_SUITES = [
   "apps/desktop/src/main/__tests__/process-fanout-budget.test.ts",
   "apps/desktop/src/main/__tests__/factory-pr-chip-fanout-budget.test.ts",
+  "apps/desktop/src/main/__tests__/directory-enrichment-fanout-budget.test.ts",
   "apps/desktop/src/main/__tests__/git-subprocess-fanout-budget.test.ts",
 ];
 
 // Vitest flags that consume the following argv token as their value when written
-// without `=`, so we do not misclassify flag values as explicit test file paths.
+// without `=`. Normalized to camelCase so kebab-case aliases (e.g. `--max-workers`,
+// `--test-name-pattern`, `--output-file`) are recognized identically.
 const FLAGS_WITH_VALUE = new Set([
   "-c",
   "--config",
@@ -39,12 +45,15 @@ const FLAGS_WITH_VALUE = new Set([
   "--testNamePattern",
   "-r",
   "--root",
+  "-m",
+  "--mode",
   "--dir",
   "--project",
   "--reporter",
   "--outputFile",
   "--maxWorkers",
   "--minWorkers",
+  "--maxConcurrency",
   "--pool",
   "--shard",
   "--bail",
@@ -52,10 +61,19 @@ const FLAGS_WITH_VALUE = new Set([
   "--testTimeout",
   "--hookTimeout",
   "--teardownTimeout",
+  "--slowTestThreshold",
   "--environment",
+  "--exclude",
+  "--mergeReports",
+  "--blobDirectory",
 ]);
 
-function parseArgs(argv) {
+function normalizeFlagName(token) {
+  if (!token.startsWith("--")) return token;
+  return `--${token.slice(2).replace(/-([a-z])/g, (_match, ch) => ch.toUpperCase())}`;
+}
+
+export function parseProcessBudgetArgs(argv) {
   let update = false;
   let showSummary = true;
   let hasExplicitTargets = false;
@@ -78,7 +96,11 @@ function parseArgs(argv) {
     }
     if (token.startsWith("-")) {
       forwarded.push(token);
-      if (!token.includes("=") && FLAGS_WITH_VALUE.has(token) && index + 1 < argv.length) {
+      if (
+        !token.includes("=")
+        && FLAGS_WITH_VALUE.has(normalizeFlagName(token))
+        && index + 1 < argv.length
+      ) {
         index += 1;
         forwarded.push(argv[index]);
       }
@@ -89,6 +111,20 @@ function parseArgs(argv) {
   }
 
   return { update, showSummary, hasExplicitTargets, forwarded };
+}
+
+export function buildVitestArgs(argv) {
+  const parsed = parseProcessBudgetArgs(argv);
+  return {
+    ...parsed,
+    vitestArgs: [
+      "run",
+      "--config",
+      "vitest.workspace.mts",
+      ...(parsed.hasExplicitTargets ? [] : DEFAULT_BUDGET_SUITES),
+      ...parsed.forwarded,
+    ],
+  };
 }
 
 function formatRatio(small, large) {
@@ -152,34 +188,32 @@ function printBudgetSummary() {
   }
 }
 
-const { update, showSummary, hasExplicitTargets, forwarded } = parseArgs(process.argv.slice(2));
-const vitestArgs = [
-  "run",
-  "--config",
-  "vitest.workspace.mts",
-  ...(hasExplicitTargets ? [] : DEFAULT_BUDGET_SUITES),
-  ...forwarded,
-];
+const isDirectRun = Boolean(
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
+);
 
-const localBudget = resolveLocalCpuBudget({ cwd: repositoryRoot });
-const env = {
-  ...process.env,
-  ...(localBudget ? buildBudgetThreadEnv(localBudget.units, process.env) : {}),
-  ...(update ? { UPDATE_PROCESS_FANOUT_BUDGETS: "1" } : {}),
-};
+if (isDirectRun) {
+  const { update, showSummary, vitestArgs } = buildVitestArgs(process.argv.slice(2));
+  const localBudget = resolveLocalCpuBudget({ cwd: repositoryRoot });
+  const env = {
+    ...process.env,
+    ...(localBudget ? buildBudgetThreadEnv(localBudget.units, process.env) : {}),
+    ...(update ? { UPDATE_PROCESS_FANOUT_BUDGETS: "1" } : {}),
+  };
 
-const result = spawnSync(process.execPath, [vitestEntry, ...vitestArgs], {
-  cwd: repositoryRoot,
-  env,
-  stdio: "inherit",
-});
+  const result = spawnSync(process.execPath, [vitestEntry, ...vitestArgs], {
+    cwd: repositoryRoot,
+    env,
+    stdio: "inherit",
+  });
 
-if (showSummary) {
-  printBudgetSummary();
+  if (showSummary) {
+    printBudgetSummary();
+  }
+
+  if (result.error) throw result.error;
+  if (result.signal) {
+    process.kill(process.pid, result.signal);
+  }
+  process.exit(result.status ?? 1);
 }
-
-if (result.error) throw result.error;
-if (result.signal) {
-  process.kill(process.pid, result.signal);
-}
-process.exit(result.status ?? 1);
