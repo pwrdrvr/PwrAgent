@@ -121,6 +121,35 @@ async function revealPathInFolder(
   return { opened: true };
 }
 
+async function resolveApprovedThreadRootsForTarget(
+  target: string,
+  threadRef: ReadMarkdownFileRequest["thread"] | undefined,
+): Promise<{
+  approvedRoots: string[];
+  resolvedThread: Awaited<ReturnType<typeof resolveFilePullThread>>;
+  threadLookedUp: boolean;
+}> {
+  if (!threadRef || (!/^[\\/]{2}/.test(target) && !/^file:/i.test(target))) {
+    return { approvedRoots: [], resolvedThread: undefined, threadLookedUp: false };
+  }
+  try {
+    // Search both live and archived threads so archived WSL/UNC thread previews
+    // remain consistent with `TRANSCRIPT_FILES_RESOLVE_CHANNEL`.
+    const resolvedThread = await resolveFilePullThread(
+      getDesktopBackendRegistry(),
+      threadRef.backend,
+      threadRef.threadId,
+    );
+    return {
+      approvedRoots: resolvedThread ? transcriptThreadDirectories(resolvedThread) : [],
+      resolvedThread,
+      threadLookedUp: true,
+    };
+  } catch {
+    return { approvedRoots: [], resolvedThread: undefined, threadLookedUp: true };
+  }
+}
+
 // The existing file-viewer channel serves every preview kind, not only
 // Markdown. Keep the channel name stable for preload and federation clients.
 async function readMarkdownFile(
@@ -145,26 +174,10 @@ async function readMarkdownFile(
     return { path: target, error: "This file type cannot be previewed." };
   }
 
-  let approvedRoots: string[] = [];
-  let resolvedThread: Awaited<ReturnType<ReturnType<typeof getDesktopBackendRegistry>["resolveThread"]>>;
-  let threadLookedUp = false;
-  // If the target looks like a UNC or WSL share and a thread context was
-  // provided, consult the thread's own directories so workspaces hosted on a
-  // share still preview while unapproved shares are rejected before OS I/O.
-  if (request.thread && (/^[\\/]{2}/.test(target) || /^file:/i.test(target))) {
-    threadLookedUp = true;
-    try {
-      resolvedThread = await getDesktopBackendRegistry().resolveThread({
-        backend: request.thread.backend,
-        threadId: request.thread.threadId,
-      });
-      if (resolvedThread) {
-        approvedRoots = transcriptThreadDirectories(resolvedThread);
-      }
-    } catch {
-      approvedRoots = [];
-    }
-  }
+  const { approvedRoots, resolvedThread, threadLookedUp } = await resolveApprovedThreadRootsForTarget(
+    target,
+    request.thread,
+  );
 
   const preCheck = checkHostFilePathSafety(target, { approvedRoots });
   if (!preCheck.ok) {
@@ -341,7 +354,14 @@ export function registerApplicationIpcHandlers(): void {
     async (
       _event,
       request: ReadHtmlPreviewAssetsRequest,
-    ): Promise<ReadHtmlPreviewAssetsResponse> => readHtmlPreviewAssets(request),
+    ): Promise<ReadHtmlPreviewAssetsResponse> => {
+      const target = request.path?.trim() ?? "";
+      const { approvedRoots } = await resolveApprovedThreadRootsForTarget(target, request.thread);
+      return await readHtmlPreviewAssets(
+        request,
+        approvedRoots.length > 0 ? { approvedRoots } : undefined,
+      );
+    },
   );
 
   ipcMain.removeHandler(MARKDOWN_FILE_VIEWER_OPEN_CHANNEL);

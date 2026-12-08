@@ -558,11 +558,54 @@ export function isAllowedPwrAgentProfileImagePath(
   return false;
 }
 
+const PWRAGENT_STRUCTURAL_INTERNAL_ENTRIES = new Set([
+  ".bootstrap",
+  "agents",
+  "cache",
+  "config.toml",
+  "git",
+  "host-id",
+  "keybindings.json",
+  "profiles.toml",
+  "rbac-policy.json",
+  "runtime",
+  "runtimes",
+  "state",
+]);
+
+const PWRAGENT_INTERNAL_FILE_EXTENSION = /\.(?:db|db-wal|db-shm|sqlite|sqlite3|key|sock)$/i;
+
+function isStructuralPwragentInternalTail(
+  tail: readonly string[],
+  allowProfileAssetSubdirectories: boolean,
+  platform: HostPathFlavor,
+): boolean {
+  if (tail.length === 0) {
+    return true;
+  }
+  const rawFirst = tail[0]!;
+  const normalizedFirst = (
+    platform === "win32" ? rawFirst.replace(/[. ]+$/, "") : rawFirst
+  ).toLowerCase();
+  if (normalizedFirst === "profiles") {
+    return !isAllowedPwragentRelativeSegments(tail, allowProfileAssetSubdirectories);
+  }
+  if (normalizedFirst === "worktrees" || normalizedFirst === "projects") {
+    return !isAllowedPwragentRelativeSegments(tail, allowProfileAssetSubdirectories);
+  }
+  return (
+    PWRAGENT_STRUCTURAL_INTERNAL_ENTRIES.has(normalizedFirst)
+    || PWRAGENT_INTERNAL_FILE_EXTENSION.test(normalizedFirst)
+  );
+}
+
 /**
  * True if `filePath` points to PwrAgent internal state, SQLite DB/WAL/SHM,
  * secrets/keys/vaults, or config files under `~/.pwragent/` (or `PWRAGENT_HOME`).
- * User worktrees (`worktrees/...`, `profiles/<name>/worktrees/...`) and scratch
- * projects (`projects/...`, `profiles/<name>/projects/...`) are allowed.
+ * User worktrees (`worktrees/...`, `profiles/<name>/worktrees/...`), scratch
+ * projects (`projects/...`, `profiles/<name>/projects/...`), and repo-local
+ * `.pwragent/` documents (such as `.pwragent/FACTORY.md` and
+ * `.pwragent/workflows/<name>.md` outside the PwrAgent home root) are allowed.
  */
 export function isPwrAgentInternalPath(
   filePath: string,
@@ -586,8 +629,10 @@ export function isPwrAgentInternalPath(
     }
   }
 
-  // Structural fallback for any `.pwragent` segment (e.g. symlinked home
-  // before `realpath` or another user's `.pwragent` directory).
+  // Structural fallback for another user's `.pwragent`, a symlinked home
+  // before `realpath`, or a WSL Linux home `.pwragent`. Scope strictly to
+  // PwrAgent home-root internal entries so repo-local `.pwragent/FACTORY.md`
+  // and `.pwragent/workflows/<name>.md` remain readable.
   const pathApi = pathApiForFlavor(platform);
   const normalized = pathApi.normalize(filePath);
   const parts = normalized.split(/[\\/]/).filter(Boolean);
@@ -603,7 +648,7 @@ export function isPwrAgentInternalPath(
       return true;
     }
     const tail = parts.slice(index + 1);
-    if (!isAllowedPwragentRelativeSegments(tail, allowAssets)) {
+    if (isStructuralPwragentInternalTail(tail, allowAssets, platform)) {
       return true;
     }
   }

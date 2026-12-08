@@ -358,9 +358,12 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
       expect(isAllowedPwrAgentProfileImagePath(winAsset, winOptions), winAsset).toBe(true);
     }
 
-    // User worktrees and scratch projects under ~/.pwragent remain readable everywhere.
+    // User worktrees, scratch projects, and repo-local `.pwragent/` documents
+    // (e.g. `.pwragent/FACTORY.md` and `.pwragent/workflows/<name>.md`) remain readable.
     for (const rel of [
       "worktrees/mxdyi44r/PwrAgnt/README.md",
+      "worktrees/mxdyi44r/PwrAgnt/.pwragent/FACTORY.md",
+      "worktrees/mxdyi44r/PwrAgnt/.pwragent/workflows/release.md",
       "projects/scratch/notes.md",
       "profiles/dev/worktrees/wt-1/shot.png",
       "profiles/dev/projects/demo/index.html",
@@ -369,6 +372,32 @@ describe("host path safety rules (POSIX and Windows flavors)", () => {
       const winWork = `C:\\Users\\alice\\.pwragent\\${rel.replace(/\//g, "\\")}`;
       expect(checkHostFilePathSafety(posixWork, posixOptions), posixWork).toEqual({ ok: true });
       expect(checkHostFilePathSafety(winWork, winOptions), winWork).toEqual({ ok: true });
+    }
+    for (const repoDoc of [
+      "/Users/alice/code/my-repo/.pwragent/FACTORY.md",
+      "/Users/alice/code/my-repo/.pwragent/workflows/deploy.md",
+    ]) {
+      expect(checkHostFilePathSafety(repoDoc, posixOptions), repoDoc).toEqual({ ok: true });
+    }
+    for (const repoDocWin of [
+      "C:\\code\\my-repo\\.pwragent\\FACTORY.md",
+      "C:\\code\\my-repo\\.pwragent\\workflows\\deploy.md",
+    ]) {
+      expect(checkHostFilePathSafety(repoDocWin, winOptions), repoDocWin).toEqual({ ok: true });
+    }
+    // Other users' or WSL home `.pwragent` internal entries remain blocked by the structural fallback.
+    for (const otherHomeInternal of [
+      "/Users/bob/.pwragent/profiles/default/state/state.db",
+      "/Users/bob/.pwragent/profiles.toml",
+      "/Users/bob/.pwragent/.bootstrap/config.toml",
+      "/Users/bob/.pwragent/runtime/machine-cpu-budgets/default.json",
+      "/Users/bob/.pwragent/host-id",
+      "/custom/pwragent/FACTORY.md",
+    ]) {
+      expect(checkHostFilePathSafety(otherHomeInternal, posixOptions), otherHomeInternal).toMatchObject({
+        ok: false,
+        reason: "pwragent-internal",
+      });
     }
 
     // Pinned MBT counterexamples: Win32 trailing dots/spaces on `.pwragent` or

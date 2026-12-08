@@ -3218,6 +3218,7 @@ export type ReadMarkdownFileResponse = {
 export type ReadHtmlPreviewAssetsRequest = {
   path: string;
   refs: string[];
+  thread?: ReadMarkdownFileRequest["thread"];
   federationTarget?: FederationTarget;
 };
 

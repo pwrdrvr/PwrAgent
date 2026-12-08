@@ -28,7 +28,8 @@ const ipcMocks = vi.hoisted(() => {
     handlers,
     protocolHandle: vi.fn(),
     protocolRegister: vi.fn(),
-    resolveThread: vi.fn(async () => undefined),
+    resolveThread: vi.fn<(...args: unknown[]) => Promise<AppServerThreadSummary | undefined>>(async () => undefined),
+    listThreads: vi.fn<(...args: unknown[]) => Promise<AppServerThreadSummary[]>>(async () => []),
   };
 });
 
@@ -61,7 +62,10 @@ vi.mock("../federation/federation-runtime", () => ({
 }));
 
 vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({ resolveThread: ipcMocks.resolveThread }),
+  getDesktopBackendRegistry: () => ({
+    resolveThread: ipcMocks.resolveThread,
+    listThreads: ipcMocks.listThreads,
+  }),
 }));
 
 vi.mock("../shell/markdown-files-window", () => ({
@@ -121,6 +125,10 @@ describe("host path hardening across transcript images, file resolution, preview
     vi.stubEnv("PWRAGENT_PROFILE", "dev");
     ipcMocks.handlers.clear();
     ipcMocks.protocolHandle.mockReset();
+    ipcMocks.resolveThread.mockReset();
+    ipcMocks.resolveThread.mockResolvedValue(undefined);
+    ipcMocks.listThreads.mockReset();
+    ipcMocks.listThreads.mockResolvedValue([]);
   });
 
   afterEach(async () => {
@@ -247,6 +255,26 @@ describe("host path hardening across transcript images, file resolution, preview
     const blocked = await handler({ url: toImageProtocolUrl(profileRootPng) });
     expect(blocked.status).toBe(403);
 
+    // Valid >4 KiB SVG whose opening `<svg ...>` tag closes past SVG_HEADER_PROBE_BYTES (4096)
+    // must pass both prefix probing and full materialization.
+    const longOpeningSvg = path.join(worktreeDir, "long-header.svg");
+    const longComment = `<!-- ${"x".repeat(3950)} -->\n`;
+    const longSvgAttrs = ` data-pad="${"a".repeat(300)}"`;
+    await writeFile(
+      longOpeningSvg,
+      `${longComment}<svg xmlns="http://www.w3.org/2000/svg"${longSvgAttrs} viewBox="0 0 1 1"><rect width="1" height="1"/></svg>`,
+    );
+    expect(
+      await resolveTranscriptImageProtocolRequest(toImageProtocolUrl(longOpeningSvg), {
+        ...options,
+        additionalAllowedRoots: [worktreeDir],
+      }),
+    ).toEqual({
+      ok: true,
+      path: longOpeningSvg,
+      mimeType: "image/svg+xml",
+    });
+
     // Pre-FS guard rejects non-existent dangerous paths with 403 (not 404 ENOENT),
     // proving they are blocked before `realpath`/`stat` touches the OS.
     for (const nonexistentDangerous of [
@@ -268,9 +296,12 @@ describe("host path hardening across transcript images, file resolution, preview
     const secretKey = path.join(pwragentHome, "profiles", "dev", "state", "headless-secret.key");
     const internalHtml = path.join(pwragentHome, "profiles", "dev", "state", "diagnostics", "report.html");
     const worktreeNotes = path.join(worktreeDir, "notes.md");
+    const repoFactoryMd = path.join(worktreeDir, ".pwragent", "FACTORY.md");
+    const repoWorkflowMd = path.join(worktreeDir, ".pwragent", "workflows", "release.md");
     const symlinkToConfig = path.join(worktreeDir, "escaped-config.toml");
     const symlinkToDevNull = path.join(worktreeDir, "dev-null.md");
 
+    await mkdir(path.dirname(repoWorkflowMd), { recursive: true });
     await writeFile(configToml, "[general]\n");
     await writeFile(profilesToml, "default_profile = \"dev\"\n");
     await writeFile(stateDb, "SQLite format 3\0");
@@ -278,12 +309,15 @@ describe("host path hardening across transcript images, file resolution, preview
     await writeFile(secretKey, "secret-key");
     await writeFile(internalHtml, "<h1>internal</h1>");
     await writeFile(worktreeNotes, "# Worktree notes\n");
+    await writeFile(repoFactoryMd, "# Factory policy\n");
+    await writeFile(repoWorkflowMd, "# Release workflow\n");
     await symlink(configToml, symlinkToConfig);
     if (process.platform !== "win32") {
       await symlink("/dev/null", symlinkToDevNull);
     }
 
-    // 1. resolveTranscriptFiles: blocks internal paths & symlinks & virtual paths, allows ~/.pwragent/worktrees/...
+    // 1. resolveTranscriptFiles: blocks internal paths & symlinks & virtual paths,
+    // allows ~/.pwragent/worktrees/... including repo-local .pwragent/FACTORY.md and workflows.
     const resolved = await resolveTranscriptFiles(
       {
         references: [
@@ -296,11 +330,13 @@ describe("host path hardening across transcript images, file resolution, preview
           ...(process.platform !== "win32" ? ["/dev/null", symlinkToDevNull] : []),
           "//evil.example/share/notes.md",
           worktreeNotes,
+          repoFactoryMd,
+          repoWorkflowMd,
         ],
       },
       [worktreeDir],
     );
-    expect(resolved.files.map((file) => file.path)).toEqual([worktreeNotes]);
+    expect(resolved.files.map((file) => file.path)).toEqual([worktreeNotes, repoFactoryMd, repoWorkflowMd]);
 
     // 2. FederationFilePullReader: blocks internal paths & symlinks even with filePullOutsideThreadDirectories = true.
     const thread = {
@@ -330,13 +366,18 @@ describe("host path hardening across transcript images, file resolution, preview
       path: worktreeNotes,
       content: "# Worktree notes\n",
     });
+    expect(await reader.readMarkdown({ path: repoFactoryMd, thread: { backend: "codex", threadId: "t1" } })).toEqual({
+      path: repoFactoryMd,
+      content: "# Factory policy\n",
+    });
 
     // 3. applications.ts readMarkdownFile: blocks internal paths & symlinks, allows ~/.pwragent/worktrees/...
+    // and repo-local .pwragent/FACTORY.md + workflows.
     const { registerApplicationIpcHandlers } = await import("../shell/ipc/applications");
-    const { MARKDOWN_FILE_READ_CHANNEL } = await import("../../shared/ipc");
+    const { HTML_PREVIEW_ASSETS_READ_CHANNEL, MARKDOWN_FILE_READ_CHANNEL } = await import("../../shared/ipc");
     registerApplicationIpcHandlers();
-    const readPreview = (filePath: string) =>
-      ipcMocks.handlers.get(MARKDOWN_FILE_READ_CHANNEL)?.({}, { path: filePath }) as Promise<{
+    const readPreview = (filePath: string, threadRef?: { backend: "codex"; threadId: string }) =>
+      ipcMocks.handlers.get(MARKDOWN_FILE_READ_CHANNEL)?.({}, { path: filePath, ...(threadRef ? { thread: threadRef } : {}) }) as Promise<{
         content?: string;
         error?: string;
       }>;
@@ -349,6 +390,40 @@ describe("host path hardening across transcript images, file resolution, preview
       path: worktreeNotes,
       content: "# Worktree notes\n",
     });
+    expect(await readPreview(repoFactoryMd)).toEqual({
+      path: repoFactoryMd,
+      content: "# Factory policy\n",
+    });
+
+    // Archived thread approval for WSL/UNC paths in both readMarkdownFile and HTML_PREVIEW_ASSETS_READ_CHANNEL:
+    // without thread roots the pre-FS guard rejects immediately ("This file type cannot be previewed." /
+    // "This file is not an HTML page."); with an archived thread root on that distro the pre-FS guard
+    // approves the path and proceeds to `realpath` ("Path does not exist: ...").
+    const archivedWslRoot = "//wsl.localhost/Ubuntu/home/dev/repo";
+    const archivedWslHtml = "//wsl.localhost/Ubuntu/home/dev/repo/index.html";
+    const archivedThread = {
+      id: "archived-wsl",
+      source: "codex",
+      projectKey: archivedWslRoot,
+      linkedDirectories: [],
+    } as unknown as AppServerThreadSummary;
+    ipcMocks.resolveThread.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+    ipcMocks.listThreads.mockResolvedValue([archivedThread]);
+
+    const unapprovedHtmlAssets = (await ipcMocks.handlers.get(HTML_PREVIEW_ASSETS_READ_CHANNEL)?.(
+      {},
+      { path: archivedWslHtml, refs: ["style.css"] },
+    )) as { error?: string };
+    expect(unapprovedHtmlAssets.error).toBe("This file is not an HTML page.");
+
+    const approvedArchivedMd = await readPreview(archivedWslHtml, { backend: "codex", threadId: "archived-wsl" });
+    expect(approvedArchivedMd.error).toBe(`Path does not exist: ${archivedWslHtml}`);
+
+    const approvedArchivedAssets = (await ipcMocks.handlers.get(HTML_PREVIEW_ASSETS_READ_CHANNEL)?.(
+      {},
+      { path: archivedWslHtml, refs: ["style.css"], thread: { backend: "codex", threadId: "archived-wsl" } },
+    )) as { error?: string };
+    expect(approvedArchivedAssets.error).toBe(`Path does not exist: ${archivedWslHtml}`);
 
     // 4. html-preview-assets.ts: refuses internal HTML pages.
     expect(await readHtmlPreviewAssets({ path: internalHtml, refs: [] })).toMatchObject({

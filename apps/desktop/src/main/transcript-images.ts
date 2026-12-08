@@ -2082,8 +2082,10 @@ async function resolveTranscriptImageFile(
 
   // Probe the header via O_RDONLY | O_NOFOLLOW | O_NONBLOCK + fstat().isFile()
   // so FIFOs/devices cannot hang and disguised non-image files are rejected.
+  // Read `SVG_HEADER_PROBE_BYTES + 1` for SVGs so `isValidSvgContent` can tell
+  // when a valid opening `<svg ...>` tag continues past the 4 KiB window.
   const probeBytes = resolvedMimeType === "image/svg+xml"
-    ? SVG_HEADER_PROBE_BYTES
+    ? SVG_HEADER_PROBE_BYTES + 1
     : RASTER_HEADER_PROBE_BYTES;
   let probe: { bytes: Buffer; stats: Awaited<ReturnType<typeof stat>> };
   try {

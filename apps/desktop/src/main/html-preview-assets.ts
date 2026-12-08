@@ -74,6 +74,7 @@ export function htmlPreviewAssetMime(filePath: string): string | undefined {
  */
 export async function readHtmlPreviewAssets(
   request: ReadHtmlPreviewAssetsRequest,
+  options?: { approvedRoots?: readonly string[] },
 ): Promise<ReadHtmlPreviewAssetsResponse> {
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
     return { assets: [], skipped: [], error: "Files beside a peer's page are not loaded." };
@@ -82,7 +83,8 @@ export async function readHtmlPreviewAssets(
   if (!target || filePreviewKind(target) !== "html") {
     return { assets: [], skipped: [], error: "This file is not an HTML page." };
   }
-  if (!checkHostFilePathSafety(target).ok) {
+  const approvedRoots = options?.approvedRoots;
+  if (!checkHostFilePathSafety(target, { approvedRoots }).ok) {
     return { assets: [], skipped: [], error: "This file is not an HTML page." };
   }
 
@@ -94,7 +96,14 @@ export async function readHtmlPreviewAssets(
       return { assets: [], skipped: [], error: "This file is not an HTML page." };
     }
     canonicalPwragentRoots = await resolveCanonicalPwragentRoots();
-    if (!checkHostFilePathSafety(resolved, { canonicalPwragentRoots }).ok) {
+    const canonicalApprovedRoots = approvedRoots?.length
+      ? (await Promise.all(approvedRoots.map((root) => realpath(root).catch(() => undefined))))
+          .filter((root): root is string => root !== undefined)
+      : [];
+    const postApprovedRoots = canonicalApprovedRoots.length > 0
+      ? [...(approvedRoots ?? []), ...canonicalApprovedRoots]
+      : approvedRoots;
+    if (!checkHostFilePathSafety(resolved, { approvedRoots: postApprovedRoots, canonicalPwragentRoots }).ok) {
       return { assets: [], skipped: [], error: "This file is not an HTML page." };
     }
     folder = path.dirname(resolved);

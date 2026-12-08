@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const fsCounters = vi.hoisted(() => ({
   realpath: 0,
+  open: 0,
   readCalls: 0,
   shortReadCapBytes: 0,
 }));
@@ -18,6 +19,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       return await actual.realpath(...args);
     },
     open: async (...args: Parameters<typeof actual.open>) => {
+      fsCounters.open += 1;
       const handle = await actual.open(...args);
       if (fsCounters.shortReadCapBytes > 0) {
         const origRead = handle.read.bind(handle);
@@ -38,8 +40,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
+import { pathToFileURL } from "node:url";
+import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { readSafeRegularFileBounded } from "../host-path-safety";
-import { materializeTranscriptImageUrlsForRenderer } from "../transcript-images";
+import { materializeTranscriptImageUrlsForRenderer, resolveTranscriptImageProtocolRequest } from "../transcript-images";
+import { resolveTranscriptFiles } from "../transcript-files";
+import { readHtmlPreviewAssets } from "../html-preview-assets";
+import { FederationFilePullReader } from "../federation/federation-file-pull";
+import { readRetainedTranscriptPdf, renderRetainedTranscriptPdfCover } from "../pdf/transcript-pdf-cover";
+import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 
 const VALID_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6tAAAAABJRU5ErkJggg==",
@@ -117,5 +126,78 @@ describe("host path hardening scaling regressions", () => {
     } finally {
       fsCounters.shortReadCapBytes = 0;
     }
+  });
+
+  it("rejects UNC and POSIX virtual paths with zero realpath or open calls across all hardened entry points", async () => {
+    const thread = {
+      id: "t1",
+      source: "codex",
+      projectKey: imagesDir,
+      linkedDirectories: [],
+    } as unknown as AppServerThreadSummary;
+    const pullReader = new FederationFilePullReader({
+      permissions: () => ({ filePull: true, filePullOutsideThreadDirectories: true }),
+      resolveThread: async () => thread,
+    });
+
+    const reset = () => {
+      fsCounters.realpath = 0;
+      fsCounters.open = 0;
+    };
+
+    // 1. Retained PDF reader & cover renderer (falsifies reverting pre-FS guard in withRetainedPdf).
+    reset();
+    await expect(readRetainedTranscriptPdf({ path: "//evil.example/share/a.pdf" })).rejects.toThrow();
+    await expect(renderRetainedTranscriptPdfCover({ path: "/dev/fd/3" })).rejects.toThrow();
+    expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
+
+    // 2. Retained audio reader (falsifies reverting pre-FS guard in readRetainedTranscriptAudio).
+    reset();
+    await expect(readRetainedTranscriptAudio({ path: "//evil.example/share/a.wav" })).rejects.toThrow();
+    await expect(readRetainedTranscriptAudio({ path: "/dev/fd/3" })).rejects.toThrow();
+    expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
+
+    // 3. Transcript image protocol resolver.
+    reset();
+    const devImgUrl = `pwragent-image://file/${encodeURIComponent(pathToFileURL("/dev/fd/999.png").toString())}`;
+    expect(await resolveTranscriptImageProtocolRequest(devImgUrl)).toMatchObject({ ok: false, status: 403 });
+    expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
+
+    // 4. HTML preview assets reader.
+    reset();
+    expect(await readHtmlPreviewAssets({ path: "//evil.example/share/index.html", refs: ["a.css"] })).toMatchObject({
+      assets: [],
+      error: "This file is not an HTML page.",
+    });
+    expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
+
+    // 5. Federation file pull reader.
+    reset();
+    await expect(
+      pullReader.readMarkdown({ path: "//evil.example/share/notes.md", thread: { backend: "codex", threadId: "t1" } }),
+    ).rejects.toThrow();
+    await expect(
+      pullReader.readMarkdown({ path: "/dev/fd/3.md", thread: { backend: "codex", threadId: "t1" } }),
+    ).rejects.toThrow();
+    expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
+
+    // 6. Transcript file resolution: zero `realpath` calls on rejected UNC/virtual targets
+    // (resolveCanonicalPwragentRoots still runs up to 2 root checks, so verify only `open === 0`
+    // and `realpath <= 2` across many rejected references).
+    reset();
+    const resolved = await resolveTranscriptFiles(
+      {
+        references: [
+          "//evil.example/share/a.md",
+          "//wsl.localhost/Ubuntu/home/user/b.md",
+          "/dev/fd/3",
+          "/proc/self/environ",
+        ],
+      },
+      [imagesDir],
+    );
+    expect(resolved.files).toEqual([]);
+    expect(fsCounters.open).toBe(0);
+    expect(fsCounters.realpath).toBeLessThanOrEqual(2);
   });
 });
