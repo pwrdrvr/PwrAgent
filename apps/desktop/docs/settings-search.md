@@ -31,7 +31,11 @@ never becomes the row Enter opens before a thread could.
 Choosing a result opens Settings at its route with a `SettingsOpenRequest`
 (`useSettingsRouteRequests`), and `SettingsScreen` issues the reveal once the
 route opens, behind the same unsaved-changes prompt as any route change. Each
-request has a new id, so choosing the same result twice reveals it twice.
+request has a new id, so choosing the same result twice reveals it twice. The
+newest request wins: ⌘K opens over the prompt, so a result on the page already
+showing drops a prompt still open for an earlier one, and answering it can no
+longer carry the operator to a page they have moved past
+(`settings-open-request.property.test.tsx` models this against the prompt).
 
 The sections, categories and nav pages both surfaces need live in
 `settings-nav.ts`, which imports no pane. The corpus module holds the

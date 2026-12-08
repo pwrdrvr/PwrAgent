@@ -310,6 +310,7 @@ export function SettingsScreen(props: {
   // of the same page keeps the pane and goes straight through.
   const unsaved = useUnsavedSettingsGuard();
   const confirmLeave = unsaved.confirmLeave;
+  const cancelLeave = unsaved.cancelLeave;
   const routeRef = useRef(route);
   useLayoutEffect(() => {
     routeRef.current = route;
@@ -320,6 +321,10 @@ export function SettingsScreen(props: {
         settingsPageKey({ section: target, sub })
         === settingsPageKey(routeRef.current)
       ) {
+        // The newest route wins. A prompt still open for an earlier route
+        // that would have left this page must not carry the operator there
+        // once they answer it (the ⌘K palette opens over the prompt).
+        cancelLeave();
         showRoute(target, sub);
         onOpened?.();
         return;
@@ -329,7 +334,7 @@ export function SettingsScreen(props: {
         onOpened?.();
       });
     },
-    [confirmLeave, showRoute],
+    [cancelLeave, confirmLeave, showRoute],
   );
   const registerLeaveGuard = props.registerLeaveGuard;
   useEffect(() => {
