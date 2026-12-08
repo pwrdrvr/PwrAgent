@@ -1162,7 +1162,7 @@ describe("federated launchpad sticky state (MBT)", () => {
         fc.array(command, { minLength: 2, maxLength: 16, size: "max" }),
         (commands) => replay(commands),
       ),
-      { numRuns: Number(process.env.MBT_RUNS ?? 5) },
+      { numRuns: 5 },
     );
   });
 });

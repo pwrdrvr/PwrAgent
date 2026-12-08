@@ -1542,6 +1542,7 @@ export class ThreadDirectoryService {
     request: MaterializeDirectoryLaunchpadRequest,
     options?: LaunchpadMaterializationOptions,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
+    const peerSubmittedLaunchpad = options?.sourceInstanceId ? request.launchpad : undefined;
     const policy = getOwnerHostServices().runtimePolicy;
     let proxyDraft: NavigationLaunchpadDraft | undefined;
     if (policy?.codexOpenAiProviderEnabled === false) {
@@ -1562,7 +1563,13 @@ export class ThreadDirectoryService {
       operation?.check();
       const input = await options?.resolveInput?.();
       operation?.check();
-      return await this.runMaterializeDirectoryLaunchpad(input ? { ...request, input } : request, options, operation, proxyLaunchpad);
+      return await this.runMaterializeDirectoryLaunchpad(
+        input ? { ...request, input } : request,
+        options,
+        operation,
+        proxyLaunchpad,
+        peerSubmittedLaunchpad,
+      );
     });
     if (!request.operationId) return await prepare();
     return await this.launchpadCreationOperations.run(request, options?.sourceInstanceId, async (operation) => {
@@ -1603,10 +1610,11 @@ export class ThreadDirectoryService {
     options?: LaunchpadMaterializationOptions,
     operation?: LaunchpadCreationOperation,
     proxyLaunchpad?: NavigationLaunchpadDraft,
+    peerSubmittedLaunchpad?: NavigationLaunchpadDraft,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     operation?.check();
     const materialize = (request: MaterializeDirectoryLaunchpadRequest) =>
-      this.materializeLaunchpadDraftPrepared(request, options, operation, proxyLaunchpad);
+      this.materializeLaunchpadDraftPrepared(request, options, operation, proxyLaunchpad, peerSubmittedLaunchpad);
     if (options?.sourceInstanceId) {
       return await materialize(request);
     }
@@ -1708,6 +1716,7 @@ export class ThreadDirectoryService {
     options?: LaunchpadMaterializationOptions,
     operation?: LaunchpadCreationOperation,
     proxyLaunchpad?: NavigationLaunchpadDraft,
+    peerSubmittedLaunchpad?: NavigationLaunchpadDraft,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     let launchpad = proxyLaunchpad ?? await this.resolveMaterializedLaunchpad(request, options?.sourceInstanceId);
     if (options?.messageOrigin) {
@@ -1785,7 +1794,7 @@ export class ThreadDirectoryService {
     }, pendingStart, async (pending) => {
       const uncommitted: { rollback?: () => Promise<void> } | undefined = pending ? {} : undefined;
       try {
-        return await this.materializeLaunchpadWorkspace({ request, launchpad, options, operation, selection, pending, uncommitted });
+        return await this.materializeLaunchpadWorkspace({ request, launchpad, options, operation, selection, pending, uncommitted, peerSubmittedLaunchpad });
       } finally {
         if (uncommitted?.rollback) {
           try {
@@ -1799,7 +1808,7 @@ export class ThreadDirectoryService {
   }
 
   private async materializeLaunchpadWorkspace({
-    request, launchpad, options, operation, selection, pending, uncommitted,
+    request, launchpad, options, operation, selection, pending, uncommitted, peerSubmittedLaunchpad,
   }: {
     request: MaterializeDirectoryLaunchpadRequest;
     launchpad: NavigationLaunchpadDraft;
@@ -1808,6 +1817,7 @@ export class ThreadDirectoryService {
     selection?: CodexEnvironmentSelection;
     pending?: PendingThreadStartReporter;
     uncommitted?: { rollback?: () => Promise<void> };
+    peerSubmittedLaunchpad?: NavigationLaunchpadDraft;
   }): Promise<MaterializeDirectoryLaunchpadResponse> {
     operation?.check();
     const stage = (id: ThreadStartupStageId, change?: ThreadStartupStageChange) => {
@@ -2126,11 +2136,11 @@ export class ThreadDirectoryService {
     if (
       options?.sourceInstanceId
       && !options.messageOrigin
-      && request.launchpad
+      && peerSubmittedLaunchpad
       && !isSubthreadLaunchpadKey(request.directoryKey)
       && request.directoryKey === launchpad.directoryKey
     ) {
-      await this.rememberPeerLaunchpadStickySettings(request.launchpad, launchpad, workspace.workMode);
+      await this.rememberPeerLaunchpadStickySettings(peerSubmittedLaunchpad, launchpad, workspace.workMode);
     }
 
     // A messaging launch uses a separate creation key even when it borrows
