@@ -6,6 +6,7 @@ import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread
 import { expect, test } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { evacuateDialogLayoutViolations } from "./fixtures/evacuate-dialog-layout-oracle";
+import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
 import { sizeWindowAtZoom, type WindowZoomSize } from "./fixtures/window-zoom";
 import {
   FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
@@ -104,7 +105,7 @@ test("keeps Move Work usable with unbroken names at every window size and zoom",
   try {
     // No fixture can connect a real peer, so main serves these machines over
     // the real health channel, as the accessibility audit does.
-    await app.electronApp.evaluate(({ ipcMain }, peers) => {
+    await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, peers) => {
       ipcMain.removeHandler("federation:get-health");
       ipcMain.handle("federation:get-health", () => ({
         health: {
@@ -112,7 +113,7 @@ test("keeps Move Work usable with unbroken names at every window size and zoom",
           localLabel: "Travel laptop", peers, activeConnections: [],
         },
       }));
-    }, PEERS);
+    }, PEERS));
     await app.window.reload();
     await app.window.emulateMedia({ reducedMotion: "reduce" });
     await expect(app.window.getByRole("button", { name: /^Thread 1\b/ }).first()).toBeVisible();
