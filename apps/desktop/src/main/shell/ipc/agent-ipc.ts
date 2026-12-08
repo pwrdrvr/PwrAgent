@@ -1694,12 +1694,15 @@ export function registerAgentIpcHandlers(): void {
     },
   );
 
-  const isRemoteViewerSender = (event: IpcMainInvokeEvent | undefined): boolean => {
+  const isLocalMainTopFrame = (event: IpcMainInvokeEvent | undefined): boolean => {
     const sender = event?.sender;
     return Boolean(
       sender
-      && (isFederationWindowWebContents(sender)
-        || federationTargetForChannelSubscriber(sender)?.scope === "remote"),
+      && event?.senderFrame
+      && event.senderFrame === sender.mainFrame
+      && !federationTargetForChannelSubscriber(sender)
+      && !isFederationWindowWebContents(sender)
+      && isLocalMainWindowWebContents(sender),
     );
   };
 
@@ -1707,7 +1710,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_READ_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
     async (event, options?: ReadCodexTokenMiserHookConsent): Promise<CodexTokenMiserHookConsent | null> => {
-      if (isRemoteViewerSender(event)) {
+      if (!isLocalMainTopFrame(event)) {
         return null;
       }
       return await registry.readCodexTokenMiserHookConsent({
@@ -1720,7 +1723,7 @@ export function registerAgentIpcHandlers(): void {
   ipcMain.handle(
     AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
     async (event, id: string, decision: string): Promise<CodexTokenMiserHookConsent | null> => {
-      if (isRemoteViewerSender(event)) {
+      if (!isLocalMainTopFrame(event)) {
         throw new Error("Token Miser hook consent is available only on this profile's local operator window.");
       }
       if (typeof id !== "string" || (decision !== "approve" && decision !== "continue")) {
@@ -1738,11 +1741,13 @@ export function registerAgentIpcHandlers(): void {
       request?: ListCodexHooksRequest,
     ): Promise<ListCodexHooksResponse> => {
       if (
-        isRemoteViewerSender(event)
-        || (request?.federationTarget
-          && isRemoteFederationTarget(request.federationTarget))
+        request?.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
       ) {
         throw new Error("Listing Codex hooks over Federation is not supported yet.");
+      }
+      if (!isLocalMainTopFrame(event)) {
+        throw new Error("Listing Codex hooks is available only on this profile's local operator window.");
       }
       return await registry.listCodexHooks(request);
     },

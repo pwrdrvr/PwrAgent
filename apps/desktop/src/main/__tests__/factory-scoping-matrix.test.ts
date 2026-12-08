@@ -992,6 +992,11 @@ describe("Factory Federation peer validator & fail-closed remapping matrix", () 
 
     const remapped = remapPeerLocalItemsForViewer({
       items: [
+        null as unknown as FactoryLocalItem,
+        undefined as unknown as FactoryLocalItem,
+        "bad-item" as unknown as FactoryLocalItem,
+        42 as unknown as FactoryLocalItem,
+        [] as unknown as FactoryLocalItem,
         makeLocalItem({ threadId: "valid-1", ownerProjectKey: undefined, projectKey: "directory:/owner/fallback" }),
         makeLocalItem({ threadId: "valid-1" }), // duplicate key -> dropped
         makeLocalItem({ backend: "invalid-backend" as never, threadId: "bad-backend" }),
@@ -1015,6 +1020,17 @@ describe("Factory Federation peer validator & fail-closed remapping matrix", () 
       threadRef: "pwragent://thread/valid-1?backend=codex&instanceId=peer-1",
       peer: { instanceId: "peer-1", instanceLabel: "Peer 1", status: "disconnected" },
     });
+
+    // Connected peer strictly coerces non-boolean agentRunning values to false.
+    const truthyRunning = remapPeerLocalItemsForViewer({
+      items: [makeLocalItem({ threadId: "non-bool-running", agentRunning: "yes" as unknown as boolean })],
+      instanceId: "peer-1",
+      instanceLabel: "Peer 1",
+      peerStatus: "connected",
+      viewerProjectsByRepoKey,
+    });
+    expect(truthyRunning).toHaveLength(1);
+    expect(truthyRunning[0]?.agentRunning).toBe(false);
 
     // Cap enforcement at FACTORY_PEER_LOCAL_ITEMS_LIMIT.
     const overCap = Array.from({ length: FACTORY_PEER_LOCAL_ITEMS_LIMIT + 5 }, (_, i) =>

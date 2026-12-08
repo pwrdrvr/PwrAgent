@@ -379,23 +379,33 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
 
     for (const kind of ALL_WINDOW_KINDS) {
       for (const target of [undefined, REMOTE_TARGET]) {
-        const { window: win } = fakeWindow();
-        registerWindowChannels(win, kind, [], target);
-        expect(hasRegisteredWindows()).toBe(true);
-        expect(federationTargetForChannelSubscriber(win.webContents)).toEqual(target);
-        expect(isMainWindowWebContents(win.webContents)).toBe(kind === WINDOW_KIND_MAIN);
-        expect(isLocalMainWindowWebContents(win.webContents)).toBe(
-          kind === WINDOW_KIND_MAIN && target === undefined,
-        );
-        expect(isLocalResearchWebContents(win.webContents)).toBe(
-          target === undefined && (kind === WINDOW_KIND_MAIN || kind === WINDOW_KIND_RESEARCH),
-        );
-        expect(isLocalResourceCheckoutWebContents(win.webContents)).toBe(
-          target === undefined && (kind === WINDOW_KIND_MAIN || kind === WINDOW_KIND_RESOURCES),
-        );
-        expect(isFactoryWindowWebContents(win.webContents)).toBe(
-          target === undefined && kind === WINDOW_KIND_FACTORY,
-        );
+        for (const registeredInFederationRegistry of [false, true]) {
+          const { window: win, id } = fakeWindow();
+          registerWindowChannels(win, kind, [], target);
+          const unregister = registeredInFederationRegistry
+            ? registerFederationWindowWebContents(id, REMOTE_TARGET)
+            : undefined;
+          try {
+            const isLocal = target === undefined && !registeredInFederationRegistry;
+            expect(hasRegisteredWindows()).toBe(true);
+            expect(federationTargetForChannelSubscriber(win.webContents)).toEqual(target);
+            expect(isMainWindowWebContents(win.webContents)).toBe(kind === WINDOW_KIND_MAIN);
+            expect(isLocalMainWindowWebContents(win.webContents)).toBe(
+              isLocal && kind === WINDOW_KIND_MAIN,
+            );
+            expect(isLocalResearchWebContents(win.webContents)).toBe(
+              isLocal && (kind === WINDOW_KIND_MAIN || kind === WINDOW_KIND_RESEARCH),
+            );
+            expect(isLocalResourceCheckoutWebContents(win.webContents)).toBe(
+              isLocal && (kind === WINDOW_KIND_MAIN || kind === WINDOW_KIND_RESOURCES),
+            );
+            expect(isFactoryWindowWebContents(win.webContents)).toBe(
+              isLocal && kind === WINDOW_KIND_FACTORY,
+            );
+          } finally {
+            unregister?.();
+          }
+        }
       }
     }
 

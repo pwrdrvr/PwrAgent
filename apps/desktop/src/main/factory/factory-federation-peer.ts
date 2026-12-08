@@ -269,6 +269,7 @@ export function remapPeerLocalItemsForViewer(params: {
 
   for (const item of items) {
     if (result.length >= FACTORY_PEER_LOCAL_ITEMS_LIMIT) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     if (typeof item.backend !== "string" || !isAppServerBackendKind(item.backend)) continue;
     const threadId = typeof item.threadId === "string" ? item.threadId.trim() : "";
     if (!threadId) continue;
@@ -285,7 +286,7 @@ export function remapPeerLocalItemsForViewer(params: {
     result.push({
       ...item,
       threadId,
-      agentRunning: online && item.agentRunning,
+      agentRunning: online && item.agentRunning === true,
       key,
       projectKey: viewerProject.projectKey,
       projectLabel: viewerProject.projectLabel,

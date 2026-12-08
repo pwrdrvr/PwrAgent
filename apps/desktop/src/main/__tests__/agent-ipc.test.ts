@@ -64,6 +64,7 @@ const channelSubscriberTargets = new Map<number, {
   scope: "remote";
   instanceId: string;
 }>();
+const localMainWindowIds = new Set<number>([1]);
 let registryListener: ((event: AgentEvent) => void | Promise<void>) | undefined;
 
 const registry = {
@@ -485,6 +486,8 @@ vi.mock("electron", () => ({
 vi.mock("../shell/window-channels", () => ({
   federationTargetForChannelSubscriber: (webContents: { id: number }) =>
     channelSubscriberTargets.get(webContents.id),
+  isLocalMainWindowWebContents: (webContents: { id: number } | undefined) =>
+    Boolean(webContents && localMainWindowIds.has(webContents.id) && !channelSubscriberTargets.has(webContents.id)),
   subscribersForChannel: () => channelSubscribers.map((contents) => Object.assign(contents, { isDestroyed: () => false })),
   WINDOW_KIND_MAIN: "main",
   WINDOW_KIND_MESSAGING_ACTIVITY: "messaging-activity",
@@ -2195,7 +2198,7 @@ describe("agent ipc", () => {
     disposeAgentIpcHandlers();
   });
 
-  it("blocks remote Federation viewers from reading or deciding local Token Miser hook consent and listing Codex hooks", async () => {
+  it("restricts Token Miser hook consent and Codex hook listing to top-level local main windows", async () => {
     const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
     const {
       AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL,
@@ -2213,9 +2216,18 @@ describe("agent ipc", () => {
     const decideConsent = handlers.get(AGENT_DECIDE_TOKEN_MISER_HOOK_CONSENT_CHANNEL)!;
     const listHooks = handlers.get(AGENT_LIST_CODEX_HOOKS_CHANNEL)!;
 
-    const localEvent = { sender: { id: 1 } };
-    const remoteViaChannelEvent = { sender: { id: 501 } };
-    const remoteViaRegistryEvent = { sender: { id: 502 } };
+    const mainFrame = {};
+    const localMainSender = { id: 1, mainFrame };
+    const localEvent = { sender: localMainSender, senderFrame: mainFrame };
+    const subframeEvent = { sender: localMainSender, senderFrame: {} };
+    const missingFrameEvent = { sender: localMainSender, senderFrame: undefined };
+    const missingSenderEvent = {};
+    const auxiliaryWindowEvent = { sender: { id: 503, mainFrame }, senderFrame: mainFrame };
+    const remoteViaChannelEvent = { sender: { id: 501, mainFrame }, senderFrame: mainFrame };
+    const remoteViaRegistryEvent = { sender: { id: 502, mainFrame }, senderFrame: mainFrame };
+
+    localMainWindowIds.add(501);
+    localMainWindowIds.add(502);
     channelSubscriberTargets.set(501, { scope: "remote", instanceId: "peer-channel" });
     const unregisterRegistry = registerFederationWindowWebContents(502, {
       scope: "remote",
@@ -2223,7 +2235,7 @@ describe("agent ipc", () => {
     });
 
     try {
-      // Positive controls: local main window reaches registry methods with exact arguments.
+      // Positive controls: top-level local main window reaches registry methods with exact arguments.
       await expect(readConsent(localEvent, { revealDeclined: true, includeSettled: false })).resolves.toMatchObject({
         id: "consent-1",
         status: "pending",
@@ -2254,13 +2266,20 @@ describe("agent ipc", () => {
       registry.decideCodexTokenMiserHookConsent.mockClear();
       registry.listCodexHooks.mockClear();
 
-      // Remote viewers (registered via window-channels OR federation-window-registry) are blocked fail-closed.
-      for (const remoteEvent of [remoteViaChannelEvent, remoteViaRegistryEvent]) {
-        await expect(readConsent(remoteEvent, { revealDeclined: true, includeSettled: true })).resolves.toBeNull();
-        await expect(decideConsent(remoteEvent, "consent-1", "approve"))
+      // Denied senders: remote viewers (either registry), subframes, missing frames, missing sender, and auxiliary windows.
+      for (const deniedEvent of [
+        remoteViaChannelEvent,
+        remoteViaRegistryEvent,
+        subframeEvent,
+        missingFrameEvent,
+        missingSenderEvent,
+        auxiliaryWindowEvent,
+      ]) {
+        await expect(readConsent(deniedEvent, { revealDeclined: true, includeSettled: true })).resolves.toBeNull();
+        await expect(decideConsent(deniedEvent, "consent-1", "approve"))
           .rejects.toThrow("local operator window");
-        await expect(listHooks(remoteEvent, {}))
-          .rejects.toThrow("Listing Codex hooks over Federation is not supported yet.");
+        await expect(listHooks(deniedEvent, {}))
+          .rejects.toThrow("local operator window");
       }
 
       expect(registry.readCodexTokenMiserHookConsent).not.toHaveBeenCalled();
@@ -2268,6 +2287,8 @@ describe("agent ipc", () => {
       expect(registry.listCodexHooks).not.toHaveBeenCalled();
     } finally {
       unregisterRegistry();
+      localMainWindowIds.delete(501);
+      localMainWindowIds.delete(502);
       channelSubscriberTargets.delete(501);
       disposeAgentIpcHandlers();
     }
