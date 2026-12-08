@@ -82,6 +82,7 @@ import {
   advanceFactoryLocalStep,
   collectFactoryLocalItems,
   collectFactoryProjectSkills,
+  normalizeFactoryLocalProjectKey,
   openFactoryLocalPullRequest,
   settleFactoryWorkflowRun,
 } from "../factory/factory-local-threads";
@@ -92,7 +93,7 @@ import {
 } from "../factory/factory-federation-peer";
 import {
   collectCanonicalRepositoryKeys,
-  mergeFactoryPullRequestStates,
+  mergeViewerAndPeerPrStates,
   normalizeCanonicalRepositoryKey,
 } from "@pwragent/shared/factory-federation";
 import {
@@ -4594,7 +4595,7 @@ class DesktopAppServerService {
     const workflowRunStore = createFactoryWorkflowRunStorage();
     const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
     const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
-    const repoWorkflows = await this.readRepoFactoryWorkflows(projectKeys);
+    const repoWorkflows = await this.readRepoFactoryWorkflows(projectKeys, { allowUntrackedProjects: true });
 
     return await collectFactoryLocalItems(
       {
@@ -4777,17 +4778,59 @@ class DesktopAppServerService {
     return merged;
   }
 
+  private async resolveOwnedFactoryProjectContext(
+    directoryKey: string,
+    fallbackWorktreePath?: string,
+  ): Promise<{ path: string; origin?: GitHubRepoRef } | undefined> {
+    const tracked = await this.resolveFactoryProject(directoryKey, undefined, {
+      useCachedOrigin: true,
+      fallbackToCachedOriginOnThrottle: true,
+    }).catch(() => undefined);
+    if (tracked?.path && tracked.origin) {
+      return tracked;
+    }
+    const knownProjects = await this.listFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+    const matched = knownProjects.find((candidate) => candidate.key === directoryKey);
+    const trustedPath = tracked?.path
+      ?? matched?.path
+      ?? (fallbackWorktreePath && path.isAbsolute(fallbackWorktreePath) ? fallbackWorktreePath : undefined);
+    if (!trustedPath) return undefined;
+    const origin = tracked?.origin
+      ?? await this.readCachedFactoryOrigin(trustedPath).catch(() => undefined)
+      ?? (matched?.origin
+        ? { host: "github.com" as const, owner: matched.origin.owner, repo: matched.origin.repository }
+        : undefined);
+    return { path: trustedPath, origin };
+  }
+
   private async readRepoFactoryWorkflows(
     projectKeys: readonly string[],
+    options?: {
+      allowUntrackedProjects?: boolean;
+      pathByProjectKey?: ReadonlyMap<string, string>;
+    },
   ): Promise<Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>> {
     const map = new Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>();
     const uniqueKeys = [...new Set(projectKeys)];
+    if (uniqueKeys.length === 0) return map;
+    let knownProjectPaths: Map<string, string> | undefined;
+    const resolveUntrackedPath = async (projectKey: string): Promise<string | undefined> => {
+      const explicit = options?.pathByProjectKey?.get(projectKey);
+      if (explicit) return explicit;
+      if (!knownProjectPaths) {
+        const known = await this.listFactoryProjects(true).catch(() => [] as FactoryProjectOption[]);
+        knownProjectPaths = new Map(known.map((candidate) => [candidate.key, candidate.path]));
+      }
+      return knownProjectPaths.get(projectKey);
+    };
     await Promise.all(
       uniqueKeys.map(async (projectKey) => {
         try {
-          const project = await this.resolveFactoryProject(projectKey);
-          if (!project?.path) return;
-          const { policy } = await this.factoryPolicyReader.readDefaultBranchPolicy(project.path);
+          const tracked = await this.resolveFactoryProject(projectKey).catch(() => undefined);
+          const projectPath = tracked?.path
+            ?? (options?.allowUntrackedProjects ? await resolveUntrackedPath(projectKey) : undefined);
+          if (!projectPath) return;
+          const { policy } = await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath);
           if (policy.workflow && policy.workflow.steps.length > 0) {
             map.set(projectKey, policy.workflow);
           }
@@ -4816,29 +4859,42 @@ class DesktopAppServerService {
       let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
       const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
       const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
-      const trackedKeys = Object.entries(factoryConfig?.tracking ?? {})
-        .filter(([, tracked]) => Boolean(tracked))
-        .map(([key]) => key);
-      const repoWorkflows = await this.readRepoFactoryWorkflows(trackedKeys);
+      const localThreads = registry
+        ? await registry.listThreads({ callerReason: "factory-local-settle", enrichDirectories: true })
+        : [];
+      const hydratedLocal = await hydrateRetainedThreadOverlayData(this.getOverlayStore(), localThreads);
+      const threadSummaries = hydratedLocal.map((thread) => {
+        const worktreePath = this.resolveThreadWorkingStatePath(thread);
+        const cached = worktreePath
+          ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
+          : undefined;
+        return {
+          ...thread,
+          ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
+        } as unknown as NavigationThreadSummary;
+      });
+      const settlingThread = threadSummaries.find(
+        (candidate) => candidate.source === identity.backend && candidate.id === identity.threadId,
+      );
+      const settlingProjectKey = settlingThread ? normalizeFactoryLocalProjectKey(settlingThread) : undefined;
+      const pathByProjectKey = new Map<string, string>();
+      if (settlingProjectKey && settlingThread?.linkedDirectories[0]?.path) {
+        pathByProjectKey.set(settlingProjectKey, settlingThread.linkedDirectories[0].path);
+      }
+      const workflowKeys = [
+        ...Object.entries(factoryConfig?.tracking ?? {})
+          .filter(([, tracked]) => Boolean(tracked))
+          .map(([key]) => key),
+        ...(settlingProjectKey ? [settlingProjectKey] : []),
+      ];
+      const repoWorkflows = await this.readRepoFactoryWorkflows(workflowKeys, {
+        allowUntrackedProjects: true,
+        pathByProjectKey,
+      });
 
       await settleFactoryWorkflowRun(
         {
-          listThreads: async () => {
-            const localThreads = registry
-              ? await registry.listThreads({ callerReason: "factory-local-settle", enrichDirectories: true })
-              : [];
-            const hydratedLocal = await hydrateRetainedThreadOverlayData(this.getOverlayStore(), localThreads);
-            return hydratedLocal.map((thread) => {
-              const worktreePath = this.resolveThreadWorkingStatePath(thread);
-              const cached = worktreePath
-                ? registry?.getThreadGitWorkingStateCache().get(worktreePath)
-                : undefined;
-              return {
-                ...thread,
-                ...(cached?.gitWorkingState ? { gitWorkingState: cached.gitWorkingState } : {}),
-              } as unknown as NavigationThreadSummary;
-            });
-          },
+          listThreads: async () => threadSummaries,
           hasActiveTurn: (id) => registry?.getActiveTurnForThread(id) !== undefined,
           isLiveReviewRunning: (id) => {
             if (!registry) return false;
@@ -4919,9 +4975,8 @@ class DesktopAppServerService {
     const threads = await registry.listThreads({ callerReason: "factory-local-action", enrichDirectories: true });
     const thread = threads.find((candidate) => candidate.source === backend && candidate.id === threadId);
     if (!thread) return undefined;
-    const rawKey = thread.projectKey ?? thread.linkedDirectories[0]?.path;
-    if (!rawKey) return undefined;
-    const ownedProjectKey = rawKey.startsWith("directory:") ? rawKey : `directory:${rawKey}`;
+    const ownedProjectKey = normalizeFactoryLocalProjectKey(thread as unknown as NavigationThreadSummary);
+    if (!ownedProjectKey) return undefined;
     const items = await this.readLocalOnlyFactoryItems([ownedProjectKey]);
     return items.find((candidate) => candidate.backend === backend && candidate.threadId === threadId);
   }
@@ -4941,7 +4996,7 @@ class DesktopAppServerService {
       throw new Error("This local thread has no local checkout path.");
     }
     const ownedProjectKey = item.ownerProjectKey ?? item.projectKey;
-    const project = await this.resolveFactoryProject(ownedProjectKey);
+    const project = await this.resolveOwnedFactoryProjectContext(ownedProjectKey, item.worktreePath);
     if (!project?.origin) {
       throw new Error("This project has no confirmed GitHub origin.");
     }
@@ -5232,26 +5287,16 @@ class DesktopAppServerService {
         );
         if (validPeers.length === 0) return localMap;
 
-        const mergedMap = new Map<number, FactoryLocalPullRequestState>();
-        const prNumbers = new Set<number>(localMap.keys());
-        for (const { states } of validPeers) {
-          for (const key of Object.keys(states)) {
+        const stampedPeerMaps = validPeers.map(({ peer, states }) => {
+          const map = new Map<number, FactoryLocalPullRequestState>();
+          for (const [key, raw] of Object.entries(states)) {
             const num = Number(key);
-            if (Number.isSafeInteger(num) && num > 0) prNumbers.add(num);
+            if (!Number.isSafeInteger(num) || num <= 0 || !raw) continue;
+            map.set(num, stampPeerPrStateForViewer(raw, peer));
           }
-        }
-        for (const prNumber of prNumbers) {
-          const sources: Array<FactoryLocalPullRequestState | undefined> = [localMap.get(prNumber)];
-          for (const { peer, states } of validPeers) {
-            const raw = states[String(prNumber)];
-            if (raw) {
-              sources.push(stampPeerPrStateForViewer(raw, peer));
-            }
-          }
-          const combined = mergeFactoryPullRequestStates(sources);
-          if (combined) mergedMap.set(prNumber, combined);
-        }
-        return mergedMap;
+          return { instanceId: peer.instanceId, states: map };
+        });
+        return mergeViewerAndPeerPrStates(localMap, stampedPeerMaps);
       },
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => {

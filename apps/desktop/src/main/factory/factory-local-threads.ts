@@ -396,7 +396,7 @@ export async function settleFactoryWorkflowRun(
   if (thread.federation?.ref.target.scope === "remote") return false;
 
   const primaryDir = thread.linkedDirectories[0];
-  const projectKey = normalizeProjectKey(thread);
+  const projectKey = normalizeFactoryLocalProjectKey(thread);
   if (!projectKey || !primaryDir) return false;
 
   const agentRunning = ports.hasActiveTurn(identity)
@@ -492,7 +492,7 @@ function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
   return prs.some((pr) => pr.lifecycleState === "open" || (pr.lifecycleState === undefined && pr.state !== "merged" && pr.state !== "closed"));
 }
 
-function normalizeProjectKey(thread: NavigationThreadSummary): string | undefined {
+export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary): string | undefined {
   if (thread.projectKey?.startsWith("directory:")) return thread.projectKey;
   if (thread.projectKey) return `directory:${thread.projectKey}`;
   const checkoutKey = thread.checkoutProject?.key;
@@ -522,7 +522,7 @@ export async function collectFactoryLocalItems(
   }> = [];
 
   for (const thread of threads) {
-    const projectKey = normalizeProjectKey(thread);
+    const projectKey = normalizeFactoryLocalProjectKey(thread);
     const primaryDir = thread.linkedDirectories[0];
     const hasOpenPr = ports.hasOpenPullRequest
       ? ports.hasOpenPullRequest({ backend: thread.source, threadId: thread.id }, thread)

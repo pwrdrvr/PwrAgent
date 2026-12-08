@@ -1,13 +1,16 @@
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FEDERATION_BACKEND_CONTAINED_DECISIONS,
   FEDERATION_BACKEND_METHOD_CAPABILITIES,
   FEDERATION_BACKEND_METHODS,
 } from "@pwragent/federation/federation-backend-methods";
 import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   mergeFactoryPullRequestStates,
+  mergeViewerAndPeerPrStates,
+  stripAuthoritativePeerThreadsFromPrState,
 } from "@pwragent/shared/factory-federation";
 import type {
   FactoryLinkedThreadSummary,
@@ -18,6 +21,7 @@ import {
   FACTORY_FEDERATION_CAPABILITY,
   type FactoryLocalItem,
 } from "@pwragent/shared/factory-workflow";
+import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import {
   matchOwnerProjectsByRepositoryKeys,
   remapPeerLocalItemsForViewer,
@@ -27,7 +31,17 @@ import {
   validateFactoryRemoteAdvanceStepRequest,
   validateFactoryRemoteOpenPrRequest,
 } from "../factory/factory-federation-peer";
-import { openFactoryLocalPullRequest } from "../factory/factory-local-threads";
+import {
+  normalizeFactoryLocalProjectKey,
+  openFactoryLocalPullRequest,
+} from "../factory/factory-local-threads";
+import {
+  FederationRemoteBackendClient,
+  registerFederationBackendHandlers,
+  type FederationBackendOperations,
+} from "../federation/federation-backend-bridge";
+import { FederationRouter } from "../federation/federation-router";
+import { FederationRpcEndpoint } from "../federation/federation-rpc";
 
 const HEAD_A = "a".repeat(40);
 
@@ -340,6 +354,381 @@ describe("factory-federation-peer", () => {
       expect(stamped.agentRunning).toBe(false);
       expect(stamped.managedReview).toBeUndefined();
       expect(stamped.threads[0]?.running).toBe(false);
+    });
+
+    it("authoritatively overrides peer-supplied identity/status and drops malformed threadRefs", () => {
+      const stamped = stampPeerPrStateForViewer(
+        {
+          threads: [
+            {
+              threadRef: "pwragent://thread/t1?backend=codex&instanceId=spoofed-peer",
+              running: true,
+              snoozed: false,
+              snoozedUntil: 9_999_999,
+              settled: false,
+              instanceId: "spoofed-peer",
+              instanceLabel: "Spoofed Host",
+              peerStatus: "connected",
+            },
+            {
+              threadRef: "https://evil.example/not-a-thread",
+              running: true,
+              snoozed: false,
+              settled: false,
+            },
+          ],
+          agentRunning: true,
+          snoozed: false,
+          settled: false,
+          managedReview: "running",
+        },
+        { instanceId: "m2-max", instanceLabel: "M2 Max", peerStatus: "disconnected" },
+      );
+
+      expect(stamped.threads).toHaveLength(1);
+      expect(stamped.threads[0]).toMatchObject({
+        threadRef: "pwragent://thread/t1?backend=codex&instanceId=m2-max",
+        instanceId: "m2-max",
+        instanceLabel: "M2 Max",
+        peerStatus: "disconnected",
+        running: false,
+        snoozed: false,
+      });
+      expect(stamped.threads[0]?.snoozedUntil).toBeUndefined();
+      expect(stamped.agentRunning).toBe(false);
+      expect(stamped.managedReview).toBeUndefined();
+    });
+
+    it("strips stale cached threads for peers that answered readFactoryPeerPrStates while keeping offline/legacy peers", () => {
+      const localMap = new Map<number, FactoryLocalPullRequestState>([
+        [
+          5212,
+          {
+            threads: [
+              {
+                threadRef: "pwragent://thread/eval-1?backend=codex&instanceId=m2-max",
+                running: true,
+                snoozed: true,
+                snoozedUntil: 9_999_999,
+                settled: false,
+                instanceId: "m2-max",
+                instanceLabel: "M2 Max",
+                peerStatus: "connected",
+              },
+              {
+                threadRef: "pwragent://thread/legacy-1?backend=codex&instanceId=legacy-peer",
+                running: false,
+                snoozed: false,
+                settled: false,
+                instanceId: "legacy-peer",
+                instanceLabel: "Legacy Host",
+                peerStatus: "connected",
+              },
+            ],
+            agentRunning: true,
+            snoozed: false,
+            settled: false,
+            mergeable: "mergeable",
+          },
+        ],
+        [
+          5213,
+          {
+            threads: [
+              {
+                threadRef: "pwragent://thread/archived-on-peer?backend=codex&instanceId=m2-max",
+                running: false,
+                snoozed: false,
+                settled: false,
+                instanceId: "m2-max",
+                instanceLabel: "M2 Max",
+                peerStatus: "connected",
+              },
+            ],
+            agentRunning: false,
+            snoozed: false,
+            settled: false,
+          },
+        ],
+      ]);
+
+      // m2-max answered authoritatively: PR #5212 is now idle & unsnoozed with settled review;
+      // PR #5213 has no active linked thread (it was archived/detached on m2-max).
+      const m2MaxStates = new Map<number, FactoryLocalPullRequestState>([
+        [
+          5212,
+          stampPeerPrStateForViewer(
+            {
+              threads: [
+                {
+                  threadRef: "pwragent://thread/eval-1?backend=codex",
+                  running: false,
+                  snoozed: false,
+                  settled: false,
+                },
+              ],
+              agentRunning: false,
+              snoozed: false,
+              settled: false,
+              managedReview: "settled",
+              reviewCoverage: makeCoverage("covered", "exact_head"),
+            },
+            { instanceId: "m2-max", instanceLabel: "M2 Max", peerStatus: "connected" },
+          ),
+        ],
+      ]);
+
+      const merged = mergeViewerAndPeerPrStates(localMap, [
+        { instanceId: "m2-max", states: m2MaxStates },
+      ]);
+
+      const pr5212 = merged.get(5212);
+      expect(pr5212?.agentRunning).toBe(false);
+      expect(pr5212?.managedReview).toBe("settled");
+      expect(pr5212?.mergeable).toBe("mergeable");
+      const m2Thread = pr5212?.threads.find((t) => t.instanceId === "m2-max");
+      expect(m2Thread?.running).toBe(false);
+      expect(m2Thread?.snoozed).toBe(false);
+      expect(m2Thread?.snoozedUntil).toBeUndefined();
+      // Legacy peer (not in authoritative responses) retains its cached thread.
+      expect(pr5212?.threads.some((t) => t.instanceId === "legacy-peer")).toBe(true);
+
+      // PR #5213 had only a stale cached thread for m2-max, which m2-max omitted -> stripped completely.
+      expect(merged.get(5213)).toBeUndefined();
+
+      // Direct unit check on stripAuthoritativePeerThreadsFromPrState.
+      expect(
+        stripAuthoritativePeerThreadsFromPrState(localMap.get(5213), new Set(["m2-max"])),
+      ).toBeUndefined();
+    });
+
+    it("normalizes worktree threads via checkoutProject.key when thread.projectKey is unset", () => {
+      const worktreeThread = {
+        id: "wt-thr-1",
+        source: "codex",
+        title: "Worktree task",
+        updatedAt: 1_790_000_000_000,
+        checkoutProject: { key: "directory:/Users/m2max/repos/PwrAgnt", label: "PwrAgnt" },
+        linkedDirectories: [
+          {
+            path: "/Users/m2max/.pwragent/worktrees/wt1/PwrAgnt",
+            worktreePath: "/Users/m2max/.pwragent/worktrees/wt1/PwrAgnt",
+            label: "PwrAgnt",
+            gitBranch: "feat/wt-task",
+          },
+        ],
+      } as unknown as NavigationThreadSummary;
+
+      expect(normalizeFactoryLocalProjectKey(worktreeThread)).toBe("directory:/Users/m2max/repos/PwrAgnt");
+    });
+  });
+
+  describe("Federation backend bridge round-trip & capability enforcement", () => {
+    it("routes all four Federated Factory RPCs through FederationRouter and enforces capabilities + anti-recursion", async () => {
+      const router = new FederationRouter({
+        localInstanceId: "m2-max",
+        methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+      });
+      const rpc = new FederationRpcEndpoint({
+        localInstanceId: "viewer-mac",
+        remoteInstanceId: "m2-max",
+        sendEnvelope: (envelope) => {
+          void router.routeEnvelope({ envelope, sourcePeerId: "viewer-mac" });
+        },
+      });
+      router.registerConnection({
+        peerId: "viewer-mac",
+        capabilities: ["thread_navigation", "turn_control", FACTORY_FEDERATION_CAPABILITY],
+        sendEnvelope: (envelope) => {
+          rpc.receiveEnvelope(envelope);
+        },
+      });
+
+      const readFactoryPeerLocalItems = vi.fn(async () => ({ items: [makeLocalItem()] }));
+      const readFactoryPeerPrStates = vi.fn(async () => ({
+        states: {
+          "5212": {
+            threads: [],
+            agentRunning: false,
+            snoozed: false,
+            settled: false,
+            managedReview: "settled" as const,
+            reviewCoverage: makeCoverage("covered", "exact_head"),
+          },
+        },
+      }));
+      const advanceFactoryLocalStep = vi.fn(async () => ({ ok: true as const, action: "started_review" }));
+      const openFactoryLocalPullRequest = vi.fn(async () => ({
+        ok: true as const,
+        prNumber: 5221,
+        prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5221",
+        branch: "feat/parity-audit",
+        headOid: HEAD_A,
+      }));
+
+      registerFederationBackendHandlers({
+        router,
+        backend: {
+          readFactoryPeerLocalItems,
+          readFactoryPeerPrStates,
+          advanceFactoryLocalStep,
+          openFactoryLocalPullRequest,
+        } as unknown as FederationBackendOperations,
+      });
+
+      const client = new FederationRemoteBackendClient(rpc);
+      const localItemsRes = await client.readFactoryPeerLocalItems({
+        repositoryKeys: ["https://github.com/PwrDrvr/PwrAgent.git"],
+      });
+      expect(localItemsRes.items).toHaveLength(1);
+      expect(readFactoryPeerLocalItems).toHaveBeenCalledWith({
+        repositoryKeys: ["github.com/pwrdrvr/pwragent"],
+      });
+
+      const prStatesRes = await client.readFactoryPeerPrStates({
+        repository: { host: "github.com", owner: "pwrdrvr", name: "PwrAgent" },
+        pullRequests: [{ number: 5212, headOid: HEAD_A }],
+      });
+      expect(prStatesRes.states["5212"]?.managedReview).toBe("settled");
+
+      const advanceRes = await client.advanceFactoryLocalStep({
+        projectKey: "directory:/Users/m2max/repos/PwrAgnt",
+        backend: "codex",
+        threadId: "thr-1",
+        stepId: "review",
+      });
+      expect(advanceRes).toEqual({ ok: true, action: "started_review" });
+
+      const openPrRes = await client.openFactoryLocalPullRequest({
+        projectKey: "directory:/Users/m2max/repos/PwrAgnt",
+        backend: "codex",
+        threadId: "thr-1",
+      });
+      expect(openPrRes.prNumber).toBe(5221);
+
+      // Recursive instanceId sent over raw RPC is rejected by the bridge validator.
+      await expect(
+        rpc.request({
+          method: FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep,
+          params: {
+            projectKey: "directory:/Users/m2max/repos/PwrAgnt",
+            backend: "codex",
+            threadId: "thr-1",
+            stepId: "review",
+            instanceId: "another-peer",
+          },
+        }),
+      ).rejects.toThrow(/recursive/i);
+
+      // Read-only peer (no turn_control) is denied advanceFactoryLocalStep at the router layer.
+      const readOnlyRpc = new FederationRpcEndpoint({
+        localInstanceId: "readonly-viewer",
+        remoteInstanceId: "m2-max",
+        sendEnvelope: (envelope) => {
+          void router.routeEnvelope({ envelope, sourcePeerId: "readonly-viewer" });
+        },
+      });
+      router.registerConnection({
+        peerId: "readonly-viewer",
+        capabilities: ["thread_navigation", FACTORY_FEDERATION_CAPABILITY],
+        sendEnvelope: (envelope) => {
+          readOnlyRpc.receiveEnvelope(envelope);
+        },
+      });
+      const readOnlyClient = new FederationRemoteBackendClient(readOnlyRpc);
+      await expect(
+        readOnlyClient.advanceFactoryLocalStep({
+          projectKey: "directory:/Users/m2max/repos/PwrAgnt",
+          backend: "codex",
+          threadId: "thr-1",
+          stepId: "review",
+        }),
+      ).rejects.toThrow(/capability|turn_control|denied|permission/i);
+    });
+  });
+
+  describe("DesktopAppServerService owner untracked peer repo integration", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      resetAppServerServiceForTests();
+    });
+
+    it("resolves untracked sidebar peer repo origin and .pwragent/factory.toml workflows without local Factory tracking", async () => {
+      resetAppServerServiceForTests();
+      const untrackedKey = "directory:/Users/m2max/sidebar/PwrAgnt";
+      const service = appServerService as unknown as {
+        resolveFactoryProject: (key: string) => Promise<unknown>;
+        listFactoryProjects: (includePinned?: boolean) => Promise<Array<{
+          key: string;
+          label: string;
+          path: string;
+          tracked?: boolean;
+          requiresRegistration?: true;
+          origin?: { owner: string; repository: string };
+          repositoryKey?: string;
+        }>>;
+        readCachedFactoryOrigin: (folder: string) => Promise<{ host: "github.com"; owner: string; repo: string } | undefined>;
+        factoryPolicyReader: {
+          readDefaultBranchPolicy: (dir: string) => Promise<{
+            policy: { workflow?: { name?: string; steps: Array<{ id: string; kind: string; label: string; gate: string; enabled: boolean }> } };
+          }>;
+        };
+        readRepoFactoryWorkflows: (
+          projectKeys: readonly string[],
+          options?: { allowUntrackedProjects?: boolean },
+        ) => Promise<Map<string, { name?: string; steps: unknown[] }>>;
+        resolveOwnedFactoryProjectContext: (
+          directoryKey: string,
+          fallbackWorktreePath?: string,
+        ) => Promise<{ path: string; origin?: { host: "github.com"; owner: string; repo: string } } | undefined>;
+      };
+
+      // Simulate an untracked sidebar project: resolveFactoryProject returns undefined
+      // because trackedFactoryPath rejects untracked projects.
+      vi.spyOn(service, "resolveFactoryProject").mockResolvedValue(undefined);
+      vi.spyOn(service, "listFactoryProjects").mockResolvedValue([
+        {
+          key: untrackedKey,
+          label: "PwrAgnt",
+          path: "/Users/m2max/sidebar/PwrAgnt",
+          tracked: false,
+          requiresRegistration: true,
+          origin: { owner: "pwrdrvr", repository: "PwrAgent" },
+          repositoryKey: "github.com/pwrdrvr/pwragent",
+        },
+      ]);
+      vi.spyOn(service, "readCachedFactoryOrigin").mockResolvedValue({
+        host: "github.com",
+        owner: "pwrdrvr",
+        repo: "PwrAgent",
+      });
+      const readPolicySpy = vi.spyOn(service.factoryPolicyReader, "readDefaultBranchPolicy").mockResolvedValue({
+        policy: {
+          workflow: {
+            name: "Repo Custom",
+            steps: [
+              { id: "commit", kind: "commit", label: "Commit", gate: "auto", enabled: true },
+              { id: "review", kind: "review", label: "/review", gate: "auto", enabled: true },
+              { id: "open_pr", kind: "open_pr", label: "Open PR", gate: "ask", enabled: true },
+            ],
+          },
+        },
+      });
+
+      const workflows = await service.readRepoFactoryWorkflows([untrackedKey], {
+        allowUntrackedProjects: true,
+      });
+      expect(readPolicySpy).toHaveBeenCalledWith("/Users/m2max/sidebar/PwrAgnt");
+      expect(workflows.get(untrackedKey)?.name).toBe("Repo Custom");
+
+      const ctx = await service.resolveOwnedFactoryProjectContext(
+        untrackedKey,
+        "/Users/m2max/.pwragent/worktrees/wt1/PwrAgnt",
+      );
+      expect(ctx).toEqual({
+        path: "/Users/m2max/sidebar/PwrAgnt",
+        origin: { host: "github.com", owner: "pwrdrvr", repo: "PwrAgent" },
+      });
     });
   });
 

@@ -302,8 +302,10 @@ export function remapPeerLocalItemsForViewer(params: {
 }
 
 /**
- * Stamps peer identity and remote thread URLs onto an owner-computed
- * `FactoryLocalPullRequestState` before merging into the viewer's PR projection.
+ * Authoritatively stamps the authenticated peer's identity, status, and remote
+ * thread URLs onto an owner-computed `FactoryLocalPullRequestState` before
+ * merging into the viewer's PR projection. Malformed thread URLs are dropped
+ * fail-closed and peer-supplied `instanceId`/`peerStatus` are never trusted.
  */
 export function stampPeerPrStateForViewer(
   state: FactoryLocalPullRequestState,
@@ -315,29 +317,55 @@ export function stampPeerPrStateForViewer(
 ): FactoryLocalPullRequestState {
   const peerStatus = peer.peerStatus ?? "connected";
   const online = peerStatus === "connected";
-  const stampedThreads: FactoryLinkedThreadSummary[] = state.threads.map((thread) => {
+  const stampedThreads: FactoryLinkedThreadSummary[] = [];
+  for (const thread of state.threads) {
     const parsed = parseThreadUrl(thread.threadRef);
-    const threadRef = parsed?.backend && parsed.threadId
-      ? buildThreadUrl({
-        backend: parsed.backend,
-        threadId: parsed.threadId,
-        instanceId: thread.instanceId ?? peer.instanceId,
-      })
-      : thread.threadRef;
+    if (!parsed?.backend || !parsed.threadId) continue;
+    const threadRef = buildThreadUrl({
+      backend: parsed.backend,
+      threadId: parsed.threadId,
+      instanceId: peer.instanceId,
+    });
     const running = online && thread.running;
-    return {
+    const settled = thread.settled;
+    const snoozed = !settled && !running && thread.snoozed;
+    stampedThreads.push({
       ...thread,
       threadRef,
       running,
-      instanceId: thread.instanceId ?? peer.instanceId,
-      instanceLabel: thread.instanceLabel ?? peer.instanceLabel,
-      peerStatus: thread.peerStatus ?? peerStatus,
-    };
-  });
+      snoozed,
+      ...(snoozed && thread.snoozedUntil !== undefined ? { snoozedUntil: thread.snoozedUntil } : { snoozedUntil: undefined }),
+      settled,
+      instanceId: peer.instanceId,
+      instanceLabel: peer.instanceLabel,
+      peerStatus,
+    });
+  }
+  const managedReview = state.managedReview === "running" && !online
+    ? undefined
+    : state.managedReview;
+  const agentRunning = online && (stampedThreads.some((thread) => thread.running) || managedReview === "running");
+  const settled = stampedThreads.length > 0 && !agentRunning && stampedThreads.every((thread) => thread.settled);
+  const snoozedThreads = stampedThreads.filter((thread) => thread.snoozed);
+  const snoozed = stampedThreads.length > 0
+    && !agentRunning
+    && !settled
+    && snoozedThreads.length > 0
+    && stampedThreads.every((thread) => thread.snoozed || thread.settled);
+  const snoozedUntil = snoozed
+    ? snoozedThreads.reduce<number | undefined>((earliest, thread) => {
+      if (thread.snoozedUntil === undefined) return earliest;
+      return earliest === undefined ? thread.snoozedUntil : Math.min(earliest, thread.snoozedUntil);
+    }, undefined)
+    : undefined;
+
   return {
     ...state,
     threads: stampedThreads,
-    agentRunning: online && (stampedThreads.some((thread) => thread.running) || state.managedReview === "running"),
-    ...(state.managedReview === "running" && !online ? { managedReview: undefined } : {}),
+    agentRunning,
+    snoozed,
+    ...(snoozedUntil !== undefined ? { snoozedUntil } : { snoozedUntil: undefined }),
+    settled,
+    ...(managedReview ? { managedReview } : { managedReview: undefined }),
   };
 }

@@ -81,6 +81,7 @@ import { FactoryMergeAllSheet } from "./FactoryMergeAllSheet";
 import { FactoryLocalAutopilotPanel, formatFactoryProjectMarkdownExport } from "./FactoryPolicyPanel";
 import { FactoryPrStatusStoreContext } from "./FactoryPrChip";
 import { FactoryPrStatusStore } from "./factory-pr-status-store";
+import { classifyFactoryAgentEventRefresh } from "./factory-event-refresh";
 import { boardPreparationItems, FactoryPreparation } from "./FactoryPreparation";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryBranchForm, type AddProjectState } from "./FactoryProjectForm";
@@ -835,62 +836,14 @@ function FactoryWorkspace(props: {
     const unsubscribe = onAgentEvent((event: AgentEvent) => {
       const method = event.notification.method;
       const isRemote = event.federationTarget?.scope === "remote";
-      const params = event.notification.params as { threadId?: string; navigationChanged?: boolean } | undefined;
-      const eventThreadId = typeof params?.threadId === "string" ? params.threadId : undefined;
-      const { prThreadIds, localThreadIds } = knownFactoryThreadsRef.current;
-
-      if (method === "federation/peerStatus/changed") {
+      const refreshDecision = classifyFactoryAgentEventRefresh(event, knownFactoryThreadsRef.current);
+      if (refreshDecision.refreshPrProjection) {
         scheduleThreadProjectionRefresh();
-        scheduleLocalRefresh();
-        return;
       }
-      if (method === "thread/pullRequests/updated") {
-        scheduleThreadProjectionRefresh();
-        scheduleLocalRefresh();
-      } else if (method === "thread/todos/changed") {
-        // Managed review creations/settlements emit thread/todos/changed locally and across peers.
-        if (!eventThreadId || prThreadIds.has(eventThreadId) || isRemote) {
-          scheduleThreadProjectionRefresh();
-        }
-        if (!eventThreadId || localThreadIds.has(eventThreadId) || isRemote) {
-          scheduleLocalRefresh();
-        }
-      } else if (
-        method === "thread/lock/updated"
-        || method === "thread/settled/updated"
-        || method === "thread/snooze/updated"
-        || method === "thread/archived"
-        || method === "thread/unarchived"
-        || method === "thread/closed"
-      ) {
-        if (!eventThreadId || prThreadIds.has(eventThreadId)) {
-          scheduleThreadProjectionRefresh();
-        }
-        if (!eventThreadId || localThreadIds.has(eventThreadId)) {
-          scheduleLocalRefresh();
-        }
-      } else if (
-        method === "turn/started"
-        || method === "turn/completed"
-        || method === "thread/name/updated"
-      ) {
-        // Only refresh Factory projections for threads already shown in Factory;
-        // ignore Voice manager turns and unrelated repository activity.
-        if (eventThreadId && prThreadIds.has(eventThreadId)) {
-          scheduleThreadProjectionRefresh();
-        }
-        if (eventThreadId && (localThreadIds.has(eventThreadId) || isRemote)) {
-          scheduleLocalRefresh();
-        }
-      } else if (
-        (method === "thread/started" && params?.navigationChanged !== false)
-        || method === "thread/gitWorkingState/updated"
-        || method === "navigation/threadGitWorkingState/updated"
-        || (!isRemote && method === "factory/reviewCoverage/updated")
-      ) {
+      if (refreshDecision.refreshLocalItems) {
         scheduleLocalRefresh();
       }
-      if (isRemote) return;
+      if (refreshDecision.stopAfterRefresh || isRemote) return;
       if (method === "pullRequest/status/updated") {
         const prParams = event.notification.params as { pr?: PrSummary } | undefined;
         if (prParams?.pr) {
