@@ -130,8 +130,14 @@ function makePorts(options: {
   prImport?: FactoryPrImportPolicy;
   imported?: number[];
   linked?: number[];
+  extraPinned?: number[];
 } = {}) {
-  const state = { prImport: options.prImport, imported: options.imported ?? [], linked: options.linked ?? [] };
+  const state = {
+    prImport: options.prImport,
+    imported: options.imported ?? [],
+    linked: options.linked ?? [],
+    extraPinned: options.extraPinned ?? [],
+  };
   const github = vi.fn(async (..._args: unknown[]) => options.response ?? fixture());
   return {
     state,
@@ -145,7 +151,8 @@ function makePorts(options: {
       readLocalPrStates: vi.fn(async () => federatedThreadState()),
       prImportPolicy: () => state.prImport,
       importedPullRequestNumbers: () => state.imported,
-      linkedPullRequestNumbers: () => state.linked,
+      extraPinnedNumbers: () => state.extraPinned,
+      linkedPullRequestNumbers: async () => state.linked,
       now: () => 500_000,
     },
   };
@@ -213,15 +220,56 @@ describe("Factory PR import policy: projection", () => {
     expect(numbers(projection.pullRequests)).toEqual([104]);
     expect(projection.terminalPullRequestNumbers).toContain(300);
   });
+
+  it("refetches on warm cache when a newly pinned off-page PR appears, caches confirmed NOT_FOUND, and honors sibling extraPinnedNumbers", async () => {
+    const response = fixture({
+      pinned200: prNode(200, teammate, "feat: newly imported off-page PR"),
+      pinned201: prNode(201, teammate, "feat: sibling checkout off-page import"),
+      pinned7: null,
+    });
+    const { ports, state, github } = makePorts({ response });
+    // First read populates warm cache with no pinned PRs.
+    const cold = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(github).toHaveBeenCalledTimes(1);
+    expect(numbers(cold.pullRequests)).toEqual([104]);
+
+    // Importing off-page PR #200 + missing #7 + sibling #201 triggers one warm-cache miss fetch.
+    state.imported = [200, 7];
+    state.extraPinned = [201];
+    const warmWithNewPin = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(github).toHaveBeenCalledTimes(2);
+    expect(numbers(warmWithNewPin.pullRequests)).toEqual([104, 200]);
+
+    // Repeat warm read must NOT refetch confirmed NOT_FOUND #7 or already-queried pins.
+    const repeat = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+    expect(github).toHaveBeenCalledTimes(2);
+    expect(numbers(repeat.pullRequests)).toEqual([104, 200]);
+
+    // Sibling checkout with its own imported=[201] reads #201 directly from warm cache with 0 extra queries.
+    const sibling = await collectFactoryProject(
+      { projectKey: "directory:/synthetic/pwragnt-wt2", repository: remote.repo },
+      { ...ports, importedPullRequestNumbers: () => [201] },
+    );
+    expect(github).toHaveBeenCalledTimes(2);
+    expect(numbers(sibling.pullRequests)).toEqual([104, 201]);
+  });
 });
 
 describe("Factory PR import policy: remote lookup", () => {
-  const searchPorts = (github: ReturnType<typeof vi.fn>, extra: Partial<{ imported: number[]; linked: number[] }> = {}) => ({
+  const searchPorts = (
+    github: ReturnType<typeof vi.fn>,
+    extra: Partial<{
+      imported: number[];
+      linked: number[];
+      readLocalPrStates: ReturnType<typeof makePorts>["ports"]["readLocalPrStates"];
+    }> = {},
+  ) => ({
     resolveProject: vi.fn(async () => ({ path: "/synthetic/pwragnt", origin: remote })),
     github: github as never,
     prImportPolicy: () => undefined,
     importedPullRequestNumbers: () => extra.imported ?? [],
-    linkedPullRequestNumbers: () => extra.linked ?? [],
+    linkedPullRequestNumbers: async () => extra.linked ?? [],
+    ...(extra.readLocalPrStates ? { readLocalPrStates: extra.readLocalPrStates } : {}),
   });
 
   it("reads a PR by number or URL and says when it is not open", async () => {
@@ -275,6 +323,38 @@ describe("Factory PR import policy: remote lookup", () => {
       [104, "linked_thread"],
     ]);
   });
+
+  it("marks PRs owned by federated peer threads or managed reviews as In Factory during remote search", async () => {
+    const github = vi.fn(async () => ({
+      data: {
+        viewer: { login: "huntharo" },
+        repository: { id: "R_repo", nameWithOwner: "pwrdrvr/PwrAgnt" },
+        search: { issueCount: 2, nodes: [prNode(104, teammate, "federated peer"), prNode(105, teammate, "managed review")] },
+      },
+    }));
+    const readLocalPrStates = vi.fn(async () => new Map([
+      [104, {
+        threads: [{
+          threadRef: "pwragent://thread/peer-104?backend=codex&instanceId=peer-mac",
+          running: false, snoozed: false, settled: false,
+          instanceId: "peer-mac", instanceLabel: "Mac Studio", peerStatus: "connected" as const,
+        }],
+        agentRunning: false, snoozed: false, settled: false,
+      }],
+      [105, {
+        threads: [],
+        agentRunning: false, snoozed: false, settled: false,
+        managedReview: "open_findings" as const,
+      }],
+    ]));
+    const result = await searchFactoryRemotePullRequests({
+      projectKey, repository: remote.repo, query: "peer",
+    }, searchPorts(github, { readLocalPrStates }));
+    expect(result.pullRequests.map((pr) => [pr.number, pr.category, pr.importReason])).toEqual([
+      [104, "linked_thread", "linked_thread"],
+      [105, "linked_thread", "linked_thread"],
+    ]);
+  });
 });
 
 describe("Factory PR import policy: Autopilot runs and notices", () => {
@@ -319,6 +399,7 @@ describe("Factory PR import policy: Autopilot runs and notices", () => {
       store: autopilotStore,
       leaseHeld: () => true,
       resolveProjectDir: async () => "/synthetic/pwragnt",
+      resolveProjectRepository: async () => "pwrdrvr/PwrAgnt",
       readLocalPolicy: () => localPolicy,
       policyReader: { readDefaultBranchPolicy: async () => ({ policy: defaultPolicy(), warnings: [] }) },
       setProjectTracking: async (key, tracked) => {
@@ -361,10 +442,14 @@ describe("Factory PR import policy: Autopilot runs and notices", () => {
     expect(openTitles).not.toContain("Teammate PR notice");
     expect(todoService.list({ status: "open" }).map((t) => t.id)).toContain(userTodo.id);
 
-    // An explicit import must name this repository's PR.
+    // An explicit import must match the project's actual GitHub origin (not merely match its own payload).
     await expect(runtime.command({
       action: "attach_pr", projectKey, repository: "pwrdrvr/PwrAgnt", repositoryId: "R_repo",
       prNumber: 103, title: "feat: teammate PR", url: "https://github.com/evil/repo/pull/103", imported: true,
+    })).rejects.toThrow("not in this project's repository");
+    await expect(runtime.command({
+      action: "attach_pr", projectKey, repository: "evil/repo", repositoryId: "R_evil",
+      prNumber: 103, title: "feat: spoofed repo", url: "https://github.com/evil/repo/pull/103", imported: true,
     })).rejects.toThrow("not in this project's repository");
     const imported = await runtime.command({
       action: "attach_pr", projectKey, repository: "pwrdrvr/PwrAgnt", repositoryId: "R_repo",
@@ -373,9 +458,20 @@ describe("Factory PR import policy: Autopilot runs and notices", () => {
     }) as FactoryRun;
     expect(imported.source).toMatchObject({ kind: "manual_pr", prNumber: 103, importedAt: expect.any(Number) });
 
-    // A sync that still lists #103 as remote (an inventory read before the import) keeps it.
+    // Re-importing a previously cancelled (closed/reopened) PR reactivates its run so Factory includes it again.
+    const cancelledRun = makeManualRun({ id: "run-cancelled-106", projectKey, prNumber: 106, status: "cancelled" });
+    autopilotStore.saveRunAndObserveEntries(undefined, cancelledRun, []);
+    const reactivated = await runtime.command({
+      action: "attach_pr", projectKey, repository: "pwrdrvr/PwrAgnt", repositoryId: "R_repo",
+      prNumber: 106, title: "feat: reopened PR", url: "https://github.com/pwrdrvr/PwrAgnt/pull/106",
+      lifecycle: "open", imported: true,
+    }) as FactoryRun;
+    expect(reactivated.status).not.toBe("cancelled");
+    expect(reactivated.source).toMatchObject({ kind: "manual_pr", prNumber: 106, importedAt: expect.any(Number) });
+
+    // A sync that still lists #103 as remote (an inventory read before the import) keeps it (and #106).
     const afterImport = await sync(factoryInventorySyncInputs(everything.pullRequests));
-    expect(runNumbers(afterImport.runs)).toEqual([103, 104, 105]);
+    expect(runNumbers(afterImport.runs)).toEqual([103, 104, 105, 106]);
 
     // Steady state: a repeat sync writes nothing.
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -396,7 +492,7 @@ describe("Factory PR import policy: Autopilot runs and notices", () => {
     // The passive run for the thread-linked PR goes too; the thread re-imports it on re-track.
     await runtime.command({ action: "set_project_tracking", projectKey, tracked: false });
     expect(trackingState.get(projectKey)).toBe(false);
-    expect(runNumbers(autopilotStore.listRuns(projectKey, 50))).toEqual([103, 105]);
+    expect(runNumbers(autopilotStore.listRuns(projectKey, 50))).toEqual([103, 105, 106]);
     expect(todoService.list({ status: "open" }).map((t) => t.id)).toEqual([userTodo.id]);
   });
 });

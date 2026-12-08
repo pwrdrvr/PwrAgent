@@ -2718,15 +2718,29 @@ export class FactoryAutopilotEngine {
       ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber
         && factoryRunMatchesRepository(run, input.repository, input.repositoryId));
     const guards = this.computeGuards(input.projectKey, input.guards);
-    if (input.imported && existing?.source.kind === "manual_pr" && existing.source.importedAt === undefined) {
-      const marked: FactoryRun = {
-        ...existing,
-        source: { ...existing.source, importedAt: now },
-        updatedAt: now,
-        revision: existing.revision + 1,
-      };
-      this.store.saveRunAndObserveEntries(existing.revision, marked, []);
-      existing = marked;
+    if (input.imported && existing?.source.kind === "manual_pr") {
+      const needsImportStamp = existing.source.importedAt === undefined;
+      const needsReactivate = existing.status === "cancelled"
+        && (input.lifecycle === undefined || input.lifecycle === "open");
+      if (needsImportStamp || needsReactivate) {
+        const marked: FactoryRun = {
+          ...existing,
+          source: { ...existing.source, importedAt: existing.source.importedAt ?? now },
+          ...(needsReactivate
+            ? {
+              status: "active" as const,
+              activeSummary: undefined,
+              blockerKind: undefined,
+              blockerReason: undefined,
+              completedAt: undefined,
+            }
+            : {}),
+          updatedAt: now,
+          revision: existing.revision + 1,
+        };
+        this.store.saveRunAndObserveEntries(existing.revision, marked, []);
+        existing = marked;
+      }
     }
 
     if (!existing) {

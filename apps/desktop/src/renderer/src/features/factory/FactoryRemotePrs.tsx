@@ -100,6 +100,11 @@ export interface FactoryRemotePrProject {
 
 type Row = FactoryRemotePullRequest | FactoryRemotePrSearchRow;
 
+export interface FactoryRemotePrImportOutcome {
+  importedNumbers?: readonly number[];
+  error?: string;
+}
+
 /**
  * The explicit remote PR workflow: browse open PRs that are not Factory items,
  * look one up by number, URL, or title, and import the ones you want. Nothing
@@ -109,7 +114,11 @@ export function FactoryRemotePrsSheet(props: {
   projects: readonly FactoryRemotePrProject[];
   initialProjectKey?: string;
   search?: (request: FactoryRemotePrSearchRequest) => Promise<FactoryRemotePrSearchResult>;
-  onImport?: (projectKey: string, rows: readonly Row[], repositoryId?: string) => Promise<void>;
+  onImport?: (
+    projectKey: string,
+    rows: readonly Row[],
+    repositoryId?: string,
+  ) => Promise<FactoryRemotePrImportOutcome | void>;
   onChangePrImport?: (projectKey: string, policy: FactoryPrImportPolicy) => Promise<void> | void;
   policyBusy?: boolean;
   onClose: () => void;
@@ -121,6 +130,7 @@ export function FactoryRemotePrsSheet(props: {
     projects.find((project) => project.key === props.initialProjectKey)?.key ?? projects[0]?.key ?? ""
   ));
   const project = projects.find((entry) => entry.key === projectKey) ?? projects[0];
+  const activeProjectKey = project?.key ?? "";
   const [filter, setFilter] = useState<RemoteFilter>("mine");
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<FactoryRemotePrSearchResult | undefined>(undefined);
@@ -131,19 +141,23 @@ export function FactoryRemotePrsSheet(props: {
   const searchSeq = useRef(0);
 
   useEffect(() => {
+    setProjectKey((current) => (activeProjectKey && current !== activeProjectKey ? activeProjectKey : current));
     searchSeq.current += 1;
+    setQuery("");
     setResult(undefined);
+    setSearching(false);
     setError(undefined);
     setImporting(new Set());
     setImported(new Set());
-  }, [projectKey]);
+  }, [activeProjectKey]);
 
   const projectOptions = useMemo<SelectOption<string>[]>(
     () => projects.map((entry) => ({ value: entry.key, label: entry.label })),
     [projects],
   );
 
-  const listed: readonly Row[] = result?.pullRequests ?? project?.remote ?? [];
+  const activeResult = result && result.projectKey === activeProjectKey ? result : undefined;
+  const listed: readonly Row[] = activeResult?.pullRequests ?? project?.remote ?? [];
   const counts = useMemo(() => {
     const next: Record<RemoteFilter, number> = { mine: 0, others: 0, bots: 0, all: 0 };
     for (const row of listed) {
@@ -177,8 +191,13 @@ export function FactoryRemotePrsSheet(props: {
       });
       if (seq !== searchSeq.current) return;
       setResult(next);
-      // A number or URL names one PR; show it whoever wrote it.
-      if (/^#?\d+$/.test(trimmed) || /\/pull\/\d+/.test(trimmed)) setFilter("all");
+      // A number or URL names one PR; also switch to All when text search finds
+      // PRs outside the active author tab so matches are never hidden behind "0".
+      const isDirectLookup = /^#?\d+$/.test(trimmed) || /\/pull\/\d+/.test(trimmed);
+      const hasMatchInActiveTab = next.pullRequests.some((row) => matchesFilter(row.category, filter));
+      if (isDirectLookup || (next.pullRequests.length > 0 && !hasMatchInActiveTab)) {
+        setFilter("all");
+      }
     } catch (cause) {
       if (seq !== searchSeq.current) return;
       setError(cause instanceof Error ? cause.message : "Could not search pull requests.");
@@ -193,8 +212,16 @@ export function FactoryRemotePrsSheet(props: {
     setImporting((prev) => new Set([...prev, ...numbers]));
     setError(undefined);
     try {
-      await onImport(project.key, targets, result?.repository.id ?? project.repositoryId);
-      setImported((prev) => new Set([...prev, ...numbers]));
+      const outcome = await onImport(project.key, targets, activeResult?.repository.id ?? project.repositoryId);
+      const doneNumbers = outcome && Array.isArray(outcome.importedNumbers)
+        ? outcome.importedNumbers
+        : numbers;
+      if (doneNumbers.length > 0) {
+        setImported((prev) => new Set([...prev, ...doneNumbers]));
+      }
+      if (outcome?.error) {
+        setError(outcome.error);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not import that pull request.");
     } finally {
@@ -207,8 +234,14 @@ export function FactoryRemotePrsSheet(props: {
   };
 
   const filterLabel = FILTERS.find((entry) => entry.value === filter)?.label.toLowerCase() ?? "";
-  const emptyText = result
-    ? result.notice ?? (query.trim() ? `No open pull requests match “${query.trim()}”.` : "No open pull requests.")
+  const emptyText = activeResult
+    ? activeResult.notice ?? (
+      activeResult.pullRequests.length > 0
+        ? `No ${filterLabel === "all" ? "" : `${filterLabel} `}pull requests match “${query.trim()}”.`
+        : query.trim()
+          ? `No open pull requests match “${query.trim()}”.`
+          : "No open pull requests."
+    )
     : filter === "mine"
       ? "None of your open pull requests are waiting outside Factory."
       : `No ${filterLabel === "all" ? "" : `${filterLabel} `}pull requests outside Factory in the newest page.`;
@@ -303,8 +336,8 @@ export function FactoryRemotePrsSheet(props: {
           {error ? <p className="factory-banner" role="alert">{error}</p> : null}
 
           <p className="factory-remote-prs__source">
-            {result
-              ? `${result.pullRequests.length}${result.truncated ? "+" : ""} found in ${project.repository}`
+            {activeResult
+              ? `${activeResult.pullRequests.length}${activeResult.truncated ? "+" : ""} found in ${project.repository}`
               : `Newest open pull requests in ${project.repository} that are not in Factory`}
           </p>
 

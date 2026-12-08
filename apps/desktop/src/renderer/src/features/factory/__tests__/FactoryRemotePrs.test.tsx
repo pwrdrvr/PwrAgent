@@ -68,4 +68,72 @@ describe("FactoryRemotePrsSheet", () => {
     expect(within(sheet).queryByRole("radiogroup")).toBeNull();
     expect(within(sheet).getAllByTestId("factory-remote-pr")).toHaveLength(2);
   });
+
+  it("switches to All when a text search finds PRs outside Mine and never contradicts the found count on an empty tab", async () => {
+    const search = vi.fn(async () => ({
+      projectKey: project.key,
+      repository: { id: "R_pwragnt", owner: "pwrdrvr", name: "PwrAgnt", repositoryKey: "github.com/pwrdrvr/pwragnt" },
+      pullRequests: [remote(44, "other_author", "teammate")],
+      truncated: false,
+    }));
+    render(<FactoryRemotePrsSheet projects={[project]} search={search} onClose={() => {}} />);
+    const sheet = screen.getByTestId("factory-remote-prs");
+    fireEvent.change(within(sheet).getByTestId("factory-remote-prs-query"), { target: { value: "teammate fix" } });
+    await act(async () => { fireEvent.click(within(sheet).getByRole("button", { name: "Find" })); });
+    expect(within(sheet).getByText("1 found in pwrdrvr/PwrAgnt")).toBeVisible();
+    expect(within(sheet).getAllByTestId("factory-remote-pr")).toHaveLength(1);
+    expect(within(sheet).getByRole("button", { name: "All 1" })).toHaveAttribute("aria-pressed", "true");
+
+    // Switching back to an empty filter tab qualifies the empty state by tab instead of contradicting "1 found".
+    fireEvent.click(within(sheet).getByRole("button", { name: "Mine 0" }));
+    expect(within(sheet).getByText("No mine pull requests match “teammate fix”.")).toBeVisible();
+  });
+
+  it("resets stale search results and repositoryId when the selected project leaves scope", async () => {
+    const secondProject: FactoryRemotePrProject = {
+      key: "directory:/work/Docs",
+      label: "Docs",
+      repository: "pwrdrvr/docs",
+      repositoryId: "R_docs",
+      prImport: "linked",
+      remote: [remote(99, "viewer_authored", "huntharo")],
+    };
+    const search = vi.fn(async () => ({
+      projectKey: project.key,
+      repository: { id: "R_pwragnt_search", owner: "pwrdrvr", name: "PwrAgnt", repositoryKey: "github.com/pwrdrvr/pwragnt" },
+      pullRequests: [remote(55, "viewer_authored", "huntharo")],
+      truncated: false,
+    }));
+    const onImport = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <FactoryRemotePrsSheet projects={[project, secondProject]} initialProjectKey={project.key} search={search} onImport={onImport} onClose={() => {}} />,
+    );
+    const sheet = screen.getByTestId("factory-remote-prs");
+    fireEvent.change(within(sheet).getByTestId("factory-remote-prs-query"), { target: { value: "55" } });
+    await act(async () => { fireEvent.click(within(sheet).getByRole("button", { name: "Find" })); });
+    expect(within(sheet).getByText("PR 55")).toBeVisible();
+
+    // Remove the selected project from scope while the sheet stays open.
+    rerender(
+      <FactoryRemotePrsSheet projects={[secondProject]} initialProjectKey={project.key} search={search} onImport={onImport} onClose={() => {}} />,
+    );
+    expect(within(sheet).queryByText("PR 55")).toBeNull();
+    expect(within(sheet).getByText("PR 99")).toBeVisible();
+    expect(within(sheet).getByTestId("factory-remote-prs-query")).toHaveValue("");
+    await act(async () => { fireEvent.click(within(sheet).getByRole("button", { name: "Import #99 PR 99" })); });
+    expect(onImport).toHaveBeenCalledWith(secondProject.key, [secondProject.remote[0]], "R_docs");
+  });
+
+  it("marks succeeded PRs as In Factory and shows the error when bulk import fails partially", async () => {
+    const onImport = vi.fn(async () => ({
+      importedNumbers: [11],
+      error: "Imported 1 of 2: GitHub rate limited.",
+    }));
+    render(<FactoryRemotePrsSheet projects={[project]} onImport={onImport} onClose={() => {}} />);
+    const sheet = screen.getByTestId("factory-remote-prs");
+    await act(async () => { fireEvent.click(within(sheet).getByTestId("factory-remote-prs-import-mine")); });
+    expect(within(sheet).getAllByText("In Factory")).toHaveLength(1);
+    expect(within(sheet).getByRole("button", { name: "Import #12 PR 12" })).toBeVisible();
+    expect(within(sheet).getByRole("alert")).toHaveTextContent("Imported 1 of 2: GitHub rate limited.");
+  });
 });

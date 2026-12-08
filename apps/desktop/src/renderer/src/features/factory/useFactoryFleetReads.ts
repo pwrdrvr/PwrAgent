@@ -188,8 +188,6 @@ export function useFactoryFleetReads(params: {
     options?: {
       refresh?: boolean;
       waitForReviewCoverage?: boolean;
-      includeBots?: boolean;
-      includeOtherAuthors?: boolean;
     },
   ): Promise<boolean> => {
     const eligible = projects.filter((project) => !project.requiresRegistration && project.origin);
@@ -199,8 +197,6 @@ export function useFactoryFleetReads(params: {
     setError("");
     const refresh = options?.refresh === true;
     const waitForReviewCoverage = options?.waitForReviewCoverage;
-    const includeBots = options?.includeBots === true;
-    const includeOtherAuthors = options?.includeOtherAuthors === true;
     let succeeded = false;
 
     try {
@@ -222,8 +218,6 @@ export function useFactoryFleetReads(params: {
                 repository: project.origin!.repository,
                 ...(refresh ? { refresh: true } : {}),
                 ...(waitForReviewCoverage === false ? { waitForReviewCoverage: false } : {}),
-                ...(includeBots ? { includeBots: true } : {}),
-                ...(includeOtherAuthors ? { includeOtherAuthors: true } : {}),
               });
               results[index] = { project, ok: true, projection };
             } catch (cause) {
@@ -288,8 +282,6 @@ export function useFactoryFleetReads(params: {
               })),
               ...(refresh ? { refresh: true } : {}),
               ...(waitForReviewCoverage !== undefined ? { waitForReviewCoverage } : {}),
-              ...(includeBots ? { includeBots: true } : {}),
-              ...(includeOtherAuthors ? { includeOtherAuthors: true } : {}),
             });
             if (fleetSeqRef.current !== seq) return false;
             succeededChunks += 1;

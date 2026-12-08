@@ -834,6 +834,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   };
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
+    resolveProjectRepository: (projectKey) => service.resolveFactoryProjectOrigin(projectKey),
     requireExactHeadReview: () => settings.resolveFactoryRequireExactHeadReview(),
     readLocalPolicy: (key) => getDesktopConfigStore().read("factory").projectPolicies?.[key],
     updateLocalPolicy: async (projectKey, patch) => {

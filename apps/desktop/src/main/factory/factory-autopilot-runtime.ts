@@ -52,6 +52,7 @@ import { runGitCommand } from "../app-server/git-executable";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
 import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
+import { readFactoryOrigin } from "./factory-branch-evidence";
 import type { FactoryLinkedThreadRef } from "./factory-linked-threads";
 import { registeredFactoryProject } from "./factory-local-authority";
 import { parseFactoryProjectPolicy } from "../settings/factory-project-policy";
@@ -399,6 +400,7 @@ export interface FactoryAutopilotRuntimeOptions {
   store?: FactoryAutopilotStore;
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
+  resolveProjectRepository?: (projectKey: string) => Promise<string | undefined>;
   policyReader?: DefaultBranchPolicyReader;
   requireExactHeadReview?: () => boolean;
   readLocalPolicy?: (projectKey: string) => FactoryLocalProjectPolicy | undefined;
@@ -1215,6 +1217,14 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   const now = options.now ?? Date.now;
   const engine = new FactoryAutopilotEngine(store, { now });
   const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
+  const resolveProjectRepository = options.resolveProjectRepository ?? (async (projectKey: string) => {
+    const dir = await resolveProjectDir(projectKey);
+    if (!dir) return undefined;
+    const origin = await readFactoryOrigin(dir).catch(() => undefined);
+    return origin?.host === "github.com" && !origin.owner.includes("/")
+      ? `${origin.owner}/${origin.repo}`
+      : undefined;
+  });
   const policyReader = options.policyReader ?? createGitDefaultBranchPolicyReader();
   const knownProjects = new Map<string, { repository?: string; inventoryRepository?: string }>();
 
@@ -1513,6 +1523,12 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
       case "attach_pr": {
         requireLease();
+        if (parsed.imported) {
+          const projectRepository = await resolveProjectRepository(parsed.projectKey);
+          if (!projectRepository || projectRepository.toLowerCase() !== parsed.repository.toLowerCase()) {
+            throw new Error("That pull request is not in this project's repository.");
+          }
+        }
         const { policy } = await readPolicy(parsed.projectKey);
         rememberProject(parsed.projectKey, parsed.repository);
         const transition = engine.attachOrUpdateManualPr({

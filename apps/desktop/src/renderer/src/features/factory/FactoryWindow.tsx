@@ -2169,23 +2169,49 @@ function FactoryWorkspace(props: {
     if (!autopilot || !project || !target) throw new Error("Importing needs this profile's Factory owner.");
     const id = repositoryId ?? target.repositoryId;
     if (!id) throw new Error("Refresh the project before importing.");
-    for (const row of rows) {
-      await autopilot({
-        action: "attach_pr",
-        projectKey,
-        repository: target.repository,
-        repositoryId: id,
-        prNumber: row.number,
-        title: row.title,
-        url: row.url,
-        draft: row.draft,
-        lifecycle: "open",
-        imported: true,
-      });
+    const importedNumbers: number[] = [];
+    let firstError: unknown;
+    try {
+      for (const row of rows) {
+        try {
+          await autopilot({
+            action: "attach_pr",
+            projectKey,
+            repository: target.repository,
+            repositoryId: id,
+            prNumber: row.number,
+            title: row.title,
+            url: row.url,
+            draft: row.draft,
+            lifecycle: "open",
+            imported: true,
+          });
+          importedNumbers.push(row.number);
+        } catch (cause) {
+          firstError = cause;
+          break;
+        }
+      }
+    } finally {
+      if (importedNumbers.length > 0) {
+        setAutopilotRefreshNonce((n) => n + 1);
+        if (online) void fleet.readProjects([project], { refresh: true });
+      }
     }
-    setAutopilotRefreshNonce((n) => n + 1);
-    if (online) void fleet.readProjects([project], { refresh: true });
+    if (firstError !== undefined) {
+      const message = firstError instanceof Error ? firstError.message : "Could not import that pull request.";
+      if (importedNumbers.length > 0) {
+        showToast(
+          importedNumbers.length === 1
+            ? `Imported #${importedNumbers[0]!}; stopped on error`
+            : `Imported ${importedNumbers.length} pull requests; stopped on error`,
+        );
+        return { importedNumbers, error: `Imported ${importedNumbers.length} of ${rows.length}: ${message}` };
+      }
+      throw firstError;
+    }
     showToast(rows.length === 1 ? `Imported #${rows[0]!.number}` : `Imported ${rows.length} pull requests`);
+    return { importedNumbers };
   }, [fleet, online, projectByKey, props.autopilot, remotePrProjects, showToast]);
 
   const searchRemotePrs = useMemo(() => {
