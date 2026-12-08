@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { FederationTailscaleStatus } from "@pwragent/shared/contracts/federation";
 import {
   buildFederationAdvertisedEndpoints,
+  collectTailscaleInterfaceAddresses,
   federationHostnameEndpointCandidate,
   federationTailscaleAdvertisementFromStatus,
+  isCarrierGradeNat,
+  isTailscaleUlaIpv6,
   type FederationAdvertisedEndpointInputs,
 } from "../federation/federation-advertised-endpoints";
 
@@ -366,5 +369,76 @@ describe("federationTailscaleAdvertisementFromStatus", () => {
         status({ dnsName: undefined, gatewayUrl: undefined }),
       ),
     ).toBeUndefined();
+  });
+
+  it("omits dnsName when MagicDNS is disabled", () => {
+    expect(
+      federationTailscaleAdvertisementFromStatus(
+        status({ magicDnsEnabled: false }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it("ignores whitespace-only Serve URL on loopback listeners", () => {
+    expect(
+      buildFederationAdvertisedEndpoints(
+        inputs({
+          listenHost: "127.0.0.1",
+          tailscale: {
+            dnsName: "studio.tail1234.ts.net",
+            serveUrl: "   ",
+          },
+        }),
+      ),
+    ).toEqual(["ws://127.0.0.1:47830"]);
+  });
+});
+
+describe("isCarrierGradeNat, isTailscaleUlaIpv6, and collectTailscaleInterfaceAddresses", () => {
+  it("validates RFC 6598 100.64.0.0/10 boundaries and rejects malformed IPv4 strings", () => {
+    expect(isCarrierGradeNat("100.63.255.255")).toBe(false);
+    expect(isCarrierGradeNat("100.64.0.0")).toBe(true);
+    expect(isCarrierGradeNat("100.120.240.52")).toBe(true);
+    expect(isCarrierGradeNat("100.127.255.255")).toBe(true);
+    expect(isCarrierGradeNat("100.128.0.0")).toBe(false);
+    expect(isCarrierGradeNat("10.64.0.1")).toBe(false);
+    expect(isCarrierGradeNat("100.64.999.1")).toBe(false);
+    expect(isCarrierGradeNat("100.64.1.foo")).toBe(false);
+    expect(isCarrierGradeNat("100.64.1")).toBe(false);
+    expect(isCarrierGradeNat("100.64.01.1")).toBe(false);
+    expect(isTailscaleUlaIpv6("fd7a:115c:a1e0::1")).toBe(true);
+    expect(isTailscaleUlaIpv6("fe80::1")).toBe(false);
+  });
+
+  it("accepts CGNAT only when proven to belong to Tailscale via ULA, adapter name, or CLI IPs", () => {
+    // Unverified CGNAT on another VPN interface is ignored.
+    expect(
+      collectTailscaleInterfaceAddresses([
+        { name: "utun9", address: "100.64.1.10", family: "IPv4", internal: false },
+      ]),
+    ).toEqual({});
+
+    // Verified by sibling Tailscale ULA IPv6 on the same interface.
+    expect(
+      collectTailscaleInterfaceAddresses([
+        { name: "utun4", address: "100.64.1.10", family: "IPv4", internal: false },
+        { name: "utun4", address: "fd7a:115c:a1e0::1%utun4", family: "IPv6", internal: false },
+      ]),
+    ).toEqual({ ipv4: "100.64.1.10", ipv6: "fd7a:115c:a1e0::1" });
+
+    // Verified by explicit tailscale* adapter name.
+    expect(
+      collectTailscaleInterfaceAddresses([
+        { name: "tailscale0", address: "100.100.1.2", family: "IPv4", internal: false },
+      ]),
+    ).toEqual({ ipv4: "100.100.1.2" });
+
+    // Verified by CLI Self.TailscaleIPs list.
+    expect(
+      collectTailscaleInterfaceAddresses(
+        [{ name: "utun9", address: "100.64.1.10", family: "IPv4", internal: false }],
+        ["100.64.1.10"],
+      ),
+    ).toEqual({ ipv4: "100.64.1.10" });
   });
 });

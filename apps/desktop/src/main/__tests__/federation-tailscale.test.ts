@@ -1,10 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  FEDERATION_TAILSCALE_LINK_TARGETS,
+  isFederationTailscaleLinkTarget,
+} from "@pwragent/shared/contracts/federation";
+import {
   buildTailscaleChildEnv,
   classifyTailscaleOutput,
+  FEDERATION_TAILSCALE_LINK_URLS,
   FederationTailscaleService,
   isListenerReachableByTailscaleServe,
   parseTailscaleServeState,
+  PWRAGENT_TAILSCALE_PATH,
 } from "../federation/federation-tailscale";
 
 describe("FederationTailscaleService", () => {
@@ -661,6 +667,128 @@ describe("FederationTailscaleService", () => {
         command: "status",
       }),
     ).toBe("macos-admin-required");
+  });
+
+  it("kills diagnostic classifier and multi-hostPort Serve parser boundary mutants", () => {
+    // Timeout takes priority over output text.
+    expect(
+      classifyTailscaleOutput({
+        output: "Operation not permitted",
+        platform: "darwin",
+        command: "status",
+        timedOut: true,
+      }),
+    ).toBe("timeout");
+
+    // Non-macOS platforms never return macOS TCC / admin codes.
+    expect(
+      classifyTailscaleOutput({
+        output: "Group Containers tailscale Operation not permitted",
+        platform: "linux",
+        command: "status",
+      }),
+    ).toBe("command-failed");
+
+    // macOS generic permission denied without sameuserproof is not macos-admin-required.
+    expect(
+      classifyTailscaleOutput({
+        output: "permission denied",
+        platform: "darwin",
+        command: "status",
+      }),
+    ).toBe("command-failed");
+
+    // Linux status command with access denied is not linux-operator-required.
+    expect(
+      classifyTailscaleOutput({
+        output: "access denied",
+        platform: "linux",
+        command: "status",
+      }),
+    ).toBe("command-failed");
+
+    // Unparseable exit-0 output without GUI error maps to unparseable-output.
+    expect(
+      classifyTailscaleOutput({
+        output: "unexpected plain text",
+        platform: "linux",
+        command: "status",
+        exitCodeZeroUnparseable: true,
+      }),
+    ).toBe("unparseable-output");
+
+    // Funnel policy denial classification.
+    expect(
+      classifyTailscaleOutput({
+        output: "Funnel not available; add nodeAttrs funnel",
+        platform: "linux",
+        command: "funnel",
+      }),
+    ).toBe("funnel-not-allowed");
+
+    // Multi-hostPort Serve status prefers :443 and detects Funnel if any matching hostPort allows it.
+    expect(
+      parseTailscaleServeState(
+        {
+          Web: {
+            "studio.ts.net:8443": {
+              Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:9999" } },
+            },
+            "studio.ts.net:443": {
+              Handlers: { [PWRAGENT_TAILSCALE_PATH]: { Proxy: "http://127.0.0.1:47830" } },
+            },
+          },
+          AllowFunnel: {
+            "studio.ts.net:8443": false,
+            "studio.ts.net:443": true,
+          },
+        },
+        47_830,
+      ),
+    ).toEqual({ state: "on", proxyPort: 47_830, funnel: true });
+
+    // Boundary ports 1 and 65535 are accepted; 0 and 65536 are rejected.
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:1", 1)).toBe(true);
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:65535", 65_535)).toBe(true);
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:0", 0)).toBe(false);
+    expect(isListenerReachableByTailscaleServe("ws://127.0.0.1:65536", 65_536)).toBe(false);
+  });
+
+  it("does not expose stale OS interface IPs when daemon is unreachable or CLI fails", async () => {
+    for (const errText of ["failed to connect to local Tailscale daemon", "generic error"] as const) {
+      const service = new FederationTailscaleService({
+        platform: "darwin",
+        discoverCommand: async () => ({ command: "/usr/local/bin/tailscale", version: "1.104.7" }),
+        collectInterfaceAddresses: () => [
+          { name: "utun4", address: "100.120.240.52", family: "IPv4", internal: false },
+          { name: "utun4", address: "fd7a:115c:a1e0::1", family: "IPv6", internal: false },
+        ],
+        runCommand: async () => {
+          const err = new Error(errText) as Error & { stderr?: string };
+          err.stderr = errText;
+          throw err;
+        },
+      });
+      const status = await service.readStatus();
+      expect(status.deviceState).not.toBe("cli-blocked");
+      expect(status.tailnetIPv4).toBeUndefined();
+      expect(status.tailnetIPv6).toBeUndefined();
+      expect(status.addressSource).toBeUndefined();
+    }
+  });
+
+  it("enforces an exhaustive fixed allowlist for external Tailscale help and system-settings links", () => {
+    for (const target of FEDERATION_TAILSCALE_LINK_TARGETS) {
+      expect(isFederationTailscaleLinkTarget(target)).toBe(true);
+      const url = FEDERATION_TAILSCALE_LINK_URLS[target];
+      expect(url).toMatch(/^(?:https:\/\/|x-apple\.systempreferences:)/);
+    }
+    expect(Object.keys(FEDERATION_TAILSCALE_LINK_URLS).sort()).toEqual(
+      [...FEDERATION_TAILSCALE_LINK_TARGETS].sort(),
+    );
+    for (const bad of ["__proto__", "constructor", "toString", "javascript:alert(1)", ""]) {
+      expect(isFederationTailscaleLinkTarget(bad)).toBe(false);
+    }
   });
 });
 

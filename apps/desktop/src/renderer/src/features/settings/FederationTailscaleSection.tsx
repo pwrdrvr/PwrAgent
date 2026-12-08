@@ -267,6 +267,15 @@ export function FederationTailscaleSection(
   const funnel = funnelRouteView({ status });
   const isFunnelExpanded = funnel.lockedOpen || funnelOpen;
 
+  // Drop stale inline confirmations if external status changes revoke the action.
+  useEffect(() => {
+    if (confirm === "remove" && !serve.canRemove) {
+      setConfirm(undefined);
+    } else if (confirm === "public" && !funnel.canMakePublic) {
+      setConfirm(undefined);
+    }
+  }, [confirm, serve.canRemove, funnel.canMakePublic]);
+
   const handleUseDirect = async () => {
     if (isBusy) return;
     setInlineError(undefined);
@@ -373,7 +382,14 @@ export function FederationTailscaleSection(
       });
       if (actionGeneration !== requestGenerationRef.current) return;
       setStatus(response.status);
-      onStatusLoadedRef.current?.(response.status, { hasPreview: false });
+      if (response.advertisedEndpointsPreview !== undefined) {
+        onStatusLoadedRef.current?.(response.status, {
+          hasPreview: true,
+          endpoints: response.advertisedEndpointsPreview,
+        });
+      } else {
+        onStatusLoadedRef.current?.(response.status, { hasPreview: false });
+      }
       if (response.diagnosticCode) {
         if (response.diagnosticCode === "linux-operator-required") {
           setLastRefusedAction(action);
@@ -394,7 +410,11 @@ export function FederationTailscaleSection(
         onPublicUrlChanged?.();
         await onSettingsChanged();
       }
-      await loadStatus();
+      // Avoid a redundant third Tailscale CLI probe when configure() already
+      // returned fresh status + live advertised endpoints preview.
+      if (response.advertisedEndpointsPreview === undefined) {
+        await loadStatus();
+      }
       if (action === "remove") {
         window.setTimeout(() => setupServeBtnRef.current?.focus(), 0);
       } else if (action === "funnel-on") {
@@ -1033,7 +1053,7 @@ export function FederationTailscaleSection(
                     </div>
                   ) : null}
 
-                  {confirm === "remove" ? (
+                  {confirm === "remove" && serve.canRemove ? (
                     <div
                       className="tailscale-setup__notice tailscale-setup__notice--warn tailscale-route__confirm"
                       role="note"
@@ -1193,7 +1213,7 @@ export function FederationTailscaleSection(
                       </div>
                     ) : null}
 
-                    {confirm === "public" ? (
+                    {confirm === "public" && funnel.canMakePublic ? (
                       <div
                         className="tailscale-setup__notice tailscale-setup__notice--warn tailscale-route__confirm"
                         role="note"

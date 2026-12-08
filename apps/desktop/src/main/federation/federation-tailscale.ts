@@ -285,6 +285,7 @@ export class FederationTailscaleService {
   private readonly detectAppVariantOverride?: FederationTailscaleServiceOptions["detectAppVariant"];
   private readonly clearPublicUrlIfMatching?: FederationTailscaleServiceOptions["clearPublicUrlIfMatching"];
   private readonly now: () => Date;
+  private readonly inFlightStatusReads = new Map<string, Promise<FederationTailscaleStatus>>();
 
   constructor(options: FederationTailscaleServiceOptions = {}) {
     this.env = options.env ?? process.env;
@@ -305,12 +306,32 @@ export class FederationTailscaleService {
   async readStatus(options?: {
     expectedListenPort?: number;
   }): Promise<FederationTailscaleStatus> {
+    const key = options?.expectedListenPort !== undefined
+      ? `port:${options.expectedListenPort}`
+      : "default";
+    const existing = this.inFlightStatusReads.get(key);
+    if (existing) {
+      return await existing;
+    }
+    const pending = this.readStatusUncached(options).finally(() => {
+      if (this.inFlightStatusReads.get(key) === pending) {
+        this.inFlightStatusReads.delete(key);
+      }
+    });
+    this.inFlightStatusReads.set(key, pending);
+    return await pending;
+  }
+
+  private async readStatusUncached(options?: {
+    expectedListenPort?: number;
+    discovered?: TailscaleCommand;
+  }): Promise<FederationTailscaleStatus> {
     const checkedAt = this.now().toISOString();
     const interfaceAddresses = this.collectInterfaceAddresses();
     const interfaceFallback = collectTailscaleInterfaceAddresses(interfaceAddresses);
     const hasInterfaceAddress = Boolean(interfaceFallback.ipv4 || interfaceFallback.ipv6);
     const [discovered, appVariant, expectedPort] = await Promise.all([
-      this.discoverCommand(),
+      options?.discovered ? Promise.resolve(options.discovered) : this.discoverCommand(),
       this.detectAppVariant(),
       options?.expectedListenPort !== undefined
         ? Promise.resolve(options.expectedListenPort)
@@ -523,7 +544,10 @@ export class FederationTailscaleService {
       throw new Error("Tailscale CLI was not found.");
     }
 
-    const before = await this.readStatus({ expectedListenPort: request.listenPort });
+    const before = await this.readStatusUncached({
+      expectedListenPort: request.listenPort,
+      discovered,
+    });
     if (!before.connected) {
       throw new Error(
         before.unavailableReason ?? "Connect this device to Tailscale before setup.",
@@ -626,7 +650,10 @@ export class FederationTailscaleService {
         command: activeCommand,
         timedOut: failure.timedOut,
       });
-      const fresh = await this.readStatus({ expectedListenPort: request.listenPort });
+      const fresh = await this.readStatusUncached({
+        expectedListenPort: request.listenPort,
+        discovered,
+      });
       const statusWithDiag: FederationTailscaleStatus = {
         ...fresh,
         ...(code === "linux-operator-required" ? { operatorRequired: true } : {}),
@@ -648,7 +675,10 @@ export class FederationTailscaleService {
       await this.clearPublicUrlIfMatching?.(before.gatewayUrl);
     }
 
-    const status = await this.readStatus({ expectedListenPort: request.listenPort });
+    const status = await this.readStatusUncached({
+      expectedListenPort: request.listenPort,
+      discovered,
+    });
 
     if (action === "remove") {
       if (status.serve.state !== "off") {
@@ -699,6 +729,11 @@ export class FederationTailscaleService {
       params.interfaceFallback.ipv4 || params.interfaceFallback.ipv6,
     );
     const deviceState = deviceStateForDiagnostic(params.code, hasInterface);
+    // Only expose OS interface fallback addresses when the CLI itself is
+    // blocked; when Tailscale's daemon is stopped/unreachable or status failed
+    // for an unknown reason, a lingering tunnel IP must not be reported as
+    // active tailnet reachability.
+    const exposeInterfaceFallback = deviceState === "cli-blocked" && hasInterface;
     return {
       installed: true,
       connected: false,
@@ -709,13 +744,13 @@ export class FederationTailscaleService {
       platform: this.platform,
       ...(params.appVariant ? { appVariant: params.appVariant } : {}),
       cliPath: params.discovered.command,
-      ...(params.interfaceFallback.ipv4
+      ...(exposeInterfaceFallback && params.interfaceFallback.ipv4
         ? { tailnetIPv4: params.interfaceFallback.ipv4 }
         : {}),
-      ...(params.interfaceFallback.ipv6
+      ...(exposeInterfaceFallback && params.interfaceFallback.ipv6
         ? { tailnetIPv6: params.interfaceFallback.ipv6 }
         : {}),
-      ...(hasInterface ? { addressSource: "interface" as const } : {}),
+      ...(exposeInterfaceFallback ? { addressSource: "interface" as const } : {}),
       serve: { state: "off", funnel: false },
       ...(params.code === "linux-operator-required"
         ? { operatorRequired: true }

@@ -948,6 +948,8 @@ export type ConfigureFederationTailscaleRequest = {
 export type ConfigureFederationTailscaleResponse = {
   status: FederationTailscaleStatus;
   gatewayUrl?: string;
+  /** Live automatic endpoints a new invite would carry right now. */
+  advertisedEndpointsPreview?: string[];
   diagnosticCode?: FederationTailscaleDiagnosticCode;
   error?: string;
 };

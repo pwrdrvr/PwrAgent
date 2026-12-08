@@ -326,10 +326,15 @@ function isHostOnlyInterface(name: string): boolean {
 
 /** Tailscale's 100.64.0.0/10 range. */
 export function isCarrierGradeNat(address: string): boolean {
-  const octets = address.split(".");
+  const octets = address.trim().split(".");
   if (octets.length !== 4 || octets[0] !== "100") return false;
+  for (const octet of octets) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(octet) || Number(octet) > 255) {
+      return false;
+    }
+  }
   const second = Number(octets[1]);
-  return Number.isInteger(second) && second >= 64 && second <= 127;
+  return second >= 64 && second <= 127;
 }
 
 function formatEndpoint(host: string, port: number): string {

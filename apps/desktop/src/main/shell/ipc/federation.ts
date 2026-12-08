@@ -302,8 +302,16 @@ export function registerFederationIpcHandlers(): void {
     async (
       _event,
       request: ConfigureFederationTailscaleRequest,
-    ): Promise<ConfigureFederationTailscaleResponse> =>
-      await getFederationTailscaleService().configure(request),
+    ): Promise<ConfigureFederationTailscaleResponse> => {
+      const result = await getFederationTailscaleService().configure(request);
+      const advertisedEndpointsPreview = await readAdvertisedEndpointsPreview(
+        result.status,
+      );
+      return {
+        ...result,
+        ...(advertisedEndpointsPreview ? { advertisedEndpointsPreview } : {}),
+      };
+    },
   );
   ipcMain.handle(
     FEDERATION_TAILSCALE_OPEN_LINK_CHANNEL,
