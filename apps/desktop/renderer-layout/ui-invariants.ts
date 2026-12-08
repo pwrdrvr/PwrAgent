@@ -272,10 +272,32 @@ export function checkInteractiveHitTests(
     const rect = control.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
 
-    const minX = Math.max(0, clipRect ? clipRect.left : 0);
-    const maxX = Math.min(window.innerWidth, clipRect ? clipRect.right : window.innerWidth);
-    const minY = Math.max(0, clipRect ? clipRect.top : 0);
-    const maxY = Math.min(window.innerHeight, clipRect ? clipRect.bottom : window.innerHeight);
+    let minX = Math.max(0, clipRect ? clipRect.left : 0);
+    let maxX = Math.min(window.innerWidth, clipRect ? clipRect.right : window.innerWidth);
+    let minY = Math.max(0, clipRect ? clipRect.top : 0);
+    let maxY = Math.min(window.innerHeight, clipRect ? clipRect.bottom : window.innerHeight);
+
+    // Intersect with any scrollable ancestor's visible scrollport so items
+    // scrolled off-screen inside a nested pane (e.g. a stacked queue rail
+    // above a detail drawer) are not mistakenly probed over the sibling pane.
+    const computedStyle = getComputedStyle(control);
+    if (computedStyle.position !== "fixed") {
+      for (let anc = control.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+        const ancStyle = getComputedStyle(anc);
+        const clipsScrollX = ancStyle.overflowX === "auto" || ancStyle.overflowX === "scroll";
+        const clipsScrollY = ancStyle.overflowY === "auto" || ancStyle.overflowY === "scroll";
+        if (!clipsScrollX && !clipsScrollY) continue;
+        const ancRect = anc.getBoundingClientRect();
+        if (clipsScrollX) {
+          minX = Math.max(minX, ancRect.left);
+          maxX = Math.min(maxX, ancRect.left + anc.clientWidth);
+        }
+        if (clipsScrollY) {
+          minY = Math.max(minY, ancRect.top);
+          maxY = Math.min(maxY, ancRect.top + anc.clientHeight);
+        }
+      }
+    }
 
     // Only hit-test controls that are scrolled into the visible clip region.
     if (rect.right <= minX + 1 || rect.left >= maxX - 1 || rect.bottom <= minY + 1 || rect.top >= maxY - 1) {
@@ -284,7 +306,6 @@ export function checkInteractiveHitTests(
 
     const cx = Math.min(Math.max(rect.left + rect.width / 2, minX + 1), maxX - 1);
     const cy = Math.min(Math.max(rect.top + rect.height / 2, minY + 1), maxY - 1);
-    const computedStyle = getComputedStyle(control);
     const parentStyle = control.parentElement ? getComputedStyle(control.parentElement) : null;
     const parentClips = parentStyle !== null
       && (parentStyle.overflowX === "hidden" || parentStyle.overflowX === "clip"
@@ -330,7 +351,7 @@ export function checkInteractiveHitTests(
 
     checked += 1;
     for (const probe of probes) {
-      if (probe.x < minX || probe.x > maxX || probe.y < minY || probe.y > maxY) continue;
+      if (probe.x < minX + 0.5 || probe.x >= maxX - 0.5 || probe.y < minY + 0.5 || probe.y >= maxY - 0.5) continue;
       const hit = document.elementFromPoint(probe.x, probe.y);
       // `control.contains(hit)` is reflexive (`hit === control` is true) and
       // accepts child icons/labels inside `control`, while rejecting ancestor

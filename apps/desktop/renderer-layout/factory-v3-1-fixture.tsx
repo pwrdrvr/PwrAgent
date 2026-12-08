@@ -12,6 +12,16 @@ import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import { NAVIGATION_QUERY_PROTOCOL_VERSION } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { FactoryWindow } from "../src/renderer/src/features/factory/FactoryWindow";
+import {
+  checkFocusRingContainment,
+  checkInteractiveHitTests,
+  checkLayoutBoxPreserved,
+  checkNoHorizontalOverflow,
+  checkPopoverViewportBounds,
+  rectSnapshot,
+  type InvariantViolation,
+  type RectSnapshot,
+} from "./ui-invariants";
 import "../src/renderer/src/styles/app.css";
 import "../src/renderer/src/features/factory/factory.css";
 
@@ -450,6 +460,12 @@ const api: Partial<DesktopApi> = {
     return makeProjection(req.projectKey);
   },
   openFactoryThread: async () => undefined,
+  mergeFactoryPullRequest: async (req) => ({
+    ok: true as const,
+    prNumber: req.prNumber,
+    headOid: req.expectedHeadOid,
+    mergeCommitSha: req.expectedHeadOid,
+  }),
   factoryAutopilot: (async (req) => {
     if (req.action === "set_project_tracking") {
       projectsList = projectsList.map((p) => (p.key === req.projectKey ? { ...p, tracked: req.tracked } : p));
@@ -575,7 +591,177 @@ const api: Partial<DesktopApi> = {
   copyText: async () => undefined,
 };
 
-const host = window as unknown as { pwragent?: Partial<DesktopApi> };
+const host = window as unknown as {
+  pwragent?: Partial<DesktopApi>;
+  factoryInvariants?: FactoryInvariantsHandle;
+};
 host.pwragent = api;
+
+export type FactoryFaultInjectionKind =
+  | "none"
+  | "viewbar-overflow"
+  | "scope-popover-clips-right"
+  | "merge-method-occluded";
+
+export interface FactoryInvariantsHandle {
+  waitSettled: () => Promise<void>;
+  setTheme: (nextTheme: "dark" | "light") => Promise<void>;
+  injectFault: (fault: FactoryFaultInjectionKind) => Promise<void>;
+  checkSurface: (options?: {
+    surface?: string;
+    allowHorizontalScrollSelector?: string;
+    ignoreControlSelector?: string;
+    ignoreHitTestSelector?: string;
+    probeCorners?: boolean;
+  }) => {
+    violations: InvariantViolation[];
+    stats: {
+      checkedLanes: number;
+      checkedControls: number;
+      hitTestedControls: number;
+    };
+  };
+  checkPopover: (selector: string, options?: {
+    surface?: string;
+    expectedBox?: RectSnapshot;
+  }) => {
+    box: RectSnapshot | null;
+    violations: InvariantViolation[];
+    hitTestedControls: number;
+  };
+  checkViewbarFocusRings: () => {
+    checked: number;
+    violations: InvariantViolation[];
+  };
+  checkBodyLayoutPreserved: () => InvariantViolation[];
+}
+
+async function waitSettled(): Promise<void> {
+  if (document.fonts) {
+    await document.fonts.ready;
+  }
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
+}
+
+const FAULT_STYLE_ID = "factory-invariants-fault-style";
+
+const FAULT_CSS: Record<Exclude<FactoryFaultInjectionKind, "none">, string> = {
+  "viewbar-overflow": ".factory-viewbar { min-width: 1800px !important; }",
+  "scope-popover-clips-right": ".factory-scope-menu { left: calc(100vw - 80px) !important; width: 320px !important; }",
+  "merge-method-occluded": ".factory-decision-v3__row::after { content: ''; position: fixed; inset: 0; z-index: 9999; pointer-events: auto; }",
+};
+
+host.factoryInvariants = {
+  waitSettled,
+  async setTheme(nextTheme) {
+    document.documentElement.setAttribute("data-theme", nextTheme);
+    await waitSettled();
+  },
+  async injectFault(fault) {
+    document.getElementById(FAULT_STYLE_ID)?.remove();
+    if (fault !== "none") {
+      const style = document.createElement("style");
+      style.id = FAULT_STYLE_ID;
+      style.textContent = FAULT_CSS[fault];
+      document.head.appendChild(style);
+    }
+    await waitSettled();
+  },
+  checkSurface(options = {}) {
+    const surface = options.surface ?? "factory-window";
+    const root = document.querySelector<HTMLElement>("[data-testid='factory-window']") ?? document.body;
+    const overflow = checkNoHorizontalOverflow(root, {
+      surface,
+      allowHorizontalScrollSelector: options.allowHorizontalScrollSelector,
+      ignoreControlSelector: options.ignoreControlSelector,
+    });
+    const hit = checkInteractiveHitTests(root, {
+      surface,
+      probeCorners: options.probeCorners ?? true,
+      ignoreSelector: options.ignoreHitTestSelector,
+    });
+    return {
+      violations: [...overflow.violations, ...hit.violations],
+      stats: {
+        checkedLanes: overflow.checkedLanes,
+        checkedControls: overflow.checkedControls,
+        hitTestedControls: hit.checked,
+      },
+    };
+  },
+  checkPopover(selector, options = {}) {
+    const surface = options.surface ?? selector;
+    const popover = document.querySelector<HTMLElement>(selector);
+    if (!popover) {
+      return {
+        box: null,
+        violations: [{
+          invariant: "popover-viewport-bounds",
+          surface,
+          target: selector,
+          detail: `Expected popover ${selector} to be mounted`,
+        }],
+        hitTestedControls: 0,
+      };
+    }
+    const boundsViolations = checkPopoverViewportBounds(popover, {
+      surface,
+      expectedBox: options.expectedBox,
+    });
+    const overflow = checkNoHorizontalOverflow(popover, { surface });
+    const hit = checkInteractiveHitTests(popover, {
+      surface,
+      clipElement: popover,
+      probeCorners: true,
+    });
+    return {
+      box: rectSnapshot(popover.getBoundingClientRect()),
+      violations: [...boundsViolations, ...overflow.violations, ...hit.violations],
+      hitTestedControls: hit.checked,
+    };
+  },
+  checkViewbarFocusRings() {
+    const viewbar = document.querySelector<HTMLElement>(".factory-viewbar");
+    if (!viewbar) {
+      return {
+        checked: 0,
+        violations: [{
+          invariant: "focus-ring-containment",
+          surface: "factory-viewbar",
+          target: ".factory-viewbar",
+          detail: "Factory viewbar is not mounted",
+        }],
+      };
+    }
+    const controls = [...viewbar.querySelectorAll<HTMLElement>("button:not(:disabled)")].filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    const violations: InvariantViolation[] = [];
+    for (const control of controls) {
+      violations.push(
+        ...checkFocusRingContainment(control, viewbar, {
+          surface: "factory-viewbar",
+          tolerancePx: 1.5,
+        }),
+      );
+    }
+    return { checked: controls.length, violations };
+  },
+  checkBodyLayoutPreserved() {
+    return checkLayoutBoxPreserved([
+      { surface: "factory-window", selector: ".factory-viewbar", minWidth: 280, minHeight: 32 },
+      { surface: "factory-window", selector: ".factory-v3-body", minWidth: 280, minHeight: 160 },
+    ]);
+  },
+};
+
+declare global {
+  interface Window {
+    factoryInvariants?: FactoryInvariantsHandle;
+  }
+}
 
 createRoot(document.getElementById("root")!).render(<FactoryWindow />);

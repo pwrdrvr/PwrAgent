@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   threadTodoBlockingItems,
   type ThreadTodo,
@@ -29,6 +29,7 @@ import {
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
@@ -73,15 +74,39 @@ function BacklogRowMenu(props: {
 }) {
   const { row, onPromote, onDismiss, onOpenThread, onOpenExternal } = props;
   const [open, setOpen] = useState(false);
+  const [openAbove, setOpenAbove] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback(() => setOpen(false), []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setOpenAbove(false);
+      return;
+    }
+    const triggerEl = triggerRef.current;
+    const menuEl = menuRef.current;
+    if (!triggerEl || !menuEl) return;
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const menuHeight = menuEl.getBoundingClientRect().height;
+    const scrollHost = triggerEl.closest<HTMLElement>(".factory-backlog__list");
+    const clipBottom = scrollHost
+      ? Math.min(window.innerHeight, scrollHost.getBoundingClientRect().bottom)
+      : window.innerHeight;
+    const spaceBelow = clipBottom - triggerRect.bottom - 4;
+    const spaceAbove = triggerRect.top - 4;
+    setOpenAbove(spaceBelow < menuHeight + 4 && spaceAbove > spaceBelow);
+  }, [open]);
 
   useMenuNavigation({
     open,
     menuRef,
     triggerRef,
-    onClose: () => setOpen(false),
+    onClose: closeMenu,
   });
+  // `useMenuNavigation` owns the keyboard only. A press on the trigger is
+  // left to its toggle; one anywhere else closes the menu.
+  useDismissOnOutsidePointer(open, menuRef, closeMenu, triggerRef);
 
   if (!onPromote && !onDismiss && !onOpenThread && !onOpenExternal) return null;
 
@@ -99,7 +124,13 @@ function BacklogRowMenu(props: {
         <MoreHorizontalIcon size={15} />
       </button>
       {open ? (
-        <div ref={menuRef} className="factory-brow-menu" role="menu" tabIndex={-1}>
+        <div
+          ref={menuRef}
+          className="factory-brow-menu"
+          data-placement={openAbove ? "above" : "below"}
+          role="menu"
+          tabIndex={-1}
+        >
           {onPromote ? (
             <button
               type="button"
@@ -765,10 +796,10 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       {deliveryLoopSnapshot ? (
         <section className="factory-loop-card" aria-label="Delivery loop" data-testid="factory-delivery-loop">
           <div className="factory-loop-card__head">
-            <h3>
+            <h2>
               Delivery loop
               {deliveryLoopProject ? <span className="factory-loop-card__proj"> · {deliveryLoopProject.label}</span> : null}
-            </h3>
+            </h2>
             <div className="factory-loop-card__enroll">
               <button
                 type="button"
@@ -981,7 +1012,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
 
       <div className="factory-backlog__intake-head">
         <div className="factory-backlog__intake-title">
-          <h3>Intake</h3>
+          <h2>Intake</h2>
           <span className="factory-num">{visibleRows.length}</span>
         </div>
         <div className="factory-segmented factory-segmented--sm" role="tablist" aria-label="Backlog source">
