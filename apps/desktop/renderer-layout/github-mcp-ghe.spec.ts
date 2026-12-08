@@ -66,6 +66,38 @@ test.describe("GitHub MCP Enterprise geometric & accessibility invariants", () =
         expect(pageErrors).toEqual([]);
         expect(modalResult.checkedControls).toBeGreaterThan(0);
         expect(modalResult.violations).toEqual([]);
+
+        // Another host (signed-out GHES) inside modal at this viewport
+        const anotherRadio = dialog
+          .getByRole("radiogroup", { name: /^Host/ })
+          .getByRole("radio", { name: /Another host/ });
+        await anotherRadio.click();
+        const anotherInput = dialog.getByRole("textbox", { name: "Another host" });
+        await anotherInput.fill("signed-out.acme.com");
+        await anotherInput.blur();
+        await expect(
+          dialog.getByRole("button", { name: "Copy sign-in command for signed-out.acme.com" }),
+        ).toBeVisible();
+
+        const anotherHostResult = await page.evaluate(() =>
+          window.githubMcpGheFixture!.checkInvariants(".plugin-store__body"),
+        );
+        expect(pageErrors).toEqual([]);
+        expect(anotherHostResult.checkedControls).toBeGreaterThan(0);
+        expect(anotherHostResult.violations).toEqual([]);
+
+        // Close add modal and check Edit dialog for GHES at this viewport
+        await dialog.getByRole("button", { name: "Close" }).click();
+        await page.locator('[data-connection-id="github-ghes-signed-out"]').getByRole("button", { name: "Edit" }).click();
+        const editDialog = page.getByRole("dialog", { name: /Edit/ });
+        await expect(editDialog.locator(".settings-github-fixedhost")).toBeVisible();
+
+        const editResult = await page.evaluate(() =>
+          window.githubMcpGheFixture!.checkInvariants(".settings-confirm-dialog"),
+        );
+        expect(pageErrors).toEqual([]);
+        expect(editResult.checkedControls).toBeGreaterThan(0);
+        expect(editResult.violations).toEqual([]);
       });
     }
   });

@@ -1453,6 +1453,7 @@ export function PluginsSettings(props: {
     host?: string;
     command?: string;
     discoverOnly?: boolean;
+    refreshDiscovery?: boolean;
   } = {}) => {
     const inspect = props.desktopApi?.inspectGithubMcpSetup;
     if (!inspect) return;
@@ -1463,6 +1464,7 @@ export function PluginsSettings(props: {
         ...(options.host ? { host: options.host } : {}),
         ...(options.command?.trim() ? { command: options.command.trim() } : {}),
         ...(options.discoverOnly ? { discoverOnly: true } : {}),
+        ...(options.refreshDiscovery ? { refreshDiscovery: true } : {}),
       };
       const result = await (Object.keys(request).length > 0 ? inspect(request) : inspect());
       if (seq !== githubInspectSeqRef.current) return;
@@ -2683,6 +2685,7 @@ export function PluginsSettings(props: {
           onRecheck={() => void inspectGithub({
             ...(activeSetupHost ? { host: activeSetupHost } : {}),
             ...(githubDraft.command.trim() ? { command: githubDraft.command } : {}),
+            refreshDiscovery: true,
           })}
         />
       )}
@@ -3834,6 +3837,7 @@ export function PluginsSettings(props: {
                       ...(connectionEdit.github?.draft.command.trim()
                         ? { command: connectionEdit.github.draft.command }
                         : {}),
+                      refreshDiscovery: true,
                     })}
                   />
                   {githubEditTest ? (

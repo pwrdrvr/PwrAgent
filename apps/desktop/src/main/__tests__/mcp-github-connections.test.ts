@@ -165,6 +165,7 @@ function createService(
     token: string | null;
     hostTokens?: Record<string, string | null>;
     enterpriseDiscovery?: GithubEnterpriseDiscovery;
+    discoverEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
     hostedError?: Error;
   },
 ) {
@@ -209,7 +210,11 @@ function createService(
     stdioTestTimeoutMs: 3_000,
     findGh: async () => cli.installed ? "/opt/homebrew/bin/gh" : undefined,
     readGhToken,
-    ...(cli.enterpriseDiscovery ? { discoverEnterpriseAccounts: async () => cli.enterpriseDiscovery! } : {}),
+    ...(cli.discoverEnterpriseAccounts
+      ? { discoverEnterpriseAccounts: cli.discoverEnterpriseAccounts }
+      : cli.enterpriseDiscovery
+        ? { discoverEnterpriseAccounts: async () => cli.enterpriseDiscovery! }
+        : {}),
   });
   services.push(service);
   return { service, registry, github, readGhToken, stored: () => stored, secretSettings };
@@ -568,6 +573,188 @@ describe("GitHub MCP connections", () => {
       problem: "unreachable",
       message: expect.stringContaining("VPN"),
     });
+  });
+
+  it("rejects gh_cli on hosts with ports and rejects reserved/alias hostnames server-side", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture, {
+      installed: true,
+      token: "gho_ghes00000",
+    });
+
+    const portResult = await service.testGithubConnection({
+      github: { host: "git.corp.internal:8443", account: "gh_cli", server: "local", ...DEFAULTS },
+    });
+    expect(portResult).toMatchObject({
+      ok: false,
+      problem: "invalid",
+      message: expect.stringContaining("port"),
+    });
+    await expect(service.createConnection({
+      displayName: "GitHub · git.corp.internal:8443",
+      github: { host: "git.corp.internal:8443", account: "gh_cli", server: "local", ...DEFAULTS },
+    })).rejects.toThrow(/port/i);
+
+    for (const reserved of [
+      "ghe.com",
+      "api.ghe.com",
+      "copilot-api.ghe.com",
+      "api.acme.ghe.com",
+      "copilot-api.acme.ghe.com",
+      "api.github.com",
+      "www.github.com",
+      "api.githubcopilot.com",
+      "gitlab.com",
+    ]) {
+      expect(await service.testGithubConnection({
+        github: { host: reserved, account: "token", token: "github_pat_narrow", server: "local", ...DEFAULTS },
+      })).toMatchObject({
+        ok: false,
+        problem: "invalid",
+      });
+    }
+
+    // Hand-edited config.toml with a reserved host is rejected on registry load.
+    const configPath = path.join(fixture.root, "config.toml");
+    fs.writeFileSync(configPath, [
+      "[[mcp_connections.connections]]",
+      'id = "bad-reserved"',
+      'display_name = "Bad"',
+      'transport = "github"',
+      'host = "api.ghe.com"',
+      'account = "token"',
+      'server = "local"',
+      `command = "${path.join(fixture.binDir, "github-mcp-server").replace(/\\/g, "\\\\")}"`,
+      'toolsets = ["context"]',
+      "skills = true",
+      "enabled = true",
+      "created_at = 1",
+      "updated_at = 1",
+    ].join("\n"), "utf8");
+    const { service: reloaded } = createService(fixture, { installed: true, token: null });
+    expect((await reloaded.listConnections()).find((item) => item.id === "bad-reserved")).toBeUndefined();
+  });
+
+  it("caches and deduplicates enterprise gh discovery across repeated host inspects unless refreshDiscovery is set", async () => {
+    const fixture = makeFixture();
+    let discoveryCalls = 0;
+    const discoveryResult: GithubEnterpriseDiscovery = {
+      state: "ready",
+      servers: [
+        { host: "acme.ghe.com", activeLogin: "slee_acme", accounts: ["slee_acme"] },
+        { host: "github.acme.com", activeLogin: "slee", accounts: ["slee"] },
+      ],
+    };
+    const { service } = createService(fixture, {
+      installed: true,
+      token: null,
+      hostTokens: {
+        "github.com": "gho_first0000",
+        "acme.ghe.com": "gho_tenant000",
+        "github.acme.com": "gho_ghes00000",
+      },
+      discoverEnterpriseAccounts: async () => {
+        discoveryCalls += 1;
+        return discoveryResult;
+      },
+    });
+
+    // N concurrent + sequential host switches within TTL must spawn discovery once (O(1), not O(N)).
+    const hosts = ["acme.ghe.com", "github.acme.com", "github.com", "acme.ghe.com", "github.acme.com"];
+    const concurrent = await Promise.all(hosts.map((host) => service.inspectGithubSetup({ host })));
+    expect(concurrent.every((r) => r.discovery === "ready" && r.enterpriseHosts?.length === 2)).toBe(true);
+    expect(discoveryCalls).toBe(1);
+
+    for (const host of hosts) {
+      const res = await service.inspectGithubSetup({ host });
+      expect(res.enterpriseHosts?.map((entry) => entry.host)).toEqual(["acme.ghe.com", "github.acme.com"]);
+    }
+    expect(discoveryCalls).toBe(1);
+
+    // Explicit refreshDiscovery ("Check again") bypasses the cache once.
+    await service.inspectGithubSetup({ host: "acme.ghe.com", refreshDiscovery: true });
+    expect(discoveryCalls).toBe(2);
+
+    // Transient unavailable discovery is never cached, so the next inspect retries.
+    let failCount = 0;
+    const { service: flaky } = createService(fixture, {
+      installed: true,
+      token: "gho_tenant000",
+      discoverEnterpriseAccounts: async () => {
+        failCount += 1;
+        if (failCount === 1) throw new Error("gh timed out");
+        return discoveryResult;
+      },
+    });
+    expect((await flaky.inspectGithubSetup({ discoverOnly: true })).discovery).toBe("unavailable");
+    expect((await flaky.inspectGithubSetup({ discoverOnly: true })).discovery).toBe("ready");
+    expect(failCount).toBe(2);
+  });
+
+  it("strips local-only GitHub Enterprise fields across federation peer sanitization while preserving shared fields", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture, {
+      installed: true,
+      token: null,
+      hostTokens: {
+        "acme.ghe.com": "gho_tenant000",
+        "github.acme.com": "gho_ghes00000",
+      },
+    });
+    const tenant = await service.createConnection({
+      displayName: "GitHub · acme.ghe.com",
+      github: { host: "acme.ghe.com", account: "gh_cli", server: "hosted", ...DEFAULTS },
+    });
+    const ghes = await service.createConnection({
+      displayName: "GitHub · github.acme.com",
+      github: { host: "github.acme.com", account: "gh_cli", server: "local", ...DEFAULTS },
+    });
+
+    const localRows = await service.listConnections();
+    const localTenant = localRows.find((item) => item.id === tenant.id)!;
+    const localGhes = localRows.find((item) => item.id === ghes.id)!;
+    expect(localTenant.githubAccount).toBeDefined();
+    expect(localGhes.github?.command).toBeTruthy();
+
+    const peerRows = mcpConnectionsForPeer([
+      localTenant,
+      {
+        ...localGhes,
+        discovery: {
+          state: "failed",
+          lastFailure: {
+            at: 100,
+            message: "connect failed",
+            output: "stderr secret line",
+          },
+        },
+      },
+    ]);
+    const peerTenant = peerRows.find((item) => item.id === tenant.id)!;
+    const peerGhes = peerRows.find((item) => item.id === ghes.id)!;
+
+    // Allowed shared metadata survives federation projection.
+    expect(peerTenant.github).toEqual({
+      host: "acme.ghe.com",
+      account: "gh_cli",
+      server: "hosted",
+      toolsets: DEFAULTS.toolsets,
+      readOnly: DEFAULTS.readOnly,
+      skills: DEFAULTS.skills,
+    });
+    expect(peerGhes.github).toEqual({
+      host: "github.acme.com",
+      account: "gh_cli",
+      server: "local",
+      toolsets: DEFAULTS.toolsets,
+      readOnly: DEFAULTS.readOnly,
+      skills: DEFAULTS.skills,
+    });
+    // Local-only host/account/process/stderr fields are stripped.
+    expect(peerTenant.githubAccount).toBeUndefined();
+    expect(peerGhes.githubAccount).toBeUndefined();
+    expect(peerGhes.github?.command).toBeUndefined();
+    expect(peerGhes.discovery?.lastFailure?.output).toBeUndefined();
   });
 });
 

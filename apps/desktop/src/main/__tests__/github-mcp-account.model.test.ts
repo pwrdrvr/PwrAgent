@@ -1,15 +1,17 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { GithubMcpAccountSource } from "@pwragent/shared/github-mcp";
+import type { GithubMcpAccountCheck, GithubMcpAccountSource } from "@pwragent/shared/github-mcp";
 import {
   GithubMcpAccountStatusCache,
   GITHUB_API_USER_URL,
   checkGithubMcpAccount,
+  describeGithubMcpToken,
   githubMcpHostedFetch,
   parseGithubScopesHeader,
   readGithubMcpToken,
   type GithubMcpTokenSources,
 } from "../mcp-connections/github-mcp-account";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 /**
  * The token-source state machine, against a model of the world it reads.
@@ -146,6 +148,57 @@ describe("GitHub MCP token sources", () => {
     expect(parseGithubScopesHeader("repo, read:org,gist , repo")).toEqual(["repo", "read:org", "gist"]);
     expect(parseGithubScopesHeader("repo, <script>")).toEqual(["repo"]);
   });
+
+  it("sanitizes hostile or malformed login values from /user responses", async () => {
+    for (const badLogin of [
+      12345,
+      null,
+      { login: "octo" },
+      "-leading-dash",
+      "bad login",
+      "../etc/passwd",
+      "<script>alert(1)</script>",
+      "a".repeat(105),
+      "",
+    ]) {
+      const fetchFn = async () => new Response(JSON.stringify({ login: badLogin }), { status: 200 });
+      const check = await describeGithubMcpToken("gh_cli", "gho_secret0000", fetchFn);
+      expect(check).toEqual({ source: "gh_cli", state: "ready" });
+      expect(check.login).toBeUndefined();
+    }
+    for (const goodLogin of ["slee_acme", "dependabot[bot]", "a"]) {
+      const fetchFn = async () => new Response(JSON.stringify({ login: goodLogin }), { status: 200 });
+      const check = await describeGithubMcpToken("gh_cli", "gho_secret0000", fetchFn);
+      expect(check.login).toBe(goodLogin);
+    }
+  });
+
+  it("classifies throwing or whitespace-only token sources without leaking errors", async () => {
+    const tokenRead = await readGithubMcpToken("token", {
+      findGh: async () => "/usr/bin/gh",
+      readGhToken: async () => "gho_ignored",
+      readStoredToken: async () => {
+        throw new Error("keychain locked gho_secret");
+      },
+    });
+    expect(tokenRead).toEqual({ ok: false, state: "token_missing" });
+
+    const ghThrows = await readGithubMcpToken("gh_cli", {
+      findGh: async () => "/usr/bin/gh",
+      readGhToken: async () => {
+        throw new Error("exit 1 gho_secret");
+      },
+      readStoredToken: async () => undefined,
+    });
+    expect(ghThrows).toEqual({ ok: false, state: "signed_out" });
+
+    const ghBlank = await readGithubMcpToken("gh_cli", {
+      findGh: async () => "/usr/bin/gh",
+      readGhToken: async () => "   \n\t ",
+      readStoredToken: async () => undefined,
+    });
+    expect(ghBlank).toEqual({ ok: false, state: "signed_out" });
+  });
 });
 
 describe("githubMcpHostedFetch", () => {
@@ -225,7 +278,7 @@ describe("githubMcpHostedFetch", () => {
 
 describe("GithubMcpAccountStatusCache", () => {
   it("serves a fresh answer for a minute, per source, and runs one check at a time", async () => {
-    let now = 0;
+    let now = 1_000_000;
     const cache = new GithubMcpAccountStatusCache(60_000, () => now);
     let checks = 0;
     const check = async () => {
@@ -235,12 +288,194 @@ describe("GithubMcpAccountStatusCache", () => {
     const [first, second] = await Promise.all([cache.read("github", "gh_cli", check), cache.read("github", "gh_cli", check)]);
     expect(first).toEqual(second);
     expect(checks).toBe(1);
-    now = 59_999;
+    now = 1_059_999;
     expect((await cache.read("github", "gh_cli", check)).login).toBe("user1");
     expect(cache.cached("github", "token")).toBeUndefined();
-    now = 60_000;
+    now = 1_060_000;
     expect((await cache.read("github", "gh_cli", check)).login).toBe("user2");
     cache.forget("github");
     expect(cache.cached("github", "gh_cli")).toBeUndefined();
+  });
+
+  it("isolates concurrent in-flight reads across distinct connections and keys", async () => {
+    const cache = new GithubMcpAccountStatusCache(60_000, () => 1_000_000);
+    let resolveA!: (value: GithubMcpAccountCheck) => void;
+    let resolveB!: (value: GithubMcpAccountCheck) => void;
+    const readA = cache.read("github", "gh_cli:github.com", () => new Promise((r) => { resolveA = r; }));
+    const readB = cache.read("ghe-acme", "gh_cli:acme.ghe.com", () => new Promise((r) => { resolveB = r; }));
+    resolveB({ source: "gh_cli", state: "ready", login: "acme_user" });
+    resolveA({ source: "gh_cli", state: "ready", login: "public_user" });
+    expect((await readA).login).toBe("public_user");
+    expect((await readB).login).toBe("acme_user");
+  });
+
+  it("fences stale in-flight reads across remember, forget, and backward clock jumps (pinned counterexamples)", async () => {
+    let now = 1_000_000;
+    const cache = new GithubMcpAccountStatusCache(60_000, () => now);
+
+    // Counterexample 1: slow read must not overwrite a fresher remember().
+    let resolveSlow!: (value: GithubMcpAccountCheck) => void;
+    const slowRead = cache.read("ghe-acme", "gh_cli:acme.ghe.com", () => new Promise((r) => { resolveSlow = r; }));
+    cache.remember("ghe-acme", "gh_cli:acme.ghe.com", { source: "gh_cli", state: "ready", login: "fresh_user" });
+    resolveSlow({ source: "gh_cli", state: "signed_out" });
+    await slowRead;
+    expect(cache.cached("ghe-acme", "gh_cli:acme.ghe.com")).toEqual({
+      source: "gh_cli",
+      state: "ready",
+      login: "fresh_user",
+    });
+
+    // Counterexample 2: read() after forget() with the same key (e.g. token rotation)
+    // must not join a pre-forget pending check or repopulate the cache with stale data.
+    cache.forget("ghe-acme");
+    let resolvePreForget!: (value: GithubMcpAccountCheck) => void;
+    const preForgetRead = cache.read("ghe-acme", "token:acme.ghe.com", () => new Promise((r) => { resolvePreForget = r; }));
+    cache.forget("ghe-acme");
+    let freshCalls = 0;
+    const postForgetRead = cache.read("ghe-acme", "token:acme.ghe.com", async () => {
+      freshCalls += 1;
+      return { source: "token", state: "ready", login: "rotated_user" };
+    });
+    expect(await postForgetRead).toEqual({ source: "token", state: "ready", login: "rotated_user" });
+    expect(freshCalls).toBe(1);
+    resolvePreForget({ source: "token", state: "rejected" });
+    await preForgetRead;
+    expect(cache.cached("ghe-acme", "token:acme.ghe.com")).toEqual({
+      source: "token",
+      state: "ready",
+      login: "rotated_user",
+    });
+
+    // Counterexample 3: backward clock jump (NTP/sleep adjustment) expires entry immediately.
+    now -= 5_000;
+    expect(cache.cached("ghe-acme", "token:acme.ghe.com")).toBeUndefined();
+  });
+
+  it("preserves cache freshness and invalidation invariants across arbitrary fc.scheduler interleavings (DST)", async () => {
+    type CacheAction =
+      | { kind: "read"; conn: "github" | "ghe"; key: "gh_cli" | "token" }
+      | { kind: "remember"; conn: "github" | "ghe"; key: "gh_cli" | "token" }
+      | { kind: "forget"; conn: "github" | "ghe" }
+      | { kind: "clock"; deltaMs: number };
+
+    const actionArb: fc.Arbitrary<CacheAction> = fc.oneof(
+      fc.record({
+        kind: fc.constant("read" as const),
+        conn: fc.constantFrom<"github" | "ghe">("github", "ghe"),
+        key: fc.constantFrom<"gh_cli" | "token">("gh_cli", "token"),
+      }),
+      fc.record({
+        kind: fc.constant("remember" as const),
+        conn: fc.constantFrom<"github" | "ghe">("github", "ghe"),
+        key: fc.constantFrom<"gh_cli" | "token">("gh_cli", "token"),
+      }),
+      fc.record({
+        kind: fc.constant("forget" as const),
+        conn: fc.constantFrom<"github" | "ghe">("github", "ghe"),
+      }),
+      fc.record({
+        kind: fc.constant("clock" as const),
+        deltaMs: fc.integer({ min: -15_000, max: 75_000 }),
+      }),
+    );
+
+    const parseVersion = (login?: string): number => Number(login?.slice(1) ?? -1);
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(actionArb, { minLength: 4, maxLength: 16 }),
+        async (scheduler, actions) => {
+          const clock = createSimulatedClock(1_000_000);
+          try {
+            const cache = new GithubMcpAccountStatusCache(60_000, clock.now);
+            const minVersion = new Map<string, number>([["github", 0], ["ghe", 0]]);
+            const writtenAtByVersion = new Map<number, number>();
+            let nextVersion = 1;
+            let inFlight = 0;
+
+            const scheduledCheck = scheduler.scheduleFunction(async (
+              source: GithubMcpAccountSource,
+              version: number,
+            ): Promise<GithubMcpAccountCheck> => ({
+              source,
+              state: "ready",
+              login: `v${version}`,
+            }));
+
+            const assertInvariants = () => {
+              for (const conn of ["github", "ghe"] as const) {
+                for (const key of ["gh_cli", "token"] as const) {
+                  const hit = cache.cached(conn, key);
+                  if (!hit) continue;
+                  const version = parseVersion(hit.login);
+                  expect(version).toBeGreaterThanOrEqual(minVersion.get(conn)!);
+                  const wroteAt = writtenAtByVersion.get(version);
+                  if (wroteAt !== undefined) {
+                    const elapsed = clock.now() - wroteAt;
+                    expect(elapsed).toBeGreaterThanOrEqual(0);
+                    expect(elapsed).toBeLessThan(60_000);
+                  }
+                }
+              }
+            };
+
+            const pendingReads: Promise<void>[] = [];
+            for (const step of actions) {
+              if (step.kind === "clock") {
+                clock.jump(step.deltaMs);
+                assertInvariants();
+              } else if (step.kind === "forget") {
+                const v = nextVersion++;
+                minVersion.set(step.conn, v);
+                cache.forget(step.conn);
+                expect(cache.cached(step.conn, "gh_cli")).toBeUndefined();
+                expect(cache.cached(step.conn, "token")).toBeUndefined();
+              } else if (step.kind === "remember") {
+                const v = nextVersion++;
+                minVersion.set(step.conn, v);
+                writtenAtByVersion.set(v, clock.now());
+                cache.remember(step.conn, step.key, { source: step.key, state: "ready", login: `v${v}` });
+                assertInvariants();
+              } else {
+                const floorAtStart = minVersion.get(step.conn)!;
+                const versionForCheck = nextVersion++;
+                inFlight += 1;
+                const task = cache.read(
+                  step.conn,
+                  step.key,
+                  async () => await scheduledCheck(step.key, versionForCheck),
+                ).then((result) => {
+                  const resolvedVersion = parseVersion(result.login);
+                  // A read started after a forget/remember must never resolve to a pre-invalidation version.
+                  expect(resolvedVersion).toBeGreaterThanOrEqual(floorAtStart);
+                  if (
+                    !writtenAtByVersion.has(resolvedVersion)
+                    && cache.cached(step.conn, step.key)?.login === result.login
+                  ) {
+                    writtenAtByVersion.set(resolvedVersion, clock.now());
+                  }
+                }).finally(() => {
+                  inFlight -= 1;
+                });
+                pendingReads.push(task);
+              }
+              if (scheduler.count() > 0) {
+                await scheduler.waitOne();
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
+              assertInvariants();
+            }
+
+            await drainSchedulerUntil(scheduler, () => inFlight === 0 && scheduler.count() === 0);
+            await Promise.all(pendingReads);
+            assertInvariants();
+          } finally {
+            clock.restore();
+          }
+        },
+      ),
+      { numRuns: dstRunCount(60) },
+    );
   });
 });

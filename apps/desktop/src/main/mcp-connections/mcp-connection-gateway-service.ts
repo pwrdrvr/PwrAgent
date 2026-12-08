@@ -154,10 +154,12 @@ import {
   githubMcpAccountUsable,
   githubMcpDeployment,
   githubMcpHost,
+  githubMcpHostHasPort,
   githubMcpHostedUrl,
   githubMcpLocalArgs,
   isGithubMcpAccountSource,
   isGithubMcpServerLocation,
+  isReservedGithubMcpHost,
   normalizeGithubMcpToolsets,
   type GithubMcpAccountCheck,
   type GithubMcpDiscoveredEnterpriseHost,
@@ -892,6 +894,10 @@ export class McpConnectionGatewayService {
   private readonly findGh: () => Promise<string | undefined>;
   private readonly readGhToken: (command: string, host: string) => Promise<string | null>;
   private readonly discoverEnterpriseAccounts: () => Promise<GithubEnterpriseDiscovery>;
+  /** Short-lived in-flight-deduped cache for `gh auth status --json hosts`. */
+  private enterpriseDiscoveryCache: { result: GithubEnterpriseDiscovery; at: number } | undefined;
+  private enterpriseDiscoveryPending: Promise<GithubEnterpriseDiscovery> | undefined;
+  private enterpriseDiscoveryGen = 0;
   /** The account line each GitHub row shows. A connect never reads it. */
   private readonly githubAccounts = new GithubMcpAccountStatusCache();
   /** Live local command processes, per connection, on this machine. */
@@ -1388,10 +1394,7 @@ export class McpConnectionGatewayService {
         : checkGithubMcpAccount("gh_cli", this.githubTokenSources(), this.fetchFn, { host }),
       this.resolveGithubLocalCommand(typeof request.command === "string" ? request.command : undefined)
         .catch(() => undefined),
-      this.discoverEnterpriseAccounts().catch((): GithubEnterpriseDiscovery => ({
-        state: "unavailable",
-        servers: [],
-      })),
+      this.readEnterpriseDiscovery(request.refreshDiscovery === true),
     ]);
     const enterpriseHosts: GithubMcpDiscoveredEnterpriseHost[] = enterpriseDiscovery.servers
       .filter((server) => server.host !== GITHUB_MCP_PUBLIC_HOST && (server.activeLogin || server.accounts.length > 0))
@@ -1572,6 +1575,48 @@ export class McpConnectionGatewayService {
   }
 
   /**
+   * Read `gh auth status --json hosts` with a short TTL and in-flight
+   * deduplication so switching between host cards in Settings does not spawn
+   * a subprocess per selection. Transient failures are never cached.
+   */
+  private async readEnterpriseDiscovery(refresh = false): Promise<GithubEnterpriseDiscovery> {
+    const ttlMs = 30_000;
+    const now = Date.now();
+    if (!refresh && this.enterpriseDiscoveryCache) {
+      const elapsed = now - this.enterpriseDiscoveryCache.at;
+      if (elapsed >= 0 && elapsed < ttlMs) {
+        return this.enterpriseDiscoveryCache.result;
+      }
+    }
+    if (refresh) {
+      this.enterpriseDiscoveryGen += 1;
+      this.enterpriseDiscoveryCache = undefined;
+      this.enterpriseDiscoveryPending = undefined;
+    } else if (this.enterpriseDiscoveryPending) {
+      return await this.enterpriseDiscoveryPending;
+    }
+    const gen = this.enterpriseDiscoveryGen;
+    const pending = this.discoverEnterpriseAccounts()
+      .catch((): GithubEnterpriseDiscovery => ({
+        state: "unavailable",
+        servers: [],
+      }))
+      .then((result) => {
+        if (this.enterpriseDiscoveryGen === gen && result.state !== "unavailable") {
+          this.enterpriseDiscoveryCache = { result, at: Date.now() };
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.enterpriseDiscoveryPending === pending) {
+          this.enterpriseDiscoveryPending = undefined;
+        }
+      });
+    this.enterpriseDiscoveryPending = pending;
+    return await pending;
+  }
+
+  /**
    * Validate a submitted GitHub connection. The local server's program is
    * resolved now and stored as an absolute path, as a local command's is.
    */
@@ -1589,13 +1634,19 @@ export class McpConnectionGatewayService {
       const trimmed = typeof input.host === "string" ? input.host.trim() : "";
       if (trimmed) {
         const canonical = canonicalGithubMcpHost(trimmed);
-        if (!canonical) {
+        if (!canonical || isReservedGithubMcpHost(canonical)) {
           throw new McpStdioLaunchError("invalid", "Enter a valid GitHub hostname such as github.acme.com or acme.ghe.com.");
         }
         if (canonical !== GITHUB_MCP_PUBLIC_HOST) host = canonical;
       }
     }
     const effectiveHost = host ?? GITHUB_MCP_PUBLIC_HOST;
+    if (input.account === "gh_cli" && githubMcpHostHasPort(effectiveHost)) {
+      throw new McpStdioLaunchError(
+        "invalid",
+        `GitHub CLI sign-in does not support hosts with a port (${effectiveHost}). Use a personal access token instead.`,
+      );
+    }
     if (input.server === "hosted" && !githubMcpHostedUrl(effectiveHost)) {
       throw new McpStdioLaunchError(
         "invalid",
@@ -5648,6 +5699,7 @@ export class McpConnectionGatewayService {
         ...(typeof values.host === "string" ? { host: values.host } : {}),
         ...(typeof values.command === "string" ? { command: values.command } : {}),
         ...(values.discoverOnly === true ? { discoverOnly: true } : {}),
+        ...(values.refreshDiscovery === true ? { refreshDiscovery: true } : {}),
       });
     }
     if (operation === "broker/github-test") {

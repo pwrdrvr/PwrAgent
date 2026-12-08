@@ -192,11 +192,11 @@ export function canonicalGithubMcpHost(value: unknown): string | undefined {
   return canonical;
 }
 
-/** Whether `host` is a `<tenant>.ghe.com` isolated cloud tenancy (not `api.ghe.com` or `copilot-api.ghe.com`). */
+/** Whether `host` is a `<tenant>.ghe.com` isolated cloud tenancy (not `api.ghe.com`, `copilot-api.ghe.com`, or nested subdomains). */
 function isTenantGheHost(canonical: string): boolean {
   if (!isGithubCloudTenancyHost(canonical)) return false;
   const prefix = canonical.slice(0, -".ghe.com".length);
-  return prefix !== "api" && prefix !== "copilot-api";
+  return !prefix.includes(".") && prefix !== "api" && prefix !== "copilot-api";
 }
 
 /** Deployment classification for a canonical GitHub host. */
@@ -258,9 +258,8 @@ export function githubMcpServerUrlHost(value: string): string | undefined {
   const match = /^(?:https?:\/\/)?([^/?#\s]+)(?:[/?#]|$)/i.exec(trimmed);
   if (!match) return undefined;
   const authority = match[1]!.slice(match[1]!.lastIndexOf("@") + 1);
-  if (authority.includes(":")) {
-    const portPart = authority.slice(authority.lastIndexOf(":") + 1);
-    if (portPart && !/^\d{1,5}$/.test(portPart)) return undefined;
+  if (authority.includes(":") && !hasValidPort(authority)) {
+    return undefined;
   }
   const host = authority.replace(/:\d*$/, "").toLowerCase().replace(/\.$/, "");
   if (host === GITHUB_MCP_HOSTED_HOST) return GITHUB_MCP_PUBLIC_HOST;
@@ -283,6 +282,31 @@ const PUBLIC_GITHUB_ALIASES = new Set([
   "api.github.com",
   "api.githubcopilot.com",
 ]);
+
+const RESERVED_GITHUB_MCP_HOSTS = new Set([
+  "ghe.com",
+  "api.ghe.com",
+  "copilot-api.ghe.com",
+  "gitlab.com",
+  "www.github.com",
+  "api.github.com",
+  "api.githubcopilot.com",
+]);
+
+/**
+ * Whether `host` is a reserved alias or non-GitHub root that cannot be saved
+ * directly as a GitHub MCP host (e.g. `ghe.com`, `api.ghe.com`, `api.github.com`,
+ * or a `copilot-api.<tenant>.ghe.com` endpoint instead of `<tenant>.ghe.com`).
+ */
+export function isReservedGithubMcpHost(host: string): boolean {
+  const canonical = canonicalGithubMcpHost(host);
+  if (!canonical) return false;
+  const bare = canonical.includes(":") ? canonical.slice(0, canonical.lastIndexOf(":")) : canonical;
+  if (RESERVED_GITHUB_MCP_HOSTS.has(bare)) return true;
+  if (bare.startsWith("api.") && isTenantGheHost(bare.slice("api.".length))) return true;
+  if (bare.startsWith("copilot-api.") && isTenantGheHost(bare.slice("copilot-api.".length))) return true;
+  return false;
+}
 
 export type GithubHostInput =
   | {
@@ -312,6 +336,7 @@ export function parseGithubHostInput(text: string): GithubHostInput {
   let hadScheme = false;
   let insecure = false;
   let isSsh = false;
+  let hadScp = false;
   const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(rest);
   if (schemeMatch) {
     const scheme = schemeMatch[1]!.toLowerCase();
@@ -324,15 +349,10 @@ export function parseGithubHostInput(text: string): GithubHostInput {
     // Accept SCP-style git remote addresses such as `git@github.acme.com:acme/repo.git`.
     const scpMatch = /^([^/@:\s]+)@([^/:@\s]+):(.+)$/.exec(rest);
     if (scpMatch) {
-      const scpHost = canonicalGithubMcpHost(scpMatch[2]!.replace(/\.$/, ""));
-      if (!scpHost || scpHost.includes(":")) return { error: "invalid" };
-      if (PUBLIC_GITHUB_ALIASES.has(scpHost)) return { error: "public" };
-      if (scpHost === "ghe.com" || scpHost === "gitlab.com") return { error: "invalid" };
-      const deployment = githubMcpDeployment(scpHost);
-      if (deployment === "github") return { error: "public" };
-      return { host: scpHost, deployment, from: "url" };
-    }
-    if (/^[a-z][a-z0-9+.-]*:/i.test(rest) && !/^[^/:]+:\d+(?:[/?#]|$)/.test(rest)) {
+      hadScp = true;
+      isSsh = true;
+      rest = scpMatch[2]!;
+    } else if (/^[a-z][a-z0-9+.-]*:/i.test(rest) && !/^[^/:]+:\d+(?:[/?#]|$)/.test(rest)) {
       return { error: "invalid" };
     }
   }
@@ -389,7 +409,7 @@ export function parseGithubHostInput(text: string): GithubHostInput {
 
   const deployment = githubMcpDeployment(canonical);
   if (deployment === "github") return { error: "public" };
-  const from = hadScheme || hadExtra || hadUserInfo ? "url" : "host";
+  const from = hadScheme || hadExtra || hadUserInfo || hadScp ? "url" : "host";
   return {
     host: canonical,
     deployment,
@@ -675,6 +695,11 @@ export type InspectGithubMcpSetupRequest = {
    * `github-mcp-server`; skip checking `gh` sign-in against any host.
    */
   discoverOnly?: boolean;
+  /**
+   * When true, bypass the short in-memory enterprise host discovery cache
+   * and run `gh auth status --json hosts` again (e.g. "Check again").
+   */
+  refreshDiscovery?: boolean;
 };
 
 export type InspectGithubMcpSetupResponse = {

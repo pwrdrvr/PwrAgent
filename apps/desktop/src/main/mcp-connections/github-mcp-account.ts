@@ -224,15 +224,32 @@ type CachedCheck = { check: GithubMcpAccountCheck; at: number; key: string };
 export class GithubMcpAccountStatusCache {
   private readonly entries = new Map<string, CachedCheck>();
   private readonly pending = new Map<string, Promise<GithubMcpAccountCheck>>();
+  private readonly generations = new Map<string, number>();
 
   constructor(
     private readonly ttlMs = 60_000,
     private readonly now: () => number = Date.now,
   ) {}
 
+  private generation(connectionId: string): number {
+    return this.generations.get(connectionId) ?? 0;
+  }
+
+  private bumpGeneration(connectionId: string): number {
+    const next = this.generation(connectionId) + 1;
+    this.generations.set(connectionId, next);
+    const prefix = `${connectionId}\u0000`;
+    for (const key of this.pending.keys()) {
+      if (key.startsWith(prefix)) this.pending.delete(key);
+    }
+    return next;
+  }
+
   cached(connectionId: string, key: string): GithubMcpAccountCheck | undefined {
     const entry = this.entries.get(connectionId);
-    return entry && entry.key === key && this.now() - entry.at < this.ttlMs ? entry.check : undefined;
+    if (!entry || entry.key !== key) return undefined;
+    const elapsed = this.now() - entry.at;
+    return elapsed >= 0 && elapsed < this.ttlMs ? entry.check : undefined;
   }
 
   async read(
@@ -245,20 +262,29 @@ export class GithubMcpAccountStatusCache {
     const pendingKey = `${connectionId}\u0000${key}`;
     const inFlight = this.pending.get(pendingKey);
     if (inFlight) return await inFlight;
+    const gen = this.generation(connectionId);
     const read = check().then((result) => {
-      this.entries.set(connectionId, { check: result, at: this.now(), key });
+      if (this.generation(connectionId) === gen) {
+        this.entries.set(connectionId, { check: result, at: this.now(), key });
+      }
       return result;
-    }).finally(() => this.pending.delete(pendingKey));
+    }).finally(() => {
+      if (this.pending.get(pendingKey) === read) {
+        this.pending.delete(pendingKey);
+      }
+    });
     this.pending.set(pendingKey, read);
     return await read;
   }
 
   /** Record a fresh answer, such as a Settings test's. */
   remember(connectionId: string, key: string, check: GithubMcpAccountCheck): void {
+    this.bumpGeneration(connectionId);
     this.entries.set(connectionId, { check, at: this.now(), key });
   }
 
   forget(connectionId: string): void {
+    this.bumpGeneration(connectionId);
     this.entries.delete(connectionId);
   }
 }

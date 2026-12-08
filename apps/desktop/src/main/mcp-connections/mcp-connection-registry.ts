@@ -32,6 +32,7 @@ import {
   canonicalGithubMcpHost,
   isGithubMcpAccountSource,
   isGithubMcpServerLocation,
+  isReservedGithubMcpHost,
   normalizeGithubMcpToolsets,
   type GithubMcpSettings,
 } from "@pwragent/shared/github-mcp";
@@ -1226,7 +1227,7 @@ function githubSettingsFromRow(row: StoredConnectionRow): GithubMcpSettings | un
     const trimmed = row.host.trim();
     if (trimmed) {
       host = canonicalGithubMcpHost(trimmed);
-      if (!host) return undefined;
+      if (!host || isReservedGithubMcpHost(host)) return undefined;
     }
   }
   const toolsets = normalizeGithubMcpToolsets(row.toolsets);

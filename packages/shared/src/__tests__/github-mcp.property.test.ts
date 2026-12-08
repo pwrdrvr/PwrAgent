@@ -15,6 +15,7 @@ import {
   githubMcpLocalArgs,
   githubMcpServerUrlHost,
   isGithubMcpServerUrl,
+  isReservedGithubMcpHost,
   missingGithubMcpScopes,
   normalizeGithubMcpToolsets,
   parseGithubHostInput,
@@ -179,7 +180,7 @@ describe("isGithubMcpServerUrl and githubMcpServerUrlHost", () => {
         } else if (hostname.startsWith("copilot-api.") && hostname.endsWith(".ghe.com")) {
           const tenant = hostname.slice("copilot-api.".length);
           const prefix = tenant.slice(0, -".ghe.com".length);
-          if (tenant.length > ".ghe.com".length && prefix !== "api" && prefix !== "copilot-api") {
+          if (tenant.length > ".ghe.com".length && !prefix.includes(".") && prefix !== "api" && prefix !== "copilot-api") {
             oracleHost = tenant;
           }
         }
@@ -189,11 +190,18 @@ describe("isGithubMcpServerUrl and githubMcpServerUrlHost", () => {
     ));
   });
 
-  it("is not fooled by a lookalike path or query", () => {
+  it("is not fooled by a lookalike path, query, scheme, nested ghe.com subdomain, or invalid port", () => {
     expect(isGithubMcpServerUrl("https://evil.example/api.githubcopilot.com/mcp/")).toBe(false);
     expect(isGithubMcpServerUrl("https://evil.example/?u=https://api.githubcopilot.com/mcp/")).toBe(false);
     expect(isGithubMcpServerUrl("https://api.githubcopilot.com@evil.example/mcp/")).toBe(false);
     expect(isGithubMcpServerUrl("https://evil.example/copilot-api.acme.ghe.com/mcp")).toBe(false);
+    expect(isGithubMcpServerUrl("evil.example/https://copilot-api.acme.ghe.com/mcp")).toBe(false);
+    expect(isGithubMcpServerUrl("ftp://copilot-api.acme.ghe.com/mcp")).toBe(false);
+    expect(isGithubMcpServerUrl("https://copilot-api.acme.ghe.com:99999/mcp")).toBe(false);
+    expect(isGithubMcpServerUrl("https://copilot-api.acme.ghe.com:0/mcp")).toBe(false);
+    expect(isGithubMcpServerUrl("https://copilot-api.acme.ghe.com:abc/mcp")).toBe(false);
+    expect(isGithubMcpServerUrl("https://copilot-api.api.ghe.com/mcp")).toBe(false);
+    expect(isGithubMcpServerUrl("https://copilot-api.foo.acme.ghe.com/mcp")).toBe(false);
     expect(isGithubMcpServerUrl("  api.githubcopilot.com/mcp/  ")).toBe(true);
     expect(githubMcpServerUrlHost("https://copilot-api.acme.ghe.com/mcp")).toBe("acme.ghe.com");
   });
@@ -305,8 +313,45 @@ describe("GitHub Enterprise host parsing and deployment classification", () => {
     ]) {
       expect(parseGithubHostInput(pub)).toEqual({ error: "public" });
     }
-    for (const bad of ["acme", "*.acme.com", "ghe.com", "api.ghe.com", "copilot-api.ghe.com", "ftp://github.acme.com", "github.acme.com:99999"]) {
+    for (const bad of [
+      "acme",
+      "*.acme.com",
+      "ghe.com",
+      "api.ghe.com",
+      "copilot-api.ghe.com",
+      "git@api.ghe.com:org/repo.git",
+      "git@copilot-api.ghe.com:org/repo.git",
+      "git@ghe.com:org/repo.git",
+      "git@gitlab.com:org/repo.git",
+      "ftp://github.acme.com",
+      "github.acme.com:99999",
+    ]) {
       expect(parseGithubHostInput(bad)).toEqual({ error: "invalid" });
+    }
+    expect(parseGithubHostInput("git@api.acme.ghe.com:acme/repo.git")).toEqual({
+      host: "acme.ghe.com",
+      deployment: "tenant",
+      from: "api",
+    });
+    expect(githubMcpDeployment("api.ghe.com")).toBe("server");
+    expect(githubMcpDeployment("copilot-api.ghe.com")).toBe("server");
+    expect(githubMcpDeployment("foo.acme.ghe.com")).toBe("server");
+    expect(githubMcpHostedUrl("foo.acme.ghe.com")).toBeUndefined();
+    for (const reserved of [
+      "ghe.com",
+      "api.ghe.com",
+      "copilot-api.ghe.com",
+      "api.acme.ghe.com",
+      "copilot-api.acme.ghe.com",
+      "gitlab.com",
+      "www.github.com",
+      "api.github.com",
+      "api.githubcopilot.com",
+    ]) {
+      expect(isReservedGithubMcpHost(reserved)).toBe(true);
+    }
+    for (const allowed of ["github.com", "acme.ghe.com", "github.acme.com", "git.corp.internal:8443"]) {
+      expect(isReservedGithubMcpHost(allowed)).toBe(false);
     }
     expect(parseGithubHostInput("   ")).toEqual({ error: "empty" });
   });
