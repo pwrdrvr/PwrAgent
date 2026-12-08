@@ -14,6 +14,43 @@ import {
   type ParsedTranscriptImageUrl,
 } from "../transcript-image-sources";
 
+it.each([
+  ["C:\\shots\\chart #%25.png", "file:///C:/shots/chart%20%23%2525.png"],
+  ["d:/shots/chart.png", "file:///d:/shots/chart.png"],
+])("normalizes the drive-qualified tool image path %s only for materialization", (input, expected) => {
+  expect(normalizeRenderableDynamicToolImageUrl(input, true)).toBe(expected);
+  expect(normalizeLiveFallbackDynamicToolImageUrl(input)).toBeUndefined();
+});
+
+it("does not reinterpret a Windows drive path as a POSIX owner file", () => {
+  expect(normalizeRenderableDynamicToolImageUrl("D:\\screenshots\\chart.png")).toBeUndefined();
+});
+
+it("deduplicates equivalent drive paths and file URLs in a tool result", () => {
+  const images = codexToolResultImageParts({
+    type: "dynamicToolCall",
+    tool: "capture",
+    contentItems: [
+      { type: "inputImage", imageUrl: "C:\\shots\\.\\chart #%25.png" },
+      { type: "inputImage", imageUrl: "file:///C:/shots/chart%20%23%2525.png" },
+    ],
+  }, { normalizeDynamicImageUrl: (value) => normalizeRenderableDynamicToolImageUrl(value, true) });
+  expect(images).toEqual([
+    { type: "image", url: "file:///C:/shots/chart%20%23%2525.png", alt: "capture result" },
+  ]);
+});
+
+it.each([
+  "C:chart.png",
+  "\\shots\\chart.png",
+  "\\\\server\\share\\chart.png",
+  "\\\\?\\C:\\shots\\chart.png",
+  "\tC:\\shots\\chart.png",
+  "C:\\shots\\bad\nchart.png",
+])("rejects the ambiguous or unsafe drive-path input %j", (input) => {
+  expect(normalizeRenderableDynamicToolImageUrl(input, true)).toBeUndefined();
+});
+
 // Shared has no DOM or Node types. Use the runtime's WHATWG parser as the oracle.
 declare const URL: new (value: string) => {
   origin: string;

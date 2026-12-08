@@ -1293,12 +1293,14 @@ export async function materializeTranscriptImageEventForRenderer(
         toFileUrl: (filePath) => pathToFileURL(filePath).toString(),
       }).images ?? []
     : [];
+  const normalizeOwnerImageUrl = (value: string) =>
+    normalizeRenderableDynamicToolImageUrl(value, process.platform === "win32");
   const toolImages = [
     ...codexToolResultImageParts(record, {
-      normalizeDynamicImageUrl: normalizeRenderableDynamicToolImageUrl,
+      normalizeDynamicImageUrl: normalizeOwnerImageUrl,
     }),
     ...imageGenerationImages,
-    ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeRenderableDynamicToolImageUrl)),
+    ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeOwnerImageUrl)),
   ];
   const dedupedToolImages = dedupeImagePartsByUrl(toolImages);
   if (!isMessage && !isImageView && !isImageGeneration && dedupedToolImages.length === 0) return event;

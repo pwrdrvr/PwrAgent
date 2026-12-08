@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -89,7 +90,11 @@ describe("Wave 5 Claude and ACP tool image parity and sanitization", () => {
 
   it("canonicalizes uppercase file:// URLs, rejects non-authority file: URLs, and rejects control-obfuscated dynamicToolCall URLs", async () => {
     const cacheDir = await makeCacheDir("pwragent-file-canon-");
-    expect(normalizeRenderableDynamicToolImageUrl("FILE:///tmp/shot.png")).toBe("file:///tmp/shot.png");
+    const fileUrl = pathToFileURL(path.join(cacheDir, "shot.png")).href;
+    const controlObfuscatedFileUrl = `\r\n${pathToFileURL(path.join(cacheDir, "other.png")).href}`;
+    const uppercaseFileUrl = fileUrl.replace(/^file:/, "FILE:");
+    const nonAuthorityFileUrl = fileUrl.replace(/^file:\/\//, "file:");
+    expect(normalizeRenderableDynamicToolImageUrl(uppercaseFileUrl)).toBe(fileUrl);
     expect(normalizeRenderableDynamicToolImageUrl("file:/etc/passwd")).toBeUndefined();
     expect(normalizeRenderableDynamicToolImageUrl("FILE:/etc/passwd")).toBeUndefined();
 
@@ -113,15 +118,15 @@ describe("Wave 5 Claude and ACP tool image parity and sanitization", () => {
         tool: "capture",
         contentItems: [
           { type: "inputImage", imageUrl: "\thttps://example.test/tab.png" },
-          { type: "inputImage", imageUrl: "\r\nfile:///tmp/x.png" },
-          { type: "inputImage", imageUrl: "file:/etc/passwd" },
-          { type: "inputImage", imageUrl: "FILE:///tmp/shot.png", alt: "upper-file" },
+          { type: "inputImage", imageUrl: controlObfuscatedFileUrl },
+          { type: "inputImage", imageUrl: nonAuthorityFileUrl },
+          { type: "inputImage", imageUrl: uppercaseFileUrl, alt: "upper-file" },
         ],
       },
       "capture",
       { normalizeImageUrl: normalizeRenderableDynamicToolImageUrl },
     )).toEqual([
-      { type: "image", url: "file:///tmp/shot.png", alt: "upper-file" },
+      { type: "image", url: fileUrl, alt: "upper-file" },
     ]);
 
     // End-to-end live materialization must rewrite FILE:///... to pwragent-image://file/... and drop file:/...
@@ -137,8 +142,8 @@ describe("Wave 5 Claude and ACP tool image parity and sanitization", () => {
             type: "dynamicToolCall",
             tool: "capture",
             contentItems: [
-              { type: "inputImage", imageUrl: "FILE:///tmp/shot.png", alt: "upper-file" },
-              { type: "inputImage", imageUrl: "file:/etc/passwd", alt: "no-authority" },
+              { type: "inputImage", imageUrl: uppercaseFileUrl, alt: "upper-file" },
+              { type: "inputImage", imageUrl: nonAuthorityFileUrl, alt: "no-authority" },
             ],
           },
         },
@@ -150,7 +155,7 @@ describe("Wave 5 Claude and ACP tool image parity and sanitization", () => {
     });
     expect(materialized.rendererImageParts).toHaveLength(1);
     expect(materialized.rendererImageParts![0]!.url).toBe(
-      toTranscriptImageProtocolUrl("file:///tmp/shot.png"),
+      toTranscriptImageProtocolUrl(fileUrl),
     );
   });
 

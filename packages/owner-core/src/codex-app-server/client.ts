@@ -3152,7 +3152,7 @@ function shouldSuppressConversationMessage(
 }
 
 function normalizeRenderableImageUrl(value: string | undefined): string | undefined {
-  return normalizeRenderableDynamicToolImageUrl(value);
+  return normalizeRenderableDynamicToolImageUrl(value, process.platform === "win32");
 }
 
 function buildImagePartFromUrl(value: string | undefined): AppServerThreadImagePart | undefined {
