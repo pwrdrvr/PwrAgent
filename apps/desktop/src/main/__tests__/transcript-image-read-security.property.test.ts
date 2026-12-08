@@ -293,4 +293,95 @@ describe("transcript image read security & federation parity properties", () => 
     );
     expect(svgResult).toEqual({ dataBase64: VALID_SVG.toString("base64"), mimeType: "image/svg+xml" });
   });
+
+  it("coalesces concurrent federated image reads and caches bytes across protocol load, alpha probe, and copy", async () => {
+    const {
+      createCachedFederatedImageResolver,
+      installTranscriptImageProtocol,
+    } = await import("../shell/transcript-image-protocol");
+    const ownerUrl = toTranscriptImageProtocolUrl("file:///tmp/cached-shot.png");
+    const federatedUrl = toFederatedTranscriptImageProtocolUrl("owner_one", ownerUrl);
+
+    let resolveRpc!: (value: FederatedTranscriptImageResponse) => void;
+    const rawResolve = vi.fn(
+      () => new Promise<FederatedTranscriptImageResponse>((resolve) => {
+        resolveRpc = resolve;
+      }),
+    );
+    const cachedResolve = createCachedFederatedImageResolver(rawResolve, {
+      maxEntries: 2,
+      maxBytes: VALID_PNG.byteLength * 2,
+    });
+
+    installTranscriptImageProtocol({ resolveFederatedImage: cachedResolve });
+    const protocolHandler = protocolHandleMock.mock.calls[0]?.[1] as (
+      request: { url: string },
+    ) => Promise<Response>;
+
+    // Concurrent protocol + IPC read coalesce onto a single RPC.
+    const protocolPromise = protocolHandler({ url: federatedUrl });
+    const ipcConcurrentPromise = readTranscriptImageForRenderer(federatedUrl, {
+      resolveFederatedImage: cachedResolve,
+    });
+    expect(rawResolve).toHaveBeenCalledTimes(1);
+
+    resolveRpc({ dataBase64: VALID_PNG.toString("base64"), mimeType: "image/png" });
+    const [protocolResponse, concurrentResult] = await Promise.all([
+      protocolPromise,
+      ipcConcurrentPromise,
+    ]);
+    expect(protocolResponse.status).toBe(200);
+    expect(Buffer.from(await protocolResponse.arrayBuffer())).toEqual(VALID_PNG);
+    expect(concurrentResult).toEqual({ dataBase64: VALID_PNG.toString("base64"), mimeType: "image/png" });
+
+    // Immediate post-load alpha probe + Copy Image hit the LRU without another RPC.
+    const alphaProbeResult = await readTranscriptImageForRenderer(federatedUrl, {
+      resolveFederatedImage: cachedResolve,
+    });
+    const copyImageResult = await readTranscriptImageForRenderer(federatedUrl, {
+      resolveFederatedImage: cachedResolve,
+    });
+    expect(alphaProbeResult).toEqual(concurrentResult);
+    expect(copyImageResult).toEqual(concurrentResult);
+    expect(rawResolve).toHaveBeenCalledTimes(1);
+
+    // LRU eviction respects maxEntries and retries on failed/invalid responses (never caches errors).
+    const otherUrlA = toTranscriptImageProtocolUrl("file:///tmp/other-a.png");
+    const otherUrlB = toTranscriptImageProtocolUrl("file:///tmp/other-b.png");
+    const flakyResolve = vi.fn()
+      .mockRejectedValueOnce(new Error("transient peer timeout"))
+      .mockResolvedValueOnce({ dataBase64: VALID_PNG.toString("base64"), mimeType: "image/svg+xml; charset=utf-8" })
+      .mockResolvedValue({ dataBase64: VALID_PNG.toString("base64"), mimeType: "image/png" });
+    const cachedFlaky = createCachedFederatedImageResolver(flakyResolve, { maxEntries: 2 });
+
+    await expect(
+      readTranscriptImageForRenderer(toFederatedTranscriptImageProtocolUrl("owner_one", otherUrlA), {
+        resolveFederatedImage: cachedFlaky,
+      }),
+    ).rejects.toThrow("transient peer timeout");
+    await expect(
+      readTranscriptImageForRenderer(toFederatedTranscriptImageProtocolUrl("owner_one", otherUrlA), {
+        resolveFederatedImage: cachedFlaky,
+      }),
+    ).rejects.toThrow("Invalid federated transcript image response");
+    await expect(
+      readTranscriptImageForRenderer(toFederatedTranscriptImageProtocolUrl("owner_one", otherUrlA), {
+        resolveFederatedImage: cachedFlaky,
+      }),
+    ).resolves.toEqual({ dataBase64: VALID_PNG.toString("base64"), mimeType: "image/png" });
+    expect(flakyResolve).toHaveBeenCalledTimes(3);
+
+    // Filling past maxEntries evicts the oldest entry.
+    await readTranscriptImageForRenderer(toFederatedTranscriptImageProtocolUrl("owner_one", otherUrlB), {
+      resolveFederatedImage: cachedFlaky,
+    });
+    await readTranscriptImageForRenderer(toFederatedTranscriptImageProtocolUrl("owner_one", ownerUrl), {
+      resolveFederatedImage: cachedFlaky,
+    });
+    // otherUrlA was evicted, so reading it issues a fresh RPC.
+    await readTranscriptImageForRenderer(toFederatedTranscriptImageProtocolUrl("owner_one", otherUrlA), {
+      resolveFederatedImage: cachedFlaky,
+    });
+    expect(flakyResolve).toHaveBeenCalledTimes(6);
+  });
 });

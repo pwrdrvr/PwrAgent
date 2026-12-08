@@ -16,6 +16,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   AGENT_EVENT_FEDERATION_POLICY,
+  FederationAccountingStream,
   pickFederatedAgentEventFields,
 } from "../federation/federation-event-stream";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
@@ -25,6 +26,7 @@ import {
   decodeFederatedTranscriptImageProtocolRequest,
   materializeTranscriptImageEventForRenderer,
   shouldMaterializeLiveTranscriptImageEvent,
+  toFederatedTranscriptImageProtocolUrl,
   toTranscriptImageProtocolUrl,
   type TranscriptImageMaterializerDependencies,
 } from "../transcript-images";
@@ -584,8 +586,7 @@ async function runLiveFederationSequence(params: {
       });
     }
 
-    // For token-usage steps, emit a prior baseline on the same thread so the
-    // second event exercises FederationAccountingStream's accountingPatch path.
+    // Emit an earlier baseline on the same thread before the step's update.
     if (step.kind === "token-usage-pricing" && !step.federationLocalOnly) {
       harness.owner.forwardLocalBackendEvent({
         backend: effectiveBackend,
@@ -778,7 +779,7 @@ describe("federation live event and image delivery properties", () => {
   );
 
   it.each([false, true])(
-    "pinned: preserves usagePricingAt across full and accountingPatch Federation frames (sequenced=%s)",
+    "pinned: preserves usagePricingAt across sequenced and unsequenced Federation transports (sequenced=%s)",
     async (sequenced) => {
       await runLiveFederationSequence({
         viaGateway: true,
@@ -795,6 +796,119 @@ describe("federation live event and image delivery properties", () => {
       });
     },
   );
+
+  it("preserves federable AgentEvent metadata across FederationAccountingStream accountingPatch frames", () => {
+    const encoder = new FederationAccountingStream();
+    const decoder = new FederationAccountingStream();
+    const baselineLines = Array.from({ length: 12 }, (_, index) => ({
+      id: `line-${index}`,
+      label: `Turn ${index} pricing summary with enough text to make delta patches smaller than full snapshots`,
+      costUsd: index * 0.01,
+    }));
+    const first: AgentEvent = {
+      backend: "codex",
+      usagePricingAt: 1_750_000_000_000,
+      navigationDirectoryScope: { version: 1, directoryKeys: ["directory:/tmp/proj"] },
+      relatedReviewTurnId: "review-1",
+      errorNoticeContext: { backend: "codex", threadId: "t-pricing", title: "Pricing thread" },
+      notification: {
+        method: "thread/pricing/updated",
+        params: {
+          threadId: "t-pricing",
+          pricingHistoryRevision: "rev-1",
+          triggeredSpendAlerts: [],
+          pricing: { lines: baselineLines, summaries: [] },
+        },
+      } as unknown as AgentEvent["notification"],
+    };
+    const second: AgentEvent = {
+      ...first,
+      usagePricingAt: 1_750_000_060_000,
+      notification: {
+        method: "thread/pricing/updated",
+        params: {
+          threadId: "t-pricing",
+          pricingHistoryRevision: "rev-2",
+          triggeredSpendAlerts: [],
+          pricing: { lines: baselineLines, summaries: [] },
+        },
+      } as unknown as AgentEvent["notification"],
+    };
+
+    const frame1 = encoder.encode(first, { epoch: "ep-1", sequence: 1 });
+    expect(frame1.accountingPatch).toBeUndefined();
+    const decoded1 = decoder.decode(JSON.parse(JSON.stringify(frame1)));
+    expect(decoded1?.usagePricingAt).toBe(1_750_000_000_000);
+
+    const frame2 = encoder.encode(second, { epoch: "ep-1", sequence: 2 });
+    expect(frame2.accountingPatch).toBeDefined();
+    const decoded2 = decoder.decode(JSON.parse(JSON.stringify(frame2)));
+    expect(decoded2?.usagePricingAt).toBe(1_750_000_060_000);
+    expect(decoded2?.navigationDirectoryScope).toEqual(second.navigationDirectoryScope);
+    expect(decoded2?.relatedReviewTurnId).toBe("review-1");
+    expect(decoded2?.errorNoticeContext).toEqual(second.errorNoticeContext);
+    expect(decoded2?.notification).toEqual(second.notification);
+  });
+
+  it("validates and scopes peer-supplied rendererImageParts to sourceInstanceId in publishRemoteBackendEvent", () => {
+    const harness = createFederationHarness({ viaGateway: false, sequenced: false });
+    const ownerLocalUrl = toTranscriptImageProtocolUrl("file:///tmp/owner-shot.png");
+    const samePeerUrl = toFederatedTranscriptImageProtocolUrl(OWNER_ID, ownerLocalUrl);
+    const otherPeerUrl = toFederatedTranscriptImageProtocolUrl("other_peer", ownerLocalUrl);
+
+    const deliverRaw = (rendererImageParts: unknown) => {
+      const before = harness.published.length;
+      harness.viewer.publishRemoteBackendEvent(
+        {
+          id: `raw-${before}`,
+          kind: "notification",
+          method: "backend.event",
+          protocolVersion: 1,
+          sourceInstanceId: OWNER_ID,
+          targetInstanceId: VIEWER_ID,
+          createdAt: Date.now(),
+          params: {
+            backend: "claude",
+            rendererImageParts,
+            notification: {
+              method: "item/completed",
+              params: {
+                threadId: "thread-scope",
+                turnId: "turn-1",
+                item: { id: `msg-${before}`, type: "agentMessage", text: "Hi" },
+              },
+            },
+          },
+        } as unknown as FederationProtocolEnvelope,
+        OWNER_ID,
+      );
+      return harness.published[before];
+    };
+
+    // Mixed peer-supplied parts: local URL is scoped to sourceInstanceId,
+    // cross-peer/raw file/malformed entries are dropped, valid same-peer survives.
+    const mixed = deliverRaw([
+      { type: "image", url: ownerLocalUrl, alt: "Unrewritten owner" },
+      { type: "image", url: samePeerUrl, alt: "Same peer", width: 100, height: 50 },
+      { type: "image", url: otherPeerUrl, alt: "Spoofed peer" },
+      { type: "image", url: "file:///etc/passwd", alt: "Raw file" },
+      { type: "image", url: "pwragent-image://other/secret", alt: "Unknown host" },
+      null,
+      { type: "text", text: "not an image" },
+      { type: "image", url: "" },
+    ]);
+    expect(mixed?.rendererImageParts).toEqual([
+      { type: "image", url: samePeerUrl, alt: "Unrewritten owner" },
+      { type: "image", url: samePeerUrl, alt: "Same peer", width: 100, height: 50 },
+    ]);
+
+    // Non-array wire payloads must never crash renderer spreads.
+    expect(deliverRaw("not-an-array")?.rendererImageParts).toBeUndefined();
+    expect(deliverRaw({ url: samePeerUrl })?.rendererImageParts).toBeUndefined();
+
+    // Explicit empty array survives so blocked imageView/imageGeneration items still suppress fallback file:// URLs.
+    expect(deliverRaw([])?.rendererImageParts).toEqual([]);
+  });
 
   it("pinned: materializes live Codex imageGeneration savedPath and blocks unsafe savedPath over Federation", async () => {
     await runLiveFederationSequence({

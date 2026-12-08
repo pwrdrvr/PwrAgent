@@ -473,6 +473,7 @@ import {
   readTranscriptImageProtocolRequest,
   rewriteFederatedTranscriptImageUrlForRenderer,
   rewriteFederatedTranscriptImageUrlsForRenderer,
+  sanitizeFederatedRendererImageParts,
   toFederatedTranscriptImageProtocolUrl,
 } from "../transcript-images";
 import {
@@ -8238,6 +8239,14 @@ export class DesktopFederationRuntime {
     } else if (notification.params.planSplice !== undefined || notification.params.planRevision !== undefined) {
       return true;
     }
+    const {
+      rendererImageParts: rawRendererImageParts,
+      ...federatedFields
+    } = pickFederatedAgentEventFields(decoded);
+    const rendererImageParts = sanitizeFederatedRendererImageParts(
+      rawRendererImageParts,
+      sourceInstanceId,
+    );
     const event: AgentEvent = {
       backend: decoded.backend,
       federationTarget: {
@@ -8245,7 +8254,8 @@ export class DesktopFederationRuntime {
         instanceId: sourceInstanceId,
       },
       notification: decoded.notification,
-      ...pickFederatedAgentEventFields(decoded),
+      ...federatedFields,
+      ...(rendererImageParts !== undefined ? { rendererImageParts } : {}),
     };
     // Match retained demand directly; do not rebuild/sort the entire fleet's
     // aggregate selectors for every streamed item.

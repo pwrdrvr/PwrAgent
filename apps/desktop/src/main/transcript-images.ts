@@ -479,6 +479,129 @@ export function rewriteFederatedTranscriptImageUrlForRenderer(
     : url;
 }
 
+/**
+ * Validates peer-supplied `rendererImageParts` and scopes every protocol image
+ * URL to `sourceInstanceId`. Unrewritten owner-local URLs are scoped to the
+ * sending peer; cross-peer, raw `file://`, unknown protocol hosts, and
+ * malformed entries are dropped. Preserves an explicit `[]` so blocked local
+ * image items keep suppressing raw fallback URLs.
+ */
+export function sanitizeFederatedRendererImageParts(
+  value: unknown,
+  sourceInstanceId: FederationInstanceId,
+): AppServerThreadImagePart[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const sanitized: AppServerThreadImagePart[] = [];
+  for (const candidate of value) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+      continue;
+    }
+    const part = candidate as Record<string, unknown>;
+    if (part.type !== "image" || typeof part.url !== "string" || !part.url.trim()) {
+      continue;
+    }
+    let url = part.url;
+    if (isLocalTranscriptImageUrl(url)) {
+      url = toFederatedTranscriptImageProtocolUrl(sourceInstanceId, url);
+    } else if (url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://federation/`)) {
+      const decoded = decodeFederatedTranscriptImageProtocolRequest(url);
+      if (!decoded || decoded.instanceId !== sourceInstanceId) {
+        continue;
+      }
+    } else if (
+      url.startsWith(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://`)
+      || isFileImageUrl(url)
+    ) {
+      continue;
+    }
+    sanitized.push({
+      type: "image",
+      url,
+      ...(typeof part.alt === "string" && part.alt ? { alt: part.alt } : {}),
+      ...(typeof part.sourceUrl === "string" && part.sourceUrl ? { sourceUrl: part.sourceUrl } : {}),
+      ...(typeof part.unavailableReason === "string" && part.unavailableReason
+        ? { unavailableReason: part.unavailableReason }
+        : {}),
+      ...(typeof part.width === "number" && Number.isFinite(part.width) && part.width > 0
+        ? { width: part.width }
+        : {}),
+      ...(typeof part.height === "number" && Number.isFinite(part.height) && part.height > 0
+        ? { height: part.height }
+        : {}),
+    });
+  }
+  return sanitized;
+}
+
+const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES = 64;
+const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Coalesces concurrent Federation image RPCs and retains a bounded byte/entry
+ * LRU of validated immutable image payloads so protocol `<img>` loads,
+ * immediate alpha probes, and Copy Image share a single transfer.
+ */
+export function createCachedFederatedImageResolver(
+  resolveFederatedImage: NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]>,
+  options: { maxEntries?: number; maxBytes?: number } = {},
+): NonNullable<TranscriptImageProtocolInstallOptions["resolveFederatedImage"]> {
+  const maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES);
+  const maxBytes = Math.max(1, options.maxBytes ?? DEFAULT_FEDERATED_IMAGE_CACHE_MAX_BYTES);
+  const cache = new Map<string, { response: FederatedTranscriptImageResponse; bytes: number }>();
+  const inFlight = new Map<string, Promise<FederatedTranscriptImageResponse>>();
+  let totalBytes = 0;
+
+  return async (request) => {
+    const key = `${request.instanceId}\u0000${request.url}`;
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit.response;
+    }
+    const existing = inFlight.get(key);
+    if (existing) {
+      return await existing;
+    }
+    const pending = (async () => {
+      const response = await resolveFederatedImage(request);
+      const decoded = decodeFederatedTranscriptImageResponse(response);
+      if (decoded && decoded.bytes.byteLength <= maxBytes) {
+        const canonical: FederatedTranscriptImageResponse = {
+          dataBase64: decoded.bytes.toString("base64"),
+          mimeType: decoded.mimeType,
+        };
+        const previous = cache.get(key);
+        if (previous) {
+          totalBytes -= previous.bytes;
+          cache.delete(key);
+        }
+        while (cache.size >= maxEntries || totalBytes + decoded.bytes.byteLength > maxBytes) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey === undefined) break;
+          const oldest = cache.get(oldestKey);
+          cache.delete(oldestKey);
+          if (oldest) totalBytes -= oldest.bytes;
+        }
+        cache.set(key, { response: canonical, bytes: decoded.bytes.byteLength });
+        totalBytes += decoded.bytes.byteLength;
+        return canonical;
+      }
+      return response;
+    })();
+    inFlight.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (inFlight.get(key) === pending) {
+        inFlight.delete(key);
+      }
+    }
+  };
+}
+
 export function rewriteFederatedTranscriptImageUrlsForRenderer(
   response: AppServerReadThreadResponse,
   instanceId: FederationInstanceId,
