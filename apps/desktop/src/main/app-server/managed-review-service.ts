@@ -67,6 +67,7 @@ import type {
 import {
   CLAUDE_CODE_REVIEW_LEVELS,
   claudeCodeReviewCommand,
+  claudeCodeReviewTakesTarget,
   defaultClaudeCodeReviewLevel,
   prefersClaudeCodeReview,
   type NamedReviewPullRequest,
@@ -976,7 +977,11 @@ export class ManagedReviewService {
       // A review on another provider cannot inherit the parent thread's model
       // settings — that model belongs to a different catalog. Fall back to the
       // review backend's own defaults instead of carrying gpt-5.6-sol onto a
-      // Grok review.
+      // Grok review. On the same backend, inherit overlay defaults whenever
+      // running managed or overriding a subset of settings (e.g. reasoningEffort
+      // without model) so Codex does not silently switch to its default model.
+      const hasExplicitTierOverride = params.serviceTier !== undefined;
+      const hasExplicitFastOverride = params.fastMode !== undefined;
       const requestedModelSettings: ModelSettings = reviewBackendDiffers
         ? {
             model: params.model,
@@ -984,14 +989,22 @@ export class ManagedReviewService {
             serviceTier: params.serviceTier,
             fastMode: params.fastMode,
           }
-        : managedMode
+        : managedMode || hasExplicitModelSettings(params)
           ? {
               model: params.model ?? overlay?.model,
               reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
-              serviceTier: params.serviceTier ?? overlay?.serviceTier ?? undefined,
-              fastMode: params.fastMode ?? overlay?.fastMode,
+              serviceTier: hasExplicitTierOverride
+                ? params.serviceTier
+                : hasExplicitFastOverride
+                  ? undefined
+                  : (overlay?.serviceTier ?? undefined),
+              fastMode: hasExplicitFastOverride
+                ? params.fastMode
+                : hasExplicitTierOverride
+                  ? undefined
+                  : overlay?.fastMode,
             }
-          : params;
+          : {};
       modelSettings = hasExplicitModelSettings(requestedModelSettings)
         ? await this.resolveReviewModelSettings(
             reviewBackend,
@@ -2910,6 +2923,14 @@ export class ManagedReviewService {
       fastMode,
     } = params;
     if (runMode === "claude-code-review") {
+      if (!claudeCodeReviewTakesTarget(target)) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message:
+            `Claude Code's /code-review has no form for target.type "${target.type}". Supported targets: uncommittedChanges, pullRequest, pullRequests, branch, path.`,
+        };
+      }
       if (model !== undefined || serviceTier !== undefined || fastMode !== undefined) {
         return {
           ok: false,
@@ -3066,17 +3087,40 @@ export class ManagedReviewService {
         message: `${describeModel(selectedOption)} does not support fastMode.`,
       };
     }
-    if (
-      reviewBackend === "codex"
-      && serviceTier === "ultrafast"
-      && selectedOption
-      && !selectedOption.serviceTiers?.includes("ultrafast")
-    ) {
-      return {
-        ok: false,
-        code: "invalid_arguments",
-        message: `${describeModel(selectedOption)} does not support serviceTier "ultrafast".`,
-      };
+    let resolvedServiceTier = serviceTier;
+    if (reviewBackend === "codex" && serviceTier !== undefined) {
+      const normalizedTier = serviceTier.trim().toLowerCase();
+      const supportedCodexServiceTiers = ["fast", "priority", "flex", "ultrafast"] as const;
+      if (!(supportedCodexServiceTiers as readonly string[]).includes(normalizedTier)) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `Unknown Codex serviceTier "${serviceTier}". Supported values: ${supportedCodexServiceTiers.join(", ")}.`,
+        };
+      }
+      if (
+        (normalizedTier === "fast" || normalizedTier === "priority")
+        && selectedOption
+        && !selectedOption.supportsFast
+      ) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `${describeModel(selectedOption)} does not support serviceTier "${normalizedTier}".`,
+        };
+      }
+      if (
+        normalizedTier === "ultrafast"
+        && selectedOption
+        && !selectedOption.serviceTiers?.includes("ultrafast")
+      ) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `${describeModel(selectedOption)} does not support serviceTier "ultrafast".`,
+        };
+      }
+      resolvedServiceTier = normalizedTier;
     }
 
     return {
@@ -3084,7 +3128,7 @@ export class ManagedReviewService {
       value: {
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
-        ...(serviceTier ? { serviceTier } : {}),
+        ...(resolvedServiceTier ? { serviceTier: resolvedServiceTier } : {}),
         ...(fastMode !== undefined ? { fastMode } : {}),
       },
     };
@@ -3195,12 +3239,16 @@ export class ManagedReviewService {
           "Claude Code's /code-review runs only in a Claude thread, as its own reviewer.",
         );
       }
+      const explicitClaudeReviewer = backend === "claude" && requestedReviewBackend === "claude";
       const claudeCodeReview =
-        (combined || claudeOnlyTarget || requestedRunMode === "claude-code-review")
+        (combined || claudeOnlyTarget || explicitClaudeReviewer || requestedRunMode === "claude-code-review")
         && (!requestedReviewBackend || requestedReviewBackend === "claude")
         && prefersClaudeCodeReview({
           ownerSummary: backend === "claude" ? this.context.providers.claude.summary() : undefined,
-          requestedRunMode: claudeOnlyTarget && !requestedRunMode ? "claude-code-review" : requestedRunMode,
+          requestedRunMode:
+            (claudeOnlyTarget || explicitClaudeReviewer) && !requestedRunMode
+              ? "claude-code-review"
+              : requestedRunMode,
           thread: { source: backend },
         });
       if (requestedRunMode === "claude-code-review" && !claudeCodeReview) {
@@ -3212,6 +3260,11 @@ export class ManagedReviewService {
           "A branch or path review runs only as Claude Code's /code-review in a compatible Claude thread.",
         );
       }
+      const hasExplicitModelArgs =
+        requestedModel !== undefined
+        || requestedReasoningEffort !== undefined
+        || requestedServiceTier !== undefined
+        || requestedFastMode !== undefined;
       let runMode = requestedRunMode;
       if (claudeOnlyTarget && runMode === undefined) {
         runMode = "claude-code-review";
@@ -3223,10 +3276,20 @@ export class ManagedReviewService {
           : undefined;
         const anotherWorkspace = primaryCwd && cwd
           && normalizeWorkspacePath(primaryCwd) !== normalizeWorkspacePath(cwd);
-        runMode = claudeCodeReview && !anotherWorkspace && !requestedReviewBackend
-          ? "claude-code-review"
-          : "pwragent-sub-agent";
-      } else if (requestedReviewBackend && requestedReviewBackend !== backend && runMode === undefined) {
+        const allowClaudeForCombined =
+          claudeCodeReview
+          && (!requestedReviewBackend || requestedReviewBackend === "claude")
+          && (!anotherWorkspace || requestedReviewBackend === "claude");
+        runMode = allowClaudeForCombined ? "claude-code-review" : "pwragent-sub-agent";
+      } else if (explicitClaudeReviewer && claudeCodeReview && runMode === undefined) {
+        runMode = "claude-code-review";
+      } else if (
+        runMode === undefined
+        && ((requestedReviewBackend && requestedReviewBackend !== backend) || hasExplicitModelArgs)
+      ) {
+        // One-off model/effort overrides with omitted runMode run in an isolated
+        // PwrAgent Sub Agent child so native Codex review/start does not mutate
+        // the live parent Codex thread's session settings.
         runMode = "pwragent-sub-agent";
       }
 
@@ -3257,11 +3320,26 @@ export class ManagedReviewService {
         );
       }
       const reviewBackendDiffers = reviewBackend !== backend;
-      if (reviewBackendDiffers && runMode === "codex-sub-agent") {
+      if ((reviewBackendDiffers || reviewBackend !== "codex") && runMode === "codex-sub-agent") {
         return threadOrchestrationFailure(
           "invalid_arguments",
           `This thread's reviews run on ${reviewBackend}, which requires runMode pwragent-sub-agent.`,
         );
+      }
+      const validatedModel = await this.validateAgentToolReviewModelSettings({
+        reviewBackend,
+        parentBackend: backend,
+        parentThreadId: threadId,
+        runMode,
+        target,
+        afterReview,
+        model: requestedModel,
+        reasoningEffort: requestedReasoningEffort,
+        serviceTier: requestedServiceTier,
+        fastMode: requestedFastMode,
+      });
+      if (!validatedModel.ok) {
+        return threadOrchestrationFailure(validatedModel.code, validatedModel.message);
       }
       const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
         provider: reviewBackend,
@@ -3288,8 +3366,10 @@ export class ManagedReviewService {
                 reason,
                 ...(runMode ? { runMode } : {}),
                 ...(afterReview ? { afterReview } : {}),
-                ...(requestedModel ? { model: requestedModel } : {}),
-                ...(requestedReasoningEffort ? { reasoningEffort: requestedReasoningEffort } : {}),
+                ...(validatedModel.value.model ? { model: validatedModel.value.model } : {}),
+                ...(validatedModel.value.reasoningEffort
+                  ? { reasoningEffort: validatedModel.value.reasoningEffort }
+                  : {}),
               }),
             );
             const providerLabel = providerAutomationDisplayName(reviewBackend);
@@ -3325,21 +3405,6 @@ export class ManagedReviewService {
           { backend, reviewBackend, threadId },
         );
       }
-      const validatedModel = await this.validateAgentToolReviewModelSettings({
-        reviewBackend,
-        parentBackend: backend,
-        parentThreadId: threadId,
-        runMode,
-        target,
-        afterReview,
-        model: requestedModel,
-        reasoningEffort: requestedReasoningEffort,
-        serviceTier: requestedServiceTier,
-        fastMode: requestedFastMode,
-      });
-      if (!validatedModel.ok) {
-        return threadOrchestrationFailure(validatedModel.code, validatedModel.message);
-      }
       const agentAntigravityAccess = reviewBackend === "acp:antigravity" ? {
         fullAccess: caller?.executionMode === "full-access" && caller.antigravityFullAccessConfirmed === true,
       } : undefined;
@@ -3348,8 +3413,8 @@ export class ManagedReviewService {
         return threadOrchestrationFailure("forbidden", "Claude Code review could not preserve the requesting contact's permissions.");
       }
       // Stamp reviewBackend whenever the agent explicitly picked a reviewer or
-      // model settings so one-off review choices do not mutate the parent
-      // thread's overlay settings.
+      // model settings so startReviewWithTerminalEvidence does not persist
+      // one-off review overrides onto the parent thread's overlay store.
       const hasExplicitReviewerSettings = Boolean(
         requestedReviewBackend
         || validatedModel.value.model

@@ -4,6 +4,7 @@ import {
   gradeStartReviewObservation,
   type StartReviewEvalObservation,
 } from "../grader";
+import { parseStartReviewRunArgs } from "../run.mjs";
 
 describe("start-review-tool eval grader", () => {
   const astraCase = START_REVIEW_EVAL_CASES.find((c) => c.id === "codex-astra-autofix")!;
@@ -106,5 +107,25 @@ describe("start-review-tool eval grader", () => {
     expect(grade.reasons.join("\n")).toContain("expected 1 start_review call");
     expect(grade.reasons.join("\n")).toContain("afterReview=undefined, expected auto-fix");
     expect(grade.reasons.join("\n")).toContain("model=undefined, expected gpt-6.2-astra");
+  });
+
+  it("parses and strips both --cases <value> and --cases=<value> in run.mjs", () => {
+    expect(parseStartReviewRunArgs(["--", "--cases=codex-astra-autofix"])).toEqual({
+      caseIds: ["codex-astra-autofix"],
+      forwardedArgs: [],
+      keepTemp: false,
+    });
+    expect(
+      parseStartReviewRunArgs(["--", "--cases", "codex-astra-autofix,claude-code-review-autofix", "--keep-temp"]),
+    ).toEqual({
+      caseIds: ["codex-astra-autofix", "claude-code-review-autofix"],
+      forwardedArgs: ["--keep-temp"],
+      keepTemp: true,
+    });
+    expect(parseStartReviewRunArgs(["--cases=codex-base-branch-wait", "--timeout-ms=60000"])).toEqual({
+      caseIds: ["codex-base-branch-wait"],
+      forwardedArgs: ["--timeout-ms=60000"],
+      keepTemp: false,
+    });
   });
 });

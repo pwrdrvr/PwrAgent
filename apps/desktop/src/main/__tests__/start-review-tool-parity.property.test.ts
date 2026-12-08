@@ -22,6 +22,7 @@ import {
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { getReviewAutoFixArming } from "../thread-reviews/review-auto-fix";
 import {
   MockBackendClient,
@@ -688,6 +689,29 @@ describe("start_review tool boundary parity and option forwarding", () => {
       });
       expect(rejectedBranch).toMatchObject({ isError: true });
 
+      // Unsupported targets for claude-code-review fail synchronously with invalid_arguments (not internal_error).
+      for (const unsupportedTarget of [
+        { type: "baseBranch", branch: "main" },
+        { type: "commit", sha: "abc1234" },
+        { type: "custom", instructions: "check types" },
+      ] as const) {
+        const rejectedTarget = await callRegistryMcpTool({
+          registry,
+          backend: "claude",
+          threadId: claudeId,
+          turnId: "turn-1",
+          tool: "start_review",
+          args: {
+            runMode: "claude-code-review",
+            target: unsupportedTarget,
+          },
+        });
+        expect(rejectedTarget).toMatchObject({
+          isError: true,
+          structuredContent: { code: "invalid_arguments" },
+        });
+      }
+
       // Valid branch review auto-selects claude-code-review and sends `/code-review high --fix feat/demo`.
       const scheduled = await callRegistryMcpTool({
         registry,
@@ -731,9 +755,420 @@ describe("start_review tool boundary parity and option forwarding", () => {
           );
         expect(reviewMessages).toContain("/code-review high --fix feat/demo");
       });
+
+      // Passing reviewBackend="claude" with omitted runMode on a compatible Claude thread
+      // resolves to claude-code-review instead of failing with unsupported_backend.
+      await registry.publishLocalEvent({
+        backend: "claude",
+        notification: {
+          method: "turn/started",
+          params: { threadId: claudeId, turnId: "turn-2", turn: { id: "turn-2" } },
+        },
+      });
+      const explicitClaudeBackend = await callRegistryMcpTool({
+        registry,
+        backend: "claude",
+        threadId: claudeId,
+        turnId: "turn-2",
+        tool: "start_review",
+        args: {
+          reviewBackend: "claude",
+          reasoningEffort: "medium",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(explicitClaudeBackend.isError).not.toBe(true);
+      expect(explicitClaudeBackend).toMatchObject({
+        structuredContent: {
+          status: "scheduled",
+          runMode: "claude-code-review",
+          reasoningEffort: "medium",
+          target: { type: "uncommittedChanges" },
+        },
+      });
     } finally {
       await registry.close();
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves parent overlay model for explicit codex-sub-agent partial overrides and isolates omitted-runMode overrides via pwragent-sub-agent", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start", "turn/interrupt", "review/start"] },
+      models: [
+        {
+          id: "gpt-6.2-astra",
+          label: "GPT-6.2-Astra",
+          current: true,
+          supportsReasoning: true,
+          supportsFast: true,
+          reasoningEfforts: ["low", "medium", "high"],
+        },
+        {
+          id: "gpt-6.1-terra",
+          label: "GPT-6.1-Terra",
+          supportsReasoning: true,
+          supportsFast: false,
+          reasoningEfforts: ["low", "medium", "high"],
+        },
+      ],
+      startThreadResult: { threadId: "codex-isolated-child" },
+    });
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        "codex:thread-native": {
+          backend: "codex",
+          threadId: "thread-native",
+          model: "gpt-6.1-terra",
+          reasoningEffort: "low",
+          extraLinkedDirectories: [],
+        },
+        "codex:thread-omitted": {
+          backend: "codex",
+          threadId: "thread-omitted",
+          model: "gpt-6.1-terra",
+          reasoningEffort: "low",
+          extraLinkedDirectories: [],
+        },
+      },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore,
+      pdfToolMcpServer: null,
+      threadTitleGenerationService: null,
+    });
+    const startReviewSpy = vi.spyOn(codexClient, "startReview");
+    try {
+      // Case A: explicit codex-sub-agent with reasoningEffort only must inherit overlay.model (gpt-6.1-terra),
+      // not substitute Codex's default model (gpt-6.2-astra).
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thread-native", turnId: "turn-1", turn: { id: "turn-1" } },
+        },
+      });
+      const nativeRes = await callRegistryMcpTool({
+        registry,
+        backend: "codex",
+        threadId: "thread-native",
+        turnId: "turn-1",
+        tool: "start_review",
+        args: {
+          runMode: "codex-sub-agent",
+          reasoningEffort: "high",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(nativeRes.isError).not.toBe(true);
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/completed",
+          params: { threadId: "thread-native", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+        },
+      });
+      await vi.waitFor(() => {
+        expect(startReviewSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(codexClient.lastStartReviewParams).toMatchObject({
+        threadId: "thread-native",
+        model: "gpt-6.1-terra",
+        reasoningEffort: "high",
+      });
+
+      // Case B: omitted runMode with explicit model/effort override routes to pwragent-sub-agent
+      // so the live parent Codex thread is never touched by client.startReview.
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thread-omitted", turnId: "turn-2", turn: { id: "turn-2" } },
+        },
+      });
+      const isolatedRes = await callRegistryMcpTool({
+        registry,
+        backend: "codex",
+        threadId: "thread-omitted",
+        turnId: "turn-2",
+        tool: "start_review",
+        args: {
+          reasoningEffort: "high",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(isolatedRes.isError).not.toBe(true);
+      expect(isolatedRes).toMatchObject({
+        structuredContent: {
+          status: "scheduled",
+          runMode: "pwragent-sub-agent",
+          reasoningEffort: "high",
+        },
+      });
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/completed",
+          params: { threadId: "thread-omitted", turnId: "turn-2", turn: { id: "turn-2", status: "completed", output: [] } },
+        },
+      });
+      await vi.waitFor(() => {
+        expect(codexClient.lastStartThreadParams).toBeDefined();
+      });
+      expect(startReviewSpy).toHaveBeenCalledTimes(1);
+      expect(codexClient.lastStartThreadParams).toMatchObject({
+        model: "gpt-6.1-terra",
+        reasoningEffort: "high",
+      });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("rejects codex-sub-agent synchronously on ACP threads without consuming the review budget", async () => {
+    const { registry } = createKimiAcpRegistry({
+      sessionId: "kimi-acp-1",
+      startPrompt: vi.fn((params: { sessionId: string }) => ({
+        sessionId: params.sessionId,
+        turnId: "kimi-turn-1",
+      })),
+    });
+    try {
+      await registry.publishLocalEvent({
+        backend: "acp:kimi",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "kimi-acp-1", turnId: "turn-acp-1", turn: { id: "turn-acp-1" } },
+        },
+      });
+
+      const rejectedDefaultBackend = await callRegistryMcpTool({
+        registry,
+        backend: "acp:kimi",
+        threadId: "kimi-acp-1",
+        turnId: "turn-acp-1",
+        tool: "start_review",
+        args: {
+          runMode: "codex-sub-agent",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(rejectedDefaultBackend).toMatchObject({
+        isError: true,
+        structuredContent: { code: "invalid_arguments" },
+      });
+
+      const rejectedSameBackend = await callRegistryMcpTool({
+        registry,
+        backend: "acp:kimi",
+        threadId: "kimi-acp-1",
+        turnId: "turn-acp-1",
+        tool: "start_review",
+        args: {
+          runMode: "codex-sub-agent",
+          reviewBackend: "acp:kimi",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(rejectedSameBackend).toMatchObject({
+        isError: true,
+        structuredContent: { code: "invalid_arguments" },
+      });
+
+      // Budget was not burned: a valid pwragent-sub-agent call succeeds in the same turn.
+      const accepted = await callRegistryMcpTool({
+        registry,
+        backend: "acp:kimi",
+        threadId: "kimi-acp-1",
+        turnId: "turn-acp-1",
+        tool: "start_review",
+        args: {
+          runMode: "pwragent-sub-agent",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(accepted.isError).not.toBe(true);
+      expect(accepted).toMatchObject({
+        structuredContent: {
+          backend: "acp:kimi",
+          status: "scheduled",
+          runMode: "pwragent-sub-agent",
+        },
+      });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("validates Codex serviceTier case-insensitively and rejects fast/priority on non-fast models or unknown tiers", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start", "turn/interrupt", "review/start"] },
+      models: [
+        {
+          id: "gpt-6.1-slow",
+          label: "GPT-6.1-Slow",
+          current: true,
+          supportsReasoning: true,
+          supportsFast: false,
+          reasoningEfforts: ["medium", "high"],
+        },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      pdfToolMcpServer: null,
+      threadTitleGenerationService: null,
+    });
+    try {
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thread-tier", turnId: "turn-1", turn: { id: "turn-1" } },
+        },
+      });
+
+      for (const badTier of ["fast", "FAST", "priority", "PRIORITY", "ULTRAFAST", "turbo"]) {
+        const res = await callRegistryMcpTool({
+          registry,
+          backend: "codex",
+          threadId: "thread-tier",
+          turnId: "turn-1",
+          tool: "start_review",
+          args: {
+            runMode: "pwragent-sub-agent",
+            model: "gpt-6.1-slow",
+            serviceTier: badTier,
+            target: { type: "uncommittedChanges" },
+          },
+        });
+        expect(res, `serviceTier=${badTier}`).toMatchObject({
+          isError: true,
+          structuredContent: { code: "invalid_arguments" },
+        });
+      }
+
+      const validFlex = await callRegistryMcpTool({
+        registry,
+        backend: "codex",
+        threadId: "thread-tier",
+        turnId: "turn-1",
+        tool: "start_review",
+        args: {
+          runMode: "pwragent-sub-agent",
+          model: "gpt-6.1-slow",
+          serviceTier: "FLEX",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(validFlex.isError).not.toBe(true);
+      expect(validFlex).toMatchObject({
+        structuredContent: {
+          status: "scheduled",
+          serviceTier: "flex",
+        },
+      });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("validates model arguments before provider automation policy redirects to a To-Do card and canonicalizes valid display names", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start", "turn/interrupt", "review/start"] },
+      models: [
+        {
+          id: "gpt-6.2-astra",
+          label: "GPT-6.2-Astra",
+          current: true,
+          supportsReasoning: true,
+          supportsFast: true,
+          reasoningEfforts: ["medium", "high"],
+        },
+      ],
+    });
+    const addedTodos: Array<{ detail?: string; title?: string }> = [];
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      pdfToolMcpServer: null,
+      threadTitleGenerationService: null,
+    });
+    registry.setPwrAgentThreadTodoHandler({
+      add: vi.fn(async (_target, input) => {
+        addedTodos.push(input as { detail?: string; title?: string });
+        return {
+          todo: {
+            id: `todo-${addedTodos.length}`,
+            title: (input as { title?: string }).title ?? "Run review",
+          },
+        };
+      }) as never,
+      list: vi.fn(async () => ({ todos: [] })) as never,
+      update: vi.fn() as never,
+      resolve: vi.fn() as never,
+    });
+    setProviderAutomationPoliciesResolver(() => ({
+      codex: { provider: "codex", mode: "require_human_dispatch" },
+    }));
+    try {
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thread-policy", turnId: "turn-1", turn: { id: "turn-1" } },
+        },
+      });
+
+      // Invalid model must fail with invalid_arguments and NOT create a To-Do card.
+      const invalidRes = await callRegistryMcpTool({
+        registry,
+        backend: "codex",
+        threadId: "thread-policy",
+        turnId: "turn-1",
+        tool: "start_review",
+        args: {
+          runMode: "pwragent-sub-agent",
+          model: "nonexistent-model-999",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(invalidRes).toMatchObject({
+        isError: true,
+        structuredContent: { code: "invalid_arguments" },
+      });
+      expect(addedTodos).toHaveLength(0);
+
+      // Valid display-name model redirects to a To-Do card containing the canonical model id and effort.
+      const redirectedRes = await callRegistryMcpTool({
+        registry,
+        backend: "codex",
+        threadId: "thread-policy",
+        turnId: "turn-1",
+        tool: "start_review",
+        args: {
+          runMode: "pwragent-sub-agent",
+          model: "Astra 6.2",
+          reasoningEffort: "HIGH",
+          afterReview: "auto-fix",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(redirectedRes.isError).not.toBe(true);
+      expect(redirectedRes).toMatchObject({
+        structuredContent: {
+          redirectedToTodo: true,
+          disposition: "redirected_to_todo",
+        },
+      });
+      expect(addedTodos).toHaveLength(1);
+      expect(addedTodos[0]?.detail).toContain("model=gpt-6.2-astra");
+      expect(addedTodos[0]?.detail).toContain("effort=high");
+    } finally {
+      setProviderAutomationPoliciesResolver(undefined);
+      await registry.close();
     }
   });
 });
