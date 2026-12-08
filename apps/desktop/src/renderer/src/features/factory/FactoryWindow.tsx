@@ -1758,6 +1758,8 @@ function FactoryWorkspace(props: {
           showToast("Next chunk was already started for this PR");
         } else if (result.status === "thread_busy") {
           showToast("Thread is already running a turn");
+        } else if (result.status === "ineligible") {
+          showToast("Thread is no longer eligible to start the next chunk");
         }
       } else if (params.action === "dismiss") {
         showToast(

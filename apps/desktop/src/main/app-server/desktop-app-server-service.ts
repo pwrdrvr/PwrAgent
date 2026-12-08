@@ -1751,7 +1751,10 @@ class DesktopAppServerService {
   /** Subscribers to typed PR status transitions. */
   private readonly prStatusTransitionListeners = new Set<PrStatusTransitionListener>();
   private factoryContinuationCoordinator: FactoryPostMergeContinuationCoordinator | undefined;
-  private readonly viewerAutoContinuationAttempted = new Set<string>();
+  private readonly viewerAutoContinuationAttempted = new Map<
+    string,
+    { state: "in_flight" | "settled" | "retry_after"; retryAfterAt?: number }
+  >();
   private readonly previousDirectoriesByBackend = new Map<
     AppServerBackendScope,
     NavigationSnapshot["directories"]
@@ -4588,6 +4591,17 @@ class DesktopAppServerService {
   async mergeFactoryPullRequest(request: FactoryMergeRequest) {
     const result = await performFactoryPullRequestAction("merge", request, this.factoryActionPorts());
     if (result.ok) {
+      // Await the fast local prStatusRegistry update so immediate renderer refreshes
+      // (`localRefreshNonce`) observe `lifecycleState: "merged"` without racing.
+      await this.recordFactoryMergedPullRequestStatus({
+        prUrl: request.prUrl,
+        headSha: result.headOid,
+      }).catch((error: unknown) => {
+        appServerLog.warn("Factory local PR merge status update failed", {
+          prNumber: result.prNumber,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
       void this.handleFactoryMergedPullRequest({
         projectKey: request.projectKey,
         prNumber: result.prNumber,
@@ -4675,6 +4689,7 @@ class DesktopAppServerService {
     registry: ReturnType<typeof getDesktopBackendRegistry> | undefined,
   ): Promise<NavigationThreadSummary[]> {
     if (threads.length === 0) return [];
+    await this.loadPrStatusRegistry();
     const overlayStore = this.getOverlayStore();
     const threadIdsByBackend = new Map<AppServerBackendKind, Set<string>>();
     for (const thread of threads) {
@@ -4716,6 +4731,7 @@ class DesktopAppServerService {
     options?: {
       repoKeyByProjectKey?: ReadonlyMap<string, string>;
       includeLegacyFederatedPeerIds?: ReadonlySet<string>;
+      effectivePoliciesByProjectKey?: ReadonlyMap<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>;
     },
   ): Promise<FactoryLocalItem[]> {
     if (projectKeys.length === 0) return [];
@@ -4750,7 +4766,8 @@ class DesktopAppServerService {
     }
     const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
     const library = factoryConfig?.workflowLibrary ?? { workflows: [], snippets: [], assignments: {} };
-    const repoWorkflows = await this.readRepoFactoryWorkflows(projectKeys, { allowUntrackedProjects: true });
+    const effectivePolicies = options?.effectivePoliciesByProjectKey
+      ?? await this.readEffectiveFactoryProjectPolicies(projectKeys, { allowUntrackedProjects: true });
 
     return await collectFactoryLocalItems(
       {
@@ -4791,9 +4808,14 @@ class DesktopAppServerService {
         readContinuationRecord: (backend, threadId) => continuationByThreadKey.get(`${backend}:${threadId}`),
         listOpenThreadTodos: (identity) => openTodosByThreadKey.get(`${identity.backend}:${identity.threadId}`) ?? [],
         readWorkflowLibrary: () => library,
-        readRepoWorkflow: (projectKey) => repoWorkflows.get(projectKey),
-        readProjectAutopilotMode: (projectKey) => factoryConfig?.projectPolicies?.[projectKey]?.autopilotMode ?? "off",
-        readProjectAutoContinueAfterMerge: (projectKey) => factoryConfig?.projectPolicies?.[projectKey]?.autoContinueAfterMerge === true,
+        readRepoWorkflow: (projectKey) => {
+          const workflow = effectivePolicies.get(projectKey)?.workflow;
+          return workflow && workflow.steps.length > 0 ? workflow : undefined;
+        },
+        readProjectAutopilotMode: (projectKey) =>
+          this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autopilotMode,
+        readProjectAutoContinueAfterMerge: (projectKey) =>
+          this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autoContinueAfterMerge,
         projectLabel: (projectKey) => {
           const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
           return path.basename(folder) || folder;
@@ -4900,23 +4922,25 @@ class DesktopAppServerService {
     );
     const requestedRepoKeys = [...viewerProjectsByRepoKey.keys()];
     const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
+    const effectivePolicies = await this.readEffectiveFactoryProjectPolicies(projectKeys, {
+      allowUntrackedProjects: true,
+    });
     const viewerContinuationPolicyByRepoKey = new Map<string, {
       autopilotMode: import("@pwragent/shared/factory-autopilot").FactoryAutopilotMode;
       autoContinueAfterMerge: boolean;
     }>();
     for (const [repoKey, viewerProject] of viewerProjectsByRepoKey.entries()) {
-      const policy = factoryConfig?.projectPolicies?.[viewerProject.projectKey];
-      if (!policy) continue;
-      viewerContinuationPolicyByRepoKey.set(repoKey, {
-        autopilotMode: policy.autopilotMode ?? "off",
-        autoContinueAfterMerge: policy.autoContinueAfterMerge === true,
-      });
+      viewerContinuationPolicyByRepoKey.set(
+        repoKey,
+        this.resolveContinuationPolicyFromMap(viewerProject.projectKey, effectivePolicies, factoryConfig),
+      );
     }
 
     const [localItems, peerBuckets] = await Promise.all([
       localProjectKeys.length > 0
         ? this.readLocalOnlyFactoryItems(localProjectKeys, {
             repoKeyByProjectKey,
+            effectivePoliciesByProjectKey: effectivePolicies,
             ...(legacyPeerIds.size > 0 ? { includeLegacyFederatedPeerIds: legacyPeerIds } : {}),
           })
         : Promise.resolve([] as FactoryLocalItem[]),
@@ -4982,16 +5006,39 @@ class DesktopAppServerService {
     return { path: trustedPath, origin };
   }
 
-  private async readRepoFactoryWorkflows(
+  private resolveContinuationPolicyFromMap(
+    projectKey: string,
+    effectivePolicies: ReadonlyMap<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>,
+    factoryConfig = getExistingDesktopConfigStore()?.read("factory"),
+  ): {
+    autopilotMode: import("@pwragent/shared/factory-autopilot").FactoryAutopilotMode;
+    autoContinueAfterMerge: boolean;
+  } {
+    const localPolicy = factoryConfig?.projectPolicies?.[projectKey];
+    const effective = effectivePolicies.get(projectKey);
+    if (effective?.autopilot) {
+      return {
+        autopilotMode: effective.autopilot.mode,
+        autoContinueAfterMerge: effective.autopilot.autoContinueAfterMerge === true,
+      };
+    }
+    return {
+      autopilotMode: localPolicy?.autopilotMode ?? "off",
+      autoContinueAfterMerge: localPolicy?.autoContinueAfterMerge === true,
+    };
+  }
+
+  private async readEffectiveFactoryProjectPolicies(
     projectKeys: readonly string[],
     options?: {
       allowUntrackedProjects?: boolean;
       pathByProjectKey?: ReadonlyMap<string, string>;
     },
-  ): Promise<Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>> {
-    const map = new Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>();
+  ): Promise<Map<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>> {
+    const map = new Map<string, import("@pwragent/shared/factory-autopilot").FactoryPolicy>();
     const uniqueKeys = [...new Set(projectKeys)];
     if (uniqueKeys.length === 0) return map;
+    const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
     let knownProjectPaths: Map<string, string> | undefined;
     const resolveUntrackedPath = async (projectKey: string): Promise<string | undefined> => {
       const explicit = options?.pathByProjectKey?.get(projectKey);
@@ -5009,15 +5056,46 @@ class DesktopAppServerService {
           const projectPath = tracked?.path
             ?? (options?.allowUntrackedProjects ? await resolveUntrackedPath(projectKey) : undefined);
           if (!projectPath) return;
-          const { policy } = await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath);
-          if (policy.workflow && policy.workflow.steps.length > 0) {
-            map.set(projectKey, policy.workflow);
+          const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(projectPath);
+          const localPolicy = factoryConfig?.projectPolicies?.[projectKey];
+          const resolved = parsed.policy?.source
+            ? effectiveFactoryPolicy(parsed, localPolicy)
+            : parsed;
+          if (resolved.policy) {
+            map.set(projectKey, resolved.policy);
           }
         } catch {
-          // Ignore unreadable repo policies; profile workflow library remains fallback.
+          // Ignore unreadable repo policies; profile-local config remains fallback.
         }
       }),
     );
+    return map;
+  }
+
+  private async readEffectiveFactoryContinuationPolicy(projectKey: string): Promise<{
+    autopilotMode: import("@pwragent/shared/factory-autopilot").FactoryAutopilotMode;
+    autoContinueAfterMerge: boolean;
+  }> {
+    const policies = await this.readEffectiveFactoryProjectPolicies([projectKey], {
+      allowUntrackedProjects: true,
+    });
+    return this.resolveContinuationPolicyFromMap(projectKey, policies);
+  }
+
+  private async readRepoFactoryWorkflows(
+    projectKeys: readonly string[],
+    options?: {
+      allowUntrackedProjects?: boolean;
+      pathByProjectKey?: ReadonlyMap<string, string>;
+    },
+  ): Promise<Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>> {
+    const policies = await this.readEffectiveFactoryProjectPolicies(projectKeys, options);
+    const map = new Map<string, { name?: string; steps: import("@pwragent/shared/factory-workflow").FactoryWorkflowStep[] }>();
+    for (const [projectKey, policy] of policies.entries()) {
+      if (policy.workflow && policy.workflow.steps.length > 0) {
+        map.set(projectKey, policy.workflow);
+      }
+    }
     return map;
   }
 
@@ -5066,7 +5144,7 @@ class DesktopAppServerService {
           .map(([key]) => key),
         ...(settlingProjectKey ? [settlingProjectKey] : []),
       ];
-      const repoWorkflows = await this.readRepoFactoryWorkflows(workflowKeys, {
+      const effectivePolicies = await this.readEffectiveFactoryProjectPolicies(workflowKeys, {
         allowUntrackedProjects: true,
         pathByProjectKey,
       });
@@ -5097,8 +5175,12 @@ class DesktopAppServerService {
             workflowRunStore.upsert(run);
           },
           readWorkflowLibrary: () => library,
-          readRepoWorkflow: (projectKey) => repoWorkflows.get(projectKey),
-          readProjectAutopilotMode: (projectKey) => factoryConfig?.projectPolicies?.[projectKey]?.autopilotMode ?? "off",
+          readRepoWorkflow: (projectKey) => {
+            const workflow = effectivePolicies.get(projectKey)?.workflow;
+            return workflow && workflow.steps.length > 0 ? workflow : undefined;
+          },
+          readProjectAutopilotMode: (projectKey) =>
+            this.resolveContinuationPolicyFromMap(projectKey, effectivePolicies, factoryConfig).autopilotMode,
           projectLabel: (projectKey) => {
             const folder = projectKey.startsWith("directory:") ? projectKey.slice("directory:".length) : projectKey;
             return path.basename(folder) || folder;
@@ -5376,13 +5458,7 @@ class DesktopAppServerService {
           return false;
         }
       },
-      readProjectPolicy: (projectKey) => {
-        const policy = getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[projectKey];
-        return {
-          autopilotMode: policy?.autopilotMode ?? "off",
-          autoContinueAfterMerge: policy?.autoContinueAfterMerge === true,
-        };
-      },
+      readProjectPolicy: async (projectKey) => await this.readEffectiveFactoryContinuationPolicy(projectKey),
       readHeadOid: async (cwd) => {
         try {
           const out = (await defaultThreadGitRunner(cwd, ["rev-parse", "HEAD"], { timeoutMs: 5_000 })).trim();
@@ -5473,6 +5549,12 @@ class DesktopAppServerService {
   async runFactoryStrandedContinuationSweep(options?: {
     autoDispatch?: boolean;
   }): Promise<void> {
+    // Clear transient retry backoffs when an explicit sweep runs (e.g. startup or peer reconnect).
+    for (const [key, entry] of this.viewerAutoContinuationAttempted.entries()) {
+      if (entry.state === "retry_after") {
+        this.viewerAutoContinuationAttempted.delete(key);
+      }
+    }
     const factoryConfig = getExistingDesktopConfigStore()?.read("factory");
     const trackedKeys = new Set(
       Object.entries(factoryConfig?.tracking ?? {})
@@ -5488,15 +5570,23 @@ class DesktopAppServerService {
   private scheduleAutoEligibleContinuationDispatches(items: readonly FactoryLocalItem[]): void {
     const eligible = items.filter((item) => item.continuation?.autoEligible === true);
     if (eligible.length === 0) return;
+    const now = Date.now();
+    const retryBackoffMs = 10_000;
     let queued = 0;
     for (const item of eligible) {
       if (queued >= FACTORY_CONTINUATION_MAX_AUTO_DISPATCH_PER_SWEEP) break;
       const continuation = item.continuation!;
       const attemptKey = `${item.key}:${continuation.mergedPr.prKey}`;
-      if (this.viewerAutoContinuationAttempted.has(attemptKey)) continue;
-      this.viewerAutoContinuationAttempted.add(attemptKey);
+      const existingAttempt = this.viewerAutoContinuationAttempted.get(attemptKey);
+      if (existingAttempt?.state === "in_flight" || existingAttempt?.state === "settled") {
+        continue;
+      }
+      if (existingAttempt?.state === "retry_after" && (existingAttempt.retryAfterAt ?? 0) > now) {
+        continue;
+      }
+      this.viewerAutoContinuationAttempted.set(attemptKey, { state: "in_flight" });
       if (this.viewerAutoContinuationAttempted.size > 500) {
-        const first = this.viewerAutoContinuationAttempted.values().next().value;
+        const first = this.viewerAutoContinuationAttempted.keys().next().value;
         if (first) this.viewerAutoContinuationAttempted.delete(first);
       }
       queued++;
@@ -5511,13 +5601,85 @@ class DesktopAppServerService {
         automatic: true,
         ...(item.peer?.instanceId ? { instanceId: item.peer.instanceId } : {}),
         ...(item.ownerProjectKey ? { ownerProjectKey: item.ownerProjectKey } : {}),
+      }).then((result) => {
+        if (
+          result.status === "dispatched"
+          || result.status === "already_handled"
+          || result.status === "dismissed"
+        ) {
+          this.viewerAutoContinuationAttempted.set(attemptKey, { state: "settled" });
+        } else {
+          // Transient thread_busy or temporary ineligibility: allow retry after a short backoff.
+          this.viewerAutoContinuationAttempted.set(attemptKey, {
+            state: "retry_after",
+            retryAfterAt: Date.now() + retryBackoffMs,
+          });
+        }
       }).catch((error: unknown) => {
+        // Transient RPC/transport error or peer disconnect: allow retry after backoff.
+        this.viewerAutoContinuationAttempted.set(attemptKey, {
+          state: "retry_after",
+          retryAfterAt: Date.now() + retryBackoffMs,
+        });
         appServerLog.warn("Automatic Factory post-merge continuation failed", {
           itemKey: item.key,
           prKey: continuation.mergedPr.prKey,
           error: error instanceof Error ? error.message : String(error),
         });
       });
+    }
+  }
+
+  private async recordFactoryMergedPullRequestStatus(input: {
+    prUrl: string;
+    headSha?: string;
+  }): Promise<void> {
+    const ref = parsePullRequestReferenceUrl(input.prUrl);
+    if (!ref) return;
+    await this.loadPrStatusRegistry();
+    const identity = { provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number, url: ref.url };
+    const statusKey = getPrStatusKey(identity);
+    const current = this.prStatusRegistry.get(statusKey)?.pr;
+    if (current?.lifecycleState === "merged") return;
+    const observedAt = this.nextPrObservationTimestamp();
+    const mergedPr: PrSummary = {
+      ...(current ?? { ...identity, state: "unknown" as const }),
+      ...identity,
+      lifecycleState: "merged",
+      mergeQueue: undefined,
+      mergedAt: Date.now(),
+      ...(input.headSha ? { headSha: input.headSha } : {}),
+    };
+    const { changed } = this.rememberPrStatuses([mergedPr], observedAt, "factory-merge");
+    if (changed.length === 0) return;
+    void this.writePrStatusesToCache(changed, observedAt).catch(() => undefined);
+    // Notify open windows so any locally attached PR thread immediately re-projects as merged.
+    let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+    try {
+      registry = getDesktopBackendRegistry();
+    } catch {
+      registry = undefined;
+    }
+    if (!registry) return;
+    const affectedBackends = new Set<AppServerBackendKind>();
+    for (const [threadKey, attachment] of this.attachedPrsByThreadKey.entries()) {
+      if (!attachment.prs.some((candidate) => getPrStatusKey(candidate) === statusKey)) continue;
+      const parsed = parseThreadIdentityKey(threadKey);
+      if (!parsed) continue;
+      affectedBackends.add(parsed.backend);
+      void registry.publishLocalEvent({
+        backend: parsed.backend,
+        notification: {
+          method: "thread/pullRequests/updated",
+          params: {
+            threadId: parsed.threadId,
+            prs: attachment.prs,
+          },
+        },
+      }).catch(() => undefined);
+    }
+    for (const backend of affectedBackends) {
+      void this.publishPullRequestStatusUpdates({ backend, prs: changed }).catch(() => undefined);
     }
   }
 
@@ -5531,30 +5693,11 @@ class DesktopAppServerService {
   }): Promise<void> {
     const prKey = canonicalContinuationPrKey({ url: input.prUrl, number: input.prNumber });
     if (!prKey) return;
-    // Record the merge in local prStatusRegistry so local overlays and
-    // transition observers see `lifecycleState: "merged"` immediately.
-    const ref = parsePullRequestReferenceUrl(input.prUrl);
-    if (ref) {
-      await this.loadPrStatusRegistry();
-      const identity = { provider: ref.provider, org: ref.org, repo: ref.repo, number: ref.number, url: ref.url };
-      const statusKey = getPrStatusKey(identity);
-      const current = this.prStatusRegistry.get(statusKey)?.pr;
-      if (current?.lifecycleState !== "merged") {
-        const observedAt = this.nextPrObservationTimestamp();
-        const mergedPr: PrSummary = {
-          ...(current ?? { ...identity, state: "unknown" as const }),
-          ...identity,
-          lifecycleState: "merged",
-          mergeQueue: undefined,
-          mergedAt: Date.now(),
-          ...(input.headSha ? { headSha: input.headSha } : {}),
-        };
-        const { changed } = this.rememberPrStatuses([mergedPr], observedAt, "factory-merge");
-        if (changed.length > 0) {
-          void this.writePrStatusesToCache(changed, observedAt).catch(() => undefined);
-        }
-      }
-    }
+    // Ensure local prStatusRegistry reflects the merge even if called outside mergeFactoryPullRequest.
+    await this.recordFactoryMergedPullRequestStatus({
+      prUrl: input.prUrl,
+      headSha: input.headSha,
+    });
     // 1. Check local owning threads immediately (idempotent with transition observer).
     await this.observeMergedPrForFactoryContinuation({
       prKey,
@@ -5573,14 +5716,19 @@ class DesktopAppServerService {
       const remoteOwners = federatedThreads.filter((thread) =>
         thread.federation?.ref.target.scope === "remote"
         && (thread.prs ?? []).some((pr) => canonicalContinuationPrKey(pr) === prKey));
+      const connectedPeersById = new Map(
+        federation.connectedPeerTargets().map((peer) => [peer.target.instanceId, peer]),
+      );
       await Promise.all(
         remoteOwners.slice(0, 4).map(async (thread) => {
-          const target = thread.federation?.ref.target;
-          if (target?.scope !== "remote") return;
-          const peer = this.resolveRemoteFactoryPeer(target.instanceId);
-          if (!peer) return;
           try {
-            await peer.federation.remoteBackend(peer.peer.target).refreshThreadPullRequests({
+            const target = thread.federation?.ref.target;
+            if (target?.scope !== "remote") return;
+            const peer = connectedPeersById.get(target.instanceId);
+            if (!peer) return;
+            const remoteBackend = federation.remoteBackend(peer.target);
+            if (typeof remoteBackend.refreshThreadPullRequests !== "function") return;
+            await remoteBackend.refreshThreadPullRequests({
               backend: thread.source,
               threadId: thread.id,
             });
@@ -5590,10 +5738,10 @@ class DesktopAppServerService {
         }),
       );
     }
-    // 3. If this project has Semi-auto continuation enabled on this viewer, also
-    // check connected federated peers for any remote owning thread of this PR.
-    const policy = getExistingDesktopConfigStore()?.read("factory").projectPolicies?.[input.projectKey];
-    if (!isSemiAutoContinuationPolicyEnabled(policy?.autopilotMode, policy?.autoContinueAfterMerge)) {
+    // 3. If this project has Semi-auto continuation enabled on this viewer (resolving
+    // .pwragent/FACTORY.md + local profile overrides), also check connected federated peers.
+    const policy = await this.readEffectiveFactoryContinuationPolicy(input.projectKey);
+    if (!isSemiAutoContinuationPolicyEnabled(policy.autopilotMode, policy.autoContinueAfterMerge)) {
       return;
     }
     const items = await this.readFactoryLocalItems({ projectKeys: [input.projectKey] }).catch(() => []);

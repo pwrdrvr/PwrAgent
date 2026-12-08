@@ -234,6 +234,31 @@ function isMergedPrSummary(pr: Pick<PrSummary, "lifecycleState" | "state">): boo
     || (pr.lifecycleState === undefined && pr.state === "merged");
 }
 
+function toMergedContinuationPrSummary(
+  pr: PrSummary,
+): { summary: FactoryContinuationMergedPrSummary; sortAt: number } | undefined {
+  if (!isMergedPrSummary(pr)) return undefined;
+  const prKey = canonicalContinuationPrKey(pr);
+  if (!prKey) return undefined;
+  const prNumber = typeof pr.number === "number" && Number.isSafeInteger(pr.number) && pr.number > 0
+    ? pr.number
+    : Number.parseInt(prKey.split("#").pop() ?? "", 10);
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return undefined;
+  const mergedAt = pr.mergedAt;
+  return {
+    summary: {
+      prKey,
+      prNumber,
+      ...(pr.url ? { prUrl: pr.url } : {}),
+      ...(pr.title?.trim() ? { title: pr.title.trim().slice(0, 200) } : {}),
+      ...(pr.headSha?.trim() ? { headSha: pr.headSha.trim() } : {}),
+      ...(pr.baseRefName?.trim() ? { baseBranch: pr.baseRefName.trim() } : {}),
+      ...(mergedAt !== undefined ? { mergedAt } : {}),
+    },
+    sortAt: mergedAt ?? 0,
+  };
+}
+
 /**
  * Picks the most recent merged PR attached to a thread deterministically
  * (independent of input array order).
@@ -245,26 +270,8 @@ export function selectLatestMergedContinuationPr(
 
   const merged: Array<{ summary: FactoryContinuationMergedPrSummary; sortAt: number }> = [];
   for (const pr of prs) {
-    if (!isMergedPrSummary(pr)) continue;
-    const prKey = canonicalContinuationPrKey(pr);
-    if (!prKey) continue;
-    const prNumber = typeof pr.number === "number" && Number.isSafeInteger(pr.number) && pr.number > 0
-      ? pr.number
-      : Number.parseInt(prKey.split("#").pop() ?? "", 10);
-    if (!Number.isSafeInteger(prNumber) || prNumber <= 0) continue;
-    const mergedAt = pr.mergedAt;
-    merged.push({
-      summary: {
-        prKey,
-        prNumber,
-        ...(pr.url ? { prUrl: pr.url } : {}),
-        ...(pr.title?.trim() ? { title: pr.title.trim().slice(0, 200) } : {}),
-        ...(pr.headSha?.trim() ? { headSha: pr.headSha.trim() } : {}),
-        ...(pr.baseRefName?.trim() ? { baseBranch: pr.baseRefName.trim() } : {}),
-        ...(mergedAt !== undefined ? { mergedAt } : {}),
-      },
-      sortAt: mergedAt ?? 0,
-    });
+    const entry = toMergedContinuationPrSummary(pr);
+    if (entry) merged.push(entry);
   }
   if (merged.length === 0) return undefined;
 
@@ -274,6 +281,63 @@ export function selectLatestMergedContinuationPr(
     return b.summary.prKey.localeCompare(a.summary.prKey);
   });
   return merged[0]!.summary;
+}
+
+/**
+ * Finds an attached merged PR on a thread matching `targetPrKey` (or the latest
+ * attached merged PR when `targetPrKey` is omitted). Returns `undefined` when
+ * the requested PR is not attached to the thread or is not merged.
+ */
+export function findAttachedMergedContinuationPr(
+  prs: readonly PrSummary[] | undefined,
+  targetPrKey?: string,
+): FactoryContinuationMergedPrSummary | undefined {
+  if (!prs || prs.length === 0) return undefined;
+  if (!targetPrKey) return selectLatestMergedContinuationPr(prs);
+  const normalizedTarget = canonicalContinuationPrKey({ prKey: targetPrKey }) ?? targetPrKey.trim().toLowerCase();
+  if (!normalizedTarget) return undefined;
+  for (const pr of prs) {
+    const entry = toMergedContinuationPrSummary(pr);
+    if (entry && entry.summary.prKey === normalizedTarget) {
+      return entry.summary;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Returns true when the thread's worktree already has local edits or unpushed
+ * commits on a different HEAD than the merged PR, meaning the next wave has
+ * already started and injecting a fresh-branch prompt would risk clobbering work.
+ */
+export function hasNewWorkAfterMergedPr(input: {
+  git?: {
+    dirtyFiles?: number;
+    untrackedFiles?: number;
+    unpushedCommits?: number;
+  };
+  headOid?: string;
+  mergedPrHeadSha?: string;
+}): boolean {
+  const dirty = (input.git?.dirtyFiles ?? 0) + (input.git?.untrackedFiles ?? 0);
+  const normalizedHead = input.headOid?.trim().toLowerCase();
+  const normalizedMergedHead = input.mergedPrHeadSha?.trim().toLowerCase();
+  const headMoved = Boolean(normalizedHead && normalizedMergedHead && normalizedHead !== normalizedMergedHead);
+  return dirty > 0 || (headMoved && (input.git?.unpushedCommits ?? 0) > 0);
+}
+
+/**
+ * Returns true when a merged PR's timestamp exceeds the post-merge continuation lookback window.
+ */
+export function isMergedContinuationPrExpired(input: {
+  mergedAt?: number;
+  referenceMergedAt?: number;
+  now: number;
+  maxAgeMs?: number;
+}): boolean {
+  const maxAgeMs = input.maxAgeMs ?? FACTORY_CONTINUATION_STRANDED_MAX_AGE_MS;
+  const mergedTimestamp = input.mergedAt ?? input.referenceMergedAt;
+  return mergedTimestamp !== undefined && input.now - mergedTimestamp > maxAgeMs;
 }
 
 export function createEmptyThreadContinuationRecord(
@@ -454,16 +518,16 @@ export function evaluateFactoryPostMergeContinuation(
 
   // If the user/agent already started new local edits or pushed new commits on a
   // different HEAD after the merge, the thread has already moved into the next wave.
-  const dirty = (git?.dirtyFiles ?? 0) + (git?.untrackedFiles ?? 0);
-  const normalizedHead = headOid?.trim().toLowerCase();
-  const normalizedMergedHead = mergedPr.headSha?.trim().toLowerCase();
-  const headMoved = Boolean(normalizedHead && normalizedMergedHead && normalizedHead !== normalizedMergedHead);
-  const hasNewWorkAfterMerge = dirty > 0 || (headMoved && (git?.unpushedCommits ?? 0) > 0);
-  if (hasNewWorkAfterMerge) return undefined;
+  if (hasNewWorkAfterMergedPr({ git, headOid, mergedPrHeadSha: mergedPr.headSha })) {
+    return undefined;
+  }
 
-  const maxAgeMs = input.maxAgeMs ?? FACTORY_CONTINUATION_STRANDED_MAX_AGE_MS;
-  const mergedTimestamp = mergedPr.mergedAt ?? input.referenceMergedAt;
-  if (mergedTimestamp !== undefined && now - mergedTimestamp > maxAgeMs) {
+  if (isMergedContinuationPrExpired({
+    mergedAt: mergedPr.mergedAt,
+    referenceMergedAt: input.referenceMergedAt,
+    now,
+    maxAgeMs: input.maxAgeMs,
+  })) {
     return undefined;
   }
 

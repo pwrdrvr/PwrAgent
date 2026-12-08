@@ -63,10 +63,12 @@ export function classifyFactoryAgentEventRefresh(
     return { refreshPrProjection: true, refreshLocalItems: true };
   }
   if (method === "thread/todos/changed") {
-    // Managed review creations/settlements emit thread/todos/changed locally and across peers.
+    // Managed review creations/settlements and post-merge continuation updates emit
+    // thread/todos/changed locally and across peers. Newly merged threads transition
+    // from `prThreadIds` into local continuation items, so matching either set refreshes local items.
     return {
       refreshPrProjection: !hasSpecificThread || matchesPr || isRemote,
-      refreshLocalItems: !hasSpecificThread || matchesLocal || isRemote,
+      refreshLocalItems: !hasSpecificThread || matchesLocal || matchesPr || isRemote,
     };
   }
   if (

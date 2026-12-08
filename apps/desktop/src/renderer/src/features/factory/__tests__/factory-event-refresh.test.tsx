@@ -160,6 +160,19 @@ describe("classifyFactoryAgentEventRefresh", () => {
     });
   });
 
+  it("refreshes local items when a local thread/todos/changed event targets a thread in prThreadIds", () => {
+    const postMergeTodoEvent = {
+      notification: {
+        method: "thread/todos/changed",
+        params: { backend: "codex", threadId: "pr-thr-1", at: 1_790_000_000_000 },
+      },
+    } as unknown as AgentEvent;
+    expect(classifyFactoryAgentEventRefresh(postMergeTodoEvent, known)).toEqual({
+      refreshPrProjection: true,
+      refreshLocalItems: true,
+    });
+  });
+
   it("ignores unrelated local turns and remote factory/reviewCoverage/updated noise", () => {
     const unrelatedLocalTurn = {
       notification: {
@@ -274,5 +287,78 @@ describe("FactoryWindow federated remote refresh & action routing", () => {
         ownerProjectKey: "directory:/Users/m2max/code/PwrAgnt",
       }),
     );
+  });
+
+  it("shows a user-facing toast when Start next chunk returns ineligible", async () => {
+    const continuationItem: FactoryLocalItem = {
+      ...makeRemoteLocalItem(),
+      disposition: {
+        lane: "needs_you",
+        reasonRank: 1,
+        pill: "Start next chunk",
+        pillKind: "decision",
+        reasonLine: "PR #88 merged · 2 steps left",
+        auto: false,
+      },
+      continuation: {
+        status: "ready",
+        trigger: "plan_steps",
+        mergedPr: {
+          prKey: "github.com/pwrdrvr/pwragent#88",
+          prNumber: 88,
+          prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/88",
+        },
+        plan: {
+          cardId: "todo-1",
+          cardTitle: "Audit plan",
+          cardKey: "plan",
+          totalSteps: 3,
+          completedSteps: 1,
+          remainingSteps: 2,
+          nextSteps: ["Wave 2"],
+        },
+        loopEnabled: false,
+        waveCount: 1,
+        autoEligible: false,
+      },
+    };
+    const controlFactoryThreadContinuation = vi.fn(async () => ({
+      ok: true as const,
+      action: "dispatch" as const,
+      status: "ineligible" as const,
+      waveCount: 1,
+    }));
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => [projectOption]),
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject: vi.fn(async () => makeEmptyProjection()),
+      readFactoryLocalItems: vi.fn(async () => [continuationItem]),
+      controlFactoryThreadContinuation,
+      readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+      onAgentEvent: vi.fn(() => () => {}),
+    });
+
+    render(<FactoryWindow />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const startButtons = screen.getAllByRole("button", { name: "Start next chunk" });
+    await act(async () => {
+      fireEvent.click(startButtons[0]!);
+      await Promise.resolve();
+    });
+
+    expect(controlFactoryThreadContinuation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "dispatch",
+        prNumber: 88,
+      }),
+    );
+    expect(screen.getByText(/no longer eligible to start the next chunk/i)).toBeInTheDocument();
   });
 });

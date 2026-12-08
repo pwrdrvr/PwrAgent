@@ -50,9 +50,9 @@ function makeMergedPr(number: number, overrides: Partial<PrSummary> = {}): PrSum
   return {
     provider: "github",
     org: "pwrdrvr",
-    repo: "PwrAgnt",
+    repo: "PwrAgent",
     number,
-    url: `https://github.com/pwrdrvr/PwrAgnt/pull/${number}`,
+    url: `https://github.com/pwrdrvr/PwrAgent/pull/${number}`,
     title: `Wave ${number} audit fixes`,
     state: "merged",
     lifecycleState: "merged",
@@ -392,7 +392,7 @@ describe("factory post-merge continuation state machine & properties", () => {
       now: () => NOW,
     });
 
-    const mergedPrUrl = "https://github.com/pwrdrvr/PwrAgnt/pull/77";
+    const mergedPrUrl = "https://github.com/pwrdrvr/PwrAgent/pull/77";
     const call1 = coordinator.observeMergedPullRequest({
       prNumber: 77,
       prUrl: mergedPrUrl,
@@ -616,7 +616,7 @@ describe("factory post-merge continuation state machine & properties", () => {
       action: "dispatch",
       prKey: `${REPO_KEY}#88`,
       prNumber: 88,
-      prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/88",
+      prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/88",
       automatic: true,
     });
     expect(firstRemote.status).toBe("dispatched");
@@ -631,7 +631,7 @@ describe("factory post-merge continuation state machine & properties", () => {
       action: "dispatch",
       prKey: `${REPO_KEY}#88`,
       prNumber: 88,
-      prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/88",
+      prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/88",
       automatic: true,
     });
     expect(secondRemote.status).toBe("already_handled");
@@ -661,5 +661,226 @@ describe("factory post-merge continuation state machine & properties", () => {
       now: NOW,
     });
     expect(movedEval).toBeUndefined();
+  });
+
+  it("enforces attached merged-PR ownership, dirty-worktree/new-work, and age guards in controlThreadContinuation dispatch", async () => {
+    const records = new Map<string, FactoryThreadContinuationRecord>();
+    const submitThreadReply = vi.fn(async () => ({ turnId: "turn-guard" }));
+    let thread = makeThread("thr-guard", {
+      prs: [makeMergedPr(42, { headSha: HEAD_MERGED, mergedAt: NOW - 60_000 })],
+    });
+    let currentHeadOid = HEAD_MERGED;
+    const planTodo = makePlanTodo("thr-guard", [
+      { id: "s1", text: "Wave 2", checked: false },
+    ]);
+
+    const coordinator = createFactoryPostMergeContinuationCoordinator({
+      listLocalThreads: () => [thread],
+      listOpenThreadTodos: () => [planTodo],
+      readContinuation: (b, id) => records.get(`${b}:${id}`),
+      saveContinuation: (rec) => {
+        records.set(`${rec.backend}:${rec.threadId}`, rec);
+        return { changed: true, record: rec };
+      },
+      hasActiveTurn: () => false,
+      isLiveReviewRunning: () => false,
+      readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
+      readHeadOid: () => currentHeadOid,
+      submitThreadReply,
+      now: () => NOW,
+    });
+
+    // 1. Unrelated PR key not attached to the thread is rejected.
+    const unrelated = await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-guard",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#999`,
+      prNumber: 999,
+      automatic: true,
+    });
+    expect(unrelated.status).toBe("ineligible");
+    expect(submitThreadReply).not.toHaveBeenCalled();
+
+    // 2. Open (unmerged) PR key is rejected.
+    thread = makeThread("thr-guard", {
+      prs: [
+        makeMergedPr(42),
+        makeMergedPr(43, { state: "unknown", lifecycleState: "open", mergedAt: undefined }),
+      ],
+    });
+    const unmerged = await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-guard",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#43`,
+      prNumber: 43,
+      automatic: true,
+    });
+    expect(unmerged.status).toBe("ineligible");
+    expect(submitThreadReply).not.toHaveBeenCalled();
+
+    // 3. Dirty worktree blocks dispatch even when invoked directly via RPC.
+    thread = makeThread("thr-guard", {
+      prs: [makeMergedPr(42, { headSha: HEAD_MERGED })],
+      gitWorkingState: {
+        dirtyFiles: 1,
+        dirtyAdditions: 5,
+        dirtyDeletions: 0,
+        untrackedFiles: 0,
+        unpushedCommits: 0,
+        baseAheadCommitCount: 0,
+        baseBranch: "main",
+      },
+    });
+    const dirtyResult = await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-guard",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#42`,
+      prNumber: 42,
+      automatic: true,
+    });
+    expect(dirtyResult.status).toBe("ineligible");
+    expect(submitThreadReply).not.toHaveBeenCalled();
+
+    // 4. Moved HEAD + unpushed commits blocks dispatch.
+    currentHeadOid = HEAD_NEW;
+    thread = makeThread("thr-guard", {
+      prs: [makeMergedPr(42, { headSha: HEAD_MERGED })],
+      gitWorkingState: {
+        dirtyFiles: 0,
+        dirtyAdditions: 0,
+        dirtyDeletions: 0,
+        untrackedFiles: 0,
+        unpushedCommits: 1,
+        baseAheadCommitCount: 1,
+        baseBranch: "main",
+      },
+    });
+    const newWorkResult = await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-guard",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#42`,
+      prNumber: 42,
+      automatic: true,
+    });
+    expect(newWorkResult.status).toBe("ineligible");
+    expect(submitThreadReply).not.toHaveBeenCalled();
+
+    // 5. Expired mergedAt (> maxAgeMs) blocks automatic dispatch.
+    currentHeadOid = HEAD_MERGED;
+    thread = makeThread("thr-guard", {
+      prs: [makeMergedPr(42, { mergedAt: NOW - FACTORY_CONTINUATION_STRANDED_MAX_AGE_MS - 1_000 })],
+    });
+    const staleResult = await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-guard",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#42`,
+      prNumber: 42,
+      automatic: true,
+    });
+    expect(staleResult.status).toBe("ineligible");
+    expect(submitThreadReply).not.toHaveBeenCalled();
+  });
+
+  it("preserves concurrent record updates across await submitThreadReply and serializes per-thread dispatches across distinct PR keys", async () => {
+    const records = new Map<string, FactoryThreadContinuationRecord>();
+    let releaseSubmit!: () => void;
+    const submitStarted = new Promise<void>((resolve) => {
+      releaseSubmit = resolve;
+    });
+    let resolveSubmit!: (value: { turnId?: string }) => void;
+    const submitThreadReply = vi.fn(
+      () => new Promise<{ turnId?: string }>((resolve) => {
+        releaseSubmit();
+        resolveSubmit = resolve;
+      }),
+    );
+
+    const thread = makeThread("thr-conc", {
+      prs: [
+        makeMergedPr(41, { mergedAt: NOW - 120_000 }),
+        makeMergedPr(42, { mergedAt: NOW - 60_000 }),
+      ],
+    });
+    const planTodo = makePlanTodo("thr-conc", [
+      { id: "s1", text: "Next wave", checked: false },
+    ]);
+
+    const coordinator = createFactoryPostMergeContinuationCoordinator({
+      listLocalThreads: () => [thread],
+      listOpenThreadTodos: () => [planTodo],
+      readContinuation: (b, id) => records.get(`${b}:${id}`),
+      saveContinuation: (rec) => {
+        records.set(`${rec.backend}:${rec.threadId}`, rec);
+        return { changed: true, record: rec };
+      },
+      hasActiveTurn: () => false,
+      isLiveReviewRunning: () => false,
+      readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
+      submitThreadReply,
+      now: () => NOW,
+    });
+
+    // Start dispatch for PR #42 and wait until submitThreadReply is in-flight.
+    const firstDispatch = coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-conc",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#42`,
+      prNumber: 42,
+      automatic: true,
+    });
+    await submitStarted;
+
+    // While PR #42 dispatch is in-flight:
+    // (a) A concurrent dispatch for a DIFFERENT PR (#41) on the SAME thread must be rejected as thread_busy.
+    const overlappingOtherPr = await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-conc",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#41`,
+      prNumber: 41,
+      automatic: true,
+    });
+    expect(overlappingOtherPr.status).toBe("thread_busy");
+    expect(submitThreadReply).toHaveBeenCalledTimes(1);
+
+    // (b) A concurrent set_loop + pause saved while submitThreadReply is in-flight must NOT be lost.
+    await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-conc",
+      action: "set_loop",
+      loopEnabled: true,
+    });
+    await coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-conc",
+      action: "pause",
+      pauseDurationMs: 60_000,
+    });
+
+    resolveSubmit({ turnId: "turn-conc-1" });
+    const settled = await firstDispatch;
+    expect(settled.status).toBe("dispatched");
+    expect(submitThreadReply).toHaveBeenCalledTimes(1);
+
+    const saved = records.get("codex:thr-conc");
+    expect(saved?.loopEnabled).toBe(true);
+    expect(saved?.pausedUntil).toBe(NOW + 60_000);
+    expect(saved?.waveCount).toBe(1);
+    expect(saved?.handledPrs.some((entry) => entry.prKey === `${REPO_KEY}#42` && entry.status === "dispatched")).toBe(true);
   });
 });
