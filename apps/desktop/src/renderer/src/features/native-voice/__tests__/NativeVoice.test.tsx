@@ -701,3 +701,31 @@ it("folds a run of director tool calls into one row that opens to each call's ar
   expect(within(feed).getByRole("button", { name: "Used 2 tools" })).toHaveAttribute("aria-expanded", "false");
   expect(run).toHaveAttribute("aria-expanded", "true");
 });
+
+it.each([false, true])("keeps approval actionable during an audio failure (request arrives later: %s)", async (late) => {
+  const f = voiceFixture();
+  render(<><DirectorVoicePanel api={f.api} /><Notices api={f.api} /></>);
+  await act(async () => { await toggleDirectorVoice(f.api, f.owner); });
+  const { sessionId } = vi.mocked(f.api.startNativeVoice).mock.calls[0][0];
+  let retire!: () => void;
+  vi.mocked(f.api.stopNativeVoice).mockImplementationOnce(() => new Promise<void>((resolve) => { retire = resolve; }));
+  const approval = () => f.emit({
+    sessionId, type: "request", request: {
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: sessionId, requestId: "approval", command: "pwd", availableDecisions: ["accept", "decline"] },
+    },
+  });
+  if (!late) approval();
+  f.emit({ sessionId, type: "error", message: "Audio unavailable" });
+  if (late) approval();
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Approve once" }));
+    await waitFor(() => expect(f.api.respondToNativeVoice).toHaveBeenCalledWith({
+      sessionId, requestId: "approval", response: { decision: "accept" },
+    }));
+    expect(screen.queryByRole("button", { name: "Start again" })).toBeNull();
+  } finally {
+    await act(async () => retire());
+  }
+  expect(screen.getByRole("button", { name: "Start again" })).toBeVisible();
+});

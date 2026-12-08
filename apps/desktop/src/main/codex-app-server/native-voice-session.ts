@@ -27,6 +27,8 @@ type Session = {
   realtimeClosed?: boolean;
   startSent?: boolean;
   ownerGone?: boolean;
+  cleanupRetry?: ReturnType<typeof setTimeout>;
+  cleanupDelayMs?: number;
   off: Array<() => void>;
   cancelled: boolean;
   cameraEnabled?: boolean;
@@ -191,15 +193,30 @@ export class NativeVoiceSessionManager {
         // Keep ownership when the service could still be live. A retry or a
         // backend disconnect can release it; a second session cannot race it.
         session.stop = undefined;
+        if (session.ownerGone && session.request.mode === "director") this.scheduleOwnerCleanup(session);
         throw error;
       }
     })();
     return session.stop;
   }
 
+  private scheduleOwnerCleanup(session: Session): void {
+    if (this.session !== session || session.cleanupRetry !== undefined) return;
+    const delay = session.cleanupDelayMs ?? 1_000;
+    session.cleanupDelayMs = Math.min(delay * 2, 30_000);
+    session.cleanupRetry = setTimeout(() => {
+      session.cleanupRetry = undefined;
+      if (this.session === session) {
+        void this.stop(session.owner, session.request).catch(() => undefined);
+      }
+    }, delay);
+    session.cleanupRetry.unref?.();
+  }
+
   private release(session: Session): void {
     if (session.released) return;
     session.released = true;
+    clearTimeout(session.cleanupRetry);
     for (const off of session.off.splice(0)) off();
     session.backend?.release();
     if (this.session === session) this.session = undefined;

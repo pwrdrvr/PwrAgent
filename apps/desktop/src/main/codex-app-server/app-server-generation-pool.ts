@@ -749,6 +749,8 @@ export function createCodexAppServerGenerationPool(
         const threadId = route === "threadId" ? args[0] : record(args[0])?.threadId;
         return dispatch(method, typeof threadId === "string" ? threadId : undefined, args);
       };
+      if (method === "isDirectorWorker") return (threadId: string) =>
+        live().some(({ client }) => client.isDirectorWorker(threadId));
       if (route === "model" || NEW_WORK.has(method)) return (...args: unknown[]) => dispatch(method, undefined, args);
       return (...args: unknown[]) => {
         // Startup discovery and listings start Codex too; look after them as well.

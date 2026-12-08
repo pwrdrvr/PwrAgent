@@ -58,6 +58,7 @@ export type VoiceView = {
   /** Which kind of session this is, and the thread it talks through. Kept while stopping. */
   mode?: NativeVoiceMode;
   sessionId?: string;
+  directorRetiringAfterError?: boolean;
   pendingRequest?: Extract<NativeVoiceEvent, { type: "request" }>["request"];
   threadId?: string;
   /** The operator muted their microphone; the session stays open. */
@@ -282,7 +283,7 @@ export class NativeVoiceController {
     this.resources = resources;
     this.openRows.clear();
     this.publish({
-      status: "checking", error: undefined, mode, threadId, muted: false, sessionId: resources.id, pendingRequest: undefined,
+      status: "checking", error: undefined, mode, threadId, muted: false, sessionId: resources.id, pendingRequest: undefined, directorRetiringAfterError: undefined,
       liveSince: undefined, audioEndedAt: undefined, endedAfterReply: undefined, endedAfterAway: undefined, camera: undefined, cameraWarming: undefined, cameraCue: undefined, cameraError: undefined, cameraOffered: undefined, cameraDiagnostics: undefined, transcript: [], actions: [], cameraCues: [],
     });
     if (mode === "thread" && threadId) this.watchTurns(resources, threadId);
@@ -440,7 +441,7 @@ export class NativeVoiceController {
   private fail(resources: Resources, error: unknown): void {
     if (!this.current(resources)) return;
     const message = error instanceof Error ? error.message : "Voice failed.";
-    this.publish({ status: "error", error: message });
+    this.publish({ status: "error", error: message, directorRetiringAfterError: this.view.mode === "director" });
     void this.end("failure", true);
   }
 
@@ -485,7 +486,16 @@ export class NativeVoiceController {
       if (stopped) {
         resources.off?.();
         if (this.resources === resources) this.resources = undefined;
-        if (!preserveError && this.view.status !== "error") this.publish({ status: "idle", muted: false, pendingRequest: undefined });
+        if (this.view.directorRetiringAfterError) {
+          this.publish({
+            status: preserveError ? "error" : "idle",
+            muted: false,
+            directorRetiringAfterError: undefined,
+            pendingRequest: undefined,
+          });
+        } else if (!preserveError && this.view.status !== "error") {
+          this.publish({ status: "idle", muted: false, pendingRequest: undefined });
+        }
       } else resources.stop = undefined;
     });
     return resources.stop;

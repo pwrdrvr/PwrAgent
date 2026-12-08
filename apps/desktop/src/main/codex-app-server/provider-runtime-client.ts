@@ -40,7 +40,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   recoverInvalidPersistedResponseMessageIds: "thread",
   onRealtimeEvent: "subscribe",
   onRealtimeDisconnect: "subscribe",
-  startDirectorWorker: "primary",
+  startDirectorWorker: "model",
   isDirectorWorker: "primary",
   startRealtime: "thread",
   stopRealtime: "threadId",
@@ -151,7 +151,7 @@ const PERSISTED_OPERATIONS = new Set<Method>([
 ]);
 const PROVIDER_WORK = new Set<Method>([
   "startThread", "forkThread", "startTurn", "steerTurn", "startReview", "compactThread",
-  "startRealtime", "appendRealtimeText", "runHelperToolTurn",
+  "startRealtime", "appendRealtimeText", "runHelperToolTurn", "startDirectorWorker",
 ]);
 
 function providerAllowsModel(provider: CodexModelProviderSettings, model: string): boolean {
@@ -310,7 +310,7 @@ export function createProviderRuntimeClient(
     // The qualifier selects the runtime. Its own model catalog contains upstream IDs.
     const result = await invoke(client, method, exactProviderModel || titleSelection
       ? [{ ...params, model: selectedModel }, ...args.slice(1)] : args);
-    observe(result, client === primary ? undefined : provider);
+    if (method !== "startDirectorWorker") observe(result, client === primary ? undefined : provider);
     if (titleHelper && settings) {
       const value = record(result);
       if (typeof value?.model === "string") {
@@ -351,6 +351,8 @@ export function createProviderRuntimeClient(
         || typeof Reflect.get(target, property, target) !== "function") return Reflect.get(target, property, target);
       const method = property as Method;
       const route = ROUTES[method];
+      if (method === "isDirectorWorker") return (threadId: string) =>
+        primary.isDirectorWorker(threadId) || [...runtimes.values()].some((client) => client.isDirectorWorker(threadId));
       if (route === "provider") return providerForThread;
       if (route === "reportedProvider") return reportedProviderForThread;
       if (route === "subscribe") return (...args: unknown[]) => {

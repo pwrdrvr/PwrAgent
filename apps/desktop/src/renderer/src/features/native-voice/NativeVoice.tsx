@@ -77,7 +77,7 @@ export function useNativeVoiceNotices(
 }
 
 export function isVoiceActive(view: VoiceView): boolean {
-  return view.status !== "idle" && view.status !== "error";
+  return view.directorRetiringAfterError === true || (view.status !== "idle" && view.status !== "error");
 }
 
 export function voiceStateLabel(view: VoiceView): string {

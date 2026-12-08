@@ -405,7 +405,7 @@ function DirectorVoiceState({ action, controller, ended, view }: {
   const muted = !ended && view.status === "listening" && view.muted;
   const label = ended
     ? view.endedAfterAway ? "Ended while you were away" : view.endedAfterReply ? "Ended after the reply" : "Voice ended"
-    : view.status === "stopping" && view.audioEndedAt ? "Finishing Director request…"
+    : (view.directorRetiringAfterError && view.status === "error") || (view.status === "stopping" && view.audioEndedAt) ? "Finishing Director request…"
     : live ? "Microphone live" : muted ? "Muted" : voiceStateLabel(view);
   return (
     <p

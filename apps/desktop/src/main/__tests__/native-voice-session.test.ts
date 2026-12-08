@@ -506,3 +506,22 @@ it("fences an old disconnect after a replacement Director session starts", async
   await manager.stop(1, request);
   expect(f.backend.stop).toHaveBeenCalledExactlyOnceWith("second-worker");
 });
+
+it("retries a transient retirement error after the owner closes", async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const request = { sessionId: "closing", sdp: f.request.sdp, mode: "director" as const };
+    vi.mocked(f.director.retire).mockRejectedValueOnce(new Error("Transient read failure"));
+    await f.manager.start(1, request, f.emit);
+    await f.manager.stopOwner(1).catch(() => undefined);
+    expect(f.manager.active).toBe(true);
+    await expect(f.manager.start(2, request, f.emit)).rejects.toThrow("already open");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(f.manager.active).toBe(false);
+    expect(f.backend.stop).toHaveBeenCalledOnce();
+    expect(f.director.retire).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});

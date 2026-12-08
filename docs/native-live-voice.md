@@ -310,8 +310,10 @@ drains its turn and pending requests before the owner admits another call.
 The owner checks App Server status to reconcile a missing terminal event,
 then calls `thread/unsubscribe`. The worker's thread-local unload delay is
 zero. Confirmed App Server disconnection also ends ownership and cancels
-pending questions. Window teardown cancels questions the operator can no
-longer answer. Worker teardown sends no interrupt to a coding turn, and work
+pending questions. An audio error keeps the panel actionable until retirement
+finishes. Window teardown cancels questions the operator can no longer answer,
+and the owner retries failed cleanup with bounded backoff. Worker teardown
+sends no interrupt to a coding turn, and work
 already sent to another thread continues there.
 
 The window owns the voice controller. The composer and the director panel
