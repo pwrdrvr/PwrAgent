@@ -946,7 +946,7 @@ describe("federation search and archived summary projection policies", () => {
 
         const agent = compacted.agent as Record<string, unknown>;
         for (const [key, policy] of Object.entries(NAVIGATION_SEARCH_AGENT_POLICY)) {
-          if (policy === "forward") {
+          if (policy === "forward" || policy === "excerpt") {
             expect(agent[key]).toEqual((summary.agent as Record<string, unknown>)[key]);
           } else if (policy === "strip") {
             expect(Object.prototype.hasOwnProperty.call(agent, key)).toBe(false);
