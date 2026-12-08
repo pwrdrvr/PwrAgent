@@ -1,4 +1,7 @@
-import { mainBoundaryTripwire } from "@pwragent/shared/boundary-tripwire";
+import {
+  mainBoundaryTripwire,
+  type BoundaryTripwireRegistry,
+} from "@pwragent/shared/boundary-tripwire";
 import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
 import {
   assertNever,
@@ -7,6 +10,7 @@ import {
   isPwrSnapResourceUri,
   MAX_TRANSCRIPT_IMAGE_BYTES,
   normalizeRenderableDynamicToolImageUrl,
+  normalizeSafeToolImageUrl,
   parseTranscriptImageUrl,
   TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
 } from "@pwragent/shared/transcript-image-sources";
@@ -836,6 +840,166 @@ export function sanitizeFederatedNotificationImageContent(
       },
     },
   } as AgentEvent["notification"];
+}
+
+function classifyFederatedImagePartUrl(
+  url: string,
+): "protocol-url" | "embedded-image" | undefined {
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+    case "federated":
+    case "malformed-protocol":
+      return "protocol-url";
+    case "inline-data":
+    case "remote-http":
+      return "embedded-image";
+    case "file":
+    case "blob":
+    case "other":
+      return undefined;
+    default:
+      return assertNever(parsed, "classifyFederatedImagePartUrl");
+  }
+}
+
+function normalizeFederatedToolImageUrl(value: string): string | undefined {
+  return normalizeSafeToolImageUrl(value, {
+    allowFile: true,
+    allowProtocol: "all",
+    allowPwrSnap: true,
+  });
+}
+
+function markdownContainsTranscriptImageProtocolDestination(text: string): boolean {
+  // Fast bailout: prose without the protocol scheme or CommonMark link/image
+  // syntax never needs Markdown AST parsing.
+  if (!text.toLowerCase().includes(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`)) {
+    return false;
+  }
+  if (!text.includes("](") && !text.includes("]:") && !text.includes("<")) {
+    return false;
+  }
+  const tree = fromMarkdown(text) as unknown as MdastLikeNode;
+  const definitions = new Map<string, string>();
+  const collectDefinitions = (node: MdastLikeNode): void => {
+    if (node.type === "definition" && typeof node.identifier === "string" && typeof node.url === "string") {
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) {
+        definitions.set(key, node.url);
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        collectDefinitions(child);
+      }
+    }
+  };
+  collectDefinitions(tree);
+
+  let found = false;
+  const walk = (node: MdastLikeNode): void => {
+    if (found) return;
+    if (node.type === "image" || node.type === "link") {
+      const destination = typeof node.url === "string" ? node.url : "";
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    } else if (node.type === "imageReference" || node.type === "linkReference") {
+      const destination = typeof node.identifier === "string"
+        ? definitions.get(node.identifier.toLowerCase())
+        : undefined;
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+        if (found) return;
+      }
+    }
+  };
+  walk(tree);
+  return found;
+}
+
+/**
+ * Flags incoming federated `item/completed` events whose payload carries
+ * owner-materializable images (`imageView`, `imageGeneration`, `pwragent-image://`
+ * protocol references, or embedded renderable image parts) yet arrived with
+ * `rendererImageParts === undefined`.
+ *
+ * Explicit `rendererImageParts: []` (e.g. blocked local image views) and plain
+ * markdown text referencing unmaterialized local paths or mentioning the
+ * protocol scheme in prose/code stay silent.
+ */
+export function observeFederatedCompletedItemRendererImageParts(
+  event: AgentEvent,
+  registry: BoundaryTripwireRegistry = mainBoundaryTripwire,
+): void {
+  if (
+    event.federationTarget?.scope !== "remote"
+    || event.notification.method !== "item/completed"
+    || event.rendererImageParts !== undefined
+  ) {
+    return;
+  }
+  const item = event.notification.params.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return;
+  }
+  const record = item as Record<string, unknown>;
+  if (typeof record.id !== "string") {
+    return;
+  }
+
+  let detailCode: "image-view" | "image-generation" | "protocol-url" | "embedded-image" | undefined;
+  if (event.backend === "codex" && record.type === "imageView") {
+    detailCode = "image-view";
+  } else if (event.backend === "codex" && record.type === "imageGeneration") {
+    detailCode = "image-generation";
+  } else {
+    const isMessage = record.type === "agentMessage"
+      && (typeof record.text === "string" || Array.isArray(record.content));
+    if (
+      isMessage
+      && typeof record.text === "string"
+      && markdownContainsTranscriptImageProtocolDestination(record.text)
+    ) {
+      detailCode = "protocol-url";
+    }
+    if (!detailCode) {
+      const candidateParts = [
+        ...(isMessage ? readCompletedItemImageParts(record.content) : []),
+        ...codexToolResultImageParts(record, {
+          normalizeDynamicImageUrl: normalizeFederatedToolImageUrl,
+        }),
+        ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeFederatedToolImageUrl)),
+      ];
+      for (const part of candidateParts) {
+        const classified = classifyFederatedImagePartUrl(part.url);
+        if (classified === "protocol-url") {
+          detailCode = "protocol-url";
+          break;
+        }
+        if (classified === "embedded-image") {
+          detailCode = "embedded-image";
+        }
+      }
+    }
+  }
+
+  if (detailCode) {
+    registry.record({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "missing-renderer-image-parts",
+      detailCode,
+    });
+  }
 }
 
 const DEFAULT_FEDERATED_IMAGE_CACHE_MAX_ENTRIES = 64;

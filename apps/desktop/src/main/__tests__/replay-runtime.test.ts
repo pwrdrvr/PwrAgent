@@ -20,6 +20,7 @@ afterEach(() => {
   delete process.env[REPLAY_FIXTURE_PATH_ENV];
   delete globalThis.__PWRAGENT_REPLAY_DRIVER__;
   delete globalThis.__PWRAGENT_E2E_MAIN_PROCESS_TIMING__;
+  delete globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__;
   listingDiagnostics.setEnabled(false);
   listingDiagnostics.setEnabled(false, "replay");
 

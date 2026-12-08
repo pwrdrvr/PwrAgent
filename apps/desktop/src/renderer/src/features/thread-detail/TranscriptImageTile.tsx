@@ -10,10 +10,13 @@ import {
   type ReactNode,
 } from "react";
 import {
+  assertNever,
+  parseTranscriptImageUrl,
   transcriptImageUnavailableReason,
   unwrapTranscriptImageProtocolSourceUrl,
 } from "@pwragent/shared/transcript-image-sources";
 import type { AppServerThreadImagePart } from "@pwragent/shared/contracts/normalized-app-server";
+import { rendererBoundaryTripwire } from "../../lib/boundary-tripwire";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptImage } from "./TranscriptImage";
@@ -30,6 +33,27 @@ import {
 } from "./transcript-image-layout";
 
 const MOSAIC_TOP_CROP_MIN_HEIGHT_RATIO = 1.25;
+
+function classifyMalformedProtocolImageUrl(
+  url: string,
+): "malformed-protocol" | "federated" | undefined {
+  const parsed = parseTranscriptImageUrl(url);
+  switch (parsed.kind) {
+    case "local-file":
+    case "file":
+    case "inline-data":
+    case "remote-http":
+    case "blob":
+    case "other":
+      return undefined;
+    case "federated":
+      return parsed.ownerImage ? undefined : "federated";
+    case "malformed-protocol":
+      return "malformed-protocol";
+    default:
+      return assertNever(parsed, "classifyMalformedProtocolImageUrl");
+  }
+}
 
 export type TranscriptImageTileLayoutMode =
   | "single"
@@ -218,7 +242,22 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
       : undefined,
     [fluid, layoutMetadata],
   );
-  const failed = failedSrc === props.imagePart.url;
+  // Nothing can serve these bytes here, so `url` is never loaded.
+  const unavailableReason = transcriptImageUnavailableReason(props.imagePart);
+  const malformedProtocolDetail = unavailableReason
+    ? undefined
+    : classifyMalformedProtocolImageUrl(props.imagePart.url);
+  useEffect(() => {
+    if (!malformedProtocolDetail) return;
+    rendererBoundaryTripwire.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "malformed-protocol-url",
+      detailCode: malformedProtocolDetail,
+    });
+  }, [malformedProtocolDetail, props.imagePart.url]);
+
+  const failed = failedSrc === props.imagePart.url || malformedProtocolDetail !== undefined;
   const sourceLabel = useMemo(
     () => formatTranscriptImageSourceLabel(props.imagePart.url),
     [props.imagePart.url],
@@ -230,8 +269,6 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
     ? { gridColumn: `span ${props.gridSpan}` }
     : undefined;
 
-  // Nothing can serve these bytes here, so `url` is never loaded.
-  const unavailableReason = transcriptImageUnavailableReason(props.imagePart);
   if (unavailableReason) {
     return (
       <span
@@ -434,7 +471,7 @@ function ContinuationTriangle(props: {
 function formatTranscriptImageSourceLabel(url: string): string {
   const resolvedUrl = unwrapTranscriptImageProtocolSourceUrl(url) ?? url;
 
-  if (!resolvedUrl.startsWith("file://")) {
+  if (parseTranscriptImageUrl(resolvedUrl).kind !== "file") {
     return resolvedUrl;
   }
 

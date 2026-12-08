@@ -4,7 +4,9 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BoundaryTripwireError } from "@pwragent/shared/boundary-tripwire";
 import { ThreadMarkdown } from "../../features/thread-detail/ThreadMarkdown";
+import { TranscriptImageTile } from "../../features/thread-detail/TranscriptImageTile";
 import { rendererBoundaryTripwire } from "../boundary-tripwire";
+import { copyImage } from "../copy-image";
 import { loadImageBlob } from "../load-image-blob";
 
 describe("renderer boundary tripwires", () => {
@@ -19,6 +21,7 @@ describe("renderer boundary tripwires", () => {
     rendererBoundaryTripwire.clear();
     vi.unstubAllGlobals();
     delete (window as Window & { pwragent?: unknown }).pwragent;
+    delete (navigator as { clipboard?: unknown }).clipboard;
   });
 
   it("records and throws in strict mode when pwragent-image:// escapes to fetch without readTranscriptImage", async () => {
@@ -125,6 +128,100 @@ describe("renderer boundary tripwires", () => {
       kind: "markdown-image-literal-fallback",
       surface: "renderer",
       reason: "protocol-url-unmatched",
+    });
+  });
+
+  it("guards malformed protocol URLs in TranscriptImageTile without rendering an img element or leaking content", () => {
+    const validLocalUrl = `pwragent-image://file/${encodeURIComponent("file:///tmp/valid.png")}`;
+    render(
+      <TranscriptImageTile
+        imageNumber={1}
+        imagePart={{ type: "image", url: validLocalUrl, alt: "Valid local" }}
+      />,
+    );
+    expect(rendererBoundaryTripwire.snapshot().total).toBe(0);
+    cleanup();
+
+    const malformedUrl = "pwragent-image://unknown/owner-secret.png";
+    const { container } = render(
+      <StrictMode>
+        <TranscriptImageTile
+          imageNumber={1}
+          imagePart={{ type: "image", url: malformedUrl, alt: "Broken protocol" }}
+        />
+      </StrictMode>,
+    );
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector(".transcript-message__image-fallback")).not.toBeNull();
+    const snap = rendererBoundaryTripwire.snapshot();
+    expect(snap.countsByKind["image-protocol-fetch-escape"]).toBeGreaterThanOrEqual(1);
+    expect(snap.events.at(-1)).toMatchObject({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "malformed-protocol-url",
+      detailCode: "malformed-protocol",
+    });
+    expect(JSON.stringify(snap)).not.toContain("owner-secret.png");
+    cleanup();
+
+    rendererBoundaryTripwire.clear();
+    const malformedFederated = "pwragent-image://federation/peer_secret/not-a-valid-owner-url";
+    const { container: fedContainer } = render(
+      <TranscriptImageTile
+        imageNumber={2}
+        imagePart={{ type: "image", url: malformedFederated, alt: "Malformed federated" }}
+      />,
+    );
+    expect(fedContainer.querySelector("img")).toBeNull();
+    expect(fedContainer.querySelector(".transcript-message__image-fallback")).not.toBeNull();
+    const fedSnap = rendererBoundaryTripwire.snapshot();
+    expect(fedSnap.countsByKind["image-protocol-fetch-escape"]).toBe(1);
+    expect(fedSnap.events[0]).toMatchObject({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "malformed-protocol-url",
+      detailCode: "federated",
+    });
+    expect(JSON.stringify(fedSnap)).not.toContain("peer_secret");
+  });
+
+  it("blocks malformed protocol URLs and raw file:// URLs in copyImage and records malformed protocol URLs in loadImageBlob", async () => {
+    const write = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write } });
+    vi.stubGlobal("ClipboardItem", class { constructor(public data: Record<string, Blob>) {} });
+    const readTranscriptImage = vi.fn().mockRejectedValue(new Error("Invalid transcript image URL"));
+    (window as Window & { pwragent?: unknown }).pwragent = { readTranscriptImage };
+    const fetchImage = vi.fn();
+    vi.stubGlobal("fetch", fetchImage);
+
+    // 1. copyImage rejects malformed protocol URLs and raw file:// before IPC/fetch.
+    await expect(copyImage("pwragent-image://unknown/secret.png")).rejects.toThrow("Invalid transcript image URL");
+    await expect(copyImage("pwragent-image://federation/owner_secret/bad")).rejects.toThrow("Invalid transcript image URL");
+    await expect(copyImage("file:///Users/owner/secret.png")).rejects.toThrow("Unsupported transcript image URL");
+    expect(readTranscriptImage).not.toHaveBeenCalled();
+    expect(fetchImage).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+
+    const copySnap = rendererBoundaryTripwire.snapshot();
+    expect(copySnap.countsByKind["image-protocol-fetch-escape"]).toBe(3);
+    expect(copySnap.events.map((e) => e.detailCode)).toEqual(["malformed-protocol", "federated", "file"]);
+    expect(JSON.stringify(copySnap)).not.toContain("secret.png");
+    expect(JSON.stringify(copySnap)).not.toContain("owner_secret");
+
+    await expect(
+      rendererBoundaryTripwire.withStrict(() => copyImage("file:///Users/owner/secret.png")),
+    ).rejects.toBeInstanceOf(BoundaryTripwireError);
+
+    // 2. loadImageBlob records malformed protocol URLs even when readTranscriptImage is present.
+    rendererBoundaryTripwire.clear();
+    await expect(
+      rendererBoundaryTripwire.withStrict(() => loadImageBlob("pwragent-image://unknown/secret.png")),
+    ).rejects.toBeInstanceOf(BoundaryTripwireError);
+    expect(rendererBoundaryTripwire.snapshot().events[0]).toMatchObject({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "malformed-protocol-url",
+      detailCode: "malformed-protocol",
     });
   });
 

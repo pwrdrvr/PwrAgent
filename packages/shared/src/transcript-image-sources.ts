@@ -14,6 +14,15 @@ type ParsedUrl = {
   password: string;
 };
 declare const URL: new (input: string) => ParsedUrl;
+const NATIVE_URL_CTOR = typeof URL === "function" ? URL : undefined;
+
+function parseWhatwgUrl(input: string): ParsedUrl {
+  const Ctor = typeof URL === "function" ? URL : NATIVE_URL_CTOR;
+  if (!Ctor) {
+    throw new TypeError("URL constructor unavailable");
+  }
+  return new Ctor(input);
+}
 
 /** Custom Electron protocol scheme for owner- and federation-served transcript images. */
 export const TRANSCRIPT_IMAGE_PROTOCOL_SCHEME = "pwragent-image";
@@ -186,7 +195,7 @@ function parseLocalTranscriptImageUrl(
   }
   let parsed: ParsedUrl;
   try {
-    parsed = new URL(rawUrl);
+    parsed = parseWhatwgUrl(rawUrl);
   } catch {
     return undefined;
   }
@@ -249,7 +258,7 @@ export function parseTranscriptImageUrl(rawUrl: string): ParsedTranscriptImageUr
     }
     let parsed: ParsedUrl;
     try {
-      parsed = new URL(rawUrl);
+      parsed = parseWhatwgUrl(rawUrl);
     } catch {
       return { kind: "malformed-protocol", rawUrl };
     }
@@ -285,7 +294,7 @@ export function parseTranscriptImageUrl(rawUrl: string): ParsedTranscriptImageUr
   }
   if (scheme === "http:" || scheme === "https:") {
     try {
-      const parsed = new URL(rawUrl);
+      const parsed = parseWhatwgUrl(rawUrl);
       if (parsed.protocol === "http:" || parsed.protocol === "https:") {
         return { kind: "remote-http", protocol: parsed.protocol, rawUrl };
       }
@@ -509,7 +518,7 @@ export function normalizeSafeToolImageUrl(
         return undefined;
       }
       try {
-        const parsedFileUrl = new URL(trimmed);
+        const parsedFileUrl = parseWhatwgUrl(trimmed);
         return parsedFileUrl.protocol === "file:" ? parsedFileUrl.href : undefined;
       } catch {
         return undefined;
@@ -804,7 +813,7 @@ export function isPwrSnapResourceUri(value: string): boolean {
   if (value.length > MAX_PWRSNAP_RESOURCE_URI_LENGTH) return false;
   let parsed: ParsedUrl;
   try {
-    parsed = new URL(value);
+    parsed = parseWhatwgUrl(value);
   } catch {
     return false;
   }
@@ -825,7 +834,7 @@ export function isLegacyPwrSnapMediaUrl(value: string): boolean {
 
   let parsed: ParsedUrl;
   try {
-    parsed = new URL(value);
+    parsed = parseWhatwgUrl(value);
   } catch {
     return false;
   }

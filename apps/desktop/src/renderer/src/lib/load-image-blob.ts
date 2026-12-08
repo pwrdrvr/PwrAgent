@@ -55,6 +55,17 @@ export async function loadImageBlob(src: string, signal?: AbortSignal): Promise<
   const readTranscriptImage = getDesktopApi()?.readTranscriptImage;
   const parsed = parseTranscriptImageUrl(src);
   const isProtocolUrl = isTranscriptImageProtocolKind(parsed);
+  const isMalformedProtocolUrl =
+    parsed.kind === "malformed-protocol"
+    || (parsed.kind === "federated" && parsed.ownerImage === undefined);
+  if (isMalformedProtocolUrl) {
+    rendererBoundaryTripwire.record({
+      kind: "image-protocol-fetch-escape",
+      surface: "renderer",
+      reason: "malformed-protocol-url",
+      detailCode: parsed.kind,
+    });
+  }
   if (isProtocolUrl && readTranscriptImage) {
     const image = await readTranscriptImage(src);
     if (signal?.aborted) throw new DOMException("Image load aborted", "AbortError");
@@ -65,11 +76,11 @@ export async function loadImageBlob(src: string, signal?: AbortSignal): Promise<
     }
     return new Blob([bytes], { type: image.mimeType });
   }
-  if (isProtocolUrl) {
+  if (isProtocolUrl && !isMalformedProtocolUrl) {
     rendererBoundaryTripwire.record({
       kind: "image-protocol-fetch-escape",
       surface: "renderer",
-      reason: parsed.kind === "malformed-protocol" ? "malformed-protocol-url" : "missing-ipc-bridge",
+      reason: "missing-ipc-bridge",
       detailCode: parsed.kind,
     });
   }
