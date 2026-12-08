@@ -1,7 +1,10 @@
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { githubRestApiRoot } from "@pwragent/shared/forge-hosts";
 import {
-  GITHUB_MCP_HOSTED_URL,
+  GITHUB_MCP_PUBLIC_HOST,
+  githubMcpHost,
   githubMcpHostedHeaders,
+  githubMcpHostedUrl,
   type GithubMcpAccountCheck,
   type GithubMcpAccountSource,
   type GithubMcpSettings,
@@ -12,17 +15,19 @@ import {
  *
  * Two sources, one state machine:
  *
- * - `gh_cli`: ask the GitHub CLI for its github.com token. No `gh` is
- *   `gh_missing`; a `gh` that answers with nothing or fails is `signed_out`.
- *   The token is read on every connect and never stored, so `gh auth
- *   refresh` or a switch of account applies to the next connect.
+ * - `gh_cli`: ask the GitHub CLI for its token for the connection's host
+ *   (default `github.com`). No `gh` is `gh_missing`; a `gh` that answers with
+ *   nothing or fails is `signed_out`. The token is read on every connect and
+ *   never stored, so `gh auth refresh` or a switch of account applies to the
+ *   next connect.
  * - `token`: a pasted token, or the one stored encrypted for the connection.
  *   None, or one storage cannot give back, is `token_missing`.
  *
- * A token that was read is then shown to GitHub once (`GET /user`): 401 is
- * `rejected`; any other failure is `unreachable`, which does not block,
- * because the MCP server may still answer; success is `ready`, with the
- * login and the classic scopes GitHub reported.
+ * A token that was read is then shown to the target GitHub host once
+ * (`GET <restRoot>/user`): 401 is `rejected`; any other failure is
+ * `unreachable`, which does not block, because the MCP server may still
+ * answer; success is `ready`, with the login and the classic scopes GitHub
+ * reported.
  *
  * The token is returned to the caller that will send it and to nothing else:
  * no check result, message or log line carries it.
@@ -30,16 +35,20 @@ import {
 
 export const GITHUB_API_USER_URL = "https://api.github.com/user";
 const ACCOUNT_CHECK_TIMEOUT_MS = 10_000;
-/** A github.com login, or an app's bot login. */
-const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
+/** A GitHub login (including GHE EMU underscore logins and app bot logins). */
+const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,99})(?:\[bot\])?$/;
 const GITHUB_SCOPE = /^[a-z][a-z_:]{0,63}$/;
 const MAX_TOKEN_LENGTH = 1_024;
+
+export function githubMcpApiUserUrl(host: string = GITHUB_MCP_PUBLIC_HOST): string {
+  return `${githubRestApiRoot(host)}/user`;
+}
 
 export type GithubMcpTokenSources = {
   /** The `gh` executable, or undefined when none is installed. */
   findGh: () => Promise<string | undefined>;
-  /** `gh`'s github.com token. Null or a throw means it is signed out. */
-  readGhToken: (command: string) => Promise<string | null>;
+  /** `gh`'s token for `host` (default `github.com`). Null or a throw means signed out. */
+  readGhToken: (command: string, host: string) => Promise<string | null>;
   /** The connection's stored token, or undefined. Throws when unreadable. */
   readStoredToken: () => Promise<string | undefined>;
 };
@@ -71,6 +80,7 @@ export async function readGithubMcpToken(
   source: GithubMcpAccountSource,
   sources: GithubMcpTokenSources,
   pastedToken?: string,
+  host: string = GITHUB_MCP_PUBLIC_HOST,
 ): Promise<GithubMcpTokenRead> {
   if (source === "token") {
     if (pastedToken) return { ok: true, token: pastedToken };
@@ -87,7 +97,7 @@ export async function readGithubMcpToken(
   if (!command) return { ok: false, state: "gh_missing" };
   let token: string | null;
   try {
-    token = await sources.readGhToken(command);
+    token = await sources.readGhToken(command, githubMcpHost({ host }));
   } catch {
     // The error can quote gh's output, which can hold a token. Drop it.
     return { ok: false, state: "signed_out" };
@@ -116,10 +126,11 @@ export async function describeGithubMcpToken(
   token: string,
   fetchFn: FetchLike,
   signal?: AbortSignal,
+  host: string = GITHUB_MCP_PUBLIC_HOST,
 ): Promise<GithubMcpAccountCheck> {
   let response: Response;
   try {
-    response = await fetchFn(GITHUB_API_USER_URL, {
+    response = await fetchFn(githubMcpApiUserUrl(host), {
       method: "GET",
       headers: {
         accept: "application/vnd.github+json",
@@ -163,28 +174,33 @@ export async function checkGithubMcpAccount(
   source: GithubMcpAccountSource,
   sources: GithubMcpTokenSources,
   fetchFn: FetchLike,
-  options: { pastedToken?: string; signal?: AbortSignal } = {},
+  options: { pastedToken?: string; signal?: AbortSignal; host?: string } = {},
 ): Promise<{ check: GithubMcpAccountCheck; token?: string }> {
-  const read = await readGithubMcpToken(source, sources, options.pastedToken);
+  const host = githubMcpHost({ host: options.host });
+  const read = await readGithubMcpToken(source, sources, options.pastedToken, host);
   if (!read.ok) return { check: { source, state: read.state } };
   return {
-    check: await describeGithubMcpToken(source, read.token, fetchFn, options.signal),
+    check: await describeGithubMcpToken(source, read.token, fetchFn, options.signal, host),
     token: read.token,
   };
 }
 
 /**
  * The fetch a hosted GitHub session sends through. The token and GitHub's
- * configuration headers go only to GitHub's MCP origin; a request anywhere
+ * configuration headers go only to that host's MCP origin; a request anywhere
  * else is passed on bare, and `fetchFn` (the gateway's safe fetch) strips
  * credentials from a cross-origin redirect as well.
  */
 export function githubMcpHostedFetch(
   fetchFn: FetchLike,
   token: string,
-  settings: Pick<GithubMcpSettings, "toolsets" | "readOnly" | "skills">,
+  settings: Pick<GithubMcpSettings, "host" | "toolsets" | "readOnly" | "skills">,
 ): FetchLike {
-  const origin = new URL(GITHUB_MCP_HOSTED_URL).origin;
+  const hostedUrl = githubMcpHostedUrl(githubMcpHost(settings));
+  if (!hostedUrl) {
+    throw new Error(`GitHub hosts no MCP server for ${githubMcpHost(settings)}.`);
+  }
+  const origin = new URL(hostedUrl).origin;
   const extra = githubMcpHostedHeaders(settings);
   return async (input, init) => {
     if (new URL(input).origin !== origin) return await fetchFn(input, init);

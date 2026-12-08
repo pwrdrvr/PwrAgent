@@ -7,7 +7,9 @@ import {
   type McpConnectionStatus,
   type ScanAgentMcpConfigsResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
+import { GITHUB_MCP_PUBLIC_HOST, GITHUB_MCP_TOKEN_ENV } from "@pwragent/shared/github-mcp";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { GithubSetupPrefill } from "./GithubConnectionForm";
 import { tildifyPath } from "../../lib/tildify-path";
 import { McpServerIconBadge } from "./McpServerIconBadge";
 
@@ -68,7 +70,7 @@ export function AgentMcpImportView(props: {
   disabled: boolean;
   onCopied: (connections: McpConnectionStatus | readonly McpConnectionStatus[], authorize?: boolean) => Promise<void>;
   onOpenCustom: (candidate: AgentMcpImportCandidate) => void;
-  onOpenGithub: (name?: string) => void;
+  onOpenGithub: (prefill?: GithubSetupPrefill) => void;
   onShowExisting: (connectionId: string) => void;
   onOpenBlankCustom: () => void;
 }) {
@@ -435,9 +437,25 @@ export function AgentMcpImportView(props: {
                               className="button button--secondary"
                               disabled={busy}
                               type="button"
-                              onClick={() => props.onOpenGithub(candidate.serverName)}
+                              onClick={() => {
+                                const hint = candidate.githubHint;
+                                const host = hint?.host ?? GITHUB_MCP_PUBLIC_HOST;
+                                const droppedToken = Boolean(
+                                  candidate.env?.some((entry) => entry.name === GITHUB_MCP_TOKEN_ENV && entry.hasValue),
+                                );
+                                props.onOpenGithub({
+                                  name: candidate.serverName,
+                                  host,
+                                  server: hint?.server ?? "hosted",
+                                  ...(hint?.command ? { command: hint.command } : {}),
+                                  enterprise: host !== GITHUB_MCP_PUBLIC_HOST,
+                                  ...(droppedToken ? { importedTokenDropped: true } : {}),
+                                });
+                              }}
                             >
-                              Set up GitHub
+                              {candidate.githubHint && candidate.githubHint.host !== GITHUB_MCP_PUBLIC_HOST
+                                ? "Set up GitHub Enterprise"
+                                : "Set up GitHub"}
                             </button>
                           ) : candidate.importHint === "missing_secret_value" ? (
                             <button

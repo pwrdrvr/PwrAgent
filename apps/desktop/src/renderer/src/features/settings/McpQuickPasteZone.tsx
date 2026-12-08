@@ -1,6 +1,11 @@
 import { useId, useState } from "react";
 import { formatMcpCommandLine } from "@pwragent/shared/contracts/mcp-connections";
-import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
+import {
+  GITHUB_MCP_PUBLIC_HOST,
+  extractGithubMcpStdioHost,
+  githubMcpServerUrlHost,
+} from "@pwragent/shared/github-mcp";
+import type { GithubSetupPrefill } from "./GithubConnectionForm";
 import {
   parseMcpPaste,
   type McpPasteSourceFormat,
@@ -55,7 +60,7 @@ export function McpQuickPasteZone(props: {
   disabled: boolean;
   onApplyDraft: (draft: ParsedMcpConnectionDraft, format: McpPasteSourceFormat) => void;
   onBatchAdd?: (items: QuickPasteBatchItem[]) => Promise<QuickPasteBatchResult>;
-  onOpenGithub?: (name?: string) => void;
+  onOpenGithub?: (prefill?: GithubSetupPrefill) => void;
 }) {
   const inputId = useId();
   const hintId = useId();
@@ -65,7 +70,7 @@ export function McpQuickPasteZone(props: {
     format: McpPasteSourceFormat;
     summary: string;
     warnings: string[];
-    githubName?: string;
+    githubPrefill?: GithubSetupPrefill;
   }>();
   const [multiDrafts, setMultiDrafts] = useState<{
     format: McpPasteSourceFormat;
@@ -103,14 +108,32 @@ export function McpQuickPasteZone(props: {
       const secretNote = secrets > 0
         ? ` · ${secrets} ${secrets === 1 ? "secret field" : "secret fields"} routed to encrypted vault`
         : "";
+      const remoteGithubHost = draft.kind === "remote" ? githubMcpServerUrlHost(draft.serverUrl) : undefined;
+      const stdioGithub = draft.kind === "stdio"
+        ? extractGithubMcpStdioHost({ command: draft.command, args: draft.args, env: draft.env })
+        : undefined;
+      const githubPrefill: GithubSetupPrefill | undefined = remoteGithubHost
+        ? {
+            name: draft.suggestedName,
+            host: remoteGithubHost,
+            server: "hosted",
+            enterprise: remoteGithubHost !== GITHUB_MCP_PUBLIC_HOST,
+          }
+        : stdioGithub
+          ? {
+              name: draft.suggestedName,
+              host: stdioGithub.host,
+              server: "local",
+              ...(stdioGithub.command ? { command: stdioGithub.command } : {}),
+              enterprise: stdioGithub.host !== GITHUB_MCP_PUBLIC_HOST,
+            }
+          : undefined;
       setMultiDrafts(undefined);
       setStatus({
         format: result.format,
         summary: `Filled from ${formatLabel}${headerNote}${secretNote}.`,
         warnings: [...result.warnings, ...draft.warnings],
-        ...(draft.kind === "remote" && isGithubMcpServerUrl(draft.serverUrl)
-          ? { githubName: draft.suggestedName }
-          : {}),
+        ...(githubPrefill ? { githubPrefill } : {}),
       });
       props.onApplyDraft(draft, result.format);
       return;
@@ -119,10 +142,14 @@ export function McpQuickPasteZone(props: {
     // Multi-server JSON paste: pre-select drafts without placeholders, warnings, or GitHub hosted URLs.
     const defaultSelected = new Set<number>();
     result.drafts.forEach((draft, index) => {
+      const isGithubDraft =
+        (draft.kind === "remote" && githubMcpServerUrlHost(draft.serverUrl) !== undefined)
+        || (draft.kind === "stdio"
+          && extractGithubMcpStdioHost({ command: draft.command, args: draft.args, env: draft.env }) !== undefined);
       const blocked =
         draftHasPlaceholders(draft)
         || draft.warnings.length > 0
-        || (draft.kind === "remote" && isGithubMcpServerUrl(draft.serverUrl))
+        || isGithubDraft
         || (draft.kind === "remote" && draft.headers.some((h) => h.secret && !h.value.trim()))
         || (draft.kind === "stdio" && draft.env.some((e) => e.secret && !e.value.trim()));
       if (!blocked) defaultSelected.add(index);
@@ -269,14 +296,14 @@ export function McpQuickPasteZone(props: {
       {status ? (
         <div className="settings-mcp-paste__status" role="status">
           <span className="settings-mcp-paste__status-text">{status.summary}</span>
-          {status.githubName && props.onOpenGithub ? (
+          {status.githubPrefill && props.onOpenGithub ? (
             <button
               className="button button--secondary"
               disabled={disabled}
               type="button"
-              onClick={() => props.onOpenGithub?.(status.githubName)}
+              onClick={() => props.onOpenGithub?.(status.githubPrefill)}
             >
-              Set up GitHub
+              {status.githubPrefill.enterprise ? "Set up GitHub Enterprise" : "Set up GitHub"}
             </button>
           ) : null}
           {status.warnings.length > 0 ? (

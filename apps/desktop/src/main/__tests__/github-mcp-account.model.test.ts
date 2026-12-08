@@ -170,6 +170,57 @@ describe("githubMcpHostedFetch", () => {
     expect(requests[1]!.headers.get("authorization")).toBeNull();
     expect(requests[1]!.headers.get("x-mcp-toolsets")).toBeNull();
   });
+
+  it("scopes hosted requests to a GHE.com tenant's copilot-api origin and refuses Enterprise Server", async () => {
+    const requests: Array<{ url: string; headers: Headers }> = [];
+    const fetchFn = async (input: string | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), headers: new Headers(init?.headers) });
+      return new Response("{}");
+    };
+    const send = githubMcpHostedFetch(fetchFn, "gho_tenant123", {
+      host: "acme.ghe.com",
+      toolsets: ["context", "repos"],
+      readOnly: false,
+      skills: true,
+    });
+    await send(new URL("https://copilot-api.acme.ghe.com/mcp"), { headers: { accept: "application/json" } });
+    await send(new URL("https://api.githubcopilot.com/mcp/"), { headers: { accept: "application/json" } });
+    expect(requests[0]!.headers.get("authorization")).toBe("Bearer gho_tenant123");
+    expect(requests[0]!.headers.get("x-mcp-toolsets")).toBe("context,repos");
+    expect(requests[1]!.headers.get("authorization")).toBeNull();
+
+    expect(() => githubMcpHostedFetch(fetchFn, "gho_ghes", {
+      host: "github.acme.com",
+      toolsets: ["context"],
+      readOnly: false,
+      skills: true,
+    })).toThrow(/hosts no MCP server/);
+  });
+
+  it("checks GHE.com tenant and Enterprise Server accounts against their REST roots and accepts EMU underscore logins", async () => {
+    const seen: string[] = [];
+    const fetchFn = async (input: string | URL) => {
+      seen.push(String(input));
+      return new Response(JSON.stringify({ login: "slee_acme" }), {
+        headers: { "content-type": "application/json", "x-oauth-scopes": "repo, read:org" },
+      });
+    };
+    const readHosts: string[] = [];
+    const sources: GithubMcpTokenSources = {
+      findGh: async () => "/opt/homebrew/bin/gh",
+      readGhToken: async (_cmd, host) => {
+        readHosts.push(host);
+        return "gho_enterprise0";
+      },
+      readStoredToken: async () => undefined,
+    };
+    const tenant = await checkGithubMcpAccount("gh_cli", sources, fetchFn, { host: "acme.ghe.com" });
+    const ghes = await checkGithubMcpAccount("gh_cli", sources, fetchFn, { host: "github.acme.com" });
+    expect(readHosts).toEqual(["acme.ghe.com", "github.acme.com"]);
+    expect(seen).toEqual(["https://api.acme.ghe.com/user", "https://github.acme.com/api/v3/user"]);
+    expect(tenant.check).toEqual({ source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo", "read:org"] });
+    expect(ghes.check).toEqual({ source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo", "read:org"] });
+  });
 });
 
 describe("GithubMcpAccountStatusCache", () => {
