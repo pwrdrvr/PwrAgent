@@ -1953,6 +1953,8 @@ describe("ThreadMarkdown", () => {
 
     // Voice control can use the visible snippet both before and after copying.
     const inlineCopyButton = screen.getByRole("button", { name: "agent/inline-code-copy, copy inline code" });
+    expect(inlineCopyButton).not.toHaveAttribute("title");
+    expect(inlineCopyButton).toHaveAttribute("data-tooltip", "Copy inline code");
     expect(inlineCopyButton.tagName).toBe("SPAN");
     fireEvent.focus(inlineCopyButton);
     expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
@@ -1962,6 +1964,8 @@ describe("ThreadMarkdown", () => {
       expect(desktopCopyText).toHaveBeenCalledWith("agent/inline-code-copy");
     });
     expect(inlineCopyButton).toHaveAccessibleName("agent/inline-code-copy, copied to clipboard");
+    expect(inlineCopyButton).not.toHaveAttribute("title");
+    expect(inlineCopyButton).toHaveAttribute("data-tooltip", "Copied to clipboard");
   });
 
   it("clears focus on pointer click of inline code and ignores non-collapsed text selections", async () => {

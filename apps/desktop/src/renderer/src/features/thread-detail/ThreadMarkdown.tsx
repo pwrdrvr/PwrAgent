@@ -423,6 +423,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
       dir="ltr"
       label={`${props.text}, copy inline code`}
       text={props.text}
+      tooltip={{ label: "Copy inline code", copiedLabel: "Copied to clipboard" }}
     >
       <code className="transcript-message__code" dir="ltr">{props.children}</code>
     </TranscriptCopyButton>

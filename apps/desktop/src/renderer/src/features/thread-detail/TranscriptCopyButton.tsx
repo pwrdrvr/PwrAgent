@@ -16,6 +16,7 @@ type TranscriptCopyButtonProps = {
   label: string;
   // Accepts a lazy getter so large command outputs only strip/sanitize on click.
   text: string | (() => string);
+  tooltip?: { label: string; copiedLabel: string };
 };
 
 export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
@@ -47,6 +48,9 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
   }, []);
 
   const label = copied ? props.copiedLabel ?? "Copied" : props.label;
+  const tooltip = copied ? props.tooltip?.copiedLabel : props.tooltip?.label;
+  const className = ["transcript-copy-button", props.className, tooltip && "tooltip-target"].filter(Boolean).join(" ");
+  const title = tooltip ? undefined : label;
   const activate = (event: {
     preventDefault: () => void;
     stopPropagation: () => void;
@@ -116,11 +120,12 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       <span
         role="button"
         tabIndex={0}
-        className={["transcript-copy-button", props.className].filter(Boolean).join(" ")}
+        className={className}
         data-copied={copied ? "true" : undefined}
+        data-tooltip={tooltip}
         dir={props.dir}
         aria-label={label}
-        title={label}
+        title={title}
         onPointerDown={handlePointerDown}
         onPointerUp={clearPointerDown}
         onPointerCancel={clearPointerDown}
@@ -150,11 +155,12 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
   return (
     <button
       type="button"
-      className={["transcript-copy-button", props.className].filter(Boolean).join(" ")}
+      className={className}
       data-copied={copied ? "true" : undefined}
+      data-tooltip={tooltip}
       dir={props.dir}
       aria-label={label}
-      title={label}
+      title={title}
       onPointerDown={handlePointerDown}
       onPointerUp={clearPointerDown}
       onPointerCancel={clearPointerDown}

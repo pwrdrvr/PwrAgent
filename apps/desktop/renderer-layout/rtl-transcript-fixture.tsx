@@ -2,6 +2,7 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ComposerTiptapInput } from "../src/renderer/src/features/composer/ComposerTiptapInput";
 import { ThreadMarkdown } from "../src/renderer/src/features/thread-detail/ThreadMarkdown";
+import { DataTooltipLayer } from "../src/renderer/src/lib/DataTooltipLayer";
 import "../src/renderer/src/styles/app.css";
 
 const root = createRoot(document.getElementById("root")!);
@@ -267,6 +268,7 @@ function renderFixture(theme: RtlFixtureTheme): void {
             value={composerMentionValue}
           />
         </section>
+        <DataTooltipLayer />
       </div>,
     );
   });

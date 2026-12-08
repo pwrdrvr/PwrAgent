@@ -11,6 +11,15 @@ async function openTranscript(page: Page, theme: RtlFixtureTheme): Promise<void>
   await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
 }
 
+test("describes the inline code copy action without repeating the snippet", async ({ page }) => {
+  await openTranscript(page, "dark");
+  const control = page.getByRole("button", { name: "pnpm lint:oxlint, copy inline code", exact: true });
+  await expect(control).toHaveAccessibleDescription("");
+  await control.hover();
+  await expect(page.getByRole("tooltip")).toHaveText("Copy inline code");
+  await expect(control).toHaveAccessibleDescription("Copy inline code");
+});
+
 for (const theme of THEMES) {
   test(`includes visible inline code in copy control names in the ${theme} theme`, async ({ page }) => {
     // Keep the inline code in the lower tables in view for axe's visible-text check.
