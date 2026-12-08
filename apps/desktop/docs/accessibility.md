@@ -256,6 +256,19 @@ the control in the system font and blue highlight, and CSS cannot reach it.
   so waiting for `getByRole("option")` to disappear from a closed field passes
   vacuously.
 
+### Result lists without controls in their rows
+
+A field-steered result list whose rows hold nothing focusable is a
+`listbox` of `option`s. Settings search is the example
+([settings-search.md](settings-search.md#keyboard-and-accessibility)): focus
+stays in the combobox, and its arrows move `aria-activedescendant` and
+scroll the active option into view. The scrolling lane and its options are
+`tabIndex={-1}`, as `Select`'s list is. Otherwise Chromium makes the
+overflowing lane a Tab stop, and axe's `scrollable-region-focusable` cannot
+see that the field already reaches every option. Point `aria-controls` at
+the listbox and set `aria-expanded` only while it renders; with no match,
+show a sentence, not an empty listbox.
+
 ### Result lists with controls in their rows
 
 A field-steered result list whose rows hold their own controls is a `grid`,

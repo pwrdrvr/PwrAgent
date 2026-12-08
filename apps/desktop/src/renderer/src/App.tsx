@@ -611,7 +611,8 @@ function DesktopAppShell(props: {
     threadKey: string;
   }>();
   const messageLinkNonceRef = useRef(0);
-  // Bumped on every ⌘F so an already-open find bar takes focus back.
+  // Bumped on every ⌘F: an already-open find bar takes focus back, and
+  // Settings, while open, focuses its search.
   const [findFocusNonce, setFindFocusNonce] = useState(0);
   const [threadViewReady, setThreadViewReady] = useState(false);
   // Onboarding wizard overlay state. Three paths into it:
@@ -2365,18 +2366,18 @@ function DesktopAppShell(props: {
       // anywhere else ⌘F finds within the open thread. Focus decides — which is
       // precisely why ⌘K exists: reaching for the thread list from inside a
       // thread would otherwise open the in-thread find.
+      // Settings has its own search; ⌘F there always means that.
       const active = document.activeElement as HTMLElement | null;
-      if (active?.closest(".sidebar")) {
+      if (mainView !== "settings" && active?.closest(".sidebar")) {
         threadJump.openJump();
         return;
       }
-      if (mainView === "thread") {
-        setManualFindOpen(true);
-        // Re-arm focus: a second ⌘F with the bar already open (operator clicked
-        // into the transcript, then reached back for find) must put the caret
-        // back in the field, the way a browser's find does.
-        setFindFocusNonce((nonce) => nonce + 1);
-      }
+      if (mainView === "thread") setManualFindOpen(true);
+      // Re-arm focus: a second ⌘F with the bar already open (operator clicked
+      // into the transcript, then reached back for find) must put the caret
+      // back in the field, the way a browser's find does. Settings reads the
+      // same bump as "focus the search"; outside both, nothing listens.
+      setFindFocusNonce((nonce) => nonce + 1);
     },
     // ⌘K toggles, like ⌘⇧F toggles the search screen: pressing it again backs
     // out of a jump you didn't mean to start, without reaching for Escape.
@@ -5125,6 +5126,7 @@ function DesktopAppShell(props: {
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
                   registerLeaveGuard={registerSettingsLeaveGuard}
+                  searchFocusRequest={findFocusNonce}
                   settings={settings}
                   onClose={() => setMainView("thread")}
                   onOpenMessagingActivity={openMessagingActivityWindow}

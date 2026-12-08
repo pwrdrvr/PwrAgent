@@ -464,6 +464,7 @@ export function BoatPolicyControls(props: {
             checked={policy.keepCredentialsOut}
             disabled={disabled}
             label="Keep my credentials out of Boat sandboxes"
+            searchRequires="boat-connection"
             onChange={(keepCredentialsOut) => change({ keepCredentialsOut })}
           />
           <span className="settings-mcp-row__policy-text">
@@ -485,6 +486,7 @@ export function BoatPolicyControls(props: {
             checked={props.connection.boatCleanupOnPrClose !== false}
             disabled={disabled}
             label="Clean up Boat sandboxes when PRs close"
+            searchRequires="boat-connection"
             onChange={(enabled) => write(() => setCleanup({ enabled }))}
           />
           <span className="settings-mcp-row__policy-text">

@@ -1406,6 +1406,41 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await expect(smokeThread).toBeVisible();
         });
 
+        // Settings search swaps the section list for a listbox of results
+        // and outlines the setting a result opens. Both are scanned: the
+        // results with the active option painted, then the pane with the
+        // revealed field's outline still on it.
+        await test.step("settings → search", async () => {
+          await app.window.getByRole("button", { name: "Open settings" }).click();
+          const settingsNav = app.window.getByRole("navigation", {
+            name: "Settings sections",
+          });
+          await expect(settingsNav).toBeVisible();
+          const search = settingsNav.getByRole("combobox", { name: "Search settings" });
+          await search.fill("confirm quit");
+          await search.press("ArrowDown");
+          await expect(
+            settingsNav.getByRole("listbox", { name: "Settings search results" }),
+          ).toBeVisible();
+          await runAxe(app.window, "settings → search results");
+
+          // Back to the best match, which the query names exactly.
+          await search.press("ArrowUp");
+          await search.press("Enter");
+          const control = app.window.getByRole("switch", {
+            name: "Confirm quit when threads or terminals are active",
+          });
+          await expect(control).toBeFocused();
+          await runAxe(app.window, "settings → search reveal");
+
+          await search.fill("");
+          await settingsNav
+            .getByRole("button", { name: /Exit Settings/i })
+            .click();
+          await expect(settingsNav).toBeHidden();
+          await expect(smokeThread).toBeVisible();
+        });
+
         // The four-tile release matrix is the densest ARIA surface in
         // Settings — a radiogroup with a roving tabindex, an arrow-key
         // walk, and two status chips whose contrast is theme-dependent. It

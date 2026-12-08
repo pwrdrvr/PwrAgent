@@ -53,7 +53,23 @@ import { modelServiceEntries, providerKindLabel } from "./provider-kinds";
 import { ProfilesSettings } from "./ProfilesSettings";
 import { PricingSettings } from "./PricingSettings";
 import { ApplicationsSettings } from "./ApplicationsSettings";
-import { pluginsRouteConnectionId } from "./plugins-route";
+import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
+import { pluginsConnectionRoute, pluginsRouteConnectionId } from "./plugins-route";
+import { isEditableTarget } from "../../lib/keyboard-accel";
+import {
+  SettingsSearchField,
+  SettingsSearchResults,
+  useSettingsSearchListState,
+} from "./SettingsSearch";
+import {
+  buildSettingsSearchItems,
+  searchSettings,
+  type SettingsSearchItem,
+  type SettingsSearchRequirement,
+  type SettingsSearchRequirementState,
+} from "./settings-search";
+import { SETTINGS_SEARCH_INDEX } from "./settings-search-index.generated";
+import { SettingsRevealProvider, useSettingsRevealRequests } from "./settings-reveal";
 import {
   PLUGINS_CODEX_MCP_SECTION_ID,
   PLUGINS_MCP_GATEWAY_SECTION_ID,
@@ -91,6 +107,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { BrandLockup } from "../chrome/BrandLockup";
 
@@ -202,6 +219,22 @@ type UncategorizedSettingsSection = Exclude<
 const _everySectionCategorized: [UncategorizedSettingsSection] extends [never]
   ? true
   : UncategorizedSettingsSection = true;
+
+/**
+ * Words a section is found by besides its name and the settings on it: what
+ * an operator might call the page before knowing what PwrAgent calls it.
+ */
+const SETTINGS_SECTION_SEARCH_KEYWORDS: Partial<Record<SettingsSection, readonly string[]>> = {
+  "access-control": ["permissions", "roles"],
+  applications: ["editor", "terminal", "open in"],
+  federation: ["peers", "instances", "remote", "pairing"],
+  keyboard: ["shortcuts", "hotkeys", "keybindings"],
+  messaging: ["chat", "bots"],
+  models: ["models", "providers", "agents"],
+  plugins: ["mcp", "connections", "servers", "tools"],
+  pricing: ["cost", "spend", "credits"],
+  troubleshooting: ["logs", "diagnostics", "debug"],
+};
 
 /** Sections whose nav row expands into a sub-list (thread-list caret). */
 const SETTINGS_NAV_GROUPS = new Set<SettingsSection>([
@@ -375,6 +408,8 @@ export function SettingsScreen(props: {
   initialSubsection?: string;
   /** Profiles → New Profile…: open the Profiles pane's create form. */
   profileCreateRequested?: boolean;
+  /** Bumped by the Find chord while Settings is open: focus the search. */
+  searchFocusRequest?: number;
   onProfileCreateRequestHandled?: () => void;
   onClose?: () => void;
   onOpenThread?: (target: {
@@ -447,15 +482,19 @@ export function SettingsScreen(props: {
     routeRef.current = route;
   }, [route]);
   const openRoute = useCallback(
-    (target: SettingsSection, sub?: string) => {
+    (target: SettingsSection, sub?: string, onOpened?: () => void) => {
       if (
         settingsPageKey({ section: target, sub })
         === settingsPageKey(routeRef.current)
       ) {
         showRoute(target, sub);
+        onOpened?.();
         return;
       }
-      confirmLeave(() => showRoute(target, sub));
+      confirmLeave(() => {
+        showRoute(target, sub);
+        onOpened?.();
+      });
     },
     [confirmLeave, showRoute],
   );
@@ -740,6 +779,132 @@ export function SettingsScreen(props: {
     [onOpenMessagingActivity],
   );
 
+  // ── Search ──────────────────────────────────────────────────────────
+  const [searchQuery, setSearchQuery] = useState("");
+  const searching = searchQuery.trim() !== "";
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // Connections decide which per-connection switches exist. Read once each
+  // time a search starts; the Plugins pane owns keeping them fresh.
+  const [searchConnections, setSearchConnections] = useState<McpConnectionStatus[]>();
+  useEffect(() => {
+    const list = desktopApi?.listMcpConnections;
+    if (!searching || !list) return;
+    let cancelled = false;
+    list().then(
+      (response) => {
+        if (!cancelled) setSearchConnections(response.connections);
+      },
+      // Unknown connections leave those results without a reason, not hidden.
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopApi, searching]);
+  const searchRequirements = settingsSearchRequirements(snapshot, searchConnections);
+  const searchItems = searching
+    ? buildSettingsSearchItems({
+        index: SETTINGS_SEARCH_INDEX,
+        sections: SETTINGS_NAV_CATEGORIES.flatMap((category) =>
+          category.sections.map((id) => ({
+            id,
+            label: SECTION_LABELS.get(id) ?? id,
+            category: category.label,
+            keywords: SETTINGS_SECTION_SEARCH_KEYWORDS[id],
+          }))),
+        pages: (target) => navChildren(target).map((child) => ({ sub: child.sub, label: child.label })),
+        agentPages: displayOrderedAcpEntries(acpCatalog.entries).map((entry) => ({
+          sub: entry.registryId,
+          label: entry.name,
+        })),
+        requirements: searchRequirements,
+        sectionRequirements: isMessagingAcknowledged(snapshot)
+          ? {}
+          : {
+              messaging: {
+                available: false,
+                reason: "Review the messaging safety notice first",
+                fix: { section: "messaging" },
+              },
+            },
+      })
+    : [];
+  const { results: searchResults, total: searchTotal } = searchSettings(searchItems, searchQuery);
+  const searchList = useSettingsSearchListState(searchResults);
+  const [openedSearchId, setOpenedSearchId] = useState<string>();
+  const changeSearchQuery = (query: string) => {
+    setSearchQuery(query);
+    setOpenedSearchId(undefined);
+    searchList.reset();
+  };
+
+  // A result reveals its field once the page holding it renders; see
+  // `SettingsRevealController` for the card fallback and expiry.
+  const reveals = useSettingsRevealRequests();
+  const issueReveal = reveals.issue;
+
+  const openSearchResult = useCallback((item: SettingsSearchItem) => {
+    setOpenedSearchId(item.id);
+    const { section: target, sub, reveal } = item.target;
+    openRoute(target, sub, reveal ? () => issueReveal(reveal) : undefined);
+  }, [issueReveal, openRoute]);
+
+  const onSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    // Keys that compose text in an input method are the IME's: Enter there
+    // commits a character, not a result.
+    if (event.nativeEvent.isComposing || event.key === "Process") return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (!searching) return;
+      event.preventDefault();
+      searchList.move(event.key === "ArrowDown" ? 1 : -1);
+    } else if (event.key === "Enter") {
+      const item = searchResults[searchList.activeIndex];
+      if (!item) return;
+      event.preventDefault();
+      openSearchResult(item);
+    } else if (event.key === "Escape" && searchQuery !== "") {
+      // Claimed, so nothing behind Settings also acts on this Escape.
+      event.preventDefault();
+      event.stopPropagation();
+      changeSearchQuery("");
+    }
+  };
+
+  // ⌘F (the app's Find chord, routed here by App) and `/` focus the search.
+  const focusSearch = useCallback(() => {
+    const input = searchInputRef.current;
+    // A dialog over Settings owns the keyboard, whichever key asked.
+    if (!input || document.querySelector("[aria-modal='true']")) return;
+    input.focus();
+    input.select();
+  }, []);
+  const searchFocusRequest = props.searchFocusRequest;
+  const lastSearchFocusRequestRef = useRef(searchFocusRequest);
+  useEffect(() => {
+    if (searchFocusRequest === lastSearchFocusRequestRef.current) return;
+    lastSearchFocusRequestRef.current = searchFocusRequest;
+    focusSearch();
+  }, [focusSearch, searchFocusRequest]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "/"
+        || event.defaultPrevented
+        || event.metaKey
+        || event.ctrlKey
+        || event.altKey
+        || isEditableTarget(event)
+        || document.querySelector("[aria-modal='true']")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      focusSearch();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [focusSearch]);
+
   return (
     <section className="settings-screen" aria-label="Settings">
       {/* Left nav — extends full overlay height, mirrors the main
@@ -764,12 +929,37 @@ export function SettingsScreen(props: {
           </button>
         ) : null}
 
+        <SettingsSearchField
+          ref={searchInputRef}
+          activeOptionId={searching ? searchList.activeOptionId : undefined}
+          // Expanded only while there is a list to point at: with no match
+          // the lane shows a sentence, not an empty listbox.
+          expanded={searching && searchResults.length > 0}
+          listboxId={searchList.listboxId}
+          query={searchQuery}
+          onKeyDown={onSearchKeyDown}
+          onQueryChange={changeSearchQuery}
+        />
+
+        {searching ? (
+          <SettingsSearchResults
+            activeIndex={searchList.activeIndex}
+            listboxId={searchList.listboxId}
+            openedId={openedSearchId}
+            query={searchQuery}
+            results={searchResults}
+            total={searchTotal}
+            onActiveIndexChange={searchList.setActiveIndex}
+            onOpen={openSearchResult}
+          />
+        ) : null}
+
         {/* Section list is its own scroll container so the masthead and
             Exit stay pinned. The nav itself is `overflow: hidden`; with
             the rows as direct children the list clipped instead of
             scrolling, and at the 640px minimum window height its tail
             was unreachable by pointer. See `.settings-nav__sections`. */}
-        <div className="settings-nav__sections">
+        <div className="settings-nav__sections" hidden={searching}>
           {SETTINGS_NAV_CATEGORIES.map((category) => (
             <div
               key={category.id}
@@ -1012,27 +1202,29 @@ export function SettingsScreen(props: {
           ) : snapshot ? (
             unsaved.provide(
               <GuidedSetupLaunchProvider launch={setGuidedSetup}>
-                <SettingsSectionBody
-                  acpAgents={acpCatalog.entries}
-                  skillProfileDirectories={props.skillProfileDirectories}
-                  skillProfileThreads={props.skillProfileThreads}
-                  appearanceController={props.appearanceController}
-                  cachedBackends={props.cachedBackends}
-                  claudeSignIn={props.claudeSignIn}
-                  desktopApi={props.desktopApi}
-                  onForgeStatusChange={reportForgeStatus}
-                  onOpenRoute={openRoute}
-                  onOpenThread={props.onOpenThread}
-                  onShowNotice={props.onShowNotice}
-                  onThreadArchived={props.onThreadArchived}
-                  onProfileCreateRequestHandled={props.onProfileCreateRequestHandled}
-                  profileCreateRequested={props.profileCreateRequested}
-                  profiles={props.profiles}
-                  section={section}
-                  settings={props.settings}
-                  snapshot={snapshot}
-                  sub={route.sub}
-                />
+                <SettingsRevealProvider claim={reveals.claim} request={reveals.request}>
+                  <SettingsSectionBody
+                    acpAgents={acpCatalog.entries}
+                    skillProfileDirectories={props.skillProfileDirectories}
+                    skillProfileThreads={props.skillProfileThreads}
+                    appearanceController={props.appearanceController}
+                    cachedBackends={props.cachedBackends}
+                    claudeSignIn={props.claudeSignIn}
+                    desktopApi={props.desktopApi}
+                    onForgeStatusChange={reportForgeStatus}
+                    onOpenRoute={openRoute}
+                    onOpenThread={props.onOpenThread}
+                    onShowNotice={props.onShowNotice}
+                    onThreadArchived={props.onThreadArchived}
+                    onProfileCreateRequestHandled={props.onProfileCreateRequestHandled}
+                    profileCreateRequested={props.profileCreateRequested}
+                    profiles={props.profiles}
+                    section={section}
+                    settings={props.settings}
+                    snapshot={snapshot}
+                    sub={route.sub}
+                  />
+                </SettingsRevealProvider>
               </GuidedSetupLaunchProvider>,
             )
           ) : (
@@ -1059,6 +1251,50 @@ export function SettingsScreen(props: {
       ) : null}
     </section>
   );
+}
+
+/**
+ * Whether each `searchRequires` holds, and where to fix it when it does
+ * not. A connection requirement stays unknown until the connections load:
+ * a result then shows no reason rather than a wrong one.
+ */
+function settingsSearchRequirements(
+  snapshot: DesktopSettingsSnapshot | undefined,
+  connections: readonly McpConnectionStatus[] | undefined,
+): Partial<Record<SettingsSearchRequirement, SettingsSearchRequirementState>> {
+  const requirements: Partial<Record<SettingsSearchRequirement, SettingsSearchRequirementState>> = {};
+  if (snapshot) {
+    requirements.codex = {
+      available: Boolean(snapshot.models.codex.discovery.selectedCommand),
+      reason: "Set up Codex first",
+      fix: { section: "models", sub: "codex" },
+    };
+  }
+  if (connections) {
+    // A Linear row offers its paste switch signed in or not.
+    const linear = connections.find((connection) => connection.linearPasteImages !== undefined);
+    requirements["linear-connection"] = {
+      available: linear !== undefined,
+      reason: "Connect Linear first",
+      fix: { section: "plugins" },
+    };
+    // Sandboxer's and Boat's switches wait for the row to hold credentials.
+    for (const [requirement, kind, name] of [
+      ["sandboxer-connection", "sandboxer", "Sandboxer"],
+      ["boat-connection", "boat", "Boat"],
+    ] as const) {
+      const connection = connections.find((candidate) => candidate.kind === kind && candidate.configured)
+        ?? connections.find((candidate) => candidate.kind === kind);
+      requirements[requirement] = {
+        available: connection?.configured === true,
+        reason: connection ? `Sign in to ${name} first` : `Connect ${name} first`,
+        fix: connection
+          ? { section: "plugins", sub: pluginsConnectionRoute(connection.id) }
+          : { section: "plugins" },
+      };
+    }
+  }
+  return requirements;
 }
 
 function SettingsSectionBody(props: {
