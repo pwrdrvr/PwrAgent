@@ -253,9 +253,9 @@ describe("NavigationOptimisticOverlay DST", () => {
                       }
                       overlay.abortOptimistic(threadKey, op.field, token);
                     } else {
-                      const popped = state.inFlight.pop();
-                      if (popped && state.inFlight.length > 0) {
-                        state.tokenlessPopped.add(popped.token);
+                      const shifted = state.inFlight.shift();
+                      if (shifted && state.inFlight.length > 0) {
+                        state.tokenlessPopped.add(shifted.token);
                       }
                       overlay.abortOptimistic(threadKey, op.field);
                     }
@@ -560,14 +560,121 @@ describe("NavigationOptimisticOverlay DST", () => {
     overlay.abortOptimistic(key, "parent", parentToken2);
     expect(overlay.activeFenceCount()).toBe(0);
 
-    // Case 3: 3-write chained shift when tokenless abort pops top write while middle write is the aborted one.
+    // Case 3: 3-write chained shift when tokenless abort removes oldest while middle write is the aborted one.
     const tA = overlay.beginOptimistic(key, { field: "pin", pinnedRank: "0001" }, reads);
     overlay.beginOptimistic(key, { field: "pin", pinnedRank: "0002" }, reads); // aborted tokenlessly
     const tC = overlay.beginOptimistic(key, { field: "pin", pinnedRank: "0003" }, reads);
-    overlay.abortOptimistic(key, "pin"); // pops tC
-    expect(overlay.settleOptimistic(key, { field: "pin", pinnedRank: "0003" }, reads, tC)).toBe(true); // shifts tA
-    expect(overlay.settleOptimistic(key, { field: "pin", pinnedRank: "0001" }, reads, tA)).toBe(false); // shifts ghost tB
+    overlay.abortOptimistic(key, "pin"); // shifts tA into tokenlessPoppedTokens, keeping tC active
+    expect(overlay.settleOptimistic(key, { field: "pin", pinnedRank: "0003" }, reads, tC)).toBe(true);
+    expect(overlay.settleOptimistic(key, { field: "pin", pinnedRank: "0001" }, reads, tA)).toBe(false);
     overlay.reconcileAcceptedResources(resources, new Set(["lens"]), new Set(["lens"]));
+    expect(overlay.activeFenceCount()).toBe(0);
+
+    // Case 4: older tokenless abort overlapping two newer tokenized writes preserves the newest active patch
+    // and keeps the middle settle superseded while the newest write is still in flight.
+    overlay.beginOptimistic(
+      key,
+      { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
+      reads,
+    ); // t1: tokenless
+    const t2 = overlay.beginOptimistic(
+      key,
+      { field: "parent", parentThreadId: "pA", parentThreadBackend: "codex", parentThreadInstanceId: undefined },
+      reads,
+    );
+    const t3 = overlay.beginOptimistic(
+      key,
+      { field: "parent", parentThreadId: "pB", parentThreadBackend: "codex", parentThreadInstanceId: undefined },
+      reads,
+    );
+    overlay.abortOptimistic(key, "parent"); // t1 aborts tokenlessly
+    const duringInFlight = overlay.applyToIncomingRow(
+      key,
+      makeRow({ parentThreadId: "stale" }),
+      "lens",
+      makeResource(LENS_REQ, 2),
+    );
+    expect(duringInFlight.parentThreadId).toBe("pB");
+    expect(
+      overlay.settleOptimistic(
+        key,
+        { field: "parent", parentThreadId: "pA", parentThreadBackend: "codex", parentThreadInstanceId: undefined },
+        reads,
+        t2,
+      ),
+    ).toBe(false);
+    const afterT2Settle = overlay.applyToIncomingRow(
+      key,
+      makeRow({ parentThreadId: "stale" }),
+      "lens",
+      makeResource(LENS_REQ, 2),
+    );
+    expect(afterT2Settle.parentThreadId).toBe("pB");
+    expect(
+      overlay.settleOptimistic(
+        key,
+        { field: "parent", parentThreadId: "pB", parentThreadBackend: "codex", parentThreadInstanceId: undefined },
+        reads,
+        t3,
+      ),
+    ).toBe(true);
+    overlay.reconcileAcceptedResources(resources, new Set(["lens"]), new Set(["lens"]));
+    expect(overlay.activeFenceCount()).toBe(0);
+  });
+
+  it("merges read watermarks monotonically without regressing sequences or dropping prior active resources", () => {
+    const overlay = new NavigationOptimisticOverlay();
+    const key = "codex:t1";
+
+    // Earlier event fences "lens" at seq 5 and "dir" at seq 2.
+    overlay.recordEventPatch(
+      key,
+      { field: "pin", pinnedRank: "0001" },
+      new Map([
+        ["lens", { request: LENS_REQ, sequence: 5 }],
+        ["dir", { request: DIR_REQ, sequence: 2 }],
+      ]),
+    );
+
+    // Subsequent event passes a lower seq (3) for the same "lens" request and omits "dir".
+    overlay.recordEventPatch(
+      key,
+      { field: "pin", pinnedRank: "0002" },
+      new Map([["lens", { request: LENS_REQ, sequence: 3 }]]),
+    );
+
+    // "lens" must stay fenced through seq 5 (NOT regressed to seq 3!).
+    const lensSeq4 = overlay.applyToIncomingRow(
+      key,
+      makeRow({ pinnedRank: undefined }),
+      "lens",
+      makeResource(LENS_REQ, 4),
+    );
+    expect(lensSeq4.pinnedRank).toBe("0002");
+
+    const lensSeq5 = overlay.applyToIncomingRow(
+      key,
+      makeRow({ pinnedRank: undefined }),
+      "lens",
+      makeResource(LENS_REQ, 5),
+    );
+    expect(lensSeq5.pinnedRank).toBe("0002");
+
+    // "dir" must STILL be fenced at seq 2 (NOT dropped when omitted by the second patch!).
+    const dirSeq2 = overlay.applyToIncomingRow(
+      key,
+      makeRow({ pinnedRank: undefined }),
+      "dir",
+      makeResource(DIR_REQ, 2),
+    );
+    expect(dirSeq2.pinnedRank).toBe("0002");
+
+    // Advancing "lens" to seq 6 and "dir" to seq 3 retires the fence cleanly.
+    const resources = new Map([
+      ["lens", makeResource(LENS_REQ, 6)],
+      ["dir", makeResource(DIR_REQ, 3)],
+    ]);
+    overlay.reconcileAcceptedResources(resources, new Set(["lens", "dir"]), new Set(["lens", "dir"]));
     expect(overlay.activeFenceCount()).toBe(0);
   });
 });

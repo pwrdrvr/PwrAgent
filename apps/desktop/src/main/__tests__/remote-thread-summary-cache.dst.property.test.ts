@@ -16,7 +16,27 @@ import {
   RemoteThreadSummaryCache,
   type RemoteThreadSummaryPeer,
 } from "../federation/remote-thread-summary-cache";
-import { createSimulatedClock, drainSchedulerUntil } from "./helpers/dst-kit";
+import { drainSchedulerUntil } from "./helpers/dst-kit";
+
+/**
+ * Un-spied virtual clock passed directly via `options.now`. Avoids mutating
+ * global `Date.now` across Vitest worker tests and exposes any uninjected
+ * `Date.now()` calls inside `RemoteThreadSummaryCache`.
+ */
+function createVirtualClock(initialMs: number) {
+  let currentMs = initialMs;
+  return {
+    now: (): number => currentMs,
+    advance(deltaMs: number): number {
+      currentMs += deltaMs;
+      return currentMs;
+    },
+    jump(deltaMs: number): number {
+      currentMs += deltaMs;
+      return currentMs;
+    },
+  };
+}
 
 function dstRunCount(defaultRuns: number): number {
   const raw = process.env.MBT_RUNS;
@@ -235,7 +255,7 @@ describe("RemoteThreadSummaryCache DST", () => {
         fc.scheduler(),
         fc.array(dstOpArb, { minLength: 4, maxLength: 16 }),
         async (scheduler, ops) => {
-          const clock = createSimulatedClock(1_700_000_000_000);
+          const clock = createVirtualClock(1_700_000_000_000);
           const timers = new VirtualTimerDriver(clock.now);
           let connected = true;
           let fetchMode: "ok" | "fail" | "pending" = "ok";
@@ -420,26 +440,46 @@ describe("RemoteThreadSummaryCache DST", () => {
     );
   });
 
-  it("fences in-flight threadFromPeer() after dispose() so no timers, cache entries, or interest callbacks resurrect", async () => {
-    const clock = createSimulatedClock(1_700_000_000_000);
+  it("fences in-flight threadFromPeer(), searchForJump(), and acknowledgeArchiveDeletion() after dispose()", async () => {
+    const clock = createVirtualClock(1_700_000_000_000);
     const timers = new VirtualTimerDriver(clock.now);
     const fetchGate = deferred<NavigationSnapshot>();
     let disposed = false;
+    let searchPeerCalls = 0;
+    let progressCalls = 0;
     const postDisposeInterests: unknown[] = [];
+    const removedMounts: unknown[] = [];
 
     const cache = new RemoteThreadSummaryCache({
       peers: () => [makePeer(PEER_ID)],
       peerStatus: () => ({ status: "connected", label: "Peer A", capabilities: ["thread_navigation"] }),
       fetchSnapshot: () => fetchGate.promise,
-      fetchArchivedThreads: async () => [],
+      fetchPinnedSnapshot: async () => snapshotOf([]),
+      fetchArchivedThreads: async () => [stampedThread({ instanceId: PEER_ID, threadId: "t-arch", title: "Archived" })],
+      searchPeer: async () => {
+        searchPeerCalls += 1;
+        return [stampedThread({ instanceId: PEER_ID, threadId: "t-search", title: "Search hit" })];
+      },
       onPeerInterestChanged: (interests) => {
         if (disposed) postDisposeInterests.push(interests);
+      },
+      onArchivedMountsRemoved: (refs) => {
+        removedMounts.push(...refs);
       },
       ttlMs: 10_000,
       now: clock.now,
       setTimeout: timers.setTimeout,
       clearTimeout: timers.clearTimeout,
     });
+
+    // Prove t-arch archived before dispose() so we capture the acknowledgeArchiveDeletion closure.
+    const archPin = makePin(PEER_ID, "t-arch", "tok-arch");
+    cache.readPinnedThreads([archPin]);
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    const preDisposeRead = cache.readPinnedThreads([archPin]);
+    expect(preDisposeRead.archived.map((ref) => ref.threadId)).toEqual(["t-arch"]);
+    expect(preDisposeRead.acknowledgeArchiveDeletion).toBeTypeOf("function");
 
     const readPromise = cache.threadFromPeer({
       target: remoteTarget(PEER_ID),
@@ -451,37 +491,66 @@ describe("RemoteThreadSummaryCache DST", () => {
     cache.dispose();
     disposed = true;
 
+    // 1. Resolving an in-flight threadFromPeer() must not resurrect cache or interest callbacks.
     fetchGate.resolve(snapshotOf([stampedThread({ instanceId: PEER_ID, threadId: "t1", title: "Late" })]));
     await readPromise;
+
+    // 2. Post-dispose searchForJump() must short-circuit without calling searchPeer, onProgress, or scheduling timers.
+    const searchResult = await cache.searchForJump({ query: "Search" }, () => {
+      progressCalls += 1;
+    });
+    expect(searchResult).toEqual({ results: [] });
+    expect(searchPeerCalls).toBe(0);
+    expect(progressCalls).toBe(0);
+
+    // 3. Post-dispose acknowledgeArchiveDeletion() closure must not emit onArchivedMountsRemoved.
+    preDisposeRead.acknowledgeArchiveDeletion?.({ ref: archPin.ref, mountToken: "tok-arch" });
+    expect(removedMounts).toEqual([]);
 
     expect(postDisposeInterests).toEqual([]);
     expect(cache.cachedRemoteThreads()).toEqual([]);
     expect(timers.active.size).toBe(0);
   });
 
-  it("re-anchors TTL, pendingProviderChecks backoff, archived cache, and watch expiry across backward wall-clock jumps", async () => {
-    const clock = createSimulatedClock(1_700_000_000_000);
+  it("re-anchors TTL, pendingProviderChecks backoff, archivedCache, watch expiry, and awaitPeerSnapshot timeout across backward wall-clock jumps", async () => {
+    const clock = createVirtualClock(1_700_000_000_000);
     const timers = new VirtualTimerDriver(clock.now);
     let pinnedFetches = 0;
     let archivedFetches = 0;
     let throwPending = true;
+    let returnEmptyPins = false;
 
     const cache = new RemoteThreadSummaryCache({
       peers: () => [makePeer(PEER_ID)],
       peerStatus: () => ({ status: "connected", label: "Peer A", capabilities: ["thread_navigation"] }),
       hasNavigationSubscription: () => false,
-      fetchSnapshot: async () => snapshotOf([]),
-      fetchPinnedSnapshot: async () => {
+      fetchSnapshot: () => new Promise<NavigationSnapshot>(() => {}),
+      fetchPinnedSnapshot: async (_target, keys) => {
         pinnedFetches += 1;
         if (throwPending) throw new PinnedNavigationCoveragePending();
-        return snapshotOf([stampedThread({ instanceId: PEER_ID, threadId: "t1", title: "Recovered" })]);
+        if (returnEmptyPins) return snapshotOf([]);
+        return snapshotOf(
+          keys.map((key) => {
+            const threadId = key.split(":")[1]!;
+            return stampedThread({ instanceId: PEER_ID, threadId, title: `Recovered ${threadId}` });
+          }),
+        );
       },
       fetchArchivedThreads: async () => {
         archivedFetches += 1;
+        // Return [] (negative archive hit) so archivedCache caches the negative proof at t0.
         return [];
+      },
+      searchPeer: async () => {
+        // Jump clock backward by 1 hour before falling back to legacy threadsForPeer -> awaitPeerSnapshot.
+        clock.jump(-3_600_000);
+        const error = new Error("method_not_found") as Error & { code?: string };
+        error.code = "method_not_found";
+        throw error;
       },
       ttlMs: 10_000,
       watchTtlMs: 10_000,
+      peerTimeoutMs: 5_000,
       now: clock.now,
       setTimeout: timers.setTimeout,
       clearTimeout: timers.clearTimeout,
@@ -511,22 +580,67 @@ describe("RemoteThreadSummaryCache DST", () => {
     await new Promise<void>((r) => setImmediate(r));
     expect(pinnedFetches).toBe(3);
 
-    // 4. Watched thread expiry also re-anchors across backward jumps.
-    const watchRef = buildFederatedThreadRef({ backend: "codex", instanceId: PEER_ID, threadId: "t2" });
-    cache.resolveWatchedThreads([watchRef]);
+    // 4. Negative archivedCache entry for the SAME pin must expire on backward clock jump (not stay fresh for 1 hour).
+    returnEmptyPins = true;
+    clock.advance(10_000);
+    cache.readPinnedThreads([pin]);
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(archivedFetches).toBe(1);
+
     clock.jump(-3_600_000);
-    cache.resolveWatchedThreads([watchRef]);
+    // Re-read the SAME pin without invalidate(): TTL expiry re-runs proveArchivedPins while archivedCache still holds t0.
+    cache.readPinnedThreads([pin]);
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(archivedFetches).toBe(2);
+
+    // 5. Watched-thread expiry re-anchors an untouched watch across backward clock jumps.
+    returnEmptyPins = false;
+    cache.readPinnedThreads([]);
+    const watch1 = buildFederatedThreadRef({ backend: "codex", instanceId: PEER_ID, threadId: "t2" });
+    const watch2 = buildFederatedThreadRef({ backend: "codex", instanceId: PEER_ID, threadId: "t3" });
+    cache.resolveWatchedThreads([watch1]);
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(cache.cachedRemoteThreads().map((t) => t.id)).toContain("t2");
+
+    // Jump backward by 1 hour, then watch a DIFFERENT ref (watch2) so watch1.expiresAt is NOT
+    // overwritten by resolveWatchedThreads() and must be re-anchored by scheduleWatchedExpiry().
+    clock.jump(-3_600_000);
+    cache.resolveWatchedThreads([watch2]);
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(cache.cachedRemoteThreads().map((t) => t.id)).toContain("t2");
+
+    // Advancing watchTtlMs (10s) and firing timers must expire BOTH watch1 and watch2 (not leave watch1 alive for 1 hour).
     clock.advance(10_000);
     timers.fireDue();
-    expect(archivedFetches).toBe(0);
+    expect(cache.cachedRemoteThreads()).toEqual([]);
+
+    // 6. awaitPeerSnapshot clamps deadline timeout to peerTimeoutMs (5s) when clock jumps backward before fallback.
+    let jumpDone = false;
+    const jumpPromise = cache.searchForJump({ query: "anything" }).then((res) => {
+      jumpDone = true;
+      return res;
+    });
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(jumpDone).toBe(false);
+    clock.advance(5_000);
+    timers.fireDue();
+    expect(await jumpPromise).toEqual({ results: [] });
+    expect(jumpDone).toBe(true);
+
     cache.dispose();
   });
 
-  it("narrows retained membership on forgetWatchedThreads() when pins remain and clears cached watched rows on expireWatchedThreads()", async () => {
-    const clock = createSimulatedClock(1_700_000_000_000);
+  it("narrows retained membership on forgetWatchedThreads() when pins remain, clears cached rows on expireWatchedThreads(), and fences in-flight pin/watch fetches after demand clears", async () => {
+    const clock = createVirtualClock(1_700_000_000_000);
     const timers = new VirtualTimerDriver(clock.now);
     const interestsHistory: Array<{ instanceId: string; threadSelection: FederationThreadSelection }[]> = [];
     let fetchCount = 0;
+    let gatedFetch: ReturnType<typeof deferred<NavigationSnapshot>> | undefined;
 
     const cache = new RemoteThreadSummaryCache({
       peers: () => [makePeer(PEER_ID)],
@@ -535,6 +649,9 @@ describe("RemoteThreadSummaryCache DST", () => {
       fetchSnapshot: async () => snapshotOf([]),
       fetchPinnedSnapshot: async (_target, keys) => {
         fetchCount += 1;
+        if (gatedFetch) {
+          return await gatedFetch.promise;
+        }
         const rows = keys.map((key) => {
           const threadId = key.split(":")[1]!;
           return stampedThread({ instanceId: PEER_ID, threadId, title: `Thread ${threadId}` });
@@ -573,7 +690,7 @@ describe("RemoteThreadSummaryCache DST", () => {
       threads: [{ backend: "codex", threadId: "t1" }],
     });
 
-    // Now drop all pins and watch only t2; once watch expires, cached rows must be purged.
+    // Drop all pins and watch only t2; once watch expires, cached rows must be purged.
     cache.readPinnedThreads([]);
     cache.resolveWatchedThreads([watch2]);
     await new Promise<void>((r) => setImmediate(r));
@@ -583,14 +700,35 @@ describe("RemoteThreadSummaryCache DST", () => {
     clock.advance(5_000);
     timers.fireDue();
     expect(cache.cachedRemoteThreads()).toEqual([]);
+
+    // In-flight watch fetch resolving AFTER forgetWatchedThreads() must NOT resurrect the deleted cache entry.
+    gatedFetch = deferred<NavigationSnapshot>();
+    cache.resolveWatchedThreads([watch2]);
+    await new Promise<void>((r) => setImmediate(r));
+    cache.forgetWatchedThreads(PEER_ID);
+    gatedFetch.resolve(snapshotOf([stampedThread({ instanceId: PEER_ID, threadId: "t2", title: "Ghost Watch" })]));
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(cache.cachedRemoteThreads()).toEqual([]);
+
+    // Same for an in-flight watch fetch resolving AFTER expireWatchedThreads().
+    gatedFetch = deferred<NavigationSnapshot>();
+    cache.resolveWatchedThreads([watch2]);
+    await new Promise<void>((r) => setImmediate(r));
+    clock.advance(5_000);
+    timers.fireDue();
+    gatedFetch.resolve(snapshotOf([stampedThread({ instanceId: PEER_ID, threadId: "t2", title: "Expired Ghost" })]));
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+    expect(cache.cachedRemoteThreads()).toEqual([]);
+
     cache.dispose();
   });
 
-  it("treats readPinnedThreads(), resolveWatchedThreads(), and invalidate() as no-ops after dispose() and invalidates archived cache on backward clock jumps", async () => {
-    const clock = createSimulatedClock(1_700_000_000_000);
+  it("treats readPinnedThreads(), resolveWatchedThreads(), and invalidate() as no-ops after dispose()", async () => {
+    const clock = createVirtualClock(1_700_000_000_000);
     const timers = new VirtualTimerDriver(clock.now);
     let pinnedFetches = 0;
-    let archivedFetches = 0;
     const postDisposeInterests: unknown[] = [];
     let disposed = false;
 
@@ -603,10 +741,7 @@ describe("RemoteThreadSummaryCache DST", () => {
         pinnedFetches += 1;
         return snapshotOf([]);
       },
-      fetchArchivedThreads: async () => {
-        archivedFetches += 1;
-        return [stampedThread({ instanceId: PEER_ID, threadId: "t1", title: "Archived" })];
-      },
+      fetchArchivedThreads: async () => [],
       onPeerInterestChanged: (interests) => {
         if (disposed) postDisposeInterests.push(interests);
       },
@@ -617,39 +752,80 @@ describe("RemoteThreadSummaryCache DST", () => {
       clearTimeout: timers.clearTimeout,
     });
 
-    // 1. Prove t1 archived (populates archivedCache at t0), then jump clock backward by 1 hour.
-    const pin1 = makePin(PEER_ID, "t1", "tok-1");
-    cache.readPinnedThreads([pin1]);
+    cache.readPinnedThreads([makePin(PEER_ID, "t1", "tok-1")]);
     await new Promise<void>((r) => setImmediate(r));
-    await new Promise<void>((r) => setImmediate(r));
-    expect(archivedFetches).toBe(1);
+    expect(pinnedFetches).toBe(1);
 
-    clock.jump(-3_600_000);
-    // Mounting a new pin2 triggers an archived probe on the same peer; backward clock jump
-    // must NOT treat the t0 archivedCache entry as still fresh for 1 hour!
-    const pin2 = makePin(PEER_ID, "t2", "tok-2");
-    cache.readPinnedThreads([pin2]);
-    await new Promise<void>((r) => setImmediate(r));
-    await new Promise<void>((r) => setImmediate(r));
-    expect(archivedFetches).toBe(2);
-
-    // 2. Dispose and verify mutators never resurrect fetches, timers, or interest callbacks.
     cache.dispose();
     disposed = true;
-    const fetchesAtDispose = pinnedFetches;
 
     cache.readPinnedThreads([makePin(PEER_ID, "t3", "tok-3")]);
     cache.resolveWatchedThreads([buildFederatedThreadRef({ backend: "codex", instanceId: PEER_ID, threadId: "t4" })]);
     cache.invalidate(PEER_ID);
     await new Promise<void>((r) => setImmediate(r));
 
-    expect(pinnedFetches).toBe(fetchesAtDispose);
+    expect(pinnedFetches).toBe(1);
     expect(postDisposeInterests).toEqual([]);
     expect(timers.active.size).toBe(0);
   });
 
+  it("prunes pin-only mountTokens and proofs against pinned keys (not watched+pinned keys) during strict-shrink", async () => {
+    const clock = createVirtualClock(1_700_000_000_000);
+    const timers = new VirtualTimerDriver(clock.now);
+    let connected = true;
+
+    const cache = new RemoteThreadSummaryCache({
+      peers: () => (connected ? [makePeer(PEER_ID)] : []),
+      peerStatus: () => ({
+        status: connected ? "connected" : "disconnected",
+        label: "Peer A",
+        capabilities: connected ? ["thread_navigation"] : [],
+      }),
+      hasNavigationSubscription: () => connected,
+      fetchSnapshot: async () => snapshotOf([]),
+      fetchPinnedSnapshot: async (_target, keys) =>
+        snapshotOf(
+          keys.map((key) => {
+            const threadId = key.split(":")[1]!;
+            return stampedThread({ instanceId: PEER_ID, threadId, title: `Old ${threadId}` });
+          }),
+        ),
+      fetchArchivedThreads: async () => [],
+      ttlMs: 10_000,
+      watchTtlMs: 60_000,
+      now: clock.now,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+
+    const watch1 = buildFederatedThreadRef({ backend: "codex", instanceId: PEER_ID, threadId: "t1" });
+    const pin1 = makePin(PEER_ID, "t1", "tok-1", "Pin1 Old");
+    const pin2 = makePin(PEER_ID, "t2", "tok-2", "Pin2");
+    const pin3 = makePin(PEER_ID, "t3", "tok-3", "Pin3");
+
+    // Mount t1 as BOTH pinned and watched, alongside pinned t2 and t3.
+    cache.resolveWatchedThreads([watch1]);
+    cache.readPinnedThreads([pin1, pin2, pin3]);
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+
+    // Strict shrink removes pin1 and pin3 while t1 remains watched (mounted keys shrink {t1,t2,t3} -> {t1,t2},
+    // pinned keys shrink {t1,t2,t3} -> {t2}). t1's mountToken must be pruned even though t1 is still watched!
+    cache.readPinnedThreads([pin2]);
+
+    // Peer disconnects and user re-pins t1 with a fresh pin summary (same token or legacy undefined token).
+    connected = false;
+    const pin1Fresh = makePin(PEER_ID, "t1", "tok-1", "Fresh Pin1 Title");
+    cache.readPinnedThreads([pin1Fresh, pin2]);
+    // Second render before any fresh owner read: if stale mountToken survived strict-shrink,
+    // sameObservedMount would be true and serve stale "Old t1" instead of pin1Fresh's fallback!
+    const secondRead = cache.readPinnedThreads([pin1Fresh, pin2]);
+    expect(secondRead.threads.find((thread) => thread.id === "t1")?.title).toBe("Fresh Pin1 Title");
+    cache.dispose();
+  });
+
   it("records thread names and clears refreshFailures even when a pin refresh discovers a new child and triggers follow-up invalidation", async () => {
-    const clock = createSimulatedClock(1_700_000_000_000);
+    const clock = createVirtualClock(1_700_000_000_000);
     const timers = new VirtualTimerDriver(clock.now);
     let connected = true;
     let attempt = 0;

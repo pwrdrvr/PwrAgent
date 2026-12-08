@@ -464,10 +464,13 @@ export class NavigationOptimisticOverlay {
         return;
       }
     } else {
-      const popped = nextInFlightWrites.pop();
-      if (popped && nextInFlightWrites.length > 0) {
+      // Shift FIFO (matching tokenless settleOptimistic) so an older tokenless
+      // abort never evicts a newer still-in-flight tokenized write's active
+      // patch or lets an older settle supersede that newer write.
+      const shifted = nextInFlightWrites.shift();
+      if (shifted && nextInFlightWrites.length > 0) {
         const tracked = nextPoppedTokens ?? new Set<number>();
-        tracked.add(popped.token);
+        tracked.add(shifted.token);
         const winner = resolveActiveWrite(nextInFlightWrites, existing.settled)!;
         fieldMap.set(field, {
           inFlightWrites: nextInFlightWrites,

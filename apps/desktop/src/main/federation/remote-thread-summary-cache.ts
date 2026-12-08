@@ -537,6 +537,9 @@ export class RemoteThreadSummaryCache {
     request: FederationJumpSearchRequest,
     onProgress?: (progress: FederationJumpSearchProgress) => void,
   ): Promise<FederationJumpSearchResponse> {
+    if (this.disposed) {
+      return { results: [] };
+    }
     const query = request.query.trim();
     if (!query) {
       return { results: [] };
@@ -596,11 +599,14 @@ export class RemoteThreadSummaryCache {
 
     let response: FederationJumpSearchResponse = { results: [] };
     for await (const group of searches) {
+      if (this.disposed) {
+        return { results: [] };
+      }
       groups.set(group.instanceId, group.results);
       completedPeerCount += 1;
       response = publishProgress();
     }
-    return response;
+    return this.disposed ? { results: [] } : response;
   }
 
   /**
@@ -875,14 +881,19 @@ export class RemoteThreadSummaryCache {
           isThreadOwnedByPeer(thread, owner) && previousKeys!.has(buildThreadIdentityKey(thread.source, thread.id))),
       );
       if (strictlyShrank && flatCachedSnapshot && cached) {
+        const currentPinKeys = new Set(
+          (this.pinnedByInstanceId.get(owner) ?? []).map((pin) =>
+            buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId),
+          ),
+        );
         cached.threads = cached.threads.filter((thread) =>
           currentKeys.has(buildThreadIdentityKey(thread.source, thread.id)));
-        cached.missingPinnedRoots = cached.missingPinnedRoots?.filter((key) => currentKeys.has(key));
+        cached.missingPinnedRoots = cached.missingPinnedRoots?.filter((key) => currentPinKeys.has(key));
         if (!cached.missingPinnedRoots?.length) cached.unprovenMemberKeys = undefined;
         if (cached.mountTokens) {
           const prunedMountTokens = new Map<string, string | undefined>();
           for (const [key, token] of cached.mountTokens) {
-            if (currentKeys.has(key)) prunedMountTokens.set(key, token);
+            if (currentPinKeys.has(key)) prunedMountTokens.set(key, token);
           }
           cached.mountTokens = prunedMountTokens;
         }
@@ -890,7 +901,7 @@ export class RemoteThreadSummaryCache {
           const proofs = map.get(owner);
           if (!proofs) continue;
           for (const key of [...proofs.keys()]) {
-            if (!currentKeys.has(key)) proofs.delete(key);
+            if (!currentPinKeys.has(key)) proofs.delete(key);
           }
           if (!proofs.size) map.delete(owner);
         }
@@ -903,11 +914,21 @@ export class RemoteThreadSummaryCache {
       }
       changedOwners.push(owner);
     }
-    for (const owner of this.provenArchived.keys()) {
-      if (!pinsByInstanceId.has(owner)) this.provenArchived.delete(owner);
-    }
-    for (const owner of this.provenSettled.keys()) {
-      if (!pinsByInstanceId.has(owner)) this.provenSettled.delete(owner);
+    for (const map of [this.provenArchived, this.provenSettled]) {
+      for (const [owner, proofs] of [...map]) {
+        const ownerPins = pinsByInstanceId.get(owner);
+        if (!ownerPins) {
+          map.delete(owner);
+          continue;
+        }
+        const ownerPinKeys = new Set(
+          ownerPins.map((pin) => buildThreadIdentityKey(pin.ref.backend, pin.ref.threadId)),
+        );
+        for (const key of [...proofs.keys()]) {
+          if (!ownerPinKeys.has(key)) proofs.delete(key);
+        }
+        if (!proofs.size) map.delete(owner);
+      }
     }
     for (const owner of this.missingPinSignatures.keys()) {
       if (!pinsByInstanceId.has(owner)) this.missingPinSignatures.delete(owner);
@@ -1289,7 +1310,7 @@ export class RemoteThreadSummaryCache {
   private acknowledgeArchiveDeletions(
     mounts: ReadonlyArray<{ ref: RemoteThreadPin["ref"]; mountToken: string }>,
   ): void {
-    if (!mounts.length) return;
+    if (this.disposed || !mounts.length) return;
     const removedRefs: RemoteThreadPin["ref"][] = [];
     for (const { ref, mountToken } of mounts) {
       if (ref.target.scope !== "remote") continue;
@@ -1622,6 +1643,9 @@ export class RemoteThreadSummaryCache {
     timeoutMs: number,
     message: string,
   ): Promise<T> {
+    if (this.disposed) {
+      return Promise.reject(new Error("Remote thread summary cache disposed."));
+    }
     return new Promise<T>((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
@@ -1663,6 +1687,9 @@ export class RemoteThreadSummaryCache {
     target: FederationRemoteTarget,
     request: FederationJumpSearchRequest,
   ): Promise<NavigationThreadSummary[]> {
+    if (this.disposed) {
+      return [];
+    }
     const timeoutMs =
       this.options.peerTimeoutMs ?? REMOTE_SNAPSHOT_PEER_TIMEOUT_MS;
     const deadlineAt = this.now() + timeoutMs;
@@ -1674,10 +1701,16 @@ export class RemoteThreadSummaryCache {
           `Remote thread search timed out after ${Math.round(timeoutMs / 1000)}s.`,
         );
       } catch (error) {
+        if (this.disposed) {
+          return [];
+        }
         if (!hasFederationErrorCode(error, "method_not_found")) {
           throw error;
         }
       }
+    }
+    if (this.disposed) {
+      return [];
     }
     const legacyThreads = await this.threadsForPeer(
       target,
@@ -1761,6 +1794,9 @@ export class RemoteThreadSummaryCache {
         deadlineAt,
       );
       if (this.disposed) {
+        return [];
+      }
+      if (interestKey === "pins" && !this.hasMountedDemand(target.instanceId)) {
         return [];
       }
       if (this.generationFor(target.instanceId) !== generation) {
@@ -1854,7 +1890,7 @@ export class RemoteThreadSummaryCache {
       this.options.peerTimeoutMs ?? REMOTE_SNAPSHOT_PEER_TIMEOUT_MS;
     const timeoutMs = deadlineAt === undefined
       ? defaultTimeoutMs
-      : Math.max(0, deadlineAt - this.now());
+      : Math.min(defaultTimeoutMs, Math.max(0, deadlineAt - this.now()));
     const message =
       `Remote thread summaries timed out after ${Math.round(defaultTimeoutMs / 1000)}s.`;
     if (timeoutMs <= 0) {

@@ -10180,7 +10180,7 @@ export function useThreadNavigation(
         ? threadSummaryIdentityKey(optimisticThreadRef.current)
         : undefined;
       const rowsAtRemoval = stateRef.current.rows;
-      const ungroupedChildKeys: string[] = [];
+      const ungroupedChildTokens: Array<{ childKey: string; token: number | undefined }> = [];
       if (!options?.includeSubthreads && !deferRemoval && rowsAtRemoval) {
         const rows = loadedThreadRows(rowsAtRemoval);
         const byKey = new Map(rows.map((row) => [threadSummaryIdentityKey(row), row]));
@@ -10189,12 +10189,12 @@ export function useThreadNavigation(
           if (resolveThreadParentKey(row, byKey) !== threadKey) continue;
           const childKey = threadSummaryIdentityKey(row);
           if (targetThreadKeys.has(childKey)) continue;
-          ungroupedChildKeys.push(childKey);
-          optimisticOverlayRef.current?.beginOptimistic(
+          const token = optimisticOverlayRef.current?.beginOptimistic(
             childKey,
             { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
             reads,
           );
+          ungroupedChildTokens.push({ childKey, token });
         }
       }
 
@@ -10359,31 +10359,33 @@ export function useThreadNavigation(
           throw failures.length === 1 ? error : new Error(`${failures.length} archive operations failed. ${error instanceof Error ? error.message : String(error)}`);
         }
         archiveTarget = undefined;
-        if (ungroupedChildKeys.length > 0) {
+        if (ungroupedChildTokens.length > 0) {
           const settledReads = snapshotReadSequences();
-          for (const childKey of ungroupedChildKeys) {
+          for (const { childKey, token } of ungroupedChildTokens) {
             optimisticOverlayRef.current?.settleOptimistic(
               childKey,
               { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
               settledReads,
+              token,
             );
           }
         }
         await refreshAfterArchive(undefined, undefined, false, refreshOptions);
       } catch (error) {
-        if (ungroupedChildKeys.length > 0) {
+        if (ungroupedChildTokens.length > 0) {
           if (archivedKeys.has(threadKey)) {
             const settledReads = snapshotReadSequences();
-            for (const childKey of ungroupedChildKeys) {
+            for (const { childKey, token } of ungroupedChildTokens) {
               optimisticOverlayRef.current?.settleOptimistic(
                 childKey,
                 { field: "parent", parentThreadId: undefined, parentThreadBackend: undefined, parentThreadInstanceId: undefined },
                 settledReads,
+                token,
               );
             }
           } else {
-            for (const childKey of ungroupedChildKeys) {
-              optimisticOverlayRef.current?.abortOptimistic(childKey, "parent");
+            for (const { childKey, token } of ungroupedChildTokens) {
+              optimisticOverlayRef.current?.abortOptimistic(childKey, "parent", token);
             }
           }
         }
@@ -10836,7 +10838,7 @@ export function useThreadNavigation(
         ?? thread.reactions
         ?? [];
       const optimisticReactions = applyPendingThreadReactions(baseReactions, [{ emoji, present }]);
-      optimisticOverlayRef.current?.beginOptimistic(
+      const reactionToken = optimisticOverlayRef.current?.beginOptimistic(
         threadKey,
         { field: "reactions", reactions: optimisticReactions },
         snapshotReadSequences(),
@@ -10895,6 +10897,7 @@ export function useThreadNavigation(
             threadKey,
             { field: "reactions", reactions: reconciled },
             snapshotReadSequences(),
+            reactionToken,
           );
           setState((current) => ({
             ...current,
@@ -10907,7 +10910,7 @@ export function useThreadNavigation(
           }));
         } catch {
           removePending();
-          optimisticOverlayRef.current?.abortOptimistic(threadKey, "reactions");
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "reactions", reactionToken);
           // On failure, fall back to the next snapshot poll.
         }
       };
