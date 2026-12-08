@@ -65,6 +65,41 @@ type WorktreeWorkingStateProbeOptions = AcceptedPushedCommitOptions & {
   openPrBaseHints?: OpenPrBaseHint[];
 };
 
+type BranchDiffStat = { files: number; additions: number; deletions: number };
+
+const BRANCH_DIFF_MEMO_MAX_ENTRIES = 512;
+
+/**
+ * Committed branch diffs by `<merge-base>..<head>` commit ids. A diff of two
+ * commits never changes, so a refresh of a branch whose base and head have
+ * not moved reruns no `git diff`, however large the branch. Commit ids name
+ * their content, so one memo serves every worktree. Least recently used
+ * entries leave first.
+ */
+export class BranchDiffMemo {
+  private readonly entries = new Map<string, BranchDiffStat>();
+
+  constructor(private readonly maxEntries = BRANCH_DIFF_MEMO_MAX_ENTRIES) {}
+
+  get(key: string): BranchDiffStat | undefined {
+    const value = this.entries.get(key);
+    if (value) {
+      this.entries.delete(key);
+      this.entries.set(key, value);
+    }
+    return value;
+  }
+
+  set(key: string, value: BranchDiffStat): void {
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    if (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+  }
+}
+
 type WorktreeBaseState = Pick<
   ThreadGitWorkingState,
   | "baseBranch"
@@ -228,6 +263,38 @@ function parseNumstat(output: string): {
     }
   }
   return { files, additions, deletions };
+}
+
+/**
+ * The diff a pull request from `head` against `baseCommit` shows. Diffs the
+ * resolved head commit, not `HEAD`, so a commit landing mid-probe cannot pair
+ * one head's diff with another's key.
+ */
+async function readBranchDiff(
+  runGitNoLocks: (args: string[]) => Promise<string>,
+  baseCommit: string,
+  headCommit: string,
+  memo: BranchDiffMemo | undefined,
+): Promise<BranchDiffStat | undefined> {
+  const key = `${baseCommit}..${headCommit}`;
+  const known = memo?.get(key);
+  if (known) return known;
+  // --numstat, not --shortstat: Git translates the shortstat sentence.
+  // Renames on and textconv off whatever the user's config says, as a
+  // forge counts a PR's lines.
+  const output = await runGitNoLocks([
+    "diff",
+    "--numstat",
+    "--find-renames",
+    "--no-textconv",
+    "--no-ext-diff",
+    baseCommit,
+    headCommit,
+  ]).catch(() => undefined);
+  if (output === undefined) return undefined;
+  const stat = parseNumstat(output);
+  memo?.set(key, stat);
+  return stat;
 }
 
 function parseGitCount(value: string | undefined): number {
@@ -480,6 +547,7 @@ async function resolveWorktreeBaseState(
   remotes: Promise<string | undefined>,
   resolveRepositoryParent?: GitHubRepositoryParentLookup,
   openPrBaseHints?: readonly OpenPrBaseHint[],
+  onHeadCommit?: (headCommit: string) => void,
 ): Promise<WorktreeBaseState | undefined> {
   const headCommit = (
     await runGitNoLocks(["rev-parse", "--verify", "HEAD^{commit}"]).catch(
@@ -489,6 +557,7 @@ async function resolveWorktreeBaseState(
   if (!headCommit) {
     return undefined;
   }
+  onHeadCommit?.(headCommit);
 
   const rawCurrentBranch = (
     await runGitNoLocks(["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")
@@ -1385,6 +1454,7 @@ export async function probeWorktreeWorkingState(
     runGit?: GitCommandRunner;
     gitEnv?: NodeJS.ProcessEnv;
     resolveRepositoryParent?: GitHubRepositoryParentLookup;
+    branchDiffMemo?: BranchDiffMemo;
   } & WorktreeWorkingStateProbeOptions = {},
 ): Promise<ThreadGitWorkingState | undefined> {
   const runGit = options.runGit ?? defaultRunGit;
@@ -1394,6 +1464,7 @@ export async function probeWorktreeWorkingState(
 
   // The remote-presence check also supplies effective fetch URLs for drift.
   const remotes = runGitNoLocks(["remote", "--verbose"]).catch(() => undefined);
+  let headCommit: string | undefined;
   const [numstatOutput, statusOutput, remotesOutput, baseState] = await Promise.all([
     // Staged + unstaged line counts vs HEAD. Fails on an unborn HEAD
     // (fresh repo with no commits) — treated as "no tracked changes".
@@ -1405,6 +1476,9 @@ export async function probeWorktreeWorkingState(
       remotes,
       options.resolveRepositoryParent,
       options.openPrBaseHints,
+      (commit) => {
+        headCommit = commit;
+      },
     ).catch(() => undefined),
   ]);
   if (numstatOutput === undefined && statusOutput === undefined) {
@@ -1418,6 +1492,13 @@ export async function probeWorktreeWorkingState(
     runGit,
     gitEnv,
   );
+
+  // What HEAD's commits change since the merge-base: the diff a pull request
+  // from this branch would show, readable before one exists. Skipped when
+  // HEAD has no commits of its own past the base.
+  const baseDiff = baseState?.baseCommit && headCommit && (baseState.baseAheadCommitCount ?? 0) > 0
+    ? readBranchDiff(runGitNoLocks, baseState.baseCommit, headCommit, options.branchDiffMemo)
+    : undefined;
 
   // "Unpushed" means reachable from HEAD but on no remote ref or accepted
   // published PR head. Excluding an accepted head also excludes its ancestors,
@@ -1450,6 +1531,7 @@ export async function probeWorktreeWorkingState(
     }
     unpushedCommits = count !== undefined ? Number(count) || 0 : 1;
   }
+  const baseDiffStat = await baseDiff;
 
   return {
     dirtyFiles: numstat.files + untracked.files,
@@ -1458,6 +1540,13 @@ export async function probeWorktreeWorkingState(
     untrackedFiles: untracked.files,
     unpushedCommits,
     ...(baseState ?? {}),
+    ...(baseDiffStat
+      ? {
+          baseDiffFiles: baseDiffStat.files,
+          baseDiffAdditions: baseDiffStat.additions,
+          baseDiffDeletions: baseDiffStat.deletions,
+        }
+      : {}),
   };
 }
 
@@ -1498,6 +1587,7 @@ export class GitWorkingStateService {
   private readonly gitEnv?: NodeJS.ProcessEnv;
   private readonly runGit: GitCommandRunner;
   private readonly resolveRepositoryParent?: GitHubRepositoryParentLookup;
+  private readonly branchDiffMemo = new BranchDiffMemo();
 
   constructor(options: GitWorkingStateServiceOptions = {}) {
     this.cache = new GitReadCache({ ttlMs: options.cacheTtlMs ?? 3_000 });
@@ -1549,6 +1639,7 @@ export class GitWorkingStateService {
       runGit: this.runGit,
       gitEnv: this.gitEnv,
       resolveRepositoryParent: this.resolveRepositoryParent,
+      branchDiffMemo: this.branchDiffMemo,
       acceptedPushedCommitShas: options.acceptedPushedCommitShas,
       openPrBaseHints: options.openPrBaseHints,
     }), options);

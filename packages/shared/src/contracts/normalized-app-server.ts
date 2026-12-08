@@ -790,6 +790,16 @@ export type ThreadGitWorkingState = {
   baseBehindCommitCount?: number;
   /** Commits on HEAD after `baseCommit`. */
   baseAheadCommitCount?: number;
+  /**
+   * Files HEAD's commits change since `baseCommit` (`git diff baseCommit HEAD`):
+   * what a pull request from this branch would show. Uncommitted work is not
+   * included. Absent when HEAD is not ahead of its base or the diff failed.
+   */
+  baseDiffFiles?: number;
+  /** Added lines in the same committed diff as `baseDiffFiles`. */
+  baseDiffAdditions?: number;
+  /** Removed lines in the same committed diff as `baseDiffFiles`. */
+  baseDiffDeletions?: number;
   /** True when `baseBranch` has commits after `baseCommit`. */
   isBehindBase?: boolean;
   /** The matching branch on the fork parent's remote, when it differs from the selected base ref. */

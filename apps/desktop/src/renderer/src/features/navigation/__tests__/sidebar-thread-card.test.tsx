@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
+import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
+import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
   beginNativeDragInteraction,
   endNativeDragInteraction,
@@ -22,6 +24,9 @@ import { HOVER_TRANSITION_GRACE_MS } from "../../../lib/useHoverTransitionGrace"
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { OperatorWaitsContext } from "../../operator-requests/useOperatorRequests";
+import { ThreadTodoRevealContext } from "../../thread-todos/thread-todo-reveal";
+import { ThreadTodoCountsContext } from "../../thread-todos/useThreadTodos";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
 
 /** Thread rows read by the archive-group count: the walk over the whole list. */
@@ -1013,7 +1018,7 @@ describe("sidebar thread card", () => {
     expect(shown).toHaveTextContent("peer");
     expect(within(shown).queryByRole("button", { name: /Open in|Show in Finder|Choose an app/, hidden: true })).toBeNull();
     expect(within(shown).queryByRole("button", { name: /Archive/, hidden: true })).toBeNull();
-    expect(within(shown).getByRole("button", { name: "Copy branch name docs/rewrite", hidden: true })).toBeInTheDocument();
+    expect(within(shown).getByRole("button", { name: /^docs\/rewrite, \w+\. Copy branch name$/, hidden: true })).toBeInTheDocument();
     fireEvent.click(within(shown).getByRole("button", { name: "Open terminal on lab-mini", hidden: true }));
     const federationTarget = { scope: "remote", instanceId: "lab" };
     expect(openApplication).toHaveBeenCalledWith({
@@ -1059,7 +1064,7 @@ describe("sidebar thread card", () => {
     // This machine's apps and file manager cannot open a peer's folder, and
     // this peer withholds its terminal and turn_control (Archive).
     expect(iconRow(shown).map((button) => button.getAttribute("aria-label"))).toEqual(["More thread actions"]);
-    expect(within(shown).getByRole("button", { name: "Copy branch name docs/rewrite", hidden: true })).toBeInTheDocument();
+    expect(within(shown).getByRole("button", { name: /^docs\/rewrite, \w+\. Copy branch name$/, hidden: true })).toBeInTheDocument();
     cleanup();
 
     renderSidebar({
@@ -1086,7 +1091,7 @@ describe("sidebar thread card", () => {
     (window as { pwragent?: unknown }).pwragent = { copyText: copy };
     renderSidebar({ threads: [thread("a", { gitBranch: "fix/table-header" })] });
     const shown = hoverOpen("a");
-    const branch = within(shown).getByRole("button", { name: "Copy branch name fix/table-header", hidden: true });
+    const branch = within(shown).getByRole("button", { name: /^fix\/table-header, \w+\. Copy branch name$/, hidden: true });
     // The glyph is in the row from the start; CSS shows it on hover or focus.
     expect(branch.querySelector(".thread-info-card__copy-hint")).not.toBeNull();
     fireEvent.click(branch);
@@ -1095,6 +1100,346 @@ describe("sidebar thread card", () => {
     expect(branch).toHaveTextContent("Copied");
     act(() => vi.advanceTimersByTime(1200));
     expect(branch).not.toHaveTextContent("Copied");
+  });
+
+  const branchAheadOfMain = {
+    dirtyFiles: 0,
+    dirtyAdditions: 0,
+    dirtyDeletions: 0,
+    untrackedFiles: 0,
+    unpushedCommits: 2,
+    baseBranch: "main",
+    baseCommit: "1".repeat(40),
+    baseTipCommit: "2".repeat(40),
+    baseAheadCommitCount: 2,
+    baseBehindCommitCount: 1,
+    isBehindBase: true,
+    baseDiffFiles: 8,
+    baseDiffAdditions: 1_204,
+    baseDiffDeletions: 37,
+  };
+
+  it("shows a committed branch's line counts before any PR exists", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const shown = hoverOpen("a");
+    const facts = [...shown.querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 1 behind · 2 not pushed+1,204 −37");
+    // Everything is committed: no uncommitted row.
+    expect(shown).not.toHaveTextContent("Uncommitted changes");
+  });
+
+  it("keeps uncommitted changes on their own row beside the branch's committed lines", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "feat/federated-factory",
+        gitWorkingState: { ...branchAheadOfMain, dirtyFiles: 1, dirtyAdditions: 5, dirtyDeletions: 1 },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 1 behind · 2 not pushed+1,204 −37");
+    expect(facts).toContain("Uncommitted: 1 file+5 −1");
+  });
+
+  it("names a fork parent the branch is behind, and a branch of only binary changes", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "feat/federated-factory",
+        gitWorkingState: {
+          ...branchAheadOfMain,
+          baseBehindCommitCount: 0,
+          isBehindBase: false,
+          upstreamBranch: "upstream/main",
+          upstreamBehindCommitCount: 4,
+          baseDiffFiles: 2,
+          baseDiffAdditions: 0,
+          baseDiffDeletions: 0,
+        },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 4 behind upstream/main · 2 not pushed+0 −0");
+  });
+
+  it.each([
+    [
+      "commits on no remote with no base drift",
+      { unpushedCommits: 1 },
+      "fix/factory-icons",
+      "1 not pushed",
+    ],
+    [
+      "unpublished work on a detached HEAD",
+      { unpushedCommits: 1, baseBranch: "main", baseAheadCommitCount: 11 },
+      "HEAD",
+      "11 ahead of main · 1 unpublished on a detached HEAD",
+    ],
+    [
+      "only new files, which change no line count",
+      { dirtyFiles: 2, untrackedFiles: 2 },
+      "fix/factory-icons",
+      "Uncommitted: 2 files (2 new)",
+    ],
+  ])("says what the row's Git chips say: %s", (_name, git, branch, fact) => {
+    renderSidebar({
+      threads: [thread("a", {
+        observedGitBranch: branch,
+        gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0, ...git },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((row) => row.textContent);
+    expect(facts).toContain(fact);
+  });
+
+  it("opens no tooltip beside the card from the unpushed and uncommitted chips", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "fix/factory-icons",
+        gitWorkingState: { dirtyFiles: 1, dirtyAdditions: 336, dirtyDeletions: 8, untrackedFiles: 0, unpushedCommits: 1 },
+      })],
+    });
+    for (const name of ["1 commit not pushed to a remote", "Uncommitted changes: 1 file, +336, -8"]) {
+      const chip = within(row("a")).getByRole("img", { name });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+      fireEvent.mouseLeave(chip);
+    }
+    expect(card()).toHaveTextContent("1 not pushed");
+    expect(card()).toHaveTextContent("Uncommitted: 1 file");
+  });
+
+  it("shows the branch tooltip for keyboard focus, which closes the row's card", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    const matches = HTMLElement.prototype.matches;
+    vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+      return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+    });
+    fireEvent.focus(chip);
+    const tooltip = document.querySelector(".viewport-tooltip");
+    expect(tooltip).toHaveTextContent("Behind base: 1 commit");
+    expect(tooltip).toHaveTextContent("Changes: +1,204 -37 in 8 files");
+  });
+
+  it("closes the Copied confirmation with its timer while the pointer rests on the chip", async () => {
+    (window as { pwragent?: unknown }).pwragent = { copyText: vi.fn(async () => undefined) };
+    renderSidebar({ threads: [thread("a", { gitBranch: "feat/federated-factory" })] });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    fireEvent.mouseEnter(chip);
+    fireEvent.click(chip);
+    await act(async () => undefined);
+    expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("Copied");
+    act(() => vi.advanceTimersByTime(1200));
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
+  it("opens the row's card, and no branch tooltip beside it, from the branch chip", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    move(document.querySelector(".sidebar")!, chip);
+    act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+    expect(card()).toHaveTextContent("2 ahead of main · 1 behind");
+    fireEvent.mouseEnter(chip);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+    fireEvent.focus(chip);
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
+  it("draws a worktree folder with the row chip's glyph and copies its path", async () => {
+    const copy = vi.fn(async () => undefined);
+    (window as { pwragent?: unknown }).pwragent = { copyText: copy };
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "fix/table-header",
+        linkedDirectories: [{
+          id: "d",
+          label: "PwrAgnt",
+          path: "/src/PwrAgnt",
+          worktreePath: "/wt/mxesqele/PwrAgnt",
+          kind: "worktree",
+        }],
+      })],
+    });
+    const shown = hoverOpen("a");
+    const chipGlyph = within(row("a")).getByRole("button", { name: "Copy path for worktree PwrAgnt" })
+      .querySelector("svg")!.innerHTML;
+    const folder = within(shown).getByRole("button", { name: "PwrAgnt, 1 folder. Copy worktree path /wt/mxesqele/PwrAgnt", hidden: true });
+    expect(folder.querySelector("svg")!.innerHTML).toBe(chipGlyph);
+    // The branch row keeps the branch glyph, as the row's branch chip does.
+    const branch = within(shown).getByRole("button", { name: /^fix\/table-header, \w+\. Copy branch name$/, hidden: true });
+    expect(branch.querySelector("svg")!.innerHTML).not.toBe(chipGlyph);
+    expect(folder.querySelector(".thread-info-card__copy-hint")).not.toBeNull();
+    fireEvent.click(folder);
+    await act(async () => undefined);
+    expect(copy).toHaveBeenCalledWith("/wt/mxesqele/PwrAgnt");
+    expect(folder).toHaveTextContent("Copied");
+    expect(branch).not.toHaveTextContent("Copied");
+    act(() => vi.advanceTimersByTime(1200));
+    expect(folder).toHaveTextContent("1 folder");
+  });
+
+  it("opens the row's card, and no path tooltip beside it, from a folder chip", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        linkedDirectories: [{ id: "d", label: "PwrAgnt", path: "/src/PwrAgnt", worktreePath: "/wt/PwrAgnt", kind: "worktree" }],
+      })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy path for worktree PwrAgnt" });
+    move(document.querySelector(".sidebar")!, chip);
+    fireEvent.mouseEnter(chip);
+    act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+    expect(card()).toHaveTextContent("PwrAgnt");
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
+  describe("marking the card row a pointed-at chip answers for", () => {
+    const git = {
+      dirtyFiles: 1, dirtyAdditions: 3, dirtyDeletions: 1, untrackedFiles: 0, unpushedCommits: 1,
+      baseBranch: "main", baseAheadCommitCount: 1, baseBehindCommitCount: 0,
+    };
+    const marked = (): string[] => [...card()!.querySelectorAll<HTMLElement>(".thread-info-card__fact--pointed")]
+      .map((row) => row.dataset.fact ?? "");
+    const pulse = (): string | undefined => [...card()!.querySelectorAll(".thread-info-card__fact--pointed")]
+      .flatMap((row) => [...row.classList])
+      .find((name) => /--pointed-(odd|even)$/.test(name));
+
+    it("marks the row each chip is about as the pointer moves across them, and none on the row itself", () => {
+      renderSidebar({
+        threads: [thread("a", {
+          gitBranch: "fix/factory-icons",
+          gitWorkingState: git,
+          linkedDirectories: [{ id: "d", label: "PwrAgnt", path: "/src/PwrAgnt", worktreePath: "/wt/PwrAgnt", kind: "worktree" }],
+        })],
+      });
+      const chips = within(row("a"));
+      const branch = chips.getByRole("button", { name: "Copy branch fix/factory-icons" });
+      move(document.querySelector(".sidebar")!, branch);
+      act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+      expect(marked()).toEqual(["branch"]);
+      const firstPulse = pulse();
+
+      const unpushed = chips.getByRole("img", { name: "1 commit not pushed to a remote" });
+      move(branch, unpushed);
+      expect(marked()).toEqual(["base"]);
+      expect(pulse()).not.toBe(firstPulse);
+
+      move(unpushed, chips.getByRole("img", { name: /^Uncommitted changes/ }));
+      expect(marked()).toEqual(["dirty"]);
+      move(chips.getByRole("img", { name: /^Uncommitted changes/ }), chips.getByRole("button", { name: "Copy path for worktree PwrAgnt" }));
+      expect(marked()).toEqual(["folder"]);
+
+      move(chips.getByRole("button", { name: "Copy path for worktree PwrAgnt" }), rowTitle("a"));
+      expect(marked()).toEqual([]);
+    });
+
+    it("marks nothing in one row's card for another row's chip", () => {
+      renderSidebar({
+        threads: [
+          thread("a", { gitBranch: "fix/a" }),
+          thread("b", { gitBranch: "fix/b" }),
+        ],
+      });
+      hoverOpen("a");
+      move(rowTitle("a"), within(row("b")).getByRole("button", { name: "Copy branch fix/b" }));
+      expect(card()).toHaveTextContent("fix/a");
+      expect(marked()).toEqual([]);
+    });
+
+    it("forgets the mark once the card closes", () => {
+      renderSidebar({ threads: [thread("a", { gitBranch: "fix/a" })] });
+      const branch = within(row("a")).getByRole("button", { name: "Copy branch fix/a" });
+      move(document.querySelector(".sidebar")!, branch);
+      act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+      expect(marked()).toEqual(["branch"]);
+      move(branch, document.body);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS));
+      expect(card()).toBeNull();
+      // Keyboard focus opens it again, with no pointer on any chip.
+      const open = row("a").querySelector<HTMLElement>(".thread-row__open")!;
+      fireEvent.keyDown(open, { key: "ArrowDown" });
+      fireEvent.focusIn(open);
+      expect(card()).toHaveTextContent("Thread a");
+      act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+      expect(marked()).toEqual([]);
+    });
+  });
+
+  describe("the to-dos fact row", () => {
+    const todoKey = threadTodoThreadKey({ backend: "codex", threadId: "a" });
+    const todoCard = (title: string, createdAt: number): ThreadTodo => ({
+      id: title,
+      backend: "codex",
+      threadId: "a",
+      kind: "reminder",
+      status: "open",
+      title,
+      createdAt,
+      updatedAt: createdAt,
+    }) as ThreadTodo;
+    const todos = [
+      todoCard("Build PWR-286: Bubble child & subagent approvals into parent transcript", 1),
+      todoCard("Second", 2),
+    ];
+
+    function renderWithTodos(reveal = vi.fn()) {
+      render(
+        <ThreadTodoCountsContext.Provider value={new Map([[todoKey, todos]])}>
+          <OperatorWaitsContext.Provider
+            value={{ waitsByThreadKey: new Map(), seenKeys: new Set([operatorTodoItemKey("Second")]) }}
+          >
+            <ThreadTodoRevealContext.Provider value={reveal}>
+              {sidebarElement({ threads: [thread("a")] })}
+            </ThreadTodoRevealContext.Provider>
+          </OperatorWaitsContext.Provider>
+        </ThreadTodoCountsContext.Provider>,
+      );
+      return reveal;
+    }
+
+    it("leads with the first card and counts what the row's chip counts", () => {
+      renderWithTodos();
+      const shown = hoverOpen("a");
+      const row = within(shown).getByRole("button", {
+        name: "Build PWR-286: Bubble child & subagent approvals into parent transcript, 2 to-dos. Show to-dos, 1 unread",
+        hidden: true,
+      });
+      expect(row).toHaveTextContent("Build PWR-286: Bubble child & subagent approvals into parent transcript");
+      expect(row).toHaveTextContent("2 to-dos");
+      expect(row.querySelector(".thread-info-card__fact-meta--unread")).not.toBeNull();
+    });
+
+    it("opens the thread's cards and closes, as the chip does", () => {
+      const reveal = renderWithTodos();
+      const shown = hoverOpen("a");
+      fireEvent.click(within(shown).getByRole("button", { name: /\. Show to-dos/, hidden: true }));
+      expect(reveal).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }));
+      expect(card()).toBeNull();
+    });
+
+    it("opens no tooltip beside the card from the to-dos chip, but keeps it for keyboard focus", () => {
+      renderWithTodos();
+      const chip = within(row("a")).getByRole("button", { name: "2 open to-dos, 1 unread" });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(card()).toHaveTextContent("2 to-dos");
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+
+      const matches = HTMLElement.prototype.matches;
+      vi.spyOn(HTMLElement.prototype, "matches").mockImplementation(function (this: HTMLElement, selector: string) {
+        return selector === ":focus-visible" ? this === chip : matches.call(this, selector);
+      });
+      fireEvent.focus(chip);
+      expect(document.querySelector(".viewport-tooltip")).toHaveTextContent("2 open to-dos, 1 unread");
+    });
   });
 
   describe("the PR fact row", () => {
@@ -1108,7 +1453,7 @@ describe("sidebar thread card", () => {
       showRects();
       renderSidebar({ threads: [thread("a", { prs: [pr(7)] })] });
       const shown = hoverOpen("a");
-      const fact = within(shown).getByRole("button", { name: "Open pull request #7", hidden: true });
+      const fact = within(shown).getByRole("button", { name: /\. Open pull request #7$/, hidden: true });
       expect(fact).toHaveTextContent("#7 · ");
       fireEvent.click(fact);
       expect(document.activeElement).toBe(row("a").querySelector("[data-pr-chip]"));
@@ -1119,7 +1464,7 @@ describe("sidebar thread card", () => {
       const open = vi.spyOn(window, "open").mockImplementation(() => null);
       renderSidebar({ threads: [thread("a", { prs: [pr(7), pr(8), pr(9)] })] });
       const shown = hoverOpen("a");
-      const fact = within(shown).getByRole("button", { name: /^Show 3 pull requests, #\d+ leading$/, hidden: true });
+      const fact = within(shown).getByRole("button", { name: /\. Show 3 pull requests, #\d+ leading$/, hidden: true });
       expect(fact.textContent).toMatch(/#\d+ \+2/);
       expect(fact).not.toHaveTextContent("more");
       fireEvent.click(fact);
@@ -1132,7 +1477,7 @@ describe("sidebar thread card", () => {
     it("opens the lead PR where the row's density hides its rollup", () => {
       const open = vi.spyOn(window, "open").mockImplementation(() => null);
       renderSidebar({ threads: [thread("a", { prs: [pr(7), pr(8)] })] });
-      fireEvent.click(within(hoverOpen("a")).getByRole("button", { name: /^Show 2 pull requests/, hidden: true }));
+      fireEvent.click(within(hoverOpen("a")).getByRole("button", { name: /\. Show 2 pull requests/, hidden: true }));
       expect(open).toHaveBeenCalledWith(expect.stringMatching(/\/pull\/[78]$/), "_blank", "noopener,noreferrer");
     });
   });

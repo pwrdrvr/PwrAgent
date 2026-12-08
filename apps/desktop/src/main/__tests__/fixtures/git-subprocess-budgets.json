@@ -2,7 +2,7 @@
   "workingStateProbe": {
     "candidateCount": 24,
     "baselineGitCommands": 105,
-    "maxGitCommands": 10
+    "maxGitCommands": 11
   },
   "directoryEnrichment": {
     "repeatedListings": 20,

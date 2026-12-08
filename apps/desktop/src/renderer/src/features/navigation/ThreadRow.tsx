@@ -824,6 +824,8 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
           }
         >
           <ThreadMetaChips
+            // The sidebar's thread card shows the folders, branch and Git state.
+            detailsInThreadCard
             hasApprovalRequest={props.approvalRequestThreadKeys?.[threadKey] === true}
             hasIntegratedTerminal={props.terminalThreadKeys?.[threadKey] === true}
             hasInputRequest={props.inputRequestThreadKeys?.[threadKey] === true}

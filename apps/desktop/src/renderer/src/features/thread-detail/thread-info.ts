@@ -6,6 +6,7 @@ import { type FederationRemoteTarget } from "@pwragent/shared/contracts/federati
 import { type ReadThreadFamilyPricingResponse } from "@pwragent/shared/thread-family-pricing";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkRow } from "../../lib/thread-link-rows";
+import type { OpenItemSummary } from "../thread-todos/open-item-summary";
 import {
   buildPullRequestStatusKey,
   type NavigationThreadSummary,
@@ -143,14 +144,42 @@ export type ThreadInfoRowFacts = {
   folders: readonly { label: string; path: string; kind: "local" | "worktree" }[];
   machine: { label: string; local: boolean };
   branch?: { name: string; kind: "local" | "worktree" };
-  ahead?: { count: number; base?: string };
-  dirty?: { additions: number; deletions: number };
+  /**
+   * HEAD against its base branch: commits each way, and the lines its commits
+   * change since the merge-base (the diff a PR would show, before one exists).
+   */
+  base?: {
+    name?: string;
+    ahead: number;
+    behind: number;
+    diff?: { additions: number; deletions: number };
+    /** A fork's parent branch, when it has commits this one lacks. */
+    upstream?: { name: string; behind: number };
+    /** Commits on no remote; on a detached HEAD they are reachable from nothing named. */
+    unpushed?: { count: number; detached: boolean };
+  };
+  /** Uncommitted changes in the checkout; `files` counts untracked ones too. */
+  dirty?: { additions: number; deletions: number; files: number; untracked: number };
+  /** What the row's to-dos chip counts: waits on the operator, then open cards. */
+  todos?: OpenItemSummary;
   pr?: { pr: PrSummary; more: number };
   model?: string;
   context?: ThreadInfoContext;
   settled?: boolean;
   snoozed?: boolean;
 };
+
+/** A row of a sidebar row's card, named so the chip it answers for can point at it. */
+export type ThreadInfoFact =
+  | "folder"
+  | "machine"
+  | "branch"
+  | "base"
+  | "dirty"
+  | "todos"
+  | "pr"
+  | "model"
+  | "context";
 
 export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWindow"]> & {
   /** Compaction threshold as a percent of the effective window, when an auto-compaction rule applies. */
@@ -172,6 +201,14 @@ export function threadInfoRowFacts(
   const branchName = getThreadNamedBranch(thread);
   const git = thread.gitWorkingState;
   const ahead = git?.baseAheadCommitCount ?? 0;
+  const behind = git?.baseBehindCommitCount ?? 0;
+  // Files, not lines: a branch of only binary changes still has a diff.
+  const baseDiff = git && ahead > 0 && (git.baseDiffFiles ?? 0) > 0
+    ? { additions: git.baseDiffAdditions ?? 0, deletions: git.baseDiffDeletions ?? 0 }
+    : undefined;
+  const upstreamBehind = git?.upstreamBranch ? git.upstreamBehindCommitCount ?? 0 : 0;
+  const unpushed = git?.unpushedCommits ?? 0;
+  const detached = (thread.observedGitBranch?.trim() || thread.gitBranch?.trim()) === "HEAD";
   const prs = thread.prs ?? [];
   const lead = (thread.stackLeadPrKey
     ? prs.find((pr) => buildPullRequestStatusKey(pr) === thread.stackLeadPrKey)
@@ -188,9 +225,30 @@ export function threadInfoRowFacts(
     })),
     machine: options.machine,
     ...(branchName ? { branch: { name: branchName, kind: primary?.kind ?? "local" } } : {}),
-    ...(ahead > 0 ? { ahead: { count: ahead, ...(git?.baseBranch ? { base: git.baseBranch } : {}) } } : {}),
-    ...(git && (git.dirtyAdditions > 0 || git.dirtyDeletions > 0)
-      ? { dirty: { additions: git.dirtyAdditions, deletions: git.dirtyDeletions } }
+    ...(ahead > 0 || behind > 0 || upstreamBehind > 0 || unpushed > 0
+      ? {
+          base: {
+            ...(git?.baseBranch ? { name: git.baseBranch } : {}),
+            ahead,
+            behind,
+            ...(baseDiff ? { diff: baseDiff } : {}),
+            ...(git?.upstreamBranch && upstreamBehind > 0
+              ? { upstream: { name: git.upstreamBranch, behind: upstreamBehind } }
+              : {}),
+            ...(unpushed > 0 ? { unpushed: { count: unpushed, detached } } : {}),
+          },
+        }
+      : {}),
+    // Files as well as lines: new or binary files change no line count.
+    ...(git && (git.dirtyFiles > 0 || git.untrackedFiles > 0 || git.dirtyAdditions > 0 || git.dirtyDeletions > 0)
+      ? {
+          dirty: {
+            additions: git.dirtyAdditions,
+            deletions: git.dirtyDeletions,
+            files: Math.max(git.dirtyFiles, git.untrackedFiles),
+            untracked: git.untrackedFiles,
+          },
+        }
       : {}),
     ...(lead ? { pr: { pr: lead, more: prs.length - 1 } } : {}),
     ...(model ? { model } : {}),

@@ -5,12 +5,15 @@ import {
   BranchIcon,
   CommitIcon,
   CopyIcon,
+  EditsIcon,
   FolderIcon,
   PricingIcon,
   PullRequestIcon,
   ServerIcon,
+  TodoIcon,
   WorktreeIcon,
 } from "../../icons";
+import { formatOpenItemCount } from "../thread-todos/open-item-summary";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { formatExecutionModeLabel } from "../../lib/execution-mode";
@@ -32,6 +35,7 @@ import {
   threadInfoOwner,
   type ThreadInfoCost,
   type ThreadInfoFacts,
+  type ThreadInfoFact,
   type ThreadInfoRowFacts,
 } from "./thread-info";
 
@@ -121,7 +125,13 @@ export function ThreadInfoCard(props: {
   row?: ThreadInfoRowFacts;
   actions?: ReactNode;
   onCopyBranch?: () => void;
+  onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
+  onShowTodos?: () => void;
+  /** The row the pointer is on in the sidebar row: its chip's card row is marked. */
+  pointedFact?: ThreadInfoFact;
+  /** Flips on each arrival, so the mark's one glow plays again. */
+  pointedPulse?: "odd" | "even";
 }) {
   const { link, info } = props;
   const now = props.now ?? Date.now();
@@ -174,7 +184,11 @@ export function ThreadInfoCard(props: {
         cost={cost}
         actions={props.actions}
         onCopyBranch={props.onCopyBranch}
+        onCopyFolder={props.onCopyFolder}
         onOpenPullRequest={props.onOpenPullRequest}
+        onShowTodos={props.onShowTodos}
+        pointedFact={props.pointedFact}
+        pointedPulse={props.pointedPulse}
       />
     );
   }
@@ -298,6 +312,46 @@ export function ThreadInfoCard(props: {
   );
 }
 
+/**
+ * "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main", then a
+ * fork's parent ("4 behind upstream/main") and commits on no remote
+ * ("1 not pushed", or "1 unpublished on a detached HEAD").
+ */
+function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): string {
+  let drift: string | undefined;
+  if (base.ahead > 0) {
+    const ahead = `${base.ahead.toLocaleString()} ahead${base.name ? ` of ${base.name}` : ""}`;
+    drift = base.behind > 0 ? `${ahead} · ${base.behind.toLocaleString()} behind` : ahead;
+  } else if (base.behind > 0) {
+    drift = `${base.behind.toLocaleString()} behind${base.name ? ` ${base.name}` : " its base"}`;
+  }
+  const upstream = base.upstream
+    ? `${base.upstream.behind.toLocaleString()} behind ${base.upstream.name}`
+    : undefined;
+  const unpushed = base.unpushed
+    ? base.unpushed.detached
+      ? `${base.unpushed.count.toLocaleString()} unpublished on a detached HEAD`
+      : `${base.unpushed.count.toLocaleString()} not pushed`
+    : undefined;
+  return [drift, upstream, unpushed].filter(Boolean).join(" · ");
+}
+
+/** "Uncommitted: 3 files", "Uncommitted: 3 files (2 new)". */
+function formatUncommitted(dirty: NonNullable<ThreadInfoRowFacts["dirty"]>): string {
+  const files = `${dirty.files.toLocaleString()} file${dirty.files === 1 ? "" : "s"}`;
+  return `Uncommitted: ${files}${dirty.untracked > 0 ? ` (${dirty.untracked.toLocaleString()} new)` : ""}`;
+}
+
+function LineCounts(props: { additions: number; deletions: number }) {
+  return (
+    <span className="thread-info-card__fact-meta">
+      <span className="thread-info-card__add">+{props.additions.toLocaleString()}</span>
+      {" "}
+      <span className="thread-info-card__del">−{props.deletions.toLocaleString()}</span>
+    </span>
+  );
+}
+
 function ThreadInfoRowLayout(props: {
   row: ThreadInfoRowFacts;
   title: string;
@@ -308,12 +362,30 @@ function ThreadInfoRowLayout(props: {
   cost: ThreadInfo["cost"];
   actions?: ReactNode;
   onCopyBranch?: () => void;
+  onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
+  onShowTodos?: () => void;
+  pointedFact?: ThreadInfoFact;
+  pointedPulse?: "odd" | "even";
 }) {
   const { row, cost } = props;
-  const [copied, setCopied] = useState(false);
+  // A row is marked while the sidebar chip it answers for is pointed at.
+  const fact = (name: ThreadInfoFact): { fact: ThreadInfoFact; pointed?: "odd" | "even" } => ({
+    fact: name,
+    ...(props.pointedFact === name ? { pointed: props.pointedPulse ?? "odd" } : {}),
+  });
+  // Which fact row last copied, for its brief "Copied".
+  const [copied, setCopied] = useState<"branch" | "folder">();
   const copiedTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+  const copyFrom = (fact: "branch" | "folder", copy: (() => void) | undefined) => copy
+    ? () => {
+        copy();
+        setCopied(fact);
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = window.setTimeout(() => setCopied(undefined), 1200);
+      }
+    : undefined;
   const [primary, ...attached] = row.folders;
   const phase = props.phase ? props.phase[0].toUpperCase() + props.phase.slice(1) : undefined;
   const eyebrow = [phase, row.backendLabel, props.subAgentWorking ? "sub-agent working" : undefined]
@@ -321,7 +393,9 @@ function ThreadInfoRowLayout(props: {
     .join(" · ");
   const pr = row.pr;
   const prState = pr ? resolveLifecycleState(pr.pr) : undefined;
-  const BranchGlyph = row.branch?.kind === "worktree" ? WorktreeIcon : BranchIcon;
+  // The glyphs the row's chips use: the checkout is a folder or a worktree,
+  // the branch is always a branch.
+  const FolderGlyph = primary?.kind === "worktree" ? WorktreeIcon : FolderIcon;
   // This thread's own spend beside its model; the chip card has the family.
   const costLabel = cost.state === "ready"
     ? `${formatTokenUsageMicrosAsUsd(cost.ownMicros)}${cost.partial ? "+" : ""}`
@@ -341,36 +415,50 @@ function ThreadInfoRowLayout(props: {
       <div className="pr-status-card__title">{props.title}</div>
       <div className="thread-info-card__facts">
         {primary ? (
-          <div className="thread-info-card__fact">
-            <FolderIcon aria-hidden="true" size={13} />
+          <FactTarget
+            {...fact("folder")}
+            shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
+              row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`
+            }`}
+            action={`Copy ${primary.kind === "worktree" ? "worktree path" : "path"} ${primary.path}`}
+            onActivate={copyFrom("folder", props.onCopyFolder)}
+          >
+            <FolderGlyph aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value">
               {primary.label}
               {attached.length ? <span className="thread-info-card__aside"> + {attached[0].label}</span> : null}
             </span>
+            {FACT_TEXT_GAP}
             <span className="thread-info-card__fact-meta">
-              {row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`}
+              {copied === "folder" ? "Copied" : (
+                <>
+                  {row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`}
+                  {/* Shown on hover or focus: the row copies the path. */}
+                  {props.onCopyFolder ? (
+                    <CopyIcon aria-hidden="true" className="thread-info-card__copy-hint" size={11} />
+                  ) : null}
+                </>
+              )}
             </span>
-          </div>
+          </FactTarget>
         ) : null}
-        <div className="thread-info-card__fact">
+        <FactRow {...fact("machine")}>
           <ServerIcon aria-hidden="true" size={13} />
           <span className="thread-info-card__fact-value">{row.machine.label}</span>
           <span className="thread-info-card__fact-meta">{row.machine.local ? "this machine" : "peer"}</span>
-        </div>
+        </FactRow>
         {row.branch ? (
           <FactTarget
-            label={`Copy branch name ${row.branch.name}`}
-            onActivate={props.onCopyBranch ? () => {
-              props.onCopyBranch?.();
-              setCopied(true);
-              window.clearTimeout(copiedTimer.current);
-              copiedTimer.current = window.setTimeout(() => setCopied(false), 1200);
-            } : undefined}
+            {...fact("branch")}
+            shows={`${row.branch.name}, ${row.branch.kind}`}
+            action="Copy branch name"
+            onActivate={copyFrom("branch", props.onCopyBranch)}
           >
-            <BranchGlyph aria-hidden="true" size={13} />
+            <BranchIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value thread-info-card__fact-value--mono">{row.branch.name}</span>
+            {FACT_TEXT_GAP}
             <span className="thread-info-card__fact-meta">
-              {copied ? "Copied" : (
+              {copied === "branch" ? "Copied" : (
                 <>
                   {row.branch.kind}
                   {/* Shown on hover or focus: the row copies the name. */}
@@ -382,26 +470,60 @@ function ThreadInfoRowLayout(props: {
             </span>
           </FactTarget>
         ) : null}
-        {row.ahead || row.dirty ? (
-          <div className="thread-info-card__fact">
+        {row.base ? (
+          <FactRow {...fact("base")}>
             <CommitIcon aria-hidden="true" size={13} />
-            <span className="thread-info-card__fact-value">
-              {row.ahead
-                ? `${row.ahead.count} ahead${row.ahead.base ? ` of ${row.ahead.base}` : ""}`
-                : "Uncommitted changes"}
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--wrap">
+              {formatBaseDrift(row.base)}
             </span>
-            {row.dirty ? (
-              <span className="thread-info-card__fact-meta">
-                <span className="thread-info-card__add">+{row.dirty.additions.toLocaleString()}</span>
-                {" "}
-                <span className="thread-info-card__del">−{row.dirty.deletions.toLocaleString()}</span>
-              </span>
+            {row.base.diff ? (
+              <LineCounts
+                additions={row.base.diff.additions}
+                deletions={row.base.diff.deletions}
+              />
             ) : <span />}
-          </div>
+          </FactRow>
+        ) : null}
+        {row.dirty ? (
+          <FactRow {...fact("dirty")}>
+            <EditsIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value">{formatUncommitted(row.dirty)}</span>
+            {row.dirty.additions > 0 || row.dirty.deletions > 0 ? (
+              <LineCounts
+                additions={row.dirty.additions}
+                deletions={row.dirty.deletions}
+              />
+            ) : <span />}
+          </FactRow>
+        ) : null}
+        {row.todos ? (
+          <FactTarget
+            {...fact("todos")}
+            shows={`${row.todos.lead}, ${formatOpenItemCount(row.todos)}`}
+            action={`Show ${row.todos.noun}s${
+              row.todos.unread > 0 ? `, ${row.todos.unread.toLocaleString()} unread` : ""
+            }`}
+            onActivate={props.onShowTodos}
+          >
+            <TodoIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value thread-info-card__fact-value--clamp">
+              {row.todos.lead}
+            </span>
+            {FACT_TEXT_GAP}
+            <span
+              className={`thread-info-card__fact-meta${
+                row.todos.unread > 0 ? " thread-info-card__fact-meta--unread" : ""
+              }`}
+            >
+              {formatOpenItemCount(row.todos)}
+            </span>
+          </FactTarget>
         ) : null}
         {pr ? (
           <FactTarget
-            label={pr.more > 0
+            {...fact("pr")}
+            shows={`#${pr.pr.number}${pr.more > 0 ? ` +${pr.more}` : ` · ${prStatusLabel(pr.pr)}`}, ${prState}`}
+            action={pr.more > 0
               ? `Show ${pr.more + 1} pull requests, #${pr.pr.number} leading`
               : `Open pull request #${pr.pr.number}`}
             onActivate={props.onOpenPullRequest}
@@ -417,20 +539,21 @@ function ThreadInfoRowLayout(props: {
                 <span className="thread-info-card__aside"> +{pr.more}</span>
               ) : ` · ${prStatusLabel(pr.pr)}`}
             </span>
+            {FACT_TEXT_GAP}
             <span className="thread-info-card__fact-meta">{prState}</span>
           </FactTarget>
         ) : null}
         {row.model ? (
-          <div className="thread-info-card__fact">
+          <FactRow {...fact("model")}>
             <PricingIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value">{row.model}</span>
             <span className="thread-info-card__fact-meta">
               {cost.state === "loading" ? <span className="thread-info-card__skeleton thread-info-card__skeleton--small" /> : costLabel}
             </span>
-          </div>
+          </FactRow>
         ) : null}
         {row.context ? (
-          <div className="thread-info-card__fact">
+          <FactRow {...fact("context")}>
             <ActivityIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value">
               Context {formatCompactTokens(row.context.totalTokens)} of {formatCompactTokens(row.context.modelContextWindow)}
@@ -448,7 +571,7 @@ function ThreadInfoRowLayout(props: {
               </span>
             </span>
             <span className="thread-info-card__fact-meta">{Math.round(contextPercent)}%</span>
-          </div>
+          </FactRow>
         ) : null}
       </div>
       {props.actions}
@@ -457,12 +580,34 @@ function ThreadInfoRowLayout(props: {
 }
 
 /** A fact row that is also a pointer shortcut, like the card's actions. */
-function FactTarget(props: { label: string; onActivate?: () => void; children: ReactNode }) {
-  if (!props.onActivate) return <div className="thread-info-card__fact">{props.children}</div>;
+/**
+ * A space between a row's value and its meta. The grid draws no box for it,
+ * but text-based readers, like axe's Label in Name check, then see
+ * "feat/x worktree" rather than "feat/xworktree".
+ */
+const FACT_TEXT_GAP = " ";
+
+/**
+ * A fact row that acts. Its name starts with the row's visible text (WCAG
+ * 2.5.3, Label in Name: voice control users say what they see), then says
+ * what activating it does.
+ */
+function FactTarget(props: {
+  fact: ThreadInfoFact;
+  pointed?: "odd" | "even";
+  shows: string;
+  action: string;
+  onActivate?: () => void;
+  children: ReactNode;
+}) {
+  if (!props.onActivate) {
+    return <FactRow fact={props.fact} pointed={props.pointed}>{props.children}</FactRow>;
+  }
   return (
     <button
-      aria-label={props.label}
-      className="thread-info-card__fact thread-info-card__fact--target"
+      aria-label={`${props.shows}. ${props.action}`}
+      className={factClassName(props.pointed, "thread-info-card__fact thread-info-card__fact--target")}
+      data-fact={props.fact}
       tabIndex={-1}
       type="button"
       onClick={props.onActivate}
@@ -470,4 +615,18 @@ function FactTarget(props: { label: string; onActivate?: () => void; children: R
       {props.children}
     </button>
   );
+}
+
+function FactRow(props: { fact: ThreadInfoFact; pointed?: "odd" | "even"; children: ReactNode }) {
+  return (
+    <div className={factClassName(props.pointed, "thread-info-card__fact")} data-fact={props.fact}>
+      {props.children}
+    </div>
+  );
+}
+
+function factClassName(pointed: "odd" | "even" | undefined, base: string): string {
+  return pointed
+    ? `${base} thread-info-card__fact--pointed thread-info-card__fact--pointed-${pointed}`
+    : base;
 }

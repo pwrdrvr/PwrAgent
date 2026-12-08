@@ -4542,6 +4542,7 @@ function SidebarContent(props: SidebarProps) {
       } : {}),
       ...(open?.row.length ? { open: { targets: open.row, run: open.run } } : {}),
       ...(branch ? { copyBranch: () => copyFromContextMenu(branch) } : {}),
+      ...(folder ? { copyFolder: () => copyFromContextMenu(folder.path) } : {}),
       ...(prUrl
         ? {
             showPullRequest: () => {
