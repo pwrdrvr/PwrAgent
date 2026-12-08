@@ -246,30 +246,32 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         runAxe: true,
       },
       {
-        label: "docked MCPs + dictation narrow 650px dark",
+        label: "launchpad docked MCPs + dictation narrow 650px dark",
         width: 650,
         theme: "dark",
         config: {
           sidebarWidth: 210,
           sidebarHidden: true,
           composerMode: "launchpad",
+          launchpadOnly: true,
           composerMcpPanelOpen: true,
-          composerDictationPreview: true,
+          composerDictationEnabled: true,
         },
         expectMcp: true,
         expectDictation: true,
         runAxe: true,
       },
       {
-        label: "docked MCPs + dictation wide 1200px light",
+        label: "launchpad docked MCPs + dictation wide 1200px light",
         width: 1200,
         theme: "light",
         config: {
           sidebarWidth: 260,
           sidebarHidden: false,
           composerMode: "launchpad",
+          launchpadOnly: true,
           composerMcpPanelOpen: true,
-          composerDictationPreview: true,
+          composerDictationEnabled: true,
         },
         expectMcp: true,
         expectDictation: true,
@@ -292,16 +294,35 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
           await expect(page.getByText("Linear Issue Tracker (Engineering Workspace)")).toBeVisible();
         }
         if (scenario.expectDictation) {
-          await expect(page.locator(".composer__dictation-feedback")).toBeVisible();
+          // Start real dictation through Composer's own control (or Thread options if folded
+          // on a narrower font metric) so ComposerDictationFeedback mounts inside
+          // `.composer > .composer__pending-controls > .composer__band`.
+          const dictateButton = page.getByRole("button", { name: /^Dictate/ });
+          if (await dictateButton.count() > 0 && await dictateButton.first().isVisible()) {
+            await dictateButton.first().click();
+          } else {
+            await page.getByRole("button", { name: /^Thread options/ }).click();
+            await page.getByRole("menuitem", { name: /^Dictate/ }).click();
+          }
+          const bandFeedback = page.locator(".composer .composer__band .composer__dictation-feedback");
+          await expect(bandFeedback).toBeVisible();
+          await expect(bandFeedback).toContainText("Listening");
+          await expect(bandFeedback).toContainText("Checking dictation band contrast");
         }
 
         const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkComposerPanels());
         if (scenario.expectReview) expect(result.hasReviewPanel).toBe(true);
         if (scenario.expectMcp) {
           expect(result.hasMcpPanel).toBe(true);
+          expect(result.usesLaunchpadDock, "exercised true launchpad docking layout without .transcript-panel").toBe(true);
           expect(result.mcpHitCount, "hit-tested MCP panel controls").toBeGreaterThan(2);
+          expect(result.mcpGapPx, "docked MCP gap within [-1, 28]px").not.toBeNull();
+          expect(result.mcpGapPx!).toBeGreaterThanOrEqual(-1);
+          expect(result.mcpGapPx!).toBeLessThanOrEqual(28);
         }
-        if (scenario.expectDictation) expect(result.hasDictationBand).toBe(true);
+        if (scenario.expectDictation) {
+          expect(result.hasDictationBand, "dictation feedback rendered inside .composer__band").toBe(true);
+        }
         expect(result.violations, `Violations in ${scenario.label}`).toEqual([]);
 
         if (scenario.runAxe) {
@@ -585,6 +606,32 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
       expect(
         result.violations.some((v) => v.invariant === "interactive-hit-test"),
         `Expected interactive-hit-test violation for ancestor occlusion, got: ${JSON.stringify(result.violations)}`,
+      ).toBe(true);
+    });
+
+    // Mutation 8 (#5139): breaking launchpad auto-margin docking leaves MCPs panel stranded at column top.
+    await test.step("catches launchpad MCPs panel floating above composer when docking CSS breaks (#5139)", async () => {
+      await page.setViewportSize({ width: 650, height: 840 });
+      await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+        theme: "dark",
+        density: "compact",
+        sidebarWidth: 210,
+        sidebarHidden: true,
+        composerMode: "launchpad",
+        launchpadOnly: true,
+        composerMcpPanelOpen: true,
+      }));
+      await expect(page.getByText("Linear Issue Tracker (Engineering Workspace)")).toBeVisible();
+      const clean = await page.evaluate(() => window.uiInvariantsWorkbench!.checkComposerPanels());
+      expect(clean.usesLaunchpadDock).toBe(true);
+      expect(clean.violations).toEqual([]);
+
+      await injectFault("launchpad-mcp-floats");
+      const broken = await page.evaluate(() => window.uiInvariantsWorkbench!.checkComposerPanels());
+      expect(broken.mcpGapPx).toBeGreaterThan(28);
+      expect(
+        broken.violations.some((v) => v.invariant === "layout-box-preserved" && v.target === ".mcp-access-panel"),
+        `Expected docked MCP floating violation, got: ${JSON.stringify(broken.violations)}`,
       ).toBe(true);
     });
   });

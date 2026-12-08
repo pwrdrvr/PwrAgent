@@ -13,12 +13,12 @@ import type { DesktopAppearanceDensity } from "@pwragent/shared/contracts/settin
 import "../src/renderer/src/styles/fonts.css";
 import "../src/renderer/src/styles/app.css";
 import { Composer } from "../src/renderer/src/features/composer/Composer";
-import { ComposerDictationFeedback } from "../src/renderer/src/features/composer/ComposerDictationFeedback";
 import { ThreadRowDensityContext } from "../src/renderer/src/features/navigation/thread-row-density";
 import { McpAccessPanel } from "../src/renderer/src/features/thread-detail/McpAccessPanel";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
 import { useTranscriptWindow } from "../src/renderer/src/features/thread-detail/useTranscriptWindow";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+import type { DictationApi, DictationEvent } from "../src/shared/audio-transcription";
 import { threadSummaryIdentityKey } from "../src/renderer/src/lib/federated-thread-events";
 import { recordTranscriptAppend } from "../src/renderer/src/lib/transcript-append";
 import { FixtureSidebar } from "../src/renderer/src/test/navigation-presentation-fixture";
@@ -45,9 +45,15 @@ export type WorkbenchConfig = {
   sidebarHidden?: boolean;
   lens: "directories" | "inbox" | "attention";
   composerMode: "thread" | "launchpad";
+  /**
+   * Renders the true launchpad layout (omitting `.transcript-panel` and
+   * wrapping `Composer` in `.thread-view__launchpad-composer` with
+   * `margin-top: auto`) so launchpad MCP docking CSS rules actually match.
+   */
+  launchpadOnly?: boolean;
   composerReviewOpen?: boolean;
   composerMcpPanelOpen?: boolean;
-  composerDictationPreview?: boolean;
+  composerDictationEnabled?: boolean;
 };
 
 export type FaultInjectionKind =
@@ -60,7 +66,8 @@ export type FaultInjectionKind =
   | "hidden-actions-intercept-pointer"
   | "sticky-before-clips-copy"
   | "focus-ring-bleeds-into-next-row"
-  | "ancestor-occludes-control";
+  | "ancestor-occludes-control"
+  | "launchpad-mcp-floats";
 
 const NOW = 1_795_700_000_000;
 const REPOSITORY = "github.com/example/pwragent-workbench";
@@ -192,7 +199,65 @@ const WORKBENCH_MCP_CONNECTIONS: McpConnectionStatus[] = [
   },
 ];
 
+const dictationListeners = new Set<(event: DictationEvent) => void>();
+
+const WORKBENCH_DICTATION_API: DictationApi = {
+  start: async (id) => {
+    for (const listener of dictationListeners) {
+      listener({ id, kind: "connecting", provider: "apple" });
+      listener({
+        id,
+        kind: "preview",
+        text: "Checking dictation band contrast, wrapping, and live preview container height across narrow viewports.",
+      });
+    }
+  },
+  audio: async () => undefined,
+  finish: async () =>
+    "Checking dictation band contrast, wrapping, and live preview container height across narrow viewports.",
+  cancel: async () => undefined,
+  onEvent: (listener) => {
+    dictationListeners.add(listener);
+    return () => {
+      dictationListeners.delete(listener);
+    };
+  },
+};
+
+function installWorkbenchFakeMicrophone(): void {
+  const mediaDevices = navigator.mediaDevices;
+  if (!mediaDevices) return;
+  Object.defineProperty(mediaDevices, "getUserMedia", {
+    configurable: true,
+    value: async () => {
+      const ctx = new AudioContext();
+      const dest = ctx.createMediaStreamDestination();
+      const osc = ctx.createOscillator();
+      osc.frequency.value = 440;
+      const gain = ctx.createGain();
+      gain.gain.value = 0.2;
+      osc.connect(gain);
+      gain.connect(dest);
+      await ctx.resume();
+      osc.start();
+      const stream = dest.stream;
+      for (const track of stream.getTracks()) {
+        const origStop = track.stop.bind(track);
+        track.stop = () => {
+          origStop();
+          osc.stop();
+          void ctx.close().catch(() => undefined);
+        };
+      }
+      return stream;
+    },
+  });
+}
+
+installWorkbenchFakeMicrophone();
+
 const WORKBENCH_DESKTOP_API = {
+  dictation: WORKBENCH_DICTATION_API,
   listMcpConnections: async () => ({ connections: WORKBENCH_MCP_CONNECTIONS }),
   getNavigationQueryPage: async () => ({
     directories: [
@@ -476,18 +541,20 @@ function WorkbenchApp({
         <section className="thread-view" style={{ height: "100vh" }}>
           <div className="thread-view__layout">
             <div className="thread-view__primary">
-              <div className="transcript-panel" data-surface="transcript">
-                <TranscriptList
-                  activeTurnId={activeTurnId}
-                  entries={win.visibleEntries}
-                  loading={false}
-                  loadingMore={false}
-                  onLoadOlder={noopAsync}
-                  pagination={win.visiblePagination}
-                  pendingStatusText={activeTurnId ? "Working" : ""}
-                  prependAnchorId={win.contiguousStartEntry?.id ?? "user-0"}
-                />
-              </div>
+              {config.launchpadOnly ? null : (
+                <div className="transcript-panel" data-surface="transcript">
+                  <TranscriptList
+                    activeTurnId={activeTurnId}
+                    entries={win.visibleEntries}
+                    loading={false}
+                    loadingMore={false}
+                    onLoadOlder={noopAsync}
+                    pagination={win.visiblePagination}
+                    pendingStatusText={activeTurnId ? "Working" : ""}
+                    prependAnchorId={win.contiguousStartEntry?.id ?? "user-0"}
+                  />
+                </div>
+              )}
               {mcpPanelOpen ? (
                 <McpAccessPanel
                   backend="codex"
@@ -498,12 +565,17 @@ function WorkbenchApp({
                   onSelectionChange={async (next) => setMcpSelection(next)}
                 />
               ) : null}
-              <div className="thread-view__composer-slot" data-surface="composer">
+              <div
+                className={config.launchpadOnly ? "thread-view__launchpad-composer" : "thread-view__composer-slot"}
+                data-surface="composer"
+              >
                 {config.composerMode === "launchpad"
                   ? (
                     <Composer
                       backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
                       desktopApi={WORKBENCH_DESKTOP_API}
+                      dictationAvailable={config.composerDictationEnabled}
+                      dictationProvider={config.composerDictationEnabled ? "apple" : undefined}
                       directories={directories}
                       directory={directories[0]}
                       launchpad={launchpad}
@@ -521,6 +593,8 @@ function WorkbenchApp({
                     <Composer
                       backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
                       desktopApi={WORKBENCH_DESKTOP_API}
+                      dictationAvailable={config.composerDictationEnabled}
+                      dictationProvider={config.composerDictationEnabled ? "apple" : undefined}
                       directories={directories}
                       directory={directories[0]}
                       thread={selectedThread}
@@ -540,14 +614,6 @@ function WorkbenchApp({
                       skills={[]}
                     />
                   )}
-                {config.composerDictationPreview ? (
-                  <ComposerDictationFeedback
-                    phase="listening"
-                    provider="apple"
-                    text="Checking dictation band contrast, wrapping, and live preview container height across narrow viewports."
-                    onLevel={() => noop}
-                  />
-                ) : null}
               </div>
             </div>
           </div>
@@ -564,9 +630,10 @@ const DEFAULT_CONFIG: WorkbenchConfig = {
   sidebarHidden: false,
   lens: "directories",
   composerMode: "launchpad",
+  launchpadOnly: false,
   composerReviewOpen: false,
   composerMcpPanelOpen: false,
-  composerDictationPreview: false,
+  composerDictationEnabled: false,
 };
 
 const root = createRoot(document.getElementById("root")!);
@@ -636,6 +703,11 @@ function applyFaultStyle(fault: FaultInjectionKind): void {
         z-index: 50 !important;
         pointer-events: auto !important;
       }
+    `,
+    // Reproduces #5139: launchpad MCPs panel stranded at top of column when auto-margin docking breaks.
+    "launchpad-mcp-floats": `
+      .thread-view__primary > .mcp-access-panel:has(+ .thread-view__launchpad-composer) { margin-top: 0 !important; }
+      .thread-view__primary > .mcp-access-panel + .thread-view__launchpad-composer { margin-top: auto !important; }
     `,
   };
 
@@ -975,7 +1047,11 @@ const workbenchApi = {
     });
     const reviewPanel = composer.querySelector<HTMLElement>(".composer__review-config");
     const mcpPanel = document.querySelector<HTMLElement>(".mcp-access-panel");
-    const dictationBand = document.querySelector<HTMLElement>(".composer__dictation-feedback");
+    const dictationBand = composer.querySelector<HTMLElement>(".composer__band .composer__dictation-feedback");
+    const usesLaunchpadDock = Boolean(
+      document.querySelector<HTMLElement>(".thread-view__primary > .thread-view__launchpad-composer")
+      && !document.querySelector<HTMLElement>(".transcript-panel"),
+    );
     const violations: InvariantViolation[] = [
       ...composerOverflow.violations,
       ...composerHits.violations,
@@ -990,7 +1066,12 @@ const workbenchApi = {
       );
     }
     if (dictationBand) {
-      boxSpecs.push({ surface: "composer-dictation", selector: ".composer__dictation-feedback", minWidth: 180, minHeight: 24 });
+      boxSpecs.push({
+        surface: "composer-dictation",
+        selector: ".composer .composer__band .composer__dictation-feedback",
+        minWidth: 180,
+        minHeight: 24,
+      });
       violations.push(...checkNoHorizontalOverflow(dictationBand, { surface: "composer-dictation" }).violations);
     }
     let mcpGapPx: number | null = null;
@@ -1007,12 +1088,14 @@ const workbenchApi = {
       const mcpRect = mcpPanel.getBoundingClientRect();
       const composerRect = composer.getBoundingClientRect();
       mcpGapPx = Number((composerRect.top - mcpRect.bottom).toFixed(1));
-      if (mcpGapPx > 28) {
+      if (mcpGapPx < -1 || mcpGapPx > 28) {
         violations.push({
           invariant: "layout-box-preserved",
           surface: "composer-mcp",
           target: ".mcp-access-panel",
-          detail: `Docked MCPs panel floated ${mcpGapPx}px above composer (max 28px)`,
+          detail: mcpGapPx < -1
+            ? `Docked MCPs panel overlapped composer by ${Math.abs(mcpGapPx)}px (min gap -1px)`
+            : `Docked MCPs panel floated ${mcpGapPx}px above composer (max 28px)`,
           measured: { mcpGapPx },
         });
       }
@@ -1023,6 +1106,7 @@ const workbenchApi = {
       hasReviewPanel: Boolean(reviewPanel),
       hasMcpPanel: Boolean(mcpPanel),
       hasDictationBand: Boolean(dictationBand),
+      usesLaunchpadDock,
       mcpGapPx,
       mcpHitCount,
       composerHitCount: composerHits.checked,
