@@ -7,6 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { extractThreadReplayFromReadResult } from "@pwragent/owner-core/codex-app-server/client";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   FederationCapability,
@@ -18,7 +19,6 @@ import type {
   AppServerThreadEntry,
   AppServerThreadImagePart,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
 
 const announcer = vi.hoisted(() => ({ setWatched: vi.fn(), observe: vi.fn() }));
 vi.mock("../app-server/navigation-query-source", async (importOriginal) => ({
@@ -33,10 +33,12 @@ import {
   decodeFederatedTranscriptImageProtocolRequest,
   materializeTranscriptImageEventForRenderer,
   materializeTranscriptImageUrlsForRenderer,
+  shouldMaterializeLiveTranscriptImageEvent,
   TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
 } from "../transcript-images";
 import { ThreadMarkdown } from "../../renderer/src/features/thread-detail/ThreadMarkdown";
 import { buildLiveToolDetails } from "../../renderer/src/features/thread-detail/live-transcript-activity";
+import { projectCompletedAssistantMessageEntry } from "../../renderer/src/lib/useThreadSessionState";
 import {
   compareParityRecords,
   describeParityBaselineChange,
@@ -489,285 +491,140 @@ describe("differential parity: Axis 1 (Local Viewer vs. Federated Viewer)", () =
 describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread)", () => {
   type LiveVsHydratedCase = {
     name: string;
-    makeEvent: (fixture: { imagePath: string; imageFileUrl: string }) => AgentEvent;
-    makeReplay: (fixture: { imagePath: string; imageFileUrl: string }) => AppServerReadThreadResponse;
-    projectLiveEntry: (event: AgentEvent) => AppServerThreadEntry | undefined;
+    threadId: string;
+    turnId: string;
+    makeRawItem: (fixture: { imagePath: string; imageFileUrl: string }) => Record<string, unknown>;
+    kind: "assistantMessage" | "toolActivity";
   };
 
   const cases: LiveVsHydratedCase[] = [
     {
       name: "agentMessage with Markdown local image",
-      makeEvent: ({ imageFileUrl }) => ({
-        backend: "codex",
-        notification: {
-          method: "item/completed",
-          params: {
-            threadId: "t-live-1",
-            turnId: "turn-1",
-            item: {
-              id: "msg-md-1",
-              type: "agentMessage",
-              text: `See ![Chart](${imageFileUrl})`,
-            },
-          },
-        },
+      threadId: "t-live-1",
+      turnId: "turn-1",
+      kind: "assistantMessage",
+      makeRawItem: ({ imageFileUrl }) => ({
+        id: "msg-md-1",
+        type: "agentMessage",
+        text: `See ![Chart](${imageFileUrl})`,
       }),
-      makeReplay: ({ imageFileUrl }) => ({
-        backend: "codex",
-        threadId: "t-live-1",
-        fetchedAt: 0,
-        replay: {
-          entries: [
-            {
-              type: "message",
-              id: "msg-md-1",
-              role: "assistant",
-              text: `See ![Chart](${imageFileUrl})`,
-            },
-          ],
-          messages: [
-            {
-              id: "msg-md-1",
-              role: "assistant",
-              text: `See ![Chart](${imageFileUrl})`,
-            },
-          ],
-          pagination: { supportsPagination: false, hasPreviousPage: false },
-        },
-      }),
-      projectLiveEntry: (event) => {
-        if (event.notification.method !== "item/completed") return undefined;
-        const item = event.notification.params.item as Record<string, unknown>;
-        const text = typeof item.text === "string" ? item.text : "";
-        return {
-          type: "message",
-          id: String(item.id),
-          role: "assistant",
-          text,
-          ...(event.rendererImageParts?.length
-            ? {
-                parts: [
-                  ...(text ? [{ type: "text" as const, text }] : []),
-                  ...event.rendererImageParts,
-                ],
-              }
-            : {}),
-        };
-      },
     },
     {
       name: "image-only agentMessage without text field",
-      makeEvent: () => ({
-        backend: "codex",
-        notification: {
-          method: "item/completed",
-          params: {
-            threadId: "t-live-2",
-            turnId: "turn-2",
-            item: {
-              id: "msg-img-only-1",
-              type: "agentMessage",
-              content: [
-                {
-                  type: "image",
-                  url: `data:image/png;base64,${ONE_BY_ONE_PNG.toString("base64")}`,
-                  alt: "Only image",
-                },
-              ],
-            },
+      threadId: "t-live-2",
+      turnId: "turn-2",
+      kind: "assistantMessage",
+      makeRawItem: () => ({
+        id: "msg-img-only-1",
+        type: "agentMessage",
+        content: [
+          {
+            type: "image",
+            url: `data:image/png;base64,${ONE_BY_ONE_PNG.toString("base64")}`,
+            alt: "Only image",
           },
-        },
+        ],
       }),
-      makeReplay: () => ({
-        backend: "codex",
-        threadId: "t-live-2",
-        fetchedAt: 0,
-        replay: {
-          entries: [
-            {
-              type: "message",
-              id: "msg-img-only-1",
-              role: "assistant",
-              text: "",
-              parts: [
-                {
-                  type: "image",
-                  url: `data:image/png;base64,${ONE_BY_ONE_PNG.toString("base64")}`,
-                  alt: "Only image",
-                },
-              ],
-            },
-          ],
-          messages: [
-            {
-              id: "msg-img-only-1",
-              role: "assistant",
-              text: "",
-              parts: [
-                {
-                  type: "image",
-                  url: `data:image/png;base64,${ONE_BY_ONE_PNG.toString("base64")}`,
-                  alt: "Only image",
-                },
-              ],
-            },
-          ],
-          pagination: { supportsPagination: false, hasPreviousPage: false },
-        },
-      }),
-      projectLiveEntry: (event) => {
-        if (event.notification.method !== "item/completed") return undefined;
-        const item = event.notification.params.item as Record<string, unknown>;
-        const text = typeof item.text === "string" ? item.text.trim() : "";
-        if (!text && !event.rendererImageParts?.length) return undefined;
-        return {
-          type: "message",
-          id: String(item.id),
-          role: "assistant",
-          text,
-          parts: [...(event.rendererImageParts ?? [])],
-        };
-      },
     },
     {
       name: "Codex imageView item",
-      makeEvent: ({ imagePath }) => ({
-        backend: "codex",
-        notification: {
-          method: "item/completed",
-          params: {
-            threadId: "t-live-3",
-            turnId: "turn-3",
-            item: { id: "view-1", type: "imageView", path: imagePath },
-          },
-        },
+      threadId: "t-live-3",
+      turnId: "turn-3",
+      kind: "toolActivity",
+      makeRawItem: ({ imagePath }) => ({
+        id: "view-1",
+        type: "imageView",
+        path: imagePath,
       }),
-      makeReplay: ({ imagePath, imageFileUrl }) => ({
-        backend: "codex",
-        threadId: "t-live-3",
-        fetchedAt: 0,
-        replay: {
-          entries: [
-            {
-              type: "activity",
-              id: "view-1",
-              summary: "Viewed image",
-              status: "completed",
-              details: [
-                {
-                  id: "view-1",
-                  kind: "command",
-                  label: "Viewed image",
-                  status: "completed",
-                  images: [
-                    {
-                      type: "image",
-                      url: imageFileUrl,
-                      sourceUrl: imageFileUrl,
-                      alt: path.basename(imagePath),
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-          messages: [],
-          pagination: { supportsPagination: false, hasPreviousPage: false },
-        },
-      }),
-      projectLiveEntry: (event) => {
-        if (event.notification.method !== "item/completed") return undefined;
-        const item = event.notification.params.item as Record<string, unknown>;
-        const details = buildLiveToolDetails(item, event.rendererImageParts, "item/completed");
-        return {
-          type: "activity",
-          id: String(item.id),
-          summary: details[0]?.label ?? "Viewed image",
-          status: "completed",
-          details,
-        };
-      },
     },
     {
       name: "Codex imageGeneration item with savedPath",
-      makeEvent: ({ imagePath }) => ({
-        backend: "codex",
-        notification: {
-          method: "item/completed",
-          params: {
-            threadId: "t-live-4",
-            turnId: "turn-4",
-            item: {
-              id: "img-gen-1",
-              type: "imageGeneration",
-              status: "completed",
-              savedPath: imagePath,
-              revisedPrompt: "Blue circle",
-            },
-          },
-        },
+      threadId: "t-live-4",
+      turnId: "turn-4",
+      kind: "toolActivity",
+      makeRawItem: ({ imagePath }) => ({
+        id: "img-gen-1",
+        type: "imageGeneration",
+        status: "completed",
+        savedPath: imagePath,
+        revisedPrompt: "Blue circle",
       }),
-      makeReplay: ({ imagePath }) => {
-        const detail = buildCodexImageGenerationDetail(
-          {
-            id: "img-gen-1",
-            type: "imageGeneration",
-            status: "completed",
-            savedPath: imagePath,
-            revisedPrompt: "Blue circle",
-          },
-          { toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString() },
-        );
-        return {
-          backend: "codex",
-          threadId: "t-live-4",
-          fetchedAt: 0,
-          replay: {
-            entries: [
-              {
-                type: "activity",
-                id: "img-gen-1",
-                summary: detail.label,
-                status: detail.status,
-                details: [detail],
-              },
-            ],
-            messages: [],
-            pagination: { supportsPagination: false, hasPreviousPage: false },
-          },
-        };
-      },
-      projectLiveEntry: (event) => {
-        if (event.notification.method !== "item/completed") return undefined;
-        const item = event.notification.params.item as Record<string, unknown>;
-        const details = buildLiveToolDetails(item, event.rendererImageParts, "item/completed");
-        return {
-          type: "activity",
-          id: String(item.id),
-          summary: details[0]?.label ?? "Generated image",
-          status: "completed",
-          details,
-        };
-      },
     },
   ];
 
+  function projectLiveEntry(
+    testCase: LiveVsHydratedCase,
+    event: AgentEvent,
+  ): AppServerThreadEntry | undefined {
+    if (event.notification.method !== "item/completed") return undefined;
+    if (testCase.kind === "assistantMessage") {
+      return projectCompletedAssistantMessageEntry({
+        itemParams: event.notification.params,
+        rendererImageParts: event.rendererImageParts,
+        turn: { id: testCase.turnId, status: "completed" },
+      });
+    }
+    const item = event.notification.params.item as Record<string, unknown>;
+    const details = buildLiveToolDetails(item, event.rendererImageParts, "item/completed");
+    return {
+      type: "activity",
+      id: String(item.id),
+      summary: details[0]?.label ?? "Activity",
+      status: "completed",
+      details,
+    };
+  }
+
   it.each(cases)(
-    "matches hydrated readThread with 0 diffs for live $name and detects skipped live materialization",
+    "matches hydrated readThread with 0 diffs for live $name through production gate, replay normalizer, and projection",
     async (testCase) => {
       const fixture = await createTempImageFixture();
       const deps = { resolveRoot: () => fixture.cacheRoot };
       const options = { approvedLocalImageRoots: [fixture.root] };
 
-      const rawEvent = testCase.makeEvent(fixture);
+      const rawItem = testCase.makeRawItem(fixture);
+      const rawEvent: AgentEvent = {
+        backend: "codex",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: testCase.threadId,
+            turnId: testCase.turnId,
+            item: rawItem as { id: string; type: string },
+          },
+        },
+      };
+
+      // Hydrated path: run the real Codex `thread/read` replay normalizer on the exact
+      // same raw item, then materialize transcript images for the renderer.
+      const replayResponse: AppServerReadThreadResponse = {
+        backend: "codex",
+        threadId: testCase.threadId,
+        fetchedAt: 0,
+        replay: extractThreadReplayFromReadResult(
+          {
+            thread: {
+              id: testCase.threadId,
+              turns: [{ id: testCase.turnId, status: "completed", items: [rawItem] }],
+            },
+          },
+          { threadId: testCase.threadId },
+        ),
+      };
       const hydrated = await materializeTranscriptImageUrlsForRenderer(
-        testCase.makeReplay(fixture),
+        replayResponse,
         deps,
         options,
       );
-      const liveEvent = await materializeTranscriptImageEventForRenderer(rawEvent, deps, options);
 
-      const liveSummary = summarizeEntryImages(testCase.projectLiveEntry(liveEvent));
+      // Live path: must pass through production `shouldMaterializeLiveTranscriptImageEvent`
+      // gate before calling `materializeTranscriptImageEventForRenderer`.
+      expect(shouldMaterializeLiveTranscriptImageEvent(rawEvent)).toBe(true);
+      const liveEvent = shouldMaterializeLiveTranscriptImageEvent(rawEvent)
+        ? await materializeTranscriptImageEventForRenderer(rawEvent, deps, options)
+        : rawEvent;
+
+      const liveSummary = summarizeEntryImages(projectLiveEntry(testCase, liveEvent));
       const hydratedSummary = summarizeEntryImages(hydrated.replay.entries[0]);
 
       expect(
@@ -785,7 +642,7 @@ describe("differential parity: Axis 2 (Live Event Stream vs. Hydrated readThread
       expect(liveSummary.images[0]!.hasDimensions).toBe(true);
 
       // Guardrail: skipping live materialization must produce a non-empty diff.
-      const unmaterializedLive = summarizeEntryImages(testCase.projectLiveEntry(rawEvent));
+      const unmaterializedLive = summarizeEntryImages(projectLiveEntry(testCase, rawEvent));
       const regressionDiffs = compareParityRecords({
         scenario: `unmaterialized:${testCase.name}`,
         leftLabel: "live",

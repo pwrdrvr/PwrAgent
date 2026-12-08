@@ -19,6 +19,7 @@ import {
 } from "../federation/federation-runtime";
 import {
   decodeFederatedTranscriptImageProtocolRequest,
+  sanitizeFederatedRendererImageParts,
   toTranscriptImageProtocolUrl,
 } from "../transcript-images";
 import {
@@ -48,8 +49,7 @@ const IMAGE_PART_SCHEMA_ARBITRARY: SchemaArbitrary<AppServerThreadImagePart> = {
 
 const arbLiveImagePart: fc.Arbitrary<AppServerThreadImagePart> =
   schemaCompleteRecord(IMAGE_PART_SCHEMA_ARBITRARY, {
-    alwaysPopulate: false,
-    optionalKeys: ["unavailableReason"],
+    alwaysPopulate: true,
   });
 
 const arbNotification: fc.Arbitrary<AppServerNotification> = fc.oneof(
@@ -148,22 +148,33 @@ void _missingPolicyKeyFails;
 void _missingArbitraryKeyFails;
 
 describe("AgentEvent Federation boundary contracts", () => {
-  it("preserves every federated field and strips every local_only/viewer_attached field across egress and sequenced/unsequenced hops", () => {
+  it("preserves every federated field (including all image part fields through ingress sanitization) and strips every local_only/viewer_attached field across all hops", () => {
     fc.assert(
       fc.property(arbFullyPopulatedAgentEvent, (ownerEvent) => {
+        // Test `unsequencedFederationEventPayload` directly on the raw ownerEvent
+        // so its own allowlist stripping is not shadowed by `projectLocalEventForFederation`.
+        const unsequencedDirect = unsequencedFederationEventPayload(ownerEvent);
+        for (const key of NON_FEDERATED_KEYS) {
+          expect(unsequencedDirect[key]).toBeUndefined();
+        }
+        for (const key of FEDERATED_KEYS) {
+          expect(unsequencedDirect[key]).toEqual(ownerEvent[key]);
+        }
+
         const projected = projectLocalEventForFederation(ownerEvent, OWNER_ID);
         const unsequenced = unsequencedFederationEventPayload(projected);
 
         const senderStream = new FederationAccountingStream();
         const receiverStream = new FederationAccountingStream();
         const encoded = senderStream.encode(projected, { epoch: "ep-1", sequence: 1 }, false);
-        const wireWithSpoofedLocals = {
+        // Dynamically spoof every non-federated key derived from policy so future
+        // `local_only` / `viewer_attached` keys are automatically tested on ingress.
+        const wireWithSpoofedLocals: Record<string, unknown> = {
           ...(JSON.parse(JSON.stringify(encoded)) as Record<string, unknown>),
-          federationLocalOnly: true,
-          navigationPullRequestKeyAliases: ["spoofed/pr#1"],
-          federationTarget: { scope: "local" },
-          rendererActivityEntry: ownerEvent.rendererActivityEntry,
         };
+        for (const key of NON_FEDERATED_KEYS) {
+          wireWithSpoofedLocals[key] = ownerEvent[key];
+        }
         const sequencedDecoded = receiverStream.decode(
           wireWithSpoofedLocals as typeof encoded,
         );
@@ -176,20 +187,28 @@ describe("AgentEvent Federation boundary contracts", () => {
           expect(sequencedDecoded![key]).toBeUndefined();
         }
 
-        // Every federated field survives both unsequenced and sequenced hops.
+        // Every federated field survives both unsequenced and sequenced hops,
+        // and every AppServerThreadImagePart field survives ingress sanitization.
         for (const hop of [unsequenced, sequencedDecoded!]) {
           expect(hop.backend).toBe(ownerEvent.backend);
           expect(hop.notification).toEqual(ownerEvent.notification);
           for (const key of FEDERATED_KEYS) {
             expect(hop[key]).toBeDefined();
             if (key === "rendererImageParts") {
-              expect(hop.rendererImageParts?.length).toBe(ownerEvent.rendererImageParts?.length);
-              for (const [index, part] of (hop.rendererImageParts ?? []).entries()) {
+              const sanitized = sanitizeFederatedRendererImageParts(
+                hop.rendererImageParts,
+                OWNER_ID,
+              );
+              expect(sanitized?.length).toBe(ownerEvent.rendererImageParts?.length);
+              for (const [index, part] of (sanitized ?? []).entries()) {
                 const parsed = decodeFederatedTranscriptImageProtocolRequest(part.url);
                 expect(parsed).toEqual({
                   instanceId: OWNER_ID,
                   url: ownerEvent.rendererImageParts![index]!.url,
                 });
+                expect({ ...part, url: parsed?.url }).toEqual(
+                  ownerEvent.rendererImageParts![index],
+                );
               }
             } else {
               expect(hop[key]).toEqual(ownerEvent[key]);
