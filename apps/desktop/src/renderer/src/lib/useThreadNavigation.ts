@@ -11075,7 +11075,7 @@ export function useThreadNavigation(
         if (isLatest) applyPinRank(result.pinnedRank);
       } catch (error) {
         if (optimisticUnpin) {
-          optimisticOverlayRef.current?.abortOptimistic(threadKey, "pin");
+          optimisticOverlayRef.current?.abortOptimistic(threadKey, "pin", pinToken);
         }
         // Never cleared at the start of a pin: the sidebar pins a selection
         // one call per thread, and a later success must not hide an earlier
@@ -11215,7 +11215,7 @@ export function useThreadNavigation(
         }
         return true;
       } catch (error) {
-        optimisticOverlayRef.current?.abortOptimistic(threadKey, "parent");
+        optimisticOverlayRef.current?.abortOptimistic(threadKey, "parent", parentToken);
         // Not cleared at the start: the sidebar's fallback unlinks a
         // selection one call per thread, like a bulk pin.
         publishThreadActionError(
@@ -11375,7 +11375,7 @@ export function useThreadNavigation(
           }));
         }
       } catch (error) {
-        optimisticOverlayRef.current?.abortOptimistic(parentKey, "subthreadsCollapsed");
+        optimisticOverlayRef.current?.abortOptimistic(parentKey, "subthreadsCollapsed", collapsedToken);
         publishThreadActionError("save-collapsed", error);
         await refresh(threadSummaryIdentityKey(parent));
       }
