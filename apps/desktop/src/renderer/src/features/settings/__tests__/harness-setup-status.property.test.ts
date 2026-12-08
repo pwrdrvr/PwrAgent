@@ -328,6 +328,31 @@ describe("harness setup status", () => {
       expect(codexSetupStatus({ codex: named })).toMatchObject({ label: "Action required", action: "manage-account" });
     });
 
+    it("a missing selected System default home cannot confirm a saved sign-in", () => {
+      // Codex can create the home and auth.json between the two discovery checks.
+      const codex: CodexSnapshot = {
+        path: { value: "", source: "default" },
+        profile: { value: "", source: "default" },
+        discovery: {
+          selectedCommand: "/opt/homebrew/bin/codex",
+          candidates: [{
+            command: "/opt/homebrew/bin/codex", source: "env", executable: true, selected: true, version: "0.130.0",
+          }],
+        },
+        profiles: {
+          profileRoot: "/Users/me/.codex/profiles",
+          effectiveCodexHome: "/Users/me/.codex",
+          profiles: [{
+            name: "", displayName: "System default", codexHome: "/Users/me/.codex", source: "default",
+            exists: false, selected: true, hasAuthFile: true, hasConfigFile: false,
+          }],
+        },
+      };
+      const status = codexSetupStatus({ codex });
+      expect(status).toMatchObject({ label: "Sign-in required", dot: "warn", ready: false, action: "sign-in" });
+      expect(status.steps[1]).toMatchObject({ state: "next", label: "Not signed in" });
+    });
+
     it("a failed download of PwrAgent's Codex build is a warning, not a grey Not found", () => {
       const codex = {
         path: { value: "", source: "default" },

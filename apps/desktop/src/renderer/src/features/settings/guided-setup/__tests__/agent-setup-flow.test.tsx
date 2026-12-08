@@ -159,6 +159,40 @@ function escapeRegExp(text: string): string {
 
 describe("guided agent setup", () => {
   it.each([true, false])(
+    "agrees on Codex's saved sign-in across steps when the auth file is found (home exists: %s)",
+    async (exists) => {
+      const api = fakeApi();
+      const state = signedInCodexSettings();
+      state.snapshot!.models.codex.profiles.profiles[0]!.exists = exists;
+      await act(async () => {
+        render(
+          <AgentSetupFlow
+            settings={state}
+            desktopApi={api as unknown as DesktopApi}
+            initialAcpEntries={[]}
+            initialBackends={[codexBackend()]}
+            onClose={() => undefined}
+          />,
+        );
+      });
+      const dialog = within(screen.getByRole("dialog", { name: "Set up an agent" }));
+      const next = () => fireEvent.click(dialog.getByRole("button", { name: /Continue/ }));
+      next();
+      const loggedIn = dialog.queryByText(/Logged in/) !== null;
+      const canLogIn = dialog.queryByRole("button", { name: "Log in" }) !== null;
+      const canCheck = dialog.queryByRole("button", { name: "Check status" }) !== null;
+      next();
+
+      const codexRow = within(dialog.getByText("Codex CLI", { selector: "dt" }).closest("div")!);
+      // Both steps require a reported home before accepting the saved auth file.
+      expect(codexRow.getByText(exists ? "Ready" : "Sign-in required")).toBeVisible();
+      expect(loggedIn).toBe(codexRow.queryByText("Ready") !== null);
+      expect(canLogIn).toBe(!exists);
+      expect(canCheck).toBe(!exists);
+    },
+  );
+
+  it.each([true, false])(
     "matches codexSetupStatus in review when found and signed-in Codex is unavailable (%s)",
     async (unavailable) => {
       const api = fakeApi();
