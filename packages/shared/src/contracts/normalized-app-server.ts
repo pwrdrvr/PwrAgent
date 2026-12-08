@@ -2018,6 +2018,13 @@ export type ThreadDisplayData = {
   revision: string;
 };
 
+/** Opaque hash of a transcript page prefix (`entries[0..count-1]`) for delta revalidation. */
+export type ThreadReplayPrefixCheckpoint = {
+  count: number;
+  lastEntryId: string;
+  hash: string;
+};
+
 export type AppServerReadThreadRequest = {
   display?: ThreadDisplayRead;
   /** Timer-driven reads opt out of the Codex idle-recycle activity clock. */
@@ -2026,6 +2033,8 @@ export type AppServerReadThreadRequest = {
   readReason?: "thread-view" | "star-map-card";
   /** Opt into conditional page revalidation. Empty string requests a first revision. */
   knownRevision?: string;
+  /** Prefix checkpoints from a cached `replayRevision` page for delta revalidation. */
+  knownPrefixes?: ThreadReplayPrefixCheckpoint[];
   backend?: AppServerBackendKind;
   federationTarget?: FederationTarget;
   threadId: ThreadIdentifier;
@@ -2078,6 +2087,13 @@ export type AppServerReadThreadResponse = {
   turnRecovery?: AppServerThreadTurnRecoveryStatus | null;
   /** Opaque hash of the complete owner response, excluding observation timings. */
   replayRevision?: string;
+  /** Opaque prefix checkpoints of `replay.entries` for stateless delta revalidation. */
+  replayPrefixCheckpoints?: ThreadReplayPrefixCheckpoint[];
+  /** Only in response to `knownPrefixes`. Prepend the cached prefix (`0..preservedPrefixCount-1`) before `replay.entries`. */
+  replayDelta?: {
+    preservedPrefixCount: number;
+    prefixHash: string;
+  };
   /** Only in response to knownRevision. Reuse that exact cached response, not this empty replay. */
   unchanged?: boolean;
   backend: AppServerBackendKind;

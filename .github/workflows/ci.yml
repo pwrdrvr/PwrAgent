@@ -461,6 +461,15 @@ jobs:
           if-no-files-found: ${{ steps.lint-parallel.outputs.model_request_outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 30
 
+      - name: Upload federation transcript hydration measurements
+        if: ${{ !cancelled() && (steps.lint-parallel.outputs.federation_hydration_outcome == 'success' || steps.lint-parallel.outputs.federation_hydration_outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: federation-hydration-results-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/federation-hydration-result.json
+          if-no-files-found: ${{ steps.lint-parallel.outputs.federation_hydration_outcome == 'success' && 'error' || 'ignore' }}
+          retention-days: 30
+
   build:
     name: Build
     runs-on: ubuntu-latest

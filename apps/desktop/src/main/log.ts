@@ -10,7 +10,7 @@ let debugCollectionEnabled = false;
 // the observed busy-profile rate of roughly 1 MiB per 44 minutes.
 export const MAIN_LOG_MAX_SIZE_BYTES = 4 * 1024 * 1024;
 const MAX_COMPACT_STRING_LENGTH = 320;
-const MAX_COMPACT_FIELDS = 24;
+const MAX_COMPACT_FIELDS = 40;
 const MAX_COMPACT_DEPTH = 2;
 
 type ElectronLogHook = (typeof electronLog.hooks)[number];

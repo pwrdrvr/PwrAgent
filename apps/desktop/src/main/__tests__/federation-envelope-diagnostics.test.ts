@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import { describeLargeBackendEvent, describeLargeThreadReadResult, FederationEnvelopeDiagnostics } from "../federation/federation-envelope-diagnostics";
+import { compactStructuredLogData } from "../log";
 
 const request = {
   kind: "request", id: "req", sourceInstanceId: "viewer", targetInstanceId: "owner",
@@ -239,4 +240,58 @@ it("correlates navigation identity, reason, baselines and coverage without paylo
     .toBe(fields.navigationQueryFingerprint);
   expect(diagnostics.describe({ ...read, params: { ...read.params, query: { kind: "directory-index" } } }).navigationQueryFingerprint)
     .not.toBe(fields.navigationQueryFingerprint);
+});
+
+it("preserves replay entry-type breakdown and delta counts in compact large-frame logs", () => {
+  const diagnostics = new FederationEnvelopeDiagnostics();
+  diagnostics.observe({
+    ...request,
+    method: "backend.readThread",
+    params: {
+      threadId: "ag-thread",
+      readReason: "thread-view",
+      knownRevision: "rev-1",
+      display: { resource: "transcript", deferActivityDetails: true, deferReasoningBodies: true },
+    },
+  });
+  const replyEnvelope = {
+    ...response,
+    result: {
+      display: { revision: "d1", pricing: {} },
+      replayDelta: { preservedPrefixCount: 540, prefixHash: "a".repeat(64) },
+      replay: {
+        messages: [],
+        entries: [
+          { type: "message", text: "private message" },
+          { type: "activity", details: [{ label: "cmd" }], detailsRef: { entryId: "call_1" } },
+          { type: "reasoning", summary: [], content: [], bodyDeferred: true },
+        ],
+      },
+    },
+  } satisfies FederationProtocolEnvelope;
+  const breakdown = describeLargeThreadReadResult(replyEnvelope);
+  expect(breakdown).toMatchObject({
+    replayEntryCount: 3,
+    replayDeltaPreservedPrefixCount: 540,
+    deferredActivityCount: 1,
+    deferredReasoningCount: 1,
+  });
+  const [line] = compactStructuredLogData([
+    "large federation frame received",
+    {
+      byteCount: 300_000,
+      dataByteCount: 1_500_000,
+      ...diagnostics.describe(replyEnvelope, (id) => `Label-${id}`),
+      peerId: "relay-1",
+      peerLabel: "Relay",
+      ...breakdown,
+    },
+  ]) as [string];
+  expect(line).toContain("activityDetailsBytes=");
+  expect(line).toContain("deferredActivityCount=1");
+  expect(line).toContain("messageTextBytes=");
+  expect(line).toContain("reasoningBodyBytes=");
+  expect(line).toContain("deferredReasoningCount=1");
+  expect(line).toContain("replayDeltaPreservedPrefixCount=540");
+  expect(line).not.toContain("private message");
 });
