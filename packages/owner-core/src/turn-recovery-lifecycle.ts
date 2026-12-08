@@ -697,6 +697,9 @@ export function stepTurnRecovery(
         : computeDeferredBackoffMs(nextDeferredCount, policy);
       if (state.manualDispatch) {
         const restoredPhase = state.priorPhase ?? "offered";
+        if (restoredPhase === "armed" && state.mode === "transient-error" && !policy.transientErrorAutoRetry) {
+          return { state: INITIAL_TURN_RECOVERY_STATE };
+        }
         const hasNow = Number.isFinite(input.now);
         const reanchoredLastDispatchedAt = hasNow
           ? reanchorLastDispatchedAt(state.lastDispatchedAt, input.now)
@@ -736,6 +739,9 @@ export function stepTurnRecovery(
           },
         };
       }
+      if (state.mode === "transient-error" && !policy.transientErrorAutoRetry) {
+        return { state: INITIAL_TURN_RECOVERY_STATE };
+      }
       if (!Number.isFinite(input.now)) {
         return { state: { ...state, phase: "armed", priorPhase: undefined } };
       }
@@ -760,6 +766,9 @@ export function stepTurnRecovery(
       if (state.phase !== "dispatching") return { state };
       if ((state.manualDispatch || state.priorPhase !== undefined) && state.mode) {
         const restoredPhase = state.priorPhase ?? "offered";
+        if (restoredPhase === "armed" && state.mode === "transient-error" && !policy.transientErrorAutoRetry) {
+          return { state: INITIAL_TURN_RECOVERY_STATE };
+        }
         const hasNow = input.now !== undefined && Number.isFinite(input.now);
         const reanchoredLastDispatchedAt = hasNow
           ? reanchorLastDispatchedAt(state.lastDispatchedAt, input.now!)
@@ -837,6 +846,9 @@ export function stepTurnRecovery(
     case "tick": {
       if (state.phase !== "armed" || !state.mode) return { state };
       if (!Number.isFinite(input.now)) return { state };
+      if (state.mode === "transient-error" && !policy.transientErrorAutoRetry) {
+        return { state: INITIAL_TURN_RECOVERY_STATE };
+      }
       if (isBlockedByContext(input.context)) {
         return { state: INITIAL_TURN_RECOVERY_STATE };
       }

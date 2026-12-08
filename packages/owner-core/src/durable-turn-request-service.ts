@@ -171,8 +171,12 @@ export class DurableTurnRequestService {
         if (existing.payloadHash !== clientRequest.payloadHash) this.fail("request_conflict");
         return existing;
       }
+      const admitNow = this.now();
+      if (expiresAt <= admitNow || (boundedStart && boundedStart.before <= admitNow)) {
+        this.fail("request_expired");
+      }
       // Prune only expired records. Never evict a still-valid deduplication key.
-      this.options.storage.pruneExpired(now);
+      this.options.storage.pruneExpired(admitNow);
       const total = this.options.storage.count();
       const caller = this.options.storage.count(scope);
       if (total >= (this.options.maxTotal ?? 4096) || caller >= (this.options.maxPerCaller ?? 1024)) this.fail("request_quota_exceeded");
@@ -180,19 +184,22 @@ export class DurableTurnRequestService {
         version: 1, id: clientRequest.id, payloadHash: clientRequest.payloadHash,
         ownerInstanceId: this.options.ownerInstanceId, backend: request.backend, threadId: request.threadId,
         queueEntryId: this.options.queueEntryId?.(scope, clientRequest.id) ?? `durable-${operation === "steerTurn" ? "steer" : "turn"}:${createHash("sha256").update(JSON.stringify([scope, clientRequest.id])).digest("hex")}`,
-        state: "accepted", acceptedAt: now, updatedAt: now, expiresAt,
+        state: "accepted", acceptedAt: admitNow, updatedAt: admitNow, expiresAt,
         ...(operation === "steerTurn" ? { operation: "steerTurn" as const } : {}),
       };
       this.options.storage.insert(scope, receipt);
       return receipt;
     });
     const claimed = this.transaction(() => {
-      const current = this.read(scope, admitted.id)!;
-      if (current.state !== "accepted" || current.result) return false;
+      const current = this.read(scope, admitted.id);
+      if (!current || current.state !== "accepted" || current.result) return false;
       this.write(scope, { ...current, state: "dispatching", updatedAt: this.now() });
       return true;
     });
-    if (!claimed) return this.reconcile(scope, this.read(scope, admitted.id)!);
+    if (!claimed) {
+      const latest = this.read(scope, admitted.id);
+      return latest ? this.reconcile(scope, latest) : { ...admitted, state: "uncertain", updatedAt: this.now() };
+    }
     try {
       const response = operation === "steerTurn"
         ? await this.options.steer!({ ...(request as DurableSteerPayload), requestId: admitted.queueEntryId }, this.originalScope(scope))
@@ -202,13 +209,19 @@ export class DurableTurnRequestService {
         ? { ...response, error: { code: response.error.code, message: `Steering could not be proved: ${response.error.code}.` } }
         : response;
       const settled = this.transaction(() => {
-        const current = this.read(scope, admitted.id)!;
+        const current = this.read(scope, admitted.id);
+        if (!current) {
+          const fallbackState = operation === "steerTurn"
+            ? ("ok" in sanitized && sanitized.ok ? "dispatched" : "uncertain")
+            : "queueStatus" in sanitized && sanitized.queueStatus === "queued" ? "accepted" : "dispatched";
+          return { ...admitted, result: sanitized, state: fallbackState, updatedAt: this.now() } as Receipt;
+        }
         // Queue lifecycle can reach terminal before the submission promise settles.
         const result = operation === "startTurn" && "queueStatus" in sanitized && sanitized.queueStatus === "queued"
           && (current.state === "dispatched" || current.state === "completed") && current.result
           ? current.result : sanitized;
         const state = operation === "steerTurn"
-          ? ("ok" in result && result.ok ? "dispatched" : "uncertain")
+          ? (current.state === "uncertain" ? "uncertain" : "ok" in result && result.ok ? "dispatched" : "uncertain")
           : current.state === "uncertain" ? "uncertain" : current.state === "completed" ? "completed" : current.state === "dispatched" ? "dispatched"
             : "queueStatus" in result && result.queueStatus === "queued" ? "accepted" : "dispatched";
         const receipt = {
@@ -227,7 +240,12 @@ export class DurableTurnRequestService {
         && error instanceof DurableTurnRequestError && error.code === "request_start_refused";
       // Do not persist provider errors (may contain prompts, paths or secrets).
       return this.transaction(() => {
-        const current = this.read(scope, admitted.id)!;
+        const current = this.read(scope, admitted.id);
+        if (!current) {
+          return (refusedBeforeStart
+            ? { ...admitted, state: "completed", outcome: "failed", updatedAt: this.now() }
+            : { ...admitted, state: "uncertain", updatedAt: this.now() }) as Receipt;
+        }
         if (current.state !== "completed" && current.state !== "dispatched") {
           this.write(scope, refusedBeforeStart
             ? { ...current, state: "completed", outcome: "failed", updatedAt: this.now() }
@@ -300,12 +318,16 @@ export class DurableTurnRequestService {
     if (receipt.state === "accepted" && receipt.result && "queueStatus" in receipt.result && receipt.result.queueStatus === "queued" && this.options.isQueued) {
       const queued = await this.options.isQueued(receipt as DurableTurnReceipt).catch(() => false);
       if (!queued) return this.transaction(() => {
-        const current = this.read(scope, receipt.id)!;
+        const current = this.read(scope, receipt.id);
+        if (!current) return { ...receipt, state: "uncertain", updatedAt: this.now() };
         if (current.state !== "accepted") return current;
         const uncertain: Receipt = { ...current, state: "uncertain", updatedAt: this.now() };
         this.write(scope, uncertain);
         return uncertain;
       });
+      const latest = this.read(scope, receipt.id);
+      if (!latest) return { ...receipt, state: "uncertain", updatedAt: this.now() };
+      return this.reconcileStale(scope, latest);
     }
     return this.reconcileStale(scope, receipt);
   }
@@ -313,7 +335,8 @@ export class DurableTurnRequestService {
   private reconcileStale(scope: string, receipt: Receipt): Receipt {
     if (receipt.state !== "dispatching" || receipt.updatedAt > this.now() - STALE_DISPATCH_MS) return receipt;
     return this.transaction(() => {
-      const current = this.read(scope, receipt.id)!;
+      const current = this.read(scope, receipt.id);
+      if (!current) return { ...receipt, state: "uncertain", updatedAt: this.now() };
       if (current.state !== "dispatching" || current.updatedAt > this.now() - STALE_DISPATCH_MS) return current;
       const uncertain: Receipt = { ...current, state: "uncertain", updatedAt: this.now() };
       this.write(scope, uncertain);

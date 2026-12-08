@@ -181,6 +181,7 @@ export class AppRuntimeInstanceStore implements RuntimeLeaseStorage {
   acquireMcpConnectionsLease(params: {
     instanceId: string;
     isOwnerAlive?: (owner: AppRuntimeInstanceRecord) => boolean;
+    canReclaimOwnerImmediately?: (owner: AppRuntimeInstanceRecord) => boolean;
     now: number;
   }): McpConnectionsLeaseAcquireResult {
     return this.acquireLease({ leaseKey: MCP_CONNECTIONS_LEASE_KEY, ...params });
@@ -262,18 +263,28 @@ export class AppRuntimeInstanceStore implements RuntimeLeaseStorage {
           ? params.canReclaimOwnerImmediately?.(owner) ?? false
           : false;
         if (owner?.exitedAt !== undefined) {
-          const reclaimAt = reclaimImmediately
-            ? owner.exitedAt
-            : owner.exitedAt + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
-          if (existing.expiresAt !== reclaimAt) {
-            this.setLeaseExpiry({
-              leaseKey: params.leaseKey,
-              ownerInstanceId: existing.ownerInstanceId,
-              expiresAt: reclaimAt,
-            });
-          }
-          if (params.now < reclaimAt) {
-            return this.heldResult(params, this.readLease(params.leaseKey)!);
+          if (!reclaimImmediately) {
+            const maxReclaimAt = params.now + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
+            const reclaimAt = Math.min(
+              owner.exitedAt + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS,
+              maxReclaimAt,
+            );
+            if (owner.exitedAt > params.now) {
+              this.markInstanceExited({
+                instanceId: owner.instanceId,
+                now: params.now,
+              });
+            }
+            if (existing.expiresAt !== reclaimAt) {
+              this.setLeaseExpiry({
+                leaseKey: params.leaseKey,
+                ownerInstanceId: existing.ownerInstanceId,
+                expiresAt: reclaimAt,
+              });
+            }
+            if (params.now < reclaimAt) {
+              return this.heldResult(params, this.readLease(params.leaseKey)!);
+            }
           }
         } else if (owner && (params.isOwnerAlive?.(owner) ?? true)) {
           // Liveness is authoritative even when wall-clock correction makes
@@ -291,6 +302,15 @@ export class AppRuntimeInstanceStore implements RuntimeLeaseStorage {
           !owner
           && existing.expiresAt !== PID_OWNED_LEASE_EXPIRES_AT
         ) {
+          const maxReclaimAt = params.now + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
+          if (existing.expiresAt > maxReclaimAt) {
+            this.setLeaseExpiry({
+              leaseKey: params.leaseKey,
+              ownerInstanceId: existing.ownerInstanceId,
+              expiresAt: maxReclaimAt,
+            });
+            return this.heldResult(params, this.readLease(params.leaseKey)!);
+          }
           if (params.now < existing.expiresAt) {
             return this.heldResult(params, existing);
           }
