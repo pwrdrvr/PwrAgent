@@ -1097,6 +1097,61 @@ describe("sidebar thread card", () => {
     expect(branch).not.toHaveTextContent("Copied");
   });
 
+  const branchAheadOfMain = {
+    dirtyFiles: 0,
+    dirtyAdditions: 0,
+    dirtyDeletions: 0,
+    untrackedFiles: 0,
+    unpushedCommits: 2,
+    baseBranch: "main",
+    baseCommit: "1".repeat(40),
+    baseTipCommit: "2".repeat(40),
+    baseAheadCommitCount: 2,
+    baseBehindCommitCount: 1,
+    isBehindBase: true,
+    baseDiffFiles: 8,
+    baseDiffAdditions: 1_204,
+    baseDiffDeletions: 37,
+  };
+
+  it("shows a committed branch's line counts before any PR exists", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const shown = hoverOpen("a");
+    const facts = [...shown.querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 1 behind+1,204 −37");
+    // Everything is committed: no uncommitted row.
+    expect(shown).not.toHaveTextContent("Uncommitted changes");
+  });
+
+  it("keeps uncommitted changes on their own row beside the branch's committed lines", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "feat/federated-factory",
+        gitWorkingState: { ...branchAheadOfMain, dirtyFiles: 1, dirtyAdditions: 5, dirtyDeletions: 1 },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
+    expect(facts).toContain("2 ahead of main · 1 behind+1,204 −37");
+    expect(facts).toContain("Uncommitted changes+5 −1");
+  });
+
+  it("opens the row's card, and no branch tooltip beside it, from the branch chip", () => {
+    renderSidebar({
+      threads: [thread("a", { gitBranch: "feat/federated-factory", gitWorkingState: branchAheadOfMain })],
+    });
+    const chip = within(row("a")).getByRole("button", { name: "Copy branch feat/federated-factory" });
+    move(document.querySelector(".sidebar")!, chip);
+    act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+    expect(card()).toHaveTextContent("2 ahead of main · 1 behind");
+    fireEvent.mouseEnter(chip);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+    fireEvent.focus(chip);
+    expect(document.querySelector(".viewport-tooltip")).toBeNull();
+  });
+
   describe("the PR fact row", () => {
     function showRects(): void {
       vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(

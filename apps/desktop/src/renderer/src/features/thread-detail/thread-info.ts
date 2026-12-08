@@ -143,7 +143,17 @@ export type ThreadInfoRowFacts = {
   folders: readonly { label: string; path: string; kind: "local" | "worktree" }[];
   machine: { label: string; local: boolean };
   branch?: { name: string; kind: "local" | "worktree" };
-  ahead?: { count: number; base?: string };
+  /**
+   * HEAD against its base branch: commits each way, and the lines its commits
+   * change since the merge-base (the diff a PR would show, before one exists).
+   */
+  base?: {
+    name?: string;
+    ahead: number;
+    behind: number;
+    diff?: { additions: number; deletions: number };
+  };
+  /** Uncommitted changes in the checkout. */
   dirty?: { additions: number; deletions: number };
   pr?: { pr: PrSummary; more: number };
   model?: string;
@@ -172,6 +182,11 @@ export function threadInfoRowFacts(
   const branchName = getThreadNamedBranch(thread);
   const git = thread.gitWorkingState;
   const ahead = git?.baseAheadCommitCount ?? 0;
+  const behind = git?.baseBehindCommitCount ?? 0;
+  const baseDiff = git && ahead > 0
+    && ((git.baseDiffAdditions ?? 0) > 0 || (git.baseDiffDeletions ?? 0) > 0)
+    ? { additions: git.baseDiffAdditions ?? 0, deletions: git.baseDiffDeletions ?? 0 }
+    : undefined;
   const prs = thread.prs ?? [];
   const lead = (thread.stackLeadPrKey
     ? prs.find((pr) => buildPullRequestStatusKey(pr) === thread.stackLeadPrKey)
@@ -188,7 +203,16 @@ export function threadInfoRowFacts(
     })),
     machine: options.machine,
     ...(branchName ? { branch: { name: branchName, kind: primary?.kind ?? "local" } } : {}),
-    ...(ahead > 0 ? { ahead: { count: ahead, ...(git?.baseBranch ? { base: git.baseBranch } : {}) } } : {}),
+    ...(ahead > 0 || behind > 0
+      ? {
+          base: {
+            ...(git?.baseBranch ? { name: git.baseBranch } : {}),
+            ahead,
+            behind,
+            ...(baseDiff ? { diff: baseDiff } : {}),
+          },
+        }
+      : {}),
     ...(git && (git.dirtyAdditions > 0 || git.dirtyDeletions > 0)
       ? { dirty: { additions: git.dirtyAdditions, deletions: git.dirtyDeletions } }
       : {}),

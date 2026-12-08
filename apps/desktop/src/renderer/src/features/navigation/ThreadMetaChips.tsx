@@ -91,6 +91,12 @@ type ThreadMetaChipsProps = {
    */
   hideInstanceChip?: boolean;
   /**
+   * The row's own hover card shows the branch and its Git state (sidebar
+   * rows), so the branch chip only copies: a tooltip beside that card
+   * repeats it. Surfaces without that card keep the branch tooltip.
+   */
+  branchDetailsInThreadCard?: boolean;
+  /**
    * PR chips, slotted into the flow right after the linked-directory
    * chips and BEFORE the branch chip. The owner (ThreadRow) still
    * renders them — this slot only fixes their position: provider +
@@ -200,6 +206,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   includeLinkedDirectories = false,
   linkedDirectoryMode = "label",
   hideInstanceChip = false,
+  branchDetailsInThreadCard = false,
   prChips,
   chipVisibility,
   snoozeClockNow,
@@ -271,8 +278,10 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   const branchChip = thread.gitBranch ?? thread.observedGitBranch;
   const gitWorking = thread.gitWorkingState;
   const branchTooltip = useMemo(
-    () => branchChip ? formatBranchTooltip(branchChip, gitWorking) : undefined,
-    [branchChip, gitWorking],
+    () => branchChip && !branchDetailsInThreadCard
+      ? formatBranchTooltip(branchChip, gitWorking)
+      : undefined,
+    [branchChip, branchDetailsInThreadCard, gitWorking],
   );
   const hasDirtyState = Boolean(
     gitWorking &&
@@ -660,6 +669,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           })}
           className="thread-row__chip path-copy-target tooltip-target thread-row__chip--mono"
           delayedTooltip
+          hoverTooltip={!branchDetailsInThreadCard}
           tooltipText={branchTooltip}
           value={branchChip}
         >
@@ -790,6 +800,22 @@ function formatCommitCount(value: number | undefined, label: string): string | u
   return `${label}: ${value.toLocaleString()} commit${value === 1 ? "" : "s"}`;
 }
 
+/** The committed diff a PR from this branch would show: "Changes: +120 -30 in 8 files". */
+function formatBaseDiff(
+  gitWorking: NonNullable<NavigationThreadSummary["gitWorkingState"]>,
+): string | undefined {
+  if (
+    gitWorking.baseDiffFiles === undefined
+    || gitWorking.baseDiffFiles <= 0
+  ) {
+    return undefined;
+  }
+  const files = gitWorking.baseDiffFiles;
+  return `Changes: +${(gitWorking.baseDiffAdditions ?? 0).toLocaleString()} -${
+    (gitWorking.baseDiffDeletions ?? 0).toLocaleString()
+  } in ${files.toLocaleString()} file${files === 1 ? "" : "s"}`;
+}
+
 function formatBranchTooltip(
   branch: string,
   gitWorking: NavigationThreadSummary["gitWorkingState"],
@@ -807,6 +833,7 @@ function formatBranchTooltip(
     baseTipCommit ? `Base tip: ${baseTipCommit}` : undefined,
     formatCommitCount(gitWorking.baseBehindCommitCount, "Behind base"),
     formatCommitCount(gitWorking.baseAheadCommitCount, "Ahead of base"),
+    formatBaseDiff(gitWorking),
     gitWorking.upstreamBranch
       ? formatCommitCount(gitWorking.upstreamBehindCommitCount, `Behind ${gitWorking.upstreamBranch}`)
       : undefined,
@@ -824,10 +851,13 @@ export function CopyableThreadChip(props: {
   children: ReactNode;
   className: string;
   delayedTooltip?: boolean;
+  /** False: no tooltip on hover or focus, only the "Copied" confirmation. */
+  hoverTooltip?: boolean;
   tooltipText?: string;
   value: string;
 }) {
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
+  const hoverTooltip = props.hoverTooltip ?? true;
   const [copied, setCopied] = useState(false);
   const tooltipBody = props.tooltipText ?? props.value;
   const tooltipText = copied ? "Copied" : `${tooltipBody}\nClick to copy to clipboard`;
@@ -879,7 +909,9 @@ export function CopyableThreadChip(props: {
           event.stopPropagation();
           copy(event.currentTarget);
         }}
-        onFocus={(event) => tooltip.show(event.currentTarget, tooltipText)}
+        onFocus={hoverTooltip
+          ? (event) => tooltip.show(event.currentTarget, tooltipText)
+          : undefined}
         onKeyDown={(event) => {
           if (event.key !== "Enter" && event.key !== " ") {
             return;
@@ -890,14 +922,15 @@ export function CopyableThreadChip(props: {
           copy(event.currentTarget);
         }}
         // A delayed tooltip reads its text when the delay fires.
-        onMouseEnter={(event) =>
-          props.delayedTooltip
-            ? tooltip.showAfterDelay(
-              event.currentTarget,
-              () => latestTooltipTextRef.current,
-            )
-            : tooltip.show(event.currentTarget, tooltipText)
-        }
+        onMouseEnter={hoverTooltip
+          ? (event) =>
+            props.delayedTooltip
+              ? tooltip.showAfterDelay(
+                event.currentTarget,
+                () => latestTooltipTextRef.current,
+              )
+              : tooltip.show(event.currentTarget, tooltipText)
+          : undefined}
         onMouseLeave={tooltip.hide}
       >
         {props.children}

@@ -53,6 +53,7 @@ import { LENS_CARD_HOVER_DELAY_MS } from "../LensCard";
 import { RendererUpdateEvent, snapshotRendererUpdates } from "../../../lib/renderer-update-diagnostics";
 import { DRAFT_REACTIONS_RESOURCE_PREFIX, PINNED_GROUP_RESOURCE_ID } from "../../../lib/navigation-window-demand";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "../ProjectHeaderCard";
+import { ThreadMetaChips } from "../ThreadMetaChips";
 import { TOP_DOCK_CLASS, DOCK_RESERVE_PROPERTY, topDockReserve } from "../selected-thread-dock-reserve";
 import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { ThreadDependencyIndicatorsContext } from "../../thread-dependencies/useThreadDependencyIndicators";
@@ -10692,18 +10693,13 @@ describe("Sidebar", () => {
     const branchChip = screen.getByRole("button", {
       name: "Copy branch codex/thread-centric-ui",
     });
+    // The branch shows its name; the row's card carries its Git state.
     fireEvent.focus(branchChip);
-    await waitFor(() => {
-      expect(
-        screen
-          .getAllByRole("tooltip")
-          .some(
-            (tooltip) =>
-              tooltip.textContent ===
-              "codex/thread-centric-ui\nClick to copy to clipboard"
-          )
-      ).toBe(true);
-    });
+    expect(
+      screen
+        .queryAllByRole("tooltip")
+        .some((tooltip) => tooltip.textContent?.includes("codex/thread-centric-ui"))
+    ).toBe(false);
     fireEvent.blur(branchChip);
     await clickElement(branchChip);
 
@@ -10717,7 +10713,7 @@ describe("Sidebar", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows base branch and behind-base metadata in the branch tooltip", async () => {
+  it("shows base branch, behind-base and branch diff metadata in the Star Map branch tooltip", async () => {
     const threadWithBase = {
       ...sharedThread,
       gitWorkingState: {
@@ -10732,25 +10728,14 @@ describe("Sidebar", () => {
         baseBehindCommitCount: 2,
         baseAheadCommitCount: 5,
         isBehindBase: true,
+        baseDiffFiles: 8,
+        baseDiffAdditions: 1204,
+        baseDiffDeletions: 37,
       },
     };
 
-    render(
-      <Sidebar
-        backends={backends}
-        browseMode="recents"
-        directories={directories}
-        inboxThreads={[threadWithBase]}
-        loading={false}
-        creatingThread={undefined}
-        selectedItemKey="codex:thread-1"
-        threads={[threadWithBase]}
-        onBrowseModeChange={() => undefined}
-        onCreateThread={async () => undefined}
-        onOpenLaunchpad={async () => undefined}
-        onSelectThread={() => undefined}
-      />
-    );
+    // No row card on the Star Map, so its branch chip keeps the tooltip.
+    render(<ThreadMetaChips thread={threadWithBase} />);
 
     const branchChip = screen.getByRole("button", {
       name: "Copy branch codex/thread-centric-ui",
@@ -10766,6 +10751,7 @@ describe("Sidebar", () => {
           "Base tip: 222222222222",
           "Behind base: 2 commits",
           "Ahead of base: 5 commits",
+          `Changes: +${(1204).toLocaleString()} -37 in 8 files`,
           "Click to copy to clipboard",
         ].join("\n"),
       );

@@ -5,6 +5,7 @@ import {
   BranchIcon,
   CommitIcon,
   CopyIcon,
+  EditsIcon,
   FolderIcon,
   PricingIcon,
   PullRequestIcon,
@@ -298,6 +299,25 @@ export function ThreadInfoCard(props: {
   );
 }
 
+/** "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main". */
+function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): string {
+  if (base.ahead <= 0) {
+    return `${base.behind.toLocaleString()} behind${base.name ? ` ${base.name}` : " its base"}`;
+  }
+  const ahead = `${base.ahead.toLocaleString()} ahead${base.name ? ` of ${base.name}` : ""}`;
+  return base.behind > 0 ? `${ahead} · ${base.behind.toLocaleString()} behind` : ahead;
+}
+
+function LineCounts(props: { additions: number; deletions: number }) {
+  return (
+    <span className="thread-info-card__fact-meta">
+      <span className="thread-info-card__add">+{props.additions.toLocaleString()}</span>
+      {" "}
+      <span className="thread-info-card__del">−{props.deletions.toLocaleString()}</span>
+    </span>
+  );
+}
+
 function ThreadInfoRowLayout(props: {
   row: ThreadInfoRowFacts;
   title: string;
@@ -382,21 +402,26 @@ function ThreadInfoRowLayout(props: {
             </span>
           </FactTarget>
         ) : null}
-        {row.ahead || row.dirty ? (
+        {row.base ? (
           <div className="thread-info-card__fact">
             <CommitIcon aria-hidden="true" size={13} />
-            <span className="thread-info-card__fact-value">
-              {row.ahead
-                ? `${row.ahead.count} ahead${row.ahead.base ? ` of ${row.ahead.base}` : ""}`
-                : "Uncommitted changes"}
-            </span>
-            {row.dirty ? (
-              <span className="thread-info-card__fact-meta">
-                <span className="thread-info-card__add">+{row.dirty.additions.toLocaleString()}</span>
-                {" "}
-                <span className="thread-info-card__del">−{row.dirty.deletions.toLocaleString()}</span>
-              </span>
+            <span className="thread-info-card__fact-value">{formatBaseDrift(row.base)}</span>
+            {row.base.diff ? (
+              <LineCounts
+                additions={row.base.diff.additions}
+                deletions={row.base.diff.deletions}
+              />
             ) : <span />}
+          </div>
+        ) : null}
+        {row.dirty ? (
+          <div className="thread-info-card__fact">
+            <EditsIcon aria-hidden="true" size={13} />
+            <span className="thread-info-card__fact-value">Uncommitted changes</span>
+            <LineCounts
+              additions={row.dirty.additions}
+              deletions={row.dirty.deletions}
+            />
           </div>
         ) : null}
         {pr ? (

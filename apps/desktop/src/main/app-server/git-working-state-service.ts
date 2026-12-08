@@ -1419,6 +1419,16 @@ export async function probeWorktreeWorkingState(
     gitEnv,
   );
 
+  // What HEAD's commits change since the merge-base: the diff a pull request
+  // from this branch would show, readable before one exists. Skipped when
+  // HEAD has no commits of its own past the base.
+  const baseDiff = baseState?.baseCommit && (baseState.baseAheadCommitCount ?? 0) > 0
+    // --numstat, not --shortstat: Git translates the shortstat sentence.
+    ? runGitNoLocks(["diff", "--numstat", baseState.baseCommit, "HEAD"])
+      .then(parseNumstat)
+      .catch(() => undefined)
+    : undefined;
+
   // "Unpushed" means reachable from HEAD but on no remote ref or accepted
   // published PR head. Excluding an accepted head also excludes its ancestors,
   // including when a push leaves local remote refs stale or a squash merge
@@ -1450,6 +1460,7 @@ export async function probeWorktreeWorkingState(
     }
     unpushedCommits = count !== undefined ? Number(count) || 0 : 1;
   }
+  const baseDiffStat = await baseDiff;
 
   return {
     dirtyFiles: numstat.files + untracked.files,
@@ -1458,6 +1469,13 @@ export async function probeWorktreeWorkingState(
     untrackedFiles: untracked.files,
     unpushedCommits,
     ...(baseState ?? {}),
+    ...(baseDiffStat
+      ? {
+          baseDiffFiles: baseDiffStat.files,
+          baseDiffAdditions: baseDiffStat.additions,
+          baseDiffDeletions: baseDiffStat.deletions,
+        }
+      : {}),
   };
 }
 
