@@ -285,6 +285,7 @@ import {
   type AppServerThreadImagePart,
   type AppServerThreadMessageOrigin,
   type AppServerThreadReasoningEntry,
+  type AppServerThreadActivityEntry,
   type AppServerThreadReviewEntry,
   type AppServerThreadReplay,
   type AppServerRenamedTitleSource,
@@ -9540,29 +9541,63 @@ export class DesktopBackendRegistry {
     if (request.display.resource === "activity") {
       this.assertNotBootstrap("readThread");
       const activity = request.display.activity;
-      if (backend !== "codex" || !activity?.entryId || !activity.turnId) throw new Error("Invalid activity detail request.");
-      if (activity.invocationItemId !== undefined) {
-        const itemId = activity.invocationItemId;
-        if (!itemId || activity.entryId !== `activity-${itemId}` || activity.itemIds !== undefined) {
-          throw new Error("Invalid tool invocation detail request.");
+      if (!activity?.entryId || !activity.turnId) throw new Error("Invalid activity detail request.");
+      if (backend === "codex") {
+        if (activity.invocationItemId !== undefined) {
+          const itemId = activity.invocationItemId;
+          if (!itemId || activity.entryId !== `activity-${itemId}` || activity.itemIds !== undefined) {
+            throw new Error("Invalid tool invocation detail request.");
+          }
+          const details = await this.withCodexThreadClient(request.threadId, async (client) => {
+            if (!client.readThreadToolInvocation) throw new Error("Tool invocation detail reads are unavailable.");
+            return await client.readThreadToolInvocation({ threadId: request.threadId, turnId: activity.turnId, itemId });
+          }, undefined, false);
+          return {
+            backend, threadId: request.threadId, fetchedAt: Date.now(),
+            toolInvocationDetails: { turnId: activity.turnId, itemId, details },
+            replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+          };
         }
-        const details = await this.withCodexThreadClient(request.threadId, async (client) => {
-          if (!client.readThreadToolInvocation) throw new Error("Tool invocation detail reads are unavailable.");
-          return await client.readThreadToolInvocation({ threadId: request.threadId, turnId: activity.turnId, itemId });
+        const entry = await this.withCodexThreadClient(request.threadId, async (client) => {
+          if (!client.readThreadActivity) throw new Error("Activity detail reads are unavailable.");
+          return await client.readThreadActivity({ threadId: request.threadId, ...activity });
         }, undefined, false);
         return {
           backend, threadId: request.threadId, fetchedAt: Date.now(),
-          toolInvocationDetails: { turnId: activity.turnId, itemId, details },
-          replay: { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+          replay: { entries: [{ ...entry, usageLine: undefined }], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
         };
       }
-      const entry = await this.withCodexThreadClient(request.threadId, async (client) => {
-        if (!client.readThreadActivity) throw new Error("Activity detail reads are unavailable.");
-        return await client.readThreadActivity({ threadId: request.threadId, ...activity });
-      }, undefined, false);
+      if (!isAcpBackendId(backend) || activity.invocationItemId !== undefined) {
+        throw new Error("Invalid activity detail request.");
+      }
+      const fullThread = await this.readAcpThread({
+        ...request,
+        backend,
+        before: undefined,
+        display: undefined,
+        includeAccounting: false,
+        includeTurns: true,
+        limit: undefined,
+        viewOnly: true,
+      }, backend);
+      const matchingEntries = fullThread.replay.entries.filter(
+        (entry): entry is AppServerThreadActivityEntry =>
+          entry.type === "activity" && entry.id === activity.entryId,
+      );
+      const found = matchingEntries.find((entry) => entry.turn?.id === activity.turnId)
+        ?? (matchingEntries.length === 1 ? matchingEntries[0] : undefined);
+      if (!found) {
+        throw new Error("Activity details are no longer available. Reload the thread.");
+      }
       return {
-        backend, threadId: request.threadId, fetchedAt: Date.now(),
-        replay: { entries: [{ ...entry, usageLine: undefined }], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+        backend,
+        threadId: request.threadId,
+        fetchedAt: Date.now(),
+        replay: {
+          entries: [{ ...found, usageLine: undefined, detailsRef: undefined }],
+          messages: [],
+          pagination: { supportsPagination: true, hasPreviousPage: false },
+        },
       };
     }
     if (request.display.resource === "reasoning") {

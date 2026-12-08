@@ -2009,6 +2009,59 @@ function normalizeResponseImageBoundaryText(
   };
 }
 
+export function resolveConditionalThreadReadResponse(
+  fetchedResponse: AppServerReadThreadResponse,
+  previousResponse: AppServerReadThreadResponse | undefined,
+): AppServerReadThreadResponse {
+  if (fetchedResponse.unchanged) {
+    if (
+      !previousResponse?.replayRevision
+      || previousResponse.replayRevision !== fetchedResponse.replayRevision
+    ) {
+      throw new Error("Thread owner returned an unchanged page without a matching cached revision.");
+    }
+    return normalizeResponseImageBoundaryText({
+      ...previousResponse,
+      fetchedAt: fetchedResponse.fetchedAt,
+      readDurationMs: fetchedResponse.readDurationMs,
+      unchanged: false,
+    });
+  }
+  if (fetchedResponse.replayDelta) {
+    const { preservedPrefixCount, prefixHash } = fetchedResponse.replayDelta;
+    const matchedCheckpoint = previousResponse?.replayPrefixCheckpoints?.some(
+      (checkpoint) => checkpoint.count === preservedPrefixCount && checkpoint.hash === prefixHash,
+    );
+    if (
+      !previousResponse
+      || !matchedCheckpoint
+      || !Number.isSafeInteger(preservedPrefixCount)
+      || preservedPrefixCount <= 0
+      || preservedPrefixCount > previousResponse.replay.entries.length
+    ) {
+      throw new Error("Thread owner returned a transcript delta without a matching cached prefix.");
+    }
+    const { replayDelta: _replayDelta, ...normalizedDelta } =
+      normalizeResponseImageBoundaryText(fetchedResponse);
+    const entries = [
+      ...previousResponse.replay.entries.slice(0, preservedPrefixCount),
+      ...normalizedDelta.replay.entries,
+    ];
+    const messages = normalizedDelta.display
+      ? entries.filter((entry): entry is AppServerThreadMessageEntry => entry.type === "message")
+      : normalizedDelta.replay.messages;
+    return {
+      ...normalizedDelta,
+      replay: {
+        ...normalizedDelta.replay,
+        entries,
+        messages,
+      },
+    };
+  }
+  return normalizeResponseImageBoundaryText(fetchedResponse);
+}
+
 function hasImageParts(
   message: Pick<AppServerThreadMessageEntry | AppServerThreadMessage, "parts">
 ): boolean {
@@ -8208,25 +8261,16 @@ export function useThreadSessionState(params: {
           ...(federationTarget?.scope === "remote"
             ? {
                 knownRevision: previousResponse?.replayRevision ?? "",
+                ...(previousResponse?.replayPrefixCheckpoints?.length
+                  ? { knownPrefixes: previousResponse.replayPrefixCheckpoints }
+                  : {}),
                 readReason: params.readReason ?? "thread-view",
               }
             : {}),
           threadId: targetThread.id,
         });
-        if (fetchedResponse.unchanged
-          && (!previousResponse?.replayRevision
-            || previousResponse.replayRevision !== fetchedResponse.replayRevision)) {
-          throw new Error("Thread owner returned an unchanged page without a matching cached revision.");
-        }
         const readRoundTripMs = Math.round(performance.now() - hydrationStartedAt);
-        let response = normalizeResponseImageBoundaryText(fetchedResponse.unchanged
-          ? {
-              ...previousResponse!,
-              fetchedAt: fetchedResponse.fetchedAt,
-              readDurationMs: fetchedResponse.readDurationMs,
-              unchanged: false,
-            }
-          : fetchedResponse);
+        let response = resolveConditionalThreadReadResponse(fetchedResponse, previousResponse);
         desktopApi?.recordStartupProfileEvent?.("thread-hydration:response", {
           backend: targetThread.source,
           entryCount: response.replay.entries.length,

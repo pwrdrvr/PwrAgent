@@ -50,8 +50,21 @@ export function describeLargeThreadReadResult(envelope: FederationProtocolEnvelo
   const rows = Array.isArray(entries) ? entries as Record<string, unknown>[] : [];
   const display = result.display as { pricingPage?: { rows?: Array<{ gates?: unknown[]; gatesDeferred?: boolean }> } } | undefined;
   const pricingRows = display?.pricingPage?.rows;
+  const replayDelta = result.replayDelta as { preservedPrefixCount?: unknown } | undefined;
   return {
     replayEntryCount: Array.isArray(entries) ? entries.length : 0,
+    replayEntriesBytes: measure(entries),
+    ...(typeof replayDelta?.preservedPrefixCount === "number"
+      ? { replayDeltaPreservedPrefixCount: replayDelta.preservedPrefixCount }
+      : {}),
+    activityDetailsBytes: rows.reduce((sum, row) => sum + (row.type === "activity" ? size(row.details) : 0), 0),
+    deferredActivityCount: rows.filter((row) => row.type === "activity" && row.detailsRef).length,
+    messageTextBytes: rows.reduce((sum, row) => sum + (row.type === "message" ? size(row.text) : 0), 0),
+    reasoningBodyBytes: rows.reduce(
+      (sum, row) => sum + (row.type === "reasoning" ? size(row.summary) + size(row.content) : 0),
+      0,
+    ),
+    deferredReasoningCount: rows.filter((row) => row.type === "reasoning" && row.bodyDeferred === true).length,
     replayMessageCount: Array.isArray(messages) ? messages.length : 0,
     ...(display ? { displayBytes: size(display) } : {}),
     ...(Array.isArray(pricingRows) ? {
@@ -60,7 +73,6 @@ export function describeLargeThreadReadResult(envelope: FederationProtocolEnvelo
       pricingNestedRowCount: pricingRows.reduce((sum, row) => sum + (row.gates?.length ?? 0), 0),
       deferredPricingGroupCount: pricingRows.filter((row) => row.gatesDeferred).length,
     } : {}),
-    replayEntriesBytes: measure(entries),
     replayMessagesBytes: measure(messages),
     replayMetadataBytes: measure(metadata),
     pricingBytes: measure(pricing),
@@ -68,14 +80,6 @@ export function describeLargeThreadReadResult(envelope: FederationProtocolEnvelo
     otherResultBytes: measure(other),
     inlineImageUrlCount,
     inlineImageUrlBytes,
-    messageTextBytes: rows.reduce((sum, row) => sum + (row.type === "message" ? size(row.text) : 0), 0),
-    activityDetailsBytes: rows.reduce((sum, row) => sum + (row.type === "activity" ? size(row.details) : 0), 0),
-    deferredActivityCount: rows.filter((row) => row.type === "activity" && row.detailsRef).length,
-    reasoningBodyBytes: rows.reduce(
-      (sum, row) => sum + (row.type === "reasoning" ? size(row.summary) + size(row.content) : 0),
-      0,
-    ),
-    deferredReasoningCount: rows.filter((row) => row.type === "reasoning" && row.bodyDeferred === true).length,
   };
 }
 

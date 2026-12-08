@@ -29,7 +29,9 @@ import {
 import {
   type NavigationThreadSummary,
   type ThreadSubAgentSummary,
+  isAcpBackendId,
 } from "@pwragent/shared/contracts/navigation";
+import { isOverlayOwnedTranscriptEntry } from "./overlay-transcript-entries";
 import { type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { type TokenMiserGateAccountingTotals } from "@pwragent/shared/token-miser-savings-summary";
 
@@ -208,6 +210,42 @@ function hashReasoningBody(summary: readonly string[], content: readonly string[
   return hash.digest("hex");
 }
 
+function isDeferredActivityInlineCard(
+  entry: Extract<AppServerReadThreadResponse["replay"]["entries"][number], { type: "activity" }>,
+): boolean {
+  return entry.details.some((detail) => detail.command?.subAgent
+    || (entry.details.length === 1
+      && detail.label.trim().toLowerCase() === entry.summary.trim().toLowerCase()
+      && /(?:^|[/.]|__)(?:read_thread|send_message_to_thread|watch_thread_pull_request)$/i.test(detail.command?.rawCommand ?? "")));
+}
+
+function isDeferrableAcpActivity(
+  entry: Extract<AppServerReadThreadResponse["replay"]["entries"][number], { type: "activity" }>,
+): boolean {
+  if (
+    !entry.turn?.id
+    || entry.status === "in_progress"
+    || entry.tone
+    || isOverlayOwnedTranscriptEntry(entry)
+    || entry.id.startsWith("live-")
+    || entry.id.startsWith("context-compaction-")
+    || entry.id.startsWith("acp-compaction:")
+    || entry.id.startsWith("acp-compact:")
+    || entry.id.startsWith("acp-notice:")
+    || entry.id.startsWith("notice:")
+  ) {
+    return false;
+  }
+  return !entry.details.some((detail) =>
+    Boolean(detail.mcpAppResourceUri)
+    || Boolean(detail.images?.length)
+    || Boolean(detail.imageGeneration)
+    || Boolean(detail.guardianReview)
+    || (Boolean(detail.browserUse) && !entry.browserUse)
+    || (entry.details.length === 1 && detail.kind === "write" && Boolean(detail.fileDiff)),
+  );
+}
+
 /** One owner projection for local IPC and federation; no provider data is needed on the viewer. */
 export function projectThreadDisplay(
   response: AppServerReadThreadResponse,
@@ -301,17 +339,21 @@ export function projectThreadDisplay(
       // Completed provider activities can be resolved by their stable turn/id.
       // Overlay-owned and live rows remain inline; their details are not owned
       // by the provider's turn item API. Usage rows are already compact displays.
-      // A thread read or message that the renderer draws as a thread chip
-      // stays inline: the chip is drawn from the call's result. That is only
-      // a lone call whose label is the entry's summary (`singleDirectDetail`);
-      // anywhere else it is an ordinary row and defers like any other.
-      if (demand.deferActivityDetails && response.backend === "codex"
-        && entry.turn?.id && entry.turn.status !== "in_progress"
-        && entry.id.startsWith("activity-") && entry.status !== "in_progress"
-        && !entry.details.some((detail) => detail.command?.subAgent
-          || (entry.details.length === 1
-            && detail.label.trim().toLowerCase() === entry.summary.trim().toLowerCase()
-            && /(?:^|[/.])(?:read_thread|send_message_to_thread)$/i.test(detail.command?.rawCommand ?? "")))
+      // A thread read, message, or PR-watch call that the renderer draws as a
+      // dedicated card stays inline: the card is drawn from the call's result.
+      // That is only a lone call whose label is the entry's summary
+      // (`singleDirectDetail`); anywhere else it is an ordinary row and defers
+      // like any other.
+      const eligibleForActivityDeferral =
+        (response.backend === "codex"
+          && Boolean(entry.turn?.id)
+          && entry.turn?.status !== "in_progress"
+          && entry.id.startsWith("activity-")
+          && entry.status !== "in_progress")
+        || (isAcpBackendId(response.backend) && isDeferrableAcpActivity(entry));
+      if (demand.deferActivityDetails && eligibleForActivityDeferral
+        && entry.turn?.id
+        && !isDeferredActivityInlineCard(entry)
         && Buffer.byteLength(JSON.stringify(entry.details.map((detail) => [detail.markdown,
           detail.command?.displayCommand, detail.command?.rawCommand, detail.command?.output]))) > 2_048) {
         // File diffs stay available to Edits. A small failure can likewise

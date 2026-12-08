@@ -80,3 +80,76 @@ it("keeps repeated unchanged display pages within a 40 KB budget for 100 revalid
   expect(changed.unchanged).not.toBe(true);
   expect(changed.display?.revision).toBe("changed");
 });
+
+it("sends only the appended suffix on a one-entry transcript revisit and preserves pending input and pagination", () => {
+  const entries = Array.from({ length: 300 }, (_, i) => ({
+    type: "activity" as const,
+    id: `call_${i}`,
+    summary: `Step ${i}`,
+    status: "completed" as const,
+    turn: { id: "turn-1", status: "completed" as const },
+    details: [{ id: `d_${i}`, kind: "command" as const, label: `Step ${i}`, command: { displayCommand: "echo", output: "x".repeat(400) } }],
+  }));
+  const base: AppServerReadThreadResponse = {
+    backend: "acp:antigravity",
+    fetchedAt: 100,
+    threadId: "ag-thread",
+    display: { revision: "rev-1", pricing: buildThreadPricingDisplay({}) },
+    replay: {
+      entries,
+      messages: [],
+      pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: "call_0" },
+    },
+  };
+  const initial = conditionalThreadRead(base, "");
+  expect(initial.replayPrefixCheckpoints?.length).toBeGreaterThan(0);
+
+  // Stable revisit still uses unchanged: true (< 400 B).
+  const stable = conditionalThreadRead({ ...base, fetchedAt: 200 }, initial.replayRevision, initial.replayPrefixCheckpoints);
+  expect(stable.unchanged).toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(stable), "utf8")).toBeLessThan(400);
+
+  // One-entry append sends only 1 entry instead of all 301.
+  const added = {
+    type: "activity" as const,
+    id: "call_300",
+    summary: "Final check",
+    status: "completed" as const,
+    turn: { id: "turn-2", status: "completed" as const },
+    details: [{ id: "d_300", kind: "command" as const, label: "Final check", command: { displayCommand: "git status", output: "clean" } }],
+  };
+  const oneEntry = conditionalThreadRead(
+    { ...base, fetchedAt: 300, replay: { ...base.replay, entries: [...entries, added] } },
+    initial.replayRevision,
+    initial.replayPrefixCheckpoints,
+  );
+  expect(oneEntry.unchanged).not.toBe(true);
+  expect(oneEntry.replayDelta?.preservedPrefixCount).toBe(300);
+  expect(oneEntry.replay.entries).toEqual([added]);
+  expect(Buffer.byteLength(JSON.stringify(oneEntry), "utf8")).toBeLessThan(2_500);
+
+  // Metadata-only change (pendingRequest added, pagination updated) sends 0 entries with fresh metadata.
+  const withPending = conditionalThreadRead(
+    {
+      ...base,
+      fetchedAt: 400,
+      pendingRequest: { method: "item/tool/requestUserInput", params: { threadId: "ag-thread", requestId: "req-1", prompt: "Approve?" } },
+      replay: { ...base.replay, entries: [...entries, added], pagination: { supportsPagination: true, hasPreviousPage: true, previousCursor: "call_0_v2" } },
+    },
+    oneEntry.replayRevision,
+    oneEntry.replayPrefixCheckpoints,
+  );
+  expect(withPending.replayDelta?.preservedPrefixCount).toBe(301);
+  expect(withPending.replay.entries).toEqual([]);
+  expect(withPending.pendingRequest?.params.requestId).toBe("req-1");
+  expect(withPending.replay.pagination.previousCursor).toBe("call_0_v2");
+
+  // Window slide (earlier turn dropped from index 0) falls back cleanly to a full page.
+  const slid = conditionalThreadRead(
+    { ...base, fetchedAt: 500, replay: { ...base.replay, entries: entries.slice(50) } },
+    initial.replayRevision,
+    initial.replayPrefixCheckpoints,
+  );
+  expect(slid.replayDelta).toBeUndefined();
+  expect(slid.replay.entries).toHaveLength(250);
+});

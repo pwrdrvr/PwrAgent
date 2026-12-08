@@ -1689,7 +1689,9 @@ export function registerFederationBackendHandlers(params: {
         maxBytes: FEDERATION_RESPONSE_BYTE_BUDGET - responseWrapperBytes,
         measureJsonBytes: (value) => Buffer.byteLength(JSON.stringify(value), "utf8"),
       });
-      return projectFederationThreadRead(conditionalThreadRead({ ...response, replay }, request.knownRevision));
+      return projectFederationThreadRead(
+        conditionalThreadRead({ ...response, replay }, request.knownRevision, request.knownPrefixes),
+      );
     },
   );
   if (params.backend.readTurnAssistantReply) {
@@ -3078,7 +3080,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   ): Promise<FederationThreadReadData> {
     const key = JSON.stringify([request.backend, request.threadId, request.before, request.limit,
       request.includeTurns, request.includeAccounting, request.includeEvaluation, request.includeAllToolInvocations, request.viewOnly,
-      request.knownRevision, request.readReason, request.display]);
+      request.knownRevision, request.knownPrefixes, request.readReason, request.display]);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
     const read = this.rpc.request<FederationThreadReadResponse>({

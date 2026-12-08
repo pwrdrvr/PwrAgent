@@ -1856,6 +1856,7 @@ class DesktopAppServerService {
           limit: request.limit,
           viewOnly: request.viewOnly,
           knownRevision: request.knownRevision,
+          ...(request.knownPrefixes ? { knownPrefixes: request.knownPrefixes } : {}),
           readReason: request.readReason,
         });
     }
@@ -1904,6 +1905,7 @@ class DesktopAppServerService {
     return conditionalThreadRead(
       shapeReadThreadFileDiffsForRenderer(materialized),
       request.knownRevision,
+      request.knownPrefixes,
     );
   }
 
