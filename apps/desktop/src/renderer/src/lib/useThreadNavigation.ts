@@ -160,7 +160,12 @@ import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import type { DesktopApi } from "./desktop-api";
 import { useNavigationDirectoryDisclosure, type NavigationDirectoryDisclosure } from "./useNavigationDirectoryDisclosure";
 import { type ComposerConfigurationPreview, useComposerConfigurationPreview } from "./useComposerConfigurationPreview";
+import { navigationDiagnosticTrigger } from "../../../shared/navigation-diagnostic-cause";
 import { useNavigationSelectedDetail } from "./useNavigationSelectedDetail";
+import {
+  observeNavigationLoadedRowStaleReads,
+  pickNavigationChangedPageTrigger,
+} from "./navigation-stale-read-tripwire";
 import { observeNavigationLoadedRowWiggles } from "./navigation-wiggle-tripwire";
 import {
   navigationIdentityFromThreadKey,
@@ -4252,6 +4257,8 @@ export function useThreadNavigation(
     | undefined
   >(undefined);
   const suppressedArchivedThreadKeysRef = useRef<Set<string>>(new Set());
+  const lastRowMutationTriggerRef = useRef<string | undefined>(undefined);
+  const lastRowMutationFromCacheRef = useRef(false);
   const archivedThreadKeysRef = useRecoverableRef("navigation.archivedThreadKeys", () => new Set<string>());
   const [archivedThreadKeys, setArchivedThreadKeys] = useState<ReadonlySet<string>>(archivedThreadKeysRef.current);
   const updateArchivedThreadKey = useCallback((key: string, archived: boolean): void => {
@@ -4378,6 +4385,8 @@ export function useThreadNavigation(
       },
       snapshotReadSequencesRef.current(),
     );
+    lastRowMutationTriggerRef.current = "navigation/thread/seen";
+    lastRowMutationFromCacheRef.current = false;
     setState((current) => ({
       ...current,
       rows: markThreadSeenInLoadedRows(current.rows, {
@@ -4570,6 +4579,13 @@ export function useThreadNavigation(
     const loading = enabled && primary.some((resource) => !resource.state.page && !resource.state.error);
     if (changed && pages.size) {
       const changedPages = [...pages].filter(([id, page]) => acceptedPages.get(id) !== page);
+      lastRowMutationTriggerRef.current = pickNavigationChangedPageTrigger(
+        changedPages.map(([id]) => id),
+        boundedNavigation.resources,
+      );
+      lastRowMutationFromCacheRef.current = changedPages.some(
+        ([id]) => boundedNavigation.resources.get(id)?.restoredFromCache === true,
+      );
       for (const [id, page] of changedPages) {
         const resource = boundedNavigation.resources.get(id);
         // A cursor extends the same immutable owner observation. Its retained
@@ -4814,19 +4830,30 @@ export function useThreadNavigation(
         ? current : { ...current, loading, refreshing, error });
     }
   }, [acceptedPages, contextWindows, boundedNavigation.resources, boundedNavigation.selectionAncestry, boundedNavigation.directories, boundedNavigation.admissionError, boundedNavigation.connectionError, launchpadConfiguration.value, rendererFederationTarget, enabled, browseMode, draftStore, getLaunchpadSelectionDirectoryKey]);
-  // Observe wiggle transitions on committed renders only (never inside the
-  // setState updater, which React StrictMode invokes twice) and include
-  // owner-switch frames so pending drops reset across owner boundaries.
+  // Observe wiggle and stale-read transitions on committed renders only (never
+  // inside the setState updater, which React StrictMode invokes twice) and
+  // include owner-switch frames so pending drops reset across owner boundaries.
   const previousWiggleRowsRef = useRef<NavigationLoadedRows | undefined>(undefined);
   useEffect(() => {
     const nextRows = state.rows;
     if (!nextRows) {
       previousWiggleRowsRef.current = undefined;
+      lastRowMutationTriggerRef.current = undefined;
+      lastRowMutationFromCacheRef.current = false;
       return;
     }
     const previousRows = previousWiggleRowsRef.current;
+    if (previousRows === nextRows) return;
     previousWiggleRowsRef.current = nextRows;
-    observeNavigationLoadedRowWiggles(previousRows, nextRows, undefined, browseMode);
+    const trigger = lastRowMutationTriggerRef.current;
+    const restoredFromCache = lastRowMutationFromCacheRef.current;
+    lastRowMutationTriggerRef.current = undefined;
+    lastRowMutationFromCacheRef.current = false;
+    observeNavigationLoadedRowWiggles(previousRows, nextRows, trigger, browseMode);
+    observeNavigationLoadedRowStaleReads(previousRows, nextRows, {
+      restoredFromCache,
+      trigger,
+    });
   }, [state.rows, browseMode]);
   // The effect above folds a landed page into the rows, so a render in which
   // a page lands still shows the rows from before it. In that render the page
@@ -5335,6 +5362,8 @@ export function useThreadNavigation(
           scheduleRefresh({ owners, invalidatedOnly: true });
           return;
         }
+        lastRowMutationTriggerRef.current = navigationDiagnosticTrigger(event);
+        lastRowMutationFromCacheRef.current = false;
         setState((current) => ({
           ...current,
           rows: applyFederationPeerStatusUpdate(
@@ -5347,6 +5376,7 @@ export function useThreadNavigation(
       }
 
       markNavigationActivity({ refreshOnIdleResume: false });
+      const eventTrigger = navigationDiagnosticTrigger(event);
       if (method === "navigation/providerThreads/refreshed") {
         // Startup served the durable provider snapshot first. The background
         // revalidation has now populated the registry caches, so consume that
@@ -5376,6 +5406,10 @@ export function useThreadNavigation(
           return;
         }
         remotePeerDisconnectedRef.current = true;
+        if (eventTrigger) {
+          lastRowMutationTriggerRef.current = eventTrigger;
+          lastRowMutationFromCacheRef.current = false;
+        }
         setState((current) => ({
           ...current,
           // Patch the live peer status onto the affected rows so surfaces
@@ -5404,6 +5438,9 @@ export function useThreadNavigation(
             params.directoryKey,
             params.gitStatus,
           );
+        } else if (eventTrigger) {
+          lastRowMutationTriggerRef.current = eventTrigger;
+          lastRowMutationFromCacheRef.current = false;
         }
         setState((current) => {
           const hasDirectory = loadedDirectoryRows(current.rows).some(
@@ -5424,6 +5461,10 @@ export function useThreadNavigation(
       if (method === "navigation/threadGitWorkingState/updated") {
         const params = event.notification
           .params as NavigationThreadGitWorkingStateUpdatedNotification["params"];
+        if (eventTrigger) {
+          lastRowMutationTriggerRef.current = eventTrigger;
+          lastRowMutationFromCacheRef.current = false;
+        }
         setState((current) => ({
           ...current,
           rows: applyThreadGitWorkingStateUpdate(current.rows, params, event.federationTarget),
@@ -5433,6 +5474,11 @@ export function useThreadNavigation(
 
       if (method === "navigation/threadDirectories/updated") {
         return;
+      }
+
+      if (eventTrigger) {
+        lastRowMutationTriggerRef.current = eventTrigger;
+        lastRowMutationFromCacheRef.current = false;
       }
 
       if (method === "thread/pullRequests/updated") {
