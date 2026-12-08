@@ -727,7 +727,7 @@ export function codexSetupStatus(params: {
       detail: "The selected auth profile's folder is gone. Choose another profile, or create it again.",
       action: "manage-account",
     };
-  } else if (profile?.authenticationRequired && profile.hasAuthFile) {
+  } else if (profile?.exists && profile.authenticationRequired && profile.hasAuthFile) {
     account = {
       id: "account",
       state: "attention",
@@ -736,7 +736,7 @@ export function codexSetupStatus(params: {
       detail: "Codex refused this account as signed out. Sign in again, or switch the auth profile.",
       action: "sign-in-again",
     };
-  } else if (!profile?.hasAuthFile) {
+  } else if (!profile?.exists || !profile.hasAuthFile) {
     account = {
       id: "account",
       state: "next",
