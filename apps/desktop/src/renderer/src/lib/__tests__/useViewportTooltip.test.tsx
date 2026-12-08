@@ -1112,20 +1112,27 @@ describe("beside viewport tooltips", () => {
   });
 });
 
-// A beside card told to keep an element in place puts it back at the same
-// screen position after its content changes, wherever the window lets it:
-// the card's new top is the kept top less the element's new offset, clamped
-// to the window like any other placement.
-describe("beside cards that keep an element in place", () => {
+// A card told to keep an element in place puts it back at the same screen
+// position after its content changes, wherever the window lets it: the card's
+// new top is the kept top less the element's new offset, clamped to the window
+// like any other placement. A card above or below its target (a transcript
+// PR chip's) also keeps its column: placed afresh, a card grown by the merge
+// confirmation flipped beside its chip, out from under the pointer, and closed.
+describe.each([
+  { placement: "beside" as const },
+  { placement: "above-below" as const },
+])("$placement cards that keep an element in place", ({ placement }) => {
   const PADDING = 12;
   const VIEWPORT = 900;
 
   function KeepFixture(props: { generation: number; keepTop?: number }) {
-    const tooltip = useViewportTooltip({
-      className: "pr-status-card",
-      placement: "beside",
-      getAnchorRect: (target) => target.parentElement!.getBoundingClientRect(),
-    });
+    const tooltip = useViewportTooltip(placement === "beside"
+      ? {
+        className: "pr-status-card",
+        placement: "beside",
+        getAnchorRect: (target) => target.parentElement!.getBoundingClientRect(),
+      }
+      : { className: "pr-status-card", placement });
     const update = tooltip.update;
     const { generation, keepTop } = props;
     useEffect(() => {
@@ -1172,6 +1179,7 @@ describe("beside cards that keep an element in place", () => {
           const { rerender } = render(<KeepFixture generation={0} />);
           fireEvent.focus(screen.getByRole("button"));
           const keptTop = screen.getByTestId("kept-row").getBoundingClientRect().top;
+          const firstLeft = screen.getByRole("tooltip").style.left;
           // The content changes: the card grows or shrinks, the row moves inside it.
           geometry.height = Math.max(60, firstHeight + growth);
           geometry.offset = Math.floor(secondPlace * (geometry.height - 30));
@@ -1181,6 +1189,9 @@ describe("beside cards that keep an element in place", () => {
           expect(Number.parseFloat(screen.getByRole("tooltip").style.top)).toBe(expectedTop);
           if (expectedTop === keptTop - geometry.offset) {
             expect(screen.getByTestId("kept-row").getBoundingClientRect().top).toBe(keptTop);
+          }
+          if (placement === "above-below") {
+            expect(screen.getByRole("tooltip").style.left).toBe(firstLeft);
           }
         },
       ),
@@ -1196,6 +1207,13 @@ describe("beside cards that keep an element in place", () => {
           [300, 300, 40, 0.8, 0.9],
           // Near the top: the window's top edge stops the card.
           [20, 300, 60, 0.5, 0.7],
+          // A transcript chip low in the window, its card above it with little
+          // room to spare: the confirmation grows it, and placed afresh it
+          // went beside the chip.
+          [700, 600, 100, 0.95, 0.8075],
+          // The counterexample the inline card's fresh placement failed on: the
+          // row slid 1px inside the card, and the card stayed put around it.
+          [0, 120, 0, 0, 0.011111111111111112],
         ],
       },
     );
