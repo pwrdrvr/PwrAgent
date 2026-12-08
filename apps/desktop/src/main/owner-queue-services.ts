@@ -21,9 +21,9 @@ export type OwnerQueueEvents = EventEmitter<{
   threadTodoDelta: [ThreadTodoFeedDelta];
 }>;
 
-/** Include the entire Directories index, which can span many pages. */
-async function listLocalProjects(): Promise<ThreadTodoProjectCandidate[]> {
-  return (await readLocalNavigationDirectoryIndex()).map((directory) => ({
+/** Read the requested project or the full index for repository matching. */
+async function listLocalProjects(key?: string): Promise<ThreadTodoProjectCandidate[]> {
+  return (await readLocalNavigationDirectoryIndex(key)).map((directory) => ({
     key: directory.key,
     label: directory.label,
     kind: directory.kind,

@@ -486,10 +486,14 @@ async function listInstanceProjects(
   }
   const instance = resolved.instance;
   const [page, backends] = await Promise.all([
-    readInstanceNavigation(runtime, instance, {
-      protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
-      pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
-    }),
+    args.projectKey
+      ? readExactInstanceProject(runtime, instance, args.projectKey).then((directory) => ({
+          directories: directory ? [directory] : [], complete: true, nextCursor: undefined,
+        }))
+      : readInstanceNavigation(runtime, instance, {
+          protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
+          pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
+        }),
     listInstanceBackends(backendFor(runtime, instance)),
   ]);
   const result: ListInstanceProjectsResult = {
@@ -666,12 +670,7 @@ async function createInstanceThread(
   const instance = resolved.instance;
   const groupingMode = args.groupingMode ?? "none";
   const backend = backendFor(runtime, instance);
-  const page = await readInstanceNavigation(runtime, instance, {
-    protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index", keys: [args.projectKey] }, pageSize: 1,
-  });
-  const directory = page.directories?.find(
-    (candidate) => candidate.key === args.projectKey,
-  );
+  const directory = await readExactInstanceProject(runtime, instance, args.projectKey);
   if (!directory) {
     return failure(
       "not_found",
@@ -1200,6 +1199,28 @@ async function resolveInstance(
       target: { scope: "remote", instanceId },
     },
   };
+}
+
+async function readExactInstanceProject(
+  runtime: DesktopFederationRuntime,
+  instance: ResolvedInstance,
+  key: string,
+): Promise<NavigationDirectoryRow | undefined> {
+  let cursor: string | undefined;
+  const cursors = new Set<string>();
+  while (true) {
+    const page = await readInstanceNavigation(runtime, instance, {
+      protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index", keys: [key] },
+      pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor,
+    });
+    // A keyed navigation query can also return projects that list this
+    // checkout as an alias. The requested directory must own the key.
+    const directory = page.directories?.find((candidate) => candidate.key === key);
+    if (directory || page.complete) return directory;
+    cursor = page.nextCursor;
+    if (!cursor || cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
+    cursors.add(cursor);
+  }
 }
 
 async function readInstanceNavigation(runtime: DesktopFederationRuntime, instance: ResolvedInstance,

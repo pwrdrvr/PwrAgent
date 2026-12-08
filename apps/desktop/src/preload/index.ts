@@ -158,9 +158,9 @@ import type {
 import {
   NATIVE_VOICE_CAPABILITY_CHANNEL, NATIVE_VOICE_START_CHANNEL, NATIVE_VOICE_STOP_CHANNEL,
   NATIVE_VOICE_TEXT_CHANNEL, NATIVE_VOICE_EVENT_CHANNEL,
-  NATIVE_VOICE_OPEN_MANAGER_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
+  NATIVE_VOICE_RESPOND_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
   type NativeVoiceStart, type NativeVoiceStop, type NativeVoiceText, type NativeVoiceEvent,
-  type OpenVoiceManagerResponse,
+  type NativeVoiceResponse,
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
@@ -1757,7 +1757,7 @@ const desktopApi = Object.freeze({
   analyzeNativeVoiceCamera: (request: VoiceCameraFrame) => ipcRenderer.invoke(NATIVE_VOICE_CAMERA_FRAME_CHANNEL, request),
   checkNativeVoiceCameraRepeat: (request: VoiceCameraRepeatCheck) => ipcRenderer.invoke(NATIVE_VOICE_CAMERA_REPEAT_CHANNEL, request),
   sendNativeVoiceText: (request: NativeVoiceText) => ipcRenderer.invoke(NATIVE_VOICE_TEXT_CHANNEL, request),
-  openVoiceManager: (): Promise<OpenVoiceManagerResponse> => ipcRenderer.invoke(NATIVE_VOICE_OPEN_MANAGER_CHANNEL),
+  respondToNativeVoice: (request: NativeVoiceResponse): Promise<void> => ipcRenderer.invoke(NATIVE_VOICE_RESPOND_CHANNEL, request),
   publishOperatorFocus: (focus: OperatorFocusSnapshot): Promise<void> => ipcRenderer.invoke(OPERATOR_FOCUS_PUBLISH_CHANNEL, focus),
   onNativeVoiceEvent: (callback: (event: NativeVoiceEvent) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, notification: NativeVoiceEvent) => callback(notification);

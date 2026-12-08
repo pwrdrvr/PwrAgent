@@ -244,6 +244,7 @@ describe("start_thread to-do card continueAfter integration", () => {
       });
       let registeredTodoHandler: Parameters<typeof buildPwrAgentThreadTodoToolRouter>[0];
       const registry = {
+        isPrivateDirectorWorker: () => false,
         setPwrAgentThreadTodoHandler: vi.fn((h) => { registeredTodoHandler = h; }),
         onEvent: vi.fn(() => () => {}),
         getThreadInfo: vi.fn(({ threadId }: { threadId: string }) =>
@@ -471,6 +472,7 @@ describe("start_thread to-do card continueAfter integration", () => {
         summary: "Queued message for Existing thread",
       }));
       const registry = {
+        isPrivateDirectorWorker: () => false,
         setPwrAgentThreadTodoHandler: vi.fn((h) => { registeredTodoHandler = h; }),
         onEvent: vi.fn(() => () => {}),
         getThreadInfo: vi.fn(() => ({ title: "Parent PR #688" })),

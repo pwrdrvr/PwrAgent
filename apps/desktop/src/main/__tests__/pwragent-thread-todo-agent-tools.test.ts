@@ -73,7 +73,7 @@ function reviewPr(number: number, repo = "widgets"): PrSummary {
   };
 }
 
-async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = new PullRequestRepositoryAliases()) {
+async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = new PullRequestRepositoryAliases(), director = false) {
   const db = openInMemoryStateDb();
   onTestFinished(() => {
     resetThreadTodoServiceForTests();
@@ -87,17 +87,30 @@ async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = n
   let handler: PwrAgentThreadTodoHandler | undefined;
   const registry = {
     onEvent: () => () => {},
+    isPrivateDirectorWorker: (_backend: string, threadId: string) => director && threadId === "private-worker",
+    canDirectorOpenThread: ({ turnId }: { turnId?: string }) => director && turnId === "active-turn",
+    resolveAgentCallerExecutionMode: async () => "default",
     setPwrAgentThreadTodoHandler: (value: PwrAgentThreadTodoHandler) => { handler = value; },
     resolveThreadWorkspaceCwd: async () => cwd,
     resolveThreadPrimaryDirectory: async () => undefined,
     canonicalizeNavigationPullRequests: async (rows: PrSummary[]) => rows.map((row) => aliases.canonicalize(row)),
   };
+  const federation = vi.fn(async () => ({
+    ok: true as const, data: {
+      instanceId: "studio", instanceLabel: "Studio", isLocal: false, complete: true,
+      projects: [{ key: "directory:/studio", label: "Studio project", path: "/studio", kind: "directory" as const, backend: "codex" as const, hasLaunchpad: true }],
+    },
+  }));
   installThreadTodoRuntime({
     registry: registry as unknown as DesktopBackendRegistry,
+    ...(director ? { federation } : {}),
     broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
     feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
   });
   return {
+    dispatchAdd: (args: Record<string, unknown>, context: AgentToolCallContext) => tool("add_todo", handler).dispatch(args, context),
+    federation,
+    openCards: () => new ThreadTodoStore(db).list({ status: "open" }),
     add: (pullRequest: string | number) => tool("add_todo", handler).dispatch({
       title: "Review the PR", action: { type: "start_review", pullRequest },
     }, CONTEXT),
@@ -681,4 +694,27 @@ describe("thread to-do tool dispatch", () => {
     const result = await tool("list_todos", undefined).dispatch({}, CONTEXT);
     expect(result).toMatchObject({ ok: false, code: "internal_error" });
   });
+});
+
+it("lets only the live Director turn propose higher access without dispatching the task", async () => {
+  const runtime = await reviewTodoRuntime("/sample", [], new PullRequestRepositoryAliases(), true);
+  const args = {
+    title: "Run the requested task", instanceId: "studio", project: "directory:/studio",
+    action: { type: "start_thread", prompt: "Run the requested task.", executionMode: "full-access" },
+  };
+  const director: AgentToolCallContext = { ...CONTEXT, threadId: "private-worker", turnId: "active-turn" };
+  await expect(runtime.dispatchAdd(args, CONTEXT)).resolves.toMatchObject({ ok: false });
+  await expect(runtime.dispatchAdd(args, { ...director, turnId: "ended" })).resolves.toMatchObject({ ok: false });
+  await expect(runtime.dispatchAdd({ ...args, action: { ...args.action, executionMode: "default" } }, director))
+    .resolves.toMatchObject({ ok: false });
+  expect(runtime.federation).not.toHaveBeenCalled();
+  expect(runtime.openCards()).toEqual([]);
+  await expect(runtime.dispatchAdd(args, director)).resolves.toMatchObject({ ok: true });
+  expect(runtime.federation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ operation: "list_instance_projects" }));
+  expect(runtime.openCards()).toEqual([expect.objectContaining({
+    ownerKind: "project", status: "open", action: expect.objectContaining({
+      directorDestination: expect.objectContaining({ instanceId: "studio" }),
+      prompt: "Run the requested task.", executionMode: "full-access",
+    }),
+  })]);
 });

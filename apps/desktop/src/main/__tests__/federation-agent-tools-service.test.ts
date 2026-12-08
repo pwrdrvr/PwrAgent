@@ -2058,6 +2058,38 @@ it("returns one bounded project page and requires an explicit continuation", asy
   expect(readPopulation).toHaveBeenCalledTimes(2);
 });
 
+it("uses a keyed owner navigation query without mistaking a checkout alias for the exact Director destination", async () => {
+  const projectKey = "directory:/repo/last";
+  const readPopulation = vi.fn(async () => buildSnapshot({
+    directories: [
+      { key: "directory:/repo/parent", kind: "directory", label: "Repo", path: "/repo/parent",
+        checkoutPaths: ["/repo/last"], threadKeys: [], needsAttentionCount: 0 },
+      ...Array.from({ length: 200 }, (_, index) => ({
+        key: `directory:/repo/${index}`, kind: "directory" as const, label: "Repo", threadKeys: [], needsAttentionCount: 0,
+      })),
+      { key: projectKey, kind: "directory", label: "Repo", path: "/repo/last", threadKeys: [], needsAttentionCount: 0 },
+    ],
+  }));
+  const listBackends = vi.fn(async () => ({ fetchedAt: 1, backends: [] }));
+  const runtime = buildRuntime({
+    health: async () => buildHealth(),
+    localBackend: (() => ({ readPopulation, listBackends })) as never,
+  })();
+  const backend = runtime.localBackend();
+  vi.spyOn(runtime, "localBackend").mockReturnValue(backend);
+  const query = vi.spyOn(backend, "getNavigationQueryPage");
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo,
+    runtime: () => runtime,
+  });
+  await expect(handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_local", projectKey } }))
+    .resolves.toMatchObject({ ok: true, data: { projects: [{ key: projectKey, path: "/repo/last" }], complete: true } });
+  expect(query).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    query: { kind: "directory-index", keys: [projectKey] }, pageSize: NAVIGATION_QUERY_MAX_PAGE_ROWS,
+  }));
+  expect(listBackends).toHaveBeenCalledOnce();
+});
+
 it.each([1, NAVIGATION_QUERY_MAX_PAGE_ROWS])("honors a valid project page limit of %s without hiding continuation", async (limit) => {
   const readPopulation = vi.fn(async () => buildSnapshot({ directories: Array.from({ length: 101 }, (_, index) => ({
     key: `directory:${index}`, kind: "directory", label: `Project ${index}`, threadKeys: [], needsAttentionCount: 0,

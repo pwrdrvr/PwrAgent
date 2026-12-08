@@ -16,10 +16,17 @@ export type RequestShowThreadOptions = {
   requirePreferred?: boolean;
 };
 
+let isPrivateThread: ((request: WindowShowThreadRequest) => boolean) | undefined;
+
+export function setWindowThreadPrivacyGuard(guard: (request: WindowShowThreadRequest) => boolean): void {
+  isPrivateThread = guard;
+}
+
 export function requestShowThread(
   request: WindowShowThreadRequest,
   options: RequestShowThreadOptions = {},
 ): WebContents | undefined {
+  if (isPrivateThread?.(request)) return undefined;
   const focused = BrowserWindow.getFocusedWindow();
   const subscribers = subscribersForChannel(WINDOW_SHOW_THREAD_CHANNEL);
 

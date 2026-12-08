@@ -27,7 +27,7 @@ const FOCUS_NOT_PUBLISHED_MESSAGE =
   "Selection is unavailable for the last focused local main or Factory window. Ask the operator which item they mean.";
 
 const OPEN_THREAD_FORBIDDEN_MESSAGE =
-  "open_thread belongs to the Voice manager. It focuses the operator's window on a thread when the user asks, and replaces the thread they are working in. It does not read a thread or make one available to you: use read_thread, get_thread_status, or search_threads, and give the operator a threadLink when they should open one.";
+  "open_thread belongs to the active Director voice turn. It focuses the operator's window on a thread when the user asks, and replaces the thread they are working in. It does not read a thread or make one available to you: use read_thread, get_thread_status, or search_threads, and give the operator a threadLink when they should open one.";
 
 const NOT_OPEN_MESSAGE =
   "No Star Map surface is open, so there is nothing on screen to read. Ask the operator to open the Star Map (View → Star Map, or the map button in the sidebar).";

@@ -1,3 +1,4 @@
+import { DIRECTOR_TODO_OWNER_PREFIX } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   ThreadTodo,
@@ -394,7 +395,8 @@ function rowToThreadTodo(row: ThreadTodoRow): ThreadTodo {
     threadId: row.thread_id,
     ...(row.todo_key ? { key: row.todo_key } : {}),
     ...(row.dependency_id ? { dependencyId: row.dependency_id } : {}),
-    ...(row.dependency_id?.startsWith("factory-notice:") && row.thread_id === sourceProject?.key && !action
+    ...((row.dependency_id?.startsWith("factory-notice:") && row.thread_id === sourceProject?.key && !action)
+      || (row.thread_id.startsWith(DIRECTOR_TODO_OWNER_PREFIX) && action?.type === "start_thread" && action.directorDestination)
       ? { ownerKind: "project" as const } : {}),
     kind: row.kind,
     status: isThreadTodoStatus(row.status) ? row.status : "open",

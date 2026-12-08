@@ -22,6 +22,7 @@ import type {
   PwrAgentFederationContext,
 } from "@pwragent/shared/contracts/federation-tools";
 import type {
+  DirectorTodoDestination,
   RaiseThreadTodoPlanRequest,
   ThreadTodo,
   ThreadTodoMergeMethod,
@@ -48,6 +49,7 @@ import {
   type ResolvedInitialThreadContinueAfter,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
+import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools.js";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getMainLogger } from "../log.js";
@@ -59,6 +61,7 @@ import { GithubPrFetcher } from "../pr-status/github-pr-fetcher.js";
 import { readPullRequestBase } from "../pr-status/pull-request-base-lookup";
 import { createThreadTodoStorage } from "../storage/desktop-runtime-storage.js";
 import {
+  findExactThreadTodoDirectory,
   findPeerThreadTodoProject,
   hydrateThreadTodosProjectIdentity,
   threadTodoProjectIdentity,
@@ -104,7 +107,7 @@ let service: ThreadTodoService | null = null;
 let feed: ThreadTodoFeed | null = null;
 let unsubscribeArchive: (() => void) | undefined;
 let readDefaultMergeMethod: (() => ThreadTodoMergeMethod) | undefined;
-let listProjectCandidates: (() => Promise<ThreadTodoProjectCandidate[]>) | undefined;
+let listProjectCandidates: ((key?: string) => Promise<ThreadTodoProjectCandidate[]>) | undefined;
 /**
  * Says why a thread may not offer a merge for a pull request yet, or nothing
  * when it may. Set by the PR review-offer coordinator; see
@@ -196,8 +199,8 @@ export async function listThreadTodoProjects(): Promise<ThreadTodoProject[]> {
 }
 
 /** The local Directories rows a card's project can match. Empty before install. */
-export async function listThreadTodoProjectCandidates(): Promise<ThreadTodoProjectCandidate[]> {
-  return await (listProjectCandidates?.() ?? []);
+export async function listThreadTodoProjectCandidates(key?: string): Promise<ThreadTodoProjectCandidate[]> {
+  return await (listProjectCandidates?.(key) ?? []);
 }
 
 /**
@@ -214,6 +217,9 @@ export async function setThreadTodoProject(
 ): Promise<ThreadTodo> {
   const todos = deps.todos ?? getThreadTodoService();
   const todo = todos.get(params.id);
+  if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
+    throw new ThreadTodoError("invalid_arguments", "This Director proposal is for its named project.");
+  }
   if (!threadTodoProjectIsChoosable(todo)) {
     throw new ThreadTodoError("invalid_arguments", todo.action?.type === "add_forge_hands_off_rule"
       ? "A hands-off rule card adds the rule to its own thread's project."
@@ -308,6 +314,32 @@ export type ThreadTodoContinueAfterRegistrar = (params: {
   continueAfter: ResolvedInitialThreadContinueAfter;
 }) => Promise<void>;
 
+export async function resolveDirectorTodoProject(
+  federation: PwrAgentFederationHandler,
+  context: PwrAgentFederationContext,
+  instanceId: string,
+  projectKey: string,
+): Promise<{
+  project: ThreadTodoProject;
+  destination: DirectorTodoDestination;
+  backend?: AppServerBackendKind;
+  backends?: ListInstanceProjectsResult["backends"];
+}> {
+  const response = await federation({ operation: "list_instance_projects", context, args: { instanceId, projectKey } });
+  if (!response.ok) throw new ThreadTodoError("invalid_arguments", response.error.message);
+  const listed = response.data as ListInstanceProjectsResult;
+  const row = findExactThreadTodoDirectory(listed.projects, projectKey);
+  if (!row || listed.instanceId !== instanceId || !listed.complete || listed.nextCursor) {
+    throw new ThreadTodoError("invalid_arguments", "The named project is unavailable on that machine.");
+  }
+  return {
+    project: { key: row.key, label: row.label, path: row.path },
+    destination: { instanceId, instanceLabel: listed.instanceLabel, isLocal: listed.isLocal },
+    backend: row.backend,
+    backends: listed.backends,
+  };
+}
+
 /**
  * Connects the service to the registry: the agent tools raise cards through
  * it, and its main-process actions run through the registry, gh, and the
@@ -317,7 +349,7 @@ export function installThreadTodoRuntime(params: {
   registry: DesktopBackendRegistry;
   broadcast: (event: ThreadTodosChangedEvent) => void;
   /** The local Directories lens rows, for naming and filing projects. */
-  listProjects: () => Promise<ThreadTodoProjectCandidate[]>;
+  listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   readReviewStackHold?: ReviewAutoFixDispatcherDeps["readStackHold"];
   /** `[git] default_merge_method`. */
   readDefaultMergeMethod: () => ThreadTodoMergeMethod;
@@ -741,6 +773,26 @@ export function installThreadTodoRuntime(params: {
       });
     },
     add: async (context, rawInput) => {
+      if (registry.isPrivateDirectorWorker(context.backend, context.threadId)) {
+        const action = rawInput.action;
+        if (!federation || !registry.canDirectorOpenThread(context) || !rawInput.instanceId || !rawInput.project
+          || action?.type !== "start_thread" || !action.executionMode || action.continueAfter) {
+          throw new ThreadTodoError("invalid_arguments", "Director can only propose a higher-access start card for an exact project and machine.");
+        }
+        const mode = await registry.resolveAgentCallerExecutionMode(context);
+        if (checkAgentAccessRequest(mode, action)?.code !== "forbidden") {
+          throw new ThreadTodoError("invalid_arguments", "Use the project's normal start path when Director has sufficient access.");
+        }
+        const { project, destination, backend } = await resolveDirectorTodoProject(federation, context, rawInput.instanceId, rawInput.project);
+        if (!registry.canDirectorOpenThread(context)) {
+          throw new ThreadTodoError("conflict", "The Director turn has ended.");
+        }
+        const { continueAfter: _continueAfter, ...proposal } = action;
+        return todos.addDirectorAccessProposal({
+          project, destination, input: rawInput, action: { ...proposal, backend: action.backend ?? backend },
+        });
+      }
+      if (rawInput.instanceId) throw new ThreadTodoError("invalid_arguments", "instanceId is only available for Director access proposals.");
       let input = await settleAddInput(context, rawInput);
       if (input.action?.type === "merge_pull_request" && mergeOfferGate) {
         // A gate that cannot read the PR does not block the card.
@@ -838,7 +890,7 @@ export function createThreadTodoRunners(params: {
    * This machine's Directories rows, whose origins find a card's project on
    * a peer that files it under another name.
    */
-  listProjects?: () => Promise<ThreadTodoProjectCandidate[]>;
+  listProjects?: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   /**
    * Where a card's steps become the started thread's own `plan` card. A
    * start without them, or whose raise fails, sends the prompt alone.
@@ -891,8 +943,8 @@ export function createThreadTodoRunners(params: {
     }
   };
   // Without them the peer is matched by name, as before.
-  const listLocalProjects = async (): Promise<ThreadTodoProjectCandidate[]> =>
-    await Promise.resolve().then(() => params.listProjects?.() ?? []).catch((error: unknown) => {
+  const listLocalProjects = async (key?: string): Promise<ThreadTodoProjectCandidate[]> =>
+    await Promise.resolve().then(() => params.listProjects?.(key) ?? []).catch((error: unknown) => {
       threadTodoLog.warn("could not list projects to match a peer's copy", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -940,10 +992,9 @@ export function createThreadTodoRunners(params: {
     startThread: async ({
       sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, plan,
     }) => {
-      const source = await registry.readThreadHandoffSettings({
-        backend: sourceBackend,
-        threadId: sourceThreadId,
-      });
+      const source = action.directorDestination
+        ? { executionMode: "default" as const }
+        : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
       const sourceSettings = {
         backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort,
       };
@@ -985,7 +1036,15 @@ export function createThreadTodoRunners(params: {
             { backend: sourceBackend, threadId: sourceThreadId },
             source.parentThread,
           );
-      const cwd = await resolveThreadTodoStartCwd({ cwd: requestedCwd, project });
+      const directorProject = action.directorDestination && project
+        ? findExactThreadTodoDirectory(await listLocalProjects(project.key), project.key)
+        : undefined;
+      if (action.directorDestination && !directorProject?.path) {
+        throw new ThreadTodoError("not_found", "The Director proposal's project is unavailable.");
+      }
+      const cwd = await resolveThreadTodoStartCwd(directorProject?.path
+        ? { cwd: directorProject.path }
+        : { cwd: requestedCwd, project });
       const codexEnvironment = await resolveThreadTodoStartEnvironment({
         requested: environment,
         cwd,
@@ -1071,11 +1130,9 @@ export function createThreadTodoRunners(params: {
         ? await raisePlan(() => plans.raiseHere({ backend: started.backend, threadId: started.threadId }, plan), started)
         : false;
       // The operator sent the card's prompt, so the thread shows where it came from.
-      const messageOrigin = await registry.buildThreadTodoMessageOrigin({
-        backend: sourceBackend,
-        threadId: sourceThreadId,
-        todo,
-      });
+      const messageOrigin: AppServerThreadMessageOrigin = action.directorDestination
+        ? { kind: "agent", operatorApproved: true, threadTodo: todo }
+        : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
       const basePrompt = planned ? withThreadTodoPlanNote(action.prompt) : action.prompt;
       const initialPrompt = action.continueAfter && registerContinueAfter
         ? `${basePrompt.trimEnd()}\n\n${formatInitialContinueAfterPromptNote(action.continueAfter)}`
@@ -1128,10 +1185,9 @@ export function createThreadTodoRunners(params: {
             if (speed === "ultrafast") {
               throw new ThreadTodoError("invalid_arguments", "Ultrafast cannot be requested on another PwrAgent. Choose Standard or Fast.");
             }
-            const source = await registry.readThreadHandoffSettings({
-              backend: sourceBackend,
-              threadId: sourceThreadId,
-            });
+            const source = action.directorDestination
+              ? { executionMode: "default" as const, model: undefined, reasoningEffort: undefined }
+              : await registry.readThreadHandoffSettings({ backend: sourceBackend, threadId: sourceThreadId });
             const destinationSettings = modelSettings ?? (action.backend
               ? resolveThreadTodoModelSettings({
                   thread: { backend: sourceBackend, model: source.model, reasoningEffort: source.reasoningEffort }, action,
@@ -1141,46 +1197,52 @@ export function createThreadTodoRunners(params: {
               backend: sourceBackend,
               threadId: sourceThreadId,
             };
-            // Match against the complete list, including label matches that
-            // take precedence over a folder-name fallback on an earlier page.
-            // Read alongside the peer's pages: this machine's row names the
-            // repository the card's project clones.
-            const localProjects = listLocalProjects();
-            const candidates: ListInstanceProjectsResult["projects"] = [];
+            let counterpartKey: string;
+            let peerProjectBackend: AppServerBackendKind | undefined;
             let peerBackends: ListInstanceProjectsResult["backends"];
-            const cursors = new Set<string>();
-            let cursor: string | undefined;
-            let projects: ListInstanceProjectsResult;
-            do {
-              const listed = await federation({
-                operation: "list_instance_projects",
-                context,
-                args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
-              });
-              if (!listed.ok) throw new Error(listed.error.message);
-              projects = listed.data as ListInstanceProjectsResult;
-              if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
-                throw new Error("The peer project listing is not complete and cannot be continued.");
+            if (action.directorDestination) {
+              const exact = await resolveDirectorTodoProject(federation, context, instanceId, project.key);
+              counterpartKey = exact.project.key;
+              peerProjectBackend = exact.backend;
+              peerBackends = exact.backends;
+            } else {
+              // Match ordinary cards across all pages. A repository or label
+              // match can take precedence over an earlier folder-name match.
+              const localProjects = listLocalProjects();
+              const candidates: ListInstanceProjectsResult["projects"] = [];
+              const cursors = new Set<string>();
+              let cursor: string | undefined;
+              let projects: ListInstanceProjectsResult;
+              do {
+                const listed = await federation({
+                  operation: "list_instance_projects",
+                  context,
+                  args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
+                });
+                if (!listed.ok) throw new Error(listed.error.message);
+                projects = listed.data as ListInstanceProjectsResult;
+                if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
+                  throw new Error("The peer project listing is not complete and cannot be continued.");
+                }
+                peerBackends ??= projects.backends;
+                candidates.push(...projects.projects);
+                if (projects.complete) break;
+                cursor = projects.nextCursor!;
+                if (cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
+                cursors.add(cursor);
+              } while (cursor);
+              const identity = threadTodoProjectIdentity(project, await localProjects);
+              const counterpart = findPeerThreadTodoProject(identity, candidates);
+              if (!counterpart) {
+                const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
+                throw new Error(repository
+                  ? `${projects.instanceLabel} has no checkout of ${repository} (${project.label} here).`
+                  : `${projects.instanceLabel} has no project named ${project.label}.`);
               }
-              peerBackends ??= projects.backends;
-              candidates.push(...projects.projects);
-              if (projects.complete) break;
-              cursor = projects.nextCursor!;
-              if (cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
-              cursors.add(cursor);
-            } while (cursor);
-            // The peer may file the same checkout under another name, so
-            // match by the repository this machine's row says it clones.
-            const identity = threadTodoProjectIdentity(project, await localProjects);
-            const counterpart = findPeerThreadTodoProject(identity, candidates);
-            if (!counterpart) {
-              const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
-              throw new Error(repository
-                ? `${projects.instanceLabel} has no checkout of ${repository} (${project.label} here).`
-                : `${projects.instanceLabel} has no project named ${project.label}.`);
+              counterpartKey = counterpart.key;
+              peerProjectBackend = candidates.find((entry) => entry.key === counterpartKey)?.backend;
             }
-            const peerProject = candidates.find((entry) => entry.key === counterpart.key);
-            const peerDestinationBackend = destinationSettings?.backend ?? peerProject?.backend;
+            const peerDestinationBackend = destinationSettings?.backend ?? peerProjectBackend;
             const peerBackend = peerDestinationBackend
               ? peerBackends?.find((entry) => entry.backend === peerDestinationBackend)
               : undefined;
@@ -1214,11 +1276,9 @@ export function createThreadTodoRunners(params: {
               action.continueAfter !== undefined
               && registerContinueAfter !== undefined
               && isLocalInstance?.(instanceId) === true;
-            const messageOrigin = await registry.buildThreadTodoMessageOrigin({
-              backend: sourceBackend,
-              threadId: sourceThreadId,
-              todo,
-            });
+            const messageOrigin: AppServerThreadMessageOrigin = action.directorDestination
+              ? { kind: "agent", operatorApproved: true, threadTodo: todo }
+              : await registry.buildThreadTodoMessageOrigin({ backend: sourceBackend, threadId: sourceThreadId, todo });
             const createThread = params.federationWithOrigin?.(messageOrigin) ?? federation;
             const peerBasePrompt = plannable ? withThreadTodoPlanNote(action.prompt) : action.prompt;
             const peerPrompt = willRegisterLocalContinueAfter && action.continueAfter
@@ -1231,7 +1291,7 @@ export function createThreadTodoRunners(params: {
               context,
               args: {
                 instanceId,
-                projectKey: counterpart.key,
+                projectKey: counterpartKey,
                 input: peerPrompt,
                 executionMode,
                 ...(destinationSettings

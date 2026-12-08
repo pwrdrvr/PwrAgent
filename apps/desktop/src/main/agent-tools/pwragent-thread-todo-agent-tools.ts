@@ -79,6 +79,7 @@ const CLAIM_GUIDANCE = [
 ].join(" ");
 
 type ThreadTodoToolContext = {
+  turnId?: string;
   backend: AppServerBackendKind;
   threadId: string;
 };
@@ -182,7 +183,7 @@ async function dispatchOperation(
       if (!parsed.ok) {
         return agentToolFailure({ code: "invalid_arguments", message: parsed.message });
       }
-      const { todo, created } = await handler.add(context, parsed.value);
+      const { todo, created } = await handler.add({ ...context, ...(callContext.turnId ? { turnId: callContext.turnId } : {}) }, parsed.value);
       return agentToolSuccess({ created, todo: summarizeTodo(todo) });
     }
     case "update_todo": {
@@ -282,6 +283,7 @@ export function normalizeAddTodoArgs(
       message: `add_todo key must be at most ${KEY_MAX_LENGTH} characters.`,
     };
   }
+  const instanceId = optionalString(args.instanceId);
   const project = optionalString(args.project);
   if (project && project.length > PROJECT_MAX_LENGTH) {
     return {
@@ -305,6 +307,7 @@ export function normalizeAddTodoArgs(
       ...checklist.value,
       ...(key ? { key } : {}),
       ...(project ? { project } : {}),
+      ...(instanceId ? { instanceId } : {}),
       ...(action ? { action: action.value } : {}),
     },
   };
@@ -812,6 +815,7 @@ function inputSchemaForOperation(
             description:
               "Stable identifier. Adding with the key of an open card updates that card in place.",
           },
+          instanceId: { type: "string", description: "Director access proposals only. Pass the exact machine from list_instance_projects." },
           project: {
             type: "string",
             description:

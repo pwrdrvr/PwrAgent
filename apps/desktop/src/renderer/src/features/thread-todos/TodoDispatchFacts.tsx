@@ -155,8 +155,22 @@ export function useTodoDispatchTarget(params: {
     ...(params.localMachine ? { local: params.localMachine } : {}),
   });
   const project = threadTodoActionProject(todo);
-  const chosen = machines.find((entry) => entry.key === choices.machine && entry.available);
-  const machine = chosen && (chosen.key === owner.key || project) ? chosen : owner;
+  const director = action?.directorDestination;
+  const fixedPeer = director && !director.isLocal ? director : undefined;
+  const chosen = machines.find((entry) => entry.available && (fixedPeer
+    ? entry.key === fixedPeer.instanceId || entry.instanceId === fixedPeer.instanceId
+    : entry.key === choices.machine));
+  const machine = fixedPeer ? chosen ?? {
+    key: fixedPeer.instanceId,
+    instanceId: fixedPeer.instanceId,
+    label: fixedPeer.instanceLabel,
+    available: false,
+    dispatchTarget: false,
+    placement: false,
+    placementSibling: false,
+    access: false,
+  } : !director && chosen && (chosen.key === owner.key || project) ? chosen : owner;
+  const offeredMachines = director ? [machine] : machines;
   const onOwner = machine.key === owner.key;
   const machineKeyForCatalog = canConfigureStart ? machine.key : owner.key;
   const machineBackends = useTodoMachineBackends(machineKeyForCatalog);
@@ -214,11 +228,12 @@ export function useTodoDispatchTarget(params: {
       : environmentDefault
     : undefined;
 
-  const missingProject = !onOwner && environmentState.status === "ready" && !environmentState.response.projectFound;
+  const missingProject = (!onOwner || director) && environmentState.status === "ready" && !environmentState.response.projectFound;
   const canLoadBackends = context.api?.listBackends !== undefined;
-  const startBlockedReason = legacy || onOwner ? undefined
+  const startBlockedReason = fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
     : missingProject
       ? `${machine.label} has no project named ${project?.label ?? "like this one"}.`
+    : legacy || onOwner ? undefined
     : !model && machineBackendsError
       ? `Providers on ${machine.label} could not be loaded: ${machineBackendsError}`
     : machineBackends !== undefined && !model
@@ -270,7 +285,7 @@ export function useTodoDispatchTarget(params: {
     legacy,
     owner,
     machine,
-    machines,
+    machines: offeredMachines,
     onOwner,
     ...(machineBackends ? { backends: machineBackends } : {}),
     ...(machineBackendsError ? { backendsError: machineBackendsError } : {}),
@@ -439,6 +454,7 @@ function useDispatchEnvironments(params: {
   const key = `${todo.id}\u0000${machine.key}`;
   const project = threadTodoActionProject(todo);
   const projectKey = project ? JSON.stringify(project) : "";
+  const fixedProjectKey = todo.action?.type === "start_thread" && todo.action.directorDestination ? project?.key : undefined;
   useEffect(() => {
     if (!enabled) return;
     const list = api?.listThreadTodoDispatchEnvironments;
@@ -459,6 +475,10 @@ function useDispatchEnvironments(params: {
     setState({ key, value: { status: "loading" } });
     const read = async (): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
       if (onOwner) return await list({ id: todo.id });
+      const federationTarget = machine.key === LOCAL_DISPATCH_MACHINE
+        ? { scope: "local" as const }
+        : { scope: "remote" as const, instanceId: machine.key };
+      if (fixedProjectKey) return await list({ projectKey: fixedProjectKey, federationTarget });
       // The owner knows which repository the card's project clones; the
       // other machine may file its copy under another name.
       const owner = await list({ id: todo.id, repositoryOnly: true }).catch(() => undefined);
@@ -468,9 +488,7 @@ function useDispatchEnvironments(params: {
           ...(owner?.repositoryKey ? { repositoryKey: owner.repositoryKey } : {}),
           ...(owner?.repositoryKeys?.length ? { repositoryKeys: owner.repositoryKeys } : {}),
         },
-        federationTarget: machine.key === LOCAL_DISPATCH_MACHINE
-          ? { scope: "local" }
-          : { scope: "remote", instanceId: machine.key },
+        federationTarget,
       });
     };
     void read()
@@ -483,7 +501,7 @@ function useDispatchEnvironments(params: {
         }
       });
     return () => { cancelled = true; };
-  }, [api, enabled, key, machine.key, machine.label, machine.dispatchTarget, onOwner, projectKey, todo.id]);
+  }, [api, enabled, fixedProjectKey, key, machine.key, machine.label, machine.dispatchTarget, onOwner, projectKey, todo.id]);
   return state?.key === key ? state.value : { status: "loading" };
 }
 
@@ -629,13 +647,14 @@ export function TodoDispatchFacts(props: {
   // The same controls in both layouts. Collapsed, an icon and a tooltip
   // name each one instead of the grid's label.
   const compact = !expanded;
-  const machine = target.machines.length > 1 ? (
+  const fixedDestination = todo.action?.type === "start_thread" && todo.action.directorDestination !== undefined;
+  const machine = target.machines.length > 1 || fixedDestination ? (
     <TodoFactMenu
       label="Machine for the new thread"
       value={target.machine.label}
       entries={machineEntries}
       changed={!target.onOwner}
-      disabled={props.disabled}
+      disabled={props.disabled || fixedDestination}
       testId="todo-dispatch-machine"
       {...(compact ? { icon: ServerIcon, tooltip: `Machine: ${target.machine.label}` } : {})}
     />

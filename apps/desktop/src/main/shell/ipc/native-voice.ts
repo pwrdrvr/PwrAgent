@@ -14,23 +14,26 @@ import type { MediaPermissionRules } from "../permission-policy";
 import {
   NATIVE_VOICE_CAPABILITY_CHANNEL, NATIVE_VOICE_START_CHANNEL,
   NATIVE_VOICE_STOP_CHANNEL, NATIVE_VOICE_TEXT_CHANNEL, NATIVE_VOICE_EVENT_CHANNEL,
-  NATIVE_VOICE_OPEN_MANAGER_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
+  NATIVE_VOICE_RESPOND_CHANNEL, OPERATOR_FOCUS_PUBLISH_CHANNEL,
   isNativeVoiceStopCause,
-  type NativeVoiceStart, type NativeVoiceStop, type NativeVoiceTarget, type NativeVoiceText,
+  type NativeVoiceResponse, type NativeVoiceStart, type NativeVoiceStop, type NativeVoiceTarget, type NativeVoiceText,
 } from "../../../shared/native-voice";
-import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
+import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { NativeVoiceSessionManager } from "../../codex-app-server/native-voice-session";
-import { isVoiceManagerThread, openVoiceManagerThread } from "../../native-voice/voice-manager-thread";
 import {
   isOperatorFocusSnapshot,
   publishOperatorFocus,
   recordOperatorWindowFocus,
 } from "../native-voice/operator-focus-registry";
 import { isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
+import { setWindowThreadPrivacyGuard } from "../window-show-thread";
 import { allowsDictationMicrophone, dictationActive } from "./audio-transcription";
 
 const cameraLog = getMainLogger("pwragent:voice-camera");
-const sessions = new NativeVoiceSessionManager((threadId) => getDesktopBackendRegistry().acquireNativeVoiceBackend(threadId));
+const sessions = new NativeVoiceSessionManager(
+  (threadId) => getDesktopBackendRegistry().acquireNativeVoiceBackend(threadId),
+  (emit) => getDesktopBackendRegistry().acquireDirectorVoiceBackend(emit),
+);
 export const nativeVoiceBusy = (): boolean => sessions.active;
 // Cold model loading can take a minute or more. Opt-out still aborts immediately.
 const CAMERA_WARMUP_TIMEOUT_MS = 5 * 60_000;
@@ -121,6 +124,9 @@ function isSenderWindowFocused(sender: WebContents): boolean {
 }
 
 export function registerNativeVoiceIpcHandlers(): void {
+  setWindowThreadPrivacyGuard(({ backend, threadId }) =>
+    getExistingDesktopBackendRegistry()?.isPrivateDirectorWorker(backend, threadId) === true);
+
   ipcMain.handle(NATIVE_VOICE_CAPABILITY_CHANNEL, async () => {
     const availability = cameraCueAvailability();
     const camera = availability.available ? { available: true } : { available: false, reason: availability.reason };
@@ -130,17 +136,17 @@ export function registerNativeVoiceIpcHandlers(): void {
   ipcMain.handle(NATIVE_VOICE_START_CHANNEL, async (event, request: NativeVoiceStart) => {
     if (dictationActive()) throw new Error("Stop dictation before starting voice.");
     validTarget(request);
-    if (typeof request.threadId !== "string" || request.threadId.length > 200 || !request.threadId
-      || typeof request.sdp !== "string" || request.sdp.length > 100_000 || !request.sdp.startsWith("v=0")) {
+    if (typeof request.sdp !== "string" || request.sdp.length > 100_000 || !request.sdp.startsWith("v=0")) {
       throw new Error("Invalid WebRTC voice offer.");
     }
-    if (request.mode !== undefined && request.mode !== "thread" && request.mode !== "director") {
-      throw new Error("Invalid voice mode.");
-    }
-    // Director voice is told it can act on every thread; only the Voice
-    // manager thread is given that prompt.
-    if (request.mode === "director" && !isVoiceManagerThread(request.threadId)) {
-      throw new Error("Director voice runs only on the Voice manager thread.");
+    if (request.mode === "director") {
+      if (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender)) {
+        throw new Error("Director voice is available from a local main or Factory window.");
+      }
+      if (request.threadId !== undefined) throw new Error("Director voice creates its own worker.");
+    } else if ((request.mode !== undefined && request.mode !== "thread")
+      || typeof request.threadId !== "string" || !request.threadId || request.threadId.length > 200) {
+      throw new Error("Invalid voice thread.");
     }
     const startKind = operatorWindowKind(event.sender);
     if (request.mode === "director" && startKind) {
@@ -152,14 +158,13 @@ export function registerNativeVoiceIpcHandlers(): void {
       if (!event.sender.isDestroyed()) event.sender.send(NATIVE_VOICE_EVENT_CHANNEL, notification);
     });
   });
-  ipcMain.handle(NATIVE_VOICE_OPEN_MANAGER_CHANNEL, async (event) => {
-    // Local only: director voice reaches peers through its tools.
-    const kind = operatorWindowKind(event.sender);
-    if (!kind) {
-      return { status: "failed", error: "Director voice is available from a local main or Factory window." };
+  ipcMain.handle(NATIVE_VOICE_RESPOND_CHANNEL, (event, request: NativeVoiceResponse) => {
+    validTarget(request);
+    if (typeof request.requestId !== "string" || !request.requestId || !request.response
+      || typeof request.response !== "object" || Array.isArray(request.response)) {
+      throw new Error("Invalid Director voice response.");
     }
-    recordOperatorWindowFocus(event.sender, kind);
-    return await openVoiceManagerThread();
+    sessions.respond(event.sender.id, request);
   });
   ipcMain.handle(OPERATOR_FOCUS_PUBLISH_CHANNEL, async (event, focus: unknown) => {
     // The sender is checked, not just the payload: the preload is shared by

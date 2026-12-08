@@ -16,6 +16,15 @@ export type ThreadTodoProjectCandidate = ProjectRepositoryIdentity & {
   localAvailability?: "unconfigured";
 };
 
+export function findExactThreadTodoDirectory<T extends ThreadTodoProjectCandidate>(
+  candidates: readonly T[],
+  key: string,
+): (T & { path: string }) | undefined {
+  return candidates.find((candidate): candidate is T & { path: string } =>
+    candidate.key === key && candidate.kind === "directory"
+    && candidate.localAvailability !== "unconfigured" && Boolean(candidate.path));
+}
+
 export type ThreadTodoProjectMatch =
   | { ok: true; project: ThreadTodoProject }
   | { ok: false; message: string };

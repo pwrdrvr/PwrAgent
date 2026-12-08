@@ -7,7 +7,7 @@ import type {
   OperatorFocusFactoryQueueSummary,
   OperatorFocusSnapshot,
 } from "@pwragent/shared/contracts/star-map-tools";
-import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
 import {
@@ -206,7 +206,7 @@ export function FactoryWindow() {
   }));
 
   const nonNullApi = api ?? undefined;
-  const directorVoiceApi = isNativeVoiceApi(nonNullApi) && nonNullApi.openVoiceManager
+  const directorVoiceApi = isNativeVoiceApi(nonNullApi) && nonNullApi.respondToNativeVoice
     ? nonNullApi
     : undefined;
   const focusPublisherApi = nonNullApi?.publishOperatorFocus
@@ -445,9 +445,6 @@ export function FactoryWindow() {
           api={directorVoiceApi}
           desktopApi={api ?? undefined}
           factoryFocus={factoryFocus.factory}
-          onOpenThread={(threadId) => {
-            void api?.openFactoryThread?.(buildThreadUrl({ backend: "codex", threadId }));
-          }}
         />
       ) : null}
     </main>,

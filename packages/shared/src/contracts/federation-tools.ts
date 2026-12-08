@@ -159,6 +159,8 @@ export type PushInstanceFileResult = {
 
 export type ListInstanceProjectsToolArgs = {
   instanceId: FederationInstanceId;
+  /** Read one exact owner directory key instead of paging the inventory. */
+  projectKey?: string;
   cursor?: string;
   limit?: number;
 };

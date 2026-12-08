@@ -143,6 +143,8 @@ import {
   type RestartGateState,
 } from "./restart-continuation-gate";
 import { supportsNativeVoice, type NativeVoiceBackend, type NativeVoiceToolCall } from "../codex-app-server/native-voice-protocol";
+import type { DirectorVoiceBackend, NativeVoiceEventPayload } from "../codex-app-server/native-voice-session";
+import { DirectorVoiceTurn, retireLegacyVoiceManager, VOICE_MANAGER_AGENT_INSTRUCTIONS } from "../native-voice/voice-manager-thread";
 import type { NativeVoiceCapability } from "../../shared/native-voice";
 import { analyzeUsageActivity, usageAnalysisModelBackend } from "./usage-activity-analysis";
 import { readCodexAccountTokenUsage } from "./codex-account-token-usage";
@@ -237,6 +239,7 @@ import type {
 } from "../../shared/codex-protocol-capture";
 import {
   resolveActiveProfileName,
+  resolveActiveProfilePath,
   resolvePwragentRoot,
 } from "../profile";
 import {
@@ -3806,6 +3809,7 @@ export class DesktopBackendRegistry {
     turnId?: string;
     overlay?: ThreadOverlayState;
   }): Promise<ThreadExecutionMode> {
+    if (this.canDirectorOpenThread(context) && this.directorWorker) return this.directorWorker.mode;
     const overlay = context.overlay
       ?? await this.overlayStore.getThreadOverlayState({
         backend: context.backend,
@@ -5690,7 +5694,7 @@ export class DesktopBackendRegistry {
     });
     if (tools === undefined || !client.refreshThreadTools) {
       throw new Error(forVoice
-        ? "Live voice cannot verify the current tool catalog for this idle thread. Select a supported PwrAgent managed Codex runtime in Settings. Restarting the app or recreating the Voice manager does not add tool-refresh support."
+        ? "Live voice cannot verify the current tool catalog for this idle thread. Select a supported PwrAgent managed Codex runtime in Settings. Restarting the app does not add tool-refresh support."
         : "This Codex runtime cannot refresh tools on an existing thread. Update to a supported PwrAgent managed Codex runtime, or create a new Agent thread.");
     }
     return tools;
@@ -5820,6 +5824,7 @@ export class DesktopBackendRegistry {
   ): Promise<SetThreadTokenMiserResponse> {
     this.assertNotBootstrap("setThreadTokenMiser");
     const backend = request.backend ?? "codex";
+    this.assertOrdinaryThread(backend, request.threadId);
     const overlay = await this.overlayStore.setThreadTokenMiser({
       backend,
       threadId: request.threadId,
@@ -8617,6 +8622,7 @@ export class DesktopBackendRegistry {
     request: ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true },
   ): Promise<ArchiveThreadResponse> {
     const backend = request.backend ?? "codex";
+    this.assertOrdinaryThread(backend, request.threadId);
     const result = this.threadArchiveCoordinator.archiveThread(request);
     void result.then(
       () => {
@@ -8702,6 +8708,7 @@ export class DesktopBackendRegistry {
   }
 
   async renameThread(request: RenameThreadRequest, options?: ThreadRenameOptions): Promise<RenameThreadResponse> {
+    this.assertOrdinaryThread(request.backend ?? "codex", request.threadId);
     return await this.threadNaming.renameThread(request, options);
   }
 
@@ -9503,6 +9510,7 @@ export class DesktopBackendRegistry {
   }
 
   async readThread(request: RegistryReadThreadRequest): Promise<AppServerReadThreadResponse> {
+    this.assertOrdinaryThread(request.backend ?? "codex", request.threadId);
     if (!request.preserveAutomaticArchive) {
       this.threadArchiveCoordinator.cancelAutomaticArchive(request.backend ?? "codex", request.threadId);
     }
@@ -11650,6 +11658,7 @@ export class DesktopBackendRegistry {
    * through.
    */
   private async assertThreadNotLocked(backend: AppServerBackendKind, threadId: string): Promise<void> {
+    this.assertOrdinaryThread(backend, threadId);
     const moving = this.threadMoveHolds.get(buildThreadIdentityKey(backend, threadId));
     if (moving) throw new Error(threadMovingRefusalMessage(moving.machine));
     const lock = await this.readThreadLock(backend, threadId);
@@ -11813,6 +11822,7 @@ export class DesktopBackendRegistry {
     this.assertNotBootstrap("forkThread");
     this.assertThreadOwnership();
     const backend = request.backend ?? "codex";
+    this.assertOrdinaryThread(backend, request.sourceThreadId);
     if (backend !== "codex" && backend !== "claude" && !isAcpBackendId(backend)) {
       throw new Error("Thread forking is supported by the Codex, Claude, and ACP backends.");
     }
@@ -16222,6 +16232,7 @@ export class DesktopBackendRegistry {
     threadId: string;
     turnId: string;
   }): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    this.assertOrdinaryThread(params.backend, params.threadId);
     // Revoke recovery synchronously, before interruption can yield. Keep this
     // turn's revocation even if the provider's cancellation acknowledgement is lost.
     this.compactionRecoveryStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
@@ -16889,6 +16900,7 @@ export class DesktopBackendRegistry {
     messageOrigin?: AppServerThreadMessageOrigin,
     turnInputSource?: TurnInputSource,
   ): Promise<SteerTurnResponse> {
+    this.assertOrdinaryThread(params.backend, params.threadId);
     const result = await this.threadSteering.steerTurn(params, messageOrigin);
     if ((turnInputSource === "desktop" || turnInputSource === "federation") && messageOrigin === undefined) {
       await this.unsnoozeThreadAndAncestorsOnOperatorReply(params.backend, params.threadId);
@@ -17375,6 +17387,7 @@ export class DesktopBackendRegistry {
   async setThreadExecutionMode(
     params: SetThreadExecutionModeRequest
   ): Promise<SetThreadExecutionModeResponse> {
+    this.assertOrdinaryThread(params.backend, params.threadId);
     const locks = params.backend === "acp:antigravity" || params.backend === "acp:grok"
       ? this.acpSessionPromptLocks : this.executionModeSelectionLocks;
     return await locks.run(
@@ -19544,6 +19557,7 @@ export class DesktopBackendRegistry {
     params: SubmitServerRequestRequest
   ): Promise<SubmitServerRequestResponse> {
     this.assertNotBootstrap("submitServerRequest");
+    this.assertOrdinaryThread(params.backend, params.threadId);
     const key = buildPendingRequestKey(params);
     const pending = this.pendingServerRequests.get(key);
     if (!pending) {
@@ -20259,6 +20273,7 @@ export class DesktopBackendRegistry {
 
   /** Check provider ownership before accepting input or reserving work on a retained thread. */
   async assertThreadCodexInferenceAvailable(params: Pick<OwnerExecutionRequest, "backend" | "model" | "collaborationMode"> & { threadId: string }): Promise<void> {
+    this.assertOrdinaryThread(params.backend, params.threadId);
     if (params.backend !== "codex" || this.codexOpenAiProviderEnabled) return;
     assertOwnerCodexModelSelection(getOwnerHostServices().runtimePolicy, params);
     if (!this.codexClient.modelProviderForThread?.(params.threadId)
@@ -20784,10 +20799,6 @@ export class DesktopBackendRegistry {
   private async resolveEagerPwrAgentTools(
     threadId: string,
   ): Promise<ReadonlySet<string> | undefined> {
-    const voiceManager = this.overlayStore.getVoiceManagerThread?.();
-    if (voiceManager?.backend === "codex" && voiceManager.threadId === threadId) {
-      return VOICE_MANAGER_EAGER_TOOLS;
-    }
     const bindings = await this.threadInspectionTools.getThreadInspectionMessagingBindings({
       backend: "codex",
       threadId,
@@ -23133,6 +23144,7 @@ export class DesktopBackendRegistry {
     ) {
       await this.codexRuntimeSupervisor.maybeRestartCodexForManagedRuntimeChange();
     }
+    this.assertOrdinaryThread("codex", threadId);
     // Single-client passthrough. The mode passed to the operation is no
     // longer a routing decision — it's documentation for callers that
     // want to forward it to codex's per-turn approvalPolicy/sandboxPolicy
@@ -23179,7 +23191,134 @@ export class DesktopBackendRegistry {
       : { available: false, reason: "Live voice requires Codex 0.159 or newer with experimental WebRTC support. Update the Codex runtime in Settings." };
   }
 
+  private directorWorker?: {
+    threadId: string;
+    turn: DirectorVoiceTurn;
+    mode: ThreadExecutionMode;
+    dynamicTools: CodexDynamicToolSpec[];
+  };
+
+  isPrivateDirectorWorker(backend: AppServerBackendKind, threadId: string): boolean {
+    return backend === "codex" && (this.directorWorker?.threadId === threadId
+      || this.codexClient.isDirectorWorker?.(threadId) === true);
+  }
+
+  private assertOrdinaryThread(backend: AppServerBackendKind, threadId: string): void {
+    if (this.isPrivateDirectorWorker(backend, threadId)) {
+      throw new Error("Director voice workers cannot be accessed as threads.");
+    }
+  }
+
+  canDirectorOpenThread(caller: { backend: AppServerBackendKind; threadId: string; turnId?: string }): boolean {
+    const worker = this.directorWorker;
+    return caller.backend === "codex" && worker?.threadId === caller.threadId
+      && worker.turn.ownsTurn(caller.turnId);
+  }
+
+  async acquireDirectorVoiceBackend(emit: (event: NativeVoiceEventPayload) => void): Promise<DirectorVoiceBackend> {
+    if (this.codexRuntimeSupervisor.runtimeRestartPending || this.codexRuntimeSupervisor.runtimeRestartPromise) {
+      await this.codexRuntimeSupervisor.maybeRestartCodexForManagedRuntimeChange();
+    }
+    this.nativeVoiceLeases += 1;
+    const release = () => {
+      this.nativeVoiceLeases -= 1;
+      if (this.nativeVoiceLeases === 0) this.codexRuntimeSupervisor.maybeDrainCodexInvalidIdRecoveries();
+    };
+    try {
+      const capability = await this.nativeVoiceCapability();
+      if (!capability.available) throw new Error(capability.reason);
+      const client = this.codexClient;
+      if (!client.startDirectorWorker) throw new Error("This backend does not support Director voice.");
+      await this.migrateLegacyVoiceManager();
+      const defaults = await this.overlayStore.getLaunchpadDefaults();
+      const mode = defaults.executionMode ?? "default";
+      const settings = await this.resolveModelSettings("codex", defaults.backend === "codex" ? defaults : {});
+      const cwd = resolveActiveProfilePath("director-voice");
+      await mkdir(cwd, { recursive: true });
+      const allowed = [...VOICE_MANAGER_EAGER_TOOLS, PWRAGENT_TOOL_SEARCH,
+        "read_factory_project_setup", "configure_factory_project_workflow", "attach_thread_pull_request", "mutate_thread", "add_todo",
+      ].map((tool) => `${PWRAGENT_TOOL_NAMESPACE}/${tool}`);
+      const dynamicTools = filterAdvertisedAgentTools(allowed, await this.buildCodexParentDynamicTools(false, {
+        eagerTools: VOICE_MANAGER_EAGER_TOOLS,
+        jobMonitorCreationEnabled: false,
+        tokenMiserOverride: false,
+      }));
+      const turn = new DirectorVoiceTurn(emit);
+      const handle = await client.startDirectorWorker({
+        ...settings,
+        ...executionModeSettings(mode),
+        cwd,
+        developerInstructions: VOICE_MANAGER_AGENT_INSTRUCTIONS,
+        defaultModeRequestUserInput: this.resolveCodexDefaultModeRequestUserInputFn(),
+        dynamicTools,
+      }, {
+        notify: (notification: AppServerNotification) => {
+          const ended = turn.observe(notification);
+          const worker = this.directorWorker;
+          if (ended && worker?.turn === turn) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, ended);
+        },
+        idle: () => {
+          const worker = this.directorWorker;
+          if (worker?.turn !== turn) return;
+          for (const turnId of turn.reconcileIdle()) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, turnId);
+        },
+        request: async (request: AppServerPendingRequestNotification) => {
+          if (request.method !== "item/tool/call") {
+            return await turn.request(withoutMcpProjectToolApprovalOffer(this.restoreCodexCommandApprovalDisplay(request)));
+          }
+          if (!this.canDirectorOpenThread({ backend: "codex", threadId: request.params.threadId, turnId: request.params.turnId ?? undefined })
+            || !isAgentToolCallAllowed(allowed, { namespace: request.params.namespace, tool: request.params.tool })) {
+            return toDynamicToolResponse({ ok: false, code: "forbidden", message: "This tool is unavailable to the Director voice turn." });
+          }
+          return await this.handleServerRequest("codex", request);
+        },
+      });
+      const worker = { threadId: handle.threadId, turn, mode, dynamicTools };
+      this.directorWorker = worker;
+      return {
+        ...handle,
+        onToolCall: (listener) => {
+          this.nativeVoiceToolListeners.add(listener);
+          return () => { this.nativeVoiceToolListeners.delete(listener); };
+        },
+        respond: (request) => turn.respond(request),
+        abandonRequests: () => {
+          for (const turnId of turn.abandon()) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, turnId);
+        },
+        release: () => {
+          if (this.directorWorker !== worker) return;
+          for (const turnId of turn.abandon()) this.clearAcceptedToolCallsForEndedTurn("codex", worker.threadId, turnId);
+          this.directorWorker = undefined;
+          release();
+        },
+      };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  private async migrateLegacyVoiceManager(): Promise<void> {
+    const store = this.overlayStore;
+    if (!store.getVoiceManagerThread || !store.clearVoiceManagerThread) return;
+    try {
+      await retireLegacyVoiceManager({
+        getVoiceManagerThread: () => store.getVoiceManagerThread?.(),
+        clearVoiceManagerThread: (identity) => store.clearVoiceManagerThread?.(identity),
+      }, async (identity) => {
+        const busy = () => this.threadHasActiveTurn(identity.threadId)
+          || Boolean(this.getPendingRequestForThread({ backend: "codex", threadId: identity.threadId }));
+        if (identity.backend !== "codex" || busy() || !this.codexClient.readThreadSummary) return false;
+        const summary = await this.codexClient.readThreadSummary(identity.threadId);
+        return !busy() && (summary.threadStatus === "idle" || summary.threadStatus === "notLoaded");
+      });
+    } catch (error) {
+      backendRegistryLog.warn("Could not detach the legacy Voice manager", { error: String(error) });
+    }
+  }
+
   async acquireNativeVoiceBackend(threadId: string): Promise<NativeVoiceBackend> {
+    this.assertOrdinaryThread("codex", threadId);
     await this.threadDirectoryService.withCodexEnvironmentRuntimeLock("codex", threadId, async () => {});
     return await this.serializeCodexAgentChange(threadId, async () => {
       return await this.withActiveCodexThreadClient(threadId, async (client, mode) => {
@@ -23191,8 +23330,6 @@ export class DesktopBackendRegistry {
         }
         // A running coding task already owns the loaded thread and catalog.
         // Ordinary idle threads need current-process proof or catalog refresh.
-        // The remembered director can restore its PwrAgent-created catalog;
-        // its discovery tool resolves current definitions at dispatch time.
         const running = this.threadHasActiveTurn(threadId);
         const ownsReservation = !this.context.turnState.hasStartReservation(threadId);
         const voiceReservation = ownsReservation ? this.context.turnState.reserveStart(threadId, "voice") : undefined;
@@ -23234,7 +23371,6 @@ export class DesktopBackendRegistry {
             );
             const fresh = await client.prepareFreshNativeVoiceThread?.({ ...admission, dynamicTools: initialTools });
             if (!fresh) {
-              const manager = this.overlayStore.getVoiceManagerThread?.();
               if (overlay?.codexAgentToolsMcp) {
                 if (!client.resumeNativeVoiceThread) {
                   throw new Error("This Codex runtime cannot resume live voice with PwrAgent tools via MCP.");
@@ -23246,14 +23382,6 @@ export class DesktopBackendRegistry {
                     this.resolveCodexTokenMiserEnabledForOverride(overlay?.tokenMiserEnabled),
                   ),
                 });
-              } else if (manager?.backend === "codex" && manager.threadId === threadId
-                && !overlay?.codexEnvironmentRuntime
-                && client.resumeNativeVoiceThread
-                && !(await this.supportsTokenMiserDynamicToolsResume(client))) {
-                // Stock resume restores creation-time tools across restarts.
-                // Do not manufacture current-catalog proof from this result.
-                // Custom execution environments still need verified refresh.
-                await client.resumeNativeVoiceThread(admission);
               } else {
                 const dynamicTools = await this.requireCodexAgentRefreshTools(client, threadId, overlay, true);
                 if (dynamicTools !== undefined) {
@@ -24589,6 +24717,7 @@ export class DesktopBackendRegistry {
     const supportsManagedOwnerDelivery = async (): Promise<boolean> => (
       backend === "codex"
       && Boolean(hostToolCall)
+      && !this.isPrivateDirectorWorker(backend, hostToolCall!.threadId)
       && this.resolveTokenMiserEnabledFn()
       && await this.withCodexThreadClient(
         hostToolCall!.threadId,
@@ -24603,6 +24732,11 @@ export class DesktopBackendRegistry {
           code: "forbidden",
           message: "Tool search must originate from an active Codex turn on the owning thread.",
         });
+      }
+      const worker = this.directorWorker;
+      if (worker?.threadId === hostToolCall.threadId) {
+        const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(worker.dynamicTools)]);
+        return await router.handleDynamicToolCall({ backend, call: hostToolCall });
       }
       const tokenMiserEnabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
       const useManagedDelivery = tokenMiserEnabled && await supportsManagedOwnerDelivery();
@@ -25030,6 +25164,7 @@ export class DesktopBackendRegistry {
     context: AgentToolCallContext,
     automationMode?: ThreadExecutionMode,
   ): Promise<ThreadExecutionMode | undefined> {
+    if (this.canDirectorOpenThread(context) && this.directorWorker) return this.directorWorker.mode;
     const activeMode = context.turnId
       ? this.context.turnState.executionMode({ threadId: context.threadId, turnId: context.turnId })
       : undefined;
@@ -25129,6 +25264,9 @@ export class DesktopBackendRegistry {
   ): boolean {
     const turnId = call.turnId?.trim();
     if (!turnId) return false;
+    if (this.isPrivateDirectorWorker(backend, call.threadId)) {
+      return this.canDirectorOpenThread({ backend, ...call, turnId });
+    }
     return this.context.turnState.hasRegisteredTurn({ backend: backend, threadId: call.threadId, turnId: turnId });
   }
 

@@ -217,6 +217,8 @@ export type BackendClient = {
   sampleThread?: CodexAppServerClient["sampleThread"];
   cancelThreadSample?: CodexAppServerClient["cancelThreadSample"];
   exportThreadForHandoff?(threadId: string): Promise<import("@pwragent/shared/contracts/thread-instance-handoff").ThreadHandoffExport>;
+  startDirectorWorker?: CodexAppServerClient["startDirectorWorker"];
+  isDirectorWorker?: CodexAppServerClient["isDirectorWorker"];
   startRealtime?: CodexAppServerClient["startRealtime"];
   stopRealtime?: CodexAppServerClient["stopRealtime"];
   appendRealtimeText?: CodexAppServerClient["appendRealtimeText"];
@@ -1491,6 +1493,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "upsertThreadUsageLines"
     | "writeThreadGitWorkingStateCacheEntry"
     | "getVoiceManagerThread"
+    | "clearVoiceManagerThread"
     | "getArchiveCleanupOverlayStates"
     | "readArchiveCleanupChangeToken"
     | "listFinishedMonitorWorkerThreadKeys"

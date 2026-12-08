@@ -153,7 +153,6 @@ import type {
   PwrAgentFederationContext,
 } from "@pwragent/shared/contracts/federation-tools";
 import { createStarMapAgentToolsHandler } from "./star-map/star-map-agent-tools-service";
-import { isVoiceManagerThread } from "./native-voice/voice-manager-thread";
 import { createFederationAgentToolsHandler } from "./federation/federation-agent-tools-service";
 import { createFederatedThreadInspectionHandler } from "./federation/federated-thread-inspection-service";
 import { createFederatedThreadMutationHandler } from "./federation/federated-thread-mutation-service";
@@ -642,10 +641,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   // resolve "that thread" and "its cloud" against what is on screen.
   getDesktopBackendRegistry().setPwrAgentStarMapHandler(
     createStarMapAgentToolsHandler({
-      openThread: (args) => host.threads.openThread(args),
+      openThread: (args) => getDesktopBackendRegistry().isPrivateDirectorWorker(args.backend, args.threadId)
+        ? Promise.resolve({ ok: false, error: { code: "forbidden", message: "Director voice workers cannot be opened." } })
+        : host.threads.openThread(args),
       // It raises the window and replaces the operator's selection; only
       // the Voice manager acts on the operator's spoken request to open one.
-      mayOpenThread: (caller) => caller.backend === "codex" && isVoiceManagerThread(caller.threadId),
+      mayOpenThread: (caller) => getDesktopBackendRegistry().canDirectorOpenThread(caller),
     }),
   );
   // Registered OpenAI Decisions: seven fixed tools over a profile registry.

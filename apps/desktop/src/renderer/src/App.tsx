@@ -1915,7 +1915,7 @@ function DesktopAppShell(props: {
   // Director voice and the focus it resolves "this thread" against are local
   // surfaces: a federation window fronts a peer's threads, not this machine.
   const directorVoiceApi =
-    !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.openVoiceManager
+    !readRendererFederationTarget() && isNativeVoiceApi(desktopApi) && desktopApi.respondToNativeVoice
       ? desktopApi
       : undefined;
   useDirectorVoiceShortcut(directorVoiceApi);
@@ -5311,7 +5311,6 @@ function DesktopAppShell(props: {
               desktopApi={desktopApi}
               focus={navigation.selectedThread}
               launchpad={navigation.selectedLaunchpad}
-              onOpenThread={(threadId) => showThreadFromLink({ backend: "codex", threadId })}
             />
           ) : null}
         </div>

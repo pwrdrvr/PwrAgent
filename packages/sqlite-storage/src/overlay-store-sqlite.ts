@@ -12280,7 +12280,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     this.writeManagerThreadMeta(STAR_MAP_MANAGER_THREAD_META_KEY, thread);
   }
 
-  /** The remembered Voice manager thread director voice talks through. */
+  /** The ordinary Voice manager thread saved by older profiles. */
   getVoiceManagerThread():
     | { backend: string; threadId: string }
     | undefined {
@@ -12289,6 +12289,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   setVoiceManagerThread(thread: { backend: string; threadId: string }): void {
     this.writeManagerThreadMeta(VOICE_MANAGER_THREAD_META_KEY, thread);
+  }
+
+  clearVoiceManagerThread(remembered: { backend: string; threadId: string }): void {
+    const raw = this.stateDb.getMeta(VOICE_MANAGER_THREAD_META_KEY);
+    const current = this.getVoiceManagerThread();
+    if (raw && current?.backend === remembered.backend && current.threadId === remembered.threadId) {
+      this.stateDb.deleteMetaIfValue(VOICE_MANAGER_THREAD_META_KEY, raw);
+    }
   }
 
   private readManagerThreadMeta(

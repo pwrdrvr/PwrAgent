@@ -18938,6 +18938,70 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it.each(["0.174.0", "0.171.0-pwragent.4"])("isolates the ephemeral Director subscription on %s and reconciles a lost terminal event", async (version) => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.serverVersion = version;
+    const client = new CodexAppServerClient({ command: "codex" });
+    const threadId = "director-worker";
+    const thread = { id: threadId, ephemeral: true, path: null, status: { type: "idle" } };
+    MockTransport.threadStartResult = { thread };
+    MockTransport.preResponseNotificationsByMethod.set("thread/start", [
+      { method: "thread/started", params: { thread } },
+      { method: "thread/status/changed", params: { threadId, status: { type: "idle" } } },
+    ]);
+    MockTransport.readThreadResultByThreadId.set(threadId, { thread });
+    MockTransport.preResponseNotificationsByMethod.set("thread/unsubscribe", [
+      { method: "thread/closed", params: { threadId } },
+    ]);
+    const ordinary = vi.fn();
+    const ordinaryRequest = vi.fn();
+    const notify = vi.fn();
+    const request = vi.fn(async () => ({ success: true, contentItems: [] }));
+    const idle = vi.fn();
+    client.onNotification(ordinary);
+    client.onRequest(ordinaryRequest);
+    try {
+      const worker = await client.startDirectorWorker({ cwd: "/sample/director", approvalPolicy: "on-request" }, { notify, request, idle });
+      const transport = MockTransport.instances.at(-1)!;
+      const requests = () => transport.sentMessages.map((message) => JSON.parse(message));
+      expect(worker.threadId).toBe(threadId);
+      expect(client.getSubscribedThreadCount()).toBe(0);
+      expect(requests()).toContainEqual(expect.objectContaining({
+        method: "thread/start", params: expect.objectContaining({
+          ephemeral: true, approvalPolicy: "on-request", config: expect.objectContaining({ thread_unload_delay_secs: 0 }),
+        }),
+      }));
+      await expect(client.readThreadSummary(threadId)).rejects.toThrow("Director voice workers");
+      const { liveMessageMetadata } = client as unknown as { liveMessageMetadata: ReadonlyMap<string, unknown> };
+      const ordinaryCacheScan = vi.spyOn(liveMessageMetadata, Symbol.iterator);
+      transport.emitInbound({ method: "turn/started", params: { threadId, turn: { id: "earlier-turn" } } });
+      transport.emitInbound({ method: "turn/completed", params: { threadId, turn: { id: "earlier-turn", status: "completed" } } });
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledWith(expect.objectContaining({ method: "turn/completed" })));
+      expect(ordinaryCacheScan).not.toHaveBeenCalled();
+      ordinaryCacheScan.mockRestore();
+      notify.mockClear();
+      transport.emitInbound({ method: "turn/started", params: { threadId, turn: { id: "director-turn" } } });
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledWith(expect.objectContaining({ method: "turn/started" })));
+      transport.emitInbound({ id: "director-tool", method: "item/tool/call", params: {
+        threadId, turnId: "director-turn", tool: "example", arguments: {},
+      } });
+      await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+      expect(ordinaryRequest).not.toHaveBeenCalled();
+      expect(ordinary).not.toHaveBeenCalled();
+      await worker.stop();
+      await worker.retire();
+      expect(idle).toHaveBeenCalledOnce();
+      expect(requests().filter(({ method }) => method === "thread/unsubscribe")).toHaveLength(1);
+      transport.emitInbound({ method: "turn/completed", params: { threadId, turn: { id: "director-turn", status: "completed" } } });
+      transport.emitInbound({ method: "warning", params: { threadId: "user-thread", message: "User work" } });
+      await vi.waitFor(() => expect(ordinary).toHaveBeenCalledOnce());
+      expect(ordinary).toHaveBeenCalledWith(expect.objectContaining({ params: expect.objectContaining({ threadId: "user-thread" }) }));
+      expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({ method: "turn/completed" }));
+    } finally {
+      await client.close();
+    }
+  });
+
   it("keeps realtime traffic isolated, uses protocol fields, and disconnects voice on close", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient();
