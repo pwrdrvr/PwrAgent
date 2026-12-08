@@ -114,7 +114,7 @@ function search(query: string): void {
  */
 async function pickResult(title: RegExp): Promise<void> {
   const palette = screen.getByRole("dialog", { name: "Fly to thread" });
-  fireEvent.click(await within(palette).findByRole("button", { name: title }));
+  fireEvent.click(await within(palette).findByRole("option", { name: title }));
 }
 
 describe("Star Map ⌘K", () => {
@@ -309,7 +309,7 @@ describe("Star Map ⌘K", () => {
     await openPalette();
     search("notarization");
     const palette = screen.getByRole("dialog", { name: "Fly to thread" });
-    const result = await within(palette).findByRole("button", {
+    const result = await within(palette).findByRole("option", {
       name: /Release notarization/,
     });
 

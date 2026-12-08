@@ -1321,9 +1321,6 @@ function SidebarContent(props: SidebarProps) {
   const directoryTargetMenuOpenerRef = useRef<HTMLElement | null>(null);
   const subthreadDraftMenuRef = useRef<HTMLDivElement>(null);
   const subthreadDraftMenuOpenerRef = useRef<HTMLElement | null>(null);
-  const profileMenuRef = useRef<HTMLDivElement>(null);
-  const profileMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const [profileMenuPosition, setProfileMenuPosition] = useState<{ x: number; y: number }>();
   const federationThreadTargets = props.newThreadFederationTargets ?? [];
   // The machines the "New chat on" menu and sub-thread flyout list:
   // connected ones only. `federationThreadTargets` still names a parent's
@@ -1495,8 +1492,8 @@ function SidebarContent(props: SidebarProps) {
   const onRenameThread = props.onRenameThread ?? (async () => undefined);
   const [copiedRuntimeValue, setCopiedRuntimeValue] = useState<"branch" | "cwd">();
   const {
-    profileMenuOpen,
     setProfileMenuOpen,
+    closeProfileMenu,
     profileMenuVisible,
     runtimeGitRefLabel,
     runtimeGitRefValue,
@@ -2539,30 +2536,6 @@ function SidebarContent(props: SidebarProps) {
     };
   }, [directoryTargetMenu]);
 
-  useEffect(() => {
-    if (!profileMenuOpen) {
-      return;
-    }
-
-    const closeMenu = (): void => setProfileMenuOpen(false);
-    const closeOnOutsidePointerDown = (event: PointerEvent): void => {
-      const target = event.target as Node | null;
-      if (profileMenuRef.current?.contains(target) || profileMenuTriggerRef.current?.contains(target)) {
-        return;
-      }
-      setProfileMenuOpen(false);
-    };
-
-    document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
-    window.addEventListener("click", closeMenu);
-    window.addEventListener("contextmenu", closeMenu, true);
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
-      window.removeEventListener("click", closeMenu);
-      window.removeEventListener("contextmenu", closeMenu, true);
-    };
-  }, [profileMenuOpen]);
-
   // The three floating menus measure themselves at `visibility: hidden` and
   // then place themselves, so each opens for the keyboard only once it has a
   // position. Chromium will not focus an element that is still hidden.
@@ -2592,47 +2565,6 @@ function SidebarContent(props: SidebarProps) {
     triggerRef: directoryTargetMenuOpenerRef,
     onClose: () => setDirectoryTargetMenu(undefined),
   });
-  useMenuNavigation({
-    open: profileMenuVisible && profileMenuPosition !== undefined,
-    menuRef: profileMenuRef,
-    triggerRef: profileMenuTriggerRef,
-    onClose: () => setProfileMenuOpen(false),
-  });
-
-  useLayoutEffect(() => {
-    if (!profileMenuVisible) {
-      setProfileMenuPosition(undefined);
-      return;
-    }
-    const place = (): void => {
-      const trigger = profileMenuTriggerRef.current;
-      const menu = profileMenuRef.current;
-      if (!trigger || !menu) return;
-      const triggerRect = trigger.getBoundingClientRect();
-      const placed = placeAnchoredMenu(
-        {
-          x: triggerRect.left,
-          y: triggerRect.bottom + 8,
-          anchorTop: triggerRect.top,
-          anchorLeft: triggerRect.left,
-          anchorRight: triggerRect.right,
-        },
-        { width: menu.offsetWidth, height: menu.offsetHeight },
-        { width: window.innerWidth, height: window.innerHeight },
-        208,
-      );
-      setProfileMenuPosition((current) =>
-        current && current.x === placed.x && current.y === placed.y ? current : placed,
-      );
-    };
-    place();
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    return () => {
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-    };
-  }, [profileMenuVisible, props.profiles]);
 
   useLayoutEffect(() => {
     if (!directoryContextMenu) {
@@ -4775,9 +4707,6 @@ function SidebarContent(props: SidebarProps) {
             profileLabel={profileLabel}
             profileTooltip={profileTooltip}
             profileMenuVisible={profileMenuVisible}
-            profileMenuPosition={profileMenuPosition}
-            profileMenuRef={profileMenuRef}
-            profileMenuTriggerRef={profileMenuTriggerRef}
             onOpenFactory={props.onOpenFactory}
             onRefreshRateLimits={props.onRefreshRateLimits}
             onRequestAntigravityQuota={props.onRequestAntigravityQuota}
@@ -4789,7 +4718,7 @@ function SidebarContent(props: SidebarProps) {
               setDirectoryTargetMenu(undefined);
               setProfileMenuOpen((open) => !open);
             }}
-            onCloseMenu={() => setProfileMenuOpen(false)}
+            onCloseMenu={closeProfileMenu}
           />
         ) : null}
 
@@ -7093,6 +7022,7 @@ function projectRemoteRepositories(
 
 function useSidebarProfileIdentity(props: SidebarProps, federationLabel?: string) {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const closeProfileMenu = useCallback(() => setProfileMenuOpen(false), []);
   const profileMenuVisible =
     profileMenuOpen
     && !federationLabel
@@ -7128,8 +7058,8 @@ function useSidebarProfileIdentity(props: SidebarProps, federationLabel?: string
     })
     : undefined;
   return {
-    profileMenuOpen,
     setProfileMenuOpen,
+    closeProfileMenu,
     profileMenuVisible,
     runtimeGitRefLabel,
     runtimeGitRefValue,
@@ -7144,9 +7074,6 @@ function SidebarProfileIdentityStrip(props: {
   profileLabel?: string;
   profileTooltip?: string;
   profileMenuVisible: boolean;
-  profileMenuPosition?: { x: number; y: number };
-  profileMenuRef: RefObject<HTMLDivElement | null>;
-  profileMenuTriggerRef: RefObject<HTMLButtonElement | null>;
   onOpenFactory?: () => Promise<void>;
   onRefreshRateLimits?: SidebarProps["onRefreshRateLimits"];
   onRequestAntigravityQuota?: SidebarProps["onRequestAntigravityQuota"];
@@ -7154,14 +7081,82 @@ function SidebarProfileIdentityStrip(props: {
   onToggleMenu: (event: ReactMouseEvent<HTMLButtonElement>) => void;
   onCloseMenu: () => void;
 }) {
+  const { profileMenuVisible, profiles, onCloseMenu } = props;
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ x: number; y: number }>();
+
+  useEffect(() => {
+    if (!profileMenuVisible) {
+      return;
+    }
+    const closeOnOutsidePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) {
+        return;
+      }
+      onCloseMenu();
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
+    window.addEventListener("click", onCloseMenu);
+    window.addEventListener("contextmenu", onCloseMenu, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
+      window.removeEventListener("click", onCloseMenu);
+      window.removeEventListener("contextmenu", onCloseMenu, true);
+    };
+  }, [profileMenuVisible, onCloseMenu]);
+
+  useMenuNavigation({
+    open: profileMenuVisible && menuPosition !== undefined,
+    menuRef,
+    triggerRef,
+    onClose: onCloseMenu,
+  });
+
+  useLayoutEffect(() => {
+    if (!profileMenuVisible) {
+      setMenuPosition((current) => (current === undefined ? current : undefined));
+      return;
+    }
+    const place = (): void => {
+      const trigger = triggerRef.current;
+      const menu = menuRef.current;
+      if (!trigger || !menu) return;
+      const triggerRect = trigger.getBoundingClientRect();
+      const placed = placeAnchoredMenu(
+        {
+          x: triggerRect.left,
+          y: triggerRect.bottom + 8,
+          anchorTop: triggerRect.top,
+          anchorLeft: triggerRect.left,
+          anchorRight: triggerRect.right,
+        },
+        { width: menu.offsetWidth, height: menu.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight },
+        208,
+      );
+      setMenuPosition((current) =>
+        current && current.x === placed.x && current.y === placed.y ? current : placed,
+      );
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [profileMenuVisible, profiles]);
+
   return (
     <div className="runtime-identity" aria-label="PwrAgent profile">
       {props.activeProfile ? (
         <ProfileIdentityButton
-          buttonRef={props.profileMenuTriggerRef}
-          hasMenu={Boolean(props.profiles?.length)}
+          buttonRef={triggerRef}
+          hasMenu={Boolean(profiles?.length)}
           label={props.profileLabel ?? `profile:${props.activeProfile}`}
-          menuOpen={props.profileMenuVisible}
+          menuOpen={profileMenuVisible}
           tooltipText={props.profileTooltip}
           onRefresh={props.onRefreshRateLimits}
           onRequestAntigravityQuota={props.onRequestAntigravityQuota}
@@ -7169,17 +7164,17 @@ function SidebarProfileIdentityStrip(props: {
         />
       ) : null}
       {props.onOpenFactory ? <FactorySidebarButton open={props.onOpenFactory} /> : null}
-      {props.profileMenuVisible && props.profiles ? createPortal(
+      {profileMenuVisible && profiles ? createPortal(
         <div
-          ref={props.profileMenuRef}
+          ref={menuRef}
           className="sidebar__menu sidebar__menu--profile"
           role="menu"
           // Every profile can be disabled at once: the only one is the
           // current one, or this window cannot open another. Focus then
           // lands on the menu, where Escape and Tab still work.
           tabIndex={-1}
-          style={props.profileMenuPosition
-            ? { left: props.profileMenuPosition.x, top: props.profileMenuPosition.y }
+          style={menuPosition
+            ? { left: menuPosition.x, top: menuPosition.y }
             : { left: 0, top: 0, visibility: "hidden" }}
           onClick={(event) => event.stopPropagation()}
         >
@@ -7188,7 +7183,7 @@ function SidebarProfileIdentityStrip(props: {
             switched out of the Profiles menu. The current profile stays,
             because this row is also where it says it is current.
           */}
-          {props.profiles
+          {profiles
             .filter((profile) => profile.showInMenu || profile.active)
             .map((profile) => (
               <button
