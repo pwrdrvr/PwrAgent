@@ -213,4 +213,97 @@ describe("ACP/Antigravity deferred activity details over Federation", () => {
       }),
     ).rejects.toThrow(/Activity details are no longer available/);
   });
+
+  it.each([
+    "acp:gemini",
+    "acp:grok",
+    "acp:kimi",
+    "acp:qwen",
+  ] as const)("defers and hydrates activity details on demand for %s", async (backend) => {
+    const store = new SqliteOverlayStore(db);
+    setDesktopOverlayStoreForTests(store);
+
+    const largeOutput = `${backend} command output line\n`.repeat(300);
+    const turn = {
+      id: `pending:${backend}:1`,
+      status: "completed" as const,
+      startedAt: 1700000000000,
+      completedAt: 1700000005000,
+    };
+    const activity: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: `call_${backend.slice(4)}_1`,
+      summary: "Run check",
+      status: "completed",
+      createdAt: 1700000001000,
+      turn,
+      details: [{
+        id: `call_${backend.slice(4)}_1:detail`,
+        kind: "command",
+        label: "Run check",
+        command: {
+          displayCommand: "pnpm test",
+          rawCommand: "pnpm test",
+          output: largeOutput,
+        },
+      }],
+    };
+    const replay: AppServerThreadReplay = {
+      entries: [activity],
+      messages: [],
+      pagination: { supportsPagination: true, hasPreviousPage: false },
+      threadStatus: "idle",
+    };
+
+    const registry = createDesktopBackendRegistry({
+      codexClient: buildStubCodexClient() as never,
+      overlayStore: store,
+      messagingStore: null,
+    });
+    const acpBackend = (registry as unknown as {
+      acpBackend: {
+        getSession: (backendId: string, sessionId: string) => unknown;
+        readReplay: (backendId: string, sessionId: string) => Promise<AppServerThreadReplay>;
+      };
+    }).acpBackend;
+    vi.spyOn(acpBackend, "getSession").mockReturnValue({
+      sessionId: `thread-${backend.slice(4)}`,
+      backendId: backend,
+      cwd: "/tmp/project",
+      status: "idle",
+      createdAt: "2026-12-07T20:00:00.000Z",
+      updatedAt: "2026-12-07T20:01:00.000Z",
+    });
+    vi.spyOn(acpBackend, "readReplay").mockResolvedValue(replay);
+
+    const initial = await readThreadForPeer(registry, {
+      backend,
+      threadId: `thread-${backend.slice(4)}`,
+      display: { resource: "transcript", deferActivityDetails: true, deferReasoningBodies: true },
+      viewOnly: true,
+    });
+    const deferred = initial.replay.entries[0] as AppServerThreadActivityEntry;
+    expect(deferred.detailsRef).toMatchObject({
+      backend,
+      threadId: `thread-${backend.slice(4)}`,
+      turnId: turn.id,
+      entryId: activity.id,
+    });
+    expect(deferred.details[0]?.command?.output).toBeUndefined();
+
+    const hydrated = await readThreadForPeer(registry, {
+      backend,
+      threadId: `thread-${backend.slice(4)}`,
+      display: {
+        resource: "activity",
+        activity: {
+          turnId: deferred.detailsRef!.turnId,
+          entryId: deferred.detailsRef!.entryId,
+        },
+      },
+      viewOnly: true,
+    });
+    expect(hydrated.replay.entries).toHaveLength(1);
+    expect((hydrated.replay.entries[0] as AppServerThreadActivityEntry).details[0]?.command?.output).toBe(largeOutput);
+  });
 });
