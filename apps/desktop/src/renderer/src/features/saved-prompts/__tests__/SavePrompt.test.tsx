@@ -13,7 +13,7 @@ const APP_CSS = readFileSync(
   "utf8",
 );
 
-const TEXT ="Use [$pwragent-scaling-audit](/skills/a/SKILL.md) and [$model-based-bug-hunt](/skills/b/SKILL.md) to fix it.";
+const TEXT = "Use [$pwragent-scaling-audit](/skills/a/SKILL.md) and [$model-based-bug-hunt](/skills/b/SKILL.md) to fix it.";
 
 function renderHost(existing: SavedPrompt[] = [], withProject = true) {
   const project = withProject ? { label: "repo", path: "/repo" } : undefined;
@@ -146,15 +146,21 @@ describe("Save as prompt", () => {
   // The button borrows the copy control's chrome, and
   // `.transcript-copy-button::before` paints the copy glyph as a mask. A
   // button that draws its own icon must switch that mask off, or it shows
-  // two glyphs: copy and bookmark side by side in one 26px box.
+  // two glyphs: copy and bookmark side by side in one 26px box. Both rules are
+  // one class plus a pseudo-element, so the opt-out wins only by coming later.
   it("draws only its bookmark, not the copy control's glyph", () => {
     renderHost();
     const button = screen.getByRole("button", { name: "Save as prompt" });
     expect(button.querySelectorAll("svg")).toHaveLength(1);
     expect(button).toHaveClass("transcript-copy-button");
+    const copyMask = APP_CSS.search(/(?:^|\n)\.transcript-copy-button::before\s*\{/);
+    expect(copyMask).toBeGreaterThanOrEqual(0);
     const suppressed = [...button.classList].some((name) => {
       const escaped = name.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&");
-      return new RegExp(`(?:^|\\n)\\.${escaped}::before\\s*\\{\\s*content:\\s*none;`).test(APP_CSS);
+      const optOut = APP_CSS.search(
+        new RegExp(`(?:^|\\n)\\.${escaped}::before\\s*\\{\\s*content:\\s*none;`),
+      );
+      return optOut > copyMask;
     });
     expect(suppressed).toBe(true);
   });
