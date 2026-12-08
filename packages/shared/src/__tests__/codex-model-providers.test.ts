@@ -256,6 +256,23 @@ describe("model option references", () => {
       "gpt-6-astra",
     ]);
     expect(resolveModelOptionReference(astraCatalog, "nonexistent 9.9").candidates).toEqual([]);
+
+    // Symmetric dotted/dashed version matching even when no label repeats the version in the other punctuation.
+    expect(resolveModelOptionReference([{ id: "claude-opus-4-6" }], "Opus 4.6").id).toBe("claude-opus-4-6");
+    expect(resolveModelOptionReference([{ id: "claude-opus-4.6" }], "Opus 4-6").id).toBe("claude-opus-4.6");
+    expect(resolveModelOptionReference([{ id: "claude-opus-14-6" }], "Opus 4.6").id).toBeUndefined();
+
+    // Ambiguous Tier-2 normalized equality must return its candidates without falling through to Tier-3.
+    const tier2Ambiguous = resolveModelOptionReference(
+      [
+        { id: "@p1/alpha", label: "Alpha" },
+        { id: "@p2/alpha", label: "Alpha" },
+        { id: "@p3/alpha-extra", label: "Alpha Extra" },
+      ],
+      "alpha",
+    );
+    expect(tier2Ambiguous.id).toBeUndefined();
+    expect(tier2Ambiguous.candidates.map((option) => option.id)).toEqual(["@p1/alpha", "@p2/alpha"]);
   });
 
   it("refuses a name two providers serve and reports both", () => {

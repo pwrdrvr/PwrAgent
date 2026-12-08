@@ -76,6 +76,20 @@ const _incompleteStartReviewSpec: SchemaArbitrary<StartReviewToolArgs> = {
 };
 void _incompleteStartReviewSpec;
 
+const cancelTestTurn = (
+  registry: ReturnType<typeof createDesktopBackendRegistry>,
+  backend: AppServerBackendKind,
+  threadId: string,
+  turnId: string,
+) =>
+  registry.publishLocalEvent({
+    backend,
+    notification: {
+      method: "turn/cancelled",
+      params: { threadId, turnId, turn: { id: turnId, status: "cancelled", output: [] } },
+    },
+  });
+
 describe("start_review tool boundary parity and option forwarding", () => {
   it("exposes every policy-allowed StartReviewRequest field and target type in the advertised schema and excludes context-owned fields", () => {
     const tool = buildPwrAgentThreadOrchestrationToolDefinitions(undefined).find(
@@ -388,6 +402,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
       // One-off review settings must not overwrite the parent thread's own model/effort.
       expect(setModelSpy).not.toHaveBeenCalled();
     } finally {
+      await cancelTestTurn(registry, "codex", "codex-review-child", "turn-1");
       autoFixStartingSpy.mockRestore();
       await registry.close();
     }
@@ -524,6 +539,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
         },
       });
     } finally {
+      await cancelTestTurn(registry, "codex", "thread-1", "turn-1");
       await registry.close();
     }
   });
@@ -583,6 +599,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
         },
       });
     } finally {
+      await cancelTestTurn(registry, "codex", "thread-1", "turn-1");
       await registry.close();
     }
   });
@@ -787,6 +804,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
         },
       });
     } finally {
+      await cancelTestTurn(registry, "claude", claudeId, "turn-2");
       await registry.close();
       await rm(root, { recursive: true, force: true });
     }
@@ -922,6 +940,8 @@ describe("start_review tool boundary parity and option forwarding", () => {
         reasoningEffort: "high",
       });
     } finally {
+      await cancelTestTurn(registry, "codex", "thread-native", "turn-review-1");
+      await cancelTestTurn(registry, "codex", "codex-isolated-child", "turn-1");
       await registry.close();
     }
   });
@@ -1013,15 +1033,78 @@ describe("start_review tool boundary parity and option forwarding", () => {
           supportsFast: false,
           reasoningEfforts: ["medium", "high"],
         },
+        {
+          id: "gpt-6.1-noreason",
+          label: "GPT-6.1-NoReason",
+          supportsReasoning: false,
+          supportsFast: true,
+          reasoningEfforts: [],
+        },
       ],
     });
     const registry = createDesktopBackendRegistry({
       codexClient,
-      overlayStore: createOverlayStoreMock(),
+      overlayStore: createOverlayStoreMock({
+        overlays: {
+          "codex:thread-noreason": {
+            backend: "codex",
+            threadId: "thread-noreason",
+            model: "gpt-6.1-noreason",
+            extraLinkedDirectories: [],
+          },
+        },
+      }),
       pdfToolMcpServer: null,
       threadTitleGenerationService: null,
     });
     try {
+      // Omitting model validates reasoningEffort against overlay.model (supportsReasoning=false),
+      // not Codex's default model (gpt-6.1-slow, supportsReasoning=true).
+      await registry.publishLocalEvent({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thread-noreason", turnId: "turn-nr", turn: { id: "turn-nr" } },
+        },
+      });
+      const rejectedNoReason = await callRegistryMcpTool({
+        registry,
+        backend: "codex",
+        threadId: "thread-noreason",
+        turnId: "turn-nr",
+        tool: "start_review",
+        args: {
+          reasoningEffort: "high",
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(rejectedNoReason).toMatchObject({
+        isError: true,
+        structuredContent: { code: "invalid_arguments" },
+      });
+      // Compatible serviceTier + fastMode pair on a fast-capable model succeeds cleanly.
+      const validFastPair = await callRegistryMcpTool({
+        registry,
+        backend: "codex",
+        threadId: "thread-noreason",
+        turnId: "turn-nr",
+        tool: "start_review",
+        args: {
+          serviceTier: "FAST",
+          fastMode: true,
+          target: { type: "uncommittedChanges" },
+        },
+      });
+      expect(validFastPair.isError).not.toBe(true);
+      expect(validFastPair).toMatchObject({
+        structuredContent: {
+          status: "scheduled",
+          serviceTier: "fast",
+          fastMode: true,
+        },
+      });
+      await cancelTestTurn(registry, "codex", "thread-noreason", "turn-nr");
+
       await registry.publishLocalEvent({
         backend: "codex",
         notification: {
@@ -1071,6 +1154,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
         },
       });
     } finally {
+      await cancelTestTurn(registry, "codex", "thread-tier", "turn-1");
       await registry.close();
     }
   });
@@ -1167,6 +1251,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
       expect(addedTodos[0]?.detail).toContain("model=gpt-6.2-astra");
       expect(addedTodos[0]?.detail).toContain("effort=high");
     } finally {
+      await cancelTestTurn(registry, "codex", "thread-policy", "turn-1");
       setProviderAutomationPoliciesResolver(undefined);
       await registry.close();
     }

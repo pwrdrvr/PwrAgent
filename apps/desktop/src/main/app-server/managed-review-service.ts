@@ -128,7 +128,6 @@ import { refreshReviewBaseBranch } from "./review-base-branch";
 import { resolveReviewProvenance } from "./review-provenance";
 import {
   assertReviewWorkspaceMatchesAttachedPullRequest,
-  normalizeWorkspacePath,
   resolveLocalReviewWorktreeRoot,
 } from "./review-workspace-guard";
 import type { ThreadInfoStore } from "./thread-info-store";
@@ -3120,6 +3119,20 @@ export class ManagedReviewService {
           message: `${describeModel(selectedOption)} does not support serviceTier "ultrafast".`,
         };
       }
+      if ((normalizedTier === "fast" || normalizedTier === "priority") && fastMode === false) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `serviceTier "${normalizedTier}" conflicts with fastMode=false. Omit fastMode or pass fastMode=true.`,
+        };
+      }
+      if ((normalizedTier === "flex" || normalizedTier === "ultrafast") && fastMode === true) {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `serviceTier "${normalizedTier}" conflicts with fastMode=true. Omit fastMode or pass fastMode=false.`,
+        };
+      }
       resolvedServiceTier = normalizedTier;
     }
 
@@ -3265,17 +3278,26 @@ export class ManagedReviewService {
         || requestedReasoningEffort !== undefined
         || requestedServiceTier !== undefined
         || requestedFastMode !== undefined;
+      const primaryCwd = cwd && (backend === "codex" || backend === "claude")
+        ? await this.host().resolveThreadEnvironmentCwd(
+            backend, threadId, await this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
+          )
+        : undefined;
+      const anotherWorkspace = Boolean(
+        primaryCwd
+        && cwd
+        && normalizeLinkedDirectoryIdentityPath(primaryCwd) !== normalizeLinkedDirectoryIdentityPath(cwd),
+      );
+      if (backend === "codex" && anotherWorkspace && requestedRunMode === "codex-sub-agent") {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "PwrAgent Sub Agent is required for a secondary workspace.",
+        );
+      }
       let runMode = requestedRunMode;
       if (claudeOnlyTarget && runMode === undefined) {
         runMode = "claude-code-review";
       } else if (combined && runMode === undefined) {
-        const primaryCwd = claudeCodeReview && cwd
-          ? await this.host().resolveThreadEnvironmentCwd(
-              backend, threadId, await this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
-            )
-          : undefined;
-        const anotherWorkspace = primaryCwd && cwd
-          && normalizeWorkspacePath(primaryCwd) !== normalizeWorkspacePath(cwd);
         const allowClaudeForCombined =
           claudeCodeReview
           && (!requestedReviewBackend || requestedReviewBackend === "claude")
@@ -3285,12 +3307,23 @@ export class ManagedReviewService {
         runMode = "claude-code-review";
       } else if (
         runMode === undefined
-        && ((requestedReviewBackend && requestedReviewBackend !== backend) || hasExplicitModelArgs)
+        && (
+          (requestedReviewBackend && requestedReviewBackend !== backend)
+          || hasExplicitModelArgs
+          || (backend === "codex" && anotherWorkspace && target.type === "pullRequest")
+        )
       ) {
-        // One-off model/effort overrides with omitted runMode run in an isolated
-        // PwrAgent Sub Agent child so native Codex review/start does not mutate
-        // the live parent Codex thread's session settings.
+        // One-off model/effort overrides, cross-provider reviewers, and
+        // secondary-workspace PR reviews run in an isolated PwrAgent Sub Agent
+        // child so native Codex review/start neither mutates the live parent
+        // session nor rejects a linked workspace.
         runMode = "pwragent-sub-agent";
+      }
+      if (runMode === "claude-code-review" && anotherWorkspace) {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          "Claude Code reviews this thread's own workspace. Choose PwrAgent Sub Agent to review another project.",
+        );
       }
 
       // Choose the reviewer before queuing, while the tool can report an unavailable engine.
@@ -3341,6 +3374,10 @@ export class ManagedReviewService {
       if (!validatedModel.ok) {
         return threadOrchestrationFailure(validatedModel.code, validatedModel.message);
       }
+      // Re-check turn liveness and concurrent admission after async model/overlay
+      // validation so a dead turn cannot create a require_human_dispatch To-Do card.
+      const postValidationAdmission = checkAdmission();
+      if (postValidationAdmission) return postValidationAdmission;
       const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
         provider: reviewBackend,
         callerOrigin: "review_agent",
@@ -3424,7 +3461,7 @@ export class ManagedReviewService {
       );
       const includeReviewBackend =
         runMode !== "claude-code-review" && (reviewBackendDiffers || hasExplicitReviewerSettings);
-      const [prepared, ancestry] = await Promise.all([
+      const [preparedResult, ancestry] = await Promise.all([
         this.prepareReviewRequest({
           backend,
           threadId,
@@ -3439,9 +3476,19 @@ export class ManagedReviewService {
           ...(validatedModel.value.serviceTier ? { serviceTier: validatedModel.value.serviceTier } : {}),
           ...(validatedModel.value.fastMode !== undefined ? { fastMode: validatedModel.value.fastMode } : {}),
           ...(cwd ? { cwd } : {}),
-        }),
+        }).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
         this.host().readDelegatedTurnAncestry(request.context),
       ]);
+      if (!preparedResult.ok) {
+        return threadOrchestrationFailure(
+          "invalid_arguments",
+          preparedResult.error instanceof Error ? preparedResult.error.message : String(preparedResult.error),
+        );
+      }
+      const prepared = preparedResult.value;
       const diff = await this.resolveAgentReviewDiff(prepared);
       // Resolution yields to other calls and terminal events. Check and claim
       // together, before any new request can consume the same admission.

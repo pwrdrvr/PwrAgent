@@ -643,7 +643,7 @@ function normalizeModelReference(value: string): string {
 }
 
 function modelReferenceTokens(value: string): string[] {
-  return value.toLowerCase().match(/[a-z]+|\d+(?:\.\d+)*/g) ?? [];
+  return value.toLowerCase().match(/[a-z]+|\d+(?:[.-]\d+)*/g) ?? [];
 }
 
 function optionMatchesReferenceTokens(
@@ -663,16 +663,10 @@ function optionMatchesReferenceTokens(
     option.providerId,
     option.providerLabel,
   ].filter((name): name is string => Boolean(name));
-  const tokenSet = new Set(rawSources.flatMap(modelReferenceTokens));
-  const lowered = rawSources.map((source) => source.toLowerCase());
-  return queryTokens.every((token) => {
-    if (tokenSet.has(token)) return true;
-    if (!token.includes(".")) return false;
-    const dashed = token.replace(/\./g, "-");
-    const escaped = dashed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pattern = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`);
-    return lowered.some((source) => pattern.test(source));
-  });
+  const tokenSet = new Set(
+    rawSources.flatMap(modelReferenceTokens).map((token) => token.replace(/-/g, ".")),
+  );
+  return queryTokens.every((token) => tokenSet.has(token.replace(/-/g, ".")));
 }
 
 /**
@@ -710,7 +704,6 @@ export function resolveModelOptionReference<T extends {
   if (matches.length === 1) return { id: matches[0].id, candidates: matches };
   if (matches.length > 1) return { candidates: matches };
   const queryTokens = [...new Set(modelReferenceTokens(reference))];
-  if (queryTokens.length === 0) return { candidates: [] };
   const tokenMatches = options.filter((option) => optionMatchesReferenceTokens(option, queryTokens));
   return tokenMatches.length === 1
     ? { id: tokenMatches[0].id, candidates: tokenMatches }
