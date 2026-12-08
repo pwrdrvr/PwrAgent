@@ -1820,6 +1820,36 @@ describe("PluginsSettings", () => {
       expect(within(row).queryByText(/download through this connection/)).toBeNull();
     });
 
+    it("keeps the Linear setting on a signed-out Linear row, which says to sign in", async () => {
+      // The row withholds Offer and the rest of its policy until it is
+      // signed in, but a fresh paste still attaches images, so the switch
+      // that turns that off stays.
+      const api = managedApi([
+        linearConnection({ configured: false, state: "disconnected", enabled: false }),
+      ]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+
+      const row = await findLinearRow();
+      expect(within(row).getByRole("switch", {
+        name: "Attach images in text pasted from Linear",
+      })).toBeChecked();
+      expect(within(row).queryByRole("switch", { name: "Offer Linear to threads" })).toBeNull();
+      expect(within(row).getByText(/Sign in to Linear to attach older ones/)).toBeInTheDocument();
+    });
+
+    it("says to turn on the gateway, not to offer the connection, when the gateway is off", async () => {
+      const api = managedApi([linearConnection()]);
+      api.setLinearPasteImages = vi.fn(async () => undefined);
+      const snapshot = createSnapshot();
+      snapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as never;
+      render(<PluginsSettings desktopApi={api} snapshot={snapshot} />);
+
+      const row = await findLinearRow();
+      expect(within(row).getByText(/Turn on the managed MCP gateway/)).toBeInTheDocument();
+      expect(within(row).queryByText(/Offer this connection to threads/)).toBeNull();
+    });
+
     it("offers no Linear setting without a Linear connection that reports it", async () => {
       // A peer's list, or an older owner's, leaves the field off the row.
       const api = managedApi([managed(), linearConnection({ linearPasteImages: undefined })]);

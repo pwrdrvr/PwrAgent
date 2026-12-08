@@ -3906,6 +3906,40 @@ function ManagedMcpConnectionRow(props: {
   // A sign-in in flight holds this row only. Its switches wait for it, since
   // it replaces the credentials they describe; every other row stays live.
   const disabled = props.disabled || props.authorizing || transportBusy;
+  /*
+   * Profile-wide, so every Linear row shows the same value. A paste within
+   * five minutes of the copy needs no connection, so this stays on when no
+   * Linear connection is installed to show it, and it is offered even on a
+   * signed-out row: that row withholds the rest of its policy, but pastes
+   * still attach images. Older links are read through a signed-in
+   * connection offered to threads, behind a gateway that is on; the hint
+   * names whichever of those is missing.
+   */
+  const linearPasteImagesItem = props.onLinearPasteImagesChange ? (
+    <div className="settings-mcp-row__policy-item">
+      <SettingsSwitch
+        // Absent reads as on: an older owner answers without it.
+        checked={connection.linearPasteImages !== false}
+        disabled={disabled}
+        label="Attach images in text pasted from Linear"
+        onChange={props.onLinearPasteImagesChange}
+      />
+      <span className="settings-mcp-row__policy-text">
+        <span className="settings-mcp-row__policy-label">
+          Attach pasted images
+        </span>
+        <span className="settings-mcp-row__policy-hint">
+          {!connection.configured
+            ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Sign in to Linear to attach older ones."
+            : !props.gatewayEnabled
+              ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Turn on the managed MCP gateway to attach older ones."
+              : !connection.enabled
+                ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Offer this connection to threads to attach older ones."
+                : "Pasting an issue or description from Linear attaches its images. Links older than five minutes download through this connection."}
+        </span>
+      </span>
+    </div>
+  ) : null;
   // Setup happens in a terminal, so the operator comes back to this window
   // when it is done. Checking again then saves a trip to Refresh status. Only
   // while setup is unfinished: a refresh retires the connection's sessions.
@@ -4393,33 +4427,7 @@ function ManagedMcpConnectionRow(props: {
               </span>
             </div>
           ) : null}
-          {/*
-            * Profile-wide, so every Linear row shows the same value. A paste
-            * within five minutes of the copy needs no connection, so this
-            * stays on when no Linear connection is installed to show it;
-            * older links are read through a connection offered to threads.
-            */}
-          {props.onLinearPasteImagesChange ? (
-            <div className="settings-mcp-row__policy-item">
-              <SettingsSwitch
-                // Absent reads as on: an older owner answers without it.
-                checked={connection.linearPasteImages !== false}
-                disabled={disabled}
-                label="Attach images in text pasted from Linear"
-                onChange={props.onLinearPasteImagesChange}
-              />
-              <span className="settings-mcp-row__policy-text">
-                <span className="settings-mcp-row__policy-label">
-                  Attach pasted images
-                </span>
-                <span className="settings-mcp-row__policy-hint">
-                  {props.gatewayEnabled && connection.enabled && connection.configured
-                    ? "Pasting an issue or description from Linear attaches its images. Links older than five minutes download through this connection."
-                    : "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Offer this connection to threads to attach older ones."}
-                </span>
-              </span>
-            </div>
-          ) : null}
+          {linearPasteImagesItem}
           {boat ? (
             <BoatPolicyControls
               connection={connection}
@@ -4470,6 +4478,8 @@ function ManagedMcpConnectionRow(props: {
             </div>
           ) : null}
         </div>
+      ) : linearPasteImagesItem ? (
+        <div className="settings-mcp-row__policy">{linearPasteImagesItem}</div>
       ) : null}
     </article>
   );
