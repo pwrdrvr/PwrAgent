@@ -121,7 +121,7 @@ export function registerFederationPairingIpc(): void {
       };
     },
     getGatewaySecurityProbes: () =>
-      getDesktopFederationRuntime().gatewaySecurityProbes(),
+      getDesktopFederationRuntime().gatewaySecurityProbes?.(),
     onPairingEvent: (event) => {
       broadcastLocalMainWindowEvent(FEDERATION_PAIRING_EVENT_CHANNEL, event);
     },
@@ -134,7 +134,7 @@ export function registerFederationPairingIpc(): void {
   });
 
   pairingService = service;
-  getDesktopFederationRuntime().setPairingSessions(service.sessions);
+  getDesktopFederationRuntime().setPairingSessions?.(service.sessions);
 
   ipcMain.handle(
     FEDERATION_PAIRING_START_CHANNEL,
@@ -240,7 +240,7 @@ export function disposeFederationPairingIpc(): void {
   ipcMain.removeHandler(FEDERATION_PAIRING_CLAIM_CHANNEL);
   ipcMain.removeHandler(FEDERATION_CHECK_ROUTES_CHANNEL);
   if (pairingService) {
-    getDesktopFederationRuntime().setPairingSessions(undefined);
+    getDesktopFederationRuntime().setPairingSessions?.(undefined);
     pairingService.sessions.dispose();
     pairingService = undefined;
   }
