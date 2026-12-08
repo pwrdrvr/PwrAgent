@@ -1,0 +1,39 @@
+name: macOS release test experiment
+
+on:
+  push:
+    branches: [experiment/macos-release-test-stability]
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    name: ${{ matrix.order }}
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [baseline-first, candidate-first]
+    env:
+      ORDER: ${{ matrix.order }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Turn off Spotlight indexing
+        continue-on-error: true
+        run: sudo mdutil -a -i off
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Compare targeted Vitest outcomes
+        run: bash .github/experiments/macos-stability/compare.sh
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-stability-${{ matrix.order }}
+          path: .local/macos-stability-evidence/
