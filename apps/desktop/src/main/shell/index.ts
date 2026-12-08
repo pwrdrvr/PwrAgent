@@ -944,7 +944,7 @@ function installProfileFocusRequestWatcher(): void {
     {
       onFocus: (request) => {
         focusPwrAgentWindows();
-        if (request.deepLinkUrl) {
+        if (request?.deepLinkUrl) {
           handleFederationPairingDeepLinkUrl(request.deepLinkUrl);
         }
       },

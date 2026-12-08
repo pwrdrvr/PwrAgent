@@ -874,7 +874,7 @@ export function startProfileFocusRequestWatcher(
     homeDir?: string;
     intervalMs?: number;
     now?: () => number;
-    onFocus: (request: ProfileFocusRequestEvent) => void;
+    onFocus: (request?: ProfileFocusRequestEvent) => void;
   },
 ): ProfileFocusRequestWatcher {
   const normalizedProfileName = normalizeProfileName(profileName);
