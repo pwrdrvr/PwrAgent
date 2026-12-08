@@ -855,11 +855,14 @@ it("shows the saved Director destination and starts on that machine without a pi
     },
     dispatchDefaults: { thread: { backend: "codex" }, threadExecutionMode: "default" },
   };
-  const { onRun } = setup({ todo });
+  const { onRun, api } = setup({ todo });
   await settle();
   const machine = chip("Machine for the new thread") as HTMLButtonElement;
   expect(machine.textContent).toContain(WIN.label);
   expect(machine.disabled).toBe(true);
+  expect(api.listThreadTodoDispatchEnvironments.mock.calls).toEqual([[{
+    projectKey: ATLAS.key, federationTarget: { scope: "remote", instanceId: WIN.instanceId },
+  }]]);
   fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
   expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: WIN.instanceId });
 });

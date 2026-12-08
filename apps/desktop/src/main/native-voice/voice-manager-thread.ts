@@ -55,6 +55,7 @@ export async function retireLegacyVoiceManager(
 
 type Pending = {
   request: AppServerPendingRequestNotification;
+  turnId: string;
   resolve: (response: NativeVoiceResponse["response"]) => void;
 };
 
@@ -88,7 +89,7 @@ export class DirectorVoiceTurn {
         this.ended.add(turnId);
         this.active.delete(turnId);
         for (const pending of this.pending.values()) {
-          if (pending.request.params.turnId === turnId && !isNonBlockingInput(pending.request)) this.cancel(pending);
+          if (pending.turnId === turnId && !isNonBlockingInput(pending.request)) this.cancel(pending);
         }
         this.emit({ type: "turn", active: this.active.size > 0 });
         return turnId;
@@ -101,18 +102,18 @@ export class DirectorVoiceTurn {
   }
 
   request(request: AppServerPendingRequestNotification): Promise<unknown> {
-    const turnId = request.params.turnId;
-    // MCP elicitations can omit the turn correlation. Admit them only when
-    // this connection owns exactly one active turn on the worker.
-    const hasTurn = this.ownsTurn(turnId ?? undefined)
-      || (request.method === "mcpServer/elicitation/request" && turnId == null && !this.abandoned && this.active.size === 1);
-    if (!hasTurn) {
+    let turnId = request.params.turnId ?? undefined;
+    // Record the inferred turn so its completion also retires the question.
+    if (turnId === undefined && request.method === "mcpServer/elicitation/request" && this.active.size === 1) {
+      turnId = this.active.values().next().value;
+    }
+    if (!turnId || !this.ownsTurn(turnId)) {
       return Promise.resolve(buildHeadlessAutomationRequestCancelResponse(request));
     }
     const { requestId } = request.params;
     if (this.pending.has(requestId)) throw new Error("Duplicate Director voice request.");
     return new Promise<NativeVoiceResponse["response"]>((resolve) => {
-      this.pending.set(requestId, { request, resolve });
+      this.pending.set(requestId, { request, turnId, resolve });
       this.publishRequest();
     });
   }

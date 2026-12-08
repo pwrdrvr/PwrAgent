@@ -10,8 +10,8 @@ import { loadLocalNavigationQueryIndex } from "./navigation-query-source";
 
 const MAX_DIRECTORY_INDEX_BYTES = 8 * 1024 * 1024;
 
-/** Complete compact directory metadata for an explicit owner-local operation. */
-export async function readLocalNavigationDirectoryIndex(): Promise<NavigationDirectoryRow[]> {
+/** Complete compact directory metadata, optionally scoped to one owner directory. */
+export async function readLocalNavigationDirectoryIndex(projectKey?: string): Promise<NavigationDirectoryRow[]> {
   const pool = getDesktopNavigationQueryPool();
   const store = getDesktopNavigationQueryStore();
   const consumerId = `owner-directory-index:${randomUUID()}`;
@@ -26,7 +26,9 @@ export async function readLocalNavigationDirectoryIndex(): Promise<NavigationDir
         do {
           if (Date.now() >= deadlineAt) throw new Error("Directory inventory read deadline expired.");
           const request: NavigationQueryRequest = {
-            protocol: 2, consumer: "star-map", query: { kind: "directory-index" }, pageSize: 100,
+            protocol: 2, consumer: "star-map",
+            query: { kind: "directory-index", ...(projectKey ? { keys: [projectKey] } : {}) },
+            pageSize: 100,
             cursor: previous?.nextCursor, deadlineAt,
           };
           const page = await pool.read({ consumerId, request, load: async ({ signal }) => {

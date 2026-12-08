@@ -18,6 +18,7 @@ import {
   resolveCodexEnvironmentSelector,
 } from "../app-server/codex-environment-config.js";
 import {
+  findExactThreadTodoDirectory,
   findPeerThreadTodoProject,
   threadTodoProjectIdentity,
   type ThreadTodoProjectCandidate,
@@ -150,10 +151,10 @@ export async function resolveThreadTodoStartEnvironment(params: {
  * the default is that copy's preset.
  */
 export async function listThreadTodoDispatchEnvironments(
-  request: Pick<ListThreadTodoDispatchEnvironmentsRequest, "id" | "project" | "repositoryOnly">,
+  request: Pick<ListThreadTodoDispatchEnvironmentsRequest, "id" | "project" | "projectKey" | "repositoryOnly">,
   deps: {
     getTodo: (id: string) => ThreadTodo;
-    listProjects: () => Promise<ThreadTodoProjectCandidate[]>;
+    listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
     readThreadEnvironmentId: (thread: { backend: ThreadTodo["backend"]; threadId: string }) => Promise<string | undefined>;
     readProjectPresetId: (directoryKey: string) => Promise<string | undefined>;
     listOptions?: typeof listCodexEnvironmentOptions;
@@ -175,12 +176,22 @@ export async function listThreadTodoDispatchEnvironments(
     if (offered(presetId)) return { ...base, defaultEnvironmentId: presetId, defaultSource: "project" };
     return { ...base, defaultSource: "none" };
   };
+  const missing: ListThreadTodoDispatchEnvironmentsResponse = { projectFound: false, environments: [], defaultSource: "none" };
+  const describeExact = async (key: string | undefined): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
+    const project = key ? findExactThreadTodoDirectory(await deps.listProjects(key), key) : undefined;
+    return project
+      ? await describe({ cwd: project.path, project })
+      : missing;
+  };
   if (typeof request.id === "string") {
     const todo = deps.getTodo(request.id);
     if (!threadTodoStartActionForRun(todo.action, { startNewThread: true })) {
       throw new ThreadTodoError("invalid_arguments", "Only a handoff card has environments to choose.");
     }
     const project = threadTodoActionProject(todo);
+    if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
+      return await describeExact(todo.action.directorDestination.isLocal ? project?.key : undefined);
+    }
     if (request.repositoryOnly === true) {
       // Only the repository, which lets another machine find its copy under
       // another name. Environments are read there, not here.
@@ -202,6 +213,7 @@ export async function listThreadTodoDispatchEnvironments(
       ...(todo.targetProject ? {} : { threadEnvironmentId: () => deps.readThreadEnvironmentId(todo) }),
     });
   }
+  if (typeof request.projectKey === "string") return await describeExact(request.projectKey);
   if (!request.project || typeof request.project.label !== "string" || typeof request.project.path !== "string") {
     throw new ThreadTodoError("invalid_arguments", "Name the card or its project.");
   }
@@ -216,7 +228,7 @@ export async function listThreadTodoDispatchEnvironments(
     && candidate.localAvailability !== "unconfigured"
     && candidate.key === request.project!.key))
     ?? findPeerThreadTodoProject(request.project, candidates);
-  if (!counterpart) return { projectFound: false, environments: [], defaultSource: "none" };
+  if (!counterpart) return missing;
   return await describe({
     ...(counterpart.path ? { cwd: counterpart.path } : {}),
     project: { key: counterpart.key, label: counterpart.label },

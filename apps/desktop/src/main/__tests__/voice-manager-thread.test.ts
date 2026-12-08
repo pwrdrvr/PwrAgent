@@ -65,3 +65,34 @@ it("keeps nonblocking input answerable after the turn finishes and the worker re
   turn.respond({ sessionId: "director", requestId: "async-input", response });
   await expect(pending).resolves.toEqual(response);
 });
+
+async function replayTurnlessQuestion(terminal: "turn/completed" | "turn/cancelled", nextTurnStartsEarly: boolean) {
+  const emit = vi.fn();
+  const turn = new DirectorVoiceTurn(emit);
+  const threadId = "private-worker";
+  const start = (id: string) => turn.observe({ method: "turn/started", params: { threadId, turn: { id } } });
+  start("first");
+  const question = {
+    method: "mcpServer/elicitation/request" as const,
+    params: { threadId, turnId: null, requestId: "first-question", serverName: "server", mode: "form" as const, _meta: null, message: "Continue?" },
+  };
+  const pending = turn.request(question);
+  expect(emit).toHaveBeenLastCalledWith({ type: "request", request: question });
+  if (nextTurnStartsEarly) start("next");
+  turn.observe(terminal === "turn/completed"
+    ? { method: terminal, params: { threadId, turnId: "first", turn: { id: "first", status: "completed", output: [] } } }
+    : { method: terminal, params: { threadId, turnId: "first", turn: { id: "first", status: "cancelled", output: [] } } });
+  expect(() => turn.respond({ sessionId: "voice", requestId: "first-question", response: {} })).toThrow("no longer pending");
+  await expect(pending).resolves.toEqual({ action: "cancel", content: null, _meta: null });
+  if (!nextTurnStartsEarly) start("next");
+  expect(turn.ownsTurn("next")).toBe(true);
+  expect(emit.mock.calls.filter(([event]) => event.type === "request").at(-1)?.[0]).toEqual({ type: "request" });
+}
+
+it("retires a turnless MCP question with the turn that admitted it", () => replayTurnlessQuestion("turn/completed", false));
+
+it("keeps turnless questions scoped when start and terminal notices overlap", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom("turn/completed" as const, "turn/cancelled" as const), fc.boolean(), replayTurnlessQuestion,
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});

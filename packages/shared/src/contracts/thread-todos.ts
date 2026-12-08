@@ -993,6 +993,8 @@ export type ListThreadTodoDispatchEnvironmentsRequest = {
   /** Explicit `local` reads the gateway even in a remote viewer window. */
   federationTarget?: FederationTarget;
   id?: string;
+  /** Exact directory key on the named machine for a fixed Director destination. */
+  projectKey?: string;
   /**
    * The card's project, asked of another machine. Its repository identity,
    * from the card's owner, finds a copy filed under another name: PwrAgnt

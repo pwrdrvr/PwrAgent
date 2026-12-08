@@ -61,6 +61,7 @@ import { GithubPrFetcher } from "../pr-status/github-pr-fetcher.js";
 import { readPullRequestBase } from "../pr-status/pull-request-base-lookup";
 import { createThreadTodoStorage } from "../storage/desktop-runtime-storage.js";
 import {
+  findExactThreadTodoDirectory,
   findPeerThreadTodoProject,
   hydrateThreadTodosProjectIdentity,
   threadTodoProjectIdentity,
@@ -106,7 +107,7 @@ let service: ThreadTodoService | null = null;
 let feed: ThreadTodoFeed | null = null;
 let unsubscribeArchive: (() => void) | undefined;
 let readDefaultMergeMethod: (() => ThreadTodoMergeMethod) | undefined;
-let listProjectCandidates: (() => Promise<ThreadTodoProjectCandidate[]>) | undefined;
+let listProjectCandidates: ((key?: string) => Promise<ThreadTodoProjectCandidate[]>) | undefined;
 /**
  * Says why a thread may not offer a merge for a pull request yet, or nothing
  * when it may. Set by the PR review-offer coordinator; see
@@ -198,8 +199,8 @@ export async function listThreadTodoProjects(): Promise<ThreadTodoProject[]> {
 }
 
 /** The local Directories rows a card's project can match. Empty before install. */
-export async function listThreadTodoProjectCandidates(): Promise<ThreadTodoProjectCandidate[]> {
-  return await (listProjectCandidates?.() ?? []);
+export async function listThreadTodoProjectCandidates(key?: string): Promise<ThreadTodoProjectCandidate[]> {
+  return await (listProjectCandidates?.(key) ?? []);
 }
 
 /**
@@ -318,32 +319,25 @@ export async function resolveDirectorTodoProject(
   context: PwrAgentFederationContext,
   instanceId: string,
   projectKey: string,
-): Promise<{ project: ThreadTodoProject; destination: DirectorTodoDestination; backend?: AppServerBackendKind }> {
-  let cursor: string | undefined;
-  const cursors = new Set<string>();
-  do {
-    const response = await federation({
-      operation: "list_instance_projects",
-      context,
-      args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
-    });
-    if (!response.ok) throw new ThreadTodoError("invalid_arguments", response.error.message);
-    const listed = response.data as ListInstanceProjectsResult;
-    const row = listed.projects.find((project) => project.key === projectKey);
-    if (row && listed.instanceId === instanceId && row.kind === "directory"
-      && row.localAvailability !== "unconfigured" && row.path) {
-      return {
-        project: { key: row.key, label: row.label, path: row.path },
-        destination: { instanceId, instanceLabel: listed.instanceLabel, isLocal: listed.isLocal },
-        backend: row.backend,
-      };
-    }
-    cursor = listed.nextCursor;
-    if (cursor && cursors.has(cursor)) break;
-    if (cursor) cursors.add(cursor);
-    if (row || listed.complete) break;
-  } while (cursor);
-  throw new ThreadTodoError("invalid_arguments", "The named project is unavailable on that machine.");
+): Promise<{
+  project: ThreadTodoProject;
+  destination: DirectorTodoDestination;
+  backend?: AppServerBackendKind;
+  backends?: ListInstanceProjectsResult["backends"];
+}> {
+  const response = await federation({ operation: "list_instance_projects", context, args: { instanceId, projectKey } });
+  if (!response.ok) throw new ThreadTodoError("invalid_arguments", response.error.message);
+  const listed = response.data as ListInstanceProjectsResult;
+  const row = findExactThreadTodoDirectory(listed.projects, projectKey);
+  if (!row || listed.instanceId !== instanceId || !listed.complete || listed.nextCursor) {
+    throw new ThreadTodoError("invalid_arguments", "The named project is unavailable on that machine.");
+  }
+  return {
+    project: { key: row.key, label: row.label, path: row.path },
+    destination: { instanceId, instanceLabel: listed.instanceLabel, isLocal: listed.isLocal },
+    backend: row.backend,
+    backends: listed.backends,
+  };
 }
 
 /**
@@ -355,7 +349,7 @@ export function installThreadTodoRuntime(params: {
   registry: DesktopBackendRegistry;
   broadcast: (event: ThreadTodosChangedEvent) => void;
   /** The local Directories lens rows, for naming and filing projects. */
-  listProjects: () => Promise<ThreadTodoProjectCandidate[]>;
+  listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   readReviewStackHold?: ReviewAutoFixDispatcherDeps["readStackHold"];
   /** `[git] default_merge_method`. */
   readDefaultMergeMethod: () => ThreadTodoMergeMethod;
@@ -896,7 +890,7 @@ export function createThreadTodoRunners(params: {
    * This machine's Directories rows, whose origins find a card's project on
    * a peer that files it under another name.
    */
-  listProjects?: () => Promise<ThreadTodoProjectCandidate[]>;
+  listProjects?: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   /**
    * Where a card's steps become the started thread's own `plan` card. A
    * start without them, or whose raise fails, sends the prompt alone.
@@ -949,8 +943,8 @@ export function createThreadTodoRunners(params: {
     }
   };
   // Without them the peer is matched by name, as before.
-  const listLocalProjects = async (): Promise<ThreadTodoProjectCandidate[]> =>
-    await Promise.resolve().then(() => params.listProjects?.() ?? []).catch((error: unknown) => {
+  const listLocalProjects = async (key?: string): Promise<ThreadTodoProjectCandidate[]> =>
+    await Promise.resolve().then(() => params.listProjects?.(key) ?? []).catch((error: unknown) => {
       threadTodoLog.warn("could not list projects to match a peer's copy", {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -1042,9 +1036,8 @@ export function createThreadTodoRunners(params: {
             { backend: sourceBackend, threadId: sourceThreadId },
             source.parentThread,
           );
-      const directorProject = action.directorDestination
-        ? (await listLocalProjects()).find((entry) => entry.key === project?.key && entry.kind === "directory"
-            && entry.localAvailability !== "unconfigured" && entry.path)
+      const directorProject = action.directorDestination && project
+        ? findExactThreadTodoDirectory(await listLocalProjects(project.key), project.key)
         : undefined;
       if (action.directorDestination && !directorProject?.path) {
         throw new ThreadTodoError("not_found", "The Director proposal's project is unavailable.");
@@ -1204,49 +1197,52 @@ export function createThreadTodoRunners(params: {
               backend: sourceBackend,
               threadId: sourceThreadId,
             };
-            // Match against the complete list, including label matches that
-            // take precedence over a folder-name fallback on an earlier page.
-            // Read alongside the peer's pages: this machine's row names the
-            // repository the card's project clones.
-            const localProjects = listLocalProjects();
-            const candidates: ListInstanceProjectsResult["projects"] = [];
+            let counterpartKey: string;
+            let peerProjectBackend: AppServerBackendKind | undefined;
             let peerBackends: ListInstanceProjectsResult["backends"];
-            const cursors = new Set<string>();
-            let cursor: string | undefined;
-            let projects: ListInstanceProjectsResult;
-            do {
-              const listed = await federation({
-                operation: "list_instance_projects",
-                context,
-                args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
-              });
-              if (!listed.ok) throw new Error(listed.error.message);
-              projects = listed.data as ListInstanceProjectsResult;
-              if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
-                throw new Error("The peer project listing is not complete and cannot be continued.");
+            if (action.directorDestination) {
+              const exact = await resolveDirectorTodoProject(federation, context, instanceId, project.key);
+              counterpartKey = exact.project.key;
+              peerProjectBackend = exact.backend;
+              peerBackends = exact.backends;
+            } else {
+              // Match ordinary cards across all pages. A repository or label
+              // match can take precedence over an earlier folder-name match.
+              const localProjects = listLocalProjects();
+              const candidates: ListInstanceProjectsResult["projects"] = [];
+              const cursors = new Set<string>();
+              let cursor: string | undefined;
+              let projects: ListInstanceProjectsResult;
+              do {
+                const listed = await federation({
+                  operation: "list_instance_projects",
+                  context,
+                  args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
+                });
+                if (!listed.ok) throw new Error(listed.error.message);
+                projects = listed.data as ListInstanceProjectsResult;
+                if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
+                  throw new Error("The peer project listing is not complete and cannot be continued.");
+                }
+                peerBackends ??= projects.backends;
+                candidates.push(...projects.projects);
+                if (projects.complete) break;
+                cursor = projects.nextCursor!;
+                if (cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
+                cursors.add(cursor);
+              } while (cursor);
+              const identity = threadTodoProjectIdentity(project, await localProjects);
+              const counterpart = findPeerThreadTodoProject(identity, candidates);
+              if (!counterpart) {
+                const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
+                throw new Error(repository
+                  ? `${projects.instanceLabel} has no checkout of ${repository} (${project.label} here).`
+                  : `${projects.instanceLabel} has no project named ${project.label}.`);
               }
-              peerBackends ??= projects.backends;
-              candidates.push(...projects.projects);
-              if (projects.complete) break;
-              cursor = projects.nextCursor!;
-              if (cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
-              cursors.add(cursor);
-            } while (cursor);
-            // The peer may file the same checkout under another name, so
-            // match by the repository this machine's row says it clones.
-            const identity = threadTodoProjectIdentity(project, await localProjects);
-            const counterpart = action.directorDestination
-              ? candidates.find((entry) => entry.key === project.key && entry.kind === "directory"
-                  && entry.localAvailability !== "unconfigured")
-              : findPeerThreadTodoProject(identity, candidates);
-            if (!counterpart) {
-              const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
-              throw new Error(repository
-                ? `${projects.instanceLabel} has no checkout of ${repository} (${project.label} here).`
-                : `${projects.instanceLabel} has no project named ${project.label}.`);
+              counterpartKey = counterpart.key;
+              peerProjectBackend = candidates.find((entry) => entry.key === counterpartKey)?.backend;
             }
-            const peerProject = candidates.find((entry) => entry.key === counterpart.key);
-            const peerDestinationBackend = destinationSettings?.backend ?? peerProject?.backend;
+            const peerDestinationBackend = destinationSettings?.backend ?? peerProjectBackend;
             const peerBackend = peerDestinationBackend
               ? peerBackends?.find((entry) => entry.backend === peerDestinationBackend)
               : undefined;
@@ -1295,7 +1291,7 @@ export function createThreadTodoRunners(params: {
               context,
               args: {
                 instanceId,
-                projectKey: counterpart.key,
+                projectKey: counterpartKey,
                 input: peerPrompt,
                 executionMode,
                 ...(destinationSettings

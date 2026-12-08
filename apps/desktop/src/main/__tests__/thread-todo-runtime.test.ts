@@ -1335,19 +1335,18 @@ describe("thread to-do peer start access resolution", () => {
   });
 });
 
-it("resolves Director proposals by exact instance and project across pages", async () => {
+it("resolves Director proposals with a point lookup on the exact instance", async () => {
   const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
   const first = { key: "directory:/other", label: "Shared name", path: "/other", kind: "directory" as const, hasLaunchpad: false };
   const project = { ...first, key: "directory:/requested", path: "/requested" };
   const federation = vi.fn<PwrAgentFederationHandler>()
-    .mockResolvedValueOnce({ ok: true, data: { ...destination, projects: [first], complete: false, nextCursor: "page-2" } })
     .mockResolvedValueOnce({ ok: true, data: { ...destination, projects: [project], complete: true } });
   const context = { backend: "codex" as const, threadId: "private-director", turnId: "active" };
   await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).resolves.toMatchObject({
     project: { key: project.key, label: project.label, path: project.path }, destination,
   });
-  expect(federation).toHaveBeenLastCalledWith(expect.objectContaining({
-    args: expect.objectContaining({ cursor: "page-2", instanceId: "studio" }),
+  expect(federation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    args: { projectKey: project.key, instanceId: "studio" },
   }));
   federation.mockResolvedValueOnce({
     ok: true, data: { ...destination, instanceId: "different-machine", projects: [project], complete: true },
@@ -1355,20 +1354,26 @@ it("resolves Director proposals by exact instance and project across pages", asy
   await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).rejects.toThrow("unavailable");
 });
 
-it("dispatches an approved Director card to the exact peer project without reading a source thread", async () => {
+async function dispatchDirectorCard(pages: number, targetPage: number, wrongInstance = false) {
   const registry = {
     readThreadHandoffSettings: vi.fn(async () => FULL_ACCESS_SOL),
     buildThreadTodoMessageOrigin: buildThreadTodoMessageOrigin(),
   };
   const project = { key: "requested", label: "Repo", path: "/requested" };
+  const listProjects = vi.fn(async () => []);
   const federation = vi.fn<PwrAgentFederationHandler>(async (request) => {
     if (request.operation === "list_instance_projects") {
+      const { projectKey, cursor } = request.args as { projectKey?: string; cursor?: string };
+      const page = Number(cursor ?? 1);
+      const directory = { ...project, kind: "directory" as const, hasLaunchpad: true };
+      const keyed = projectKey !== undefined;
       return {
         ok: true, data: {
-          instanceId: "win", instanceLabel: "Studio", isLocal: false, complete: true,
-          projects: [
-            { key: "other", label: "Repo", path: "/other", kind: "directory", hasLaunchpad: true },
-            { ...project, kind: "directory", hasLaunchpad: true },
+          instanceId: wrongInstance ? "wrong" : "win", instanceLabel: "Studio", isLocal: false,
+          complete: keyed || page === pages, ...(!keyed && page < pages ? { nextCursor: String(page + 1) } : {}),
+          projects: keyed ? (projectKey === project.key && targetPage <= pages ? [directory] : []) : [
+            { key: `other-${page}`, label: "Repo", path: "/other", kind: "directory" as const, hasLaunchpad: true },
+            ...(page === targetPage ? [directory] : []),
           ],
         },
       };
@@ -1383,22 +1388,53 @@ it("dispatches an approved Director card to the exact peer project without readi
     registry: registry as unknown as ThreadTodoRunnerRegistry,
     federation,
     federationWithOrigin: origin,
-    listProjects: async () => [],
+    listProjects,
   });
-  await runners.startThreadOnInstance!({
+  const running = runners.startThreadOnInstance!({
     instanceId: "win", sourceBackend: "codex", sourceThreadId: "director-todo:opaque", project, crossProject: true,
     todo: CARD,
     action: { type: "start_thread", prompt: "Preserved spoken task", executionMode: "full-access",
       directorDestination: { instanceId: "win", instanceLabel: "Studio", isLocal: false },
     },
   });
+  if (targetPage > pages || wrongInstance) {
+    await expect(running).rejects.toThrow("The named project is unavailable on that machine.");
+    expect(origin).not.toHaveBeenCalled();
+  } else {
+    await running;
+    expect(origin).toHaveBeenCalledWith({ kind: "agent", operatorApproved: true, threadTodo: CARD });
+    expect(federation).toHaveBeenLastCalledWith(expect.objectContaining({
+      operation: "create_instance_thread",
+      args: expect.objectContaining({
+        instanceId: "win", projectKey: project.key, input: "Preserved spoken task", executionMode: "full-access", groupingMode: "none",
+      }),
+    }));
+  }
   expect(registry.readThreadHandoffSettings).not.toHaveBeenCalled();
   expect(registry.buildThreadTodoMessageOrigin).not.toHaveBeenCalled();
-  expect(origin).toHaveBeenCalledWith({ kind: "agent", operatorApproved: true, threadTodo: CARD });
-  expect(federation).toHaveBeenLastCalledWith(expect.objectContaining({
-    operation: "create_instance_thread",
-    args: expect.objectContaining({
-      instanceId: "win", projectKey: project.key, input: "Preserved spoken task", executionMode: "full-access", groupingMode: "none",
-    }),
-  }));
+  return {
+    peerPages: federation.mock.calls.filter(([request]) => request.operation === "list_instance_projects").length,
+    localListings: listProjects.mock.calls.length,
+  };
+}
+
+it("dispatches a Director card with one peer lookup and no local inventory reads", async () => {
+  const work = [];
+  for (const pages of [16, 32, 64]) work.push(await dispatchDirectorCard(pages, 2));
+  expect(work).toEqual(Array.from({ length: 3 }, () => ({ peerPages: 1, localListings: 0 })));
+});
+
+it("refuses a Director project returned by the wrong instance", async () => {
+  expect(await dispatchDirectorCard(2, 1, true)).toEqual({ peerPages: 1, localListings: 0 });
+});
+
+it("uses one lookup regardless of where the requested Director project sits in the peer inventory", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 24 }), fc.integer({ min: 1, max: 25 }),
+    async (pages, targetPage) => {
+      expect(await dispatchDirectorCard(pages, targetPage)).toEqual({
+        peerPages: 1, localListings: 0,
+      });
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
