@@ -514,6 +514,31 @@ const workbenchApi = {
     return captureScrollAnchor(scroller, "[data-entry-id]", "data-entry-id");
   },
 
+  async pinExpandedStickyHeader(): Promise<{ ok: boolean; distanceFromBottom: number }> {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    const group = scroller.querySelector<HTMLElement>(".transcript-work-phase-group[data-expanded=\"true\"]");
+    const header = group?.querySelector<HTMLElement>(":scope > .transcript-work-phase-group__header");
+    if (!group || !header) {
+      return { ok: false, distanceFromBottom: 0 };
+    }
+    const scrollerRect = scroller.getBoundingClientRect();
+    const groupRect = group.getBoundingClientRect();
+    const headerRect = header.getBoundingClientRect();
+    const bodySlack = Math.max(0, groupRect.height - headerRect.height);
+    const stickOffset = Math.min(20, Math.floor(bodySlack / 2));
+    scroller.scrollTop = Math.max(
+      0,
+      Math.round(scroller.scrollTop + (groupRect.top - scrollerRect.top) + stickOffset),
+    );
+    scroller.dispatchEvent(new Event("scroll"));
+    await nextFrames(3);
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    return {
+      ok: true,
+      distanceFromBottom: Math.max(0, maxScroll - scroller.scrollTop),
+    };
+  },
+
   captureTranscriptAnchor(preferredKey?: string | null): ScrollAnchorSnapshot {
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
     return captureScrollAnchor(scroller, "[data-entry-id]", "data-entry-id", preferredKey);

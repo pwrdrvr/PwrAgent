@@ -44,11 +44,13 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
         await page.evaluate((cfg) => window.uiInvariantsWorkbench!.mount(cfg), config);
         expect(pageErrors, "no uncaught page errors during mount").toEqual([]);
 
-        // Expand a work-phase group and scroll mid-transcript so both sticky headers
-        // and the jump-to-latest floating button are genuinely exercised.
-        await page.evaluate(() => window.uiInvariantsWorkbench!.scrollTranscriptToFraction(0.35));
+        // Expand the top work-phase group and pin its sticky header inside the
+        // scrollport while staying well above the bottom so both sticky headers
+        // and the jump-to-latest floating button are exercised regardless of OS font metrics.
         await page.getByRole("button", { name: "Previous work" }).first().click();
-        await page.evaluate(() => window.uiInvariantsWorkbench!.scrollTranscriptToFraction(0.35));
+        const pinned = await page.evaluate(() => window.uiInvariantsWorkbench!.pinExpandedStickyHeader());
+        expect(pinned.ok, "found and pinned expanded work-phase sticky header").toBe(true);
+        expect(pinned.distanceFromBottom, "kept jump-to-latest button visible").toBeGreaterThan(120);
 
         const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkAllSurfaceInvariants());
         expect(pageErrors).toEqual([]);
