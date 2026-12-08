@@ -128,7 +128,10 @@ describe("host path hardening scaling regressions", () => {
     }
   });
 
-  it("rejects UNC and POSIX virtual paths with zero realpath or open calls across all hardened entry points", async () => {
+  it("rejects unapproved UNC and native device paths before touching the target filesystem", async () => {
+    // Windows interprets /dev/fd as a disk path on the current drive.
+    const devicePath = (posix: string, windows: string) =>
+      process.platform === "win32" ? path.join(imagesDir, windows) : posix;
     const thread = {
       id: "t1",
       source: "codex",
@@ -148,18 +151,19 @@ describe("host path hardening scaling regressions", () => {
     // 1. Retained PDF reader & cover renderer (falsifies reverting pre-FS guard in withRetainedPdf).
     reset();
     await expect(readRetainedTranscriptPdf({ path: "//evil.example/share/a.pdf" })).rejects.toThrow();
-    await expect(renderRetainedTranscriptPdfCover({ path: "/dev/fd/3" })).rejects.toThrow();
+    await expect(renderRetainedTranscriptPdfCover({ path: devicePath("/dev/fd/3", "NUL.pdf") })).rejects.toThrow();
     expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
 
     // 2. Retained audio reader (falsifies reverting pre-FS guard in readRetainedTranscriptAudio).
     reset();
     await expect(readRetainedTranscriptAudio({ path: "//evil.example/share/a.wav" })).rejects.toThrow();
-    await expect(readRetainedTranscriptAudio({ path: "/dev/fd/3" })).rejects.toThrow();
+    await expect(readRetainedTranscriptAudio({ path: devicePath("/dev/fd/3", "NUL.wav") })).rejects.toThrow();
     expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
 
     // 3. Transcript image protocol resolver.
     reset();
-    const devImgUrl = `pwragent-image://file/${encodeURIComponent(pathToFileURL("/dev/fd/999.png").toString())}`;
+    const devImgFileUrl = pathToFileURL(devicePath("/dev/fd/999.png", "NUL.png")).href;
+    const devImgUrl = `pwragent-image://file/${encodeURIComponent(devImgFileUrl)}`;
     expect(await resolveTranscriptImageProtocolRequest(devImgUrl)).toMatchObject({ ok: false, status: 403 });
     expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
 
@@ -177,11 +181,14 @@ describe("host path hardening scaling regressions", () => {
       pullReader.readMarkdown({ path: "//evil.example/share/notes.md", thread: { backend: "codex", threadId: "t1" } }),
     ).rejects.toThrow();
     await expect(
-      pullReader.readMarkdown({ path: "/dev/fd/3.md", thread: { backend: "codex", threadId: "t1" } }),
+      pullReader.readMarkdown({
+        path: devicePath("/dev/fd/3.md", "NUL.md"),
+        thread: { backend: "codex", threadId: "t1" },
+      }),
     ).rejects.toThrow();
     expect({ realpath: fsCounters.realpath, open: fsCounters.open }).toEqual({ realpath: 0, open: 0 });
 
-    // 6. Transcript file resolution: zero `realpath` calls on rejected UNC/virtual targets
+    // 6. Transcript file resolution: zero `realpath` calls on rejected UNC/device targets
     // (resolveCanonicalPwragentRoots still runs up to 2 root checks, so verify only `open === 0`
     // and `realpath <= 2` across many rejected references).
     reset();
@@ -190,8 +197,8 @@ describe("host path hardening scaling regressions", () => {
         references: [
           "//evil.example/share/a.md",
           "//wsl.localhost/Ubuntu/home/user/b.md",
-          "/dev/fd/3",
-          "/proc/self/environ",
+          devicePath("/dev/fd/3", "NUL"),
+          devicePath("/proc/self/environ", "CON"),
         ],
       },
       [imagesDir],
