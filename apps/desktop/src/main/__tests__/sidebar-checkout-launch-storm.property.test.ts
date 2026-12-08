@@ -152,17 +152,28 @@ async function createMultiRepoFleet(repoCount: number, worktreesPerRepo: number)
 
 describe("sidebar stack-checkout Git launch storm regressions and scaling model", () => {
   let largeFleet: Awaited<ReturnType<typeof createMultiRepoFleet>>;
+  let generatedFleet: Awaited<ReturnType<typeof createMultiRepoFleet>>;
+  let generatedReplay: Promise<void> | undefined;
 
   // Register the linked worktrees before measuring the sidebar observations.
   // Every observation below still runs against real Git with a fresh reader.
   beforeAll(async () => {
     largeFleet = await createMultiRepoFleet(3, 10);
   });
+  beforeAll(async () => {
+    generatedFleet = await createMultiRepoFleet(2, 5);
+  });
   afterAll(async () => {
-    await largeFleet?.cleanup();
+    await Promise.all([largeFleet?.cleanup(), generatedFleet?.cleanup()]);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // A test deadline can reject before the property has unwound. Its
+    // checkout reads still own the isolated Git environment until then.
+    if (generatedReplay) {
+      await Promise.allSettled([generatedReplay]);
+      generatedReplay = undefined;
+    }
     vi.unstubAllEnvs();
   });
 
@@ -849,10 +860,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
     const restoreEnv = isolateProcessGitEnvironment();
     onTestFinished(() => restoreEnv());
 
-    const seeding = createMultiRepoFleet(2, 5);
-    onTestFinished(async () => (await seeding.catch(() => undefined))?.cleanup());
-    const fleet = await seeding;
-    signal.throwIfAborted();
+    const fleet = generatedFleet;
 
     vi.stubEnv("HOME", fleet.home);
     vi.stubEnv("USERPROFILE", fleet.home);
@@ -873,11 +881,12 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
       fc.array(stepArb, { minLength: 5, maxLength: 8, size: "max" }),
     );
 
-    await fc.assert(
+    generatedReplay = fc.assert(
       fc.asyncProperty(scenarioArb, async ([mode, budget, steps]) => {
         await replaySidebarModel(fleet, mode, budget, steps, signal);
       }),
       { numRuns: 3 },
     );
+    await generatedReplay;
   });
 });
