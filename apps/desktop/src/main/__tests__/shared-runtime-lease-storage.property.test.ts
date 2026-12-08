@@ -117,9 +117,15 @@ it("matches an independent owner model across WAL connections, clocks, death, PI
             const owner = prior.ownerInstanceId;
             const immediate = command.kind !== "mcp" && command.immediate;
             if (exited.has(owner)) {
-              const deadline = exited.get(owner)! + (immediate ? 0 : RUNTIME_LEASE_DEAD_OWNER_GRACE_MS);
-              prior.expiresAt = deadline;
-              held = now < deadline;
+              if (immediate) {
+                held = false;
+              } else {
+                const exitedAt = Math.min(exited.get(owner)!, now);
+                exited.set(owner, exitedAt);
+                const deadline = exitedAt + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
+                prior.expiresAt = deadline;
+                held = now < deadline;
+              }
             } else if (alive.get(owner)) held = true;
             else {
               exited.set(owner, now);

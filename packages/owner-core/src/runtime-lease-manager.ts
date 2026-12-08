@@ -1,3 +1,4 @@
+import path from "node:path";
 import { RUNTIME_LEASE_DEAD_OWNER_GRACE_MS } from "./runtime-lease-storage";
 import type {
   AppRuntimeInstanceRecord,
@@ -115,6 +116,9 @@ export class RuntimeLeaseManager {
     effectiveMessagingEnabled: boolean;
     disabledReason?: AppRuntimeMessagingDisabledReason;
   }): void {
+    if (this.instanceExited) {
+      return;
+    }
     const now = this.now();
     if (!this.instanceRecorded) {
       this.store.recordInstanceStart({
@@ -140,6 +144,23 @@ export class RuntimeLeaseManager {
   }
 
   acquire(kind: RuntimeLeaseKind, claim: RuntimeLeaseClaim = "runtime"): RuntimeLeaseAcquireResult {
+    if (this.instanceExited) {
+      this.heldLeases.delete(kind);
+      this.claims.delete(kind);
+      const lease = this.readLease(kind);
+      const fallbackCwdHint = this.getInstance()?.cwdHint ?? sanitizeCwdHint(this.cwd);
+      return {
+        acquired: false,
+        holder: lease?.status === "active"
+          ? this.describeLeaseHolder(lease)
+          : {
+              instanceId: this.instanceId,
+              processId: this.processId,
+              ...(fallbackCwdHint ? { cwdHint: fallbackCwdHint } : {}),
+              startedAt: this.startedAt,
+            },
+      };
+    }
     // Repeated thread operations only read the held lease. Service acquisition
     // retains its original persistence lifecycle and write budget.
     if (claim === "thread_owner" && this.snapshot(kind).leaseHeld) {
@@ -187,7 +208,8 @@ export class RuntimeLeaseManager {
   snapshot(kind: RuntimeLeaseKind): RuntimeLeaseSnapshot {
     const lease = this.readLease(kind);
     const leaseHeld =
-      lease?.status === "active"
+      !this.instanceExited
+      && lease?.status === "active"
       && lease.ownerInstanceId === this.instanceId
       && this.heldLeases.has(kind);
     if (!leaseHeld) {
@@ -219,12 +241,17 @@ export class RuntimeLeaseManager {
     if (!lease || lease.status !== "active") return true;
     const owner = this.store.getInstance(lease.ownerInstanceId);
     if (!owner) {
-      return lease.expiresAt === Number.MAX_SAFE_INTEGER || this.now() >= lease.expiresAt;
+      const now = this.now();
+      return lease.expiresAt === Number.MAX_SAFE_INTEGER
+        || now >= lease.expiresAt
+        || lease.expiresAt > now + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
     }
     if (this.isOwnerAlive(owner)) return false;
+    const now = this.now();
     return owner.exitedAt === undefined
+      || owner.exitedAt > now
       || this.ownerIsConclusivelyGone(owner)
-      || this.now() >= owner.exitedAt + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
+      || now >= owner.exitedAt + RUNTIME_LEASE_DEAD_OWNER_GRACE_MS;
   }
 
   private holderIsAlive(lease: MessagingRuntimeLeaseRecord): boolean {
@@ -233,10 +260,13 @@ export class RuntimeLeaseManager {
   }
 
   markExited(): void {
-    if (!this.instanceRecorded || this.instanceExited) {
+    const wasExited = this.instanceExited;
+    this.instanceExited = true;
+    this.heldLeases.clear();
+    this.claims.clear();
+    if (!this.instanceRecorded || wasExited) {
       return;
     }
-    this.instanceExited = true;
     this.store.markInstanceExited({
       instanceId: this.instanceId,
       now: this.now(),
@@ -244,7 +274,7 @@ export class RuntimeLeaseManager {
   }
 
   ensureInstanceRecorded(): void {
-    if (this.instanceRecorded) {
+    if (this.instanceExited || this.instanceRecorded) {
       return;
     }
     this.recordMessagingState({
@@ -319,5 +349,11 @@ export class RuntimeLeaseManager {
       ...(holder?.startedAt ? { startedAt: holder.startedAt } : {}),
     };
   }
+}
+
+function sanitizeCwdHint(cwd: string | undefined): string | undefined {
+  const value = cwd?.trim();
+  if (!value) return undefined;
+  return path.basename(value).slice(0, 120) || undefined;
 }
 

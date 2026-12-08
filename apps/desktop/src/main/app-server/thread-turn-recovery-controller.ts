@@ -158,19 +158,28 @@ export class ThreadTurnRecoveryController {
     );
   }
 
-  /** Applies patched settings changes to any currently armed threads affected by the patch. */
+  /** Applies patched settings changes to any tracked threads affected by the patch. */
   observeSettingsChanged(patch?: Partial<DesktopTurnRecoverySettings>): void {
     if (this.disposed) return;
     const effective = patch ?? this.readSettings();
+    if (effective.transientErrorAutoRetry !== false && effective.rateLimitAutoContinue !== false) {
+      return;
+    }
     for (const entry of this.threads.values()) {
-      const affected =
-        entry.state.phase === "armed"
-        && ((entry.state.mode === "transient-error" && effective.transientErrorAutoRetry === false)
-          || (entry.state.mode === "rate-limit" && effective.rateLimitAutoContinue === false));
-      if (!affected) continue;
-      this.enqueueKnown(entry.backend, entry.threadId, (target) =>
-        this.apply(target, { kind: "policy-updated", policy: effective }),
-      );
+      this.enqueueKnown(entry.backend, entry.threadId, (target) => {
+        const current = this.readSettings();
+        const policy: Partial<DesktopTurnRecoverySettings> = {};
+        if (effective.transientErrorAutoRetry === false && !current.transientErrorAutoRetry) {
+          policy.transientErrorAutoRetry = false;
+        }
+        if (effective.rateLimitAutoContinue === false && !current.rateLimitAutoContinue) {
+          policy.rateLimitAutoContinue = false;
+        }
+        if (policy.transientErrorAutoRetry !== false && policy.rateLimitAutoContinue !== false) {
+          return;
+        }
+        return this.apply(target, { kind: "policy-updated", policy });
+      });
     }
   }
 
@@ -187,7 +196,6 @@ export class ThreadTurnRecoveryController {
     let result: ThreadTurnRecoveryControlResult = { status: null };
     let controlError: string | undefined;
     await this.enqueueAsync(params.backend, params.threadId, async (entry) => {
-      const now = this.now();
       switch (params.action) {
         case "cancel":
           await this.apply(entry, { kind: "cancel" });
@@ -197,7 +205,9 @@ export class ThreadTurnRecoveryController {
           break;
         case "arm": {
           const context = await this.safeContext(entry);
-          const dispatched = await this.apply(entry, { kind: "arm", now, context });
+          if (this.disposed) return;
+          const dispatched = await this.apply(entry, { kind: "arm", now: this.now(), context });
+          if (this.disposed) return;
           if (dispatched?.error) {
             controlError = dispatched.error;
             return;
@@ -212,11 +222,13 @@ export class ThreadTurnRecoveryController {
         }
         case "retry-now": {
           const context = await this.safeContext(entry);
+          if (this.disposed) return;
           if (context.turnRunning) {
             controlError = "Cannot retry while a turn is already running.";
             return;
           }
-          const dispatched = await this.apply(entry, { kind: "retry-now", now, context });
+          const dispatched = await this.apply(entry, { kind: "retry-now", now: this.now(), context });
+          if (this.disposed) return;
           if (dispatched?.error) {
             controlError = dispatched.error;
             return;
@@ -228,6 +240,7 @@ export class ThreadTurnRecoveryController {
           return;
         }
       }
+      if (this.disposed) return;
       result = {
         status: projectTurnRecoveryStatus(entry.threadId, entry.state) ?? null,
       };
@@ -263,8 +276,11 @@ export class ThreadTurnRecoveryController {
         const turnId = failed.turnId ?? failed.turn?.id;
         const turnError = failed.turn?.error;
         this.enqueue(event.backend, threadId, async (entry) => {
-          const now = this.now();
           const model = await this.safeResolveModel(entry);
+          if (this.disposed) return;
+          const context = await this.safeContext(entry, { ended: true });
+          if (this.disposed) return;
+          const now = this.now();
           const rateLimits = this.host.resolveBackendRateLimits(entry.backend);
           const failure = classifyTurnFailure({
             backend: entry.backend,
@@ -280,7 +296,6 @@ export class ThreadTurnRecoveryController {
             ...(turnError?.rateLimitResetAt !== undefined ? { rateLimitResetAt: turnError.rateLimitResetAt } : {}),
             ...(rateLimits ? { rateLimits } : {}),
           });
-          const context = await this.safeContext(entry, { ended: true });
           await this.apply(entry, {
             kind: "turn-failed",
             failure,
@@ -385,10 +400,11 @@ export class ThreadTurnRecoveryController {
         ) {
           return;
         }
+        const model = await this.safeResolveModel(target);
+        if (this.disposed) return;
         const rateLimits = this.host.resolveBackendRateLimits(target.backend);
         if (!rateLimits || rateLimits.length === 0) return;
         const now = this.now();
-        const model = await this.safeResolveModel(target);
         // Only refresh from actually depleted windows so a post-reset snapshot
         // (`usedPercent: 0%` with a new +5h window) never pushes an armed thread back.
         const resetAt = selectUsageLimitResetAt({
@@ -530,10 +546,12 @@ export class ThreadTurnRecoveryController {
     entry: ThreadEntry,
     input: TurnRecoveryInput,
   ): Promise<{ turnId?: string; error?: string } | undefined> {
+    if (this.disposed) return undefined;
     const step = stepTurnRecovery(entry.state, input, this.policy());
     entry.state = step.state;
     this.syncTimer(entry);
     await this.publishStatusIfChanged(entry);
+    if (this.disposed) return undefined;
 
     let dispatched: { turnId?: string; error?: string } | undefined;
     if (step.command) {
@@ -613,7 +631,7 @@ export class ThreadTurnRecoveryController {
   }
 
   private syncTimer(entry: ThreadEntry): void {
-    if (entry.state.phase !== "armed" || entry.state.scheduledAt === undefined) {
+    if (this.disposed || entry.state.phase !== "armed" || entry.state.scheduledAt === undefined) {
       this.clearTimer(entry);
       return;
     }
@@ -636,12 +654,14 @@ export class ThreadTurnRecoveryController {
       if (this.disposed) return;
       this.enqueueKnown(entry.backend, entry.threadId, async (target) => {
         const context = await this.safeContext(target);
+        if (this.disposed) return;
         await this.apply(target, { kind: "tick", now: this.now(), context });
       });
     }, delay);
   }
 
   private async publishStatusIfChanged(entry: ThreadEntry): Promise<void> {
+    if (this.disposed) return;
     const status = projectTurnRecoveryStatus(entry.threadId, entry.state);
     const payload: AppServerThreadTurnRecoveryStatus = status ?? {
       threadId: entry.threadId,
