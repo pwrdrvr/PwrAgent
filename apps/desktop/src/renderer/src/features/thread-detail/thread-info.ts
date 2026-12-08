@@ -169,6 +169,18 @@ export type ThreadInfoRowFacts = {
   snoozed?: boolean;
 };
 
+/** A row of a sidebar row's card, named so the chip it answers for can point at it. */
+export type ThreadInfoFact =
+  | "folder"
+  | "machine"
+  | "branch"
+  | "base"
+  | "dirty"
+  | "todos"
+  | "pr"
+  | "model"
+  | "context";
+
 export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWindow"]> & {
   /** Compaction threshold as a percent of the effective window, when an auto-compaction rule applies. */
   compactAtPercent?: number;

@@ -35,6 +35,7 @@ import {
   threadInfoOwner,
   type ThreadInfoCost,
   type ThreadInfoFacts,
+  type ThreadInfoFact,
   type ThreadInfoRowFacts,
 } from "./thread-info";
 
@@ -127,6 +128,10 @@ export function ThreadInfoCard(props: {
   onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
   onShowTodos?: () => void;
+  /** The row the pointer is on in the sidebar row: its chip's card row is marked. */
+  pointedFact?: ThreadInfoFact;
+  /** Flips on each arrival, so the mark's one glow plays again. */
+  pointedPulse?: "odd" | "even";
 }) {
   const { link, info } = props;
   const now = props.now ?? Date.now();
@@ -182,6 +187,8 @@ export function ThreadInfoCard(props: {
         onCopyFolder={props.onCopyFolder}
         onOpenPullRequest={props.onOpenPullRequest}
         onShowTodos={props.onShowTodos}
+        pointedFact={props.pointedFact}
+        pointedPulse={props.pointedPulse}
       />
     );
   }
@@ -358,8 +365,15 @@ function ThreadInfoRowLayout(props: {
   onCopyFolder?: () => void;
   onOpenPullRequest?: () => void;
   onShowTodos?: () => void;
+  pointedFact?: ThreadInfoFact;
+  pointedPulse?: "odd" | "even";
 }) {
   const { row, cost } = props;
+  // A row is marked while the sidebar chip it answers for is pointed at.
+  const fact = (name: ThreadInfoFact): { fact: ThreadInfoFact; pointed?: "odd" | "even" } => ({
+    fact: name,
+    ...(props.pointedFact === name ? { pointed: props.pointedPulse ?? "odd" } : {}),
+  });
   // Which fact row last copied, for its brief "Copied".
   const [copied, setCopied] = useState<"branch" | "folder">();
   const copiedTimer = useRef<number | undefined>(undefined);
@@ -402,6 +416,7 @@ function ThreadInfoRowLayout(props: {
       <div className="thread-info-card__facts">
         {primary ? (
           <FactTarget
+            {...fact("folder")}
             shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
               row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`
             }`}
@@ -427,13 +442,14 @@ function ThreadInfoRowLayout(props: {
             </span>
           </FactTarget>
         ) : null}
-        <div className="thread-info-card__fact">
+        <FactRow {...fact("machine")}>
           <ServerIcon aria-hidden="true" size={13} />
           <span className="thread-info-card__fact-value">{row.machine.label}</span>
           <span className="thread-info-card__fact-meta">{row.machine.local ? "this machine" : "peer"}</span>
-        </div>
+        </FactRow>
         {row.branch ? (
           <FactTarget
+            {...fact("branch")}
             shows={`${row.branch.name}, ${row.branch.kind}`}
             action="Copy branch name"
             onActivate={copyFrom("branch", props.onCopyBranch)}
@@ -455,7 +471,7 @@ function ThreadInfoRowLayout(props: {
           </FactTarget>
         ) : null}
         {row.base ? (
-          <div className="thread-info-card__fact">
+          <FactRow {...fact("base")}>
             <CommitIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value thread-info-card__fact-value--wrap">
               {formatBaseDrift(row.base)}
@@ -466,10 +482,10 @@ function ThreadInfoRowLayout(props: {
                 deletions={row.base.diff.deletions}
               />
             ) : <span />}
-          </div>
+          </FactRow>
         ) : null}
         {row.dirty ? (
-          <div className="thread-info-card__fact">
+          <FactRow {...fact("dirty")}>
             <EditsIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value">{formatUncommitted(row.dirty)}</span>
             {row.dirty.additions > 0 || row.dirty.deletions > 0 ? (
@@ -478,10 +494,11 @@ function ThreadInfoRowLayout(props: {
                 deletions={row.dirty.deletions}
               />
             ) : <span />}
-          </div>
+          </FactRow>
         ) : null}
         {row.todos ? (
           <FactTarget
+            {...fact("todos")}
             shows={`${row.todos.lead}, ${formatOpenItemCount(row.todos)}`}
             action={`Show ${row.todos.noun}s${
               row.todos.unread > 0 ? `, ${row.todos.unread.toLocaleString()} unread` : ""
@@ -504,6 +521,7 @@ function ThreadInfoRowLayout(props: {
         ) : null}
         {pr ? (
           <FactTarget
+            {...fact("pr")}
             shows={`#${pr.pr.number}${pr.more > 0 ? ` +${pr.more}` : ` · ${prStatusLabel(pr.pr)}`}, ${prState}`}
             action={pr.more > 0
               ? `Show ${pr.more + 1} pull requests, #${pr.pr.number} leading`
@@ -526,16 +544,16 @@ function ThreadInfoRowLayout(props: {
           </FactTarget>
         ) : null}
         {row.model ? (
-          <div className="thread-info-card__fact">
+          <FactRow {...fact("model")}>
             <PricingIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value">{row.model}</span>
             <span className="thread-info-card__fact-meta">
               {cost.state === "loading" ? <span className="thread-info-card__skeleton thread-info-card__skeleton--small" /> : costLabel}
             </span>
-          </div>
+          </FactRow>
         ) : null}
         {row.context ? (
-          <div className="thread-info-card__fact">
+          <FactRow {...fact("context")}>
             <ActivityIcon aria-hidden="true" size={13} />
             <span className="thread-info-card__fact-value">
               Context {formatCompactTokens(row.context.totalTokens)} of {formatCompactTokens(row.context.modelContextWindow)}
@@ -553,7 +571,7 @@ function ThreadInfoRowLayout(props: {
               </span>
             </span>
             <span className="thread-info-card__fact-meta">{Math.round(contextPercent)}%</span>
-          </div>
+          </FactRow>
         ) : null}
       </div>
       {props.actions}
@@ -574,12 +592,22 @@ const FACT_TEXT_GAP = " ";
  * 2.5.3, Label in Name: voice control users say what they see), then says
  * what activating it does.
  */
-function FactTarget(props: { shows: string; action: string; onActivate?: () => void; children: ReactNode }) {
-  if (!props.onActivate) return <div className="thread-info-card__fact">{props.children}</div>;
+function FactTarget(props: {
+  fact: ThreadInfoFact;
+  pointed?: "odd" | "even";
+  shows: string;
+  action: string;
+  onActivate?: () => void;
+  children: ReactNode;
+}) {
+  if (!props.onActivate) {
+    return <FactRow fact={props.fact} pointed={props.pointed}>{props.children}</FactRow>;
+  }
   return (
     <button
       aria-label={`${props.shows}. ${props.action}`}
-      className="thread-info-card__fact thread-info-card__fact--target"
+      className={factClassName(props.pointed, "thread-info-card__fact thread-info-card__fact--target")}
+      data-fact={props.fact}
       tabIndex={-1}
       type="button"
       onClick={props.onActivate}
@@ -587,4 +615,18 @@ function FactTarget(props: { shows: string; action: string; onActivate?: () => v
       {props.children}
     </button>
   );
+}
+
+function FactRow(props: { fact: ThreadInfoFact; pointed?: "odd" | "even"; children: ReactNode }) {
+  return (
+    <div className={factClassName(props.pointed, "thread-info-card__fact")} data-fact={props.fact}>
+      {props.children}
+    </div>
+  );
+}
+
+function factClassName(pointed: "odd" | "even" | undefined, base: string): string {
+  return pointed
+    ? `${base} thread-info-card__fact--pointed thread-info-card__fact--pointed-${pointed}`
+    : base;
 }

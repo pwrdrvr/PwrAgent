@@ -75,3 +75,30 @@ for (const theme of ["dark", "light"]) {
     expect(results.violations.map((violation) => violation.id)).toEqual([]);
   });
 }
+
+// A pointed-at chip's row reads as marked, its arrival glow is not cut off by
+// the card, and it plays only for viewers who allow motion.
+for (const motion of ["no-preference", "reduce"] as const) {
+  test(`thread card marks the pointed row (motion: ${motion})`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: motion });
+    await page.goto("/thread-info-card.html?scenario=unpushed&pointed=base");
+    const card = page.getByTestId("card");
+    await expect(card).toBeVisible();
+    const state = await card.evaluate((element) => {
+      const marked = element.querySelector<HTMLElement>("[data-fact=base]")!;
+      const plain = element.querySelector<HTMLElement>("[data-fact=machine]")!;
+      const box = element.getBoundingClientRect();
+      const row = marked.getBoundingClientRect();
+      return {
+        markedBackground: getComputedStyle(marked).backgroundColor,
+        plainBackground: getComputedStyle(plain).backgroundColor,
+        animations: marked.getAnimations().length,
+        // The 3px glow ring around the row, inside the card's own box.
+        ringInside: row.left - 3 >= box.left && row.right + 3 <= box.right,
+      };
+    });
+    expect(state.markedBackground).not.toBe(state.plainBackground);
+    expect(state.ringInside).toBe(true);
+    expect(state.animations).toBe(motion === "reduce" ? 0 : 1);
+  });
+}

@@ -53,6 +53,7 @@ import {
   threadInfoFacts,
   type ThreadInfoContext,
   type ThreadInfoCost,
+  type ThreadInfoFact,
   type ThreadInfoRowFacts,
 } from "../thread-detail/thread-info";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
@@ -137,6 +138,12 @@ export type SidebarThreadCardHandle = {
   getElement: () => HTMLElement | null;
   /** A press anywhere: a card still waiting out its delay never opens. */
   cancelPending: () => void;
+  /**
+   * The pointer is over `row` (a thread row's target), on a chip that answers
+   * for this card row, or on none (`undefined`). The card marks that row while
+   * it shows `row`, so a fact reads as the one about the chip pointed at.
+   */
+  point: (row: HTMLElement, fact: ThreadInfoFact | undefined) => void;
 };
 
 /**
@@ -175,6 +182,16 @@ export const SidebarThreadCardHost = forwardRef<
   const pendingRef = useRef(false);
   if (visible) pendingRef.current = false;
   const [shown, setShown] = useState<{ threadKey: string; row: HTMLElement }>();
+  // The card row a pointed-at chip answers for, and the thread row it is on:
+  // a row crossed on the way to another row's card marks nothing there.
+  // `arrivals` counts changes, so the glow replays each time.
+  const [pointed, setPointed] = useState<{
+    row?: HTMLElement;
+    fact?: ThreadInfoFact;
+    arrivals: number;
+  }>({ arrivals: 0 });
+  const pointedRef = useRef(pointed);
+  pointedRef.current = pointed;
   // The row whose card is up (or about to be): its own chips are on the way
   // to the card, so crossing one keeps this card (`HoverCardBridge.holds`).
   const heldRowRef = useRef<HTMLElement | null>(null);
@@ -192,6 +209,8 @@ export const SidebarThreadCardHost = forwardRef<
     if (visible) return;
     window.clearTimeout(swapTimerRef.current);
     swapTimerRef.current = undefined;
+    // A card opened again (by keyboard, say) marks nothing until pointed at.
+    setPointed((current) => current.fact === undefined ? current : { arrivals: current.arrivals });
   }, [visible]);
   useEffect(() => () => window.clearTimeout(swapTimerRef.current), []);
   const crossingRowRef = useRef<HTMLElement | null>(null);
@@ -210,6 +229,8 @@ export const SidebarThreadCardHost = forwardRef<
         thread={thread}
         facts={optionsRef.current.rowFacts(thread)}
         actions={optionsRef.current.actionsFor(thread, row)}
+        pointedFact={pointedRef.current.row === row ? pointedRef.current.fact : undefined}
+        pointedPulse={pointedRef.current.arrivals % 2 ? "odd" : "even"}
         onDone={hide}
         onLayoutChange={redraw}
         onPeerApplicationsReady={redraw}
@@ -225,7 +246,7 @@ export const SidebarThreadCardHost = forwardRef<
     if (next) update(next, keep ? { keep } : undefined);
     else hide();
   });
-  useEffect(() => { redraw(); }, [props.options, shown, visible, redraw]);
+  useEffect(() => { redraw(); }, [props.options, pointed, shown, visible, redraw]);
 
   // The row's card is its description while it is up.
   useEffect(() => {
@@ -315,6 +336,11 @@ export const SidebarThreadCardHost = forwardRef<
         hide();
       },
       getElement,
+      point: (row, fact) => {
+        setPointed((current) => current.row === row && current.fact === fact
+          ? current
+          : { row, fact, arrivals: current.arrivals + 1 });
+      },
       cancelPending: () => {
         cancelSwap();
         if (!pendingRef.current) return;
@@ -414,6 +440,14 @@ export function useSidebarThreadCardTriggers(
     const onMouseOver = (event: MouseEvent): void => {
       const shell = rowShellOf(event.target);
       if (!shell) return;
+      // Which of the card's rows the chip under the pointer is about.
+      const chip = event.target instanceof Element
+        ? event.target.closest<HTMLElement>("[data-card-fact]")
+        : null;
+      card.current?.point(
+        rowTarget(shell),
+        chip && shell.contains(chip) ? chip.dataset.cardFact as ThreadInfoFact : undefined,
+      );
       if (shell === rowShellOf(event.relatedTarget)) {
         // Back on the row from one of its own chips: the chip's card took
         // over from (or cancelled) this row's card, so ask for it again.
@@ -502,6 +536,8 @@ function SidebarThreadCardContent(props: {
   onLayoutChange: (keep?: TooltipKeep) => void;
   onPeerApplicationsReady: () => void;
   actions: SidebarThreadCardActions;
+  pointedFact?: ThreadInfoFact;
+  pointedPulse?: "odd" | "even";
   onDone: () => void;
 }): ReactElement {
   const { thread, threadKey, contextWindows, actions, onDone } = props;
@@ -596,6 +632,8 @@ function SidebarThreadCardContent(props: {
         ...(snoozed ? { snoozed: true } : {}),
         ...(todos ? { todos } : {}),
       }}
+      pointedFact={props.pointedFact}
+      pointedPulse={props.pointedPulse}
       onShowTodos={revealTodos
         ? () => {
             // As the row's chip does: open the thread with its cards in view.

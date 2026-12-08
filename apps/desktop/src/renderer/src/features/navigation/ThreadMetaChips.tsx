@@ -359,6 +359,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
                     }
                     key={`${thread.id}:${directory.kind}:location-kind`}
                     className="thread-row__chip thread-row__chip--location path-copy-target tooltip-target"
+                    cardFact="folder"
                     hoverTooltip={!detailsInThreadCard}
                     value={
                       directory.kind === "worktree"
@@ -392,6 +393,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
                 }
                 key={`${thread.id}:${directory.id}:root`}
                 className="thread-row__chip path-copy-target tooltip-target"
+                cardFact="folder"
                 hoverTooltip={!detailsInThreadCard}
                 value={copyPath}
               >
@@ -509,6 +511,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           aria-label={`${operatorWaitLabel(leadWait)}: ${leadWait.title}`}
           role={openQuestion ? "button" : "img"}
           tabIndex={openQuestion ? 0 : undefined}
+          data-card-fact="todos"
           className={`thread-row__chip thread-row__chip--essential ${
             isBlockingWait(leadWait) ? "thread-row__chip--approval" : "thread-row__chip--question"
           }`}
@@ -535,6 +538,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           }`}
           role={openTodoCards ? "button" : "img"}
           tabIndex={openTodoCards ? 0 : undefined}
+          data-card-fact="todos"
           className={`thread-row__chip thread-row__chip--todos thread-row__chip--persistent${
             unreadItemCount > 0 ? " is-unread" : ""
           }`}
@@ -677,6 +681,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           })}
           className="thread-row__chip path-copy-target tooltip-target thread-row__chip--mono"
           delayedTooltip
+          cardFact="branch"
           hoverTooltip={!detailsInThreadCard}
           tooltipText={branchTooltip}
           value={branchChip}
@@ -696,6 +701,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label={dirtyTooltip.replace(/\n/g, "; ")}
           role="img"
+          data-card-fact="dirty"
           className="thread-row__chip thread-row__chip--dirty thread-row__chip--mono"
           onMouseEnter={(event) => showCardFactTooltip(event, () => dirtyTooltip)}
           onMouseLeave={leaveTooltip}
@@ -721,6 +727,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label={detachedUnpublishedTooltip}
           role="img"
+          data-card-fact="base"
           className="thread-row__chip thread-row__chip--unpublished thread-row__chip--persistent"
           onMouseEnter={(event) => showCardFactTooltip(event, () => detachedUnpublishedTooltip)}
           onMouseLeave={leaveTooltip}
@@ -732,6 +739,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
         <span
           aria-label={unpushedTooltip}
           role="img"
+          data-card-fact="base"
           className="thread-row__chip thread-row__chip--unpushed thread-row__chip--mono"
           onMouseEnter={(event) => showCardFactTooltip(event, () => unpushedTooltip)}
           onMouseLeave={leaveTooltip}
@@ -859,6 +867,8 @@ export function CopyableThreadChip(props: {
    * shows it: the row's card closes when focus leaves the row.
    */
   hoverTooltip?: boolean;
+  /** The thread card row this chip is about, which the card marks while the chip is pointed at. */
+  cardFact?: string;
   tooltipText?: string;
   value: string;
 }) {
@@ -913,6 +923,7 @@ export function CopyableThreadChip(props: {
       <span
         aria-label={props["aria-label"]}
         className={props.className}
+        data-card-fact={props.cardFact}
         role="button"
         tabIndex={0}
         onBlur={tooltip.hide}

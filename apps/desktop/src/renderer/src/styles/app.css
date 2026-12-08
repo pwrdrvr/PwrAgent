@@ -11341,6 +11341,36 @@ button.stack-display__thread,
   background: var(--accent-soft);
 }
 
+/* The row the pointed-at sidebar chip answers for: the card says which of
+   its facts is about the chip under the pointer. One glow on arrival (the
+   odd/even pair replays it on the next), then a steady mark. */
+.thread-info-card__fact--pointed {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .thread-info-card__fact--pointed-odd {
+    animation: thread-info-card-point-odd 600ms ease-out;
+  }
+
+  .thread-info-card__fact--pointed-even {
+    animation: thread-info-card-point-even 600ms ease-out;
+  }
+}
+
+@keyframes thread-info-card-point-odd {
+  from {
+    box-shadow: inset 2px 0 0 var(--accent), 0 0 0 3px var(--accent-soft), 0 0 0 1px var(--accent);
+  }
+}
+
+@keyframes thread-info-card-point-even {
+  from {
+    box-shadow: inset 2px 0 0 var(--accent), 0 0 0 3px var(--accent-soft), 0 0 0 1px var(--accent);
+  }
+}
+
 /* The branch row copies its name; the glyph says so on hover or focus. */
 .thread-info-card__copy-hint {
   opacity: 0;

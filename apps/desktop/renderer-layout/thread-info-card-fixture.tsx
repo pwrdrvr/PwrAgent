@@ -2,7 +2,7 @@ import { createRoot } from "react-dom/client";
 import "../src/renderer/src/styles/app.css";
 import { ThreadInfoCard, type ThreadInfo } from "../src/renderer/src/features/thread-detail/ThreadInfoCard";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
-import type { ThreadInfoRowFacts } from "../src/renderer/src/features/thread-detail/thread-info";
+import type { ThreadInfoFact, ThreadInfoRowFacts } from "../src/renderer/src/features/thread-detail/thread-info";
 import type { ResolvedThreadLink } from "../src/renderer/src/lib/thread-links";
 
 /**
@@ -107,6 +107,8 @@ const info: ThreadInfo = {
   cost: { state: "ready", ownMicros: 11_140_000, familyMicros: 11_140_000, partial: false, children: 0 },
 } as unknown as ThreadInfo;
 const scenario = (params.get("scenario") ?? "committed") as ThreadInfoCardScenario;
+// `?pointed=base`: the row a pointed-at sidebar chip answers for.
+const pointed = (params.get("pointed") ?? undefined) as ThreadInfoFact | undefined;
 
 createRoot(document.getElementById("root")!).render(
   <div style={{ padding: 24 }}>
@@ -125,6 +127,8 @@ createRoot(document.getElementById("root")!).render(
         onCopyFolder={() => undefined}
         onOpenPullRequest={() => undefined}
         onShowTodos={() => undefined}
+        pointedFact={pointed}
+        pointedPulse="odd"
       />
     </div>
   </div>,
