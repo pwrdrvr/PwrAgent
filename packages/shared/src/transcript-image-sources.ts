@@ -462,6 +462,8 @@ export function isSafeRasterImageDataUrl(url: string): boolean {
 export type SafeToolImageUrlOptions = {
   /** Allow `file://` URLs and POSIX absolute paths (main-process materialization only). */
   allowFile?: boolean;
+  /** With allowFile, also accept drive-qualified paths on Windows owners. */
+  allowWindowsDrivePaths?: boolean;
   /** Allow `http://` in addition to `https://`. Defaults to `true`. */
   allowInsecureHttp?: boolean;
   /**
@@ -497,14 +499,14 @@ export function normalizeSafeToolImageUrl(
   if (options.allowFile && trimmed.startsWith("/")) {
     return hasAsciiControlChar(trimmed) ? undefined : `file://${trimmed}`;
   }
-  if (options.allowFile && /^[A-Za-z]:[\\/]/.test(trimmed)) {
+  if (options.allowFile && options.allowWindowsDrivePaths && /^[A-Za-z]:[\\/]/.test(trimmed)) {
     // Drive-qualified paths have no URL authority. Escape filename characters
     // before the main process decodes the URL and applies host path checks.
     try {
       const encoded = encodeURI(trimmed.replaceAll("\\", "/"))
         .replaceAll("#", "%23")
         .replaceAll("?", "%3F");
-      return `file:///${encoded}`;
+      return parseWhatwgUrl(`file:///${encoded}`).href;
     } catch {
       return undefined;
     }
@@ -549,13 +551,15 @@ export function normalizeSafeToolImageUrl(
  * Normalizes renderable `dynamicToolCall` `inputImage` URLs for main-process
  * materialization and hydrated replay (accepts `http://`, `https://`,
  * `file://`, safe raster `data:image/`, `pwragent-image://`, `pwrsnap://`,
- * and POSIX absolute and Windows drive-qualified paths converted to `file://`).
+ * POSIX absolute paths, and drive-qualified paths on Windows owners).
  */
 export function normalizeRenderableDynamicToolImageUrl(
   value: string | undefined,
+  allowWindowsDrivePaths = false,
 ): string | undefined {
   return normalizeSafeToolImageUrl(value, {
     allowFile: true,
+    allowWindowsDrivePaths,
     allowProtocol: "local-only",
     allowPwrSnap: true,
   });
