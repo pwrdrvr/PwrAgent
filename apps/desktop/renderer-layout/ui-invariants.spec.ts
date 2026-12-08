@@ -834,7 +834,20 @@ test.describe("Sidebar & SelectedThreadDock geometric, dock, menu, and a11y inva
         await page.keyboard.press("Escape");
         await expect(page.locator(".sidebar__menu--profile")).toHaveCount(0);
 
-        // 3. Thread row context menu (right-click on first thread row).
+        // 3. LensCard (focusing a lens tab opens .lens-card immediately; verify viewport bounds, overflow, and dismissal).
+        const attentionTab = page.locator('.lens-switch__button[aria-controls], .lens-switch [role="tab"]').first();
+        await attentionTab.focus();
+        const lensCard = page.locator(".lens-card");
+        await expect(lensCard).toBeVisible();
+        const lensCardCheck = await page.evaluate(() => window.uiInvariantsWorkbench!.checkPopoverInvariants(
+          ".lens-card",
+          "lens-card",
+        ));
+        expect(lensCardCheck.violations, `LensCard violations at ${sidebarWidth}px`).toEqual([]);
+        await attentionTab.evaluate((el) => (el as HTMLElement).blur());
+        await expect(lensCard).toHaveCount(0);
+
+        // 4. Thread row context menu (right-click on first thread row).
         const firstRow = page.locator(".thread-row__open").first();
         await firstRow.click({ button: "right" });
         const ctxMenu = page.locator(".thread-context-menu").first();

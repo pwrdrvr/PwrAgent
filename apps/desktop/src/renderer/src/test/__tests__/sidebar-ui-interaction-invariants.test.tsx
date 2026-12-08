@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationDirectorySummary, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopAppearanceDensity } from "@pwragent/shared/contracts/settings";
-import { ArchiveSettledMenu } from "../../features/navigation/ArchiveSettledDialog";
+import {
+  ArchiveSettledMenu,
+  SidebarArchiveSettledOverlays,
+  useSidebarArchiveSettled,
+} from "../../features/navigation/ArchiveSettledDialog";
 import { ReactionPicker } from "../../features/navigation/ReactionPicker";
 import { SidebarSearchPopup } from "../../features/navigation/SidebarSearchPopup";
 import { SidebarViewMenu } from "../../features/navigation/SidebarViewMenu";
@@ -400,6 +404,54 @@ describe("Sidebar & navigation UI interaction invariants", () => {
     expect(menu).not.toBeNull();
     expect(checkLabelContentNameMatch(menu!)).toEqual([]);
     expect(checkNoNestedInteractive(menu!)).toEqual([]);
+  });
+
+  it("useSidebarArchiveSettled excludes document.body from openerRef so right-click opens still dismiss on outside pointerdown", () => {
+    let opener: HTMLElement | null | undefined = undefined;
+    function Host() {
+      const controller = useSidebarArchiveSettled(() => undefined);
+      opener = controller.openerRef.current;
+      return (
+        <div>
+          <button type="button" data-testid="outside-stop" onClick={(e) => e.stopPropagation()}>
+            Outside
+          </button>
+          <div
+            data-testid="settled-divider"
+            onContextMenu={(event) => {
+              event.preventDefault();
+              controller.openMenu(
+                { key: `directory:${PROJECT_PATH}`, label: "PwrAgent" },
+                { x: 40, y: 80, anchorTop: 56, anchorLeft: 40, anchorRight: 160 },
+              );
+            }}
+          >
+            Settled
+          </div>
+          <SidebarArchiveSettledOverlays
+            controller={controller}
+            loadedThreads={[]}
+            canArchive={() => true}
+            archive={async () => 0}
+          />
+        </div>
+      );
+    }
+
+    render(<Host />);
+    // Ensure nothing specific holds focus (document.activeElement === document.body).
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    expect(document.activeElement).toBe(document.body);
+
+    fireEvent.contextMenu(screen.getByTestId("settled-divider"));
+    expect(document.body.querySelector(".archive-settled-menu")).not.toBeNull();
+    expect(opener).toBeNull();
+
+    // Pressing pointerdown on an outside control that stops click propagation must still dismiss.
+    const outside = screen.getByTestId("outside-stop");
+    fireEvent.pointerDown(outside);
+    fireEvent.mouseDown(outside);
+    expect(document.body.querySelector(".archive-settled-menu")).toBeNull();
   });
 
   it("SidebarSearchPopup (Cmd+K) portals to document.body, dismisses on scrim pointerdown and Escape, and satisfies a11y laws", () => {

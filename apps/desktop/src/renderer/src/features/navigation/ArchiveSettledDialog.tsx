@@ -74,7 +74,14 @@ export function ArchiveSettledMenu(props: ArchiveSettledMenuProps) {
     const close = (): void => onClose();
     const closeOnOutsidePointerDown = (event: PointerEvent): void => {
       const target = event.target as Node | null;
-      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) {
+      const trigger = triggerRef.current;
+      if (
+        menuRef.current?.contains(target)
+        || (trigger !== null
+          && trigger !== document.body
+          && trigger !== document.documentElement
+          && trigger.contains(target))
+      ) {
         return;
       }
       onClose();
@@ -410,7 +417,12 @@ export function useSidebarArchiveSettled(
       return;
     }
     onBeforeOpen();
-    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement;
+    openerRef.current = active instanceof HTMLElement
+      && active !== document.body
+      && active !== document.documentElement
+      ? active
+      : null;
     setMenu({
       directory: {
         key: directory.key,
