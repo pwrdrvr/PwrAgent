@@ -5626,10 +5626,65 @@
   font-size: 13px;
 }
 
-.factory-icon-btn {
+/* Icon-only Factory control: the toolbar's Refresh and Keyboard shortcuts,
+   slide-over Close, backlog row menus, and the workflow editor's step
+   controls. Some carry `.button button--ghost` and some do not, and this file
+   loads before app.css, so `.button`'s `min-height: 34px; padding: 0 12px`
+   and `.button--ghost`'s fill would win on order and squeeze the 15px glyph
+   to zero width. The compound selector restates what those rules set so it
+   wins on specificity instead; the glyph never shrinks. */
+.factory-icon-btn,
+.button.factory-icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
   width: 28px;
   height: 28px;
+  min-width: 0;
+  min-height: 0;
   padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.factory-icon-btn svg {
+  flex: none;
+}
+
+.factory-icon-btn:hover:not(:disabled) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.factory-icon-btn:focus-visible,
+.button.factory-icon-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.factory-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* `.button--ghost:hover` would otherwise repaint a disabled button. */
+.button.factory-icon-btn:disabled:hover {
+  background: transparent;
+}
+
+/* The workflow editor's step row (↑ ↓ ×) sits beside 11.5px inputs. */
+.factory-icon-btn.factory-icon-btn--compact {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  background: var(--bg-app);
+  font-size: 11.5px;
 }
 
 /* ---------- Row 2: Single Workspace Bar (zero-CLS symmetric grid) ---------- */
@@ -9229,31 +9284,6 @@
 .factory-input:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
-}
-
-.factory-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: 5px;
-  background: var(--bg-app);
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.factory-icon-btn:hover:not(:disabled) {
-  background: var(--surface-overlay-hover);
-  color: var(--text-primary);
-}
-
-.factory-icon-btn:disabled {
-  opacity: 0.4;
-  cursor: default;
 }
 
 .factory-segmented {

@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import type { FactoryFaultInjectionKind } from "./factory-v3-1-fixture";
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-1-screenshots");
@@ -128,6 +128,110 @@ test("queue rail section headers hold their controls and cover scrolled rows", a
   }
   expect(result.failures, `${result.failureCount} failures; first ${result.failures.length} shown`).toEqual([]);
 });
+
+type IconButtonMetrics = {
+  label: string;
+  width: number;
+  height: number;
+  padding: string;
+  svgWidth: number;
+  svgHeight: number;
+  svgInside: boolean;
+  contrast: number;
+};
+
+// Measures every visible `.factory-icon-btn` and its glyph. The icon's stroke
+// is `currentColor`, so its contrast is the button's text color against the
+// first opaque background behind it.
+async function measureFactoryIconButtons(page: Page): Promise<IconButtonMetrics[]> {
+  return page.evaluate(() => {
+    // Computed colors can serialize as `color(srgb 0-1 …)` (color-mix tokens),
+    // so let a canvas resolve every form to 8-bit sRGB.
+    const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const rgba = (value: string) => {
+      canvas.clearRect(0, 0, 1, 1);
+      canvas.fillStyle = value;
+      canvas.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data;
+      return { r, g, b, a: a / 255 };
+    };
+    const luminance = ({ r, g, b }: { r: number; g: number; b: number }) => {
+      const channel = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+    };
+    const backdrop = (start: Element) => {
+      for (let el: Element | null = start; el; el = el.parentElement) {
+        const color = rgba(getComputedStyle(el).backgroundColor);
+        if (color.a >= 0.99) return color;
+      }
+      return rgba(getComputedStyle(document.body).backgroundColor);
+    };
+    return [...document.querySelectorAll<HTMLElement>(".factory-icon-btn")]
+      .filter((button) => button.getClientRects().length > 0 && button.querySelector("svg"))
+      .map((button) => {
+        const style = getComputedStyle(button);
+        const rect = button.getBoundingClientRect();
+        const svg = button.querySelector("svg")!.getBoundingClientRect();
+        const fg = luminance(rgba(style.color));
+        const bg = luminance(backdrop(button));
+        return {
+          label: button.getAttribute("aria-label") ?? button.className,
+          width: rect.width,
+          height: rect.height,
+          padding: style.padding,
+          svgWidth: svg.width,
+          svgHeight: svg.height,
+          svgInside: svg.left >= rect.left && svg.right <= rect.right
+            && svg.top >= rect.top && svg.bottom <= rect.bottom,
+          contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+        };
+      });
+  });
+}
+
+function expectLegibleIconButtons(buttons: IconButtonMetrics[], where: string) {
+  for (const button of buttons) {
+    const name = `${where}: ${button.label}`;
+    expect(button.svgWidth, `${name} icon width`).toBeGreaterThanOrEqual(12);
+    expect(button.svgHeight, `${name} icon height`).toBeGreaterThanOrEqual(12);
+    expect(button.padding, `${name} padding`).toBe("0px");
+    expect(button.width, `${name} width`).toBeGreaterThanOrEqual(24);
+    expect(button.height, `${name} height`).toBeGreaterThanOrEqual(24);
+    expect(button.height, `${name} height`).toBeLessThanOrEqual(28);
+    expect(button.svgInside, `${name} icon inside its button`).toBe(true);
+    // WCAG 1.4.11 non-text contrast for a graphical control.
+    expect(button.contrast, `${name} icon contrast`).toBeGreaterThanOrEqual(3);
+  }
+}
+
+// Rule: every Factory icon-only button draws its glyph at a legible size and
+// contrast in both themes. factory.css loads before app.css, so a bare
+// `.factory-icon-btn` lost to `.button { min-height: 34px; padding: 0 12px }`
+// and the 15px SVG inside a 24px-wide button collapsed to zero width.
+for (const theme of ["dark", "light"] as const) {
+  test(`Factory icon buttons render legible glyphs (${theme})`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/factory-v3-1.html?theme=${theme}`);
+    await expect(page.getByRole("button", { name: "Refresh pull requests" })).toBeVisible();
+
+    const toolbar = await measureFactoryIconButtons(page);
+    expect(toolbar.map((button) => button.label)).toEqual(
+      expect.arrayContaining(["Refresh pull requests", "Keyboard shortcuts"]),
+    );
+    expectLegibleIconButtons(toolbar, "toolbar");
+
+    await page.getByTestId("factory-autopilot-pill").click();
+    await expect(page.getByTestId("factory-local-autopilot")).toBeVisible();
+    await page.getByTestId("factory-local-autopilot").getByRole("button", { name: "Backlog" }).click();
+    await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
+    const backlog = await measureFactoryIconButtons(page);
+    expect(backlog.length, "icon buttons on the backlog view").toBeGreaterThan(toolbar.length);
+    expectLegibleIconButtons(backlog, "backlog");
+  });
+}
 
 for (const theme of ["dark", "light"] as const) {
   test(`Factory v3.1 usability layout & screenshots (${theme})`, async ({ page }) => {
