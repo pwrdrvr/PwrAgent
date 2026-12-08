@@ -1,3 +1,10 @@
+import { useRef } from "react";
+import { useSettingsFieldReveal } from "./settings-reveal";
+import type { SettingsSearchRequirement } from "./settings-search";
+
+/** A standalone switch outlines the row around it, not just itself. */
+const revealedRow = (element: HTMLElement) => element.parentElement ?? element;
+
 /**
  * Track-and-thumb switch primitive used by every settings toggle.
  * Replaces native `<input type="checkbox">` so we get a calmer visual
@@ -21,10 +28,18 @@ export function SettingsSwitch(props: {
    *  focusable, so `describedBy` can tell a keyboard user why. */
   locked?: boolean;
   describedBy?: string;
+  /** Read by the Settings search index generator; see `SettingsSearchProps`. */
+  searchKeywords?: readonly string[];
+  searchRequires?: SettingsSearchRequirement;
   onChange: (next: boolean) => void;
 }) {
+  // A switch outside a field (a connection row's policy) is a setting of its
+  // own, found by its label. Inside a field, the field reveals.
+  const ref = useRef<HTMLButtonElement | null>(null);
+  useSettingsFieldReveal(props.label, ref, revealedRow);
   return (
     <button
+      ref={ref}
       aria-busy={props.pending ? true : undefined}
       aria-checked={props.checked}
       aria-describedby={props.describedBy}

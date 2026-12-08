@@ -1,0 +1,65 @@
+import fs from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  SETTINGS_SEARCH_INDEX_PATH,
+  buildSettingsSearchIndex,
+  renderSettingsSearchIndexModule,
+} from "../../../../../../scripts/settings-search-index.mjs";
+import { SETTINGS_SEARCH_INDEX } from "../settings-search-index.generated";
+
+// The index is read from the panes' own JSX. These tests rebuild it, so a
+// field added, renamed or moved without regenerating fails here rather than
+// going missing from search.
+describe("the Settings search index", () => {
+  const built = buildSettingsSearchIndex();
+
+  it("routes every setting the panes render", () => {
+    // Each problem names the component and says how to fix it: a computed
+    // label, a pane no route opens, or an exemption with nothing to excuse.
+    expect(built.problems).toEqual([]);
+  });
+
+  it("is up to date with the panes' labels", () => {
+    const current = fs.readFileSync(SETTINGS_SEARCH_INDEX_PATH, "utf8");
+    expect(
+      current === renderSettingsSearchIndexModule(built.entries),
+      "settings-search-index.generated.ts is stale: run `pnpm --filter @pwragent/desktop settings-search:index`.",
+    ).toBe(true);
+  });
+
+  it.each([
+    // A switch on a connection row, findable only once Linear is connected.
+    {
+      kind: "field",
+      label: "Attach images in text pasted from Linear",
+      section: "plugins",
+      sectionSlug: "managed-mcp-connections",
+      requires: "linear-connection",
+    },
+    { kind: "field", label: "Clean up Sandboxer sandboxes when PRs close", section: "plugins", requires: "sandboxer-connection" },
+    { kind: "section", label: "Codex-managed servers", section: "plugins", requires: "codex" },
+    // A messaging platform's own page, from `focus === "telegram"`.
+    { kind: "field", label: "Bot Token", section: "messaging", page: "telegram" },
+    // The hub, from `!props.focus`.
+    { kind: "field", label: "Input debounce", section: "messaging", sectionSlug: "general" },
+    // Codex's card is a local held in a const and rendered on its page.
+    { kind: "field", label: "Codex path", section: "models", page: "codex" },
+    // Every agent's page, from `if (props.focus)`.
+    { kind: "field", label: "Max concurrent turns", section: "models", page: "*" },
+    // The fall-through section of SettingsSectionBody.
+    { kind: "section", label: "New thread defaults", section: "models" },
+    { kind: "field", label: "Theme", section: "general", sectionSlug: "appearance", keywords: ["dark mode", "light mode", "appearance"] },
+  ])("holds $label in $section", (expected) => {
+    expect(SETTINGS_SEARCH_INDEX).toContainEqual(expect.objectContaining(expected));
+  });
+
+  it("leaves out settings that only a dialog or the environment editor shows", () => {
+    const labels = SETTINGS_SEARCH_INDEX.map((entry) => entry.label);
+    // The connection edit dialog and the GitHub setup form.
+    expect(labels).not.toContain("Automatic browser sign-in");
+    expect(labels).not.toContain("Workflow skills");
+    // The environment editor opens from a row, not a route.
+    expect(SETTINGS_SEARCH_INDEX.filter((entry) => entry.section === "environments").map((entry) => entry.label))
+      .not.toContain("Script");
+  });
+});

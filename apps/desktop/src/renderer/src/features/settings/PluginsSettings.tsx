@@ -124,6 +124,7 @@ import {
   type GithubConnectionDraft,
 } from "./GithubConnectionForm";
 import { SettingsSwitch } from "./SettingsSwitch";
+import { REVEAL_HIGHLIGHT_MS, scrollUnderPinnedHeader } from "./settings-reveal";
 import { FormSecretInput } from "./FormSecretInput";
 import { describeFormSecret, secretStoreState } from "./secret-field-state";
 import { sourceBadge } from "./settings-fields";
@@ -198,23 +199,6 @@ const STORE_TILE_TEXT = {
     description: "A server URL that signs in with OAuth, a local unix:// or pipe:// server, or a program PwrAgent runs, such as npx or uvx.",
   },
 } as const;
-
-/** How long a row the store pointed at keeps its highlight. */
-const REVEAL_HIGHLIGHT_MS = 2_400;
-/** Space left between a revealed row and its section's pinned header. */
-const REVEAL_SCROLL_GAP_PX = 12;
-
-/**
- * Scroll a revealed row to the top of the pane, below its section's pinned
- * header, so its whole drawer reads down from there. `nearest` stopped as
- * soon as the row's bottom edge entered view.
- */
-function scrollRowToTop(row: HTMLElement) {
-  const header = row.closest(".settings-panel")
-    ?.querySelector<HTMLElement>(":scope > .settings-section__header-button");
-  row.style.scrollMarginTop = `${(header?.getBoundingClientRect().height ?? 0) + REVEAL_SCROLL_GAP_PX}px`;
-  row.scrollIntoView?.({ block: "start" });
-}
 
 // What each mode does, said the way the gateway decides it. `auto` is
 // Codex's own rule, so the first line is the one a Codex user already knows.
@@ -1511,7 +1495,7 @@ export function PluginsSettings(props: {
     setRevealConnectionId(undefined);
     if (!row) return;
     setHighlightConnectionId(revealConnectionId);
-    scrollRowToTop(row);
+    scrollUnderPinnedHeader(row);
     // The row's own next step when it marks one, else its first control.
     (row.querySelector<HTMLElement>("[data-reveal-focus]:not(:disabled)")
       ?? row.querySelector<HTMLElement>("button"))?.focus();
@@ -1534,7 +1518,7 @@ export function PluginsSettings(props: {
     const { row } = pending;
     if (!row.isConnected || !row.contains(document.activeElement)) return;
     if (row.closest(".settings-content")?.scrollTop !== pending.scrollTop) return;
-    scrollRowToTop(row);
+    scrollUnderPinnedHeader(row);
   }, [loading]);
 
   // Sandboxer's store page closes onto its row once it works, as adding
@@ -2556,6 +2540,8 @@ export function PluginsSettings(props: {
         eyebrow="Codex only"
         title="Codex-managed servers"
         sectionId={PLUGINS_CODEX_MCP_SECTION_ID}
+        searchKeywords={["Codex MCPs"]}
+        searchRequires="codex"
         description="Codex reads these from its own configuration file and holds their credentials itself; PwrAgent reports them but cannot offer them to an ACP thread. Sign-in replaces expired OAuth credentials. Remove deletes only this server's configuration from the selected Codex profile."
         chip={
           loading
@@ -3922,6 +3908,8 @@ function ManagedMcpConnectionRow(props: {
         checked={connection.linearPasteImages !== false}
         disabled={disabled}
         label="Attach images in text pasted from Linear"
+        searchKeywords={["paste images", "Linear images"]}
+        searchRequires="linear-connection"
         onChange={props.onLinearPasteImagesChange}
       />
       <span className="settings-mcp-row__policy-text">
@@ -4414,6 +4402,7 @@ function ManagedMcpConnectionRow(props: {
                 checked={connection.sandboxerCleanupOnPrClose !== false}
                 disabled={disabled}
                 label="Clean up Sandboxer sandboxes when PRs close"
+                searchRequires="sandboxer-connection"
                 onChange={props.onSandboxerCleanupOnPrCloseChange}
               />
               <span className="settings-mcp-row__policy-text">

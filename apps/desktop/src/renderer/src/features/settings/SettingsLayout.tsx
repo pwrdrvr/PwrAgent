@@ -18,6 +18,28 @@ import {
 } from "../../lib/renderer-error-reporting";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { PendingSpinner } from "../../components/PendingSpinner";
+import {
+  InSettingsFieldProvider,
+  SettingsRevealScopeProvider,
+  expandSettingsRevealScopes,
+  useSettingsFieldReveal,
+  useSettingsRevealScope,
+  useSettingsSectionReveal,
+  type SettingsRevealScope,
+} from "./settings-reveal";
+import type { SettingsSearchRequirement } from "./settings-search";
+
+/**
+ * What Settings search reads from a field's or card's own props. The index
+ * generator (`scripts/settings-search-index.mjs`) reads these literals from
+ * the source; nothing reads them at runtime.
+ */
+export type SettingsSearchProps = {
+  /** More words that find this setting: "dark mode" for Theme. */
+  searchKeywords?: readonly string[];
+  /** What has to exist before this setting shows. */
+  searchRequires?: SettingsSearchRequirement;
+};
 
 /**
  * Layout primitives for settings screens. Compose `SettingsPanelHead`,
@@ -73,6 +95,8 @@ type SettingsSectionPaneContextValue = {
   collapseAll: () => void;
   collapsedSections: Record<string, boolean>;
   expandAll: () => void;
+  /** Open one section without moving focus or the scroll. */
+  expandSection: (sectionId: string) => void;
   focusSection: (slug: string) => boolean;
   paneId: string;
   registerSection: (section: SettingsSectionRegistration) => () => void;
@@ -218,6 +242,12 @@ export function SettingsSectionStack(props: {
     });
   }, [registeredSections, updateCollapsedSections]);
 
+  const expandSection = useCallback((sectionId: string) => {
+    updateCollapsedSections((current) =>
+      current[sectionId] === true ? { ...current, [sectionId]: false } : current,
+    );
+  }, [updateCollapsedSections]);
+
   const allCollapsed =
     registeredSections.length > 0 &&
     registeredSections.every((section) => collapsedSections[section.id] === true);
@@ -326,6 +356,7 @@ export function SettingsSectionStack(props: {
       collapseAll,
       collapsedSections,
       expandAll,
+      expandSection,
       focusSection,
       paneId: props.paneId,
       registerSection,
@@ -339,6 +370,7 @@ export function SettingsSectionStack(props: {
       collapseAll,
       collapsedSections,
       expandAll,
+      expandSection,
       focusSection,
       props.paneId,
       registerSection,
@@ -433,7 +465,7 @@ export function SettingsSection(props: {
   sectionId?: string;
   /** Extra class on the card, for a pane that restyles its section chrome. */
   className?: string;
-}) {
+} & SettingsSearchProps) {
   const generatedId = useId();
   const pane = useContext(SettingsSectionPaneContext);
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -446,6 +478,27 @@ export function SettingsSection(props: {
   const collapsed = pane?.collapsedSections[sectionId] === true;
 
   const chipClass = settingsChipClassName(props.chipKind);
+
+  const parentScope = useSettingsRevealScope();
+  const expandSection = pane?.expandSection;
+  const revealScope = useMemo<SettingsRevealScope>(() => ({
+    slug: slug || undefined,
+    expand: () => expandSection?.(sectionId),
+    parent: parentScope,
+  }), [expandSection, parentScope, sectionId, slug]);
+  const focusSection = pane?.focusSection;
+  useSettingsSectionReveal(
+    { slug: slug || undefined, title: props.title, group: false },
+    sectionRef,
+    () => {
+      expandSettingsRevealScopes(parentScope);
+      if (!focusSection?.(slug)) {
+        expandSection?.(sectionId);
+        sectionRef.current?.scrollIntoView?.({ block: "start" });
+        headerRef.current?.focus({ preventScroll: true });
+      }
+    },
+  );
 
   useLayoutEffect(() => {
     const element = headerRef.current;
@@ -552,7 +605,11 @@ export function SettingsSection(props: {
         className="settings-section__body-clip"
         inert={collapsed ? true : undefined}
       >
-        <div className="settings-section__body">{props.children}</div>
+        <div className="settings-section__body">
+          <SettingsRevealScopeProvider scope={revealScope}>
+            {props.children}
+          </SettingsRevealScopeProvider>
+        </div>
       </div>
     </section>
   );
@@ -588,10 +645,26 @@ export function SettingsSectionGroup(props: {
   /** Initial collapse state on first mount (before any user toggle). */
   defaultCollapsed?: boolean;
   "aria-label"?: string;
-}) {
+} & SettingsSearchProps) {
   const [collapsed, setCollapsed] = useState<boolean>(
     () => savedGroupCollapsed.get(props.groupId) ?? props.defaultCollapsed ?? false,
   );
+  const groupRef = useRef<HTMLElement | null>(null);
+  const headerRef = useRef<HTMLDivElement | null>(null);
+  const parentScope = useSettingsRevealScope();
+  const groupId = props.groupId;
+  const revealScope = useMemo<SettingsRevealScope>(() => ({
+    expand: () => {
+      savedGroupCollapsed.set(groupId, false);
+      setCollapsed(false);
+    },
+    parent: parentScope,
+  }), [groupId, parentScope]);
+  useSettingsSectionReveal({ title: props.title, group: true }, groupRef, () => {
+    expandSettingsRevealScopes(revealScope);
+    groupRef.current?.scrollIntoView?.({ block: "start" });
+    headerRef.current?.focus({ preventScroll: true });
+  });
   if (Children.toArray(props.children).length === 0) return null;
   const headingId = `settings-group-${props.groupId}-heading`;
   const bodyId = `settings-group-${props.groupId}-body`;
@@ -622,12 +695,14 @@ export function SettingsSectionGroup(props: {
     // `aria-label` prop instead names the nested stack below so we don't end up
     // with two identically-named region landmarks.
     <section
+      ref={groupRef}
       aria-labelledby={headingId}
       className={`settings-panel settings-panel--has-body settings-panel--collapsible settings-section-group${
         collapsed ? " settings-panel--is-collapsed" : ""
       }`}
     >
       <div
+        ref={headerRef}
         aria-controls={bodyId}
         aria-expanded={!collapsed}
         className="settings-panel__header settings-section__header-button"
@@ -655,12 +730,14 @@ export function SettingsSectionGroup(props: {
         inert={collapsed ? true : undefined}
       >
         <div className="settings-section__body settings-section-group__body">
-          <SettingsSectionStack
-            aria-label={props["aria-label"] ?? props.title}
-            paneId={`${props.groupId}-nested`}
-          >
-            {props.children}
-          </SettingsSectionStack>
+          <SettingsRevealScopeProvider scope={revealScope}>
+            <SettingsSectionStack
+              aria-label={props["aria-label"] ?? props.title}
+              paneId={`${props.groupId}-nested`}
+            >
+              {props.children}
+            </SettingsSectionStack>
+          </SettingsRevealScopeProvider>
         </div>
       </div>
     </section>
@@ -704,7 +781,9 @@ export function SettingsField(props: {
   /** Overrides the indicator's "Saving…" wording, for a wait that is not a
    *  config write — a probe or a count the row is holding open. */
   pendingLabel?: string;
-}) {
+} & SettingsSearchProps) {
+  const fieldRef = useRef<HTMLDivElement | null>(null);
+  useSettingsFieldReveal(props.label, fieldRef);
   const control = props.pending === undefined ? (
     props.control
   ) : (
@@ -721,7 +800,7 @@ export function SettingsField(props: {
   );
 
   return (
-    <div className="settings-field" id={props.fieldId}>
+    <div ref={fieldRef} className="settings-field" id={props.fieldId}>
       <div className="settings-field__label">
         <span id={props.labelId}>{props.label}</span>
         {props.sub ? (
@@ -732,7 +811,9 @@ export function SettingsField(props: {
         ) : null}
       </div>
       <div className="settings-field__control">
-        {control}
+        <InSettingsFieldProvider value={true}>
+          {control}
+        </InSettingsFieldProvider>
         {props.actions}
         {props.help ? (
           <span className="settings-field__help">{props.help}</span>
@@ -857,7 +938,7 @@ export function ToggleField(props: {
   /** A way to the thing holding the lock, beside the reason. */
   lockedAction?: ReactNode;
   onChange: (value: boolean) => Promise<unknown>;
-}) {
+} & SettingsSearchProps) {
   const { pending, track } = useSettingsFieldPending();
   const lockReasonId = useId();
   const locked = props.lockedReason !== undefined;
@@ -1047,7 +1128,7 @@ export function SegmentedField<TValue extends string | number>(props: {
   /** Overrides the pending indicator's "Saving…" wording. */
   pendingLabel?: string;
   onChange: (value: TValue) => Promise<unknown>;
-}) {
+} & SettingsSearchProps) {
   const fieldPending = useSettingsFieldPending();
 
   return (

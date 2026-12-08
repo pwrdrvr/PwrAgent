@@ -613,6 +613,8 @@ function DesktopAppShell(props: {
   const messageLinkNonceRef = useRef(0);
   // Bumped on every ⌘F so an already-open find bar takes focus back.
   const [findFocusNonce, setFindFocusNonce] = useState(0);
+  // Bumped on ⌘F while Settings is open: Settings focuses its search.
+  const [settingsSearchFocusNonce, setSettingsSearchFocusNonce] = useState(0);
   const [threadViewReady, setThreadViewReady] = useState(false);
   // Onboarding wizard overlay state. Three paths into it:
   //  (1) auto-launch on first snapshot if `onboarding.completed` is
@@ -2365,6 +2367,11 @@ function DesktopAppShell(props: {
       // anywhere else ⌘F finds within the open thread. Focus decides — which is
       // precisely why ⌘K exists: reaching for the thread list from inside a
       // thread would otherwise open the in-thread find.
+      // Settings has its own search; ⌘F there always means that.
+      if (mainView === "settings") {
+        setSettingsSearchFocusNonce((nonce) => nonce + 1);
+        return;
+      }
       const active = document.activeElement as HTMLElement | null;
       if (active?.closest(".sidebar")) {
         threadJump.openJump();
@@ -5125,6 +5132,7 @@ function DesktopAppShell(props: {
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
                   registerLeaveGuard={registerSettingsLeaveGuard}
+                  searchFocusRequest={settingsSearchFocusNonce}
                   settings={settings}
                   onClose={() => setMainView("thread")}
                   onOpenMessagingActivity={openMessagingActivityWindow}
