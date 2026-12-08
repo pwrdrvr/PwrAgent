@@ -56,35 +56,51 @@ flowchart LR
 
 ### In scope (this architecture)
 * Aggregating connected peers' pre-PR threads and open-PR managed reviews into **locally tracked Factory projects** matched by canonical `repositoryKey` (`github.com/owner/repo`, via `packages/shared/src/factory-federation.ts`).
+* **Remote-only Factory projects (`factory_federation_v2`):** Discovering and tracking peer-only GitHub repositories (`repo:github.com/owner/name`, `remoteOnly: true`, `path: ""`) without requiring a local checkout on the viewing machine.
 * Including all eligible peer threads for a matched repo using the same rule as local threads (`isFactoryLocalThread`: non-archived, non-settled, no open PR, and either actively running or having uncommitted/unpushed git changes — whether or not mounted in the viewer's Sidebar).
 * Executing all pre-PR step actions remotely on the owning peer (`commit`, `commit_only`, `review`, `prompt`, `rebase`, `abort_rebase`, `open_pr`, `open_pr_now`, `skip`, `continue_gate`, `continue_without_fixing`, `hold`, `release_hold`).
+* **Cross-machine Semi-auto policy management (`factory_federation_v2`):** Inspecting and toggling profile-local Autopilot/Semi-auto mode (`off` | `observe` | `semi_auto`) on connected peers for a canonical repository. Each peer runs Semi-auto strictly for its own locally owned threads.
+* **Singleton per-repo Refinery host authority (`factory_federation_v2`):** Fenced per-repository Refinery assignment (`auto` | `pinned` | `disabled`, with monotonic `epoch`, two-phase demote-first handoff, reconnect catch-up, and fail-closed partition guards) so repo-level autonomous merging and unowned-PR triage never run multi-master across peers.
 * Live refresh on remote thread/git/review/PR events and clear peer host attribution (`M2 Max`) in Queue, Board, and `FactoryLocalDrawer`.
 * Resetting/scoping stale pre-PR workflow run state cleanly across successive PRs on the same long-lived thread so multi-PR audit threads re-enter Pre-PR cleanly after a PR merges.
 
 ### Explicitly deferred (follow-ups)
 * **Multi-PR post-merge continuation (child thread):** Detecting when a merged PR's owning thread has remaining plan/to-do waves and surfacing or dispatching the next chunk (built on top of the owner-side RPCs and clean wave-reset seam defined here).
-* **Remote-only Factory projects:** Tracking a repository that exists only on a peer with no local checkout on the viewer.
-* **Cross-machine Semi-auto / Autopilot policy management & singleton Refinery:** Toggling peer Autopilot modes remotely and electing a single per-repo Refinery host for autonomous merges and unowned-PR triage.
 
 ## 4. Federation Protocol & Capabilities
 
 ### Capability Advertisement
-Add an additive capability `factory_federation_v1` to `FEDERATION_CAPABILITIES` in `packages/shared/src/contracts/federation.ts`.
+Add additive capabilities `factory_federation_v1` and `factory_federation_v2` to `FEDERATION_CAPABILITIES` in `packages/shared/src/contracts/federation.ts`.
 
-* Existing pairings advertise `factory_federation_v1` automatically on reconnect (no re-enrollment required).
-* Viewers query only connected peers advertising `factory_federation_v1` (plus the required read/write capability below).
-* Older peers without `factory_federation_v1` fall back cleanly to today's behavior (cached federated thread pills on open PRs; targeted remote step execution returns an update-required error).
+* Existing pairings advertise `factory_federation_v1` and `factory_federation_v2` automatically on reconnect (no re-enrollment required).
+* Viewers query only connected peers advertising the required capability (`factory_federation_v1` for pre-PR/PR state & step execution; `factory_federation_v2` for remote-only project discovery, peer Semi-auto policy control, and Refinery assignment sync) plus the required read/write capability below.
+* Older peers degrade safely without `method_not_found` noise.
 
 ### Peer RPC Contract
 
-All methods follow the `FEDERATION_BACKEND_METHODS` / `federation-backend-bridge.ts` conventions: wire payloads strip any viewer routing field (`instanceId` / `federationTarget`), owner handlers reject recursive remote targeting, and contained/read-only peers are denied mutations.
+All methods follow the `FEDERATION_BACKEND_METHODS` / `federation-backend-bridge.ts` conventions: wire payloads strip any viewer routing field (`instanceId` / `federationTarget`), owner handlers reject recursive remote targeting, and contained/read-only peers are denied all Factory backend methods (`"deny"` in `FEDERATION_BACKEND_CONTAINED_DECISIONS`).
 
-| Method | Required Capabilities | Contained Policy | Owner Behavior |
-| --- | --- | --- | --- |
-| `backend.readFactoryPeerLocalItems` | `thread_navigation`, `factory_federation_v1` | `allow` (scoped read) or `deny` per peer policy | Resolves owner project directories whose canonical `repositoryKey` matches `repositoryKeys[]`, runs `collectFactoryLocalItems` locally (real `HEAD` OID, local `ThreadReview`s, local `FactoryWorkflowRun`s), and returns bounded `FactoryPeerLocalItemsResponse`. |
-| `backend.readFactoryPeerPrStates` | `thread_navigation`, `factory_federation_v1` | `allow` (scoped read) or `deny` per peer policy | Accepts `{ repository: { host, owner, name }, pullRequests: [{ number, headOid, baseOid }] }` (capped at `FACTORY_PROJECT_PAGE_LIMIT = 25`). Runs `collectFactoryLocalPrStates` locally over the owner's linked threads, live reviews, `thread_reviews`, and review-coverage evaluator (zero GitHub API calls). |
-| `backend.advanceFactoryLocalStep` | `turn_control`, `thread_git_actions_v1`, `factory_federation_v1` | `deny` | Runs `advanceFactoryLocalStep` on the owner's local thread and worktree using the owner's resolved `ownerProjectKey` (never trusts a viewer filesystem path). |
-| `backend.openFactoryLocalPullRequest` | `turn_control`, `thread_git_actions_v1`, `factory_federation_v1` | `deny` | Runs `openFactoryLocalPullRequest` on the owner's local worktree, pushing and creating the PR via the owner's Git/GitHub auth, and attaches the PR to the owner's thread. |
+| Method | Capability | Grant | Contained Policy | Owner Behavior |
+| --- | --- | --- | --- | --- |
+| `backend.readFactoryPeerLocalItems` | `factory_federation_v1` | `thread_navigation` | `deny` | Resolves owner project directories whose canonical `repositoryKey` matches `repositoryKeys[]`, runs `collectFactoryLocalItems` locally (real `HEAD` OID, local `ThreadReview`s, local `FactoryWorkflowRun`s), and returns bounded `FactoryPeerLocalItemsResponse`. |
+| `backend.readFactoryPeerPrStates` | `factory_federation_v1` | `thread_navigation` | `deny` | Accepts `{ repository: { host, owner, name }, pullRequests: [{ number, headOid, baseOid }] }` (capped at `FACTORY_PROJECT_PAGE_LIMIT = 25`). Runs `collectFactoryLocalPrStates` locally over the owner's linked threads, live reviews, `thread_reviews`, and review-coverage evaluator (zero GitHub API calls). |
+| `backend.advanceFactoryLocalStep` | `factory_federation_v1` | `turn_control` | `deny` | Runs `advanceFactoryLocalStep` on the owner's local thread and worktree using the owner's resolved `ownerProjectKey` (never trusts a viewer filesystem path). |
+| `backend.openFactoryLocalPullRequest` | `factory_federation_v1` | `turn_control` | `deny` | Runs `openFactoryLocalPullRequest` on the owner's local worktree, pushing and creating the PR via the owner's Git/GitHub auth, and attaches the PR to the owner's thread. |
+| `backend.listFactoryPeerProjects` | `factory_federation_v2` | `thread_navigation` | `deny` | Returns the peer's own local GitHub-origin projects (zero recursive peer fanout, zero SQLite writes, capped at `FACTORY_PEER_PROJECTS_LIMIT = 100`) so viewers can discover and track remote-only repos (`repo:github.com/owner/name`). |
+| `backend.readFactoryPeerPolicies` | `factory_federation_v2` | `thread_navigation` | `deny` | Returns effective + profile-local Autopilot mode and Refinery authority state for matched local checkouts of `repositoryKeys[]` (zero SQLite writes). |
+| `backend.setFactoryPeerAutopilotMode` | `factory_federation_v2` | `turn_control` | `deny` | Sets profile-local `autopilotMode` (`off` \| `observe` \| `semi_auto`; never `enforce`) on the owner's trusted local project matching canonical `repositoryKey`. Peer runs Semi-auto only for its own locally owned threads. |
+| `backend.syncFactoryRefineryAssignment` | `factory_federation_v2` | `turn_control` | `deny` | Reconciles a fenced `FactoryRefineryAssignment` (`repositoryKey`, `mode`, `hostInstanceId`, monotonic `epoch`) via a commutative/idempotent join-semilattice, persists higher epochs to `[[factory.refinery]]` in `config.toml` (zero SQLite writes), and immediately demotes this host if superseded. |
+
+### Singleton Per-Repo Refinery Authority (`packages/owner-core/src/factory-refinery.ts`)
+
+Separates **thread-owned Semi-auto** (safe to run concurrently per host because every thread has a unique `instanceId`) from **repo-level Refinery authority** (autonomous protected merge-queue enqueue, client auto-merge, Delivery Loop `armAutoMerge`/`disarmAutoMerge`, headless inventory/revert sync, and unowned-PR triage/intake):
+
+1. **Modes:**
+   * `"disabled"`: 0 hosts authorized.
+   * `"pinned"` (`hostInstanceId`, `epoch`): at most 1 host (`hostInstanceId`) is authorized. Offline pinned hosts never trigger silent takeover; operators reassign via a higher-epoch pin.
+   * `"auto"`: authorized strictly when THIS host is eligible, EVERY known/potential repo peer is connected and supports `factory_federation_v2`, and THIS host is the unique minimum under `(isAlwaysOn DESC, instanceId ASC)` (always-on Outposts win over interactive desktops). Under any network partition or offline peer, `"auto"` fails closed to `"standby"` so non-transitive partitions can never cause multi-master split-brain.
+2. **Two-Phase Demote-First Handoff:** Reassigning Refinery bumps `epoch = max(knownEpochs) + 1`, syncs all non-target connected peers first (demote phase), then promotes the target host. Reconnecting peers receive local `[[factory.refinery]]` assignments automatically and step down immediately when a higher epoch exists.
+3. **Zero SQLite Writes:** Refinery assignments persist in `[[factory.refinery]]` inside `config.toml` only on explicit assignment or higher-epoch sync (`0` SQLite commits, `0` timer writes).
 
 ### Project Key Remapping (Viewer ↔ Owner)
 Filesystem paths differ across machines (`directory:/Users/alice/PwrAgnt` vs `directory:/Users/m2max/PwrAgnt`), so:

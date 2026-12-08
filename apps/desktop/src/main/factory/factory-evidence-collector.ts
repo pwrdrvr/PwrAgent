@@ -2,6 +2,7 @@ import path from "node:path";
 import { deriveFactoryEvidence } from "@pwragent/owner-core/factory-evidence";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import { isFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import {
   FACTORY_PROJECT_PAGE_LIMIT,
   normalizeGithubMergeableState,
@@ -68,7 +69,7 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
     }`);
 
 type RecordValue = Record<string, unknown>;
-type ProjectResolver = (key: string) => Promise<{ path: string; origin?: GitHubRepoRef } | undefined>;
+type ProjectResolver = (key: string) => Promise<{ path: string; origin?: GitHubRepoRef; remoteOnly?: boolean } | undefined>;
 type CachedStatus = {
   pr: Pick<
     PrSummary,
@@ -147,7 +148,7 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const projectKey = text(input.projectKey, 4096);
   const repository = text(input.repository, 100);
   const limit = input.limit ?? FACTORY_PROJECT_PAGE_LIMIT;
-  if (!projectKey?.startsWith("directory:") || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
+  if (!isFactoryProjectKey(projectKey) || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
     || !positiveInt(limit, FACTORY_PROJECT_PAGE_LIMIT)
     || (input.refresh !== undefined && typeof input.refresh !== "boolean")
     || (input.waitForReviewCoverage !== undefined && typeof input.waitForReviewCoverage !== "boolean")) requestError();
@@ -752,6 +753,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const now = ports.now ?? Date.now;
   let branch: Awaited<ReturnType<typeof readFactoryBranch>> | undefined;
   if (requestedBranch) {
+    if (project.remoteOnly || !project.path) requestError();
     try {
       branch = await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now);
     } catch (error) {

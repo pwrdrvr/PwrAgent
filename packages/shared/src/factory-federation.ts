@@ -9,6 +9,64 @@ import type { ProjectRepositoryIdentity } from "./federation-project-match";
 const GITHUB_PR_URL = /^https:\/\/([^/\s?#]+)\/([^/\s?#]+)\/([^/\s?#]+)\/pull\/\d+(?:[/?#]|$)/i;
 const GITLAB_MR_URL = /^https:\/\/([^/\s?#]+)\/([^/\s?#]+(?:\/[^/\s?#]+)+)\/-\/merge_requests\/\d+(?:[/?#]|$)/i;
 
+export const FACTORY_REMOTE_REPO_PROJECT_PREFIX = "repo:" as const;
+const GITHUB_SEGMENT_RE = /^[a-z0-9_.-]+$/i;
+
+/**
+ * Parses a remote-only Factory project key (`repo:github.com/<owner>/<repo>`).
+ * Returns `undefined` for local `directory:...` keys or malformed inputs.
+ */
+export function parseRemoteFactoryProjectKey(
+  projectKey: string | undefined,
+): { host: "github.com"; owner: string; name: string; repositoryKey: string } | undefined {
+  if (typeof projectKey !== "string" || !projectKey.startsWith(FACTORY_REMOTE_REPO_PROJECT_PREFIX)) {
+    return undefined;
+  }
+  const rest = projectKey.slice(FACTORY_REMOTE_REPO_PROJECT_PREFIX.length);
+  if (!rest || /\s/.test(rest) || rest.length > 300) return undefined;
+  const parts = rest.split("/");
+  if (parts.length !== 3) return undefined;
+  const [host, owner, name] = parts;
+  if (!host || host.toLowerCase() !== "github.com") return undefined;
+  if (!owner || !name || !GITHUB_SEGMENT_RE.test(owner) || !GITHUB_SEGMENT_RE.test(name)) {
+    return undefined;
+  }
+  const repositoryKey = `github.com/${owner}/${name}`.toLowerCase();
+  return {
+    host: "github.com",
+    owner,
+    name,
+    repositoryKey,
+  };
+}
+
+/** Returns true when `projectKey` is a valid remote-only Factory repository key (`repo:github.com/owner/name`). */
+export function isRemoteFactoryProjectKey(projectKey: string | undefined): projectKey is `repo:${string}` {
+  return parseRemoteFactoryProjectKey(projectKey) !== undefined;
+}
+
+/** Returns true when `projectKey` is either a local `directory:...` key or a valid remote-only `repo:...` key. */
+export function isFactoryProjectKey(projectKey: string | undefined): projectKey is string {
+  if (typeof projectKey !== "string") return false;
+  return projectKey.startsWith("directory:") || isRemoteFactoryProjectKey(projectKey);
+}
+
+/** Builds a canonical lowercase remote-only Factory project key (`repo:github.com/owner/name`). */
+export function buildRemoteFactoryProjectKey(origin: {
+  host?: string;
+  owner: string;
+  repository?: string;
+  name?: string;
+}): `repo:${string}` | undefined {
+  const host = (origin.host ?? "github.com").trim().toLowerCase();
+  const owner = origin.owner.trim();
+  const repo = (origin.repository ?? origin.name ?? "").trim();
+  if (host !== "github.com" || !GITHUB_SEGMENT_RE.test(owner) || !GITHUB_SEGMENT_RE.test(repo)) {
+    return undefined;
+  }
+  return `${FACTORY_REMOTE_REPO_PROJECT_PREFIX}${host}/${owner.toLowerCase()}/${repo.toLowerCase()}`;
+}
+
 /**
  * Normalizes a canonical repository identity (`provider/org/repo`, e.g.
  * `github.com/pwrdrvr/pwragent`) for cross-machine matching. Returns

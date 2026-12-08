@@ -293,4 +293,45 @@ describe("Factory Autopilot Slice 5 execution (Spec gate, Builder admission, fre
     expect(afterSpecFail?.blockerKind).toBe("dispatch_failed");
     expect(engine.readProjectSnapshot({ projectKey, policy, policyWarnings: [] }).activeRunCount).toBe(0);
   });
+
+  it("blocks repo-level issue spec/builder dispatch when this host is not the singleton Refinery", async () => {
+    const { engine, policy, nextTick } = await setupEngine("enforce");
+    const projectKey = "directory:/example/aster";
+    const startSpecThread = vi.fn(async () => ({
+      threadId: "spec-1",
+      threadRef: "pwragent://thread/spec-1?backend=codex",
+    }));
+    const isRefineryAuthorized = vi.fn(async () => ({
+      authorized: false,
+      detail: "Refinery is pinned to Linux Outpost. This host is in standby.",
+    }));
+
+    const execution = createFactoryAutopilotExecution(engine, {
+      startSpecThread,
+      admitWorktreeBuilder: vi.fn(async () => undefined),
+      startFreshVerifierThread: vi.fn(async () => undefined),
+      isRefineryAuthorized,
+      now: nextTick,
+    });
+
+    const started = engine.startIssueRun({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      source: { kind: "issue", workItem: { provider: "linear", id: "lin-standby" }, referenceLabel: "PWR-600" },
+      title: "Refinery standby issue",
+      policy,
+    });
+    const triaged = engine.applyEvent(projectKey, started.run.id, {
+      kind: "triage_completed",
+      result: {
+        route: "agent-ready", rawRoute: "agent-ready", kind: "feature", sensitive: "none",
+        specNeeded: 0.9, duplicateOf: "none", overriddenBySensitive: false, probabilities: {}, candidates: [], triagedAt: nextTick(),
+      },
+      at: nextTick(),
+    });
+    await execution.handleTransition(triaged);
+
+    expect(isRefineryAuthorized).toHaveBeenCalledTimes(1);
+    expect(startSpecThread).not.toHaveBeenCalled();
+  });
 });

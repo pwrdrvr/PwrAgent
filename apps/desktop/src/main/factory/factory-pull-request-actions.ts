@@ -1,3 +1,4 @@
+import { isFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import {
   classifyFactoryRollback,
   summarizeFactoryBlastRadius,
@@ -46,7 +47,7 @@ export async function performFactoryPullRequestAction(
 ): Promise<FactoryMergeResult | FactoryReadyResult> {
   try {
     if (!ports.enabled()) return failure("unavailable", "GitHub mutations are disabled in Settings.");
-    if (!request || typeof request.projectKey !== "string" || !request.projectKey.startsWith("directory:")
+    if (!request || typeof request.projectKey !== "string" || !isFactoryProjectKey(request.projectKey)
       || !Number.isSafeInteger(request.prNumber) || request.prNumber <= 0 || typeof request.prUrl !== "string"
       || typeof request.expectedHeadOid !== "string" || !/^[a-f0-9]{40}$/i.test(request.expectedHeadOid)
       || (request.method !== undefined && !["merge", "squash", "rebase"].includes(request.method))

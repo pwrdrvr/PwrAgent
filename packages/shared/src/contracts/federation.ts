@@ -220,6 +220,14 @@ export const FEDERATION_CAPABILITIES = [
    * `backend.openFactoryLocalPullRequest`) matched by canonical repository key.
    */
   "factory_federation_v1",
+  /**
+   * The owner answers Federated Factory v2 RPCs: peer repository discovery
+   * (`backend.listFactoryPeerProjects`), peer Semi-auto policy inspection &
+   * toggling (`backend.readFactoryPeerPolicies`, `backend.setFactoryPeerAutopilotMode`),
+   * and fenced singleton per-repo Refinery assignment sync
+   * (`backend.syncFactoryRefineryAssignment`).
+   */
+  "factory_federation_v2",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";
