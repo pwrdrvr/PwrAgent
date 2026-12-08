@@ -61,7 +61,7 @@ export function SavePromptButton(props: { text: string }) {
     <button
       aria-haspopup="dialog"
       aria-label="Save as prompt"
-      className="transcript-copy-button transcript-copy-button--message"
+      className="transcript-copy-button transcript-copy-button--message transcript-save-prompt-button"
       title="Save as prompt"
       type="button"
       onClick={(event) => {
