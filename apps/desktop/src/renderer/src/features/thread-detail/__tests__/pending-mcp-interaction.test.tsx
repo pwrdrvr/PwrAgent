@@ -489,7 +489,7 @@ describe("PendingMcpInteraction forge remember menu", () => {
     const onSubmit = vi.fn();
     const offer = {
       label: "Allow all Linear tools in PwrApps",
-      description: "Every thread in PwrApps can call any Linear tool without asking. Change it in Settings → Plugins.",
+      description: "Every thread in PwrApps can call any Linear tool without asking. Change it in Settings → Plugins & MCPs.",
     };
     const state = createMcpElicitationState({
       method: "mcpServer/elicitation/request",

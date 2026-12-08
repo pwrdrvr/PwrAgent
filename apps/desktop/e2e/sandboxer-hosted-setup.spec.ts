@@ -9,7 +9,7 @@ test("fresh Sandboxer setup offers hosted sign-in without a local CLI", async ({
   try {
     await app.window.getByRole("button", { name: "Open settings", exact: true }).click();
     await app.window.getByRole("navigation", { name: "Settings sections" })
-      .getByRole("button", { name: "Plugins", exact: true }).click();
+      .getByRole("button", { name: "Plugins & MCPs", exact: true }).click();
     // Not signed in, Sandboxer is a one-line suggestion; its full setup opens
     // as a page of the plugin store.
     const suggestion = app.window.locator("article.settings-mcp-row").filter({

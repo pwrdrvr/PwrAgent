@@ -214,7 +214,7 @@ export async function probeMcpConnectionUrl(
       ok: false,
       problem: "looks_like_stdio",
       message:
-        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins.",
+        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins & MCPs.",
     };
   }
   if (isGithubMcpServerUrl(serverUrl)) {
@@ -225,7 +225,7 @@ export async function probeMcpConnectionUrl(
       ok: false,
       problem: "github_server",
       message:
-        "That is GitHub's MCP server. A person sets it up with the GitHub option in Settings → Plugins, which signs in with the GitHub CLI or a token.",
+        "That is GitHub's MCP server. A person sets it up with the GitHub option in Settings → Plugins & MCPs, which signs in with the GitHub CLI or a token.",
     };
   }
   const url = parseProbeUrl(serverUrl);

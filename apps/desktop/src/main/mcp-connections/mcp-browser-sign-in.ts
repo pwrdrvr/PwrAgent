@@ -26,13 +26,13 @@ export class McpBrowserSignIn {
   ): Promise<void> {
     signal?.throwIfAborted();
     if (!this.pending) {
-      if (this.now() < this.retryAt) throw new Error("Ask the operator to authorize this MCP server in Settings → Plugins, then retry.");
+      if (this.now() < this.retryAt) throw new Error("Ask the operator to authorize this MCP server in Settings → Plugins & MCPs, then retry.");
       const deadline = this.deadline();
       const attempt = Promise.resolve().then(async () => {
         await start(deadline, () => this.requireLiveWaiter());
       });
       const waiting = waitForMcp(attempt, deadline).catch(() => {
-        throw new Error("Ask the operator to finish browser sign-in or choose Authorize in Settings → Plugins, then retry.");
+        throw new Error("Ask the operator to finish browser sign-in or choose Authorize in Settings → Plugins & MCPs, then retry.");
       });
       this.pending = waiting;
       const finish = (): void => {

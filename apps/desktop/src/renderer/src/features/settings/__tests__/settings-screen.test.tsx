@@ -2140,7 +2140,7 @@ describe("SettingsScreen", () => {
     ]);
     expect(categories).toEqual([
       ["App", ["General", "Keyboard", "Saved Prompts", "Updates", "Applications", "Profiles"]],
-      ["Agents", ["AI Providers", "Plugins", "Agent Presets", "Usage & Pricing"]],
+      ["Agents", ["AI Providers", "Plugins & MCPs", "Agent Presets", "Usage & Pricing"]],
       ["Projects", ["Git", "Worktrees", "Environments", "Factory"]],
       ["Threads", ["Thread Management", "Archived Threads"]],
       ["Remote Access", ["Messaging", "Access Control", "Federation"]],
@@ -10683,7 +10683,7 @@ describe("SettingsScreen", () => {
       "Applications",
       "Profiles",
       "AI Providers",
-      "Plugins",
+      "Plugins & MCPs",
       "Agent Presets",
       "Usage & Pricing",
       "Git",
@@ -10708,7 +10708,7 @@ describe("SettingsScreen", () => {
     ).map((button) => button.getAttribute("aria-label"));
     expect(caretLabels).toEqual([
       "Expand AI Providers",
-      "Expand Plugins",
+      "Expand Plugins & MCPs",
       "Expand Git",
       "Expand Messaging",
       "Expand Federation",
@@ -10719,7 +10719,7 @@ describe("SettingsScreen", () => {
       within(nav).queryByRole("button", { name: "MCP Gateway" }),
     ).not.toBeInTheDocument();
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     expect(
       within(nav).getByRole("button", { name: "MCP Gateway" }),
@@ -10801,7 +10801,7 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     const sublist = document.getElementById("settings-nav-sublist-plugins")!;
     expect(
@@ -10841,9 +10841,9 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
-    fireEvent.click(within(nav).getByRole("button", { name: "Plugins" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "Plugins & MCPs" }));
 
     // The pane opens at the gateway section, so that child holds the marker
     // -- the contract Plugins has always had, with two children now.
@@ -10851,7 +10851,7 @@ describe("SettingsScreen", () => {
       within(nav).getByRole("button", { name: "MCP Gateway" }),
     ).toHaveAttribute("aria-current", "page");
     expect(
-      within(nav).getByRole("button", { name: "Plugins" }),
+      within(nav).getByRole("button", { name: "Plugins & MCPs" }),
     ).not.toHaveAttribute("aria-current");
   });
 
@@ -10873,7 +10873,7 @@ describe("SettingsScreen", () => {
     render(<SettingsScreen settings={settings} onClose={() => undefined} />);
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
 
     expect(
@@ -11858,7 +11858,7 @@ describe("SettingsScreen", () => {
       ok: false as const,
       problem: "looks_like_stdio" as const,
       message:
-        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins.",
+        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins & MCPs.",
     }));
     const createMcpConnection = vi.fn(async () => ({
       connection: localCommandConnection(),

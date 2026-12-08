@@ -126,7 +126,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "saved-prompts", label: "Saved Prompts" },
   { id: "updates", label: "Updates" },
   { id: "applications", label: "Applications" },
-  { id: "plugins", label: "Plugins" },
+  { id: "plugins", label: "Plugins & MCPs" },
   { id: "agent-presets", label: "Agent Presets" },
   { id: "profiles", label: "Profiles" },
   { id: "models", label: "AI Providers" },
