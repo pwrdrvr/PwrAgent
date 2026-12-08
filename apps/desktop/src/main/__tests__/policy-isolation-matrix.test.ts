@@ -7,8 +7,6 @@ import {
   FEDERATION_MEMBER_ROLE_DECLARE_METHOD,
   FEDERATION_PEER_ROLE_CHANGED_METHOD,
   FEDERATION_PEER_ROLE_METHOD,
-  containedFederationMethodAllowed,
-  containedFederationNotificationAllowed,
 } from "@pwragent/federation/federation-backend-methods";
 import { evaluateFederationSessionPolicy } from "@pwragent/federation/federation-policy";
 import {
@@ -77,23 +75,60 @@ const REMOTE_TARGET: FederationRemoteTarget = {
   instanceId: "peer_remote_1",
 };
 
-const ALL_WINDOW_KINDS: readonly WindowKind[] = [
-  WINDOW_KIND_FEDERATION_ACTIVITY,
-  WINDOW_KIND_MAIN,
-  WINDOW_KIND_MESSAGING_ACTIVITY,
-  WINDOW_KIND_STAR_MAP,
-  WINDOW_KIND_CHANGELOG,
-  WINDOW_KIND_LICENSE_DOCUMENT,
-  WINDOW_KIND_APP_LOGS,
-  WINDOW_KIND_MARKDOWN_FILES,
-  WINDOW_KIND_AUTOMATION_RUN,
-  WINDOW_KIND_USAGE_ACTIVITY,
-  WINDOW_KIND_RESEARCH,
-  WINDOW_KIND_RESOURCES,
-  WINDOW_KIND_FACTORY,
-  WINDOW_KIND_SUB_AGENT_TRANSCRIPT,
-  WINDOW_KIND_TOOL_OUTPUT_INCIDENT_EXPLORER,
-];
+const ALL_WINDOW_KINDS_MAP = {
+  [WINDOW_KIND_FEDERATION_ACTIVITY]: true,
+  [WINDOW_KIND_MAIN]: true,
+  [WINDOW_KIND_MESSAGING_ACTIVITY]: true,
+  [WINDOW_KIND_STAR_MAP]: true,
+  [WINDOW_KIND_CHANGELOG]: true,
+  [WINDOW_KIND_LICENSE_DOCUMENT]: true,
+  [WINDOW_KIND_APP_LOGS]: true,
+  [WINDOW_KIND_MARKDOWN_FILES]: true,
+  [WINDOW_KIND_AUTOMATION_RUN]: true,
+  [WINDOW_KIND_USAGE_ACTIVITY]: true,
+  [WINDOW_KIND_RESEARCH]: true,
+  [WINDOW_KIND_RESOURCES]: true,
+  [WINDOW_KIND_FACTORY]: true,
+  [WINDOW_KIND_SUB_AGENT_TRANSCRIPT]: true,
+  [WINDOW_KIND_TOOL_OUTPUT_INCIDENT_EXPLORER]: true,
+} as const satisfies Record<WindowKind, true>;
+
+const ALL_WINDOW_KINDS = Object.keys(ALL_WINDOW_KINDS_MAP) as WindowKind[];
+
+const ALL_ENVELOPE_KINDS_MAP = {
+  request: true,
+  response: true,
+  error: true,
+  notification: true,
+  blob_chunk: true,
+  service_data: true,
+} as const satisfies Record<FederationProtocolEnvelope["kind"], true>;
+
+/**
+ * Independent expected allowlists for contained Outpost egress.
+ * Intentionally NOT derived from production predicates so widening
+ * `containedFederationMethodAllowed` or `containedFederationNotificationAllowed`
+ * fails this matrix immediately.
+ */
+const EXPECTED_CONTAINED_REQUEST_ALLOWLIST = new Set<string>([
+  "messaging.destination",
+  "messaging.destination.v2",
+  "messaging.originals.v1",
+  FEDERATION_PEER_ROLE_METHOD,
+  FEDERATION_MEMBER_ROLE_DECLARE_METHOD,
+]);
+
+const EXPECTED_CONTAINED_NOTIFICATION_ALLOWLIST = new Set<string>([
+  "backend.event",
+  "backend.eventStream",
+  "backend.environmentSetupProgress",
+  "pty.output",
+  "pty.state",
+  "pty.exit",
+  "pty.error",
+  "federation/shutdown",
+  FEDERATION_PEER_ROLE_CHANGED_METHOD,
+]);
 
 const LOCAL_ONLY_PUSH_CHANNELS = [
   APP_UPDATE_STATUS_EVENT_CHANNEL,
@@ -159,29 +194,21 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
     }
   });
 
-  it("exhaustively verifies owner egress across ALL backend methods, all 6 envelope kinds, roles, and relay states", () => {
+  it("exhaustively verifies owner egress across ALL backend methods, all 6 envelope kinds, roles, and relay states", async () => {
     const roles: Array<FederationPeerRole | undefined> = ["full", "contained", undefined];
+    const allBackendMethods = Object.values(FEDERATION_BACKEND_METHODS);
+    for (const method of allBackendMethods) {
+      expect(EXPECTED_CONTAINED_REQUEST_ALLOWLIST.has(method)).toBe(false);
+    }
     const requestMethods = [
-      ...Object.values(FEDERATION_BACKEND_METHODS),
-      "messaging.destination",
-      "messaging.destination.v2",
-      "messaging.originals.v1",
-      FEDERATION_PEER_ROLE_METHOD,
-      FEDERATION_MEMBER_ROLE_DECLARE_METHOD,
+      ...allBackendMethods,
+      ...EXPECTED_CONTAINED_REQUEST_ALLOWLIST,
       "pty.open",
       "file.push",
       "unknown.method",
     ];
     const notificationMethods = [
-      "backend.event",
-      "backend.eventStream",
-      "backend.environmentSetupProgress",
-      "pty.output",
-      "pty.state",
-      "pty.exit",
-      "pty.error",
-      "federation/shutdown",
-      FEDERATION_PEER_ROLE_CHANGED_METHOD,
+      ...EXPECTED_CONTAINED_NOTIFICATION_ALLOWLIST,
       "backend.unknownNotification",
       "diagnostics.leak",
     ];
@@ -256,14 +283,26 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
       },
     ];
 
+    // Confirm every FederationProtocolEnvelope["kind"] variant is exercised.
+    const coveredKinds = new Set(envelopes.map((env) => env.kind));
+    for (const kind of Object.keys(ALL_ENVELOPE_KINDS_MAP) as Array<FederationProtocolEnvelope["kind"]>) {
+      expect(coveredKinds.has(kind), `missing envelope kind ${kind}`).toBe(true);
+    }
+
     let checked = 0;
+    let refusedCount = 0;
+    let allowedCount = 0;
     for (const role of roles) {
       for (const relayed of [false, true]) {
         const sent: FederationProtocolEnvelope[] = [];
+        const sentBackpressure: FederationProtocolEnvelope[] = [];
         const audits: unknown[] = [];
         const transport = {
           sendEnvelope(env: FederationProtocolEnvelope): void {
             sent.push(env);
+          },
+          async sendEnvelopeWithBackpressure(env: FederationProtocolEnvelope): Promise<void> {
+            sentBackpressure.push(env);
           },
         };
         installOwnerEgressPolicy(transport, role, "owner", (event) => audits.push(event));
@@ -277,29 +316,37 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
             role === "contained"
             && !relayed
             && (
-              (env.kind === "request" && !containedFederationMethodAllowed(env.method))
-              || (env.kind === "notification" && !containedFederationNotificationAllowed(env.method))
+              (env.kind === "request" && !EXPECTED_CONTAINED_REQUEST_ALLOWLIST.has(env.method))
+              || (env.kind === "notification" && !EXPECTED_CONTAINED_NOTIFICATION_ALLOWLIST.has(env.method))
               || env.kind === "blob_chunk"
             );
 
           const beforeSent = sent.length;
+          const beforeBackpressure = sentBackpressure.length;
           const beforeAudits = audits.length;
           if (expectedRefuse) {
             expect(() => transport.sendEnvelope(env)).toThrow("capability_denied");
+            await expect(transport.sendEnvelopeWithBackpressure(env)).rejects.toThrow("capability_denied");
             expect(sent.length).toBe(beforeSent);
-            expect(audits.length).toBe(beforeAudits + 1);
-            // Cross-check direct assertFederationEgress oracle agrees
+            expect(sentBackpressure.length).toBe(beforeBackpressure);
+            expect(audits.length).toBe(beforeAudits + 2);
             expect(() => assertFederationEgress("contained", env)).toThrow("capability_denied");
+            refusedCount += 1;
           } else {
             transport.sendEnvelope(env);
+            await transport.sendEnvelopeWithBackpressure(env);
             expect(sent.length).toBe(beforeSent + 1);
+            expect(sentBackpressure.length).toBe(beforeBackpressure + 1);
             expect(audits.length).toBe(beforeAudits);
+            allowedCount += 1;
           }
           checked += 1;
         }
       }
     }
     expect(checked).toBeGreaterThan(1_100);
+    expect(refusedCount).toBeGreaterThan(allBackendMethods.length);
+    expect(allowedCount).toBeGreaterThan(0);
   });
 
   it("exhaustively verifies Federation session policy across all protocol versions, peer states, and capability sets", () => {
@@ -370,7 +417,14 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
     ];
 
     let checked = 0;
+    let matchedCount = 0;
+    let rejectedCount = 0;
     for (const role of BUILT_IN_ROLES) {
+      const expectedRolePerms = new Set(role.permissions);
+      const isAdmin = role.id === RBAC_BUILT_IN_ROLE_IDS.admin;
+      expect(expectedRolePerms.has("thread.execution.full_access")).toBe(isAdmin);
+      expect(expectedRolePerms.has("federation.remote_control")).toBe(isAdmin);
+
       for (const subject of subjects) {
         for (const reqPlatform of platforms) {
           for (const reqActorId of ["u1", "u2"]) {
@@ -384,24 +438,29 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
                   roles: BUILT_IN_ROLES,
                   attachments: [{ subject, roleIds: [role.id] }],
                 });
-                // Cross-platform isolation: slack attachment NEVER grants anything on discord/telegram
-                if (reqPlatform !== "slack") {
-                  expect(res.rejected).toBe(true);
+
+                const expectedMatch =
+                  subject.platform === reqPlatform
+                  && (
+                    subject.kind === "actor"
+                      ? subject.actorId === reqActorId
+                      : subject.bucket === "channel_any_user"
+                        ? admittedVia.channelBucket
+                          && (subject.scopeId === undefined || subject.scopeId === reqConvId)
+                        : admittedVia.dmBucket
+                  );
+
+                expect(res.rejected).toBe(!expectedMatch);
+                if (expectedMatch) {
+                  expect(res.roleIds).toEqual([role.id]);
+                  expect(res.permissions).toEqual(expectedRolePerms);
+                  expect(res.permissions.has("thread.execution.full_access")).toBe(isAdmin);
+                  expect(res.permissions.has("federation.remote_control")).toBe(isAdmin);
+                  matchedCount += 1;
+                } else {
+                  expect(res.roleIds).toEqual([]);
                   expect(res.permissions.size).toBe(0);
-                }
-                // Scoped channel bucket NEVER leaks to another conversation
-                if (
-                  subject.kind === "bucket"
-                  && subject.bucket === "channel_any_user"
-                  && subject.scopeId === "c1"
-                  && reqConvId !== "c1"
-                ) {
-                  expect(res.rejected).toBe(true);
-                }
-                // Limited Chat User NEVER grants full_access or remote_control
-                if (role.id === RBAC_BUILT_IN_ROLE_IDS.limitedChatUser) {
-                  expect(res.permissions.has("thread.execution.full_access")).toBe(false);
-                  expect(res.permissions.has("federation.remote_control")).toBe(false);
+                  rejectedCount += 1;
                 }
                 checked += 1;
               }
@@ -411,5 +470,7 @@ describe("exhaustive combinatorial policy & isolation matrices (PoC vs Z3)", () 
       }
     }
     expect(checked).toBe(BUILT_IN_ROLES.length * subjects.length * platforms.length * 2 * 2 * 4);
+    expect(matchedCount).toBeGreaterThan(0);
+    expect(rejectedCount).toBeGreaterThan(0);
   });
 });

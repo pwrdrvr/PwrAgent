@@ -1,9 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  assertSpawnSucceeded,
+  buildGitDiffArgs,
   isMutableProductionTsPath,
   parseUnifiedDiffMutationRanges,
   resolveDefaultTestFiles,
+  resolveDiffTarget,
+  resolveRunInputs,
   stripLineRange,
+  toPosixRelative,
+  validateDiffBase,
 } from "../run-stryker-scoped.mjs";
 
 describe("run-stryker-scoped helpers", () => {
@@ -58,5 +64,57 @@ describe("run-stryker-scoped helpers", () => {
     ]);
     expect(tests).toContain("apps/desktop/src/main/__tests__/federation-event-stream.test.ts");
     expect(tests).toContain("apps/desktop/src/main/__tests__/boundary-contracts.property.test.ts");
+  });
+
+  it("resolves merge-base for single refs, preserves explicit ranges, rejects leading-dash refs, and isolates git diff flags", () => {
+    expect(() => validateDiffBase("--output=/tmp/x")).toThrow(/Invalid --diff ref/);
+    expect(() => validateDiffBase("   ")).toThrow(/Invalid --diff ref/);
+
+    const runGit = vi.fn((args) => {
+      if (args[0] === "merge-base") return "deadbeef1234\n";
+      return "";
+    });
+    expect(resolveDiffTarget("origin/main", runGit)).toBe("deadbeef1234");
+    expect(runGit).toHaveBeenCalledWith(["merge-base", "origin/main", "HEAD"]);
+
+    runGit.mockClear();
+    expect(resolveDiffTarget("origin/main...HEAD", runGit)).toBe("origin/main...HEAD");
+    expect(runGit).not.toHaveBeenCalled();
+
+    expect(buildGitDiffArgs("deadbeef1234")).toEqual([
+      "-c",
+      "core.quotepath=false",
+      "diff",
+      "--unified=0",
+      "--no-color",
+      "--no-ext-diff",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "deadbeef1234",
+      "--",
+    ]);
+  });
+
+  it("validates targets and testFiles before installation and surfaces spawn errors and signals", () => {
+    expect(() => resolveRunInputs({ mutate: [], testFiles: [], diffBase: undefined })).toThrow(
+      /No mutation targets selected/,
+    );
+    expect(() => resolveRunInputs({
+      mutate: ["packages/shared/src/unknown-module.ts"],
+      testFiles: [],
+      diffBase: undefined,
+    })).toThrow(/No --testFiles provided/);
+
+    expect(() => assertSpawnSucceeded({ error: new Error("ENOENT"), status: null, signal: null }, "npm")).toThrow(
+      /failed to spawn: ENOENT/,
+    );
+    expect(() => assertSpawnSucceeded({ error: undefined, status: null, signal: "SIGTERM" }, "npm")).toThrow(
+      /terminated by signal SIGTERM/,
+    );
+    expect(() => assertSpawnSucceeded({ error: undefined, status: 2, signal: null }, "npm")).toThrow(
+      /exited with code 2/,
+    );
+    expect(() => assertSpawnSucceeded({ error: undefined, status: 0, signal: null }, "npm")).not.toThrow();
+    expect(toPosixRelative("/repo/a/b/c.js", "/repo")).toBe("a/b/c.js");
   });
 });

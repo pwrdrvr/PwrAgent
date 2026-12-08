@@ -195,8 +195,74 @@ Options:
 `);
 }
 
+export function toPosixRelative(filePath, rootDir = REPO_ROOT) {
+  return path.relative(rootDir, filePath).replaceAll("\\", "/");
+}
+
+export function validateDiffBase(diffBase) {
+  const trimmed = diffBase.trim();
+  if (!trimmed || trimmed.startsWith("-")) {
+    throw new Error(`Invalid --diff ref: ${JSON.stringify(diffBase)}. Ref must be non-empty and must not start with "-".`);
+  }
+  return trimmed;
+}
+
+export function buildGitDiffArgs(resolvedBase) {
+  return [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--unified=0",
+    "--no-color",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    resolvedBase,
+    "--",
+  ];
+}
+
+export function resolveDiffTarget(
+  diffBase,
+  runGit = (args) =>
+    execFileSync("git", args, {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      maxBuffer: 20 * 1024 * 1024,
+    }),
+) {
+  const validRef = validateDiffBase(diffBase);
+  if (validRef.includes("..")) {
+    return validRef;
+  }
+  const mergeBase = runGit(["merge-base", validRef, "HEAD"]).trim();
+  if (!mergeBase) {
+    throw new Error(`Could not determine merge-base between ${validRef} and HEAD.`);
+  }
+  return mergeBase;
+}
+
+export function assertSpawnSucceeded(result, label) {
+  if (result.error) {
+    throw new Error(`${label} failed to spawn: ${result.error.message}`);
+  }
+  if (result.signal) {
+    throw new Error(`${label} terminated by signal ${result.signal}.`);
+  }
+  if (result.status !== 0) {
+    throw new Error(`${label} exited with code ${result.status ?? 1}.`);
+  }
+}
+
 function ensureStrykerInstalled() {
-  const strykerBin = path.join(STRYKER_EVAL_DIR, "node_modules", ".bin", "stryker");
+  const strykerEntry = path.join(
+    STRYKER_EVAL_DIR,
+    "node_modules",
+    "@stryker-mutator",
+    "core",
+    "bin",
+    "stryker.js",
+  );
   const vitestRunnerEntry = path.join(
     STRYKER_EVAL_DIR,
     "node_modules",
@@ -206,13 +272,14 @@ function ensureStrykerInstalled() {
     "src",
     "index.js",
   );
-  if (existsSync(strykerBin) && existsSync(vitestRunnerEntry)) {
-    return { strykerBin, vitestRunnerEntry };
+  if (existsSync(strykerEntry) && existsSync(vitestRunnerEntry)) {
+    return { strykerEntry, vitestRunnerEntry };
   }
   mkdirSync(STRYKER_EVAL_DIR, { recursive: true });
   console.log(`Installing @stryker-mutator/{core,vitest-runner}@${STRYKER_VERSION} into .local/stryker-eval/...`);
+  const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
   const result = spawnSync(
-    "npm",
+    npmCommand,
     [
       "--prefix",
       STRYKER_EVAL_DIR,
@@ -223,12 +290,14 @@ function ensureStrykerInstalled() {
       `@stryker-mutator/core@${STRYKER_VERSION}`,
       `@stryker-mutator/vitest-runner@${STRYKER_VERSION}`,
     ],
-    { cwd: REPO_ROOT, stdio: "inherit" },
+    {
+      cwd: REPO_ROOT,
+      stdio: "inherit",
+      shell: process.platform === "win32",
+    },
   );
-  if (result.status !== 0) {
-    throw new Error(`Failed to install StrykerJS in ${STRYKER_EVAL_DIR} (exit ${result.status ?? 1}).`);
-  }
-  return { strykerBin, vitestRunnerEntry };
+  assertSpawnSucceeded(result, `Installing StrykerJS in ${STRYKER_EVAL_DIR}`);
+  return { strykerEntry, vitestRunnerEntry };
 }
 
 function printBoundedSurvivorSummary(reportPath, maxSurvivors) {
@@ -255,26 +324,19 @@ function printBoundedSurvivorSummary(reportPath, maxSurvivors) {
   }
 }
 
-function main() {
-  const options = parseCliArgs(process.argv.slice(2));
-  if (options.help) {
-    printHelp();
-    return;
-  }
-
-  const { strykerBin, vitestRunnerEntry } = ensureStrykerInstalled();
-  if (options.installOnly) {
-    console.log(`StrykerJS ${STRYKER_VERSION} ready at ${STRYKER_EVAL_DIR}`);
-    return;
-  }
-
+export function resolveRunInputs(
+  options,
+  runGit = (args) =>
+    execFileSync("git", args, {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      maxBuffer: 20 * 1024 * 1024,
+    }),
+) {
   const mutateTargets = [...options.mutate];
   if (options.diffBase) {
-    const diffText = execFileSync(
-      "git",
-      ["diff", "--unified=0", "--no-color", options.diffBase],
-      { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 },
-    );
+    const resolvedBase = resolveDiffTarget(options.diffBase, runGit);
+    const diffText = runGit(buildGitDiffArgs(resolvedBase));
     const diffRanges = parseUnifiedDiffMutationRanges(diffText);
     mutateTargets.push(...diffRanges);
   }
@@ -294,6 +356,26 @@ function main() {
     );
   }
 
+  return { dedupedMutate, testFiles };
+}
+
+function main() {
+  const options = parseCliArgs(process.argv.slice(2));
+  if (options.help) {
+    printHelp();
+    return;
+  }
+
+  if (options.installOnly) {
+    ensureStrykerInstalled();
+    console.log(`StrykerJS ${STRYKER_VERSION} ready at ${STRYKER_EVAL_DIR}`);
+    return;
+  }
+
+  // Validate targets and test files before downloading ~97 MB into .local/stryker-eval/.
+  const { dedupedMutate, testFiles } = resolveRunInputs(options);
+  const { strykerEntry, vitestRunnerEntry } = ensureStrykerInstalled();
+
   const budget = resolveLocalCpuBudget({ cwd: REPO_ROOT });
   const defaultConcurrency = Math.max(1, Math.min(3, budget?.units ?? 3));
   const concurrency = options.concurrency ?? defaultConcurrency;
@@ -305,7 +387,7 @@ function main() {
 
   const configObject = {
     testRunner: "vitest",
-    plugins: [path.relative(REPO_ROOT, vitestRunnerEntry)],
+    plugins: [toPosixRelative(vitestRunnerEntry)],
     vitest: {
       configFile: "vitest.workspace.mts",
       related: false,
@@ -333,9 +415,9 @@ function main() {
     ],
     reporters: ["clear-text", "json"],
     jsonReporter: {
-      fileName: path.relative(REPO_ROOT, reportPath),
+      fileName: toPosixRelative(reportPath),
     },
-    tempDirName: path.relative(REPO_ROOT, path.join(STRYKER_EVAL_DIR, ".stryker-tmp-scoped")),
+    tempDirName: toPosixRelative(path.join(STRYKER_EVAL_DIR, ".stryker-tmp-scoped")),
     cleanTempDir: "always",
   };
 
@@ -345,9 +427,9 @@ function main() {
     "utf8",
   );
 
-  const strykerArgs = ["run", path.relative(REPO_ROOT, generatedConfigPath)];
+  const strykerArgs = ["run", toPosixRelative(generatedConfigPath)];
   if (options.incremental && !options.dryRun) {
-    strykerArgs.push("--incremental", "--incrementalFile", path.relative(REPO_ROOT, incrementalFile));
+    strykerArgs.push("--incremental", "--incrementalFile", toPosixRelative(incrementalFile));
   }
   if (options.force) strykerArgs.push("--force");
   if (options.dryRun) strykerArgs.push("--dryRunOnly");
@@ -355,10 +437,17 @@ function main() {
   console.log(
     `Running scoped StrykerJS (concurrency=${concurrency}, targets=${dedupedMutate.length}, testFiles=${testFiles.length})...`,
   );
-  const runResult = spawnSync(strykerBin, strykerArgs, {
+  const runResult = spawnSync(process.execPath, [strykerEntry, ...strykerArgs], {
     cwd: REPO_ROOT,
     stdio: "inherit",
   });
+  if (runResult.error) {
+    throw new Error(`StrykerJS failed to spawn: ${runResult.error.message}`);
+  }
+  if (runResult.signal) {
+    process.kill(process.pid, runResult.signal);
+    return;
+  }
   if (runResult.status !== 0) {
     process.exit(runResult.status ?? 1);
   }
