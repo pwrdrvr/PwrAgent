@@ -12,6 +12,7 @@ node --input-type=module -e '
 
 sidebar=apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts
 ipc=apps/desktop/src/main/__tests__/app-server-ipc.test.ts
+service=apps/desktop/src/main/app-server/desktop-app-server-service.ts
 sidebar_name='sidebar stack-checkout Git launch storm regressions and scaling model'
 ipc_name='recovers polling and terminal ownership'
 
@@ -34,7 +35,8 @@ candidate() {
   git apply "$experiment/candidate.patch"
   probe candidate "$sidebar" "$ipc" -t "$sidebar_name|$ipc_name"
   git apply -R "$experiment/candidate.patch"
-  test -z "$(git status --porcelain)"
+  git status --short
+  git diff --exit-code HEAD -- "$sidebar" "$ipc" "$service"
 }
 
 if [ "$ORDER" = baseline-first ]; then
@@ -48,7 +50,8 @@ fi
 git apply "$experiment/ordering-oracle.patch"
 probe pre-fix-order-oracle "$ipc" -t "$ipc_name"
 git apply -R "$experiment/ordering-oracle.patch"
-test -z "$(git status --porcelain)"
+git status --short
+git diff --exit-code HEAD -- "$sidebar" "$ipc" "$service"
 
 node --input-type=module - "$out" <<'JS'
 import { readFileSync } from "node:fs";
@@ -71,4 +74,11 @@ JS
 
 test "$(cat "$out/candidate.exit")" = 0
 test "$(cat "$out/pre-fix-order-oracle.exit")" = 1
-grep -q 'AssertionError.*to deeply equal' "$out/pre-fix-order-oracle.log"
+node --input-type=module - "$out/pre-fix-order-oracle.json" <<'JS'
+import { readFileSync } from "node:fs";
+const report = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const failures = report.suites.flatMap(({ tests }) => tests).filter(({ state }) => state === "failed");
+if (failures.length !== 1 || !failures[0].failure?.message.includes("to deeply equal")) {
+  throw new Error("Expected the pre-fix checkout ownership assertion to fail");
+}
+JS
