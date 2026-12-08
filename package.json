@@ -10,6 +10,7 @@
   "scripts": {
     "fix:linux-sandbox": "node ./scripts/linux-sandbox.mjs --fix",
     "check:linux-sandbox": "node ./scripts/linux-sandbox.mjs --warn",
+    "audit:mutation": "node ./scripts/run-stryker-scoped.mjs",
     "build": "pnpm --filter @pwragent/desktop build",
     "build:headless": "pnpm --filter @pwragent/desktop build:headless",
     "start:headless": "pnpm --filter @pwragent/desktop start:headless",

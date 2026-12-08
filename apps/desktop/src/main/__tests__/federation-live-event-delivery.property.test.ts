@@ -54,7 +54,7 @@ type RuntimeHarness = {
   router?: FederationRouter;
   localEventStream: { flush: () => void };
   remoteThreadSummaryCache?: { invalidate: (instanceId?: string) => void };
-  setAgentEventPublisher: (publisher: (event: AgentEvent) => void) => void;
+  setAgentEventPublisher: (publisher: (event: AgentEvent, ownerFlushed?: boolean) => void) => void;
   setRendererEventSubscriptions: (
     webContentsId: number,
     consumerId: "remote-window" | "star-map" | "thread-view",
@@ -951,5 +951,168 @@ describe("federation live event and image delivery properties", () => {
         pricingAt: 1_700_000_000_000,
       }],
     });
+  });
+
+  it("enforces epoch length bounds, navigationContinuous, unsequenced plan rejection, cache invalidation, and ownerFlushed on publishRemoteBackendEvent", () => {
+    const harness = createFederationHarness({ viaGateway: false, sequenced: true });
+    const flushedFlags: Array<{ method: string; ownerFlushed: boolean | undefined }> = [];
+    harness.viewer.setAgentEventPublisher((event, ownerFlushed) => {
+      harness.published.push(event);
+      flushedFlags.push({ method: event.notification.method, ownerFlushed });
+    });
+
+    const desiredSubId = (
+      harness.viewer as unknown as { desiredEventStreamIds: Map<string, string> }
+    ).desiredEventStreamIds.get(OWNER_ID)!;
+
+    // Epoch > 128 chars must be ignored; exact 128-char epoch is accepted.
+    const countBeforeTooLong = harness.published.length;
+    harness.viewer.publishRemoteBackendEvent(
+      {
+        id: "stream-too-long",
+        kind: "notification",
+        method: "backend.eventStream",
+        sourceInstanceId: OWNER_ID,
+        targetInstanceId: VIEWER_ID,
+        protocolVersion: 1,
+        createdAt: 1,
+        params: { subscriptionId: desiredSubId, epoch: "e".repeat(129) },
+      } as unknown as FederationProtocolEnvelope,
+      OWNER_ID,
+    );
+    expect(harness.published.length).toBe(countBeforeTooLong);
+
+    const epoch128 = "e".repeat(128);
+    harness.viewer.publishRemoteBackendEvent(
+      {
+        id: "stream-128",
+        kind: "notification",
+        method: "backend.eventStream",
+        sourceInstanceId: OWNER_ID,
+        targetInstanceId: VIEWER_ID,
+        protocolVersion: 1,
+        createdAt: 2,
+        params: { subscriptionId: desiredSubId, epoch: epoch128 },
+      } as unknown as FederationProtocolEnvelope,
+      OWNER_ID,
+    );
+    const firstChanged = harness.published.at(-1);
+    expect(firstChanged?.notification.method).toBe("federation/eventStream/changed");
+    expect((firstChanged?.notification.params as { navigationContinuous?: boolean } | undefined)?.navigationContinuous).toBeUndefined();
+
+    // Matching previousNavigationCursor marks the new epoch navigationContinuous: true.
+    harness.viewer.publishRemoteBackendEvent(
+      {
+        id: "stream-continuous",
+        kind: "notification",
+        method: "backend.eventStream",
+        sourceInstanceId: OWNER_ID,
+        targetInstanceId: VIEWER_ID,
+        protocolVersion: 1,
+        createdAt: 3,
+        params: {
+          subscriptionId: desiredSubId,
+          epoch: "epoch-next",
+          previousNavigationCursor: { epoch: epoch128, sequence: 0 },
+        },
+      } as unknown as FederationProtocolEnvelope,
+      OWNER_ID,
+    );
+    const continuousChanged = harness.published.at(-1);
+    expect(continuousChanged?.notification.method).toBe("federation/eventStream/changed");
+    expect((continuousChanged?.notification.params as { navigationContinuous?: boolean } | undefined)?.navigationContinuous).toBe(true);
+
+    // Unsequenced planRevision / planSplice frames must be dropped.
+    const countBeforeUnsequencedPlan = harness.published.length;
+    for (const extra of [{ planRevision: 1 }, { planSplice: { base: 0, index: 0, remove: 0 } }]) {
+      harness.viewer.publishRemoteBackendEvent(
+        {
+          id: `unseq-plan-${Object.keys(extra)[0]}`,
+          kind: "notification",
+          method: "backend.event",
+          sourceInstanceId: OWNER_ID,
+          targetInstanceId: VIEWER_ID,
+          protocolVersion: 1,
+          createdAt: 4,
+          params: {
+            backend: "codex",
+            notification: { method: "turn/plan/updated", params: { threadId: "thread-1", turnId: "t1", plan: [] } },
+            ...extra,
+          },
+        } as unknown as FederationProtocolEnvelope,
+        OWNER_ID,
+      );
+    }
+    expect(harness.published.length).toBe(countBeforeUnsequencedPlan);
+
+    // ownerFlushed: true passes through ONLY for streaming delta methods; false for non-deltas or omitted.
+    harness.viewer.publishRemoteBackendEvent(
+      {
+        id: "delta-flushed",
+        kind: "notification",
+        method: "backend.event",
+        sourceInstanceId: OWNER_ID,
+        targetInstanceId: VIEWER_ID,
+        protocolVersion: 1,
+        createdAt: 5,
+        params: {
+          backend: "codex",
+          ownerFlushed: true,
+          notification: {
+            method: "item/agentMessage/delta",
+            params: { threadId: "thread-1", turnId: "t1", itemId: "m1", delta: "hi" },
+          },
+        },
+      } as unknown as FederationProtocolEnvelope,
+      OWNER_ID,
+    );
+    expect(flushedFlags.at(-1)).toEqual({ method: "item/agentMessage/delta", ownerFlushed: true });
+
+    harness.viewer.publishRemoteBackendEvent(
+      {
+        id: "delta-unflushed",
+        kind: "notification",
+        method: "backend.event",
+        sourceInstanceId: OWNER_ID,
+        targetInstanceId: VIEWER_ID,
+        protocolVersion: 1,
+        createdAt: 6,
+        params: {
+          backend: "codex",
+          notification: {
+            method: "item/agentMessage/delta",
+            params: { threadId: "thread-1", turnId: "t1", itemId: "m1", delta: "lo" },
+          },
+        },
+      } as unknown as FederationProtocolEnvelope,
+      OWNER_ID,
+    );
+    expect(flushedFlags.at(-1)).toEqual({ method: "item/agentMessage/delta", ownerFlushed: false });
+
+    // navigation/invalidated must invalidate remoteThreadSummaryCache and keep ownerFlushed false.
+    const invalidateMock = harness.viewer.remoteThreadSummaryCache!.invalidate as ReturnType<typeof vi.fn>;
+    invalidateMock.mockClear();
+    harness.viewer.publishRemoteBackendEvent(
+      {
+        id: "nav-inv",
+        kind: "notification",
+        method: "backend.event",
+        sourceInstanceId: OWNER_ID,
+        targetInstanceId: VIEWER_ID,
+        protocolVersion: 1,
+        createdAt: 7,
+        params: {
+          backend: "codex",
+          ownerFlushed: true,
+          notification: {
+            method: "navigation/invalidated",
+            params: { reason: "thread_updated" },
+          },
+        },
+      } as unknown as FederationProtocolEnvelope,
+      OWNER_ID,
+    );
+    expect(flushedFlags.at(-1)).toEqual({ method: "navigation/invalidated", ownerFlushed: false });
+    expect(invalidateMock).toHaveBeenCalledTimes(1);
   });
 });

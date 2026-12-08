@@ -144,8 +144,15 @@ describe("To-do feed through a gateway relay", () => {
 
   it("follows a relayed owner behind a capable gateway through deltas, with no list after the snapshot", async () => {
     const { viewer, hub, remote, sent, ownerFrames, ownerAdds } = relayed();
+    const ackMethods: string[] = [];
+    viewer.onRemoteBackendEvent((event) => {
+      if (event.notification.method === "thread/todos/feedAcknowledged") {
+        ackMethods.push(event.notification.method);
+      }
+    });
     const snapshot = await hub.snapshot(owner);
     expect(ownerFrames).toContain("thread/todos/feedAcknowledged");
+    expect(ackMethods).toEqual(["thread/todos/feedAcknowledged"]);
     expect(viewer.remotePeerSupportsTodoFeed(owner)).toBe(true);
     expect(remote.snapshot).toHaveBeenCalledTimes(1);
     expect(remote.list).not.toHaveBeenCalled();

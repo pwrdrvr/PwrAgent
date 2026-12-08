@@ -615,4 +615,90 @@ describe("ACP transcript image live completion and replay parity", () => {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("emits completed reasoning with durationMs, filters mixed assistant content to images only, and forwards availableCommands skills", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-acp-mutant-kills-"));
+    let resolvePrompt!: (value: unknown) => void;
+    const { adapter, events, transport } = createHarness(
+      "acp:antigravity",
+      new Promise((resolve) => { resolvePrompt = resolve; }),
+    );
+
+    try {
+      const client = await adapter.getClient("acp:antigravity");
+      const session = await client.startSession({ cwd: tempDir, executionMode: "default" });
+      adapter.upsertSession({
+        ...session,
+        availableSkills: [{ name: "audit", description: "Run audit", path: path.join(tempDir, "SKILL.md") }],
+      });
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "available_commands_update",
+        availableCommands: [{ name: "compact", description: "Compact thread" }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+
+      const availableEvent = events.find(
+        (event) => event.notification.method === "thread/availableCommands/updated",
+      );
+      expect(availableEvent?.notification.params).toMatchObject({
+        threadId: session.sessionId,
+        commands: [{ name: "compact", description: "Compact thread" }],
+        skills: [{ name: "audit", description: "Run audit" }],
+        cwd: path.resolve(tempDir),
+      });
+
+      const promptPromise = client.startPrompt({
+        sessionId: session.sessionId,
+        prompt: "Think then reply with text and image",
+        turnId: "turn-mixed",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Planning the response" },
+      });
+      // Text + image in the same assistant message must keep item.content strictly image-only.
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Here is the capture:" },
+      });
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "image",
+          mimeType: "image/png",
+          data: TINY_PNG.toString("base64"),
+        },
+      });
+      resolvePrompt({ stopReason: "end_turn" });
+      await promptPromise;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const completedReasoning = events.find(
+        (event) => event.notification.method === "item/completed"
+          && (event.notification.params as { item?: { type?: string } }).item?.type === "reasoning",
+      );
+      expect(completedReasoning).toBeDefined();
+      const reasoningItem = (
+        completedReasoning?.notification.params as { item?: { content?: string[]; durationMs?: number } } | undefined
+      )?.item;
+      expect(reasoningItem?.content?.join("")).toContain("Planning the response");
+      expect(typeof reasoningItem?.durationMs).toBe("number");
+
+      const completedMessage = events.find(
+        (event) => event.notification.method === "item/completed"
+          && (event.notification.params as { item?: { type?: string } }).item?.type === "agentMessage",
+      );
+      const msgItem = (
+        completedMessage?.notification.params as { item?: { text?: string; content?: Array<{ type: string }> } } | undefined
+      )?.item;
+      expect(msgItem?.text).toBe("Here is the capture:");
+      expect(msgItem?.content).toHaveLength(1);
+      expect(msgItem?.content?.every((part) => part.type === "image")).toBe(true);
+    } finally {
+      await adapter.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });
