@@ -76,6 +76,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   create_pull_request_stack: "github native register registration link associate existing open branch chain stacked PR pull requests gh stack forge",
   manage_stack_operation: "stack undo abort status local stack operation",
   handoff_task: "delegate delegation child subagent split parallel tasks worktree",
+  start_review: "review code review run start launch trigger schedule reviewer sub agent pwragent codex claude model reasoning effort auto fix autofix pr pull request branch commit uncommitted changes",
   create_monitor_delegation: "job monitor polling long running command parallel tasks collect results",
   watch_thread_pull_request: "wake notify stop cancel list watches watching",
   manage_thread_dependencies: "wait waiting prerequisite dependency dependencies dag notify notification continue after turn completion compaction compact recovery instruction reread subscription hook CI PR remind reminder operator todo mark done blocked hold merge do not merge until finishes follow up checklist peer local_file watch existing watcher marker terminal file",

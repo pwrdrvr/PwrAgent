@@ -5,6 +5,7 @@ In-repo evaluation framework for benchmarking PwrAgent prompts, models, git revi
 | Suite | Command | Measures |
 | --- | --- | --- |
 | [managed-review](managed-review/README.md) | `pnpm eval:review` | Managed & native code reviews on pinned PR snapshots (`dev-1`, `dev-2`, blind `test-1`, blind `test-2`): recall, new verified issues, unverified/invalid reports, holistic quality, runtime, context replays, token breakdown, and list cost. |
+| `start-review-tool` | `pnpm eval:start-review` | Short live one-shot agent eval verifying Codex and Claude discover `start_review`, call it once with zero permission prompts, and launch reviews with all requested options (`runMode`, canonical `model`, `reasoningEffort`, `afterReview`, `target`). |
 
 Existing desktop live-app evals (`pnpm eval:smoke`, `pnpm eval:pdf`, and the Linux container driver) remain in [apps/desktop/eval/](../apps/desktop/eval/README.md).
 
