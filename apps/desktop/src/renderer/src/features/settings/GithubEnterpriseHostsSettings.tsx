@@ -16,6 +16,7 @@ import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SettingsCopyValue } from "./SettingsCopyValue";
 import { SettingsField, SettingsSection } from "./SettingsLayout";
+import { writeCachedGithubEnterpriseHosts } from "./github-enterprise-discovery-cache";
 
 const MALFORMED = "config.toml has GitHub Enterprise hosts that are not a list of hostnames, so none are allowed.";
 const NO_DISCOVERY: GithubEnterpriseDiscovery = { state: "unavailable", servers: [] };
@@ -56,7 +57,15 @@ export function GithubEnterpriseHostsSettings(props: {
     discoveryInFlight.current = true;
     setChecking(true);
     try {
-      setDiscovery(await discover());
+      const result = await discover();
+      setDiscovery(result);
+      if (result.state === "ready") {
+        writeCachedGithubEnterpriseHosts(
+          result.servers
+            .filter((server) => Boolean(server.activeLogin || server.accounts.length > 0))
+            .map((server) => server.host),
+        );
+      }
     } catch {
       setDiscovery(NO_DISCOVERY);
     } finally {

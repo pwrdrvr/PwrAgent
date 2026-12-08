@@ -3,10 +3,15 @@ import type { FederationRemoteTarget } from "./federation";
 import { isAcpBackendId } from "./navigation";
 import { forgeRuleRepositoryMatchKey, normalizeForgeRuleRepository } from "./forge-agent-tools";
 import {
+  GITHUB_MCP_PUBLIC_HOST,
   describeGithubMcpAccount,
   githubMcpAccountHeadline,
   githubMcpAccountUsable,
+  githubMcpDeployment,
+  githubMcpDeploymentLabel,
+  githubMcpHost,
   type GithubMcpAccountCheck,
+  type GithubMcpServerLocation,
   type GithubMcpSettings,
   type GithubMcpSettingsInput,
 } from "../github-mcp";
@@ -939,6 +944,12 @@ export type McpConnectionStatus = McpConnectionRecord & {
    * Sandboxer account.
    */
   githubAccount?: GithubMcpAccountCheck;
+  /**
+   * Blocking server-side setup problem on a `github` connection:
+   * - `needs_local_server`: config asks for `server = "hosted"` on an Enterprise Server host.
+   * - `server_missing`: `server = "local"` but the configured `github-mcp-server` binary is missing.
+   */
+  githubSetupProblem?: "server_missing" | "needs_local_server";
   configured: boolean;
   detail?: string;
   /**
@@ -1646,11 +1657,30 @@ export function resolveMcpConnectionSetup(
 
   if (connection.kind === "github") {
     const account = connection.githubAccount;
+    const host = githubMcpHost(connection.github);
+    if (connection.githubSetupProblem === "needs_local_server") {
+      return build(
+        "login_required",
+        "Needs a local server",
+        connection.detail ?? `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`,
+        "err",
+      );
+    }
+    if (connection.githubSetupProblem === "server_missing") {
+      return build(
+        "login_required",
+        "Server missing",
+        connection.detail ?? (githubMcpDeployment(host) === "server"
+          ? "github-mcp-server isn't installed on this computer. Enterprise Server needs it. Install it, or Edit to point at your copy."
+          : "github-mcp-server isn't installed on this computer. Install it, or Edit to point at your copy."),
+        "err",
+      );
+    }
     if (!configured) {
       return build(
         "login_required",
         account ? githubMcpAccountHeadline(account) : "Not signed in",
-        connection.detail ?? (account ? describeGithubMcpAccount(account) : "Check this connection's GitHub account."),
+        connection.detail ?? (account ? describeGithubMcpAccount(account, host) : "Check this connection's GitHub account."),
         "warn",
       );
     }
@@ -1753,12 +1783,17 @@ export function describeGithubMcpConnection(
   connection: Pick<McpConnectionStatus, "github" | "githubAccount">,
 ): string {
   const github = connection.github;
+  const host = githubMcpHost(github);
+  const deployment = githubMcpDeployment(host);
+  const deploymentLabel = githubMcpDeploymentLabel(deployment);
   const login = connection.githubAccount?.login;
   const source = github?.account === "token" ? "a stored personal access token" : "your GitHub CLI sign-in";
-  const who = login ? `Acts as @${login} through ${source}.` : `Acts through ${source}.`;
-  if (!github) return who;
+  const onHost = host !== GITHUB_MCP_PUBLIC_HOST ? ` on ${host}` : "";
+  const who = login ? `Acts as @${login}${onHost} through ${source}.` : `Acts${onHost} through ${source}.`;
+  const prefix = deploymentLabel ? `${deploymentLabel}. ` : "";
+  if (!github) return `${prefix}${who}`;
   const toolsets = `Toolsets: ${github.toolsets.join(", ")}${github.readOnly ? ", read-only" : ""}.`;
-  return `${who} ${toolsets}`;
+  return `${prefix}${who} ${toolsets}`;
 }
 
 /**
@@ -1993,6 +2028,8 @@ export type ProbeMcpConnectionResponse =
       problem: McpConnectionProbeProblem;
       /** One sentence, in the operator's terms, naming what to do instead. */
       message: string;
+      /** Canonical GitHub host when `problem === "github_server"`. */
+      githubHost?: string;
     };
 
 export type McpThreadSessionState = "not_started" | "connecting" | "ready" | "ended";
@@ -2112,6 +2149,13 @@ export type AgentMcpImportCandidate = {
   hasPlaceholders: boolean;
   canDirectImport: boolean;
   importHint?: AgentMcpImportHint;
+  /** Prefill metadata when `importHint === "github_builtin"`. */
+  githubHint?: {
+    host?: string;
+    enterprise?: boolean;
+    server: GithubMcpServerLocation;
+    command?: string;
+  };
   conflict: AgentMcpImportConflictKind;
   existingConnectionId?: McpConnectionId;
   existingConnectionName?: string;

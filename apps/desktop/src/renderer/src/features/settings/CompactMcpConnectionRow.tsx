@@ -6,21 +6,32 @@ import type { ReactNode } from "react";
  * two read as the same kind of row.
  */
 export function CompactMcpConnectionRow(props: {
+  /** Additional classes on the row article (e.g. `settings-mcp-row--add`). */
+  className?: string;
   /** Lets Settings find the row to bring it into view. */
   connectionId?: string;
   /** A line under the row, such as why a sign-in failed. */
   error?: string;
+  /** Optional leading icon badge, aligned with installed rows. */
+  icon?: ReactNode;
   name: string;
   meta: ReactNode;
   children: ReactNode;
 }) {
+  const rowClass = [
+    "settings-mcp-row",
+    "settings-mcp-row--managed",
+    props.icon ? "settings-mcp-row--icons" : "",
+    props.className ?? "",
+  ].filter(Boolean).join(" ");
   return (
     <article
-      className="settings-mcp-row settings-mcp-row--managed"
+      className={rowClass}
       data-connection-id={props.connectionId}
     >
       <div className="settings-mcp-row__main">
         <span className="settings-mcp-row__toggle settings-mcp-row__toggle--static">
+          {props.icon}
           <span className="settings-mcp-row__name">{props.name}</span>
           <span className="settings-mcp-row__meta">{props.meta}</span>
         </span>

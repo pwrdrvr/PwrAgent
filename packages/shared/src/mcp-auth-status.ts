@@ -4,7 +4,11 @@ import {
   type McpConnectionStatus,
 } from "./contracts/mcp-connections";
 import { isMcpIpcUrl } from "./mcp-ipc-url";
-import { describeGithubMcpAccount, githubMcpAccountHeadline } from "./github-mcp";
+import {
+  describeGithubMcpAccount,
+  githubMcpAccountHeadline,
+  githubMcpHost,
+} from "./github-mcp";
 
 /**
  * One wording for the Codex MCP sign-in enum, shared by every surface that
@@ -96,7 +100,7 @@ export function formatMcpAuthStatus(status: CodexMcpAuthStatus): string {
  * PwrAgent here, Codex there.
  */
 export function describeMcpConnectionAuth(
-  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "serverUrl" | "headers" | "oauthClient" | "sandboxerCliState" | "detail" | "github" | "githubAccount">>,
+  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "serverUrl" | "headers" | "oauthClient" | "sandboxerCliState" | "detail" | "github" | "githubAccount" | "githubSetupProblem">>,
 ): McpAuthStatusPresentation {
   if (connection.kind === "pwrsnap" || connection.kind === "pwrgit") {
     // PwrAgent starts the app's bundled relay, and the app asks the operator
@@ -121,6 +125,23 @@ export function describeMcpConnectionAuth(
     // PwrAgent signs in to nothing itself: the GitHub CLI holds the login,
     // or the operator pasted a token.
     const cli = connection.github?.account !== "token";
+    const host = githubMcpHost(connection.github);
+    if (connection.githubSetupProblem === "needs_local_server") {
+      return {
+        label: "Needs a local server",
+        description: connection.detail ?? `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`,
+        tone: "warn",
+        canSignIn: false,
+      };
+    }
+    if (connection.githubSetupProblem === "server_missing") {
+      return {
+        label: "Server missing",
+        description: connection.detail ?? "github-mcp-server isn't installed on this computer. Install it, or Edit to point at your copy.",
+        tone: "warn",
+        canSignIn: false,
+      };
+    }
     return connection.configured
       ? {
           label: cli ? "GitHub CLI sign-in" : "Personal access token",
@@ -133,7 +154,7 @@ export function describeMcpConnectionAuth(
       : {
           label: connection.githubAccount ? githubMcpAccountHeadline(connection.githubAccount) : "Not signed in",
           description: connection.detail
-            ?? (connection.githubAccount ? describeGithubMcpAccount(connection.githubAccount) : "Check this connection's GitHub account."),
+            ?? (connection.githubAccount ? describeGithubMcpAccount(connection.githubAccount, host) : "Check this connection's GitHub account."),
           tone: "warn",
           canSignIn: false,
         };

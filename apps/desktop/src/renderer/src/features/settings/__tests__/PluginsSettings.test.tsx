@@ -19,15 +19,21 @@ import type { DesktopApi } from "../../../lib/desktop-api";
 import { PluginsSettings as PluginsSettingsComponent } from "../PluginsSettings";
 import { McpServerIconBadge } from "../McpServerIconBadge";
 import { hasFlaggedRemoteHeaders, inspectRemoteHeaderRow } from "../RemoteConnectionFields";
+import {
+  resetCachedGithubEnterpriseHosts,
+  writeCachedGithubEnterpriseHosts,
+} from "../github-enterprise-discovery-cache";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 
 beforeEach(() => {
   vi.stubGlobal("__pwragentHomeDir", "/Users/operator");
+  resetCachedGithubEnterpriseHosts();
 });
 
 afterEach(() => {
   cleanup();
+  resetCachedGithubEnterpriseHosts();
   vi.unstubAllGlobals();
 });
 
@@ -2073,7 +2079,7 @@ describe("PluginsSettings GitHub connection", () => {
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
     const setUp = await screen.findByRole("button", { name: "Set up GitHub" });
-    expect(rowNames()).toEqual(["PwrGit", "Datadog", "PwrSnap", "GitHub"]);
+    expect(rowNames()).toEqual(["PwrGit", "Datadog", "PwrSnap", "GitHub", "GitHub Enterprise"]);
     const suggested = screen.getByRole("heading", { name: "Suggested" });
     expect(suggested.compareDocumentPosition(screen.getByText("PwrSnap")) & Node.DOCUMENT_POSITION_FOLLOWING)
       .toBeTruthy();
@@ -2110,12 +2116,12 @@ describe("PluginsSettings GitHub connection", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     expect(within(store).getAllByRole("region").map((tile) => tile.getAttribute("aria-label")))
-      .toEqual(["PwrSnap", "PwrGit", "GitHub", "Sandboxer", "Custom server"]);
+      .toEqual(["PwrSnap", "PwrGit", "GitHub", "GitHub Enterprise", "Sandboxer", "Custom server"]);
     // Each known plugin wears its own published mark; Custom server is not
     // one product, so it has none.
     expect(within(store).getAllByRole("region").map((tile) =>
       tile.querySelector("img.plugin-store__tile-icon") !== null))
-      .toEqual([true, true, true, true, false]);
+      .toEqual([true, true, true, true, true, false]);
     expect(within(within(store).getByRole("region", { name: "PwrGit" })).getByText("Installed"))
       .toBeInTheDocument();
     expect(within(store).getByRole("button", { name: "Add GitHub" })).toBeInTheDocument();
@@ -2153,7 +2159,7 @@ describe("PluginsSettings GitHub connection", () => {
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
-    expect(rowNames()).toEqual(["PwrGit", "GitHub", "Datadog"]);
+    expect(rowNames()).toEqual(["PwrGit", "GitHub", "Datadog", "GitHub Enterprise"]);
     expect(screen.queryByRole("button", { name: "Set up GitHub" })).not.toBeInTheDocument();
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     const tile = within(store).getByRole("region", { name: "GitHub" });
@@ -2191,7 +2197,7 @@ describe("PluginsSettings GitHub connection", () => {
     const tiles = () => within(store).getAllByRole("region").map((tile) => tile.getAttribute("aria-label"));
 
     fireEvent.change(search, { target: { value: "git" } });
-    expect(tiles()).toEqual(["PwrGit", "GitHub", "Custom server"]);
+    expect(tiles()).toEqual(["PwrGit", "GitHub", "GitHub Enterprise", "Custom server"]);
     fireEvent.change(search, { target: { value: "linux machines" } });
     expect(tiles()).toEqual(["Sandboxer", "Custom server"]);
     fireEvent.change(search, { target: { value: "datadog" } });
@@ -2430,6 +2436,330 @@ describe("PluginsSettings GitHub connection", () => {
       github: expect.objectContaining({ account: "token", token: "ghp_pasted" }),
     });
     expect(desktopApi.createMcpConnection).not.toHaveBeenCalled();
+  });
+
+  it("shows GitHub Enterprise under Suggested with cached gh hosts and lets the user add a GHE.com tenant", async () => {
+    writeCachedGithubEnterpriseHosts(["acme.ghe.com", "github.acme.com"]);
+    const desktopApi = githubApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [githubConnection()],
+      }),
+      inspectGithubMcpSetup: vi.fn().mockResolvedValue({
+        cli: { source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo", "read:org"] },
+        enterpriseHosts: [
+          { host: "acme.ghe.com", deployment: "tenant", login: "slee_acme", accounts: ["slee_acme"] },
+          { host: "github.acme.com", deployment: "server", login: "slee", accounts: ["slee"] },
+        ],
+        discovery: "ready",
+      }),
+      testGithubMcpConnection: vi.fn().mockResolvedValue({
+        ok: true,
+        account: { source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo", "read:org"] },
+        toolCount: 41,
+        skillCount: 6,
+        elapsedMs: 120,
+      }),
+      createMcpConnection: vi.fn().mockResolvedValue({
+        connection: {
+          ...githubConnection(),
+          id: "github-acme-ghe",
+          displayName: "GitHub · acme.ghe.com",
+          github: {
+            host: "acme.ghe.com",
+            account: "gh_cli",
+            server: "hosted",
+            toolsets: ["context", "repos", "issues", "users"],
+            readOnly: false,
+            skills: true,
+          },
+        },
+      }),
+    });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    const addGhe = await screen.findByRole("button", { name: "Add GitHub Enterprise" });
+    expect(screen.queryByRole("button", { name: "Set up GitHub" })).not.toBeInTheDocument();
+    // Only the Enterprise action row remains under Suggested, so "not set up yet" hides.
+    expect(screen.queryByText("not set up yet")).not.toBeInTheDocument();
+    expect(screen.getByText(/is signed in to/)).toHaveTextContent("gh is signed in to acme.ghe.com and github.acme.com");
+    expect(desktopApi.inspectGithubMcpSetup).not.toHaveBeenCalled();
+
+    fireEvent.click(addGhe);
+    const dialog = screen.getByRole("dialog", { name: "GitHub Enterprise" });
+    const form = within(dialog).getByRole("form", { name: "Set up GitHub Enterprise" });
+
+    // Default choice picks the first discovered unadded host (acme.ghe.com).
+    const tenantHost = await within(form).findByRole("radio", { name: /acme\.ghe\.com/ });
+    await waitFor(() => expect(tenantHost).toHaveAttribute("aria-checked", "true"));
+    expect(within(form).getByRole("radio", { name: /GitHub-hosted/ })).toHaveTextContent("copilot-api.acme.ghe.com");
+
+    fireEvent.click(within(form).getByRole("button", { name: "Test" }));
+    expect(await within(form).findByText(/Signed in to acme\.ghe\.com as @slee_acme\. Read 41 tools and 6 skills/)).toBeInTheDocument();
+    expect(desktopApi.testGithubMcpConnection).toHaveBeenCalledWith({
+      github: expect.objectContaining({ host: "acme.ghe.com", account: "gh_cli", server: "hosted" }),
+    });
+
+    fireEvent.click(within(form).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(desktopApi.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "GitHub · acme.ghe.com",
+      github: expect.objectContaining({ host: "acme.ghe.com", account: "gh_cli", server: "hosted" }),
+    }));
+  });
+
+  it("shows a fixed local server card for self-hosted Enterprise Server and handles missing github-mcp-server", async () => {
+    const inspectGithubMcpSetup = vi.fn().mockImplementation(async (request?: { host?: string; discoverOnly?: boolean }) => ({
+      ...(request?.discoverOnly
+        ? {}
+        : { cli: { source: "gh_cli" as const, state: "ready" as const, login: "slee", scopes: ["repo"] } }),
+      enterpriseHosts: [],
+      discovery: "ready" as const,
+    }));
+    const desktopApi = githubApi({ inspectGithubMcpSetup });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add GitHub Enterprise" }));
+    const dialog = screen.getByRole("dialog", { name: "GitHub Enterprise" });
+    const form = within(dialog).getByRole("form", { name: "Set up GitHub Enterprise" });
+
+    // Before a host is chosen, Enterprise setup uses discoverOnly and hides Account/Server/footer
+    // so github.com details never leak into the Enterprise form.
+    await waitFor(() => expect(inspectGithubMcpSetup).toHaveBeenCalledWith({ discoverOnly: true }));
+    expect(within(form).getByText("Choose a host to see the account and server options.")).toBeInTheDocument();
+    expect(within(form).queryByText("api.githubcopilot.com")).not.toBeInTheDocument();
+    expect(within(form).queryByText(/Signed in as/)).not.toBeInTheDocument();
+
+    // Empty host disables Test until a valid Enterprise host is chosen.
+    expect(within(form).getByRole("button", { name: "Test" })).toBeDisabled();
+
+    // Rapid partial keystrokes do NOT trigger inspect for partial hosts (`github.a`, `github.ac`).
+    const hostInput = within(form).getByRole("textbox", { name: "Host" });
+    inspectGithubMcpSetup.mockClear();
+    fireEvent.change(hostInput, { target: { value: "github.a" } });
+    fireEvent.change(hostInput, { target: { value: "github.ac" } });
+    fireEvent.change(hostInput, { target: { value: "github.acme.com" } });
+    expect(inspectGithubMcpSetup).not.toHaveBeenCalled();
+
+    // Pressing Enter during the debounce commits the typed host without submitting stale host state.
+    fireEvent.keyDown(hostInput, { key: "Enter" });
+    expect(desktopApi.testGithubMcpConnection).not.toHaveBeenCalled();
+    await waitFor(() => expect(inspectGithubMcpSetup).toHaveBeenCalledWith({ host: "github.acme.com" }));
+    expect(inspectGithubMcpSetup).toHaveBeenCalledTimes(1);
+    expect(within(form).getByRole("button", { name: "Test" })).toBeEnabled();
+    expect(within(form).queryByRole("radiogroup", { name: "Server" })).not.toBeInTheDocument();
+    expect(within(form).getByText(/GitHub hosts MCP servers for github\.com and GHE\.com tenants only/)).toBeInTheDocument();
+    expect(await within(form).findByText(/Enterprise Server needs/)).toBeInTheDocument();
+
+    // Expanding "Use a copy at another path" reveals the Program input.
+    fireEvent.click(within(form).getByRole("button", { name: "Use a copy at another path" }));
+    expect(within(form).getByLabelText("Program")).toBeInTheDocument();
+
+    // A host with an explicit port switches to Personal access token and disables GitHub CLI sign-in.
+    fireEvent.change(hostInput, { target: { value: "git.acme.internal:8443" } });
+    fireEvent.blur(hostInput);
+    const cliRadio = await within(form).findByRole("radio", { name: /GitHub CLI sign-in/ });
+    expect(cliRadio).toBeDisabled();
+    expect(within(form).getByRole("radio", { name: /Personal access token/ })).toHaveAttribute("aria-checked", "true");
+
+    // Typing github.com + blur flags public GitHub and offers switching to the public GitHub view.
+    fireEvent.change(hostInput, { target: { value: "github.com" } });
+    fireEvent.blur(hostInput);
+    fireEvent.click(await within(form).findByRole("button", { name: "Set up GitHub instead" }));
+    const publicDialog = screen.getByRole("dialog", { name: "GitHub" });
+    expect(await within(publicDialog).findByText("Signed in as @slee")).toBeInTheDocument();
+  });
+
+  it("clears CLI status to Checking… while switching Enterprise hosts and avoids double Copy prefixes or redundant row host meta", async () => {
+    let resolveSecondInspect!: (value: {
+      cli: { source: "gh_cli"; state: "signed_out" };
+      enterpriseHosts: Array<{ host: string; deployment: "tenant" | "server"; login: string; accounts: string[] }>;
+      discovery: "ready";
+    }) => void;
+    const discovered = [
+      { host: "acme.ghe.com", deployment: "tenant" as const, login: "slee_acme", accounts: ["slee_acme"] },
+      { host: "github.acme.com", deployment: "server" as const, login: "slee", accounts: ["slee"] },
+    ];
+    const inspectGithubMcpSetup = vi.fn().mockImplementation((request?: { host?: string; discoverOnly?: boolean }) => {
+      if (request?.discoverOnly) {
+        return Promise.resolve({ enterpriseHosts: discovered, discovery: "ready" as const });
+      }
+      if (request?.host === "github.acme.com") {
+        return new Promise((resolve) => {
+          resolveSecondInspect = resolve;
+        });
+      }
+      return Promise.resolve({
+        cli: { source: "gh_cli" as const, state: "ready" as const, login: "slee_acme", scopes: ["repo"] },
+        enterpriseHosts: discovered,
+        discovery: "ready" as const,
+      });
+    });
+
+    const desktopApi = githubApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [
+          {
+            ...githubConnection(),
+            id: "ghes-default-name",
+            displayName: "GitHub · github.acme.com",
+            configured: false,
+            github: {
+              host: "github.acme.com",
+              account: "gh_cli",
+              server: "local",
+              toolsets: ["context", "repos", "issues", "users"],
+              readOnly: false,
+              skills: false,
+            },
+            githubAccount: { source: "gh_cli", state: "signed_out" },
+          },
+          {
+            ...githubConnection(),
+            id: "tenant-custom-name",
+            displayName: "Acme GitHub",
+            github: {
+              host: "acme.ghe.com",
+              account: "gh_cli",
+              server: "hosted",
+              toolsets: ["context", "repos", "issues", "users"],
+              readOnly: false,
+              skills: true,
+            },
+            githubAccount: { source: "gh_cli", state: "ready", login: "slee_acme" },
+          },
+        ],
+      }),
+      inspectGithubMcpSetup,
+    });
+
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    // Default-named row omits redundant host in meta; custom-named row keeps host in meta.
+    const defaultRow = (await screen.findByText("GitHub · github.acme.com")).closest<HTMLElement>(".settings-mcp-row")!;
+    expect(defaultRow.querySelector(".settings-mcp-row__meta")).toHaveTextContent("on this computer");
+    expect(defaultRow.querySelector(".settings-mcp-row__meta code")).toBeNull();
+    // Copy button label does not double-prefix "Copy Copy ...".
+    expect(within(defaultRow).getByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
+
+    const customRow = screen.getByText("Acme GitHub").closest<HTMLElement>(".settings-mcp-row")!;
+    expect(customRow.querySelector(".settings-mcp-row__meta code")).toHaveTextContent("acme.ghe.com");
+
+    // Open Enterprise modal and switch from acme.ghe.com to github.acme.com while inspect is pending.
+    fireEvent.click(screen.getByRole("button", { name: "Add GitHub Enterprise" }));
+    const dialog = screen.getByRole("dialog", { name: "GitHub Enterprise" });
+    const hostGroup = await within(dialog).findByRole("radiogroup", { name: /^Host/ });
+    // Both discovered hosts are already added, so Another host starts selected with aria-label "Another host".
+    await waitFor(() => expect(within(dialog).getByRole("textbox", { name: "Another host" })).toBeInTheDocument());
+
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /acme\.ghe\.com/ }));
+    expect(await within(dialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+
+    // Switching to Another host (empty) and then re-selecting acme.ghe.com must re-inspect
+    // and settle instead of hanging permanently on "Checking…".
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /Another host/ }));
+    expect(within(dialog).getByText("Choose a host to see the account and server options.")).toBeInTheDocument();
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /acme\.ghe\.com/ }));
+    expect(await within(dialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+
+    fireEvent.click(within(hostGroup).getByRole("radio", { name: /github\.acme\.com/ }));
+    expect(within(dialog).getByRole("radio", { name: /GitHub CLI sign-in/ })).toHaveTextContent("Checking…");
+    expect(within(dialog).queryByText("Couldn't check")).not.toBeInTheDocument();
+
+    resolveSecondInspect({
+      cli: { source: "gh_cli", state: "signed_out" },
+      enterpriseHosts: discovered,
+      discovery: "ready",
+    });
+    expect(await within(dialog).findByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
+
+    // Closing Enterprise modal and switching between two Edit dialogs clears stale githubInspect.cli.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(within(customRow).getByRole("button", { name: "Edit" }));
+    const editTenant = screen.getByRole("dialog", { name: /Edit/ });
+    expect(await within(editTenant).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+    fireEvent.click(within(editTenant).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(within(defaultRow).getByRole("button", { name: "Edit" }));
+    const editGhes = screen.getByRole("dialog", { name: /Edit/ });
+    expect(within(editGhes).getByRole("radio", { name: /GitHub CLI sign-in/ })).toHaveTextContent("Checking…");
+    expect(within(editGhes).queryByText("Signed in as @slee_acme")).not.toBeInTheDocument();
+    resolveSecondInspect({
+      cli: { source: "gh_cli", state: "signed_out" },
+      enterpriseHosts: discovered,
+      discovery: "ready",
+    });
+    expect(await within(editGhes).findByRole("button", { name: "Copy sign-in command for github.acme.com" })).toBeInTheDocument();
+  });
+
+  it("hands off a probed GHE.com tenant URL from Custom server into GitHub Enterprise setup", async () => {
+    const desktopApi = githubApi({
+      probeMcpConnection: vi.fn().mockResolvedValue({
+        ok: false,
+        problem: "github_server",
+        githubHost: "acme.ghe.com",
+        message: "That is GitHub's MCP server for acme.ghe.com. Set it up as GitHub Enterprise, which signs in with gh for acme.ghe.com or a token.",
+      }),
+      inspectGithubMcpSetup: vi.fn().mockResolvedValue({
+        cli: { source: "gh_cli", state: "ready", login: "slee_acme", scopes: ["repo"] },
+        enterpriseHosts: [],
+        discovery: "ready",
+      }),
+    });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    await openCustomServerForm();
+    const addForm = screen.getByRole("form", { name: "Add MCP server" });
+    const server = within(addForm).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: "https://copilot-api.acme.ghe.com/mcp" } });
+    fireEvent.blur(server);
+
+    const handoff = await within(addForm).findByRole("button", { name: "Set up GitHub Enterprise" });
+    fireEvent.click(handoff);
+
+    const gheDialog = await screen.findByRole("dialog", { name: "GitHub Enterprise" });
+    expect(within(gheDialog).getByRole("textbox", { name: "Host" })).toHaveValue("acme.ghe.com");
+    expect(within(gheDialog).getByRole("radio", { name: /GitHub-hosted/ })).toHaveAttribute("aria-checked", "true");
+    expect(await within(gheDialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
+  });
+
+  it("shows read-only host in Edit dialog and forces GHES edit to local server", async () => {
+    const desktopApi = githubApi({
+      listMcpConnections: vi.fn().mockResolvedValue({
+        connections: [
+          {
+            ...githubConnection(),
+            id: "ghes-1",
+            displayName: "GitHub · github.acme.com",
+            configured: false,
+            githubSetupProblem: "needs_local_server",
+            github: {
+              host: "github.acme.com",
+              account: "gh_cli",
+              server: "hosted",
+              toolsets: ["context", "repos", "issues", "users"],
+              readOnly: false,
+              skills: true,
+            },
+          },
+        ],
+      }),
+      inspectGithubMcpSetup: vi.fn().mockResolvedValue({
+        cli: { source: "gh_cli", state: "ready", login: "slee", scopes: ["repo"] },
+        localCommand: "/opt/homebrew/bin/github-mcp-server",
+        enterpriseHosts: [],
+        discovery: "ready",
+      }),
+    });
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+    expect(await screen.findByText("Needs a local server")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const editDialog = screen.getByRole("dialog", { name: /Edit/ });
+    const fixedHost = editDialog.querySelector(".settings-github-fixedhost") as HTMLElement;
+    expect(fixedHost).not.toBeNull();
+    expect(within(fixedHost).getByText("github.acme.com")).toBeInTheDocument();
+    expect(within(fixedHost).getByText("Enterprise Server")).toBeInTheDocument();
+    expect(within(editDialog).getByText("A connection keeps its host. To use another, add a new connection.")).toBeInTheDocument();
+    expect(await within(editDialog).findByText("Signed in as @slee")).toBeInTheDocument();
   });
 });
 

@@ -2,7 +2,7 @@ import type { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/cl
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { ProbeMcpConnectionResponse } from "@pwragent/shared/contracts/mcp-connections";
 import { MCP_CONNECTION_PROBE_TIMEOUT_MS } from "./mcp-connection-timeouts";
-import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
+import { GITHUB_MCP_PUBLIC_HOST, githubMcpServerUrlHost } from "@pwragent/shared/github-mcp";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { createMcpIpcTransport } from "./mcp-ipc-http";
 import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
@@ -217,15 +217,18 @@ export async function probeMcpConnectionUrl(
         "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins & MCPs.",
     };
   }
-  if (isGithubMcpServerUrl(serverUrl)) {
+  const githubHost = githubMcpServerUrlHost(serverUrl);
+  if (githubHost) {
     // Discovery finds GitHub's sign-in server, which has no dynamic client
     // registration, and a bearer header is not something a Server URL
     // connection can send. The GitHub option signs in with gh or a token.
     return {
       ok: false,
       problem: "github_server",
-      message:
-        "That is GitHub's MCP server. A person sets it up with the GitHub option in Settings → Plugins & MCPs, which signs in with the GitHub CLI or a token.",
+      githubHost,
+      message: githubHost === GITHUB_MCP_PUBLIC_HOST
+        ? "That is GitHub's MCP server. A person sets it up with the GitHub option in Settings → Plugins & MCPs, which signs in with the GitHub CLI or a token."
+        : `That is GitHub's MCP server for ${githubHost}. Set it up as GitHub Enterprise, which signs in with gh for ${githubHost} or a token.`,
     };
   }
   const url = parseProbeUrl(serverUrl);

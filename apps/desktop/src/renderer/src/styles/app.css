@@ -23395,6 +23395,7 @@ button.stack-display__thread,
 
 .settings-mcp-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -23785,6 +23786,7 @@ button.stack-display__thread,
 }
 
 .settings-mcp-row {
+  min-width: 0;
   padding: 8px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -24294,6 +24296,198 @@ button.stack-display__thread,
   font-weight: 600;
 }
 
+.settings-mcp-row--add {
+  border-style: dashed;
+  background: transparent;
+}
+
+.settings-mcp-icon--add {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.settings-mcp-row__meta code {
+  color: var(--text-secondary);
+}
+
+.settings-github-choice__title code {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.settings-github-choice__detail .settings-github__deploy {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-github-host {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-github-host .settings-input {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.settings-github-host .settings-input[aria-invalid="true"] {
+  border-color: var(--danger-text);
+}
+
+.settings-github-host__line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.settings-github-host__line > svg {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+}
+
+.settings-github-host__line > span {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.settings-github-host__line b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-github-host__line code {
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  font-size: 11px;
+}
+
+.settings-github-host__line.is-ok > svg {
+  color: var(--status-ok);
+}
+
+.settings-github-host__line.is-warn {
+  color: var(--status-warning-text);
+}
+
+.settings-github-host__line.is-err {
+  color: var(--danger-text);
+}
+
+.settings-github-host__line.is-warn > svg,
+.settings-github-host__line.is-warn .settings-secret__mark,
+.settings-github-host__line.is-err > svg,
+.settings-github-host__line.is-err .settings-secret__mark {
+  color: inherit;
+}
+
+.settings-github-host__line.is-warn b,
+.settings-github-host__line.is-err b {
+  color: inherit;
+}
+
+.settings-github-host__line .button {
+  margin-left: 4px;
+}
+
+.settings-github-host__line > span > .button {
+  margin: -3px 0 0 8px;
+  vertical-align: baseline;
+}
+
+.settings-github .settings-github-choice--fixed {
+  grid-template-columns: minmax(0, 1fr) auto;
+  border-color: var(--accent-border);
+  background: var(--bg-row-active);
+  cursor: default;
+}
+
+.settings-github-choice--fixed .settings-github-choice__title {
+  color: var(--accent-bright);
+}
+
+.settings-github-choice--fixed .settings-github-choice__detail {
+  grid-column: 1 / -1;
+}
+
+.settings-github__why {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 7px 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-github__why b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-github__fix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-github__fix .settings-copyvalue {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.settings-github-fixedhost {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+}
+
+.settings-github-fixedhost > code {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.settings-github__ext {
+  margin-left: 4px;
+  font-size: 11px;
+}
+
+.settings-github__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.settings-github__lede-action {
+  margin-left: 4px;
+  vertical-align: baseline;
+}
+
 /* Doubled class: the base dialog rule is declared later in this file. */
 .settings-confirm-dialog.settings-confirm-dialog--local-command {
   width: min(680px, calc(100vw - 48px));
@@ -24457,8 +24651,11 @@ button.stack-display__thread,
 }
 
 .settings-mcp-row__meta {
+  min-width: 0;
+  overflow: hidden;
   color: var(--text-muted);
   font-size: 11.5px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

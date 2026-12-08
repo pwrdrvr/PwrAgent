@@ -28,8 +28,11 @@ import {
 import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { isLinearMcpServerUrl } from "@pwragent/shared/linear-paste";
 import {
+  GITHUB_MCP_PUBLIC_HOST,
+  canonicalGithubMcpHost,
   isGithubMcpAccountSource,
   isGithubMcpServerLocation,
+  isReservedGithubMcpHost,
   normalizeGithubMcpToolsets,
   type GithubMcpSettings,
 } from "@pwragent/shared/github-mcp";
@@ -867,6 +870,7 @@ export class McpConnectionRegistry {
         if (!next.stdio?.env.some((entry) => entry.secret)) delete merged.secret_env;
       }
       if (next.kind === "github") {
+        if (!next.github?.host) delete merged.host;
         if (!next.github?.command) delete merged.command;
         if (!next.github?.readOnly) delete merged.read_only;
       }
@@ -1196,7 +1200,9 @@ function githubIdentity(id: string): string {
 }
 
 function cloneGithubSettings(github: GithubMcpSettings): GithubMcpSettings {
+  const host = canonicalGithubMcpHost(github.host);
   return {
+    ...(host && host !== GITHUB_MCP_PUBLIC_HOST ? { host } : {}),
     account: github.account,
     server: github.server,
     ...(github.server === "local" && github.command ? { command: github.command } : {}),
@@ -1214,6 +1220,7 @@ function cloneGithubSettings(github: GithubMcpSettings): GithubMcpSettings {
  * id = "github"
  * display_name = "GitHub"
  * transport = "github"
+ * host = "acme.ghe.com"       # omitted for github.com
  * account = "gh_cli"          # or "token", stored encrypted, never here
  * server = "hosted"           # or "local", with command = "/abs/github-mcp-server"
  * toolsets = ["context", "repos", "issues", "users"]
@@ -1229,10 +1236,12 @@ function githubConnectionToRow(
   connection: McpConnectionRecord,
 ): Record<string, TomlEditScalar | string[]> {
   const github = connection.github!;
+  const host = canonicalGithubMcpHost(github.host);
   return {
     id: connection.id,
     display_name: connection.displayName,
     transport: "github",
+    ...(host && host !== GITHUB_MCP_PUBLIC_HOST ? { host } : {}),
     account: github.account,
     server: github.server,
     ...(github.server === "local" && github.command ? { command: github.command } : {}),
@@ -1256,11 +1265,21 @@ function githubConnectionToRow(
  */
 function githubSettingsFromRow(row: StoredConnectionRow): GithubMcpSettings | undefined {
   if (!isGithubMcpAccountSource(row.account) || !isGithubMcpServerLocation(row.server)) return undefined;
+  let host: string | undefined;
+  if (row.host !== undefined) {
+    if (typeof row.host !== "string") return undefined;
+    const trimmed = row.host.trim();
+    if (trimmed) {
+      host = canonicalGithubMcpHost(trimmed);
+      if (!host || isReservedGithubMcpHost(host)) return undefined;
+    }
+  }
   const toolsets = normalizeGithubMcpToolsets(row.toolsets);
   if (toolsets.length === 0) return undefined;
   const command = typeof row.command === "string" ? row.command.trim() : "";
   if (row.server === "local" && (!command || !isAbsolutePath(command))) return undefined;
   return {
+    ...(host && host !== GITHUB_MCP_PUBLIC_HOST ? { host } : {}),
     account: row.account,
     server: row.server,
     ...(row.server === "local" ? { command } : {}),

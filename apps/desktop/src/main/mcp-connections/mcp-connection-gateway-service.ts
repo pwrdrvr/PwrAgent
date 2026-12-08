@@ -144,19 +144,28 @@ import {
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { isAcpBackendId, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { GithubEnterpriseDiscovery } from "@pwragent/shared/contracts/settings";
 import {
-  GITHUB_MCP_HOSTED_URL,
   GITHUB_MCP_LOCAL_PROGRAM,
+  GITHUB_MCP_PUBLIC_HOST,
   GITHUB_MCP_TOKEN_ENV,
+  canonicalGithubMcpHost,
   describeGithubMcpAccount,
   githubMcpAccountUsable,
+  githubMcpDeployment,
+  githubMcpHost,
+  githubMcpHostHasPort,
+  githubMcpHostedUrl,
   githubMcpLocalArgs,
   isGithubMcpAccountSource,
   isGithubMcpServerLocation,
+  isReservedGithubMcpHost,
   normalizeGithubMcpToolsets,
   type GithubMcpAccountCheck,
+  type GithubMcpDiscoveredEnterpriseHost,
   type GithubMcpSettings,
   type GithubMcpSettingsInput,
+  type GithubMcpTestProblem,
   type InspectGithubMcpSetupRequest,
   type InspectGithubMcpSetupResponse,
   type TestGithubMcpConnectionRequest,
@@ -206,6 +215,7 @@ import {
 } from "./github-mcp-account";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverGhCommands } from "../settings/gh-discovery";
+import { discoverGithubEnterpriseAccounts, readEnterpriseGithubToken } from "../pr-status/github-enterprise-auth";
 import { readGithubDotComAuthToken } from "../pr-status/github-graphql-client";
 import { PwrSnapMediaLinks, readPwrSnapImageContents, type PwrSnapMediaRead } from "./pwrsnap-media-links";
 import { RelaySessionPool } from "./mcp-relay-session-pool";
@@ -455,8 +465,10 @@ export type McpConnectionGatewayServiceOptions = {
   stdioTestTimeoutMs?: number;
   /** Test seam: the `gh` executable, or undefined when none is installed. */
   findGh?: () => Promise<string | undefined>;
-  /** Test seam: `gh`'s github.com token. Null or a throw means signed out. */
-  readGhToken?: (command: string) => Promise<string | null>;
+  /** Test seam: `gh`'s token for `host` (default `github.com`). Null or a throw means signed out. */
+  readGhToken?: (command: string, host: string) => Promise<string | null>;
+  /** Test seam: enterprise hosts discovered via `gh auth status --json hosts`. */
+  discoverEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
   /**
    * Records a sandbox a thread created through the built-in Sandboxer
    * connection, so PwrAgent can release exactly that one when the thread's
@@ -880,7 +892,12 @@ export class McpConnectionGatewayService {
   private readonly resolveStdioSearchEnv: () => Promise<NodeJS.ProcessEnv>;
   private readonly stdioTestTimeoutMs: number;
   private readonly findGh: () => Promise<string | undefined>;
-  private readonly readGhToken: (command: string) => Promise<string | null>;
+  private readonly readGhToken: (command: string, host: string) => Promise<string | null>;
+  private readonly discoverEnterpriseAccounts: () => Promise<GithubEnterpriseDiscovery>;
+  /** Short-lived in-flight-deduped cache for `gh auth status --json hosts`. */
+  private enterpriseDiscoveryCache: { result: GithubEnterpriseDiscovery; at: number } | undefined;
+  private enterpriseDiscoveryPending: Promise<GithubEnterpriseDiscovery> | undefined;
+  private enterpriseDiscoveryGen = 0;
   /** The account line each GitHub row shows. A connect never reads it. */
   private readonly githubAccounts = new GithubMcpAccountStatusCache();
   /** Live local command processes, per connection, on this machine. */
@@ -1004,7 +1021,16 @@ export class McpConnectionGatewayService {
       });
       return discovery.selectedCommand ?? undefined;
     });
-    this.readGhToken = options.readGhToken ?? (async (command) => await readGithubDotComAuthToken(command));
+    this.readGhToken = options.readGhToken ?? (async (command, host) =>
+      host === GITHUB_MCP_PUBLIC_HOST
+        ? await readGithubDotComAuthToken(command)
+        : await readEnterpriseGithubToken(command, host, undefined));
+    this.discoverEnterpriseAccounts = options.discoverEnterpriseAccounts
+      ?? (options.findGh
+        ? (async () => ({ state: (await this.findGh()) ? "ready" : "missing", servers: [] }))
+        : (async () => await discoverGithubEnterpriseAccounts(
+            getDesktopSettingsService().resolveGhCommandPreference(),
+          )));
   }
 
   async readStatus(): Promise<PwrSnapConnectionStatus> {
@@ -1361,12 +1387,32 @@ export class McpConnectionGatewayService {
         request,
       );
     }
-    const [{ check }, localCommand] = await Promise.all([
-      checkGithubMcpAccount("gh_cli", this.githubTokenSources(), this.fetchFn),
+    const host = githubMcpHost({ host: request.host });
+    const [accountResult, localCommand, enterpriseDiscovery] = await Promise.all([
+      request.discoverOnly
+        ? Promise.resolve(undefined)
+        : checkGithubMcpAccount("gh_cli", this.githubTokenSources(), this.fetchFn, { host }),
       this.resolveGithubLocalCommand(typeof request.command === "string" ? request.command : undefined)
         .catch(() => undefined),
+      this.readEnterpriseDiscovery(request.refreshDiscovery === true),
     ]);
-    return { cli: check, ...(localCommand ? { localCommand } : {}) };
+    const enterpriseHosts: GithubMcpDiscoveredEnterpriseHost[] = enterpriseDiscovery.servers
+      .filter((server) => server.host !== GITHUB_MCP_PUBLIC_HOST && (server.activeLogin || server.accounts.length > 0))
+      .map((server) => {
+        const deployment = githubMcpDeployment(server.host);
+        return {
+          host: server.host,
+          deployment: deployment === "tenant" ? "tenant" : "server",
+          ...(server.activeLogin ? { login: server.activeLogin } : {}),
+          accounts: [...server.accounts],
+        };
+      });
+    return {
+      ...(accountResult ? { cli: accountResult.check } : {}),
+      ...(localCommand ? { localCommand } : {}),
+      enterpriseHosts,
+      discovery: enterpriseDiscovery.state,
+    };
   }
 
   /**
@@ -1392,33 +1438,43 @@ export class McpConnectionGatewayService {
       return { ok: false, problem: "invalid", message: "That connection is not a GitHub connection." };
     }
     const startedAt = Date.now();
+    const effectiveInput = existing && request.github && request.github.host === undefined && existing.github?.host
+      ? { ...request.github, host: existing.github.host }
+      : request.github;
     let prepared: { github: GithubMcpSettings; token?: string };
     try {
-      prepared = await this.prepareGithubSettings(request.github);
+      prepared = await this.prepareGithubSettings(effectiveInput);
     } catch (error) {
       const problem = error instanceof McpStdioLaunchError
         && (error.problem === "not_found" || error.problem === "not_executable") ? "not_found" : "invalid";
-      return { ok: false, problem, message: error instanceof Error ? error.message : String(error) };
+      const requestedHost = githubMcpHost(effectiveInput);
+      const message = problem === "not_found" && githubMcpDeployment(requestedHost) === "server"
+        ? "github-mcp-server isn't installed. Enterprise Server needs it on this computer: install it from GitHub's releases, or point Program at your copy."
+        : error instanceof Error ? error.message : String(error);
+      return { ok: false, problem, message };
     }
     const { github } = prepared;
+    const host = githubMcpHost(github);
+    const cacheKey = githubAccountCacheKey(github);
     const { check, token } = await checkGithubMcpAccount(
       github.account,
       this.githubTokenSources(existing?.id),
       this.fetchFn,
-      prepared.token ? { pastedToken: prepared.token } : {},
+      { ...(prepared.token ? { pastedToken: prepared.token } : {}), host },
     );
     // Only a test of what is stored describes the row; a pasted token is
     // not saved until Save.
-    if (existing && github.account === existing.github?.account && !prepared.token) {
-      this.githubAccounts.remember(existing.id, github.account, check);
+    if (existing && github.account === existing.github?.account && host === githubMcpHost(existing.github) && !prepared.token) {
+      this.githubAccounts.remember(existing.id, cacheKey, check);
     }
     if (!token || !githubMcpAccountUsable(check.state)) {
-      return { ok: false, problem: "account", message: describeGithubMcpAccount(check), account: check };
+      return { ok: false, problem: "account", message: describeGithubMcpAccount(check, host), account: check };
     }
+    const hostedUrl = githubMcpHostedUrl(host);
     const connection: McpConnectionRecord = {
       id: existing?.id ?? "",
-      displayName: existing?.displayName ?? "GitHub",
-      serverUrl: GITHUB_MCP_HOSTED_URL,
+      displayName: existing?.displayName ?? (host === GITHUB_MCP_PUBLIC_HOST ? "GitHub" : `GitHub · ${host}`),
+      serverUrl: hostedUrl ?? `github:${existing?.id || host}`,
       authMode: "none",
       kind: "github",
       github,
@@ -1452,10 +1508,11 @@ export class McpConnectionGatewayService {
       };
     } catch (error) {
       const failure = error instanceof McpStdioLaunchError ? error : undefined;
+      const classified = classifyGithubSessionFailure(error, github);
       return {
         ok: false,
-        problem: failure?.problem === "not_found" || failure?.problem === "not_executable" ? "not_found" : "failed",
-        message: githubSessionFailureMessage(error, github),
+        problem: classified.problem,
+        message: classified.message,
         account: check,
         ...(failure?.output ? { output: failure.output } : {}),
       };
@@ -1518,6 +1575,48 @@ export class McpConnectionGatewayService {
   }
 
   /**
+   * Read `gh auth status --json hosts` with a short TTL and in-flight
+   * deduplication so switching between host cards in Settings does not spawn
+   * a subprocess per selection. Transient failures are never cached.
+   */
+  private async readEnterpriseDiscovery(refresh = false): Promise<GithubEnterpriseDiscovery> {
+    const ttlMs = 30_000;
+    const now = Date.now();
+    if (!refresh && this.enterpriseDiscoveryCache) {
+      const elapsed = now - this.enterpriseDiscoveryCache.at;
+      if (elapsed >= 0 && elapsed < ttlMs) {
+        return this.enterpriseDiscoveryCache.result;
+      }
+    }
+    if (refresh) {
+      this.enterpriseDiscoveryGen += 1;
+      this.enterpriseDiscoveryCache = undefined;
+      this.enterpriseDiscoveryPending = undefined;
+    } else if (this.enterpriseDiscoveryPending) {
+      return await this.enterpriseDiscoveryPending;
+    }
+    const gen = this.enterpriseDiscoveryGen;
+    const pending = this.discoverEnterpriseAccounts()
+      .catch((): GithubEnterpriseDiscovery => ({
+        state: "unavailable",
+        servers: [],
+      }))
+      .then((result) => {
+        if (this.enterpriseDiscoveryGen === gen && result.state !== "unavailable") {
+          this.enterpriseDiscoveryCache = { result, at: Date.now() };
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.enterpriseDiscoveryPending === pending) {
+          this.enterpriseDiscoveryPending = undefined;
+        }
+      });
+    this.enterpriseDiscoveryPending = pending;
+    return await pending;
+  }
+
+  /**
    * Validate a submitted GitHub connection. The local server's program is
    * resolved now and stored as an absolute path, as a local command's is.
    */
@@ -1529,6 +1628,30 @@ export class McpConnectionGatewayService {
     }
     if (!isGithubMcpAccountSource(input.account) || !isGithubMcpServerLocation(input.server)) {
       throw new McpStdioLaunchError("invalid", "Choose an account and a server for GitHub.");
+    }
+    let host: string | undefined;
+    if (input.host !== undefined) {
+      const trimmed = typeof input.host === "string" ? input.host.trim() : "";
+      if (trimmed) {
+        const canonical = canonicalGithubMcpHost(trimmed);
+        if (!canonical || isReservedGithubMcpHost(canonical)) {
+          throw new McpStdioLaunchError("invalid", "Enter a valid GitHub hostname such as github.acme.com or acme.ghe.com.");
+        }
+        if (canonical !== GITHUB_MCP_PUBLIC_HOST) host = canonical;
+      }
+    }
+    const effectiveHost = host ?? GITHUB_MCP_PUBLIC_HOST;
+    if (input.account === "gh_cli" && githubMcpHostHasPort(effectiveHost)) {
+      throw new McpStdioLaunchError(
+        "invalid",
+        `GitHub CLI sign-in does not support hosts with a port (${effectiveHost}). Use a personal access token instead.`,
+      );
+    }
+    if (input.server === "hosted" && !githubMcpHostedUrl(effectiveHost)) {
+      throw new McpStdioLaunchError(
+        "invalid",
+        `GitHub hosts no MCP server for ${effectiveHost}. Run github-mcp-server on this computer instead.`,
+      );
     }
     const toolsets = normalizeGithubMcpToolsets(input.toolsets);
     // GitHub reads an empty list as its own defaults, so none is not "none".
@@ -1544,6 +1667,7 @@ export class McpConnectionGatewayService {
       : undefined;
     return {
       github: {
+        ...(host ? { host } : {}),
         account: input.account,
         server: input.server,
         ...(command ? { command } : {}),
@@ -2365,7 +2489,24 @@ export class McpConnectionGatewayService {
     if (request.serverUrl !== undefined || request.stdio !== undefined) {
       throw new Error("A GitHub connection has no URL or command to edit. Change its account or server instead.");
     }
-    const prepared = request.github ? await this.prepareGithubSettings(request.github) : undefined;
+    const existingHost = githubMcpHost(existing.github);
+    let githubInput = request.github;
+    if (githubInput) {
+      if (githubInput.host !== undefined && githubInput.host.trim() !== "") {
+        const requestedHost = canonicalGithubMcpHost(githubInput.host);
+        if (!requestedHost || requestedHost !== existingHost) {
+          throw new McpStdioLaunchError(
+            "invalid",
+            "A connection keeps its host. To use another, add a new connection.",
+          );
+        }
+      }
+      githubInput = {
+        ...githubInput,
+        ...(existing.github?.host ? { host: existing.github.host } : {}),
+      };
+    }
+    const prepared = githubInput ? await this.prepareGithubSettings(githubInput) : undefined;
     const github = prepared?.github;
     if (github?.account === "token" && !prepared?.token) {
       // Switching to a token needs one; keeping a token account keeps its own.
@@ -4061,12 +4202,15 @@ export class McpConnectionGatewayService {
     cachedOnly = false,
   ): Promise<McpConnectionStatus> {
     const github = connection.github!;
+    const host = githubMcpHost(github);
+    const cacheKey = githubAccountCacheKey(github);
     const read = async (): Promise<GithubMcpAccountCheck> => (await checkGithubMcpAccount(
       github.account,
       this.githubTokenSources(connection.id),
       this.fetchFn,
+      { host },
     )).check;
-    let account = this.githubAccounts.cached(connection.id, github.account);
+    let account = this.githubAccounts.cached(connection.id, cacheKey);
     // A failure is what the operator is fixing, in gh or by pasting a token,
     // so a full read asks again rather than serving it for a minute: a cached
     // "signed out" would keep bridge registration refusing after the fix.
@@ -4075,19 +4219,39 @@ export class McpConnectionGatewayService {
       account = undefined;
     }
     if (!account && cachedOnly) {
-      void this.githubAccounts.read(connection.id, github.account, read)
+      void this.githubAccounts.read(connection.id, cacheKey, read)
         .then(() => this.announceChanged([connection.id]), () => undefined);
     } else if (!account) {
-      account = await this.githubAccounts.read(connection.id, github.account, read);
+      account = await this.githubAccounts.read(connection.id, cacheKey, read);
     }
-    const configured = account ? githubMcpAccountUsable(account.state) : true;
+    let githubSetupProblem: "server_missing" | "needs_local_server" | undefined;
+    let setupDetail: string | undefined;
+    if (github.server === "hosted" && !githubMcpHostedUrl(host)) {
+      githubSetupProblem = "needs_local_server";
+      setupDetail = `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`;
+    } else if (github.server === "local") {
+      const command = github.command?.trim();
+      const commandReady = command
+        ? await resolveStdioExecutable(command, process.env).then(() => true, () => false)
+        : false;
+      if (!commandReady) {
+        githubSetupProblem = "server_missing";
+        setupDetail = githubMcpDeployment(host) === "server"
+          ? "github-mcp-server isn't installed on this computer. Enterprise Server needs it. Install it, or Edit to point at your copy."
+          : "github-mcp-server isn't installed on this computer. Install it, or Edit to point at your copy.";
+      }
+    }
+    const accountConfigured = account ? githubMcpAccountUsable(account.state) : true;
+    const configured = !githubSetupProblem && accountConfigured;
+    const detail = setupDetail ?? (account && !accountConfigured ? describeGithubMcpAccount(account, host) : undefined);
     const running = this.stdioProcessCounts.get(connection.id) ?? 0;
     return {
       ...connection,
       configured,
       state: "ready",
       ...(account ? { githubAccount: account } : {}),
-      ...(account && !configured ? { detail: describeGithubMcpAccount(account) } : {}),
+      ...(githubSetupProblem ? { githubSetupProblem } : {}),
+      ...(detail ? { detail } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
       discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
     };
@@ -4099,16 +4263,19 @@ export class McpConnectionGatewayService {
    * a thread sees instead of tools until it is fixed.
    */
   private async readGithubConnectToken(connection: McpConnectionRecord): Promise<string> {
-    const source = connection.github!.account;
-    const read = await readGithubMcpToken(source, this.githubTokenSources(connection.id));
+    const github = connection.github!;
+    const source = github.account;
+    const host = githubMcpHost(github);
+    const cacheKey = githubAccountCacheKey(github);
+    const read = await readGithubMcpToken(source, this.githubTokenSources(connection.id), undefined, host);
     if (read.ok) return read.token;
     const check: GithubMcpAccountCheck = { source, state: read.state };
-    if (this.githubAccounts.cached(connection.id, source)?.state !== read.state) {
-      this.githubAccounts.remember(connection.id, source, check);
+    if (this.githubAccounts.cached(connection.id, cacheKey)?.state !== read.state) {
+      this.githubAccounts.remember(connection.id, cacheKey, check);
       this.announceChanged([connection.id]);
     }
     // PwrAgent's own sentence, so discovery passes it to the thread intact.
-    throw new McpStdioLaunchError("secret_unavailable", `${connection.displayName}: ${describeGithubMcpAccount(check)}`);
+    throw new McpStdioLaunchError("secret_unavailable", `${connection.displayName}: ${describeGithubMcpAccount(check, host)}`);
   }
 
   /**
@@ -4507,8 +4674,16 @@ export class McpConnectionGatewayService {
       if (!status.configured) throw new Error(status.detail);
       transport = await this.boat.createTransport(options.boatScope ?? this.boatSessionScope(undefined));
     } else if (connection.kind === "github") {
+      const host = githubMcpHost(connection.github!);
+      const hostedUrl = githubMcpHostedUrl(host);
+      if (!hostedUrl) {
+        throw new McpStdioLaunchError(
+          "invalid",
+          `GitHub hosts no MCP server for ${host}. Edit this connection to run github-mcp-server on this computer.`,
+        );
+      }
       const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
-      transport = new StreamableHTTPClientTransport(new URL(GITHUB_MCP_HOSTED_URL), {
+      transport = new StreamableHTTPClientTransport(new URL(hostedUrl), {
         fetch: githubMcpHostedFetch(
           createMcpSafeFetch({ fetchFn: this.fetchFn, ...(connection.id ? { connectionId: connection.id } : {}) }),
           githubToken!,
@@ -4575,8 +4750,9 @@ export class McpConnectionGatewayService {
       if (connection.kind === "github" && connection.id && options.recordFailure !== false
         && isStreamableHttpError(error) && error.code === 401) {
         const source = connection.github!.account;
-        if (this.githubAccounts.cached(connection.id, source)?.state !== "rejected") {
-          this.githubAccounts.remember(connection.id, source, { source, state: "rejected" });
+        const cacheKey = githubAccountCacheKey(connection.github!);
+        if (this.githubAccounts.cached(connection.id, cacheKey)?.state !== "rejected") {
+          this.githubAccounts.remember(connection.id, cacheKey, { source, state: "rejected" });
           this.announceChanged([connection.id]);
         }
       }
@@ -5528,7 +5704,12 @@ export class McpConnectionGatewayService {
       return await this.readIpcBearerTokenState({ connectionId: values.connectionId });
     }
     if (operation === "broker/github-inspect") {
-      return await this.inspectGithubSetup(typeof values.command === "string" ? { command: values.command } : {});
+      return await this.inspectGithubSetup({
+        ...(typeof values.host === "string" ? { host: values.host } : {}),
+        ...(typeof values.command === "string" ? { command: values.command } : {}),
+        ...(values.discoverOnly === true ? { discoverOnly: true } : {}),
+        ...(values.refreshDiscovery === true ? { refreshDiscovery: true } : {}),
+      });
     }
     if (operation === "broker/github-test") {
       return await this.testGithubConnection({
@@ -6570,20 +6751,90 @@ function githubLocalLaunch(github: GithubMcpSettings): McpStdioLaunch {
   };
 }
 
-/** One sentence for a GitHub session that did not open. */
-function githubSessionFailureMessage(error: unknown, github: GithubMcpSettings): string {
+function githubAccountCacheKey(github: Pick<GithubMcpSettings, "account" | "host">): string {
+  return `${github.account}\u0000${githubMcpHost(github)}`;
+}
+
+const CERTIFICATE_ERROR_PATTERN =
+  /\b(?:UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|CERT_HAS_EXPIRED|ERR_TLS_CERT_ALTNAME_INVALID|CERT_UNTRUSTED)\b|x509:\s*certificate|unknown authority|certificate verify failed|self[- ]signed certificate/i;
+const UNREACHABLE_ERROR_PATTERN =
+  /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ECONNRESET)\b|no such host|dial tcp|i\/o timeout|network is unreachable|fetch failed/i;
+
+function errorChainText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current; depth += 1) {
+    if (current instanceof Error) {
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string") parts.push(code);
+      if (current.message) parts.push(current.message);
+      if (current instanceof McpStdioLaunchError && current.output) parts.push(current.output);
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(" ");
+}
+
+/** One sentence and problem code for a GitHub session that did not open. */
+function classifyGithubSessionFailure(
+  error: unknown,
+  github: GithubMcpSettings,
+): { problem: GithubMcpTestProblem; message: string } {
+  const host = githubMcpHost(github);
+  const isPublic = host === GITHUB_MCP_PUBLIC_HOST;
+  const serverName = isPublic ? "GitHub's MCP server" : host;
+  if (error instanceof McpStdioLaunchError
+    && (error.problem === "not_found" || error.problem === "not_executable")) {
+    return {
+      problem: "not_found",
+      message: githubMcpDeployment(host) === "server"
+        ? "github-mcp-server isn't installed. Enterprise Server needs it on this computer: install it from GitHub's releases, or point Program at your copy."
+        : error.message,
+    };
+  }
   if (isStreamableHttpError(error) && error.code === 401) {
-    return github.account === "gh_cli"
-      ? "GitHub's MCP server rejected the GitHub CLI sign-in (401). Run gh auth login again."
-      : "GitHub's MCP server rejected the token (401). It may have expired or been revoked. Paste a new one.";
+    return {
+      problem: "account",
+      message: github.account === "gh_cli"
+        ? isPublic
+          ? "GitHub's MCP server rejected the GitHub CLI sign-in (401). Run gh auth login again."
+          : `${host} rejected the GitHub CLI sign-in (401). Sign in again.`
+        : isPublic
+          ? "GitHub's MCP server rejected the token (401). It may have expired or been revoked. Paste a new one."
+          : `${host} rejected the token (401). It may have expired or been revoked. Paste a new one.`,
+    };
   }
   if (isStreamableHttpError(error) && error.code === 403) {
-    return "GitHub's MCP server refused this account (403). An organization may restrict this token, or Copilot may be off for the account.";
+    return {
+      problem: "failed",
+      message: `${serverName} refused this account (403). An organization may restrict this token, or Copilot may be off for the account.`,
+    };
   }
-  if (error instanceof McpStdioLaunchError) return error.message;
-  return github.server === "hosted"
-    ? `PwrAgent could not connect to GitHub's MCP server. ${error instanceof Error ? error.message : String(error)}`
-    : error instanceof Error ? error.message : String(error);
+  const combined = errorChainText(error);
+  if (CERTIFICATE_ERROR_PATTERN.test(combined)) {
+    return {
+      problem: "certificate",
+      message: `${host}'s certificate isn't trusted on this computer. If your company uses its own certificate authority, add it to Keychain Access, then test again.`,
+    };
+  }
+  if (UNREACHABLE_ERROR_PATTERN.test(combined)) {
+    return {
+      problem: "unreachable",
+      message: `PwrAgent couldn't reach ${host}. If it's on your company's network, connect to the VPN and test again.`,
+    };
+  }
+  if (error instanceof McpStdioLaunchError) {
+    return { problem: "failed", message: error.message };
+  }
+  return {
+    problem: "failed",
+    message: github.server === "hosted"
+      ? `PwrAgent could not connect to ${serverName}. ${error instanceof Error ? error.message : String(error)}`
+      : error instanceof Error ? error.message : String(error),
+  };
 }
 
 /**

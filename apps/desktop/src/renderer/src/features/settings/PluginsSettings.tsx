@@ -20,9 +20,17 @@ import type {
   PwrGitConnectionStatus,
   TestMcpStdioConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
-import type {
-  InspectGithubMcpSetupResponse,
-  TestGithubMcpConnectionResponse,
+import {
+  GITHUB_MCP_LOCAL_PROGRAM,
+  GITHUB_MCP_PUBLIC_HOST,
+  deriveGithubSuggestedState,
+  githubMcpDeployment,
+  githubMcpDeploymentLabel,
+  githubMcpHost,
+  githubMcpHostedUrl,
+  githubMcpLocalArgs,
+  type InspectGithubMcpSetupResponse,
+  type TestGithubMcpConnectionResponse,
 } from "@pwragent/shared/github-mcp";
 import { describeMcpAuthStatus, describeMcpConnectionAuth } from "@pwragent/shared/mcp-auth-status";
 import {
@@ -108,12 +116,19 @@ import {
   GithubCompactRow,
   GithubConnectionFields,
   GithubConnectionTestResult,
+  GithubEnterpriseAddRow,
+  GithubEnterpriseHostField,
   emptyGithubConnectionDraft,
   githubConnectionDraftFromSettings,
   githubConnectionDraftReady,
   githubConnectionInput,
   type GithubConnectionDraft,
+  type GithubSetupPrefill,
 } from "./GithubConnectionForm";
+import {
+  readCachedGithubEnterpriseHosts,
+  writeCachedGithubEnterpriseHosts,
+} from "./github-enterprise-discovery-cache";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { REVEAL_HIGHLIGHT_MS, scrollUnderPinnedHeader } from "./settings-reveal";
 import { FormSecretInput } from "./FormSecretInput";
@@ -160,7 +175,7 @@ type ConnectionPendingAction = {
  * GitHub's or Sandboxer's setup, or read-only agent
  * CLI import.
  */
-type PluginStoreView = "catalog" | "github" | "sandboxer" | "import";
+type PluginStoreView = "catalog" | "github" | "github-enterprise" | "sandboxer" | "import";
 
 /** One line on what each PwrSuite app gives an agent, for its suggestion and tile. */
 const PWRSUITE_PLUGIN_SUMMARY: Record<"PwrSnap" | "PwrGit", string> = {
@@ -172,7 +187,12 @@ const PWRSUITE_PLUGIN_SUMMARY: Record<"PwrSnap" | "PwrGit", string> = {
 const STORE_TILE_TEXT = {
   github: {
     by: "GitHub's MCP server",
-    description: "Issues, repositories, discussions and workflow skills. Signs in with your GitHub CLI or a token. Add one per account.",
+    description: "Issues, repositories, discussions and workflow skills on github.com. Signs in with your GitHub CLI or a token. Add one per account.",
+  },
+  githubEnterprise: {
+    by: "GitHub's MCP server",
+    description: "The same server for your company's GitHub: an Enterprise Server or a GHE.com tenant. Signs in with gh for that host, or a token from it.",
+    searchKeywords: "enterprise ghe ghes server tenant data residency",
   },
   sandboxer: {
     by: "Paid service",
@@ -184,6 +204,34 @@ const STORE_TILE_TEXT = {
   },
 } as const;
 
+function suggestGithubConnectionName(
+  host: string,
+  enterprise: boolean,
+  existingNames: readonly string[],
+): string {
+  if (!enterprise) return "GitHub";
+  if (!host.trim()) return "GitHub \u00b7 your host";
+  const base = `GitHub \u00b7 ${host.trim()}`;
+  const lower = new Set(existingNames.map((entry) => entry.trim().toLowerCase()));
+  if (!lower.has(base.toLowerCase())) return base;
+  let suffix = 2;
+  while (lower.has(`${base} (${suffix})`.toLowerCase())) suffix += 1;
+  return `${base} (${suffix})`;
+}
+
+function githubRowCommandLine(
+  github: NonNullable<McpConnectionStatus["github"]>,
+): string {
+  const rawCmd = github.command?.trim() || GITHUB_MCP_LOCAL_PROGRAM;
+  const baseCmd = rawCmd.split(/[\\/]/).pop()?.toLowerCase();
+  const displayCmd = baseCmd === GITHUB_MCP_LOCAL_PROGRAM || baseCmd === `${GITHUB_MCP_LOCAL_PROGRAM}.exe`
+    ? GITHUB_MCP_LOCAL_PROGRAM
+    : rawCmd;
+  return formatMcpCommandLine({
+    command: displayCmd,
+    args: githubMcpLocalArgs(github),
+  });
+}
 // What each mode does, said the way the gateway decides it. `auto` is
 // Codex's own rule, so the first line is the one a Codex user already knows.
 const TOOL_APPROVAL_OPTIONS: SelectOption<McpConnectionToolApproval>[] = [
@@ -385,21 +433,37 @@ export function PluginsSettings(props: {
   const [highlightConnectionId, setHighlightConnectionId] = useState<string>();
   const [storeQuery, setStoreQuery] = useState("");
   const connectionListRef = useRef<HTMLDivElement>(null);
-  const githubSetupOpen = storeView === "github";
+  const githubPublicOpen = storeView === "github";
+  const githubEnterpriseOpen = storeView === "github-enterprise";
+  const githubSetupOpen = githubPublicOpen || githubEnterpriseOpen;
   const [githubName, setGithubName] = useState("");
+  const githubAutoFilledNameRef = useRef<string | undefined>(undefined);
+  const [githubImportedTokenDropped, setGithubImportedTokenDropped] = useState(false);
   const githubSetupNameRef = useRef<HTMLInputElement>(null);
+  const githubHostInputRef = useRef<HTMLInputElement>(null);
+  const githubTestButtonRef = useRef<HTMLButtonElement>(null);
   /**
    * Counts requests to bring the GitHub form into view. The controls that ask
    * (a tile, the suggestion's Set up, the probe's Set up GitHub) unmount as
-   * they do, so focus moves to the form's Name field instead of the page,
-   * also when the form was already open.
+   * they do, so focus moves to the form's Name/Host/Test control instead of
+   * the page, also when the form was already open.
    */
-  const [githubSetupFocusRequest, setGithubSetupFocusRequest] = useState(0);
+  const [githubSetupFocusRequest, setGithubSetupFocusRequest] = useState<{
+    seq: number;
+    target: "name" | "host" | "test";
+  }>({ seq: 0, target: "name" });
   const [githubDraft, setGithubDraft] = useState<GithubConnectionDraft>(emptyGithubConnectionDraft);
+  /** Whether the Enterprise view still needs its initial default host choice from discovery. */
+  const githubEnterpriseNeedsDefaultHostRef = useRef(false);
+  /** Monotonic sequence for in-flight inspect calls so stale host replies are ignored. */
+  const githubInspectSeqRef = useRef(0);
   /** The last Test of `githubDraft`, cleared by any edit to it. */
   const [githubTest, setGithubTest] = useState<TestGithubMcpConnectionResponse>();
   const [githubInspect, setGithubInspect] = useState<InspectGithubMcpSetupResponse>();
   const [githubInspecting, setGithubInspecting] = useState(false);
+  const [cachedEnterpriseHosts, setCachedEnterpriseHosts] = useState<readonly string[] | undefined>(
+    () => readCachedGithubEnterpriseHosts(),
+  );
   const [githubEditTest, setGithubEditTest] = useState<TestGithubMcpConnectionResponse>();
   const [connectionEditTest, setConnectionEditTest] =
     useState<TestMcpStdioConnectionResponse>();
@@ -482,8 +546,7 @@ export function PluginsSettings(props: {
     open: connectionEdit !== undefined,
     onClose: () => {
       if (!connectionPending) {
-        setConnectionEdit(undefined);
-        setConnectionEditTest(undefined);
+        closeConnectionEdit();
       }
     },
   });
@@ -1154,34 +1217,116 @@ export function PluginsSettings(props: {
   };
 
   /**
-   * Read the GitHub CLI sign-in and look for github-mcp-server. Runs when the
-   * GitHub option opens and on Check again; nothing is saved.
+   * Read the GitHub CLI sign-in for `host`, discovered enterprise hosts, and
+   * look for github-mcp-server. Runs when the GitHub option opens, when the
+   * chosen host changes, and on Check again; nothing is saved.
    */
-  const inspectGithub = useCallback(async () => {
+  const inspectGithub = useCallback(async (options: {
+    host?: string;
+    command?: string;
+    discoverOnly?: boolean;
+    refreshDiscovery?: boolean;
+  } = {}) => {
     const inspect = props.desktopApi?.inspectGithubMcpSetup;
     if (!inspect) return;
+    const seq = ++githubInspectSeqRef.current;
     setGithubInspecting(true);
     try {
-      setGithubInspect(await inspect());
+      const request = {
+        ...(options.host ? { host: options.host } : {}),
+        ...(options.command?.trim() ? { command: options.command.trim() } : {}),
+        ...(options.discoverOnly ? { discoverOnly: true } : {}),
+        ...(options.refreshDiscovery ? { refreshDiscovery: true } : {}),
+      };
+      const result = await (Object.keys(request).length > 0 ? inspect(request) : inspect());
+      if (seq !== githubInspectSeqRef.current) return;
+      setGithubInspect(result);
+      if (result.discovery === "ready" && result.enterpriseHosts) {
+        const hosts = result.enterpriseHosts.map((entry) => entry.host);
+        writeCachedGithubEnterpriseHosts(hosts);
+        setCachedEnterpriseHosts(hosts);
+      }
     } catch (error) {
+      if (seq !== githubInspectSeqRef.current) return;
       setConnectionNotice({
         kind: "error",
         text: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      setGithubInspecting(false);
+      if (seq === githubInspectSeqRef.current) setGithubInspecting(false);
     }
   }, [props.desktopApi]);
 
-  // Inspected once, when a GitHub form first opens. Check again re-reads;
-  // an edit to the form must not run gh again.
+  const activeGithubInspectHost = connectionEdit?.github
+    ? githubMcpHost({ host: connectionEdit.github.draft.host })
+    : githubEnterpriseOpen
+      ? (githubDraft.host.trim() || undefined)
+      : githubPublicOpen
+        ? GITHUB_MCP_PUBLIC_HOST
+        : undefined;
+  const activeGithubInspectCommand = connectionEdit?.github
+    ? connectionEdit.github.draft.command
+    : githubSetupOpen
+      ? githubDraft.command
+      : "";
   const showGithubForm = githubSetupOpen || Boolean(connectionEdit?.github);
-  const githubInspectedRef = useRef(false);
+  const lastInspectedKeyRef = useRef<string | undefined>(undefined);
+  const githubEnterpriseDiscoveredRef = useRef(false);
   useEffect(() => {
-    if (!showGithubForm || githubInspectedRef.current) return;
-    githubInspectedRef.current = true;
-    void inspectGithub();
-  }, [inspectGithub, showGithubForm]);
+    if (!showGithubForm) {
+      lastInspectedKeyRef.current = undefined;
+      githubEnterpriseDiscoveredRef.current = false;
+      return;
+    }
+    const discoverOnly = githubEnterpriseOpen && !activeGithubInspectHost;
+    if (discoverOnly && githubEnterpriseDiscoveredRef.current) {
+      lastInspectedKeyRef.current = undefined;
+      return;
+    }
+    const key = discoverOnly
+      ? "github-enterprise\u0000discover"
+      : `${storeView ?? "edit"}\u0000${activeGithubInspectHost ?? ""}`;
+    if (lastInspectedKeyRef.current === key) return;
+    lastInspectedKeyRef.current = key;
+    if (discoverOnly) githubEnterpriseDiscoveredRef.current = true;
+    void inspectGithub({
+      ...(activeGithubInspectHost ? { host: activeGithubInspectHost } : {}),
+      ...(activeGithubInspectCommand.trim() ? { command: activeGithubInspectCommand } : {}),
+      ...(discoverOnly ? { discoverOnly: true } : {}),
+    });
+  }, [activeGithubInspectCommand, activeGithubInspectHost, githubEnterpriseOpen, inspectGithub, showGithubForm, storeView]);
+
+  // Once enterprise discovery resolves on a fresh Enterprise view with no
+  // prefilled host, pick the first discovered host that has no connection yet;
+  // otherwise keep "Another host" and focus its input.
+  useEffect(() => {
+    if (!githubEnterpriseOpen || !githubEnterpriseNeedsDefaultHostRef.current) return;
+    if (githubInspecting || !githubInspect) return;
+    githubEnterpriseNeedsDefaultHostRef.current = false;
+    const discovered = githubInspect.enterpriseHosts ?? [];
+    if (discovered.length === 0) {
+      window.setTimeout(() => githubHostInputRef.current?.focus(), 0);
+      return;
+    }
+    const addedHosts = new Set(
+      connections
+        .filter((connection) => connection.kind === "github")
+        .map((connection) => githubMcpHost(connection.github)),
+    );
+    const firstUnadded = discovered.find((entry) => !addedHosts.has(entry.host));
+    if (firstUnadded) {
+      setGithubDraft((current) => {
+        if (current.host || current.hostInput.trim()) return current;
+        return emptyGithubConnectionDraft({
+          host: firstUnadded.host,
+          hostChoice: firstUnadded.host,
+        });
+      });
+    } else {
+      setGithubDraft((current) => ({ ...current, hostChoice: "__another__" }));
+      window.setTimeout(() => githubHostInputRef.current?.focus(), 0);
+    }
+  }, [connections, githubEnterpriseOpen, githubInspect, githubInspecting]);
 
   /**
    * The Sandboxer suggestion's Connect: switch to the hosted service and
@@ -1202,25 +1347,52 @@ export function PluginsSettings(props: {
     }
   };
 
-  /** Open the plugin store at GitHub's setup form. */
-  const openGithubSetup = (name = "") => {
-    setGithubSetupFocusRequest((current) => current + 1);
+  /** Open the plugin store at GitHub's or GitHub Enterprise's setup form. */
+  const openGithubSetup = (prefill: GithubSetupPrefill | string = {}) => {
+    const options: GithubSetupPrefill = typeof prefill === "string"
+      ? { name: prefill }
+      : prefill;
+    const isEnterprise = Boolean(
+      options.enterprise
+      || (options.host && options.host !== GITHUB_MCP_PUBLIC_HOST),
+    );
+    const targetView: PluginStoreView = isEnterprise ? "github-enterprise" : "github";
+    const name = options.name ?? "";
+    const focusTarget: "name" | "host" | "test" = isEnterprise
+      ? options.host
+        ? (name.trim() ? "test" : "name")
+        : "host"
+      : (name.trim() && options.host ? "test" : "name");
+    setGithubSetupFocusRequest((current) => ({ seq: current.seq + 1, target: focusTarget }));
     setConnectionNotice(undefined);
-    if (githubSetupOpen) {
-      // Already open: keep what was entered, and only fill an empty name.
+    if (storeView === targetView && !options.host) {
+      // Already open on this view: keep what was entered, and only fill an empty name.
       if (name && !githubName.trim()) setGithubName(name);
       return;
     }
     setGithubName(name);
-    setGithubDraft(emptyGithubConnectionDraft());
+    githubAutoFilledNameRef.current = undefined;
+    setGithubImportedTokenDropped(Boolean(options.importedTokenDropped));
+    githubEnterpriseNeedsDefaultHostRef.current = isEnterprise && !options.host;
+    setGithubDraft(emptyGithubConnectionDraft({
+      host: isEnterprise ? (options.host ?? "") : GITHUB_MCP_PUBLIC_HOST,
+      hostInput: isEnterprise && options.host ? options.host : "",
+      hostChoice: isEnterprise ? (options.host ? "__another__" : "__another__") : GITHUB_MCP_PUBLIC_HOST,
+      ...(options.server ? { server: options.server } : {}),
+      ...(options.command ? { command: options.command } : {}),
+    }));
     setGithubTest(undefined);
-    setStoreView("github");
-    // The operator may have run `gh auth login` since the last look.
-    if (githubInspectedRef.current) void inspectGithub();
+    lastInspectedKeyRef.current = undefined;
+    githubEnterpriseDiscoveredRef.current = false;
+    setGithubInspect(undefined);
+    setStoreView(targetView);
   };
 
   const resetGithubSetup = () => {
     setGithubName("");
+    githubAutoFilledNameRef.current = undefined;
+    setGithubImportedTokenDropped(false);
+    githubEnterpriseNeedsDefaultHostRef.current = false;
     setGithubDraft(emptyGithubConnectionDraft());
     setGithubTest(undefined);
   };
@@ -1283,17 +1455,21 @@ export function PluginsSettings(props: {
   };
 
   useEffect(() => {
-    if (!githubSetupFocusRequest) return;
-    const field = githubSetupNameRef.current;
+    if (!githubSetupFocusRequest.seq) return;
+    const field = githubSetupFocusRequest.target === "host"
+      ? (githubHostInputRef.current ?? githubSetupNameRef.current)
+      : githubSetupFocusRequest.target === "test"
+        ? (githubTestButtonRef.current ?? githubSetupNameRef.current)
+        : githubSetupNameRef.current;
     field?.focus();
     field?.scrollIntoView?.({ block: "nearest" });
   }, [githubSetupFocusRequest]);
 
   // Moving between store pages unmounts the control that was pressed, so
   // focus goes to the new page's first control. GitHub's form has its own
-  // request above, which lands on its Name field.
+  // request above, which lands on its Host, Name, or Test control.
   useEffect(() => {
-    if (storeView === undefined || storeView === "github") return;
+    if (storeView === undefined || storeView === "github" || storeView === "github-enterprise") return;
     pluginStoreDialogRef.current
       ?.querySelector<HTMLElement>(".plugin-store__body textarea, .plugin-store__body button:not(:disabled), .plugin-store__body input")
       ?.focus();
@@ -1378,6 +1554,10 @@ export function PluginsSettings(props: {
   /** Sign in, read the tools and skills, and disconnect. Saves nothing. */
   const testGithubConnection = async () => {
     if (connectionPending || !props.desktopApi?.testGithubMcpConnection) return;
+    if (githubEnterpriseOpen && !githubDraft.host.trim()) {
+      setGithubTest({ ok: false, problem: "invalid", message: "Choose a host." });
+      return;
+    }
     setConnectionPending({ kind: "testLocal" });
     setConnectionNotice(undefined);
     try {
@@ -1385,7 +1565,15 @@ export function PluginsSettings(props: {
         github: githubConnectionInput(githubDraft),
       });
       setGithubTest(result);
-      if (!githubName.trim()) setGithubName("GitHub");
+      if (result.ok && !githubName.trim()) {
+        const suggested = suggestGithubConnectionName(
+          githubDraft.host,
+          githubEnterpriseOpen,
+          connections.map((connection) => connection.displayName),
+        );
+        githubAutoFilledNameRef.current = suggested;
+        setGithubName(suggested);
+      }
     } catch (error) {
       setConnectionNotice({
         kind: "error",
@@ -1398,7 +1586,15 @@ export function PluginsSettings(props: {
 
   const createGithubConnection = async () => {
     if (connectionPending || !props.desktopApi?.createMcpConnection) return;
-    const name = githubName.trim() || "GitHub";
+    if (githubEnterpriseOpen && !githubDraft.host.trim()) {
+      setGithubTest({ ok: false, problem: "invalid", message: "Choose a host." });
+      return;
+    }
+    const name = githubName.trim() || suggestGithubConnectionName(
+      githubDraft.host,
+      githubEnterpriseOpen,
+      connections.map((connection) => connection.displayName),
+    );
     setConnectionPending({ kind: "create" });
     setConnectionNotice({ kind: "working", text: `Adding ${name}...` });
     try {
@@ -1476,6 +1672,10 @@ export function PluginsSettings(props: {
     setConnectionEdit(undefined);
     setConnectionEditTest(undefined);
     setGithubEditTest(undefined);
+    githubInspectSeqRef.current += 1;
+    lastInspectedKeyRef.current = undefined;
+    setGithubInspect(undefined);
+    setGithubInspecting(false);
   };
 
   const saveConnectionEdit = async () => {
@@ -1892,6 +2092,13 @@ export function PluginsSettings(props: {
           ? remoteConnectionDraftFromRecord(connection)
           : undefined;
         setConnectionEditOAuthExpanded(Boolean(connection.oauthClient));
+        if (connection.github) {
+          githubInspectSeqRef.current += 1;
+          lastInspectedKeyRef.current = undefined;
+          setGithubInspect(undefined);
+          setGithubInspecting(true);
+          setGithubEditTest(undefined);
+        }
         setConnectionEdit({
           connectionId: connection.id,
           displayName: connection.displayName,
@@ -1959,13 +2166,33 @@ export function PluginsSettings(props: {
 
   const githubAvailable = Boolean(props.desktopApi?.testGithubMcpConnection);
   const githubConnections = connections.filter((connection) => connection.kind === "github");
+  const githubSuggested = deriveGithubSuggestedState({
+    githubAvailable,
+    connections,
+    discoveredEnterpriseHosts: cachedEnterpriseHosts,
+  });
+  const publicGithubConnections = githubConnections.filter(
+    (connection) => githubMcpHost(connection.github) === GITHUB_MCP_PUBLIC_HOST,
+  );
+  const enterpriseGithubConnections = githubConnections.filter(
+    (connection) => githubMcpHost(connection.github) !== GITHUB_MCP_PUBLIC_HOST,
+  );
+  const githubConnectionsByHost = new Map<string, string[]>();
+  for (const connection of githubConnections) {
+    const host = githubMcpHost(connection.github);
+    const list = githubConnectionsByHost.get(host) ?? [];
+    list.push(connection.displayName);
+    githubConnectionsByHost.set(host, list);
+  }
   const connectionOrder = orderManagedMcpConnections(connections);
   const installedConnections = connectionOrder.filter(
     (connection) => !isSuggestedMcpConnection(connection),
   );
   const suggestedConnections = connectionOrder.filter(isSuggestedMcpConnection);
-  /** GitHub is suggested until one exists, while this window can set one up. */
-  const suggestGithub = githubAvailable && githubConnections.length === 0;
+  const suggestGithub = githubSuggested.suggestPublicGithub;
+  const showEnterpriseAddRow = githubSuggested.showEnterpriseAddRow;
+  const hasRealSuggestions = suggestedConnections.length > 0 || suggestGithub;
+  const hasSuggestedBlock = hasRealSuggestions || showEnterpriseAddRow;
   const pwrSuiteConnection = (kind: "pwrsnap" | "pwrgit") =>
     connections.find((connection) => connection.kind === kind);
   const sandboxerConnection = connections.find((connection) => connection.kind === "sandboxer");
@@ -1984,6 +2211,15 @@ export function PluginsSettings(props: {
     });
   const storeGithub = githubAvailable
     && storeMatches("GitHub", STORE_TILE_TEXT.github.by, STORE_TILE_TEXT.github.description);
+  const storeGithubEnterprise = githubAvailable
+    && storeMatches(
+      "GitHub Enterprise",
+      STORE_TILE_TEXT.githubEnterprise.by,
+      STORE_TILE_TEXT.githubEnterprise.description,
+      STORE_TILE_TEXT.githubEnterprise.searchKeywords,
+      ...githubSuggested.addedEnterpriseHosts,
+      ...githubSuggested.unaddedDiscoveredHosts,
+    );
   const storeSandboxer = sandboxerConnection
     && storeMatches("Sandboxer", STORE_TILE_TEXT.sandboxer.by, STORE_TILE_TEXT.sandboxer.description)
     ? sandboxerConnection
@@ -1991,19 +2227,35 @@ export function PluginsSettings(props: {
   const storeTiles = {
     pwrSuite: storePwrSuite,
     github: storeGithub,
+    githubEnterprise: storeGithubEnterprise,
     sandboxer: storeSandboxer,
-    none: storeQueryTerms.length > 0 && !storePwrSuite.length && !storeGithub && !storeSandboxer,
+    none: storeQueryTerms.length > 0 && !storePwrSuite.length && !storeGithub && !storeGithubEnterprise && !storeSandboxer,
   };
 
   /*
    * GitHub's setup opens in the plugin store, not as a third type in the
    * custom-server form: that form is for servers PwrAgent does not know. A
    * second account or a narrower token opens the same form, which first
-   * names the GitHub connections that already exist.
+   * names the GitHub connections that already exist for that host.
    */
+  const activeSetupHost = githubEnterpriseOpen
+    ? githubDraft.host.trim()
+    : GITHUB_MCP_PUBLIC_HOST;
+  const matchingHostConnections = activeSetupHost
+    ? githubConnections.filter((connection) => githubMcpHost(connection.github) === activeSetupHost)
+    : [];
+  const githubNamePlaceholder = suggestGithubConnectionName(
+    activeSetupHost,
+    githubEnterpriseOpen,
+    connections.map((connection) => connection.displayName),
+  );
   const githubSetupForm = (
     <form
-      aria-label={githubConnections.length ? "New GitHub connection" : "Set up GitHub"}
+      aria-label={
+        githubEnterpriseOpen
+          ? (enterpriseGithubConnections.length ? "New GitHub Enterprise connection" : "Set up GitHub Enterprise")
+          : (publicGithubConnections.length ? "New GitHub connection" : "Set up GitHub")
+      }
       className="plugin-store__form"
       onSubmit={(event) => {
         event.preventDefault();
@@ -2011,11 +2263,13 @@ export function PluginsSettings(props: {
         else void testGithubConnection();
       }}
     >
-      {githubConnections.length ? (
+      {matchingHostConnections.length ? (
         <div className="plugin-store__existing">
-          <span className="plugin-store__existing-label">Already added</span>
+          <span className="plugin-store__existing-label">
+            {githubEnterpriseOpen ? `Already added for ${activeSetupHost}` : "Already added"}
+          </span>
           <ul className="plugin-store__existing-list">
-            {githubConnections.map((connection) => (
+            {matchingHostConnections.map((connection) => (
               <li key={connection.id}>
                 <b>{connection.displayName}</b> {describeGithubMcpConnection(connection)}
               </li>
@@ -2027,10 +2281,68 @@ export function PluginsSettings(props: {
         </div>
       ) : null}
       <p className="settings-mcp-create__constraint">
-        GitHub&rsquo;s MCP server, signed in with the account your GitHub CLI uses or a
-        token you paste. Test signs in, lists the tools and skills, and disconnects.
+        {githubEnterpriseOpen ? (
+          <>
+            GitHub&rsquo;s MCP server for your company&rsquo;s GitHub: an Enterprise Server or a
+            GHE.com tenant. Test signs in to that host, lists the tools and skills, and
+            disconnects.
+          </>
+        ) : (
+          <>
+            GitHub&rsquo;s MCP server, signed in with the account your GitHub CLI uses or a
+            token you paste. Test signs in, lists the tools and skills, and disconnects. On
+            GitHub Enterprise?
+            <button
+              className="button button--ghost settings-github__lede-action"
+              disabled={Boolean(connectionPending)}
+              type="button"
+              onClick={() => openGithubSetup({
+                enterprise: true,
+                ...(githubName.trim() && githubName.trim() !== "GitHub" ? { name: githubName.trim() } : {}),
+              })}
+            >
+              Set up an enterprise host
+            </button>
+          </>
+        )}
       </p>
-      <div className="settings-mcp-local">
+      <div className="settings-mcp-local settings-github">
+        {githubEnterpriseOpen ? (
+          <GithubEnterpriseHostField
+            disabled={Boolean(connectionPending)}
+            discoveredHosts={githubInspect?.enterpriseHosts ?? []}
+            discovery={githubInspect?.discovery}
+            draft={githubDraft}
+            existingByHost={githubConnectionsByHost}
+            hostInputRef={githubHostInputRef}
+            onChange={(next) => {
+              const hostChanged = next.host !== githubDraft.host;
+              setGithubDraft(next);
+              setGithubTest(undefined);
+              if (hostChanged) {
+                if (githubAutoFilledNameRef.current && githubName === githubAutoFilledNameRef.current) {
+                  githubAutoFilledNameRef.current = undefined;
+                  setGithubName("");
+                }
+                lastInspectedKeyRef.current = undefined;
+                setGithubInspect((current) => current ? {
+                  ...current,
+                  cli: undefined,
+                } : current);
+                if (next.host.trim()) {
+                  setGithubInspecting(true);
+                } else {
+                  githubInspectSeqRef.current += 1;
+                  setGithubInspecting(false);
+                }
+              }
+            }}
+            onSwitchToPublicGithub={() => openGithubSetup({
+              enterprise: false,
+              ...(githubName.trim() ? { name: githubName.trim() } : {}),
+            })}
+          />
+        ) : null}
         <label className="settings-mcp-local__field">
           <span className="settings-mcp-local__label">Name</span>
           <span className="settings-mcp-local__control">
@@ -2038,33 +2350,57 @@ export function PluginsSettings(props: {
               ref={githubSetupNameRef}
               className="settings-input"
               disabled={Boolean(connectionPending)}
-              placeholder="GitHub"
+              placeholder={githubNamePlaceholder}
               value={githubName}
-              onChange={(event) => setGithubName(event.target.value)}
+              onChange={(event) => {
+                githubAutoFilledNameRef.current = undefined;
+                setGithubName(event.target.value);
+              }}
             />
           </span>
         </label>
       </div>
-      <GithubConnectionFields
-        commit="add the connection"
-        cliUsedBy={githubConnections
-          .filter((connection) => connection.github?.account === "gh_cli")
-          .map((connection) => connection.displayName)}
-        disabled={Boolean(connectionPending)}
-        draft={githubDraft}
-        inspect={githubInspect}
-        inspecting={githubInspecting}
-        test={githubTest}
-        onChange={(next) => {
-          setGithubDraft(next);
-          // A test describes one setup, as a probe does one URL.
-          // Only the toolset disclosure changes nothing tested.
-          if (next.showAllToolsets === githubDraft.showAllToolsets) setGithubTest(undefined);
-        }}
-        onRecheck={() => void inspectGithub()}
-      />
+      {githubEnterpriseOpen && !activeSetupHost ? (
+        <p className="settings-mcp-local__hint">
+          Choose a host to see the account and server options.
+        </p>
+      ) : (
+        <GithubConnectionFields
+          commit="add the connection"
+          cliUsedBy={matchingHostConnections
+            .filter((connection) => connection.github?.account === "gh_cli")
+            .map((connection) => connection.displayName)}
+          desktopApi={props.desktopApi}
+          disabled={Boolean(connectionPending)}
+          draft={githubDraft}
+          importedTokenDropped={githubImportedTokenDropped}
+          inspect={githubInspect}
+          inspecting={githubInspecting}
+          test={githubTest}
+          onChange={(next) => {
+            setGithubDraft(next);
+            // A test describes one setup, as a probe does one URL.
+            // Only the toolset or command disclosure changes nothing tested.
+            if (
+              next.showAllToolsets === githubDraft.showAllToolsets
+              && next.showCustomCommand === githubDraft.showCustomCommand
+            ) {
+              setGithubTest(undefined);
+            }
+          }}
+          onRecheck={() => void inspectGithub({
+            ...(activeSetupHost ? { host: activeSetupHost } : {}),
+            ...(githubDraft.command.trim() ? { command: githubDraft.command } : {}),
+            refreshDiscovery: true,
+          })}
+        />
+      )}
       {githubTest ? (
-        <GithubConnectionTestResult result={githubTest} skillsRequested={githubDraft.skills} />
+        <GithubConnectionTestResult
+          host={activeSetupHost || undefined}
+          result={githubTest}
+          skillsRequested={githubDraft.skills}
+        />
       ) : null}
       <div className="settings-mcp-local__actions">
         {githubTest?.ok ? (
@@ -2078,10 +2414,11 @@ export function PluginsSettings(props: {
           </button>
         ) : null}
         <button
+          ref={githubTestButtonRef}
           className="button button--secondary"
           disabled={
             Boolean(connectionPending)
-            || !githubConnectionDraftReady(githubDraft)
+            || !githubConnectionDraftReady(githubDraft, { requireHost: githubEnterpriseOpen })
           }
           type="submit"
         >
@@ -2208,7 +2545,7 @@ export function PluginsSettings(props: {
               request={addServerRequest}
               onAdded={handleServerAdded}
               onBatchAdded={handleServersAdded}
-              onOpenGithub={(name) => openGithubSetup(name)}
+              onOpenGithub={(prefill) => openGithubSetup(prefill)}
               onShowConnection={(connectionId) => {
                 setRevealConnectionId(connectionId);
               }}
@@ -2222,16 +2559,18 @@ export function PluginsSettings(props: {
             </div>
           ) : (
             <p className="settings-empty">
-              {suggestedConnections.length || suggestGithub
+              {hasSuggestedBlock
                 ? "No connections set up yet. Set up a suggestion below, or open the plugin store to add your own server."
                 : "No connections set up yet. Open the plugin store to add one."}
             </p>
           )}
-          {!connectionsLoading && (suggestedConnections.length || suggestGithub) ? (
+          {!connectionsLoading && hasSuggestedBlock ? (
             <>
               <div className="settings-mcp-bar">
                 <h3 className="settings-mcp-bar__title">Suggested</h3>
-                <span className="settings-mcp-bar__count">not set up yet</span>
+                {hasRealSuggestions ? (
+                  <span className="settings-mcp-bar__count">not set up yet</span>
+                ) : null}
               </div>
               <div className="settings-mcp-list">
                 {suggestedConnections
@@ -2251,6 +2590,14 @@ export function PluginsSettings(props: {
                   <GithubCompactRow
                     disabled={Boolean(connectionPending)}
                     onSetUp={() => openGithubSetup()}
+                  />
+                ) : null}
+                {showEnterpriseAddRow ? (
+                  <GithubEnterpriseAddRow
+                    addedEnterpriseHosts={githubSuggested.addedEnterpriseHosts}
+                    disabled={Boolean(connectionPending)}
+                    unaddedDiscoveredHosts={githubSuggested.unaddedDiscoveredHosts}
+                    onAdd={() => openGithubSetup({ enterprise: true })}
                   />
                 ) : null}
                 {suggestedConnections
@@ -2471,11 +2818,13 @@ export function PluginsSettings(props: {
               <h2 id={storeTitleId}>
                 {storeView === "github"
                   ? "GitHub"
-                  : storeView === "sandboxer"
-                    ? "Sandboxer"
-                    : storeView === "import"
-                      ? "Import from Agent CLIs"
-                      : "Plugin store"}
+                  : storeView === "github-enterprise"
+                    ? "GitHub Enterprise"
+                    : storeView === "sandboxer"
+                      ? "Sandboxer"
+                      : storeView === "import"
+                        ? "Import from Agent CLIs"
+                        : "Plugin store"}
               </h2>
               <button
                 className="button button--ghost plugin-store__close"
@@ -2495,7 +2844,7 @@ export function PluginsSettings(props: {
                   <span>{connectionNotice.text}</span>
                 </div>
               ) : null}
-              {storeView === "github" ? githubSetupForm : storeView === "sandboxer" ? (
+              {githubSetupOpen ? githubSetupForm : storeView === "sandboxer" ? (
                 sandboxerConnection ? (
                   <div className="settings-mcp-list">
                     {renderConnectionRow(sandboxerConnection, { sandboxerSetupOpen: true })}
@@ -2530,7 +2879,7 @@ export function PluginsSettings(props: {
                     openAddServer();
                   }}
                   onOpenCustom={openCustomFromImportCandidate}
-                  onOpenGithub={(name) => openGithubSetup(name ?? "")}
+                  onOpenGithub={(prefill) => openGithubSetup(prefill)}
                   onShowExisting={revealConnection}
                 />
               ) : (
@@ -2561,7 +2910,7 @@ export function PluginsSettings(props: {
                       </div>
                     </>
                   ) : null}
-                  {storeTiles.github || storeTiles.sandboxer ? (
+                  {storeTiles.github || storeTiles.githubEnterprise || storeTiles.sandboxer ? (
                     <>
                       <h3 className="plugin-store__group">Services</h3>
                       <div className="plugin-store__grid">
@@ -2571,20 +2920,48 @@ export function PluginsSettings(props: {
                             description={STORE_TILE_TEXT.github.description}
                             icon={<GitHubIcon aria-hidden="true" className="plugin-store__tile-icon" size={28} />}
                             name="GitHub"
-                            status={githubConnections.length ? (
+                            status={publicGithubConnections.length ? (
                               <span className={`settings-pathrow__chip${chipToneClass("ok")}`}>
-                                {githubConnections.length} added
+                                {publicGithubConnections.length} added
                               </span>
                             ) : null}
                           >
                             <button
-                              aria-label={githubConnections.length ? "Add another GitHub connection" : "Add GitHub"}
+                              aria-label={publicGithubConnections.length ? "Add another GitHub connection" : "Add GitHub"}
                               className="button button--secondary"
                               disabled={Boolean(connectionPending)}
                               type="button"
                               onClick={() => openGithubSetup()}
                             >
-                              {githubConnections.length ? "Add another" : "Add"}
+                              {publicGithubConnections.length ? "Add another" : "Add"}
+                            </button>
+                          </PluginStoreTile>
+                        ) : null}
+                        {storeTiles.githubEnterprise ? (
+                          <PluginStoreTile
+                            by={STORE_TILE_TEXT.githubEnterprise.by}
+                            description={STORE_TILE_TEXT.githubEnterprise.description}
+                            icon={<GitHubIcon aria-hidden="true" className="plugin-store__tile-icon" size={28} />}
+                            name="GitHub Enterprise"
+                            status={githubSuggested.addedEnterpriseHosts.length ? (
+                              <span
+                                className={`settings-pathrow__chip${chipToneClass("ok")}`}
+                                title={githubSuggested.addedEnterpriseHosts.join(", ")}
+                              >
+                                {githubSuggested.addedEnterpriseHosts.length === 1
+                                  ? githubSuggested.addedEnterpriseHosts[0]
+                                  : `${githubSuggested.addedEnterpriseHosts.length} hosts`}
+                              </span>
+                            ) : null}
+                          >
+                            <button
+                              aria-label="Add GitHub Enterprise"
+                              className="button button--secondary"
+                              disabled={Boolean(connectionPending)}
+                              type="button"
+                              onClick={() => openGithubSetup({ enterprise: true })}
+                            >
+                              Add&hellip;
                             </button>
                           </PluginStoreTile>
                         ) : null}
@@ -2779,41 +3156,74 @@ export function PluginsSettings(props: {
                 </label>
               ) : null}
             </div>
-            {connectionEdit.github ? (
-              <>
-                <GithubConnectionFields
-                  disabled={Boolean(connectionPending)}
-                  draft={connectionEdit.github.draft}
-                  inspect={githubInspect}
-                  inspecting={githubInspecting}
-                  test={githubEditTest}
-                  onChange={(next) => {
-                    const previous = connectionEdit.github!.draft;
-                    setConnectionEdit({
-                      ...connectionEdit,
-                      github: { ...connectionEdit.github!, draft: next },
-                    });
-                    if (next.showAllToolsets === previous.showAllToolsets) setGithubEditTest(undefined);
-                  }}
-                  onRecheck={() => void inspectGithub()}
-                />
-                {githubEditTest ? (
-                  <GithubConnectionTestResult
-                    result={githubEditTest}
-                    skillsRequested={connectionEdit.github.draft.skills}
+            {connectionEdit.github ? (() => {
+              const editHost = githubMcpHost({ host: connectionEdit.github.draft.host });
+              const editDeployLabel = githubMcpDeploymentLabel(githubMcpDeployment(editHost));
+              return (
+                <>
+                  <div className="settings-mcp-local settings-github">
+                    <div className="settings-mcp-local__field">
+                      <span className="settings-mcp-local__label">Host</span>
+                      <div className="settings-mcp-local__control">
+                        <div className="settings-github-fixedhost">
+                          <code>{editHost}</code>
+                          {editDeployLabel ? (
+                            <span className="settings-pill settings-pill--neutral">{editDeployLabel}</span>
+                          ) : null}
+                        </div>
+                        <span className="settings-mcp-local__hint">
+                          A connection keeps its host. To use another, add a new connection.
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <GithubConnectionFields
+                    desktopApi={props.desktopApi}
+                    disabled={Boolean(connectionPending)}
+                    draft={connectionEdit.github.draft}
+                    inspect={githubInspect}
+                    inspecting={githubInspecting}
+                    test={githubEditTest}
+                    onChange={(next) => {
+                      const previous = connectionEdit.github!.draft;
+                      setConnectionEdit({
+                        ...connectionEdit,
+                        github: { ...connectionEdit.github!, draft: next },
+                      });
+                      if (
+                        next.showAllToolsets === previous.showAllToolsets
+                        && next.showCustomCommand === previous.showCustomCommand
+                      ) {
+                        setGithubEditTest(undefined);
+                      }
+                    }}
+                    onRecheck={() => void inspectGithub({
+                      host: editHost,
+                      ...(connectionEdit.github?.draft.command.trim()
+                        ? { command: connectionEdit.github.draft.command }
+                        : {}),
+                      refreshDiscovery: true,
+                    })}
                   />
-                ) : null}
-                {connectionEdit.github.runningIn > 0 ? (
-                  <p>
-                    Saving a change stops the{" "}
-                    {connectionEdit.github.runningIn === 1
-                      ? "session"
-                      : `${connectionEdit.github.runningIn} sessions`}{" "}
-                    using it now. Threads reconnect with the change when they next use it.
-                  </p>
-                ) : null}
-              </>
-            ) : null}
+                  {githubEditTest ? (
+                    <GithubConnectionTestResult
+                      host={editHost}
+                      result={githubEditTest}
+                      skillsRequested={connectionEdit.github.draft.skills}
+                    />
+                  ) : null}
+                  {connectionEdit.github.runningIn > 0 ? (
+                    <p>
+                      Saving a change stops the{" "}
+                      {connectionEdit.github.runningIn === 1
+                        ? "session"
+                        : `${connectionEdit.github.runningIn} sessions`}{" "}
+                      using it now. Threads reconnect with the change when they next use it.
+                    </p>
+                  ) : null}
+                </>
+              );
+            })() : null}
             {connectionEdit.local ? (
               <>
                 <LocalCommandFields
@@ -3279,8 +3689,9 @@ function ManagedMcpConnectionRow(props: {
   // point at the wrong one. Credentials held from before still say something.
   // A local command has no sign-in; its chip only ever reports a secret
   // that encrypted storage could not hand back.
+  const githubSetupProblem = github ? connection.githubSetupProblem : undefined;
   const showAuthChip = stdio || ipc || github
-    ? !connection.configured
+    ? !connection.configured && !githubSetupProblem
     : connection.configured
       || (setup.state !== "app_not_installed" && setup.state !== "app_not_running");
   const runningIn = stdio || github ? connection.localProcesses ?? 0 : 0;
@@ -3430,12 +3841,25 @@ function ManagedMcpConnectionRow(props: {
               : stdio
                 ? listable ? `local command \u00b7 ${toolsMeta}` : "local command"
                 : github
-                  ? `${connection.github?.server === "local" ? "on this computer" : "GitHub-hosted"}${listable ? ` \u00b7 ${toolsMeta}` : ""}`
+                  ? (() => {
+                    const host = githubMcpHost(connection.github);
+                    const nameHasHost = connection.displayName
+                      .toLowerCase()
+                      .includes(host.toLowerCase());
+                    return (
+                      <>
+                        {!nameHasHost ? <><code>{host}</code>{" \u00b7 "}</> : null}
+                        {connection.github?.server === "local" ? "on this computer" : "GitHub-hosted"}
+                        {listable ? ` \u00b7 ${toolsMeta}` : ""}
+                      </>
+                    );
+                  })()
                   : toolsMeta}
           </span>
         </button>
         <div className="settings-mcp-row__chips">
           {AVAILABILITY_CHIP_STATES.has(setup.state)
+            || Boolean(githubSetupProblem)
             || (sandboxer && sandboxerCannotStart(connection)) ? (
             <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
               {setup.headline}
@@ -3651,7 +4075,28 @@ function ManagedMcpConnectionRow(props: {
                 label={`${connection.displayName} command`}
                 value={formatMcpCommandLine(connection.stdio)}
               />
-            ) : connection.kind === "pwrsnap" || connection.kind === "pwrgit" || github ? null : (
+            ) : github && connection.github ? (() => {
+              const host = githubMcpHost(connection.github);
+              const hostedUrl = githubMcpHostedUrl(host);
+              if (connection.github.server === "local") {
+                return (
+                  <SettingsCopyValue
+                    compact
+                    desktopApi={props.desktopApi}
+                    label={`${connection.displayName} command`}
+                    value={githubRowCommandLine(connection.github)}
+                  />
+                );
+              }
+              return hostedUrl ? (
+                <SettingsCopyValue
+                  compact
+                  desktopApi={props.desktopApi}
+                  label={`${connection.displayName} MCP URL`}
+                  value={hostedUrl}
+                />
+              ) : null;
+            })() : connection.kind === "pwrsnap" || connection.kind === "pwrgit" ? null : (
               // PwrSnap and PwrGit have no URL: PwrAgent starts the relay
               // inside the app's own install.
               <div className="settings-mcp-row__address">
@@ -3680,11 +4125,36 @@ function ManagedMcpConnectionRow(props: {
               * to authorize -- the thing they just did. It says where the sign-in
               * actually is instead.
               */}
-            <p className="settings-mcp-row__state">
-              {props.authorizing
-                ? `Finish signing in to ${connection.displayName} in your browser.`
-                : setup.detail}
-            </p>
+            {github && (githubSetupProblem || (!connection.configured && connection.github?.account === "gh_cli" && (connection.githubAccount?.state === "signed_out" || connection.githubAccount?.state === "rejected"))) ? (() => {
+              const host = githubMcpHost(connection.github);
+              const signedOutError = !githubSetupProblem && connection.githubAccount?.state === "signed_out"
+                ? `gh isn't signed in to ${host}. Sign in in a terminal, then test again.`
+                : setup.detail;
+              const loginCmd = host === GITHUB_MCP_PUBLIC_HOST
+                ? "gh auth login"
+                : `gh auth login --hostname ${host}`;
+              return (
+                <>
+                  <p className="settings-mcp-row__error" role="alert">
+                    {signedOutError}
+                  </p>
+                  {!githubSetupProblem ? (
+                    <SettingsCopyValue
+                      compact
+                      desktopApi={props.desktopApi}
+                      label={`sign-in command for ${host}`}
+                      value={loginCmd}
+                    />
+                  ) : null}
+                </>
+              );
+            })() : (
+              <p className="settings-mcp-row__state">
+                {props.authorizing
+                  ? `Finish signing in to ${connection.displayName} in your browser.`
+                  : setup.detail}
+              </p>
+            )}
           </>
         )}
         {props.authorizationError ? (

@@ -5,7 +5,12 @@ import type {
   TestMcpStdioConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { formatMcpCommandLine } from "@pwragent/shared/contracts/mcp-connections";
-import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
+import {
+  GITHUB_MCP_PUBLIC_HOST,
+  extractGithubMcpStdioHost,
+  isGithubMcpServerUrl,
+} from "@pwragent/shared/github-mcp";
+import type { GithubSetupPrefill } from "./GithubConnectionForm";
 import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
   parseMcpPaste,
@@ -351,7 +356,8 @@ function draftBlocked(draft: ParsedMcpConnectionDraft): boolean {
     return isGithubMcpServerUrl(draft.serverUrl)
       || draft.headers.some((entry) => entry.placeholder || (entry.secret && !entry.value.trim()));
   }
-  return draft.env.some((entry) => entry.placeholder || (entry.secret && !entry.value.trim()));
+  return extractGithubMcpStdioHost({ command: draft.command, args: draft.args, env: draft.env }) !== undefined
+    || draft.env.some((entry) => entry.placeholder || (entry.secret && !entry.value.trim()));
 }
 
 type StatusLine = {
@@ -372,7 +378,7 @@ export function McpAddServerCard(props: {
   onAdded: (connection: McpConnectionStatus) => Promise<void>;
   /** Called after a batch add created at least one connection. */
   onBatchAdded: (added: McpConnectionStatus[]) => Promise<void>;
-  onOpenGithub: (name: string) => void;
+  onOpenGithub: (prefill: string | GithubSetupPrefill) => void;
   onShowConnection: (connectionId: string) => void;
 }) {
   const id = useId();
@@ -808,9 +814,15 @@ export function McpAddServerCard(props: {
       }
       if (result.problem === "github_server" && props.githubAvailable) {
         const carried = name.trim();
+        const host = result.githubHost ?? GITHUB_MCP_PUBLIC_HOST;
         reset();
         setOpen(false);
-        props.onOpenGithub(carried);
+        props.onOpenGithub({
+          name: carried,
+          host,
+          server: "hosted",
+          enterprise: host !== GITHUB_MCP_PUBLIC_HOST,
+        });
         return;
       }
       // The status line says what failed; Try again checks once more.
@@ -1041,6 +1053,38 @@ export function McpAddServerCard(props: {
     }
     if (kind === "local") {
       if (localTest && !localTest.ok) return undefined;
+      const launch = props.githubAvailable ? localCommandLaunchInput(localDraft) : undefined;
+      const stdioGithub = launch
+        ? extractGithubMcpStdioHost({
+            command: launch.command,
+            args: launch.args,
+            env: launch.env,
+          })
+        : undefined;
+      if (stdioGithub) {
+        return {
+          tone: "info",
+          tag: stdioGithub.enterprise ? "GitHub Enterprise" : "GitHub",
+          text: stdioGithub.enterprise
+            ? "GitHub Enterprise’s server is built in and uses your GitHub sign-in."
+            : "GitHub’s server is built in and uses your GitHub sign-in.",
+          action: {
+            label: stdioGithub.enterprise ? "Set up GitHub Enterprise" : "Set up GitHub",
+            run: () => {
+              const carried = name.trim();
+              reset();
+              setOpen(false);
+              props.onOpenGithub({
+                name: carried,
+                ...(stdioGithub.host ? { host: stdioGithub.host } : {}),
+                server: "local",
+                ...(stdioGithub.command ? { command: stdioGithub.command } : {}),
+                enterprise: stdioGithub.enterprise,
+              });
+            },
+          },
+        };
+      }
       return stdioUndo !== undefined
         ? { tone: "info", tag: "Command", text: "Read from your paste.", action: { label: "Use as URL", run: restoreAsUrl } }
         : undefined;
@@ -1055,7 +1099,14 @@ export function McpAddServerCard(props: {
         return { tone: "info", tag: "Command", text: "That looks like a command.", action: { label: "Use as local command", run: () => convertToLocal(source) } };
       }
       if (result.problem === "github_server") {
-        return { tone: "info", tag: "GitHub", text: "GitHub’s server is built in and uses your GitHub sign-in." };
+        const enterprise = Boolean(result.githubHost && result.githubHost !== GITHUB_MCP_PUBLIC_HOST);
+        return {
+          tone: "info",
+          tag: enterprise ? "GitHub Enterprise" : "GitHub",
+          text: enterprise
+            ? `GitHub Enterprise’s server for ${result.githubHost} is built in and uses your GitHub sign-in.`
+            : "GitHub’s server is built in and uses your GitHub sign-in.",
+        };
       }
       return { tone: "err", text: result.message };
     }
@@ -1121,7 +1172,11 @@ export function McpAddServerCard(props: {
     }
     if (kind === "local") return "Add server";
     if (probeResult && !probeResult.ok) {
-      if (probeResult.problem === "github_server" && props.githubAvailable) return "Set up GitHub";
+      if (probeResult.problem === "github_server" && props.githubAvailable) {
+        return probeResult.githubHost && probeResult.githubHost !== GITHUB_MCP_PUBLIC_HOST
+          ? "Set up GitHub Enterprise"
+          : "Set up GitHub";
+      }
       if (probeResult.problem === "looks_like_stdio") return "Add server";
       return "Try again";
     }

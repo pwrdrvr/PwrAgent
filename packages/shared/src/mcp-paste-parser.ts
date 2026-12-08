@@ -9,7 +9,7 @@ import {
   splitMcpCommandLine,
   type McpOAuthClientInput,
 } from "./contracts/mcp-connections";
-import { isGithubMcpServerUrl } from "./github-mcp";
+import { GITHUB_MCP_PUBLIC_HOST, githubMcpServerUrlHost } from "./github-mcp";
 import { isMcpIpcUrl, parseMcpIpcUrl } from "./mcp-ipc-url";
 
 export type McpPasteSourceFormat =
@@ -591,7 +591,10 @@ export function suggestMcpConnectionNameFromUrl(serverUrl: string): string {
   if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") {
     return parsed.port ? `Local MCP (${parsed.port})` : "Local MCP";
   }
-  if (isGithubMcpServerUrl(trimmed)) return "GitHub";
+  const githubHost = githubMcpServerUrlHost(trimmed);
+  if (githubHost) {
+    return githubHost === GITHUB_MCP_PUBLIC_HOST ? "GitHub" : `GitHub · ${githubHost}`;
+  }
   const labels = host.split(".").filter(Boolean);
   const stripped = labels.filter(
     (label, index) => !(index === 0 && (label === "mcp" || label === "api" || label === "www")),
@@ -737,8 +740,13 @@ function buildRemoteDraft(input: {
     }
   }
 
-  if (isGithubMcpServerUrl(cleanUrl)) {
-    warnings.push("GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub for CLI or token sign-in.");
+  const githubHost = githubMcpServerUrlHost(cleanUrl);
+  if (githubHost) {
+    warnings.push(
+      githubHost === GITHUB_MCP_PUBLIC_HOST
+        ? "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub for CLI or token sign-in."
+        : `GitHub's hosted MCP server for ${githubHost} is built into PwrAgent. Use Set up GitHub Enterprise for CLI or token sign-in.`,
+    );
   }
 
   const placeholderHeaders = input.headers.filter((header) => header.placeholder);
