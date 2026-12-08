@@ -4,6 +4,7 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import {
   isValidatedDiscoveryCandidate,
+  type DesktopCodexAuthProfileCandidate,
   type DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
@@ -542,6 +543,10 @@ export type CodexLoginObservation =
 
 type CodexSnapshot = DesktopSettingsSnapshot["models"]["codex"];
 
+export function hasSavedCodexSignIn(profile: DesktopCodexAuthProfileCandidate | undefined): boolean {
+  return profile?.exists === true && profile.hasAuthFile && profile.authenticationRequired !== true;
+}
+
 const CODEX_SOURCE_ORIGIN = {
   path: "on PATH",
   application: "app install",
@@ -736,7 +741,7 @@ export function codexSetupStatus(params: {
       detail: "Codex refused this account as signed out. Sign in again, or switch the auth profile.",
       action: "sign-in-again",
     };
-  } else if (!profile?.exists || !profile.hasAuthFile) {
+  } else if (!hasSavedCodexSignIn(profile)) {
     account = {
       id: "account",
       state: "next",
@@ -749,7 +754,7 @@ export function codexSetupStatus(params: {
       id: "account",
       state: "done",
       label: "Saved sign-in",
-      facts: [profile.accountEmail, profileName].filter((fact): fact is string => Boolean(fact)),
+      facts: [profile?.accountEmail, profileName].filter((fact): fact is string => Boolean(fact)),
       action: "manage-account",
     };
   }
