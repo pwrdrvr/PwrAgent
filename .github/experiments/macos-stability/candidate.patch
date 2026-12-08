@@ -24,7 +24,7 @@ index f456e678e2..b05ea98233 100644
      getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
      listThreads.mockResolvedValue(rows as never);
 diff --git a/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts b/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts
-index 0bcd49af5b..fc3c388009 100644
+index 0bcd49af5b..b134653546 100644
 --- a/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts
 +++ b/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts
 @@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
@@ -133,25 +133,38 @@ index 0bcd49af5b..fc3c388009 100644
    return {
      sandbox,
      home,
-@@ -143,6 +151,17 @@ async function createMultiRepoFleet(repoCount: number, worktreesPerRepo: number)
+@@ -143,7 +151,29 @@ async function createMultiRepoFleet(repoCount: number, worktreesPerRepo: number)
  }
  
  describe("sidebar stack-checkout Git launch storm regressions and scaling model", () => {
+-  afterEach(() => {
 +  let largeFleet: Awaited<ReturnType<typeof createMultiRepoFleet>>;
++  let generatedFleet: Awaited<ReturnType<typeof createMultiRepoFleet>>;
++  let generatedReplay: Promise<void> | undefined;
 +
 +  // Register the linked worktrees before measuring the sidebar observations.
 +  // Every observation below still runs against real Git with a fresh reader.
 +  beforeAll(async () => {
 +    largeFleet = await createMultiRepoFleet(3, 10);
 +  });
++  beforeAll(async () => {
++    generatedFleet = await createMultiRepoFleet(2, 5);
++  });
 +  afterAll(async () => {
-+    await largeFleet?.cleanup();
++    await Promise.all([largeFleet?.cleanup(), generatedFleet?.cleanup()]);
 +  });
 +
-   afterEach(() => {
++  afterEach(async () => {
++    // A test deadline can reject before the property has unwound. Its
++    // checkout reads still own the isolated Git environment until then.
++    if (generatedReplay) {
++      await Promise.allSettled([generatedReplay]);
++      generatedReplay = undefined;
++    }
      vi.unstubAllEnvs();
    });
-@@ -151,12 +170,11 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+ 
+@@ -151,12 +181,11 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
    // passes under declined rosters (depth-3 nested includes + multiline [alias]),
    // harmless .git/config edits, subset/selected-detail flips, PR attachment
    // aliases, TTL expiry waves, and single-worktree HEAD moves.
@@ -166,7 +179,7 @@ index 0bcd49af5b..fc3c388009 100644
  
      vi.stubEnv("HOME", fleet.home);
      vi.stubEnv("USERPROFILE", fleet.home);
-@@ -214,7 +232,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -214,7 +243,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
          [],
          undefined,
          undefined,
@@ -175,7 +188,7 @@ index 0bcd49af5b..fc3c388009 100644
        );
        return { result, counts: summarizeRecords(recorder.records) };
      };
-@@ -225,7 +243,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -225,7 +254,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
        [],
        undefined,
        undefined,
@@ -184,7 +197,7 @@ index 0bcd49af5b..fc3c388009 100644
      );
      expect(cold.stacks).toHaveLength(3);
      expect(cold.stacks.map((s) => s.layers[0]?.thread?.key)).toEqual([
-@@ -281,7 +299,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -281,7 +310,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
        undefined,
        undefined,
        new StackReadObservation(
@@ -193,7 +206,7 @@ index 0bcd49af5b..fc3c388009 100644
          { source: "selected-detail" },
        ),
      );
-@@ -580,7 +598,9 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -580,7 +609,9 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
      mode: "declined" | "accepted",
      budget: number,
      steps: readonly ModelStep[],
@@ -203,7 +216,7 @@ index 0bcd49af5b..fc3c388009 100644
      const targetCfg = path.join(fleet.home, ".gitconfig-topic");
      const globalCfg = path.join(fleet.home, ".gitconfig");
      const subsetRows = fleet.repos.flatMap((repo) => repo.rows.slice(0, 3));
-@@ -655,7 +675,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -655,7 +686,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
          [],
          undefined,
          undefined,
@@ -212,7 +225,7 @@ index 0bcd49af5b..fc3c388009 100644
        );
  
        for (let r = 0; r < fleet.repos.length; r++) {
-@@ -669,6 +689,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -669,6 +700,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
        }
  
        for (const step of steps) {
@@ -220,7 +233,7 @@ index 0bcd49af5b..fc3c388009 100644
          if (step.kind === "advance") {
            now += step.ms;
            continue;
-@@ -700,7 +721,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -700,7 +732,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
              [],
              undefined,
              undefined,
@@ -229,7 +242,7 @@ index 0bcd49af5b..fc3c388009 100644
            );
            applyObservedLaunches(recorder.allRecords, false);
            continue;
-@@ -713,7 +734,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -713,7 +745,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
              undefined,
              undefined,
              new StackReadObservation(
@@ -238,7 +251,7 @@ index 0bcd49af5b..fc3c388009 100644
                { source: "selected-detail" },
              ),
            );
-@@ -727,7 +748,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -727,7 +759,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
            [],
            undefined,
            undefined,
@@ -247,7 +260,7 @@ index 0bcd49af5b..fc3c388009 100644
          );
          const counts = summarizeRecords(recorder.records);
          const expectedBound = mode === "declined" && targetBroken ? undefined : "codex:repo-0-wt-0";
-@@ -781,7 +802,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -781,7 +813,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
    // Pinned model regressions: split TTL advances across a warm hit, multi-pass TTL
    // rotation, and repeated observations across syntactically broken included config
    // followed by recovery (in both declined and accepted modes).
@@ -256,7 +269,7 @@ index 0bcd49af5b..fc3c388009 100644
      const restoreEnv = isolateProcessGitEnvironment();
      onTestFinished(() => restoreEnv());
  
-@@ -797,14 +818,14 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -797,14 +829,14 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
        { kind: "sidebarAll" },
        { kind: "advance", ms: 15_000 },
        { kind: "sidebarAll" },
@@ -273,7 +286,7 @@ index 0bcd49af5b..fc3c388009 100644
      // Exact CI counterexample: repeated sidebarAll while included config is syntactically
      // broken fails closed, then returns to 0 warm launches once config is restored.
      for (const mode of ["declined", "accepted"] as const) {
-@@ -816,7 +837,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -816,7 +848,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
          { kind: "sidebarSubset" },
          { kind: "sidebarAll" },
          { kind: "sidebarAll" },
@@ -282,7 +295,7 @@ index 0bcd49af5b..fc3c388009 100644
      }
    });
  
-@@ -824,12 +845,14 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -824,12 +856,11 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
    // across multi-repo fleets (accepted & declined rosters, TTL waves, subset flips,
    // harmless .git/config updates, and live config edits) while asserting
    // SidebarCheckoutLaunchBudget(32, 2000) never trips on warm passes.
@@ -293,22 +306,25 @@ index 0bcd49af5b..fc3c388009 100644
  
 -    const fleet = await createMultiRepoFleet(2, 5);
 -    onTestFinished(fleet.cleanup);
-+    const seeding = createMultiRepoFleet(2, 5);
-+    onTestFinished(async () => (await seeding.catch(() => undefined))?.cleanup());
-+    const fleet = await seeding;
-+    signal.throwIfAborted();
++    const fleet = generatedFleet;
  
      vi.stubEnv("HOME", fleet.home);
      vi.stubEnv("USERPROFILE", fleet.home);
-@@ -852,7 +875,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+@@ -850,11 +881,12 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+       fc.array(stepArb, { minLength: 5, maxLength: 8, size: "max" }),
+     );
  
-     await fc.assert(
+-    await fc.assert(
++    generatedReplay = fc.assert(
        fc.asyncProperty(scenarioArb, async ([mode, budget, steps]) => {
 -        await replaySidebarModel(fleet, mode, budget, steps);
 +        await replaySidebarModel(fleet, mode, budget, steps, signal);
        }),
        { numRuns: 3 },
      );
++    await generatedReplay;
+   });
+ });
 diff --git a/apps/desktop/src/main/app-server/desktop-app-server-service.ts b/apps/desktop/src/main/app-server/desktop-app-server-service.ts
 index dfb93bcbc6..6121a5a76a 100644
 --- a/apps/desktop/src/main/app-server/desktop-app-server-service.ts
