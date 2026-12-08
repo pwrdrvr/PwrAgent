@@ -9,7 +9,17 @@ import type {
 } from "@pwragent/shared/contracts/star-map-tools";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
+import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
+import type {
+  FactoryFederationRepositoryPolicySummary,
+  FactoryViewerSetPeerAutopilotModeRequest,
+  FactoryViewerSetRefineryHostRequest,
+} from "@pwragent/shared/factory-refinery";
+import {
+  canonicalRepositoryKeyFromOrigin,
+  canonicalRepositoryKeyFromPrUrl,
+  normalizeCanonicalRepositoryKey,
+} from "@pwragent/shared/factory-federation";
 import {
   partitionThreadTodosByStaleness,
   type ThreadTodoStalenessPrSummary,
@@ -171,6 +181,7 @@ function sameFactoryProjectList(a: readonly FactoryProjectOption[], b: readonly 
       || left.path !== right.path
       || left.tracked !== right.tracked
       || left.requiresRegistration !== right.requiresRegistration
+      || left.remoteOnly !== right.remoteOnly
       || left.repositoryKey !== right.repositoryKey
       || left.origin?.owner !== right.origin?.owner
       || left.origin?.repository !== right.origin?.repository
@@ -180,6 +191,14 @@ function sameFactoryProjectList(a: readonly FactoryProjectOption[], b: readonly 
       || left.linkedPrCount !== right.linkedPrCount
       || left.pinned !== right.pinned
       || !sameStringArray(left.repositoryKeys, right.repositoryKeys)
+      || (left.peers?.length ?? 0) !== (right.peers?.length ?? 0)
+      || (left.peers ?? []).some((peer, index) => {
+        const other = right.peers?.[index];
+        return !other
+          || peer.instanceId !== other.instanceId
+          || peer.instanceLabel !== other.instanceLabel
+          || peer.status !== other.status;
+      })
     ) {
       return false;
     }
@@ -1701,6 +1720,68 @@ function FactoryWorkspace(props: {
     }
   }, [api?.advanceFactoryLocalStep, fleet, online, projectByKey, showToast]);
 
+  const handleControlContinuation = useCallback(async (
+    localItem: FactoryLocalItem,
+    params: {
+      action: FactoryContinuationControlAction;
+      prKey?: string;
+      prNumber?: number;
+      prUrl?: string;
+      loopEnabled?: boolean;
+    },
+  ) => {
+    const control = api?.controlFactoryThreadContinuation;
+    if (!control) return;
+    setLocalStepBusy(true);
+    setLocalStepError(undefined);
+    try {
+      const result = await control({
+        projectKey: localItem.projectKey,
+        backend: localItem.backend,
+        threadId: localItem.threadId,
+        action: params.action,
+        ...(params.prKey ? { prKey: params.prKey } : {}),
+        ...(params.prNumber !== undefined ? { prNumber: params.prNumber } : {}),
+        ...(params.prUrl ? { prUrl: params.prUrl } : {}),
+        ...(params.loopEnabled !== undefined ? { loopEnabled: params.loopEnabled } : {}),
+        ...(localItem.peer?.instanceId ? { instanceId: localItem.peer.instanceId } : {}),
+        ...(localItem.ownerProjectKey ? { ownerProjectKey: localItem.ownerProjectKey } : {}),
+      });
+      if (params.action === "dispatch") {
+        if (result.status === "dispatched") {
+          showToast(
+            result.prNumber
+              ? `Started next chunk after PR #${result.prNumber}`
+              : "Started next chunk",
+          );
+        } else if (result.status === "already_handled") {
+          showToast("Next chunk was already started for this PR");
+        } else if (result.status === "thread_busy") {
+          showToast("Thread is already running a turn");
+        } else if (result.status === "ineligible") {
+          showToast("Thread is no longer eligible to start the next chunk");
+        }
+      } else if (params.action === "dismiss") {
+        showToast(
+          result.prNumber
+            ? `Dismissed continuation for PR #${result.prNumber}`
+            : "Dismissed continuation",
+        );
+      } else if (params.action === "set_loop") {
+        showToast(params.loopEnabled ? "Enabled post-merge continuation loop" : "Disabled post-merge continuation loop");
+      } else if (params.action === "pause") {
+        showToast("Paused post-merge continuation for this thread");
+      } else if (params.action === "resume") {
+        showToast("Resumed post-merge continuation for this thread");
+      }
+      setLocalRefreshNonce((n) => n + 1);
+    } catch (cause) {
+      setLocalStepError(cause instanceof Error ? cause.message : "Could not update post-merge continuation.");
+    } finally {
+      setLocalStepBusy(false);
+    }
+  }, [api?.controlFactoryThreadContinuation, showToast]);
+
   // Auto-load PR detail (changed files + exact check receipts) for the selected item when missing.
   const activeDrawerKey = activeDrawerItem?.id;
   const prevAutoDetailKeyRef = useRef<string | undefined>(undefined);
@@ -1900,10 +1981,11 @@ function FactoryWorkspace(props: {
 
   const handleTrackSidebarProject = useCallback((project: FactoryProjectOption) => {
     if (trackingProjectKey) return;
-    if ((project.requiresRegistration && project.tracked !== false) || !props.autopilot) {
+    if (!project.remoteOnly && ((project.requiresRegistration && project.tracked !== false) || !props.autopilot)) {
       props.adding?.addPath(project.path);
       return;
     }
+    if (!props.autopilot) return;
     setTrackingProjectKey(project.key);
     void props.autopilot({
       action: "set_project_tracking",
@@ -2342,6 +2424,11 @@ function FactoryWorkspace(props: {
           onEditWorkflow={() => props.openPolicyOverlay(item.projectKey)}
           onSetupSemiAuto={props.autopilot ? () => props.openPolicyOverlay(item.projectKey) : undefined}
           onAdvanceStep={(stepParams) => handleAdvanceLocalStep(localItem, stepParams)}
+          onControlContinuation={
+            api?.controlFactoryThreadContinuation
+              ? (continuationParams) => handleControlContinuation(localItem, continuationParams)
+              : undefined
+          }
         />
       );
     }
@@ -2482,6 +2569,7 @@ function FactoryWorkspace(props: {
             currentHeadOid: undefined,
             tombLabel: `Merged into ${item.baseRef}`,
           });
+          setLocalRefreshNonce((n) => n + 1);
           scheduleAutoAdvance(item.id);
         }}
         onMergeQueued={(message) => {
@@ -2607,6 +2695,77 @@ function FactoryWorkspace(props: {
   };
 
   const briefProject = projectByKey.get(briefProjectKey ?? "") ?? primaryProject;
+
+  const [federationPoliciesByRepo, setFederationPoliciesByRepo] = useState<
+    Record<string, FactoryFederationRepositoryPolicySummary>
+  >({});
+  const [federationPolicyBusy, setFederationPolicyBusy] = useState(false);
+
+  const effectiveAutopilotRepoKey = useMemo(() => {
+    if (!effectiveAutopilotProject) return undefined;
+    if (effectiveAutopilotProject.repositoryKey) {
+      return normalizeCanonicalRepositoryKey(effectiveAutopilotProject.repositoryKey);
+    }
+    if (effectiveAutopilotProject.origin) {
+      return canonicalRepositoryKeyFromOrigin(effectiveAutopilotProject.origin);
+    }
+    return undefined;
+  }, [effectiveAutopilotProject]);
+
+  const refreshFederationPolicies = useCallback(async (repoKey: string | undefined) => {
+    const readFed = api?.readFactoryFederationPolicies;
+    if (!readFed || !repoKey) return;
+    try {
+      const response = await readFed({ repositoryKeys: [repoKey] });
+      const summary = response?.repositories?.[repoKey];
+      if (summary) {
+        setFederationPoliciesByRepo((prev) => ({ ...prev, [repoKey]: summary }));
+      }
+    } catch {
+      // Non-fatal: peer policies remain hidden if unavailable.
+    }
+  }, [api?.readFactoryFederationPolicies]);
+
+  useEffect(() => {
+    if (props.overlay !== "policy" || !effectiveAutopilotRepoKey) return;
+    void refreshFederationPolicies(effectiveAutopilotRepoKey);
+  }, [effectiveAutopilotRepoKey, props.overlay, refreshFederationPolicies]);
+
+  const handleSetPeerAutopilotMode = useCallback(async (request: FactoryViewerSetPeerAutopilotModeRequest) => {
+    const setPeerMode = api?.setFactoryPeerAutopilotMode;
+    if (!setPeerMode) return;
+    setFederationPolicyBusy(true);
+    setAutopilotError(undefined);
+    try {
+      await setPeerMode(request);
+      await refreshFederationPolicies(request.repositoryKey);
+      setLocalRefreshNonce((value) => value + 1);
+      setAutopilotSavedLabel(`✓ Updated peer Autopilot · ${request.mode === "semi_auto" ? "Semi-auto" : request.mode === "observe" ? "Observe" : "Off"}`);
+    } catch (cause) {
+      setAutopilotError(cause instanceof Error ? cause.message : "Could not update peer Autopilot mode.");
+    } finally {
+      setFederationPolicyBusy(false);
+    }
+  }, [api?.setFactoryPeerAutopilotMode, refreshFederationPolicies]);
+
+  const handleSetRefineryHost = useCallback(async (request: FactoryViewerSetRefineryHostRequest) => {
+    const setRefinery = api?.setFactoryRefineryHost;
+    if (!setRefinery) return;
+    setFederationPolicyBusy(true);
+    setAutopilotError(undefined);
+    try {
+      const result = await setRefinery(request);
+      await refreshFederationPolicies(request.repositoryKey);
+      const warning = result.failedPeers.length > 0
+        ? ` (${result.failedPeers.length} peer${result.failedPeers.length === 1 ? "" : "s"} unreachable)`
+        : "";
+      setAutopilotSavedLabel(`✓ Refinery epoch ${result.assignment.epoch} saved${warning}`);
+    } catch (cause) {
+      setAutopilotError(cause instanceof Error ? cause.message : "Could not update Singleton Refinery host.");
+    } finally {
+      setFederationPolicyBusy(false);
+    }
+  }, [api?.setFactoryRefineryHost, refreshFederationPolicies]);
 
   return (
     <FactoryPrStatusStoreContext.Provider value={prStatusStore}>
@@ -2872,6 +3031,7 @@ function FactoryWorkspace(props: {
                 currentHeadOid: undefined,
                 tombLabel: `Merged into ${target?.baseRef ?? "main"}`,
               });
+              setLocalRefreshNonce((n) => n + 1);
             }}
             onQueued={(itemId, message) => {
               patchRuntime(itemId, {
@@ -2964,6 +3124,12 @@ function FactoryWorkspace(props: {
               onSaveWorkflowLibrary={handleSaveWorkflowLibrary}
               projectSkills={skillsByProject[effectiveAutopilotProject.key] ?? []}
               configuredHarnesses={configuredHarnesses}
+              federationPolicySummary={effectiveAutopilotRepoKey
+                ? federationPoliciesByRepo[effectiveAutopilotRepoKey]
+                : undefined}
+              federationPolicyBusy={federationPolicyBusy}
+              onSetPeerAutopilotMode={handleSetPeerAutopilotMode}
+              onSetRefineryHost={handleSetRefineryHost}
               onSelectProject={(nextKey) => {
                 setAutopilotSelectedKey(nextKey);
                 setAutopilotSavedLabel(undefined);

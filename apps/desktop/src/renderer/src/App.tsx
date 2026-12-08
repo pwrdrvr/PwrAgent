@@ -611,7 +611,8 @@ function DesktopAppShell(props: {
     threadKey: string;
   }>();
   const messageLinkNonceRef = useRef(0);
-  // Bumped on every ⌘F so an already-open find bar takes focus back.
+  // Bumped on every ⌘F: an already-open find bar takes focus back, and
+  // Settings, while open, focuses its search.
   const [findFocusNonce, setFindFocusNonce] = useState(0);
   const [threadViewReady, setThreadViewReady] = useState(false);
   // Onboarding wizard overlay state. Three paths into it:
@@ -2365,18 +2366,18 @@ function DesktopAppShell(props: {
       // anywhere else ⌘F finds within the open thread. Focus decides — which is
       // precisely why ⌘K exists: reaching for the thread list from inside a
       // thread would otherwise open the in-thread find.
+      // Settings has its own search; ⌘F there always means that.
       const active = document.activeElement as HTMLElement | null;
-      if (active?.closest(".sidebar")) {
+      if (mainView !== "settings" && active?.closest(".sidebar")) {
         threadJump.openJump();
         return;
       }
-      if (mainView === "thread") {
-        setManualFindOpen(true);
-        // Re-arm focus: a second ⌘F with the bar already open (operator clicked
-        // into the transcript, then reached back for find) must put the caret
-        // back in the field, the way a browser's find does.
-        setFindFocusNonce((nonce) => nonce + 1);
-      }
+      if (mainView === "thread") setManualFindOpen(true);
+      // Re-arm focus: a second ⌘F with the bar already open (operator clicked
+      // into the transcript, then reached back for find) must put the caret
+      // back in the field, the way a browser's find does. Settings reads the
+      // same bump as "focus the search"; outside both, nothing listens.
+      setFindFocusNonce((nonce) => nonce + 1);
     },
     // ⌘K toggles, like ⌘⇧F toggles the search screen: pressing it again backs
     // out of a jump you didn't mean to start, without reaching for Escape.
@@ -3948,13 +3949,25 @@ function DesktopAppShell(props: {
   // draft's composer it runs the discard itself, exactly as Cancel does.
   const [launchpadCancelRequest, setLaunchpadCancelRequest] =
     useState<{ directoryKey: string; id: number }>();
-  // A mouse click on a sidebar row hands focus to that thread's composer.
-  // The shell owns its lifetime across composer unmounts and delayed loads.
+  // The shell keeps focus requests alive across composer unmounts and delayed loads.
   const [composerFocusRequest, setComposerFocusRequest] =
     useState<ThreadViewProps["composerFocusRequest"]>();
   const composerFocusRequestIdRef = useRef(0);
   const handleComposerFocusRequestHandled = useEventCallback((id: number) => {
     setComposerFocusRequest((current) => current?.id === id ? undefined : current);
+  });
+  const requestComposerFocus = (threadKey: string, origin: HTMLElement, trigger?: "sidebar-escape"): void => {
+    setComposerFocusRequest({
+      threadKey,
+      id: ++composerFocusRequestIdRef.current,
+      origin,
+      trigger,
+    });
+  };
+  const handleSidebarComposerFocus = useEventCallback((origin: HTMLElement) => {
+    if (mainView === "thread" && navigation.selectedItemKey) {
+      requestComposerFocus(navigation.selectedItemKey, origin, "sidebar-escape");
+    }
   });
   // A ⌘K jump picks a thread to work in, so the keyboard goes to its
   // composer. Focus waits on the main pane: left alone, the closing palette
@@ -3968,11 +3981,7 @@ function DesktopAppShell(props: {
   const requestJumpComposerFocus = (thread: NavigationThreadSummary): void => {
     const origin = mainRef.current;
     if (!origin || document.activeElement !== origin) return;
-    setComposerFocusRequest({
-      threadKey: threadSummaryIdentityKey(thread),
-      id: ++composerFocusRequestIdRef.current,
-      origin,
-    });
+    requestComposerFocus(threadSummaryIdentityKey(thread), origin);
   };
   useEffect(() => {
     if (!composerFocusRequest) {
@@ -4786,15 +4795,14 @@ function DesktopAppShell(props: {
               openSettingsSection(undefined);
             }}
             onOpenProfile={profiles.openProfile}
+            onRequestComposerFocus={handleSidebarComposerFocus}
             onSelectThread={(thread, options) => {
               setMainView("thread");
-              setComposerFocusRequest(options?.focusComposer && options.focusOrigin
-                ? {
-                  threadKey: threadSummaryIdentityKey(thread),
-                  id: ++composerFocusRequestIdRef.current,
-                  origin: options.focusOrigin,
-                }
-                : undefined);
+              if (options?.focusComposer && options.focusOrigin) {
+                requestComposerFocus(threadSummaryIdentityKey(thread), options.focusOrigin);
+              } else {
+                setComposerFocusRequest(undefined);
+              }
               navigation.selectThread(thread);
             }}
             threadJumpOpen={threadJump.open}
@@ -5118,6 +5126,7 @@ function DesktopAppShell(props: {
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
                   registerLeaveGuard={registerSettingsLeaveGuard}
+                  searchFocusRequest={findFocusNonce}
                   settings={settings}
                   onClose={() => setMainView("thread")}
                   onOpenMessagingActivity={openMessagingActivityWindow}

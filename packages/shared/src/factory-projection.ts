@@ -14,6 +14,14 @@ export function normalizeGithubMergeableState(mergeable: unknown, status: unknow
   return mergeable === "MERGEABLE" && (status === "HAS_HOOKS" || status === undefined || status === null) ? "mergeable" : "unknown";
 }
 
+export interface FactoryProjectPeerHost {
+  instanceId: string;
+  instanceLabel: string;
+  status?: FederationConnectionState;
+  /** The peer's local `directory:...` project key for this repository, when known. */
+  ownerProjectKey?: string;
+}
+
 export interface FactoryProjectOption {
   /** Present in current owner snapshots. Older owners used requiresRegistration alone. */
   tracked?: boolean;
@@ -21,6 +29,10 @@ export interface FactoryProjectOption {
   key: string;
   label: string;
   path: string;
+  /** True when the viewing machine has no local checkout (`key` is `repo:github.com/owner/name`). */
+  remoteOnly?: true;
+  /** Connected (or known) Federation peers that host a checkout of this repository. */
+  peers?: FactoryProjectPeerHost[];
   /**
    * The project's GitHub `origin`, read when the list was built. Absent when
    * origin is missing or not on github.com. A read still confirms it.
@@ -48,6 +60,32 @@ export interface FactoryProjectOption {
   linkedPrCount?: number;
   /** True when the project is pinned in the sidebar. */
   pinned?: true;
+}
+
+export const FACTORY_PEER_PROJECTS_LIMIT = 100;
+
+export interface FactoryPeerProjectSummary {
+  /** Normalized canonical repository key (`github.com/owner/name`). */
+  repositoryKey: string;
+  origin: { owner: string; repository: string };
+  label: string;
+  /** Owning peer's local `directory:...` project key. */
+  ownerProjectKey: string;
+  tracked: boolean;
+  lastActivityAt?: number;
+  recentThreadCount?: number;
+  activeThreadCount?: number;
+  linkedPrCount?: number;
+}
+
+export interface FactoryPeerProjectsRequest {
+  /** Optional flag to include untracked GitHub repositories on the peer (defaults to true). */
+  includeUntracked?: boolean;
+}
+
+export interface FactoryPeerProjectsResponse {
+  projects: FactoryPeerProjectSummary[];
+  truncated?: boolean;
 }
 
 const DAY_MS = 86_400_000;

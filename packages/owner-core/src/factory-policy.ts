@@ -149,6 +149,9 @@ export function parseFactoryPolicy(
   base.riskRouting = { ...base.riskRouting, ...local?.riskRouting };
   base.preferredBackend = local?.preferredBackend;
   if (local?.autopilotMode) base.autopilot.mode = local.autopilotMode;
+  if (local?.autoContinueAfterMerge !== undefined) {
+    base.autopilot.autoContinueAfterMerge = local.autoContinueAfterMerge;
+  }
   if (local?.dailySpendUsd !== undefined) base.autopilot.dailySpendUsd = local.dailySpendUsd;
   if (local?.maxConcurrentRuns !== undefined) base.autopilot.maxConcurrentRuns = local.maxConcurrentRuns;
   if (local?.linearTeam) base.intake.linearTeam = local.linearTeam;

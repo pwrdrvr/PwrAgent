@@ -7649,7 +7649,6 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   .settings-field__help,
   .settings-row__error,
   .settings-mcp-local__field,
-  .settings-mcp-paste__status,
   .settings-mcp-create label,
   .settings-mcp-edit label,
   .table-viewer-modal__empty,
@@ -11290,7 +11289,30 @@ button.stack-display__thread,
    the facts most worth reading whole. */
 .sidebar-thread-card {
   width: 312px;
-  padding-bottom: 8px;
+  padding: 0;
+}
+
+/* Scroll inside the card rather than on `.sidebar-thread-card` itself:
+   `.tooltip-hover-bridge` is a child positioned outside the card's border box,
+   so `overflow` on the outer card would clip the bridge. Subtract the 2px outer
+   border from `--viewport-tooltip-bounds-height` so the card's border box stays
+   below the macOS traffic-light gutter and above the bottom viewport margin. */
+.sidebar-thread-card__scroll {
+  box-sizing: border-box;
+  max-height: calc(var(--viewport-tooltip-bounds-height, calc(100vh - 24px)) - 2px);
+  padding: 12px 14px 8px;
+  border-radius: 7px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.sidebar-thread-card__scroll:focus {
+  outline: none;
+}
+
+.sidebar-thread-card__scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .thread-info-card__eyebrow {
@@ -17477,6 +17499,206 @@ button.stack-display__thread,
   scrollbar-gutter: stable;
 }
 
+/* The list's own `display: flex` would beat the `hidden` attribute, and
+   the section list would share the lane with the search results. */
+.settings-nav__sections[hidden] {
+  display: none;
+}
+
+/* Settings search — the field pinned under Exit Settings. Typing swaps the
+   section list for `.settings-search-results` in the same lane, so the lane
+   is the results' fixed box: the field never moves as the list grows or
+   shrinks (see the search-popover fixed-box rule). Borders and focus follow
+   `.settings-input`; the text is the nav's sans, not the input's mono. */
+.settings-search {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin: 2px 0 6px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--border-default, var(--border-subtle));
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+
+.settings-search:has(.settings-search__input:focus-visible) {
+  border-color: var(--accent-border);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.settings-search__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.settings-search__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings-search__input::placeholder {
+  color: var(--text-muted);
+}
+
+/* The Find chord, as the jump palette shows Esc. Hidden from assistive
+   tech: the field's `aria-keyshortcuts` says it. */
+.settings-search__chord {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+/* 24px: a WCAG 2.5.8 target beside the text it clears. */
+.settings-search__clear {
+  display: inline-flex;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  appearance: none;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.settings-search__clear:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.settings-search__clear:focus-visible {
+  color: var(--text-primary);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* Same lane geometry as `.settings-nav__sections`: it takes that list's
+   place, so its rows sit where the section rows sat. */
+.settings-search-results {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  margin-inline: -8px;
+  padding-inline: 8px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.settings-search-results__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Two lines a result: the setting, then where it lives. The active result
+   takes the nav's active-row paint, since the arrows and the pointer both
+   move it. */
+.settings-search-results__option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.settings-search-results__option.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+/* The result open in the pane now, so a second look finds its place. */
+.settings-search-results__option.is-opened {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.settings-search-results__label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+/* Matched words in weight, not colour: tangerine text fails contrast on the
+   light theme's active row. */
+.settings-search-results__match {
+  background: none;
+  color: inherit;
+  font-weight: 700;
+}
+
+.settings-search-results__path {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-search-results__option.is-active .settings-search-results__path {
+  color: var(--text-secondary);
+}
+
+.settings-search-results__separator {
+  color: var(--text-muted);
+}
+
+/* Why a setting is not on screen yet. Words, not a colour. */
+.settings-search-results__reason {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.settings-search-results__empty,
+.settings-search-results__more {
+  margin: 4px 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.settings-search-results__status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* Section row: caret gutter + label button. Every row reserves the
    24px gutter (caret button or spacer) so section labels align whether
    or not the section expands into a sublist. The gutter is 24px rather
@@ -23208,6 +23430,302 @@ button.stack-display__thread,
  * this is dashed and sits on the card's own background because it does not
  * yet.
  */
+.settings-mcp-row__address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.settings-mcp-row__another {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* Add MCP server card (Settings → Plugins → MCP Gateway): the inline front door
+   at the top of the Installed list. One smart Server field, a quiet probe line,
+   and a sticky footer whose primary always says what happens next. */
+.settings-mcp-add {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 14px 16px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-add:focus-within {
+  border-color: var(--border-strong);
+}
+
+.settings-mcp-add--collapsed {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+}
+
+.settings-mcp-add__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.settings-mcp-add__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.settings-mcp-add__field {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: start;
+  gap: 4px 12px;
+}
+
+.settings-mcp-add__label {
+  padding-top: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-mcp-add__control {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.settings-mcp-add__source {
+  width: 100%;
+  height: auto;
+  min-height: 34px;
+  padding: 7px 10px;
+  resize: none;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.settings-mcp-add__source--multi {
+  min-height: 96px;
+  max-height: 240px;
+  overflow: auto;
+  resize: vertical;
+}
+
+.settings-mcp-add__hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* One quiet line under the Server field: what the probe found. */
+.settings-mcp-add__status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 18px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__status--ok { color: var(--success-text); }
+.settings-mcp-add__status--warn { color: var(--status-warning-text); }
+.settings-mcp-add__status--err { color: var(--danger-text); }
+.settings-mcp-add__status--busy { color: var(--text-muted); }
+
+.settings-mcp-add__status-text {
+  min-width: 0;
+}
+
+.settings-mcp-add__tag {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.settings-mcp-add__status-action {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.settings-mcp-add__status-action:hover {
+  text-decoration-color: currentColor;
+}
+
+/* Same URL already connected: allowed, so neutral, not a warning. */
+.settings-mcp-add__note {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-strong);
+  border-radius: 0 6px 6px 0;
+  background: var(--bg-panel-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-mcp-add__note strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-mcp-add__note-sub {
+  display: block;
+  color: var(--text-muted);
+}
+
+.settings-mcp-add__field-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+.settings-mcp-add__sections {
+  display: grid;
+  gap: 8px;
+}
+
+/* Sticky so the forward action never scrolls away. */
+.settings-mcp-add__foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  margin: 0 -16px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-add__foot-note {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__foot-status {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__foot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.settings-mcp-add__primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 112px;
+  justify-content: center;
+}
+
+.settings-mcp-add__primary[aria-busy="true"] {
+  cursor: progress;
+}
+
+.settings-mcp-add__batch {
+  display: grid;
+  gap: 6px;
+}
+
+.settings-mcp-add__batch-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.settings-mcp-add__batch-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-mcp-add__batch-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-mcp-add__batch-detail {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-mcp-add__batch-note {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-add__batch-note strong {
+  color: var(--text-primary);
+}
+
+.settings-mcp-add__batch-note--err {
+  color: var(--danger-text);
+}
+
 .settings-mcp-create {
   display: flex;
   flex-direction: column;
@@ -24259,82 +24777,7 @@ button.stack-display__thread,
   margin-left: 0;
 }
 
-/* Quick paste zone inside the custom MCP server form */
-.settings-mcp-paste {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-panel);
-}
-
-.settings-mcp-paste__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.settings-mcp-paste__label {
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.settings-mcp-paste__formats {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-}
-
-.settings-mcp-paste__clear {
-  margin-left: auto;
-  min-height: 24px;
-  padding: 2px 8px;
-  font-size: 11px;
-}
-
-.settings-mcp-paste__row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.settings-mcp-paste__input {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 54px;
-  max-height: 160px;
-  padding: 8px 10px;
-  resize: vertical;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__parse {
-  flex: 0 0 auto;
-  min-height: 30px;
-  padding: 5px 12px;
-  font-size: 12px;
-}
-
-.settings-mcp-paste__status {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
-
-.settings-mcp-paste__status-text {
-  color: var(--success-text);
-  font-weight: 500;
-}
-
+/* Messages and checkboxes shared by the CLI import view and the Add server card's batch list */
 .settings-mcp-paste__error {
   margin: 0;
   color: var(--danger-text);
@@ -24350,86 +24793,11 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
-.settings-mcp-paste__multi {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.settings-mcp-paste__multi-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.settings-mcp-paste__multi-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel-elevated);
-}
-
 .settings-mcp-paste__checkbox {
   flex: 0 0 auto;
   width: 15px;
   height: 15px;
   accent-color: var(--accent);
-}
-
-.settings-mcp-paste__multi-main {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.settings-mcp-paste__multi-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-.settings-mcp-paste__multi-detail {
-  overflow: hidden;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.settings-mcp-paste__multi-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.settings-mcp-paste__multi-count {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
-.settings-mcp-paste__batch-result {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.settings-mcp-paste__batch-ok {
-  margin: 0;
-  color: var(--success-text);
-  font-size: 11.5px;
 }
 
 /* Read-only Agent CLI import view inside the Plugin Store dialog */
@@ -25239,6 +25607,51 @@ button.stack-display__thread,
 .settings-mcp-row--revealed {
   border-color: var(--accent-border);
   box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* A field, switch row or card a Settings search result opened: the
+   connection row's reveal outline, held for REVEAL_HIGHLIGHT_MS
+   (settings-reveal.tsx), then faded. An outline, never a fill: a tinted
+   row is the large orange panel the style guide rules out. A field spans
+   its card, so its outline is inset, where the card cannot clip it. */
+.settings-field,
+.settings-mcp-row__policy-item {
+  transition: box-shadow 600ms ease;
+}
+
+.settings-field[data-search-revealed] {
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--accent-border), inset 0 0 0 3px var(--accent-soft);
+}
+
+.settings-mcp-row__policy-item[data-search-revealed] {
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px var(--accent-border), 0 0 0 3px var(--accent-soft);
+}
+
+/* A revealed row whose control is disabled takes focus itself. */
+.settings-field:focus,
+.settings-mcp-row__policy-item:focus {
+  outline: none;
+}
+
+.settings-field:focus-visible,
+.settings-mcp-row__policy-item:focus-visible {
+  border-radius: 6px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.settings-panel[data-search-revealed] {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-field,
+  .settings-mcp-row__policy-item {
+    transition: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

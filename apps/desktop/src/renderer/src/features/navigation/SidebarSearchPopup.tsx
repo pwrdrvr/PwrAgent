@@ -522,7 +522,11 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
           <input
             ref={inputRef}
             className="jump-palette__input"
+            role="combobox"
             aria-label={label}
+            aria-expanded={listVisible}
+            aria-haspopup="grid"
+            aria-autocomplete="list"
             aria-controls={listVisible ? listId : undefined}
             aria-activedescendant={
               listVisible ? rowId(activeIndex) : undefined

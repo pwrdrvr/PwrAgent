@@ -1,3 +1,4 @@
+import { isFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import {
   FACTORY_PROJECTS_BATCH_LIMIT,
   type FactoryProjectsBatchRequest,
@@ -46,7 +47,7 @@ export async function readFactoryProjectsBatch(
       const project = request.projects[index]!;
       const projectKey = typeof project?.projectKey === "string" ? project.projectKey : "";
       try {
-        if (!projectKey.startsWith("directory:")) throw new Error("Invalid project key.");
+        if (!isFactoryProjectKey(projectKey)) throw new Error("Invalid project key.");
         const projection = await withProjectSlot(() => read(project, request.waitForReviewCoverage !== false, request.refresh === true));
         results[index] = { ok: true, projectKey, projection };
       } catch (error) {

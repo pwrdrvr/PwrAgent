@@ -8,7 +8,7 @@ import {
   GitWorkingStateService,
   probeWorktreeWorkingState,
 } from "../app-server/git-working-state-service";
-import gitSubprocessBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 
 const execFileAsync = promisify(execFile);
 
@@ -391,6 +391,9 @@ describe("probeWorktreeWorkingState", () => {
   });
 
   it("keeps cold base inference inside the fixed Git subprocess budget", async () => {
+    const candidateCount = 24;
+    const baselineGitCommands = 105;
+    const workingStateBudget = readProcessFanoutBudget("working-state-probe-100x");
     const headCommit = "a".repeat(40);
     const baseCommit = "b".repeat(40);
     const candidateNames = [
@@ -400,7 +403,7 @@ describe("probeWorktreeWorkingState", () => {
       "development",
       "trunk",
       ...Array.from(
-        { length: gitSubprocessBudgets.workingStateProbe.candidateCount - 5 },
+        { length: candidateCount - 5 },
         (_unused, index) => `release/${index}`,
       ),
     ];
@@ -436,15 +439,9 @@ describe("probeWorktreeWorkingState", () => {
       baseBehindCommitCount: 1,
       baseAheadCommitCount: 2,
     });
-    expect(candidateNames).toHaveLength(
-      gitSubprocessBudgets.workingStateProbe.candidateCount,
-    );
-    expect(
-      3 + 5 + (candidateNames.length * 4) + 1,
-    ).toBe(gitSubprocessBudgets.workingStateProbe.baselineGitCommands);
-    expect(calls).toHaveLength(
-      gitSubprocessBudgets.workingStateProbe.maxGitCommands,
-    );
+    expect(candidateNames).toHaveLength(candidateCount);
+    expect(3 + 5 + (candidateNames.length * 4) + 1).toBe(baselineGitCommands);
+    expect(calls).toHaveLength(workingStateBudget.coldGitSpawns);
   });
 
   it("does not infer a release base for an attached default branch checkout", async () => {

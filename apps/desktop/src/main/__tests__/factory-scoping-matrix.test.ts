@@ -12,6 +12,7 @@ import {
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_ADVANCE_LOCAL_STEP_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
+  FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
@@ -23,10 +24,13 @@ import {
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
+  FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
+  FACTORY_SET_REFINERY_HOST_CHANNEL,
   FACTORY_SNOOZE_PR_CHANNEL,
   FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_UNSNOOZE_PR_CHANNEL,
@@ -487,7 +491,7 @@ describe("Factory linked-thread read scoping matrix (#5109)", () => {
   });
 });
 
-describe("Factory IPC 21-channel x 9-sender authorization matrix", () => {
+describe("Factory IPC 24-channel x 9-sender authorization matrix", () => {
   type SenderRole =
     | "localMain"
     | "localFactory"
@@ -567,9 +571,13 @@ describe("Factory IPC 21-channel x 9-sender authorization matrix", () => {
     readFactoryLocalItems: vi.fn(async () => []),
     advanceFactoryLocalStep: vi.fn(async () => ({ ok: "advance" })),
     openFactoryLocalPullRequest: vi.fn(async () => ({ ok: "openPr" })),
+    controlFactoryThreadContinuation: vi.fn(async () => ({ ok: "continuation" })),
     listFactoryProjectSkills: vi.fn(async () => ({ skills: [] })),
     readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
     saveFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+    readFactoryFederationPolicies: vi.fn(async () => ({ repositories: {} })),
+    setFactoryPeerAutopilotMode: vi.fn(async () => ({ ok: true })),
+    setFactoryRefineryHost: vi.fn(async () => ({ ok: true })),
   };
   const admissionCommand = vi.fn(async () => ({ ok: "admission" }));
   const landingCommand = vi.fn(async () => ({ ok: "landing" }));
@@ -602,8 +610,12 @@ describe("Factory IPC 21-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_READ_LOCAL_ITEMS_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.readFactoryLocalItems },
     { channel: FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.advanceFactoryLocalStep },
     { channel: FACTORY_OPEN_LOCAL_PR_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.openFactoryLocalPullRequest },
+    { channel: FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.controlFactoryThreadContinuation },
     { channel: FACTORY_LIST_PROJECT_SKILLS_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.listFactoryProjectSkills },
     { channel: FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.saveFactoryWorkflowLibrary },
+    { channel: FACTORY_READ_FEDERATION_POLICIES_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.readFactoryFederationPolicies },
+    { channel: FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.setFactoryPeerAutopilotMode },
+    { channel: FACTORY_SET_REFINERY_HOST_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.setFactoryRefineryHost },
     { channel: FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, policy: "local_main_or_factory", spy: () => ownerMocks.readFactoryWorkflowLibrary },
     { channel: FACTORY_LIST_SNOOZES_CHANNEL, policy: "local_main_or_factory", spy: () => ownerMocks.listFactoryQueueSnoozes },
     { channel: FACTORY_PROJECT_READ_CHANNEL, policy: "local_main_or_factory", payload: { repository: "Aster" }, spy: () => ownerMocks.readFactoryProject },
@@ -629,7 +641,7 @@ describe("Factory IPC 21-channel x 9-sender authorization matrix", () => {
   });
 
   it("covers every registered Factory IPC handler with exact allow/deny enforcement across all 9 sender roles", async () => {
-    // Completeness check: all 21 registered channels are audited (20 throwing + 1 silent UI command result).
+    // Completeness check: all 24 registered channels are audited (23 throwing + 1 silent UI command result).
     expect(ipcMocks.handlers.size).toBe(CHANNEL_SPECS.length + 1);
     expect(ipcMocks.handlers.has(FACTORY_UI_COMMAND_RESULT_CHANNEL)).toBe(true);
 

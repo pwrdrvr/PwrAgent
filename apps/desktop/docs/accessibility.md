@@ -256,6 +256,19 @@ the control in the system font and blue highlight, and CSS cannot reach it.
   so waiting for `getByRole("option")` to disappear from a closed field passes
   vacuously.
 
+### Result lists without controls in their rows
+
+A field-steered result list whose rows hold nothing focusable is a
+`listbox` of `option`s. Settings search is the example
+([settings-search.md](settings-search.md#keyboard-and-accessibility)): focus
+stays in the combobox, and its arrows move `aria-activedescendant` and
+scroll the active option into view. The scrolling lane and its options are
+`tabIndex={-1}`, as `Select`'s list is. Otherwise Chromium makes the
+overflowing lane a Tab stop, and axe's `scrollable-region-focusable` cannot
+see that the field already reaches every option. Point `aria-controls` at
+the listbox and set `aria-expanded` only while it renders; with no match,
+show a sentence, not an empty listbox.
+
 ### Result lists with controls in their rows
 
 A field-steered result list whose rows hold their own controls is a `grid`,
@@ -271,10 +284,16 @@ the control out of the option fails `aria-required-children` instead.
   active, so it names that meta cell in `aria-describedby`; without it a
   screen reader hears the title alone, with no branch, project, age or PR.
   Project rows in the palette follow the same two-cell shape.
+- **The field is an editable `combobox` with a grid popup.** It carries
+  `aria-haspopup="grid"`, `aria-autocomplete="list"`, and `aria-expanded`,
+  which is true only while the grid is in the DOM; `aria-controls` and
+  `aria-activedescendant` are set under the same condition, so they never
+  point at a missing element.
 - **Focus stays in the field.** The arrows steer the active row, Enter opens
   it, and only the PR chips are tab stops. In the palette, Tab walks the
   active row's chips and then returns to the field.
-- **Tests query `row`, not `option`.** `renderer-layout/jump-palette.spec.ts`
-  runs axe on both surfaces in Chromium, and
+- **Tests query the field as `combobox` and results as `row`, not
+  `option`.** `renderer-layout/jump-palette.spec.ts` runs axe on both
+  surfaces in Chromium, and
   `sidebar-ui-interaction-invariants.test.tsx` checks `nested-interactive`
   with no exemptions.

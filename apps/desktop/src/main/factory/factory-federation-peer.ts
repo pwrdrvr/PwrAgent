@@ -1,19 +1,42 @@
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FederationConnectionState } from "@pwragent/shared/contracts/federation";
+import type { FactoryAutopilotMode } from "@pwragent/shared/factory-autopilot";
 import {
+  applyViewerContinuationPolicy,
+  type FactoryContinuationControlAction,
+  type FactoryControlThreadContinuationRequest,
+} from "@pwragent/shared/factory-continuation";
+import {
+  buildRemoteFactoryProjectKey,
   collectCanonicalRepositoryKeys,
   normalizeCanonicalRepositoryKey,
+  parseRemoteFactoryProjectKey,
   sharesCanonicalRepository,
 } from "@pwragent/shared/factory-federation";
 import {
+  compareFactoryProjectPriority,
+  FACTORY_PEER_PROJECTS_LIMIT,
   FACTORY_PROJECT_PAGE_LIMIT,
   type FactoryLinkedThreadSummary,
   type FactoryLocalPullRequestState,
+  type FactoryPeerProjectsRequest,
+  type FactoryPeerProjectSummary,
   type FactoryPeerPrStatesRequest,
   type FactoryPeerPrSubject,
+  type FactoryProjectOption,
+  type FactoryProjectPeerHost,
 } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryPeerConfigurableAutopilotMode,
+  FactoryPeerPoliciesRequest,
+  FactoryRefineryAssignment,
+  FactoryRefineryMode,
+  FactorySetPeerAutopilotModeRequest,
+  FactorySyncRefineryAssignmentRequest,
+} from "@pwragent/shared/factory-refinery";
 import {
+  disposeLocalThread,
   FACTORY_PEER_LOCAL_ITEMS_LIMIT,
   type FactoryAdvanceLocalStepOverrideKind,
   type FactoryAdvanceLocalStepRequestPayload,
@@ -214,6 +237,377 @@ export function validateFactoryRemoteOpenPrRequest(
   };
 }
 
+const VALID_PEER_AUTOPILOT_MODES = new Set<FactoryPeerConfigurableAutopilotMode>([
+  "off",
+  "observe",
+  "semi_auto",
+]);
+const VALID_REFINERY_MODES = new Set<FactoryRefineryMode>(["auto", "pinned", "disabled"]);
+
+export function validateFactoryPeerProjectsRequest(raw: unknown): FactoryPeerProjectsRequest {
+  if (raw === undefined || raw === null) return { includeUntracked: true };
+  const record = assertRecord(raw, "Factory peer projects request");
+  if (record.includeUntracked !== undefined && typeof record.includeUntracked !== "boolean") {
+    throw new Error("includeUntracked must be a boolean.");
+  }
+  return {
+    includeUntracked: record.includeUntracked !== false,
+  };
+}
+
+export function validateFactoryPeerPoliciesRequest(raw: unknown): FactoryPeerPoliciesRequest {
+  const record = assertRecord(raw, "Factory peer policies request");
+  if (!Array.isArray(record.repositoryKeys)) {
+    throw new Error("repositoryKeys must be an array.");
+  }
+  if (record.repositoryKeys.length > MAX_REPO_KEYS_PER_REQUEST) {
+    throw new Error(`repositoryKeys exceeds maximum length (${MAX_REPO_KEYS_PER_REQUEST}).`);
+  }
+  const keys = new Set<string>();
+  for (const entry of record.repositoryKeys) {
+    if (typeof entry !== "string") {
+      throw new Error("Each repositoryKey must be a string.");
+    }
+    const normalized = normalizeCanonicalRepositoryKey(entry);
+    if (normalized) keys.add(normalized);
+  }
+  return { repositoryKeys: [...keys] };
+}
+
+export function validateFactorySetPeerAutopilotModeRequest(
+  raw: unknown,
+): FactorySetPeerAutopilotModeRequest {
+  const record = assertRecord(raw, "Factory set peer autopilot mode request");
+  const rawRepo = readBoundedString(record.repositoryKey, "repositoryKey", 300)!;
+  const repositoryKey = normalizeCanonicalRepositoryKey(rawRepo);
+  if (!repositoryKey) {
+    throw new Error("repositoryKey must be a valid canonical host/owner/repo identifier.");
+  }
+  if (
+    typeof record.mode !== "string"
+    || !VALID_PEER_AUTOPILOT_MODES.has(record.mode as FactoryPeerConfigurableAutopilotMode)
+  ) {
+    throw new Error("mode must be one of off, observe, or semi_auto.");
+  }
+  const ownerProjectKey = readBoundedString(record.ownerProjectKey, "ownerProjectKey", 1024, false);
+  return {
+    repositoryKey,
+    mode: record.mode as FactoryPeerConfigurableAutopilotMode,
+    ...(ownerProjectKey ? { ownerProjectKey } : {}),
+  };
+}
+
+const VALID_CONTINUATION_ACTIONS = new Set<FactoryContinuationControlAction>([
+  "dispatch",
+  "dismiss",
+  "set_loop",
+  "pause",
+  "resume",
+]);
+
+/**
+ * Compile-time exhaustive wire-field policy for `backend.controlFactoryThreadContinuation`.
+ * Adding any field to `FactoryControlThreadContinuationRequest` fails `pnpm typecheck`
+ * until explicitly validated and forwarded here.
+ */
+export const FACTORY_CONTROL_CONTINUATION_WIRE_FIELDS = {
+  projectKey: "required",
+  backend: "required",
+  threadId: "required",
+  action: "required",
+  prKey: "optional",
+  prNumber: "optional",
+  prUrl: "optional",
+  mergeCommitSha: "optional",
+  loopEnabled: "optional",
+  pauseDurationMs: "optional",
+  automatic: "optional",
+  ownerProjectKey: "optional",
+} as const satisfies Record<
+  keyof Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+  "required" | "optional"
+>;
+
+const HTTP_URL_RE = /^https?:\/\/\S+$/i;
+
+export function validateFactoryRemoteControlContinuationRequest(
+  raw: unknown,
+): Omit<FactoryControlThreadContinuationRequest, "instanceId"> {
+  const record = assertRecord(raw, "Factory continuation control request");
+  const projectKey = readBoundedString(record.projectKey, "projectKey", 1024)!;
+  if (typeof record.backend !== "string" || !isAppServerBackendKind(record.backend)) {
+    throw new Error("Invalid thread backend.");
+  }
+  const threadId = readBoundedString(record.threadId, "threadId", 256)!;
+  if (
+    typeof record.action !== "string"
+    || !VALID_CONTINUATION_ACTIONS.has(record.action as FactoryContinuationControlAction)
+  ) {
+    throw new Error("Invalid Factory continuation action.");
+  }
+  const action = record.action as FactoryContinuationControlAction;
+  const prKey = readBoundedString(record.prKey, "prKey", 256, false);
+  const prUrl = readBoundedString(record.prUrl, "prUrl", 512, false);
+  if (prUrl && !HTTP_URL_RE.test(prUrl)) {
+    throw new Error("prUrl must be an http(s) URL.");
+  }
+  const mergeCommitSha = readBoundedString(record.mergeCommitSha, "mergeCommitSha", 64, false);
+  if (mergeCommitSha && !HEX_OID_RE.test(mergeCommitSha)) {
+    throw new Error("Invalid mergeCommitSha.");
+  }
+  let prNumber: number | undefined;
+  if (record.prNumber !== undefined) {
+    if (typeof record.prNumber !== "number" || !Number.isSafeInteger(record.prNumber) || record.prNumber <= 0) {
+      throw new Error("prNumber must be a positive integer.");
+    }
+    prNumber = record.prNumber;
+  }
+  if (record.loopEnabled !== undefined && typeof record.loopEnabled !== "boolean") {
+    throw new Error("loopEnabled must be a boolean.");
+  }
+  if (action === "set_loop" && typeof record.loopEnabled !== "boolean") {
+    throw new Error("loopEnabled is required for set_loop.");
+  }
+  let pauseDurationMs: number | undefined;
+  if (record.pauseDurationMs !== undefined) {
+    if (
+      typeof record.pauseDurationMs !== "number"
+      || !Number.isFinite(record.pauseDurationMs)
+      || record.pauseDurationMs <= 0
+    ) {
+      throw new Error("pauseDurationMs must be a positive number.");
+    }
+    pauseDurationMs = Math.min(record.pauseDurationMs, 30 * 24 * 60 * 60 * 1000);
+  }
+  if (record.automatic !== undefined && typeof record.automatic !== "boolean") {
+    throw new Error("automatic must be a boolean.");
+  }
+  const ownerProjectKey = readBoundedString(record.ownerProjectKey, "ownerProjectKey", 1024, false);
+  return {
+    projectKey,
+    backend: record.backend,
+    threadId,
+    action,
+    ...(prKey ? { prKey } : {}),
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(prUrl ? { prUrl } : {}),
+    ...(mergeCommitSha ? { mergeCommitSha } : {}),
+    ...(record.loopEnabled !== undefined ? { loopEnabled: record.loopEnabled } : {}),
+    ...(pauseDurationMs !== undefined ? { pauseDurationMs } : {}),
+    ...(record.automatic !== undefined ? { automatic: record.automatic } : {}),
+    ...(ownerProjectKey ? { ownerProjectKey } : {}),
+  };
+}
+
+export function validateFactorySyncRefineryAssignmentRequest(
+  raw: unknown,
+): FactorySyncRefineryAssignmentRequest {
+  const record = assertRecord(raw, "Factory sync refinery assignment request");
+  const assignmentRaw = record.assignment;
+  if (!assignmentRaw || typeof assignmentRaw !== "object" || Array.isArray(assignmentRaw)) {
+    throw new Error("assignment must be an object.");
+  }
+  const a = assignmentRaw as Record<string, unknown>;
+  const rawRepo = readBoundedString(a.repositoryKey, "assignment.repositoryKey", 300)!;
+  const repositoryKey = normalizeCanonicalRepositoryKey(rawRepo);
+  if (!repositoryKey) {
+    throw new Error("assignment.repositoryKey must be a valid canonical host/owner/repo identifier.");
+  }
+  if (typeof a.mode !== "string" || !VALID_REFINERY_MODES.has(a.mode as FactoryRefineryMode)) {
+    throw new Error("assignment.mode must be auto, pinned, or disabled.");
+  }
+  const mode = a.mode as FactoryRefineryMode;
+  const hostInstanceId = readBoundedString(a.hostInstanceId, "assignment.hostInstanceId", 128, mode === "pinned");
+  const hostLabel = readBoundedString(a.hostLabel, "assignment.hostLabel", 128, false);
+  if (typeof a.epoch !== "number" || !Number.isSafeInteger(a.epoch) || a.epoch < 0) {
+    throw new Error("assignment.epoch must be a non-negative safe integer.");
+  }
+  if (typeof a.updatedAt !== "number" || !Number.isFinite(a.updatedAt) || a.updatedAt < 0) {
+    throw new Error("assignment.updatedAt must be a non-negative finite timestamp.");
+  }
+  const updatedByInstanceId = readBoundedString(
+    a.updatedByInstanceId,
+    "assignment.updatedByInstanceId",
+    128,
+    false,
+  );
+  const assignment: FactoryRefineryAssignment = {
+    repositoryKey,
+    mode,
+    epoch: a.epoch,
+    updatedAt: a.updatedAt,
+    ...(mode === "pinned" && hostInstanceId ? { hostInstanceId } : {}),
+    ...(mode === "pinned" && hostLabel ? { hostLabel } : {}),
+    ...(updatedByInstanceId ? { updatedByInstanceId } : {}),
+  };
+  return { assignment };
+}
+
+export interface MergePeerFactoryProjectsPeerInput {
+  instanceId: string;
+  instanceLabel: string;
+  status?: FederationConnectionState;
+  projects: readonly FactoryPeerProjectSummary[];
+}
+
+/**
+ * Merges local `FactoryProjectOption`s with connected peer repositories and
+ * previously tracked remote-only `repo:github.com/owner/name` entries.
+ *
+ * Rules:
+ * - Local checkouts remain primary for any canonical `repositoryKey` they cover,
+ *   and gain `peers[]` attribution when connected peers also host the same repo.
+ * - Peer-only repositories (no local checkout on this machine) are projected as
+ *   `remoteOnly: true` options keyed by `repo:github.com/owner/name` with `path: ""`.
+ * - Explicitly tracked `repo:...` entries stay visible even while all hosting peers
+ *   are offline so tracked remote projects never vanish on transient disconnects.
+ * - If a local checkout IS tracked for a repo, any duplicate `repo:...` entry for
+ *   that same repo is suppressed so PRs are never read twice.
+ */
+export function mergeLocalAndPeerFactoryProjects(params: {
+  localProjects: readonly FactoryProjectOption[];
+  peerBuckets: readonly MergePeerFactoryProjectsPeerInput[];
+  tracking?: Readonly<Record<string, boolean>>;
+  now?: number;
+}): FactoryProjectOption[] {
+  const { localProjects, peerBuckets, tracking, now = Date.now() } = params;
+
+  const peersByRepoKey = new Map<string, Map<string, FactoryProjectPeerHost>>();
+  const peerMetaByRepoKey = new Map<string, {
+    origin: { owner: string; repository: string };
+    label: string;
+    lastActivityAt?: number;
+    recentThreadCount: number;
+    activeThreadCount: number;
+    linkedPrCount: number;
+  }>();
+
+  for (const bucket of peerBuckets) {
+    const status = bucket.status ?? "connected";
+    let accepted = 0;
+    const seenRepoKeysForPeer = new Set<string>();
+    for (const summary of bucket.projects) {
+      if (accepted >= FACTORY_PEER_PROJECTS_LIMIT) break;
+      const repoKey = normalizeCanonicalRepositoryKey(summary.repositoryKey)
+        ?? normalizeCanonicalRepositoryKey(
+          `github.com/${summary.origin?.owner ?? ""}/${summary.origin?.repository ?? ""}`,
+        );
+      if (!repoKey || !summary.origin?.owner || !summary.origin?.repository) continue;
+      if (seenRepoKeysForPeer.has(repoKey)) continue;
+      seenRepoKeysForPeer.add(repoKey);
+      accepted += 1;
+
+      const hostMap = peersByRepoKey.get(repoKey) ?? new Map<string, FactoryProjectPeerHost>();
+      const validOwnerProjectKey = typeof summary.ownerProjectKey === "string"
+        && summary.ownerProjectKey.startsWith("directory:")
+        ? summary.ownerProjectKey
+        : undefined;
+      if (!hostMap.has(bucket.instanceId)) {
+        hostMap.set(bucket.instanceId, {
+          instanceId: bucket.instanceId,
+          instanceLabel: bucket.instanceLabel,
+          status,
+          ...(validOwnerProjectKey ? { ownerProjectKey: validOwnerProjectKey } : {}),
+        });
+      }
+      peersByRepoKey.set(repoKey, hostMap);
+
+      const prev = peerMetaByRepoKey.get(repoKey);
+      const lastActivityAt = Math.max(prev?.lastActivityAt ?? 0, summary.lastActivityAt ?? 0) || undefined;
+      peerMetaByRepoKey.set(repoKey, {
+        origin: prev?.origin ?? { owner: summary.origin.owner, repository: summary.origin.repository },
+        label: prev?.label ?? (summary.label?.trim() || summary.origin.repository),
+        lastActivityAt,
+        recentThreadCount: (prev?.recentThreadCount ?? 0) + (summary.recentThreadCount ?? 0),
+        activeThreadCount: (prev?.activeThreadCount ?? 0) + (summary.activeThreadCount ?? 0),
+        linkedPrCount: Math.max(prev?.linkedPrCount ?? 0, summary.linkedPrCount ?? 0),
+      });
+    }
+  }
+
+  const localRepoKeys = new Set<string>();
+  const localTrackedRepoKeys = new Set<string>();
+
+  const enrichedLocal: FactoryProjectOption[] = localProjects.map((project) => {
+    const keys = collectCanonicalRepositoryKeys(project);
+    const isTracked = project.tracked ?? !project.requiresRegistration;
+    for (const key of keys) {
+      localRepoKeys.add(key);
+      if (isTracked) localTrackedRepoKeys.add(key);
+    }
+    const mergedPeers = new Map<string, FactoryProjectPeerHost>();
+    for (const existingPeer of project.peers ?? []) {
+      mergedPeers.set(existingPeer.instanceId, existingPeer);
+    }
+    for (const key of keys) {
+      const hosts = peersByRepoKey.get(key);
+      if (!hosts) continue;
+      for (const [id, host] of hosts.entries()) {
+        if (!mergedPeers.has(id)) mergedPeers.set(id, host);
+      }
+    }
+    if (mergedPeers.size === 0) return project;
+    const sortedPeers = [...mergedPeers.values()].sort((a, b) => a.instanceId.localeCompare(b.instanceId));
+    return {
+      ...project,
+      peers: sortedPeers,
+    };
+  });
+
+  const remoteRepoKeys = new Set<string>();
+  for (const repoKey of peerMetaByRepoKey.keys()) {
+    remoteRepoKeys.add(repoKey);
+  }
+  for (const [key, enabled] of Object.entries(tracking ?? {})) {
+    if (!enabled) continue;
+    const parsed = parseRemoteFactoryProjectKey(key);
+    if (parsed) {
+      remoteRepoKeys.add(parsed.repositoryKey);
+    }
+  }
+
+  const remoteOptions: FactoryProjectOption[] = [];
+  for (const repoKey of remoteRepoKeys) {
+    if (localTrackedRepoKeys.has(repoKey)) continue;
+    const parsed = parseRemoteFactoryProjectKey(`repo:${repoKey}`);
+    if (!parsed) continue;
+    const projectKey = buildRemoteFactoryProjectKey(parsed);
+    if (!projectKey) continue;
+    const tracked = tracking?.[projectKey] === true;
+    // If a local untracked checkout already exists for this repo and the remote-only
+    // key is NOT explicitly tracked, prefer the local checkout in the picker.
+    if (localRepoKeys.has(repoKey) && !tracked) continue;
+
+    const meta = peerMetaByRepoKey.get(repoKey);
+    const peers = [...(peersByRepoKey.get(repoKey)?.values() ?? [])].sort((a, b) =>
+      a.instanceId.localeCompare(b.instanceId),
+    );
+    const origin = meta?.origin ?? { owner: parsed.owner, repository: parsed.name };
+    const label = meta?.label ?? origin.repository;
+
+    remoteOptions.push({
+      key: projectKey,
+      label,
+      path: "",
+      remoteOnly: true,
+      tracked,
+      ...(!tracked ? { requiresRegistration: true as const } : {}),
+      origin,
+      repositoryKey: repoKey,
+      repositoryKeys: [repoKey],
+      ...(peers.length > 0 ? { peers } : {}),
+      ...(meta?.lastActivityAt !== undefined ? { lastActivityAt: meta.lastActivityAt } : {}),
+      ...(meta && meta.recentThreadCount > 0 ? { recentThreadCount: meta.recentThreadCount } : {}),
+      ...(meta && meta.activeThreadCount > 0 ? { activeThreadCount: meta.activeThreadCount } : {}),
+      ...(meta && meta.linkedPrCount > 0 ? { linkedPrCount: meta.linkedPrCount } : {}),
+    });
+  }
+
+  const combined = [...enrichedLocal, ...remoteOptions];
+  combined.sort((a, b) => compareFactoryProjectPriority(a, b, now));
+  return combined;
+}
+
 export interface FactoryRepositoryProjectDescriptor {
   key: string;
   label?: string;
@@ -261,9 +655,22 @@ export function remapPeerLocalItemsForViewer(params: {
   instanceLabel: string;
   peerStatus?: FederationConnectionState;
   viewerProjectsByRepoKey: ReadonlyMap<string, { projectKey: string; projectLabel: string }>;
+  viewerContinuationPolicyByRepoKey?: ReadonlyMap<string, {
+    autopilotMode: FactoryAutopilotMode;
+    autoContinueAfterMerge: boolean;
+  }>;
+  now?: number;
 }): FactoryLocalItem[] {
-  const { items, instanceId, instanceLabel, peerStatus = "connected", viewerProjectsByRepoKey } = params;
+  const {
+    items,
+    instanceId,
+    instanceLabel,
+    peerStatus = "connected",
+    viewerProjectsByRepoKey,
+    viewerContinuationPolicyByRepoKey,
+  } = params;
   const online = peerStatus === "connected";
+  const now = params.now ?? Date.now();
   const result: FactoryLocalItem[] = [];
   const seenKeys = new Set<string>();
 
@@ -282,6 +689,30 @@ export function remapPeerLocalItemsForViewer(params: {
     const key: `thread:${string}` = `thread:${instanceId}:${item.backend}:${threadId}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
+
+    const viewerPolicy = peerStatus === "connected"
+      ? viewerContinuationPolicyByRepoKey?.get(normalizedRepo)
+      : undefined;
+    const continuation = item.continuation
+      ? applyViewerContinuationPolicy(
+        peerStatus === "connected"
+          ? item.continuation
+          : { ...item.continuation, autoEligible: false },
+        viewerPolicy,
+      )
+      : undefined;
+    const disposition = continuation && continuation.autoEligible !== item.continuation?.autoEligible
+      ? disposeLocalThread({
+        plan: item.plan,
+        autopilotMode: viewerPolicy?.autopilotMode ?? "off",
+        headOid: item.headOid,
+        agentRunning: peerStatus === "connected" && item.agentRunning,
+        idleSinceAt: item.idleSinceAt,
+        now,
+        run: item.run,
+        continuation,
+      })
+      : item.disposition;
 
     result.push({
       ...item,
@@ -302,6 +733,8 @@ export function remapPeerLocalItemsForViewer(params: {
         instanceLabel,
         status: peerStatus,
       },
+      ...(continuation ? { continuation } : {}),
+      disposition,
     });
   }
 

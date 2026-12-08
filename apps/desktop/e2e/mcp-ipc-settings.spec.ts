@@ -12,17 +12,17 @@ test("MCP server URL form accepts local IPC syntax", async () => {
     await page.getByRole("button", { name: "Open settings", exact: true }).click();
     const nav = page.getByRole("navigation", { name: "Settings sections" });
     await nav.getByRole("button", { name: "Plugins & MCPs", exact: true }).click();
-    await page.getByRole("button", { name: "Plugin store", exact: true }).click();
-    await page
-      .getByRole("dialog", { name: "Plugin store" })
-      .getByRole("button", { name: "Add server", exact: true })
-      .click();
-    await expect(page.getByText("HTTP over network or local IPC", { exact: true })).toBeVisible();
-    const url = page.getByPlaceholder("https://mcp.example.com/mcp");
+    // The page header's Add server opens the inline card and focuses Server.
+    await page.locator(".settings-head").getByRole("button", { name: "Add server", exact: true }).click();
+    const card = page.getByRole("form", { name: "Add MCP server" });
+    await expect(card.getByText("HTTP or local IPC", { exact: true })).toBeVisible();
+    const url = card.getByLabel("Server", { exact: true });
+    await expect(url).toBeFocused();
     await url.fill("unix:///run/user/1000/example-mcp/server.sock#/mcp");
-    await expect(page.getByRole("button", { name: "Check", exact: true })).toBeEnabled();
+    // No Check step: the anchored primary is ready as soon as there is an address.
+    await expect(card.locator(".settings-mcp-add__primary")).toBeEnabled();
     await url.scrollIntoViewIfNeeded();
-    await page.locator(".settings-mcp-create").screenshot({ path: test.info().outputPath("mcp-ipc-settings.png") });
+    await card.screenshot({ path: test.info().outputPath("mcp-ipc-settings.png") });
   } finally {
     await app.close();
   }

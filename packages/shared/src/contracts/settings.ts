@@ -2206,6 +2206,7 @@ export type DesktopSettingsConfigPatch = {
     projectTracking?: { projectKey: string; tracked: boolean };
     projectWorkflow?: { projectKey: string; assignment: import("../factory-workflow").FactoryProjectWorkflowAssignment };
     workflowLibrary?: import("../factory-workflow").FactoryWorkflowLibrarySnapshot;
+    refineryAssignment?: import("../factory-refinery").FactoryRefineryAssignment;
   };
   ui?: {
     sidebarHidden?: boolean;

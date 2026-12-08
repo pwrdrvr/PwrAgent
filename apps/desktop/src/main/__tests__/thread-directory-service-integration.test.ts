@@ -51,7 +51,7 @@ import type { PrSummary, ThreadOverlayState } from "@pwragent/shared/contracts/n
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { BACKGROUND_WORKTREE_WORKING_STATE_BATCH_SIZE, WORKTREE_WORKING_STATE_CACHE_MAX_AGE_MS } from "../app-server/thread-working-state-refresh-policy";
 import { GitDirectoryService } from "../app-server/git-directory-service";
-import gitSubprocessBudgets from "./fixtures/git-subprocess-budgets.json";
+import { readProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 import navigationListingBudgets from "./fixtures/navigation-listing-budgets.json";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -1163,8 +1163,12 @@ describe("DesktopBackendRegistry", () => {
       } as unknown as GitWorkingStateService,
       overlayStore,
     });
+    const automaticFleetBudget = readProcessFanoutBudget("automatic-fleet-working-state-100x");
+    const worktreeCount = 100;
+    const navigationRequestsWhileInFlight = 100;
+    const baselineRoundsStarted = 13;
     const worktreePaths = Array.from(
-      { length: gitSubprocessBudgets.automaticFleet.worktreeCount },
+      { length: worktreeCount },
       (_unused, index) => `${worktreePath}-${index}`,
     );
     const threads = worktreePaths.map((path) =>
@@ -1172,7 +1176,7 @@ describe("DesktopBackendRegistry", () => {
     );
     expect(Math.ceil(
       worktreePaths.length / BACKGROUND_WORKTREE_WORKING_STATE_BATCH_SIZE,
-    )).toBe(gitSubprocessBudgets.automaticFleet.baselineRoundsStarted);
+    )).toBe(baselineRoundsStarted);
 
     try {
       await expect(
@@ -1182,7 +1186,7 @@ describe("DesktopBackendRegistry", () => {
       });
       for (
         let request = 1;
-        request < gitSubprocessBudgets.automaticFleet.navigationRequestsWhileInFlight;
+        request < navigationRequestsWhileInFlight;
         request += 1
       ) {
         await expect(
@@ -1191,7 +1195,7 @@ describe("DesktopBackendRegistry", () => {
       }
       await expectEventually(
         async () => readWorkingStateEntries.mock.calls.length,
-        gitSubprocessBudgets.automaticFleet.maxRoundsStarted,
+        automaticFleetBudget.roundsStarted,
       );
       expect(readWorkingStateEntries.mock.calls.map(([paths]) => paths))
         .toEqual([
@@ -1211,7 +1215,14 @@ describe("DesktopBackendRegistry", () => {
     // worktree, or Git and sqlite cost scale with the thread count. The other
     // tests stub the service; this one runs the real service, its read cache,
     // and a real state database behind the registry.
-    const budget = gitSubprocessBudgets.sharedWorktree;
+    const sharedWorktreeBudget = readProcessFanoutBudget("shared-worktree-working-state-100x");
+    const threadsSharingWorktree = 24;
+    const budget = {
+      threadsSharingWorktree,
+      gitCommandsPerProbe: sharedWorktreeBudget.sharedWorktreeGitSpawns,
+      probesPerRound: sharedWorktreeBudget.sharedWorktreeProbes,
+      turnCompletionBurstProbes: sharedWorktreeBudget.turnCompletionBurstProbes,
+    };
     const sharedPath = "/worktrees/shared-checkout";
     const otherPath = "/worktrees/other-checkout";
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");

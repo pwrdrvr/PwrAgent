@@ -960,11 +960,14 @@ export class ResearchService {
     if (!this.ownsRun(id)) return this.requireHeader(id);
     // An approach that holds no slot has ended, stopped or failed with no revision pending. A start or
     // resume still in flight checks the run itself once it settles; its worker's recorded turn may be stale.
-    for (const approach of this.storage.approaches(id, { occupying: true })) {
+    for (const { id: approachId } of this.storage.approaches(id, { occupying: true })) {
       if (!this.ownsRun(id)) return this.requireHeader(id);
-      const resume = this.queuedResumes.get(id)?.get(approach.id);
+      // Earlier interrupts can yield to an admission or terminal event for this worker.
+      const approach = this.requireApproach(id, approachId);
+      const resume = this.queuedResumes.get(id)?.get(approachId);
       if (resume ? !resume.turnId || resume.turnId !== approach.worker?.turnId : this.pendingStarts.get(id)?.has(approach.id)) continue;
-      if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
+      if (approach.state === "starting" && !resume) await this.withdrawResume(id, approach.id, actor);
+      else if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
       else if (approach.state === "pending") {
         this.append(this.requireHeader(id), `unstarted:${approach.id}`, actor, { type: "worker", approachId: approach.id, state: "stopped" });
         this.settleItemCancellation(id, approach.id);
@@ -1015,8 +1018,9 @@ export class ResearchService {
   }
 
   private async stopWorker(id: string, approachId: string, actor: ResearchActor, note?: string): Promise<void> {
-    const worker = this.requireApproach(id, approachId).worker;
-    if (!worker?.turnId) return;
+    const { worker, state, turnSince } = this.requireApproach(id, approachId);
+    // An unconfirmed resume still carries the cut-off turn's ID.
+    if (!worker?.turnId || (state === "unknown" && turnSince === undefined)) return;
     const key = workerStopKey(id, approachId, worker.turnId);
     let pending = this.workerStops.get(key);
     if (!pending) {
@@ -1162,14 +1166,18 @@ export class ResearchService {
       if (this.queuedResumes.get(run.id)?.get(approach.id)?.withdrawal) continue;
       // A worker that held no slot takes one now. It may only below the worker count; one already holding a slot keeps it.
       const newcomer = !researchApproachOccupiesSlot(approach);
+      const wasUnconfirmed = approach.state === "unknown" && approach.turnSince === undefined;
       this.append(run, `observed-start:${approach.id}:${turnId}`, this.operator(run), {
         type: "worker", approachId: approach.id, state: "running", worker: { ...thread, turnId },
+        ...(wasUnconfirmed ? { note: "The worker turn started." } : {}),
       });
       this.forgetQueuedResume(run.id, approach.id);
       const current = this.requireHeader(run.id);
-      if ((newcomer && current.activeWorkers > current.workerLimit) || !this.canAdmitApproach(current, approach)) cancellations.push(this.stopWorker(run.id, approach.id, this.operator(run)).then(() => {
-        if (!this.closed) this.finishStopping(this.requireHeader(run.id));
-      }));
+      if ((newcomer && current.activeWorkers > current.workerLimit) || !this.canAdmitApproach(current, approach)) {
+        cancellations.push(this.stopWorker(run.id, approach.id, this.operator(run), wasUnconfirmed ? "The worker was stopped." : undefined).then(() => {
+          if (!this.closed) this.finishStopping(this.requireHeader(run.id));
+        }));
+      }
     }
     return Promise.all(cancellations).then(() => undefined);
   }
@@ -1188,10 +1196,11 @@ export class ResearchService {
         }
       }
       const approach = this.storage.approaches(run.id, { worker: thread }).find((a) => a.worker?.turnId === turnId);
-      // Until a resume starts, the approach still carries the cut-off turn's ID.
+      // Until a resume starts, the approach still carries the cut-off turn's ID, even after an unconfirmed withdrawal.
       const queued = approach && this.queuedResumes.get(run.id)?.get(approach.id);
       const resuming = queued ? !queued.turnId
-        : approach?.state === "starting" && this.pendingStarts.get(run.id)?.get(approach.id) === "resume";
+        : (approach?.state === "starting" && this.pendingStarts.get(run.id)?.get(approach.id) === "resume")
+          || (approach?.state === "unknown" && approach.turnSince === undefined);
       if (!approach || resuming
         || ["ended", "stopped", "failed"].includes(approach.state) || this.turnEnded(run.id, approach.id, turnId)) {
         if (current.status === "stopping") this.finishStopping(current);
@@ -1360,7 +1369,16 @@ export class ResearchService {
       resume.withdrawal ??= { note, promise: Promise.resolve().then(() => this.performResumeWithdrawal(id, approachId, resume, actor)) };
       return await resume.withdrawal.promise;
     }
-    if (this.requireApproach(id, approachId).state === "running") await this.stopWorker(id, approachId, actor, note);
+    const approach = this.requireApproach(id, approachId);
+    if (approach.state === "running") await this.stopWorker(id, approachId, actor, note);
+    else if (approach.state === "starting") {
+      // An empty receipt leaves no queue entry to withdraw or admitted turn to stop.
+      // Retain the slot until a trusted start identifies the turn or a new owner takes over.
+      const run = this.requireHeader(id);
+      this.append(run, `resume-unconfirmed:${approachId}:${run.revision}`, actor, {
+        type: "worker", approachId, state: "unknown", note: "Could not confirm whether the resume message started. Check the worker thread.",
+      });
+    }
   }
 
   private async performResumeWithdrawal(id: string, approachId: string, resume: QueuedResearchResume, actor: ResearchActor): Promise<void> {

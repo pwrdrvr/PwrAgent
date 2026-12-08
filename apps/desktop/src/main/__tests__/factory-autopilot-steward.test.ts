@@ -325,4 +325,75 @@ describe("createFactoryAutopilotSteward (Slice 2 review & steward chain)", () =>
     expect(ingested.run.review.settled).toBe(true);
     expect(onTransition).toHaveBeenCalledTimes(1);
   });
+
+  it("blocks unowned PR triage when this host is not the singleton Refinery, while allowing locally owned thread PRs", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-steward-refinery-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    let clock = 1_790_000_000_000;
+    const store = new SqliteFactoryAutopilotStore(db);
+    const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+    const projectKey = "directory:/example/aster";
+    const startPinnedReview = vi.fn(async () => ({
+      reviewId: "rev-local",
+      threadRef: "pwragent://thread/rev-local?backend=codex",
+    }));
+    const isRefineryAuthorized = vi.fn(async () => ({
+      authorized: false,
+      detail: "Refinery is pinned to Linux Outpost. This host is in standby.",
+    }));
+
+    const steward = createFactoryAutopilotSteward(engine, {
+      startPinnedReview,
+      dispatchStewardFix: vi.fn(async () => undefined),
+      isRefineryAuthorized,
+      now: () => ++clock,
+    });
+
+    // 1. Unowned PR (no local builder/linkedThread): Refinery standby MUST block it.
+    const unowned = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      prNumber: 710,
+      title: "Unowned PR",
+      url: "https://github.com/northwind-labs/Aster/pull/710",
+      policy: makePolicy("enforce"),
+      headOid: HEAD_1,
+      baseOid: BASE_OID,
+      checksState: "passed",
+    });
+    await steward.handleTransition(unowned);
+    expect(isRefineryAuthorized).toHaveBeenCalledTimes(1);
+    expect(startPinnedReview).not.toHaveBeenCalled();
+
+    // 2. PR with a locally owned thread: Semi-auto/Steward runs even when this host is Refinery standby.
+    const owned = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      prNumber: 711,
+      title: "Locally owned PR",
+      url: "https://github.com/northwind-labs/Aster/pull/711",
+      policy: makePolicy("enforce"),
+      headOid: HEAD_1,
+      baseOid: BASE_OID,
+      checksState: "passed",
+    });
+    await steward.handleTransition({
+      ...owned,
+      run: {
+        ...owned.run,
+        threads: {
+          ...owned.run.threads,
+          builder: "pwragent://thread/local-thr-1?backend=codex",
+        },
+      },
+    });
+    expect(startPinnedReview).toHaveBeenCalledTimes(1);
+  });
 });

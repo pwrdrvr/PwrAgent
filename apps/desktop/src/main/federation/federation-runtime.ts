@@ -5,9 +5,23 @@ import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
 import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
 import type {
+  FactoryControlThreadContinuationRequest,
+  FactoryControlThreadContinuationResult,
+} from "@pwragent/shared/factory-continuation";
+import type {
+  FactoryPeerProjectsRequest,
+  FactoryPeerProjectsResponse,
   FactoryPeerPrStatesRequest,
   FactoryPeerPrStatesResponse,
 } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryPeerPoliciesRequest,
+  FactoryPeerPoliciesResponse,
+  FactorySetPeerAutopilotModeRequest,
+  FactorySetPeerAutopilotModeResponse,
+  FactorySyncRefineryAssignmentRequest,
+  FactorySyncRefineryAssignmentResponse,
+} from "@pwragent/shared/factory-refinery";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
@@ -897,6 +911,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_git_actions_v1",
   "questionnaire_answer_images_v1",
   "factory_federation_v1",
+  "factory_federation_v2",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -1582,6 +1597,13 @@ export class DesktopFederationRuntime {
     openLocalPullRequest: (
       request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
     ) => Promise<FactoryOpenLocalPrResultPayload>;
+    listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
+    readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
+    setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
+    syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
+    controlThreadContinuation?: (
+      request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    ) => Promise<FactoryControlThreadContinuationResult>;
   };
 
   setFactoryPeerHandler(
@@ -1595,6 +1617,13 @@ export class DesktopFederationRuntime {
           openLocalPullRequest: (
             request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
           ) => Promise<FactoryOpenLocalPrResultPayload>;
+          listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
+          readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
+          setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
+          syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
+          controlThreadContinuation?: (
+            request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+          ) => Promise<FactoryControlThreadContinuationResult>;
         }
       | undefined,
   ): void {
@@ -9914,6 +9943,51 @@ function localBackendOperations(
         throw new Error("Factory remote PR opening is unavailable on this instance.");
       }
       return await handler.openLocalPullRequest(request);
+    },
+    async listFactoryPeerProjects(
+      request: FactoryPeerProjectsRequest = { includeUntracked: true },
+    ): Promise<FactoryPeerProjectsResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.listPeerProjects) {
+        throw new Error("Factory peer project discovery is unavailable on this instance.");
+      }
+      return await handler.listPeerProjects(request);
+    },
+    async readFactoryPeerPolicies(
+      request: FactoryPeerPoliciesRequest,
+    ): Promise<FactoryPeerPoliciesResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.readPeerPolicies) {
+        throw new Error("Factory peer policy reads are unavailable on this instance.");
+      }
+      return await handler.readPeerPolicies(request);
+    },
+    async setFactoryPeerAutopilotMode(
+      request: FactorySetPeerAutopilotModeRequest,
+    ): Promise<FactorySetPeerAutopilotModeResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.setPeerAutopilotMode) {
+        throw new Error("Factory peer Autopilot control is unavailable on this instance.");
+      }
+      return await handler.setPeerAutopilotMode(request);
+    },
+    async syncFactoryRefineryAssignment(
+      request: FactorySyncRefineryAssignmentRequest,
+    ): Promise<FactorySyncRefineryAssignmentResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.syncRefineryAssignment) {
+        throw new Error("Factory Refinery assignment sync is unavailable on this instance.");
+      }
+      return await handler.syncRefineryAssignment(request);
+    },
+    async controlFactoryThreadContinuation(
+      request: Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+    ): Promise<FactoryControlThreadContinuationResult> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.controlThreadContinuation) {
+        throw new Error("Factory post-merge continuation is unavailable on this instance.");
+      }
+      return await handler.controlThreadContinuation(request);
     },
   };
 }

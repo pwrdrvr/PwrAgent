@@ -32,6 +32,7 @@ export function factoryProjectRepositoryIdentity(project: FactoryProjectOption):
 }
 
 function isPreferredCheckout(candidate: FactoryProjectOption, current: FactoryProjectOption): boolean {
+  if (Boolean(candidate.remoteOnly) !== Boolean(current.remoteOnly)) return !candidate.remoteOnly;
   if (Boolean(candidate.linkedWorktree) !== Boolean(current.linkedWorktree)) return !candidate.linkedWorktree;
   if (candidate.path.length !== current.path.length) return candidate.path.length < current.path.length;
   if (candidate.path !== current.path) return candidate.path < current.path;

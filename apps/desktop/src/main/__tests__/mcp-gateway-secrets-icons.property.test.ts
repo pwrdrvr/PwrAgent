@@ -347,6 +347,72 @@ describe("MCP gateway secrets & icon cache MBT + scaling probes", () => {
     expect(cache.hasFresh("https://race.mcp.example/mcp")).toBe(false);
   });
 
+  it("keeps cached server icons when one of several accounts sharing a URL is removed or repointed, and forgets once the last leaves", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "pwragent-mbt-icons-multi-"));
+    tempDirs.push(dir);
+    const sharedUrl = "https://shared-account.mcp.example/mcp";
+    const otherUrl = "https://other-account.mcp.example/mcp";
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const iconCache = new McpServerIconCache({
+      fetchFn: async () =>
+        new Response(pngBytes, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        }),
+    });
+    const registry = new McpConnectionRegistry({ configPath: path.join(dir, "config.toml") });
+    registry.setSandboxerTransport("local_cli");
+    const service = new McpConnectionGatewayService({
+      sandboxer: {
+        readStatus: async () => ({ configured: false, state: "disconnected" as const }),
+        onStatusChanged: () => () => undefined,
+        startSignIn: async () => { throw new Error("unused"); },
+        cancelSignIn: async () => undefined,
+        disconnect: async () => undefined,
+        createTransport: async () => { throw new Error("unused"); },
+        getCleanupOnPrClose: () => true,
+        setCleanupOnPrClose: async () => true,
+      } as never,
+      registry,
+      settings: {
+        getCodexSandboxMode: () => "workspace-write" as const,
+        getMcpGatewayEnabled: () => true,
+        getMcpGatewayConnections: () => [],
+        setMcpGatewayConnections: () => undefined,
+        resolveMcpConnectionCredentials: async () => undefined,
+        saveMcpConnectionCredentials: async () => undefined,
+        clearMcpConnectionCredentials: async () => undefined,
+        resolveMcpRemoteConnectionSecrets: async () => undefined,
+        saveMcpRemoteConnectionSecrets: async () => undefined,
+        clearMcpRemoteConnectionSecrets: async () => undefined,
+      } as never,
+      serverIcons: iconCache,
+      leaseManager: null,
+    });
+    try {
+      const work = await service.createConnection({ displayName: "Work", serverUrl: sharedUrl, authMode: "none" });
+      const client = await service.createConnection({ displayName: "Client", serverUrl: sharedUrl, authMode: "none" });
+      const personal = await service.createConnection({ displayName: "Personal", serverUrl: sharedUrl, authMode: "none" });
+
+      await service.resolveConnectionIcons({ connectionIds: [work.id, client.id, personal.id] });
+      expect(iconCache.peek(sharedUrl)).toBeDefined();
+
+      // Removing one sibling must keep the cached icon for remaining siblings at sharedUrl.
+      await service.removeConnection(client.id);
+      expect(iconCache.peek(sharedUrl)).toBeDefined();
+
+      // Repointing a second sibling away must still keep the icon for the last remaining sibling.
+      await service.updateConnection({ connectionId: personal.id, serverUrl: otherUrl });
+      expect(iconCache.peek(sharedUrl)).toBeDefined();
+
+      // Removing the final connection at sharedUrl must evict the cached icon.
+      await service.removeConnection(work.id);
+      expect(iconCache.peek(sharedUrl)).toBeUndefined();
+    } finally {
+      await service.close();
+    }
+  });
+
   it("scales favicon and advertised icon fetches sub-linearly per origin and avoids repeated vault decryption per request", async () => {
     let iconFetches = 0;
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);

@@ -39,6 +39,12 @@ const VIEWPORT_PADDING = TOOLTIP_VIEWPORT_PADDING;
  * app.css). A class that sets its own `max-width` must read it too.
  */
 export const TOOLTIP_BOUNDS_WIDTH_PROPERTY = "--viewport-tooltip-bounds-width";
+/**
+ * The vertical room between `portalViewportTop()` and the viewport's bottom
+ * padding, as a custom property a tall hover card's inner scroll container can
+ * cap its `max-height` to without clipping an outer `.tooltip-hover-bridge`.
+ */
+export const TOOLTIP_BOUNDS_HEIGHT_PROPERTY = "--viewport-tooltip-bounds-height";
 /** Where a pointer-anchored tooltip sits relative to the cursor's hotspot:
  *  right of the arrow and below its tail, as a native cursor tooltip does. */
 const POINTER_OFFSET_X = 12;
@@ -221,6 +227,7 @@ type TooltipState = {
     left: number;
     right: number;
   };
+  boundsHeight?: number;
   targetTop: number;
   targetBottom: number;
   targetLeft: number;
@@ -518,6 +525,8 @@ export function useViewportTooltip(options: {
      * portal, outside this card's element. A press in it is a press in this card.
      */
     getNestedSurface?: () => HTMLElement | null;
+    /** Claim Escape from the visible card or its anchor. */
+    claimEscape?: boolean;
   };
 }): {
   /**
@@ -857,6 +866,11 @@ export function useViewportTooltip(options: {
         top: portalViewportTop(),
         bottom: window.innerHeight - VIEWPORT_PADDING,
       };
+      const boundsHeight = Math.max(0, bounds.bottom - bounds.top);
+      if (state.boundsHeight !== boundsHeight) {
+        setState({ ...state, boundsHeight });
+        return;
+      }
       const keep = state.keep;
       // The card's top that puts the kept element back where it was; the
       // viewport clamp still wins.
@@ -943,11 +957,13 @@ export function useViewportTooltip(options: {
       cardLeaveGraceRef.current = null;
     }
     const horizontalBounds = getHorizontalBounds?.(target);
+    const boundsHeight = Math.max(0, window.innerHeight - VIEWPORT_PADDING - portalViewportTop());
     pointerRef.current = null;
     pointerBoundsRef.current = horizontalBounds;
     setState({
       content,
       horizontalBounds,
+      boundsHeight,
       targetTop: rect.top,
       targetBottom: rect.bottom,
       targetLeft: rect.left,
@@ -1128,9 +1144,16 @@ export function useViewportTooltip(options: {
       },
     );
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") {
-        hide();
+      if (event.key !== "Escape") return;
+      const surface = tooltipRef.current;
+      const target = event.target;
+      if (interactiveRef.current?.claimEscape && surface && target instanceof Node
+        && (surface.contains(target) || targetRef.current?.contains(target))) {
+        if (event.defaultPrevented || event.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
       }
+      hide();
     };
     // A press inside an enterable card is on one of its controls.
     const onPointerOrContextMenu = (event: Event): void => {
@@ -1230,6 +1253,9 @@ export function useViewportTooltip(options: {
                       window.innerWidth,
                     )}px`,
                   }
+                : {}),
+              ...(state.boundsHeight !== undefined
+                ? { [TOOLTIP_BOUNDS_HEIGHT_PROPERTY]: `${state.boundsHeight}px` }
                 : {}),
               top: state.top,
               visibility: state.left === undefined ? "hidden" : undefined,

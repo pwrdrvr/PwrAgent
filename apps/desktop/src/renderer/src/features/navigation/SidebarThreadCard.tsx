@@ -164,6 +164,7 @@ export const SidebarThreadCardHost = forwardRef<
     placement: "beside",
     getAnchorRect: sidebarAnchorRect,
     interactive: {
+      claimEscape: true,
       onPointerEnter: () => sidebarPrCardBridge.enterCard(bridgeCardRef.current),
       onPointerLeave: () => sidebarPrCardBridge.leaveCard(bridgeCardRef.current),
       // The card opens past the sidebar, level with the row; the strip

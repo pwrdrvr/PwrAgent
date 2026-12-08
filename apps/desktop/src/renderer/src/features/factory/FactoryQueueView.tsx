@@ -143,7 +143,7 @@ function QueueRailRow(props: {
             >
               {localStageLabel}
             </span>
-            {visibleLocalBadges.length === 0 ? (
+            {visibleLocalBadges.length === 0 || local.continuation ? (
               <span className="factory-rail-row__reason">{item.reasonLine}</span>
             ) : null}
             {visibleLocalBadges.map((badge) => (

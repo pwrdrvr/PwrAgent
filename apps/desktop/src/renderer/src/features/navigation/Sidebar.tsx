@@ -698,6 +698,7 @@ type SidebarProps = {
     thread: NavigationThreadSummary,
     options?: { focusComposer?: boolean; focusOrigin?: HTMLElement },
   ) => void;
+  onRequestComposerFocus?: (origin: HTMLElement) => void;
   onMarkThreadsSeen?: (threads: NavigationThreadSummary[]) => Promise<void>;
   onMarkDirectoriesSeen?: (directoryKeys: string[]) => Promise<void>;
   onArchiveDirectories?: (directoryKeys: string[]) => Promise<void>;
@@ -4569,6 +4570,25 @@ function SidebarContent(props: SidebarProps) {
         className="sidebar"
         aria-label="Threads"
         inert={props.inert ? true : undefined}
+        onKeyDown={(event) => {
+          const origin = event.target;
+          if (event.key !== "Escape" || event.repeat || event.defaultPrevented || event.nativeEvent.isComposing
+            || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+            || props.inert || !props.onRequestComposerFocus
+            || !(origin instanceof HTMLButtonElement) || origin !== document.activeElement
+            || !origin.matches(".thread-row__open[aria-current='true']")
+            || !event.currentTarget.contains(origin)) return;
+          // Dismissal handlers on document and window run after React's
+          // handler. Check the native event after it finishes bubbling.
+          const keyboardEvent = event.nativeEvent;
+          window.setTimeout(() => {
+            if (!keyboardEvent.defaultPrevented && sidebarRef.current?.contains(origin)
+              && document.activeElement === origin && origin.getAttribute("aria-current") === "true"
+              && !origin.closest("[inert]")) {
+              props.onRequestComposerFocus?.(origin);
+            }
+          }, 0);
+        }}
       >
         {/* Mounted here because this is where the thread set and the jump
             handlers already live, but it PORTALS onto document.body — the

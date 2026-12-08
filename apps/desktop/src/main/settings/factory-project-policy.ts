@@ -1,5 +1,7 @@
 import type { TomlEdit, TomlEditScalar, TomlValue } from "./toml-editor";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
+import { isFactoryProjectKey, normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
+import type { FactoryRefineryAssignment, FactoryRefineryMode } from "@pwragent/shared/factory-refinery";
 
 type Validator = (value: unknown) => boolean;
 const bool: Validator = (value) => typeof value === "boolean";
@@ -35,6 +37,7 @@ function isFactoryProjectPolicy(value: unknown): value is FactoryLocalProjectPol
     maxConcurrentRuns: integer(1, 20),
     enabledTrackers: trackerList,
     standingMergeAuthority: bool,
+    autoContinueAfterMerge: bool,
     riskRouting: (routing) => matchesFields(routing, riskValidators),
     reviewPolicy: (review) => matchesFields(review, reviewValidators),
   } satisfies Record<keyof FactoryLocalProjectPolicy, Validator>);
@@ -55,6 +58,7 @@ const fields = [
   ["autopilotMode", "autopilot_mode"], ["linearTeam", "linear_team"], ["preferredBackend", "preferred_backend"],
   ["dailySpendUsd", "daily_spend_usd"], ["maxConcurrentRuns", "max_concurrent_runs"],
   ["enabledTrackers", "enabled_trackers"], ["standingMergeAuthority", "standing_merge_authority"],
+  ["autoContinueAfterMerge", "auto_continue_after_merge"],
 ] as const;
 const reviewFields = [
   ["maxRounds", "review_max_rounds"], ["laterRounds", "review_later_rounds"], ["coverage", "review_coverage"],
@@ -79,7 +83,7 @@ export function readFactoryProjectSettings(stored: TomlValue | undefined): Facto
   const settings: FactorySettings = {};
   for (const row of projectRows(stored)) {
     const key = row.project_key;
-    if (typeof key !== "string" || !key.startsWith("directory:")) continue;
+    if (typeof key !== "string" || !isFactoryProjectKey(key)) continue;
     if (typeof row.tracked === "boolean") (settings.tracking ??= {})[key] = row.tracked;
     const review = readFields(row, reviewFields);
     const seats = readFields(row, [["low", "review_seats_low"], ["medium", "review_seats_medium"], ["high", "review_seats_high"]]);
@@ -100,7 +104,7 @@ export function readFactoryProjectSettings(stored: TomlValue | undefined): Facto
 export function factoryProjectSettingsEdit(
   stored: TomlValue | undefined, projectKey: string, local?: FactoryLocalProjectPolicy, tracked?: boolean,
 ): Extract<TomlEdit, { op: "setTableArray" }> & { value: ProjectRow[] } {
-  if (!projectKey.startsWith("directory:")) throw new Error("Expected a local Factory directory.");
+  if (!isFactoryProjectKey(projectKey)) throw new Error("Expected a valid Factory project key.");
   const rows = projectRows(stored);
   const index = rows.findIndex((row) => row.project_key === projectKey);
   const row: ProjectRow = { ...rows[index], project_key: projectKey };
@@ -117,4 +121,81 @@ export function factoryProjectSettingsEdit(
   if (index === -1) rows.push(row);
   else rows[index] = row;
   return { op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key", value: rows };
+}
+
+const REFINERY_MODES = new Set<FactoryRefineryMode>(["auto", "pinned", "disabled"]);
+
+/**
+ * Reads `[[factory.refinery]]` per-repository Singleton Refinery assignments.
+ * Invalid hand-edited rows are skipped without breaking other profile settings.
+ */
+export function readFactoryRefineryAssignments(
+  stored: TomlValue | undefined,
+): Record<string, FactoryRefineryAssignment> | undefined {
+  const assignments: Record<string, FactoryRefineryAssignment> = {};
+  for (const row of projectRows(stored)) {
+    const rawRepo = row.repository_key;
+    if (typeof rawRepo !== "string") continue;
+    const repositoryKey = normalizeCanonicalRepositoryKey(rawRepo);
+    if (!repositoryKey) continue;
+    const mode = row.mode;
+    if (typeof mode !== "string" || !REFINERY_MODES.has(mode as FactoryRefineryMode)) continue;
+    const epoch = row.epoch;
+    if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) continue;
+    const updatedAt = row.updated_at;
+    if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt) || updatedAt < 0) continue;
+    const isPinned = mode === "pinned";
+    const hostInstanceId = isPinned && typeof row.host_instance_id === "string" && row.host_instance_id.trim()
+      ? row.host_instance_id.trim()
+      : undefined;
+    if (isPinned && !hostInstanceId) continue;
+    const hostLabel = isPinned && typeof row.host_label === "string" && row.host_label.trim()
+      ? row.host_label.trim()
+      : undefined;
+    const updatedByInstanceId = typeof row.updated_by_instance_id === "string" && row.updated_by_instance_id.trim()
+      ? row.updated_by_instance_id.trim()
+      : undefined;
+    assignments[repositoryKey] = {
+      repositoryKey,
+      mode: mode as FactoryRefineryMode,
+      epoch,
+      updatedAt,
+      ...(hostInstanceId ? { hostInstanceId } : {}),
+      ...(hostLabel ? { hostLabel } : {}),
+      ...(updatedByInstanceId ? { updatedByInstanceId } : {}),
+    };
+  }
+  return Object.keys(assignments).length > 0 ? assignments : undefined;
+}
+
+export function factoryRefineryAssignmentEdit(
+  stored: TomlValue | undefined,
+  assignment: FactoryRefineryAssignment,
+): Extract<TomlEdit, { op: "setTableArray" }> & { value: ProjectRow[] } {
+  const repositoryKey = normalizeCanonicalRepositoryKey(assignment.repositoryKey);
+  if (!repositoryKey) throw new Error("Expected a valid canonical repositoryKey for Refinery assignment.");
+  if (!REFINERY_MODES.has(assignment.mode)) throw new Error("Invalid Factory Refinery mode.");
+  if (assignment.mode === "pinned" && (!assignment.hostInstanceId || !assignment.hostInstanceId.trim())) {
+    throw new Error("Pinned Refinery assignment requires hostInstanceId.");
+  }
+  if (!Number.isSafeInteger(assignment.epoch) || assignment.epoch < 0) {
+    throw new Error("Invalid Factory Refinery epoch.");
+  }
+  const rows = projectRows(stored);
+  const index = rows.findIndex(
+    (row) => typeof row.repository_key === "string" && normalizeCanonicalRepositoryKey(row.repository_key) === repositoryKey,
+  );
+  const isPinned = assignment.mode === "pinned";
+  const nextRow: ProjectRow = {
+    repository_key: repositoryKey,
+    mode: assignment.mode,
+    epoch: assignment.epoch,
+    updated_at: Math.max(0, Math.floor(assignment.updatedAt)),
+    ...(isPinned && assignment.hostInstanceId?.trim() ? { host_instance_id: assignment.hostInstanceId.trim() } : {}),
+    ...(isPinned && assignment.hostLabel?.trim() ? { host_label: assignment.hostLabel.trim() } : {}),
+    ...(assignment.updatedByInstanceId?.trim() ? { updated_by_instance_id: assignment.updatedByInstanceId.trim() } : {}),
+  };
+  if (index === -1) rows.push(nextRow);
+  else rows[index] = nextRow;
+  return { op: "setTableArray", path: ["factory", "refinery"], identityKey: "repository_key", value: rows };
 }

@@ -146,20 +146,17 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   // field: the operator ⌘Fs, clicks into the transcript to read, then hits
   // Escape expecting find to go away.
   //
-  // The `defaultPrevented` guard yields to surfaces that claim the key — the
-  // field's own handler below, the thread-jump popup, and every modal dialog
-  // (`useModalDialog` claims it) — but note that others (the sidebar's context
-  // menus) close on Escape WITHOUT calling preventDefault. One press will close
-  // both them and this bar. That's accepted: find is transient chrome, and
-  // dismissing it alongside a menu is not a surprise. Don't read this guard as
-  // a repo-wide convention — it isn't one.
+  // Yield to surfaces that already claimed Escape and claim the dismissal
+  // before the sidebar can hand focus to Reply.
   useEffect(() => {
     // `KeyboardEvent` is React's synthetic type in this file (see the import);
     // a window listener gets the DOM one.
     const closeOnEscape = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== "Escape" || event.defaultPrevented) {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) {
         return;
       }
+      event.preventDefault();
+      event.stopPropagation();
       onCloseRef.current();
     };
     window.addEventListener("keydown", closeOnEscape);

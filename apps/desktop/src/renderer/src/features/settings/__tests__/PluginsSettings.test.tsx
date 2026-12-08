@@ -144,13 +144,11 @@ function createDesktopApi(
 
 /** The PwrGit row in Settings → Plugins & MCPs. It has no URL to find it by. */
 
-/** Open Plugin store → Custom server, where the URL and local-command form lives. */
+/** Open the Add server card from its front door at the top of the Installed list. */
 async function openCustomServerForm(): Promise<void> {
-  fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-  fireEvent.click(
-    within(screen.getByRole("dialog", { name: "Plugin store" }))
-      .getByRole("button", { name: "Add server" }),
-  );
+  const composer = await screen.findByRole("textbox", { name: "Add an MCP server: URL, command, or config" });
+  fireEvent.click(within(composer.parentElement!).getByRole("button", { name: "Add server" }));
+  await screen.findByRole("form", { name: "Add MCP server" });
 }
 
 async function findPwrGitRow(): Promise<HTMLElement> {
@@ -895,7 +893,7 @@ describe("PluginsSettings", () => {
     for (const name of ["Reauthorize", "Disconnect", "Edit", "Remove"]) {
       expect(datadogRow.getByRole("button", { name })).toBeEnabled();
     }
-    expect(screen.getByRole("button", { name: "Plugin store" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Browse catalog" })).toBeEnabled();
 
     // So a second sign-in can run beside the first.
     fireEvent.click(datadogRow.getByRole("button", { name: "Reauthorize" }));
@@ -2115,7 +2113,7 @@ describe("PluginsSettings GitHub connection", () => {
       }),
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     expect(within(store).getAllByRole("region").map((tile) => tile.getAttribute("aria-label")))
       .toEqual(["PwrSnap", "PwrGit", "GitHub", "GitHub Enterprise", "Sandboxer", "Custom server"]);
@@ -2128,16 +2126,19 @@ describe("PluginsSettings GitHub connection", () => {
       .toBeInTheDocument();
     expect(within(store).getByRole("button", { name: "Add GitHub" })).toBeInTheDocument();
 
+    // Custom server hands off to the Add server card on the page: there is
+    // no second form inside the store to get lost in.
     fireEvent.click(within(store).getByRole("button", { name: "Add server" }));
-    const custom = screen.getByRole("dialog", { name: "Custom server" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const custom = await screen.findByRole("form", { name: "Add MCP server" });
     const types = within(within(custom).getByRole("radiogroup", { name: "Server type" })).getAllByRole("radio");
     expect(types.map((radio) => radio.textContent)).toEqual([
       expect.stringMatching(/^Server URL/),
       expect.stringMatching(/^Local command/),
     ]);
 
-    // Back returns to the catalog; Show closes the store onto the row.
-    fireEvent.click(within(custom).getByRole("button", { name: /Plugin store/ }));
+    // Show closes the store onto the row.
+    fireEvent.click(screen.getByRole("button", { name: "Browse catalog" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "Plugin store" }))
       .getByRole("button", { name: "Show PwrGit" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -2157,7 +2158,7 @@ describe("PluginsSettings GitHub connection", () => {
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     expect(rowNames()).toEqual(["PwrGit", "GitHub", "Datadog", "GitHub Enterprise"]);
     expect(screen.queryByRole("button", { name: "Set up GitHub" })).not.toBeInTheDocument();
     const store = screen.getByRole("dialog", { name: "Plugin store" });
@@ -2189,7 +2190,7 @@ describe("PluginsSettings GitHub connection", () => {
       }),
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     const search = within(store).getByRole("searchbox", { name: "Search plugins" });
     expect(search).toHaveFocus();
@@ -2201,7 +2202,12 @@ describe("PluginsSettings GitHub connection", () => {
     expect(tiles()).toEqual(["Sandboxer", "Custom server"]);
     fireEvent.change(search, { target: { value: "datadog" } });
     expect(tiles()).toEqual(["Custom server"]);
-    expect(within(store).getByRole("status")).toHaveTextContent("No plugin matches \u201cdatadog\u201d. Add it as a custom server.");
+    expect(within(store).getByRole("status")).toHaveTextContent("No plugin matches \u201cdatadog\u201d. Add it as a custom server");
+    // The query goes with it into the Add server card.
+    fireEvent.click(within(store).getByRole("button", { name: "Add it as a custom server" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const card = await screen.findByRole("form", { name: "Add MCP server" });
+    expect(within(card).getByLabelText("Server")).toHaveValue("datadog");
   });
 
   it("names who each GitHub connection acts as, and flags a CLI sign-in already in use", async () => {
@@ -2211,7 +2217,7 @@ describe("PluginsSettings GitHub connection", () => {
       }),
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     fireEvent.click(screen.getByRole("button", { name: "Add another GitHub connection" }));
     const setup = screen.getByRole("form", { name: "New GitHub connection" });
     expect(await within(setup).findByText("Signed in as @octo-dev")).toBeInTheDocument();
@@ -2307,7 +2313,7 @@ describe("PluginsSettings GitHub connection", () => {
 
     it("leaves the pane where it is when focus has left the row", async () => {
       const { row, finishCodexLoad } = await revealWhileCodexLoads();
-      screen.getByRole("button", { name: "Plugin store" }).focus();
+      screen.getByRole("button", { name: "Browse catalog" }).focus();
       await act(async () => finishCodexLoad());
       expect(screen.queryByText("Loading MCP servers...")).not.toBeInTheDocument();
       expect(scrollsOf(row)).toHaveLength(1);
@@ -2323,7 +2329,7 @@ describe("PluginsSettings GitHub connection", () => {
         }),
       });
       render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-      fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
       fireEvent.click(screen.getByRole("button", { name: "Show PwrGit" }));
       const row = document.querySelector("[data-connection-id='builtin:pwrgit']")!;
       await waitFor(() => expect(row).toHaveClass("settings-mcp-row--revealed"));
@@ -2341,21 +2347,21 @@ describe("PluginsSettings GitHub connection", () => {
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
     await openCustomServerForm();
-    fireEvent.change(await screen.findByPlaceholderText("https://mcp.example.com/mcp"), {
-      target: { value: "https://api.githubcopilot.com/mcp/" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
-    expect(await screen.findByText(
-      "This is GitHub's MCP server. PwrAgent has it built in: set it up with your GitHub sign-in.",
+    const addForm = screen.getByRole("form", { name: "Add MCP server" });
+    const server = within(addForm).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: "https://api.githubcopilot.com/mcp/" } });
+    fireEvent.blur(server);
+    expect(await within(addForm).findByText(
+      "GitHub\u2019s server is built in and uses your GitHub sign-in.",
     )).toBeInTheDocument();
-    const addForm = screen.getByRole("form", { name: "Custom server" });
+    // The forward action names the built-in setup instead of a dead end.
     fireEvent.click(within(addForm).getByRole("button", { name: "Set up GitHub" }));
 
-    // The store turns to GitHub's form, and the custom form is gone.
-    const setup = within(screen.getByRole("dialog", { name: "GitHub" }))
+    // The store opens on GitHub's form, and the Add server card folds away.
+    const setup = within(await screen.findByRole("dialog", { name: "GitHub" }))
       .getByRole("form", { name: "Set up GitHub" });
     expect(within(setup).getByPlaceholderText("GitHub")).toHaveFocus();
-    expect(screen.queryByPlaceholderText("https://mcp.example.com/mcp")).not.toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "Add MCP server" })).not.toBeInTheDocument();
     expect(await screen.findByText("Signed in as @octo-dev")).toBeInTheDocument();
     expect(desktopApi.inspectGithubMcpSetup).toHaveBeenCalledTimes(1);
     const account = screen.getByRole("radio", { name: /GitHub CLI sign-in/ });
@@ -2700,18 +2706,16 @@ describe("PluginsSettings GitHub connection", () => {
     });
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add server" }));
-    const custom = screen.getByRole("dialog", { name: "Custom server" });
-    fireEvent.change(within(custom).getByPlaceholderText("https://mcp.example.com/mcp"), {
-      target: { value: "https://copilot-api.acme.ghe.com/mcp" },
-    });
-    fireEvent.click(within(custom).getByRole("button", { name: "Check" }));
+    await openCustomServerForm();
+    const addForm = screen.getByRole("form", { name: "Add MCP server" });
+    const server = within(addForm).getByLabelText("Server");
+    fireEvent.change(server, { target: { value: "https://copilot-api.acme.ghe.com/mcp" } });
+    fireEvent.blur(server);
 
-    const handoff = await within(custom).findByRole("button", { name: "Set up GitHub Enterprise" });
+    const handoff = await within(addForm).findByRole("button", { name: "Set up GitHub Enterprise" });
     fireEvent.click(handoff);
 
-    const gheDialog = screen.getByRole("dialog", { name: "GitHub Enterprise" });
+    const gheDialog = await screen.findByRole("dialog", { name: "GitHub Enterprise" });
     expect(within(gheDialog).getByRole("textbox", { name: "Host" })).toHaveValue("acme.ghe.com");
     expect(within(gheDialog).getByRole("radio", { name: /GitHub-hosted/ })).toHaveAttribute("aria-checked", "true");
     expect(await within(gheDialog).findByText("Signed in as @slee_acme")).toBeInTheDocument();
@@ -2815,7 +2819,7 @@ describe("inspectRemoteHeaderRow", () => {
 });
 
 describe("Remote MCP gateway UI review regressions", () => {
-  it("re-probes on Check again when issuer pinning is required and does not steal focus from Name after Add Authorization header", async () => {
+  it("asks for a key after a 401 without stealing focus, re-probes on its own, and will not save past an issuer pin", async () => {
     const probeMcpConnection = vi.fn()
       .mockResolvedValueOnce({
         ok: true,
@@ -2845,38 +2849,43 @@ describe("Remote MCP gateway UI review regressions", () => {
     } as unknown as DesktopApi;
 
     render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Plugin store" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Add server" }));
-
-    const nameInput = await screen.findByLabelText("Name");
-    const urlInput = screen.getByLabelText("MCP server URL");
+    await openCustomServerForm();
+    const form = screen.getByRole("form", { name: "Add MCP server" });
+    const nameInput = within(form).getByLabelText("Name");
+    const server = within(form).getByLabelText("Server");
     fireEvent.change(nameInput, { target: { value: "Acme" } });
-    fireEvent.change(urlInput, { target: { value: "https://mcp.acme.example/mcp" } });
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    fireEvent.change(server, { target: { value: "https://mcp.acme.example/mcp" } });
+    fireEvent.blur(server);
 
-    // Clicking "Add Authorization header" focuses the header input once; focusing
-    // and typing in Name afterwards must NOT steal focus back.
-    const addAuthHeader = await screen.findByRole("button", { name: "Add Authorization header" });
-    fireEvent.click(addAuthHeader);
-    const authValueInput = screen.getByLabelText("Authorization value");
-    expect(authValueInput).toHaveFocus();
-
+    // A 401 with no OAuth offer opens the headers with an Authorization row
+    // and focuses its value once; typing in Name afterwards keeps focus.
+    const authValueInput = await within(form).findByLabelText("Authorization value");
+    await waitFor(() => expect(authValueInput).toHaveFocus());
+    expect(within(form).getByText(/Answered 401 and offers no OAuth sign-in/)).toBeInTheDocument();
     nameInput.focus();
     fireEvent.change(nameInput, { target: { value: "Acme Renamed" } });
     expect(nameInput).toHaveFocus();
+    // The empty `Bearer ` it put in is not a key: nothing re-probes with it.
+    expect(probeMcpConnection).toHaveBeenCalledTimes(1);
 
-    // Remove the header and probe again to hit the third-party OAuth issuer case.
-    fireEvent.click(screen.getByRole("button", { name: "Remove Authorization" }));
-    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    // Pasting the key checks the address again, without a Check button.
+    fireEvent.change(authValueInput, { target: { value: "Bearer key-1" } });
     await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(2));
+    expect(probeMcpConnection).toHaveBeenLastCalledWith({
+      serverUrl: "https://mcp.acme.example/mcp",
+      headers: [{ name: "Authorization", secret: true, value: "Bearer key-1" }],
+    });
 
-    // Enter an OAuth client ID + secret without pinning the third-party issuer:
-    // the button says "Check again" and clicking it must re-probe, NOT create.
-    fireEvent.click(screen.getByRole("button", { name: /Custom OAuth client/i }));
-    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "cid-1" } });
-    fireEvent.change(screen.getByLabelText(/Client secret/i), { target: { value: "csecret-1" } });
-    const checkAgain = screen.getByRole("button", { name: "Check again" });
-    fireEvent.click(checkAgain);
+    // A client secret bound for a third-party sign-in site needs an explicit
+    // pin. The primary does not save past it; Pin re-probes.
+    fireEvent.click(within(form).getByRole("button", { name: /Custom OAuth client/i }));
+    fireEvent.change(within(form).getByLabelText("Client ID"), { target: { value: "cid-1" } });
+    fireEvent.change(within(form).getByLabelText(/Client secret/i), { target: { value: "csecret-1" } });
+    expect(await within(form).findByText("Signs in at accounts.google.com, a different site.")).toBeInTheDocument();
+    fireEvent.click(within(form).getByRole("button", { name: "Add & sign in" }));
+    await act(async () => undefined);
+    expect(createMcpConnection).not.toHaveBeenCalled();
+    fireEvent.click(within(form).getByRole("button", { name: "Pin accounts.google.com" }));
     await waitFor(() => expect(probeMcpConnection).toHaveBeenCalledTimes(3));
     expect(createMcpConnection).not.toHaveBeenCalled();
   });

@@ -192,15 +192,16 @@ test.describe("GitHub MCP Enterprise geometric & accessibility invariants", () =
       await expect(gheDialog.getByRole("button", { name: "Set up GitHub instead" })).toBeVisible();
       await runAxe(".plugin-store");
 
-      // 7. Custom server probe for a GHE.com tenant URL
+      // 7. Add server card probe for a GHE.com tenant URL
       await gheDialog.getByRole("button", { name: /Plugin store/ }).click();
       await page.getByRole("dialog", { name: "Plugin store" }).getByRole("button", { name: "Add server" }).click();
-      const customDialog = page.getByRole("dialog", { name: "Custom server" });
-      await customDialog.getByPlaceholder("https://mcp.example.com/mcp").fill("https://copilot-api.acme.ghe.com/mcp");
-      await customDialog.getByRole("button", { name: "Check" }).click();
-      await expect(customDialog.getByRole("button", { name: "Set up GitHub Enterprise" })).toBeVisible();
-      await runAxe(".plugin-store");
-      await maybeCapture(theme, customDialog, `after-custom-probe-tenant-${theme}`);
+      const addForm = page.getByRole("form", { name: "Add MCP server" });
+      const serverField = addForm.getByRole("textbox", { name: "Server" });
+      await serverField.fill("https://copilot-api.acme.ghe.com/mcp");
+      await serverField.blur();
+      await expect(addForm.getByRole("button", { name: "Set up GitHub Enterprise" })).toBeVisible();
+      await runAxe(".settings-mcp-add");
+      await maybeCapture(theme, addForm, `after-custom-probe-tenant-${theme}`);
 
       // 8. Installed rows (github.com, GHE.com tenant, signed-out GHES, missing-server GHES)
       await page.evaluate(

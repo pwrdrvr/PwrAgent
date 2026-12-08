@@ -331,4 +331,71 @@ describe("createFactoryAutopilotLanding (Slice 3 seats & automatic enqueue)", ()
     expect(callArg.confirmedQueue).toBeDefined();
     expect(callArg.method).toBe("merge");
   });
+
+  it("blocks automatic merge-queue enqueue when this host is not the singleton Refinery", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-landing-refinery-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    let clock = 1_790_000_000_000;
+    const store = new SqliteFactoryAutopilotStore(db);
+    const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+    const projectKey = "directory:/example/aster";
+    const enqueuePullRequest = vi.fn(async () => ({ status: "queued" as const }));
+    const isRefineryAuthorized = vi.fn(async () => ({
+      authorized: false,
+      detail: "Refinery is pinned to Linux Outpost. This host is in standby.",
+    }));
+    const landing = createFactoryAutopilotLanding(engine, {
+      enqueuePullRequest,
+      isRefineryAuthorized,
+      now: () => ++clock,
+    });
+
+    const pr = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      prNumber: 705,
+      title: "Standby host PR",
+      url: "https://github.com/northwind-labs/Aster/pull/705",
+      policy: makePolicy("enforce"),
+      headOid: HEAD_1,
+      baseOid: BASE_OID,
+      checksState: "passed",
+    });
+    engine.applyEvent(projectKey, pr.run.id, {
+      kind: "review_completed",
+      headOid: HEAD_1,
+      reviewId: "rev-705",
+      findings: [],
+      at: ++clock,
+    });
+
+    const standbyChange: FactoryChangeSummary = {
+      files: [{ path: "packages/shared/src/cache.ts", additions: 12, deletions: 4 }],
+      truncated: false,
+      additions: 12,
+      deletions: 4,
+      changedFiles: 1,
+      visualProof: false,
+    };
+
+    await landing.assessPullRequestRisk({
+      projectKey,
+      runId: pr.run.id,
+      commitOid: HEAD_1,
+      change: standbyChange,
+      evidence: makeEvidence(705, HEAD_1),
+      jevOverrides: { alignment: { points: 1 }, errorDetection: { points: 1 } },
+    });
+
+    expect(isRefineryAuthorized).toHaveBeenCalledTimes(1);
+    expect(enqueuePullRequest).not.toHaveBeenCalled();
+    const after = engine.readRun(projectKey, pr.run.id);
+    expect(after?.queuedInMergeQueue).toBe(false);
+  });
 });

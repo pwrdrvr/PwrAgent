@@ -1,5 +1,5 @@
 import { formatTokenUsageMicrosAsUsd } from "@pwragent/shared/token-usage-pricing";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIcon,
   BranchIcon,
@@ -378,6 +378,23 @@ function ThreadInfoRowLayout(props: {
   const [copied, setCopied] = useState<"branch" | "folder">();
   const copiedTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+  // Keep the scroll container out of Tab order when all facts fit, and make it
+  // keyboard-focusable only when short viewports clamp it into scrolling (WCAG 2.1.1).
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [overflowing, setOverflowing] = useState(false);
+  const syncOverflow = useCallback(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    setOverflowing(element.scrollHeight > element.clientHeight + 1);
+  }, []);
+  useLayoutEffect(syncOverflow, [syncOverflow, props.row, props.actions, props.title]);
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncOverflow);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [syncOverflow]);
   const copyFrom = (fact: "branch" | "folder", copy: (() => void) | undefined) => copy
     ? () => {
         copy();
@@ -404,7 +421,11 @@ function ThreadInfoRowLayout(props: {
     ? Math.min(100, Math.max(0, row.context.totalTokens / row.context.modelContextWindow * 100))
     : 0;
   return (
-    <>
+    <div
+      ref={scrollRef}
+      className="sidebar-thread-card__scroll"
+      tabIndex={overflowing ? 0 : undefined}
+    >
       <div className="pr-status-card__header">
         <span className="thread-info-card__eyebrow">
           <span aria-hidden="true" className={`thread-info-card__dot thread-info-card__dot--${props.dot}`} />
@@ -418,7 +439,11 @@ function ThreadInfoRowLayout(props: {
           <FactTarget
             {...fact("folder")}
             shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
-              row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`
+              copied === "folder"
+                ? "Copied"
+                : row.folders.length === 1
+                  ? "1 folder"
+                  : `${row.folders.length} folders`
             }`}
             action={`Copy ${primary.kind === "worktree" ? "worktree path" : "path"} ${primary.path}`}
             onActivate={copyFrom("folder", props.onCopyFolder)}
@@ -450,7 +475,7 @@ function ThreadInfoRowLayout(props: {
         {row.branch ? (
           <FactTarget
             {...fact("branch")}
-            shows={`${row.branch.name}, ${row.branch.kind}`}
+            shows={`${row.branch.name}, ${copied === "branch" ? "Copied" : row.branch.kind}`}
             action="Copy branch name"
             onActivate={copyFrom("branch", props.onCopyBranch)}
           >
@@ -575,7 +600,7 @@ function ThreadInfoRowLayout(props: {
         ) : null}
       </div>
       {props.actions}
-    </>
+    </div>
   );
 }
 
