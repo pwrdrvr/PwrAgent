@@ -38,10 +38,11 @@ export function resolveCanonicalWorkspacePath(
   candidate: string,
   workspaceRoots: readonly string[],
 ): AcpWorkspacePathResolution {
-  if (workspaceRoots.length === 0) {
+  const validRoots = workspaceRoots.map((root) => root.trim()).filter((root) => root.length > 0);
+  if (validRoots.length === 0) {
     return { allowed: false, reason: "no-workspace-roots" };
   }
-  const baseRoot = workspaceRoots[0]!;
+  const baseRoot = validRoots[0]!;
   const resolvedCandidate = path.isAbsolute(candidate)
     ? path.resolve(candidate)
     : path.resolve(baseRoot, candidate);
@@ -51,7 +52,7 @@ export function resolveCanonicalWorkspacePath(
     return { allowed: false, reason: canonicalCandidate.reason };
   }
 
-  for (const root of workspaceRoots) {
+  for (const root of validRoots) {
     const resolvedRoot = path.resolve(root);
     const canonicalRoot = canonicalizePathStrict(resolvedRoot);
     if (!canonicalRoot.ok) {
@@ -124,7 +125,12 @@ function isInsideCanonicalRoot(candidate: string, root: string): boolean {
   const normalizedCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
   const normalizedRoot = process.platform === "win32" ? root.toLowerCase() : root;
   const relative = path.relative(normalizedRoot, normalizedCandidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return (
+    relative === ""
+    || (relative !== ".."
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative))
+  );
 }
 
 export function sliceTextFileLines(

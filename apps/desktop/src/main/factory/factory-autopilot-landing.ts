@@ -226,6 +226,14 @@ export interface FactoryAutopilotLandingPorts {
   /** Optional provider automation restriction check (defaults to the main evaluator for codex). */
   providerAutomationBlockedReason?: (run: FactoryRun) => string | undefined;
 
+  /**
+   * Optional singleton per-repo Refinery authority check. When provided and
+   * returning `authorized: false`, automatic merge-queue enqueue fails closed.
+   */
+  isRefineryAuthorized?: (
+    run: FactoryRun,
+  ) => Promise<{ authorized: boolean; detail?: string }> | { authorized: boolean; detail?: string };
+
   onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -290,6 +298,25 @@ export function createFactoryAutopilotLanding(
           reason: providerBlocked,
         });
         continue;
+      }
+
+      if (ports.isRefineryAuthorized) {
+        const refinery = await ports.isRefineryAuthorized(run);
+        if (!refinery.authorized) {
+          const reason = refinery.detail || "Refinery authority for this repository is held by another host.";
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "enqueue_failed",
+            headOid: effect.headOid,
+            reason,
+            at: now(),
+          });
+          ports.onError?.("Factory Autopilot skipped autonomous enqueue without Refinery authority", {
+            runId: run.id,
+            prNumber: effect.prNumber,
+            reason,
+          });
+          continue;
+        }
       }
 
       if (ports.readGuards) {

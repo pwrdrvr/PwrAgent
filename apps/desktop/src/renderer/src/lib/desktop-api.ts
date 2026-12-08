@@ -784,10 +784,26 @@ import type {
   ThreadMaintenanceScanStep,
 } from "@pwragent/shared/thread-maintenance";
 import type {
+  CancelFederationPairingRequest,
+  CancelFederationPairingResponse,
+  CheckFederationRoutesRequest,
+  CheckFederationRoutesResponse,
+  ClaimFederationPairingRequest,
+  ClaimFederationPairingResponse,
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
+  FederationPairClaimProgressEvent,
+  FederationPairingEvent,
+  ListFederationPairCandidatesRequest,
+  ListFederationPairCandidatesResponse,
   OpenFederationTailscaleLinkRequest,
   OpenFederationTailscaleLinkResponse,
+  ReadFederationPairingRequest,
+  ReadFederationPairingResponse,
+  StartFederationPairingRequest,
+  StartFederationPairingResponse,
+  UpdateFederationPairingRequest,
+  UpdateFederationPairingResponse,
   OpenFederationWindowRequest,
   OpenFederationWindowResponse,
   ReadFederationActivityRequest,
@@ -1348,6 +1364,33 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openFederationTailscaleLink?: (
     request: OpenFederationTailscaleLinkRequest,
   ) => Promise<OpenFederationTailscaleLinkResponse>;
+  startFederationPairing?: (
+    request?: StartFederationPairingRequest,
+  ) => Promise<StartFederationPairingResponse>;
+  updateFederationPairing?: (
+    request: UpdateFederationPairingRequest,
+  ) => Promise<UpdateFederationPairingResponse>;
+  cancelFederationPairing?: (
+    request?: CancelFederationPairingRequest,
+  ) => Promise<CancelFederationPairingResponse>;
+  readFederationPairing?: (
+    request?: ReadFederationPairingRequest,
+  ) => Promise<ReadFederationPairingResponse>;
+  listFederationPairCandidates?: (
+    request?: ListFederationPairCandidatesRequest,
+  ) => Promise<ListFederationPairCandidatesResponse>;
+  claimFederationPairing?: (
+    request: ClaimFederationPairingRequest,
+  ) => Promise<ClaimFederationPairingResponse>;
+  checkFederationRoutes?: (
+    request?: CheckFederationRoutesRequest,
+  ) => Promise<CheckFederationRoutesResponse>;
+  onFederationPairingEvent?: (
+    callback: (event: FederationPairingEvent) => void,
+  ) => () => void;
+  onFederationPairClaimProgress?: (
+    callback: (event: FederationPairClaimProgressEvent) => void,
+  ) => () => void;
   setCelestialIcon?: (
     request: SetCelestialIconRequest,
   ) => Promise<SetCelestialIconResponse>;
@@ -1709,6 +1752,15 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
   readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
   saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
+  readFactoryFederationPolicies?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesResponse>;
+  setFactoryPeerAutopilotMode?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetPeerAutopilotModeRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactorySetPeerAutopilotModeResponse>;
+  setFactoryRefineryHost?: (
+    request: import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostRequest,
+  ) => Promise<import("@pwragent/shared/factory-refinery").FactoryViewerSetRefineryHostResponse>;
   factoryAutopilot?: <C extends FactoryAutopilotCommand>(request: C) => Promise<FactoryAutopilotCommandResult<C>>;
   factoryDeliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   openFactoryThread?: (reference: string) => Promise<void>;

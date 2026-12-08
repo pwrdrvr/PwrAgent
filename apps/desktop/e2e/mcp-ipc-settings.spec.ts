@@ -11,7 +11,7 @@ test("MCP server URL form accepts local IPC syntax", async () => {
     const page = app.window;
     await page.getByRole("button", { name: "Open settings", exact: true }).click();
     const nav = page.getByRole("navigation", { name: "Settings sections" });
-    await nav.getByRole("button", { name: "Plugins", exact: true }).click();
+    await nav.getByRole("button", { name: "Plugins & MCPs", exact: true }).click();
     // The page header's Add server opens the inline card and focuses Server.
     await page.locator(".settings-head").getByRole("button", { name: "Add server", exact: true }).click();
     const card = page.getByRole("form", { name: "Add MCP server" });

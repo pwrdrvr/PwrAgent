@@ -147,7 +147,7 @@ describe("built-in Sandboxer hosted connection", () => {
           ? f.service.openPwrAgentToolSession({ connectionId: id, scopeKey: "fixture-cleanup", signal: new AbortController().signal })
           : f.service.registerBridge(id, "fixture-thread");
       await expect(registration).rejects.toThrow(
-        "Sandboxer is not connected to PwrAgent. Reauthorize it in Settings → Plugins.",
+        "Sandboxer is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.",
       );
       expect(f.cli).not.toHaveBeenCalled();
     },

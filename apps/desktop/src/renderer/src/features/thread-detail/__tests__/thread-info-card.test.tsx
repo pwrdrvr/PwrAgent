@@ -15,6 +15,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { ThreadChip } from "../ThreadChip";
+import { ThreadInfoCard } from "../ThreadInfoCard";
+import { checkLabelContentNameMatch } from "../../../test/ui-interaction-invariants";
 import {
   clearThreadInfoCostCache,
   readThreadInfoCost,
@@ -357,5 +359,61 @@ describe("thread chip hover card", () => {
 
     expect(screen.queryByRole("tooltip")).toBeNull();
     expect(api.readThreadFamilyPricing).not.toHaveBeenCalled();
+  });
+});
+
+describe("ThreadInfoCard row accessibility invariants", () => {
+  it("preserves WCAG 2.5.3 Label in Name across default, folder-copied, branch-copied, and reset states", () => {
+    vi.useFakeTimers();
+    try {
+      const onCopyFolder = vi.fn();
+      const onCopyBranch = vi.fn();
+      const { container } = render(
+        <ThreadInfoCard
+          link={{ backend: "codex", threadId: THREAD_ID, title: "" }}
+          label="Thread title"
+          info={{
+            facts: threadInfoFacts(summary()),
+            factsState: "ready",
+            cost: { state: "idle" },
+          }}
+          row={{
+            backendLabel: "Codex",
+            folders: [
+              { label: "PwrAgnt", path: "/worktrees/a/PwrAgnt", kind: "worktree" },
+              { label: "docs", path: "/src/docs", kind: "local" },
+            ],
+            machine: { label: "This machine", local: true },
+            branch: { name: "feat/sidebar-card", kind: "worktree" },
+            todos: { count: 2, noun: "to-do", lead: "Verify copy state", unread: 1 },
+          }}
+          onCopyFolder={onCopyFolder}
+          onCopyBranch={onCopyBranch}
+          onShowTodos={vi.fn()}
+        />,
+      );
+
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      const folderButton = container.querySelector<HTMLButtonElement>("button[data-fact='folder']")!;
+      fireEvent.click(folderButton);
+      expect(onCopyFolder).toHaveBeenCalledTimes(1);
+      expect(folderButton).toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      const branchButton = container.querySelector<HTMLButtonElement>("button[data-fact='branch']")!;
+      fireEvent.click(branchButton);
+      expect(onCopyBranch).toHaveBeenCalledTimes(1);
+      expect(branchButton).toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+
+      act(() => {
+        vi.advanceTimersByTime(1200);
+      });
+      expect(branchButton).not.toHaveTextContent("Copied");
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

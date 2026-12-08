@@ -91,6 +91,7 @@ describe("FederationSettings", () => {
     render(<FederationSettings desktopApi={{ ...federationHealthApi(), generateFederationInvite }}
       snapshot={settingsSnapshot()} saving={false} onSettingsChanged={vi.fn(async () => {})}
       onClearSecret={vi.fn(async () => true)} onReplaceSecret={vi.fn(async () => true)} onWriteConfig={vi.fn(async () => true)} />);
+    fireEvent.click(await screen.findByText("Full invites"));
     const access = await screen.findByRole("combobox", { name: "Invite access" });
     expect(access).toHaveAttribute("data-value", "contained");
     fireEvent.click(screen.getByRole("button", { name: "Generate invite" }));
@@ -2052,6 +2053,7 @@ describe("FederationSettings", () => {
     expect(screen.getByText(
       /Enrolled clients keep their own list/,
     )).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Full invites"));
     expect(
       screen.getByRole("button", { name: "Generate invite" }),
     ).toBeEnabled();
@@ -2098,6 +2100,7 @@ describe("FederationSettings", () => {
       /Change them any time; no new invite needed/,
     )).toBeInTheDocument();
     // Only the listening side issues invites.
+    fireEvent.click(screen.getByText("Full invites"));
     expect(
       screen.getByRole("button", { name: "Generate invite" }),
     ).toBeDisabled();

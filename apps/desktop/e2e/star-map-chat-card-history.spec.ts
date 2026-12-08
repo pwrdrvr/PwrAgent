@@ -129,6 +129,7 @@ test.describe("star map chat card history", () => {
       .getByRole("navigation", { name: "Settings sections" })
       .getByRole("button", { name: "Federation", exact: true })
       .click();
+    await window.getByText("Full invites", { exact: true }).click();
     await window.getByLabel("Import invite").fill(gateway.invite);
     await window.getByRole("button", { name: "Import invite" }).click();
     await gateway.waitForConnection(30_000);

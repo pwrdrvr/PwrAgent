@@ -6,6 +6,13 @@ import type {
   FactoryLocalProjectPolicy,
 } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryFederationRepositoryPolicySummary,
+  FactoryPeerConfigurableAutopilotMode,
+  FactoryRefineryMode,
+  FactoryViewerSetPeerAutopilotModeRequest,
+  FactoryViewerSetRefineryHostRequest,
+} from "@pwragent/shared/factory-refinery";
 import {
   resolveEffectiveProjectWorkflow,
   resolveStepPromptText,
@@ -256,6 +263,10 @@ export function FactoryLocalAutopilotPanel(props: {
   onSaveWorkflowLibrary?: (next: FactoryWorkflowLibrarySnapshot) => Promise<void> | void;
   projectSkills?: readonly FactoryProjectSkill[];
   configuredHarnesses?: readonly string[];
+  federationPolicySummary?: FactoryFederationRepositoryPolicySummary;
+  federationPolicyBusy?: boolean;
+  onSetPeerAutopilotMode?: (request: FactoryViewerSetPeerAutopilotModeRequest) => Promise<void> | void;
+  onSetRefineryHost?: (request: FactoryViewerSetRefineryHostRequest) => Promise<void> | void;
 }) {
   const {
     projects,
@@ -272,10 +283,15 @@ export function FactoryLocalAutopilotPanel(props: {
     onSaveWorkflowLibrary,
     projectSkills = [],
     configuredHarnesses = [],
+    federationPolicySummary,
+    federationPolicyBusy,
+    onSetPeerAutopilotMode,
+    onSetRefineryHost,
   } = props;
   const projectSelectId = useId();
   const reviewPolicySelectId = useId();
   const backendSelectId = useId();
+  const refinerySelectId = useId();
   const [showLedger, setShowLedger] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
 
@@ -309,7 +325,70 @@ export function FactoryLocalAutopilotPanel(props: {
     ?? snapshot?.policy.policySource
     ?? (snapshot?.repoPolicyFound || snapshot?.policy.source.found ? "repo" : "local");
   const isRepoOverride = policySource === "repo" || Boolean(snapshot?.repoPolicyFound) || Boolean(snapshot?.policy.source.found);
-  const controlsDisabled = Boolean(busy || isRepoOverride);
+  const isRemoteOnly = Boolean(selectedProject.remoteOnly);
+  const controlsDisabled = Boolean(busy || isRepoOverride || isRemoteOnly);
+
+  const refinerySelectOptions = useMemo<SelectOption<string>[]>(() => {
+    const opts: SelectOption<string>[] = [
+      {
+        value: "auto",
+        label: "Auto-elect (singleton when all peers connected)",
+        description: "Deterministically elects one always-on or lowest-ID eligible host when all peers with this repo are online.",
+      },
+    ];
+    for (const host of federationPolicySummary?.hosts ?? []) {
+      if (!host.hasCheckout && !host.isLocal) continue;
+      if (host.isLocal && isRemoteOnly) continue;
+      const suffix = host.isLocal
+        ? "this machine"
+        : host.status === "connected"
+          ? "connected"
+          : host.status;
+      opts.push({
+        value: `pin:${host.instanceId}`,
+        label: `Pin to ${host.instanceLabel} (${suffix})`,
+        description: host.isAlwaysOn
+          ? "Always-on host — keeps Refinery active even when interactive machines sleep."
+          : "Only this pinned machine executes autonomous merges and unowned-PR triage.",
+      });
+    }
+    const pinnedId = federationPolicySummary?.assignment?.mode === "pinned"
+      ? federationPolicySummary.assignment.hostInstanceId
+      : undefined;
+    if (pinnedId && !opts.some((opt) => opt.value === `pin:${pinnedId}`)) {
+      const label = federationPolicySummary?.assignment?.hostLabel ?? pinnedId;
+      opts.push({
+        value: `pin:${pinnedId}`,
+        label: `Pin to ${label} (offline)`,
+      });
+    }
+    opts.push({
+      value: "disabled",
+      label: "Disabled (no autonomous merges)",
+      description: "No host runs repo-level autonomous merges or unowned-PR triage.",
+    });
+    return opts;
+  }, [federationPolicySummary, isRemoteOnly]);
+
+  const currentRefinerySelectValue = useMemo(() => {
+    const mode = federationPolicySummary?.assignment?.mode ?? federationPolicySummary?.authority.mode ?? "auto";
+    if (mode === "disabled") return "disabled";
+    if (mode === "pinned" && federationPolicySummary?.assignment?.hostInstanceId) {
+      return `pin:${federationPolicySummary.assignment.hostInstanceId}`;
+    }
+    return "auto";
+  }, [federationPolicySummary]);
+
+  const peerPolicyHosts = useMemo(
+    () => (federationPolicySummary?.hosts ?? []).filter(
+      (host) => !host.isLocal && (host.hasCheckout || host.status !== "connected" || !host.supportsRemotePolicy),
+    ),
+    [federationPolicySummary],
+  );
+  const showFederationControls = Boolean(
+    federationPolicySummary
+    && (isRemoteOnly || peerPolicyHosts.length > 0 || (federationPolicySummary.hosts.length > 1)),
+  );
 
   const applyPatch = (patch: FactoryLocalProjectPolicy) => {
     void onUpdateLocalPolicy(selectedProject.key, patch);
@@ -338,10 +417,10 @@ export function FactoryLocalAutopilotPanel(props: {
           <label htmlFor={projectSelectId}>Project</label>
           <span
             className="factory-ap-source-pill"
-            data-source={isRepoOverride ? "repo" : "local"}
+            data-source={isRemoteOnly ? "remote" : isRepoOverride ? "repo" : "local"}
             data-testid="factory-policy-source"
           >
-            {isRepoOverride ? "Repo .pwragent/FACTORY.md" : "Profile"}
+            {isRemoteOnly ? "Remote peer" : isRepoOverride ? "Repo .pwragent/FACTORY.md" : "Profile"}
           </span>
         </div>
         <Select
@@ -358,6 +437,12 @@ export function FactoryLocalAutopilotPanel(props: {
             : "Applies to this project in your local profile."}
         </div>
       </div>
+
+      {isRemoteOnly ? (
+        <p className="factory-ap-override-note" role="status" data-testid="factory-remote-only-policy-note">
+          Remote-only repository — no local checkout on this machine. Toggle Semi-auto per connected peer and assign its Singleton Refinery below.
+        </p>
+      ) : null}
 
       {isRepoOverride ? (
         <p className="factory-ap-override-note" role="status">
@@ -518,6 +603,139 @@ export function FactoryLocalAutopilotPanel(props: {
             ${snapshot.dailySpendCapUsd.toFixed(0)} per day · Today ${snapshot.todaySpendUsd.toFixed(2)}
           </div>
         </div>
+      ) : null}
+
+      {showFederationControls && federationPolicySummary ? (
+        <>
+          {peerPolicyHosts.length > 0 ? (
+            <div className="factory-ap-field" data-testid="factory-peer-semi-auto-section">
+              <div className="factory-ap-field__head">
+                <span className="factory-ap-field__label">Connected peers · Semi-auto</span>
+              </div>
+              <div className="factory-ap-help">
+                Each machine runs Semi-auto only for its own locally owned threads.
+              </div>
+              <div className="factory-ap-federation-list">
+                {peerPolicyHosts.map((host) => {
+                  const hostMode: FactoryPeerConfigurableAutopilotMode =
+                    host.effectiveMode === "observe"
+                      ? "observe"
+                      : host.effectiveMode === "semi_auto" || host.effectiveMode === "enforce"
+                        ? "semi_auto"
+                        : "off";
+                  const hostDisabled = Boolean(
+                    busy
+                    || federationPolicyBusy
+                    || host.repoPolicyFound
+                    || !host.canTogglePolicy
+                    || !onSetPeerAutopilotMode,
+                  );
+                  const statusText = host.status !== "connected"
+                    ? host.status
+                    : !host.supportsRemotePolicy
+                      ? "Update required"
+                      : host.repoPolicyFound
+                        ? "Repo policy"
+                        : !host.canTogglePolicy
+                          ? "Read-only"
+                          : "Connected";
+                  return (
+                    <div
+                      key={host.instanceId}
+                      className="factory-ap-federation-row"
+                      data-testid={`factory-peer-policy-${host.instanceId}`}
+                    >
+                      <div className="factory-ap-federation-row__head">
+                        <span className="factory-ap-federation-row__host">{host.instanceLabel}</span>
+                        <span className="factory-ap-federation-row__meta">{statusText}</span>
+                      </div>
+                      <div
+                        className="factory-segmented factory-segmented--wide"
+                        role="radiogroup"
+                        aria-label={`Autopilot mode on ${host.instanceLabel}`}
+                        title={host.repoPolicyFound ? "Mode is governed by .pwragent/FACTORY.md on this machine." : undefined}
+                      >
+                        {([
+                          ["off", "Off"],
+                          ["observe", "Observe"],
+                          ["semi_auto", "Semi-auto"],
+                        ] as const).map(([value, label]) => (
+                          <button
+                            key={value}
+                            type="button"
+                            role="radio"
+                            aria-checked={hostMode === value}
+                            disabled={hostDisabled}
+                            onClick={() => {
+                              void onSetPeerAutopilotMode?.({
+                                instanceId: host.instanceId,
+                                repositoryKey: federationPolicySummary.repositoryKey,
+                                mode: value,
+                                ...(host.ownerProjectKey ? { ownerProjectKey: host.ownerProjectKey } : {}),
+                              });
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="factory-ap-field" data-testid="factory-refinery-section">
+            <div className="factory-ap-field__head">
+              <label htmlFor={refinerySelectId}>Singleton Refinery host</label>
+              <span
+                className="factory-ap-source-pill"
+                data-role={federationPolicySummary.authority.role}
+                data-testid="factory-refinery-role-pill"
+              >
+                {federationPolicySummary.authority.role === "primary"
+                  ? "Primary"
+                  : federationPolicySummary.authority.role === "disabled"
+                    ? "Disabled"
+                    : "Standby"}
+                {federationPolicySummary.authority.epoch > 0
+                  ? ` · epoch ${federationPolicySummary.authority.epoch}`
+                  : ""}
+              </span>
+            </div>
+            <Select
+              id={refinerySelectId}
+              aria-label="Singleton Refinery host"
+              value={currentRefinerySelectValue}
+              options={refinerySelectOptions}
+              disabled={Boolean(busy || federationPolicyBusy || !onSetRefineryHost)}
+              onChange={(nextValue) => {
+                if (!onSetRefineryHost) return;
+                if (nextValue === "auto" || nextValue === "disabled") {
+                  void onSetRefineryHost({
+                    repositoryKey: federationPolicySummary.repositoryKey,
+                    mode: nextValue as FactoryRefineryMode,
+                  });
+                  return;
+                }
+                if (nextValue.startsWith("pin:")) {
+                  const hostInstanceId = nextValue.slice("pin:".length);
+                  const matchedHost = federationPolicySummary.hosts.find((host) => host.instanceId === hostInstanceId);
+                  void onSetRefineryHost({
+                    repositoryKey: federationPolicySummary.repositoryKey,
+                    mode: "pinned",
+                    hostInstanceId,
+                    ...(matchedHost ? { hostLabel: matchedHost.instanceLabel } : {}),
+                  });
+                }
+              }}
+            />
+            <div className="factory-ap-help" data-testid="factory-refinery-detail">
+              {federationPolicySummary.authority.detail}
+            </div>
+          </div>
+        </>
       ) : null}
 
       <div className="factory-ap-field">

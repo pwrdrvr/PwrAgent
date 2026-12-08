@@ -11289,7 +11289,30 @@ button.stack-display__thread,
    the facts most worth reading whole. */
 .sidebar-thread-card {
   width: 312px;
-  padding-bottom: 8px;
+  padding: 0;
+}
+
+/* Scroll inside the card rather than on `.sidebar-thread-card` itself:
+   `.tooltip-hover-bridge` is a child positioned outside the card's border box,
+   so `overflow` on the outer card would clip the bridge. Subtract the 2px outer
+   border from `--viewport-tooltip-bounds-height` so the card's border box stays
+   below the macOS traffic-light gutter and above the bottom viewport margin. */
+.sidebar-thread-card__scroll {
+  box-sizing: border-box;
+  max-height: calc(var(--viewport-tooltip-bounds-height, calc(100vh - 24px)) - 2px);
+  padding: 12px 14px 8px;
+  border-radius: 7px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.sidebar-thread-card__scroll:focus {
+  outline: none;
+}
+
+.sidebar-thread-card__scroll:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .thread-info-card__eyebrow {
@@ -18407,6 +18430,7 @@ button.stack-display__thread,
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel);
+  scroll-margin-top: 20px;
 }
 
 .settings-panel--collapsible {
@@ -23653,7 +23677,7 @@ button.stack-display__thread,
 }
 
 /*
- * Settings → Plugins, local command (stdio) servers. A label column beside
+ * Settings → Plugins & MCPs, local command (stdio) servers. A label column beside
  * each control, the way the design review lays the form out; the add form's
  * `label` rule is overridden because these fields carry a hint under the name.
  */
@@ -23891,7 +23915,7 @@ button.stack-display__thread,
 }
 
 /*
- * Settings → Plugins, GitHub. Account and server are two-way choices drawn
+ * Settings → Plugins & MCPs, GitHub. Account and server are two-way choices drawn
  * as cards, each carrying its own status line; toolsets are toggle chips.
  * Both are buttons, with the indicator box the local command form's Secret
  * toggle uses, so no native radio or checkbox is drawn.
@@ -30959,6 +30983,30 @@ button.stack-display__thread,
   text-transform: uppercase;
 }
 .tailscale-route__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.tailscale-route__verify strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.pairing-task {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.pairing-task .settings-button-row {
+  padding: 0;
+}
+.pairing-task__meta {
   margin: 0;
   color: var(--text-muted);
   font-size: 12px;

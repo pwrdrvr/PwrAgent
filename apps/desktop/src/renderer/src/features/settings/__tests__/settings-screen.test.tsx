@@ -2138,7 +2138,7 @@ describe("SettingsScreen", () => {
     ]);
     expect(categories).toEqual([
       ["App", ["General", "Keyboard", "Saved Prompts", "Updates", "Applications", "Profiles"]],
-      ["Agents", ["AI Providers", "Plugins", "Agent Presets", "Usage & Pricing"]],
+      ["Agents", ["AI Providers", "Plugins & MCPs", "Agent Presets", "Usage & Pricing"]],
       ["Projects", ["Git", "Worktrees", "Environments", "Factory"]],
       ["Threads", ["Thread Management", "Archived Threads"]],
       ["Remote Access", ["Messaging", "Access Control", "Federation"]],
@@ -10681,7 +10681,7 @@ describe("SettingsScreen", () => {
       "Applications",
       "Profiles",
       "AI Providers",
-      "Plugins",
+      "Plugins & MCPs",
       "Agent Presets",
       "Usage & Pricing",
       "Git",
@@ -10706,7 +10706,7 @@ describe("SettingsScreen", () => {
     ).map((button) => button.getAttribute("aria-label"));
     expect(caretLabels).toEqual([
       "Expand AI Providers",
-      "Expand Plugins",
+      "Expand Plugins & MCPs",
       "Expand Git",
       "Expand Messaging",
       "Expand Federation",
@@ -10717,7 +10717,7 @@ describe("SettingsScreen", () => {
       within(nav).queryByRole("button", { name: "MCP Gateway" }),
     ).not.toBeInTheDocument();
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     expect(
       within(nav).getByRole("button", { name: "MCP Gateway" }),
@@ -10799,7 +10799,7 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
     const sublist = document.getElementById("settings-nav-sublist-plugins")!;
     expect(
@@ -10839,9 +10839,9 @@ describe("SettingsScreen", () => {
     );
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
-    fireEvent.click(within(nav).getByRole("button", { name: "Plugins" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "Plugins & MCPs" }));
 
     // The pane opens at the gateway section, so that child holds the marker
     // -- the contract Plugins has always had, with two children now.
@@ -10849,7 +10849,7 @@ describe("SettingsScreen", () => {
       within(nav).getByRole("button", { name: "MCP Gateway" }),
     ).toHaveAttribute("aria-current", "page");
     expect(
-      within(nav).getByRole("button", { name: "Plugins" }),
+      within(nav).getByRole("button", { name: "Plugins & MCPs" }),
     ).not.toHaveAttribute("aria-current");
   });
 
@@ -10871,7 +10871,7 @@ describe("SettingsScreen", () => {
     render(<SettingsScreen settings={settings} onClose={() => undefined} />);
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
     fireEvent.click(
-      within(nav).getByRole("button", { name: "Expand Plugins" }),
+      within(nav).getByRole("button", { name: "Expand Plugins & MCPs" }),
     );
 
     expect(
@@ -10929,11 +10929,11 @@ describe("SettingsScreen", () => {
         (label) => label.textContent,
       ),
     ).toEqual([
+      "Pairing",
       "Configuration",
       "Tailscale",
       "Capabilities",
       "Encryption",
-      "Invites",
       "Connection",
       "Instances",
       "Activity",
@@ -10953,7 +10953,7 @@ describe("SettingsScreen", () => {
     expect(
       within(nav).getByRole("button", { name: "Cloudflare Access" }),
     ).toHaveAttribute("aria-current", "page");
-    for (const sub of ["configuration", "encryption", "invites", "connection", "instances", "activity", "tailscale"]) {
+    for (const sub of ["pairing", "configuration", "encryption", "connection", "instances", "activity", "tailscale"]) {
       expect(
         document.querySelector(`[aria-controls="settings-section-federation-${sub}-body"]`),
       ).not.toBeNull();
@@ -11002,10 +11002,10 @@ describe("SettingsScreen", () => {
   });
 
   it.each([
-    ["disabled", "Join with an invite"],
-    ["client", "Join with an invite"],
-    ["gateway", "Invite another computer"],
-  ] as const)("opens and focuses Invites from Tailscale in %s mode without changing settings", async (mode, actionName) => {
+    ["disabled", "Enter a pairing code", "Connect to another computer"],
+    ["client", "Enter a pairing code", "Connect to another computer"],
+    ["gateway", "Show a pairing code", "Pair a computer"],
+  ] as const)("opens the guided pairing dialog from Tailscale in %s mode without changing settings", async (mode, actionName, dialogTitle) => {
     const snapshot = createSnapshot();
     snapshot.federation.mode = { value: mode, source: "config" };
     snapshot.federation.listenHost = { value: "0.0.0.0", source: "config" };
@@ -11020,6 +11020,12 @@ describe("SettingsScreen", () => {
         desktopApi={{
           importFederationInvite,
           generateFederationInvite,
+          readFederationPairing: async () => ({ session: null }),
+          listFederationPairCandidates: async () => ({
+            candidates: [],
+            offlineCount: 0,
+            unavailable: { deviceState: "not-installed" },
+          }),
           readFederationTailscaleStatus: async () => ({
             status: {
               installed: true,
@@ -11035,22 +11041,16 @@ describe("SettingsScreen", () => {
         }}
       />,
     );
-    const action = await screen.findByRole("button", { name: actionName });
-    const header = document.querySelector<HTMLElement>(
-      '[aria-controls="settings-section-federation-invites-body"]',
+    const tailscaleSection = document.querySelector<HTMLElement>(
+      ".tailscale-setup-panel",
     )!;
+    const action = await within(tailscaleSection).findByRole("button", {
+      name: actionName,
+    });
     fireEvent.click(action);
-    expect(within(screen.getByRole("navigation", { name: "Settings sections" }))
-      .getByRole("button", { name: "Invites" })).toHaveAttribute("aria-current", "page");
-    expect(header).toHaveFocus();
-
-    // An operator can scroll back to Tailscale with Invites still selected.
-    fireEvent.click(header);
-    expect(header).toHaveAttribute("aria-expanded", "false");
-    action.focus();
-    fireEvent.click(action);
-    expect(header).toHaveAttribute("aria-expanded", "true");
-    expect(header).toHaveFocus();
+    expect(
+      await screen.findByRole("dialog", { name: dialogTitle }),
+    ).toBeInTheDocument();
     expect(settings.writeConfig).not.toHaveBeenCalled();
     expect(importFederationInvite).not.toHaveBeenCalled();
     expect(generateFederationInvite).not.toHaveBeenCalled();
@@ -11851,7 +11851,7 @@ describe("SettingsScreen", () => {
       ok: false as const,
       problem: "looks_like_stdio" as const,
       message:
-        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins.",
+        "That is a command, not a URL. Add it as a local command instead; a person sets those up in Settings → Plugins & MCPs.",
     }));
     const createMcpConnection = vi.fn(async () => ({
       connection: localCommandConnection(),

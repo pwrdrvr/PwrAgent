@@ -8,7 +8,7 @@ import { describeGithubMcpAccount, githubMcpAccountHeadline } from "./github-mcp
 
 /**
  * One wording for the Codex MCP sign-in enum, shared by every surface that
- * renders it: the Settings → Plugins → MCPs pane and the thread rail's MCP
+ * renders it: the Settings → Plugins & MCPs pane and the thread rail's MCP
  * inventory panel.
  *
  * Two rules the previous per-surface copies broke:
@@ -85,7 +85,7 @@ export function formatMcpAuthStatus(status: CodexMcpAuthStatus): string {
 /**
  * The same chip for a PwrAgent-managed connection.
  *
- * Settings → Plugins lists both kinds of server one above the other, and they
+ * Settings → Plugins & MCPs lists both kinds of server one above the other, and they
  * used to describe one state in two dialects: a Codex server with no
  * credentials read `Sign-in required` while a managed one in the same position
  * read `Not set up`, and a working one read `Signed in` in one list and

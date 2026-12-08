@@ -1540,7 +1540,7 @@ describe("Composer", () => {
 
     await waitFor(() => expect(onShowNotice).toHaveBeenCalledWith(expect.objectContaining({
       title: "Linear images not attached",
-      message: expect.stringContaining("Connect Linear in Settings → Plugins"),
+      message: expect.stringContaining("Connect Linear in Settings → Plugins & MCPs"),
     })));
   });
 

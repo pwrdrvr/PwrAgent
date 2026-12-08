@@ -5,9 +5,19 @@ import { TranscriptSubscribers } from "./transcript-subscribers";
 import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
 import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
 import type {
+  FactoryPeerProjectsRequest,
+  FactoryPeerProjectsResponse,
   FactoryPeerPrStatesRequest,
   FactoryPeerPrStatesResponse,
 } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryPeerPoliciesRequest,
+  FactoryPeerPoliciesResponse,
+  FactorySetPeerAutopilotModeRequest,
+  FactorySetPeerAutopilotModeResponse,
+  FactorySyncRefineryAssignmentRequest,
+  FactorySyncRefineryAssignmentResponse,
+} from "@pwragent/shared/factory-refinery";
 import type {
   FactoryAdvanceLocalStepRequestPayload,
   FactoryAdvanceLocalStepResultPayload,
@@ -46,6 +56,8 @@ import {
   readFederationThreadDependencyProvenance,
 } from "../app-server/thread-dependencies-federation";
 import { pushResumableBlob, type ResumableBlobTransport } from "@pwragent/federation/federation-blob-sender";
+import type { CloudflareOriginProbes } from "@pwragent/federation/cloudflare-origin-probes";
+import type { FederationPairingSessions } from "@pwragent/federation/federation-pairing";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
 import type { ThreadTodoFeedDelta, ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, FEDERATION_OPERATOR_QUESTION_METHODS,
@@ -895,6 +907,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_git_actions_v1",
   "questionnaire_answer_images_v1",
   "factory_federation_v1",
+  "factory_federation_v2",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -1580,6 +1593,10 @@ export class DesktopFederationRuntime {
     openLocalPullRequest: (
       request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
     ) => Promise<FactoryOpenLocalPrResultPayload>;
+    listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
+    readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
+    setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
+    syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
   };
 
   setFactoryPeerHandler(
@@ -1593,6 +1610,10 @@ export class DesktopFederationRuntime {
           openLocalPullRequest: (
             request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
           ) => Promise<FactoryOpenLocalPrResultPayload>;
+          listPeerProjects?: (request: FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
+          readPeerPolicies?: (request: FactoryPeerPoliciesRequest) => Promise<FactoryPeerPoliciesResponse>;
+          setPeerAutopilotMode?: (request: FactorySetPeerAutopilotModeRequest) => Promise<FactorySetPeerAutopilotModeResponse>;
+          syncRefineryAssignment?: (request: FactorySyncRefineryAssignmentRequest) => Promise<FactorySyncRefineryAssignmentResponse>;
         }
       | undefined,
   ): void {
@@ -2008,6 +2029,7 @@ export class DesktopFederationRuntime {
   private blobLifetime = new AbortController();
   private lastConnectionError?: string;
   private lastConnectionFailureKind?: "auth" | "replaced" | "transport";
+  private pairingSessions?: FederationPairingSessions;
   private cloudflareSignInRequiredEndpoint?: string;
   private cloudflareSignInPending = false;
   private cloudflareSignInExpiring?: { endpoint: string; expiresAt: number };
@@ -2532,6 +2554,22 @@ export class DesktopFederationRuntime {
           ? `The gateway listens on ${bound}, which the Cloudflare tunnel cannot reach. Listen on 127.0.0.1 or 0.0.0.0.`
           : "Enable the gateway on the selected port, listening on 127.0.0.1 or 0.0.0.0, before Cloudflare setup or validation.");
     }
+    return this.server.securityProbes;
+  }
+
+  /**
+   * Attaches the in-memory short-code pairing coordinator so the active
+   * gateway HTTP listener serves `/pwragent-pair` and `/pwragent-federation/pair`
+   * and notifies pairing completion when Noise IK enrollment finishes.
+   */
+  setPairingSessions(sessions: FederationPairingSessions | undefined): void {
+    this.pairingSessions = sessions;
+    this.server?.setPairingSessions(sessions);
+  }
+
+  /** Returns the active gateway listener's probe registry regardless of bind host. */
+  gatewaySecurityProbes(): CloudflareOriginProbes | undefined {
+    if (this.stopping || !this.server) return undefined;
     return this.server.securityProbes;
   }
 
@@ -5250,6 +5288,7 @@ export class DesktopFederationRuntime {
         cloudflareEnabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
         store: this.store(),
         noiseStatic,
+        pairingSessions: this.pairingSessions,
         onConnection: (connection) => this.registerGatewayConnection(connection),
         onDisconnect: (connection) => this.unregisterGatewayConnection(connection),
         onPeerReplaced: (info) => {
@@ -9894,6 +9933,42 @@ function localBackendOperations(
         throw new Error("Factory remote PR opening is unavailable on this instance.");
       }
       return await handler.openLocalPullRequest(request);
+    },
+    async listFactoryPeerProjects(
+      request: FactoryPeerProjectsRequest = { includeUntracked: true },
+    ): Promise<FactoryPeerProjectsResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.listPeerProjects) {
+        throw new Error("Factory peer project discovery is unavailable on this instance.");
+      }
+      return await handler.listPeerProjects(request);
+    },
+    async readFactoryPeerPolicies(
+      request: FactoryPeerPoliciesRequest,
+    ): Promise<FactoryPeerPoliciesResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.readPeerPolicies) {
+        throw new Error("Factory peer policy reads are unavailable on this instance.");
+      }
+      return await handler.readPeerPolicies(request);
+    },
+    async setFactoryPeerAutopilotMode(
+      request: FactorySetPeerAutopilotModeRequest,
+    ): Promise<FactorySetPeerAutopilotModeResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.setPeerAutopilotMode) {
+        throw new Error("Factory peer Autopilot control is unavailable on this instance.");
+      }
+      return await handler.setPeerAutopilotMode(request);
+    },
+    async syncFactoryRefineryAssignment(
+      request: FactorySyncRefineryAssignmentRequest,
+    ): Promise<FactorySyncRefineryAssignmentResponse> {
+      const handler = getDesktopFederationRuntime().getFactoryPeerHandler();
+      if (!handler?.syncRefineryAssignment) {
+        throw new Error("Factory Refinery assignment sync is unavailable on this instance.");
+      }
+      return await handler.syncRefineryAssignment(request);
     },
   };
 }

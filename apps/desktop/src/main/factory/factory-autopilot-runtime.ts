@@ -13,6 +13,7 @@ import {
   parseFactoryWorkflowMarkdown,
   type ParsedFactoryPolicy,
 } from "@pwragent/owner-core/factory-policy";
+import { isFactoryProjectKey, isRemoteFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   FACTORY_POLICY_PATH,
@@ -535,7 +536,7 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
   const input = asRecord(rawRequest);
   const action = requireText(input.action, "action", 64);
   const projectKey = requireText(input.projectKey, "projectKey", 4096);
-  if (!projectKey.startsWith("directory:")) {
+  if (!isFactoryProjectKey(projectKey)) {
     throw new Error("Select a registered Factory project.");
   }
   switch (action) {
@@ -1201,6 +1202,19 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+    if (isRemoteFactoryProjectKey(projectKey)) {
+      const result = parseFactoryPolicy(
+        undefined,
+        {
+          ref: "refs/remotes/origin/main",
+          commitOid: "0000000000000000000000000000000000000000",
+          found: false,
+        },
+        options.readLocalPolicy?.(projectKey),
+      );
+      if (!options.requireExactHeadReview?.()) return result;
+      return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
+    }
     const projectDir = await resolveProjectDir(projectKey);
     if (!projectDir) {
       throw new Error("Select a registered first-party Factory project.");
@@ -1402,7 +1416,12 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         return { tracked: parsed.tracked };
       case "update_local_policy":
         requireLease();
-        if (!options.updateLocalPolicy || !await resolveProjectDir(parsed.projectKey)) throw new Error("Registered project required.");
+        if (
+          !options.updateLocalPolicy
+          || (!isRemoteFactoryProjectKey(parsed.projectKey) && !await resolveProjectDir(parsed.projectKey))
+        ) {
+          throw new Error("Registered project required.");
+        }
         await options.updateLocalPolicy(parsed.projectKey, parsed.patch);
         return await buildSnapshot(parsed.projectKey);
       case "snapshot":

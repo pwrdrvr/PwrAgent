@@ -12,6 +12,11 @@ import {
   registerThreadHandoffIpc,
 } from "./federation-thread-handoff";
 import { disposeThreadEvacuationIpc, registerThreadEvacuationIpc } from "./federation-thread-evacuation";
+import {
+  disposeFederationPairingIpc,
+  invalidateFederationRouteChecks,
+  registerFederationPairingIpc,
+} from "./federation-pairing";
 import type {
   ReadFederationActivityRequest,
   ConfigureFederationTailscaleRequest,
@@ -130,6 +135,7 @@ export function registerFederationIpcHandlers(): void {
   registerComposerFilePushIpc();
   registerThreadHandoffIpc();
   registerThreadEvacuationIpc();
+  registerFederationPairingIpc();
   for (const channel of [
     FEDERATION_READ_ACTIVITY_CHANNEL,
     FEDERATION_RESET_ACTIVITY_CHANNEL,
@@ -304,6 +310,7 @@ export function registerFederationIpcHandlers(): void {
       request: ConfigureFederationTailscaleRequest,
     ): Promise<ConfigureFederationTailscaleResponse> => {
       const result = await getFederationTailscaleService().configure(request);
+      invalidateFederationRouteChecks();
       const advertisedEndpointsPreview = await readAdvertisedEndpointsPreview(
         result.status,
       );
@@ -605,5 +612,6 @@ export function disposeFederationIpcHandlers(): void {
   disposeComposerFilePushIpc();
   disposeThreadHandoffIpc();
   disposeThreadEvacuationIpc();
+  disposeFederationPairingIpc();
   rendererSubscriptionCleanupIds.clear();
 }

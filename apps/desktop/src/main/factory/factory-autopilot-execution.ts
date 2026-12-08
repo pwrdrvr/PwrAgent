@@ -42,6 +42,14 @@ export interface FactoryAutopilotExecutionPorts {
     brief: string;
   }): Promise<{ threadId: string; threadRef: string } | undefined>;
 
+  /**
+   * Optional singleton per-repo Refinery authority check for repo-level intake
+   * and unowned issue execution (`start_spec`, `start_builder`, `start_verifier`).
+   */
+  isRefineryAuthorized?: (
+    run: FactoryRun,
+  ) => Promise<{ authorized: boolean; detail?: string }> | { authorized: boolean; detail?: string };
+
   onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
   onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
@@ -112,6 +120,12 @@ export function createFactoryAutopilotExecution(
 
   async function executeEffect(run: FactoryRun, effect: FactoryAutopilotSideEffect): Promise<void> {
     if (run.policy.autopilot.mode !== "enforce") return;
+    if (ports.isRefineryAuthorized) {
+      const refinery = await ports.isRefineryAuthorized(run);
+      if (!refinery.authorized) {
+        return;
+      }
+    }
 
     if (effect.kind === "start_spec") {
       if (startedSpecs.has(run.id)) return;

@@ -39,7 +39,7 @@ function about(cleanupOnPrClose: boolean, keepCredentialsOut: boolean) {
 /**
  * The launchpad's Boat tile: an ad until a key is stored, then a switch.
  *
- * Sign-in happens in Settings → Plugins, so every unfinished step sends the
+ * Sign-in happens in Settings → Plugins & MCPs, so every unfinished step sends the
  * operator to Boat's row there. Status comes from the connection list; it
  * is read again on window focus, after a failed read, and when main
  * announces a Boat change.

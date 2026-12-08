@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import fc from "fast-check";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { query } from "@anthropic-ai/claude-agent-sdk";
@@ -26,6 +26,7 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import * as desktopSettings from "../settings/desktop-settings-singleton";
+import { waitForWorkspaceTurn } from "./helpers/model-request-workspace-turn";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { contentText, deliveredProjectRules, projectInstructionFile } from "./fixtures/model-request-project-rules";
 
@@ -1153,6 +1154,23 @@ async function exerciseToolReuse({
   } finally { stop(); }
 }
 
+describe("workspace benchmark Git configuration", () => {
+  const overrides = { GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" };
+
+  beforeAll(() => {
+    for (const [key, value] of Object.entries(overrides)) vi.stubEnv(key, value);
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("preserves caller overrides through benchmark setup", () => {
+    const { GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM } = process.env;
+    expect({ GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM }).toEqual(overrides);
+  });
+});
+
 async function captureModelRequests(
   scenario: BenchmarkCase,
   codexExecutable: string,
@@ -1406,13 +1424,14 @@ async function captureModelRequests(
         if (phase === "post-compact") {
           const { threadId } = sessions[0]!;
           await registry.compactThread({ backend: provider, threadId });
-          await vi.waitFor(() => expect(terminal.get(threadId)?.[index]).toBe("turn/completed"), { timeout: 15_000 });
+          await waitForWorkspaceTurn(registry, { backend: provider, threadId }, terminal, index);
           terminal.get(threadId)!.pop();
         }
         const turns = sessions.map(({ name, threadId }) => ({ text: workspacePrompt(name, phase), threadId }));
         await Promise.all(turns.map(async ({ threadId, text }) => {
-          await registry!.startTurn({ backend: provider, threadId, input: [{ type: "text", text }] });
-          await vi.waitFor(() => expect(terminal.get(threadId)?.[index]).toBe("turn/completed"), { timeout: 15_000 });
+          const identity = { backend: provider, threadId };
+          await registry!.startTurn({ ...identity, input: [{ type: "text", text }] });
+          await waitForWorkspaceTurn(registry!, identity, terminal, index);
         }));
         const requests = endpoint.requests.slice(offset);
         offset = endpoint.requests.length;
@@ -1437,7 +1456,7 @@ async function captureModelRequests(
           const completed = terminal.get(threadId)?.length ?? 0;
           const first = endpoint.requests.length;
           await registry!.startTurn({ backend: antigravity, threadId, input: [{ type: "text", text }] });
-          await vi.waitFor(() => expect(terminal.get(threadId)?.[completed]).toBe("turn/completed"), { timeout: 15_000 });
+          await waitForWorkspaceTurn(registry!, { backend: antigravity, threadId }, terminal, completed);
           return endpoint.requests.slice(first);
         };
         const toolPrompt = "Check the scoped PwrAgent tools.";

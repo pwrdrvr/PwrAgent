@@ -148,10 +148,12 @@ function inspectGrokUseToolPermission(params: {
     servers?.registeredNames && servers.registeredNames.size > 0,
   );
   const pwragentRegistered = Boolean(servers?.registeredNames?.has(PWRAGENT_TOOL_NAMESPACE));
+  const uniqueAgentNames = servers ? new Set(servers.agentNames) : undefined;
   const onlyPwrAgentServer =
     pwragentRegistered
-    && servers !== undefined
-    && new Set(servers.agentNames).size === 1;
+    && uniqueAgentNames !== undefined
+    && uniqueAgentNames.size === 1
+    && uniqueAgentNames.has(PWRAGENT_TOOL_NAMESPACE);
 
   if (!rawToolName) {
     return {

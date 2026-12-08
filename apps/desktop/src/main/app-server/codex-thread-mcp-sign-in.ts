@@ -44,7 +44,7 @@ export async function signInCodexThreadServer(
   try {
     const launch = async () => {
       const { authorizationUrl, loginId } = await login({ name, threadId, environmentId });
-      if (!loginId) throw new Error("This Codex version cannot confirm a thread-scoped login. Use Settings → Plugins.");
+      if (!loginId) throw new Error("This Codex version cannot confirm a thread-scoped login. Use Settings → Plugins & MCPs.");
       providerAttempt.bind(loginId);
       if (!current) return;
       if (!/^https?:\/\//i.test(authorizationUrl) || !isSafeExternalOpenUrl(authorizationUrl)) {
