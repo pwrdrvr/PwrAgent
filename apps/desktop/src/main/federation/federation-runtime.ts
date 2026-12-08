@@ -1144,14 +1144,13 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
 
 /** A local event as this owner sends it to a federated viewer. */
 export function projectLocalEventForFederation(event: AgentEvent, ownerInstanceId: FederationInstanceId): AgentEvent {
-  if (event.navigationPullRequestKeyAliases || event.federationLocalOnly) {
-    const {
-      navigationPullRequestKeyAliases: _localAliases,
-      federationLocalOnly: _localOnly,
-      ...federatedEvent
-    } = event;
-    event = federatedEvent;
-  }
+  // Rebuild from the exhaustive Federation policy allowlist so owner-local and
+  // viewer-attached fields can never leak across egress hops.
+  event = {
+    backend: event.backend,
+    notification: event.notification,
+    ...pickFederatedAgentEventFields(event),
+  };
   // Grok command descriptions and skill paths can come from files outside the
   // thread. Each viewer reads its replacement through the owner's file policy.
   if (event.backend === "acp:grok" && event.notification.method === "thread/availableCommands/updated") {

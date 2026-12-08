@@ -17,9 +17,17 @@ export type FederationStreamPayload = PlanStreamFrame & {
   accountingPatch?: { baseSequence: number; changes: Change[] };
 };
 
+export type AgentEventFederationPolicy =
+  | "core"
+  | "federated"
+  | "local_only"
+  | "viewer_attached";
+
 /**
  * Exhaustive Federation transport policy for every `AgentEvent` field.
- * Adding a field to `AgentEvent` fails typecheck until it is classified here.
+ * Adding a field to `AgentEvent` fails typecheck until it is classified here,
+ * and `pickFederatedAgentEventFields` derives both its return type and runtime
+ * key list directly from this table.
  */
 export const AGENT_EVENT_FEDERATION_POLICY = {
   backend: "core",
@@ -33,29 +41,33 @@ export const AGENT_EVENT_FEDERATION_POLICY = {
   federationLocalOnly: "local_only",
   federationTarget: "viewer_attached",
   rendererActivityEntry: "viewer_attached",
-} as const satisfies Record<
-  keyof AgentEvent,
-  "core" | "federated" | "local_only" | "viewer_attached"
->;
+} as const satisfies Record<keyof AgentEvent, AgentEventFederationPolicy>;
+
+export type FederatedAgentEventKey = {
+  [K in keyof typeof AGENT_EVENT_FEDERATION_POLICY]: (typeof AGENT_EVENT_FEDERATION_POLICY)[K] extends "federated"
+    ? K
+    : never;
+}[keyof typeof AGENT_EVENT_FEDERATION_POLICY];
+
+const FEDERATED_AGENT_EVENT_KEYS = (
+  Object.keys(AGENT_EVENT_FEDERATION_POLICY) as Array<keyof AgentEvent>
+).filter(
+  (key): key is FederatedAgentEventKey =>
+    AGENT_EVENT_FEDERATION_POLICY[key] === "federated",
+);
 
 /** Copies every owner-authored metadata field allowed across Federation hops. */
 export function pickFederatedAgentEventFields(
   event: Partial<AgentEvent>,
-): Pick<
-  AgentEvent,
-  | "relatedReviewTurnId"
-  | "navigationDirectoryScope"
-  | "errorNoticeContext"
-  | "usagePricingAt"
-  | "rendererImageParts"
-> {
-  return {
-    ...(event.relatedReviewTurnId ? { relatedReviewTurnId: event.relatedReviewTurnId } : {}),
-    ...(event.navigationDirectoryScope ? { navigationDirectoryScope: event.navigationDirectoryScope } : {}),
-    ...(event.errorNoticeContext ? { errorNoticeContext: event.errorNoticeContext } : {}),
-    ...(event.usagePricingAt !== undefined ? { usagePricingAt: event.usagePricingAt } : {}),
-    ...(event.rendererImageParts !== undefined ? { rendererImageParts: event.rendererImageParts } : {}),
-  };
+): Pick<AgentEvent, FederatedAgentEventKey> {
+  const picked: Pick<AgentEvent, FederatedAgentEventKey> = {};
+  for (const key of FEDERATED_AGENT_EVENT_KEYS) {
+    const value = event[key];
+    if (value === undefined) continue;
+    if (key === "relatedReviewTurnId" && !value) continue;
+    (picked as Record<string, unknown>)[key] = value;
+  }
+  return picked;
 }
 
 function equal(left: Json, right: Json): boolean {
