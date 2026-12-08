@@ -797,6 +797,7 @@ import type {
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
   FederationPairClaimProgressEvent,
+  FederationPairingDeepLinkPayload,
   FederationPairingEvent,
   ListFederationPairCandidatesRequest,
   ListFederationPairCandidatesResponse,
@@ -1394,6 +1395,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => () => void;
   onFederationPairClaimProgress?: (
     callback: (event: FederationPairClaimProgressEvent) => void,
+  ) => () => void;
+  consumeFederationPairingDeepLink?: () => Promise<{
+    payload: FederationPairingDeepLinkPayload | null;
+  }>;
+  onFederationPairingDeepLink?: (
+    callback: (payload: FederationPairingDeepLinkPayload) => void,
   ) => () => void;
   setCelestialIcon?: (
     request: SetCelestialIconRequest,

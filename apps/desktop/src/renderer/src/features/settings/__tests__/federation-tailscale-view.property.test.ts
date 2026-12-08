@@ -231,27 +231,45 @@ describe("federation-tailscale-view properties", () => {
     ]);
   });
 
-  it("routeCheckView chip precedence invariant: never claims In use without a connection, never claims Verified on mismatch, and Configured is always muted", () => {
+  it("routeCheckView chip precedence invariant across local and remote confirmations: never claims In use without a connection, never claims Verified on mismatch, and Configured is always muted", () => {
+    const probeArb = fc.record({
+      status: fc.constantFrom(
+        "verified" as const,
+        "wrong-server" as const,
+        "not-answering" as const,
+      ),
+      remoteStatus: fc.constantFrom(
+        undefined,
+        "verified" as const,
+        "wrong-server" as const,
+        "not-answering" as const,
+      ),
+    });
+
     fc.assert(
       fc.property(
         fc.constantFrom("direct" as const, "serve" as const),
         fc.boolean(),
         fc.boolean(),
-        fc.array(
-          fc.constantFrom(
-            "verified" as const,
-            "wrong-server" as const,
-            "not-answering" as const,
-          ),
-          { maxLength: 3 },
-        ),
+        fc.array(probeArb, { maxLength: 3 }),
         fc.integer({ min: 0, max: 3 }),
-        (routeKind, stalePort, checking, probeStatuses, connCount) => {
-          const probes = probeStatuses.map((status, idx) => ({
+        (routeKind, stalePort, checking, probeSpecs, connCount) => {
+          const peerId = "pwr_55555555-5555-4555-8555-555555555555" as const;
+          const probes = probeSpecs.map((spec, idx) => ({
             kind: routeKind === "serve" ? ("serve" as const) : ("direct-ipv4" as const),
             url: `http://100.64.0.${idx + 1}:47830/`,
-            status,
+            status: spec.status,
             checkedAt: "2026-12-08T17:00:00.000Z",
+            ...(spec.remoteStatus
+              ? {
+                  remoteConfirmation: {
+                    status: spec.remoteStatus,
+                    peerId,
+                    peerLabel: "Travel MacBook",
+                    checkedAt: "2026-12-08T17:00:00.000Z",
+                  },
+                }
+              : {}),
           }));
           const attributedConnections = Array.from({ length: connCount }, (_, idx) => ({
             peerId: `peer-${idx}`,
@@ -280,18 +298,30 @@ describe("federation-tailscale-view properties", () => {
             expect(view.chipTone).toBe("warn");
             return;
           }
-          if (probeStatuses.includes("wrong-server")) {
+          const hasAnyWrongServer = probeSpecs.some(
+            (p) => p.status === "wrong-server" || p.remoteStatus === "wrong-server",
+          );
+          if (hasAnyWrongServer) {
             expect(view.chipLabel).toBe("Wrong server");
             expect(view.chipTone).toBe("err");
             expect(view.chipLabel).not.toBe("Verified here");
+            expect(view.chipLabel).not.toBe("Verified remotely");
             return;
           }
-          if (probeStatuses.includes("not-answering")) {
+          const hasRemoteVerified = probeSpecs.some(
+            (p) => p.remoteStatus === "verified",
+          );
+          if (hasRemoteVerified) {
+            expect(view.chipLabel).toBe("Verified remotely");
+            expect(view.chipTone).toBe("ok");
+            return;
+          }
+          if (probeSpecs.some((p) => p.status === "not-answering")) {
             expect(view.chipLabel).toBe("Not answering");
             expect(view.chipTone).toBe("warn");
             return;
           }
-          if (probeStatuses.includes("verified")) {
+          if (probeSpecs.some((p) => p.status === "verified")) {
             expect(view.chipLabel).toBe("Verified here");
             expect(view.chipTone).toBe("ok");
             return;
@@ -307,5 +337,86 @@ describe("federation-tailscale-view properties", () => {
       ),
       { numRuns: 100 },
     );
+  });
+
+  it("promotes routeCheckView to Verified remotely when a peer confirms reachability and warns when remote check fails", () => {
+    const checkedAt = new Date().toISOString();
+    const peerId = "pwr_55555555-5555-4555-8555-555555555555" as const;
+
+    const remoteVerified = routeCheckView({
+      routeKind: "direct",
+      listenPort: 47830,
+      checking: false,
+      attributedConnections: [],
+      probes: [
+        {
+          kind: "direct-dns",
+          url: "http://mac-studio.tail4f2a.ts.net:47830/",
+          status: "verified",
+          checkedAt,
+          remoteConfirmation: {
+            status: "verified",
+            peerId,
+            peerLabel: "Travel MacBook",
+            checkedAt,
+          },
+        },
+      ],
+    });
+    expect(remoteVerified.chipLabel).toBe("Verified remotely");
+    expect(remoteVerified.chipTone).toBe("ok");
+    expect(remoteVerified.verifyText).toContain("Confirmed from Travel MacBook");
+
+    const remoteBlocked = routeCheckView({
+      routeKind: "direct",
+      listenPort: 47830,
+      checking: false,
+      attributedConnections: [],
+      probes: [
+        {
+          kind: "direct-dns",
+          url: "http://mac-studio.tail4f2a.ts.net:47830/",
+          status: "verified",
+          checkedAt,
+          remoteConfirmation: {
+            status: "not-answering",
+            peerId,
+            peerLabel: "Travel MacBook",
+            checkedAt,
+            reason: "timeout",
+          },
+        },
+      ],
+    });
+    expect(remoteBlocked.chipLabel).toBe("Verified here");
+    expect(remoteBlocked.showCheckAgain).toBe(true);
+    expect(remoteBlocked.verifyText).toContain("Travel MacBook couldn't reach");
+
+    // Local self-check fails (e.g. hairpin NAT) while remote peer cryptographically confirms reachability.
+    const remoteOnlyVerified = routeCheckView({
+      routeKind: "direct",
+      listenPort: 47830,
+      checking: false,
+      attributedConnections: [],
+      probes: [
+        {
+          kind: "direct-dns",
+          url: "http://mac-studio.tail4f2a.ts.net:47830/",
+          status: "not-answering",
+          reason: "timeout",
+          checkedAt,
+          remoteConfirmation: {
+            status: "verified",
+            peerId,
+            peerLabel: "Travel MacBook",
+            checkedAt,
+          },
+        },
+      ],
+    });
+    expect(remoteOnlyVerified.chipLabel).toBe("Verified remotely");
+    expect(remoteOnlyVerified.chipTone).toBe("ok");
+    expect(remoteOnlyVerified.verifyText).toContain("Confirmed from Travel MacBook");
+    expect(remoteOnlyVerified.verifyText).not.toContain("also verified from this computer");
   });
 });

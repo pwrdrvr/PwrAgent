@@ -3,12 +3,16 @@ import type {
   FederationEndpointStatus,
   FederationPairCandidate,
   FederationPairClaimProgressEvent,
+  FederationPairingDeepLinkPayload,
   FederationPeerRole,
   FederationTailscaleAppVariant,
   FederationTailscaleDeviceState,
   FederationTailscaleDiagnosticCode,
 } from "@pwragent/shared/contracts/federation";
-import { normalizePairingCode } from "@pwragent/shared/federation-pairing";
+import {
+  formatPairingCode,
+  normalizePairingCode,
+} from "@pwragent/shared/federation-pairing";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { DesktopSettingsState } from "../useDesktopSettings";
 import {
@@ -47,13 +51,19 @@ const FALLBACK_CONNECT_POLL_MS = 250;
 export function FederationPairJoinFlow(props: {
   settings: DesktopSettingsState;
   desktopApi?: DesktopApi;
+  initialPrefill?: FederationPairingDeepLinkPayload;
   onClose: () => void;
   onOpenConnectionSection?: () => void;
   fallbackConnectWaitMs?: number;
   fallbackConnectPollMs?: number;
 }) {
-  const { settings, desktopApi, onClose, onOpenConnectionSection } = props;
+  const { settings, desktopApi, initialPrefill, onClose, onOpenConnectionSection } = props;
   const currentMode = settings.snapshot?.federation.mode.value ?? "disabled";
+  const initialPrefillHost = initialPrefill?.host.trim() ?? "";
+  const initialPrefillCode = initialPrefill?.code
+    ? formatPairingCode(initialPrefill.code)
+    : "";
+  const hasInitialPrefill = Boolean(initialPrefillHost && initialPrefillCode);
 
   const [step, setStep] = useState<FederationPairJoinStep>("input");
   const [loadingCandidates, setLoadingCandidates] = useState(true);
@@ -68,9 +78,10 @@ export function FederationPairJoinFlow(props: {
 
   const [selectedCandidateId, setSelectedCandidateId] = useState<
     string | "manual" | undefined
-  >(undefined);
-  const [manualAddress, setManualAddress] = useState("");
-  const [codeValue, setCodeValue] = useState("");
+  >(hasInitialPrefill ? "manual" : undefined);
+  const [manualAddress, setManualAddress] = useState(initialPrefillHost);
+  const [codeValue, setCodeValue] = useState(initialPrefillCode);
+  const [prefilledFromLink, setPrefilledFromLink] = useState(hasInitialPrefill);
   const [ambiguousCharWarning, setAmbiguousCharWarning] = useState(false);
   const [fallbackOpen, setFallbackOpen] = useState(false);
   const [fullInviteText, setFullInviteText] = useState("");
@@ -92,53 +103,123 @@ export function FederationPairJoinFlow(props: {
   }>();
 
   const activeClaimIdRef = useRef<string | undefined>(undefined);
+  const prefillActiveRef = useRef<boolean>(hasInitialPrefill);
+  const prefillHostRef = useRef<string>(initialPrefillHost);
+  const selectedCandidateIdRef = useRef<string | "manual" | undefined>(
+    hasInitialPrefill ? "manual" : undefined,
+  );
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const pendingFocusRafRef = useRef<number | undefined>(undefined);
   const deviceListRef = useRef<HTMLDivElement>(null);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const codeInputRef = useRef<HTMLInputElement>(null);
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const connectBtnRef = useRef<HTMLButtonElement>(null);
   const doneBtnRef = useRef<HTMLButtonElement>(null);
 
+  const cancelPendingFocus = useCallback(() => {
+    if (pendingFocusRafRef.current !== undefined) {
+      cancelAnimationFrame(pendingFocusRafRef.current);
+      pendingFocusRafRef.current = undefined;
+    }
+  }, []);
+
+  const scheduleFocus = useCallback(
+    (fn: () => void) => {
+      cancelPendingFocus();
+      pendingFocusRafRef.current = requestAnimationFrame(() => {
+        pendingFocusRafRef.current = undefined;
+        if (mountedRef.current) {
+          fn();
+        }
+      });
+    },
+    [cancelPendingFocus],
+  );
+
+  const selectCandidate = useCallback((next: string | "manual" | undefined) => {
+    selectedCandidateIdRef.current = next;
+    setSelectedCandidateId(next);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelPendingFocus();
+    };
+  }, [cancelPendingFocus]);
+
   const loadCandidates = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    cancelPendingFocus();
     if (!desktopApi?.listFederationPairCandidates) {
       setLoadingCandidates(false);
       setUnavailable({ deviceState: "not-installed" });
+      if (prefillActiveRef.current) {
+        scheduleFocus(() => connectBtnRef.current?.focus());
+      }
       return;
     }
     setLoadingCandidates(true);
     try {
       const response = await desktopApi.listFederationPairCandidates({});
+      if (!mountedRef.current || seq !== loadSeqRef.current) {
+        return;
+      }
       setCandidates(response.candidates);
       setOfflineCount(response.offlineCount);
       setTailnetName(response.tailnetName);
       setUnavailable(response.unavailable);
+      if (prefillActiveRef.current) {
+        prefillActiveRef.current = false;
+        const prefillLower = prefillHostRef.current.toLowerCase();
+        const matching = !response.unavailable
+          ? response.candidates.find(
+              (c) =>
+                c.hostName.toLowerCase() === prefillLower
+                || c.dnsName?.toLowerCase() === prefillLower
+                || c.ipv4?.toLowerCase() === prefillLower,
+            )
+          : undefined;
+        selectCandidate(matching ? matching.id : "manual");
+        scheduleFocus(() => connectBtnRef.current?.focus());
+        return;
+      }
       if (!response.unavailable) {
         const autoSelected = autoSelectJoinCandidate(response.candidates);
-        if (autoSelected) {
-          setSelectedCandidateId(autoSelected);
-          requestAnimationFrame(() => codeInputRef.current?.focus());
-        } else {
-          setSelectedCandidateId((prev) =>
-            prev === "manual"
-              || (prev && response.candidates.some((c) => c.id === prev))
-              ? prev
-              : undefined,
-          );
-          requestAnimationFrame(() => {
-            const firstRadio = deviceListRef.current?.querySelector<HTMLButtonElement>(
-              '[role="radio"]',
-            );
-            firstRadio?.focus();
-          });
+        const prev = selectedCandidateIdRef.current;
+        const preservedUserSelection =
+          prev === "manual"
+          || Boolean(prev && response.candidates.some((c) => c.id === prev));
+        if (!preservedUserSelection) {
+          selectCandidate(autoSelected);
+          if (autoSelected) {
+            scheduleFocus(() => codeInputRef.current?.focus());
+          } else {
+            scheduleFocus(() => {
+              const firstRadio = deviceListRef.current?.querySelector<HTMLButtonElement>(
+                '[role="radio"]',
+              );
+              firstRadio?.focus();
+            });
+          }
         }
       } else {
-        requestAnimationFrame(() => addressInputRef.current?.focus());
+        scheduleFocus(() => addressInputRef.current?.focus());
       }
     } catch {
+      if (!mountedRef.current || seq !== loadSeqRef.current) {
+        return;
+      }
       setUnavailable({ deviceState: "unknown" });
     } finally {
-      setLoadingCandidates(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoadingCandidates(false);
+      }
     }
-  }, [desktopApi]);
+  }, [cancelPendingFocus, desktopApi, scheduleFocus, selectCandidate]);
 
   useEffect(() => {
     void loadCandidates();
@@ -462,6 +543,7 @@ export function FederationPairJoinFlow(props: {
           Cancel
         </button>
         <button
+          ref={connectBtnRef}
           type="button"
           className="guided-setup__btn guided-setup__btn--primary"
           aria-busy={importingInvite || undefined}
@@ -549,15 +631,19 @@ export function FederationPairJoinFlow(props: {
           unavailable={unavailable}
           selectedCandidateId={selectedCandidateId}
           onSelectCandidate={(id) => {
-            setSelectedCandidateId(id);
+            prefillActiveRef.current = false;
+            cancelPendingFocus();
+            selectCandidate(id);
             setError((prev) => (prev?.field === "computer" ? undefined : prev));
             if (id === "manual") {
-              requestAnimationFrame(() => addressInputRef.current?.focus());
+              scheduleFocus(() => addressInputRef.current?.focus());
             }
           }}
           onRefreshCandidates={() => void loadCandidates()}
           manualAddress={manualAddress}
           onChangeManualAddress={(value) => {
+            prefillActiveRef.current = false;
+            cancelPendingFocus();
             setManualAddress(value);
             setError((prev) => (prev?.field === "computer" ? undefined : prev));
           }}
@@ -575,6 +661,18 @@ export function FederationPairJoinFlow(props: {
             setError(undefined);
             requestAnimationFrame(() => fallbackTextareaRef.current?.focus());
           }}
+          onPastePairingUri={({ host, code }) => {
+            prefillActiveRef.current = true;
+            prefillHostRef.current = host;
+            selectCandidate("manual");
+            setManualAddress(host);
+            setCodeValue(formatPairingCode(code));
+            setPrefilledFromLink(true);
+            setAmbiguousCharWarning(false);
+            setError(undefined);
+            requestAnimationFrame(() => connectBtnRef.current?.focus());
+          }}
+          prefilledFromLink={prefilledFromLink}
           onSubmit={() => void handleSubmit()}
           ambiguousCharWarning={ambiguousCharWarning}
           error={error}

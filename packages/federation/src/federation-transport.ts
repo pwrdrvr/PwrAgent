@@ -384,6 +384,16 @@ export type FederationGatewayWebSocketServerOptions = {
   /** Operational switch for Cloudflare ingress, independent of local federation. */
   cloudflareEnabled?: () => boolean;
   /**
+   * Cryptographic verifier for `cf-access-jwt-assertion` headers on
+   * Cloudflare-proxied short-code pairing requests. When unset or returning
+   * false, every Cloudflare-proxied pairing request receives 404 so plain
+   * Cloudflare Tunnels without verified Access JWTs never expose pairing.
+   */
+  verifyCloudflareAccessAssertion?: (params: {
+    token: string;
+    request: http.IncomingMessage;
+  }) => Promise<boolean> | boolean;
+  /**
    * Gateway's Noise static keypair. When set, every connection runs a Noise_IK
    * handshake (responder role) before auth, and all frames are encrypted. When
    * unset, the transport runs in plaintext "tunnel" mode (confidentiality is
@@ -754,9 +764,29 @@ export class FederationGatewayWebSocketServer {
     response: http.ServerResponse,
     action: PairingHttpAction,
   ): Promise<void> {
-    if (hasCloudflareIngressHeaders(request)) {
-      writePairingHttpResponse(response, { status: 404 });
-      return;
+    const cloudflareIngress = hasCloudflareIngressHeaders(request);
+    if (cloudflareIngress) {
+      const verifier = this.options.verifyCloudflareAccessAssertion;
+      const rawAssertion = request.headers["cf-access-jwt-assertion"];
+      const token = typeof rawAssertion === "string" ? rawAssertion.trim() : "";
+      let verified = false;
+      if (
+        this.options.cloudflareEnabled?.() !== false
+        && typeof verifier === "function"
+        && isLoopbackAddress(request.socket.remoteAddress)
+        && token.length > 0
+      ) {
+        try {
+          verified = (await verifier({ token, request })) === true;
+        } catch {
+          verified = false;
+        }
+      }
+      if (response.writableEnded || response.destroyed) return;
+      if (!verified) {
+        writePairingHttpResponse(response, { status: 404 });
+        return;
+      }
     }
     const method = (request.method ?? "GET").toUpperCase();
     const coordinator = this.pairingSessions;
@@ -806,7 +836,13 @@ export class FederationGatewayWebSocketServer {
       );
       return;
     }
-    const remoteAddress = request.socket.remoteAddress;
+    const reportedClient = cloudflareIngress
+      ? request.headers["cf-connecting-ip"]
+      : undefined;
+    const remoteAddress =
+      typeof reportedClient === "string" && net.isIP(reportedClient.trim())
+        ? reportedClient.trim()
+        : request.socket.remoteAddress;
     const result = action === "start"
       ? coordinator.handleStart({ body: parsed.body, remoteAddress })
       : await coordinator.handleClaim({ body: parsed.body, remoteAddress });

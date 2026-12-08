@@ -139,6 +139,7 @@ export class CloudflareApi {
 
 export type AccessApplication = {
   id: string;
+  aud?: string;
   domain?: string;
   type?: string;
   destinations?: Array<{ uri?: string; type?: string }>;

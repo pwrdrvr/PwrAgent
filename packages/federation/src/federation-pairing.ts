@@ -885,12 +885,66 @@ export type PairingHelloClassification =
   | { kind: "open"; version: number }
   | { kind: "not-open" }
   | { kind: "version"; reportedVersion?: number }
+  | { kind: "auth-required"; reason?: string }
   | { kind: "wrong-server" };
+
+function isCloudflareAccessAuthChallenge(params: {
+  status: number;
+  isHttps: boolean;
+  getHeader: (name: string) => string | null;
+  bodyText?: string;
+}): boolean {
+  if (!params.isHttps) {
+    return false;
+  }
+  if (params.status >= 300 && params.status < 400) {
+    const location = params.getHeader("location")?.toLowerCase() ?? "";
+    return (
+      location.includes(".cloudflareaccess.com")
+      || location.includes("/cdn-cgi/access/login")
+    );
+  }
+  if (params.status === 401 || params.status === 403) {
+    if (params.bodyText?.includes("Cloudflare ingress is disabled.")) {
+      return false;
+    }
+    const wwwAuth = params.getHeader("www-authenticate")?.toLowerCase() ?? "";
+    const server = params.getHeader("server")?.toLowerCase() ?? "";
+    const hasCfAccessHeader =
+      params.getHeader("cf-access-domain") !== null
+      || params.getHeader("cf-access-authenticated-user-email") !== null
+      || wwwAuth.includes("cf-access")
+      || wwwAuth.includes("cloudflare");
+    if (hasCfAccessHeader) {
+      return true;
+    }
+    const hasCfRay = params.getHeader("cf-ray") !== null;
+    if (
+      hasCfRay
+      && (params.status === 401
+        || server.includes("cloudflare")
+        || wwwAuth.includes("bearer")
+        || (params.bodyText?.toLowerCase().includes("cloudflare access") ?? false))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isHttpsUrl(url: string): boolean {
+  try {
+    return new URL(url).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export function classifyPairingHelloResponse(params: {
   status: number;
   headers: { get(name: string): string | null } | Record<string, string | undefined>;
   bodyText: string;
+  isHttps?: boolean;
 }): PairingHelloClassification {
   const getHeader = (name: string): string | null => {
     if (typeof (params.headers as { get?: unknown }).get === "function") {
@@ -908,6 +962,16 @@ export function classifyPairingHelloResponse(params: {
     && getHeader(PAIRING_CLOSED_HEADER)?.trim().toLowerCase() === PAIRING_CLOSED_HEADER_VALUE
   ) {
     return { kind: "not-open" };
+  }
+  if (
+    isCloudflareAccessAuthChallenge({
+      status: params.status,
+      isHttps: params.isHttps === true,
+      getHeader,
+      bodyText: params.bodyText,
+    })
+  ) {
+    return { kind: "auth-required" };
   }
   if (params.status !== 200) {
     return { kind: "wrong-server" };
@@ -945,6 +1009,8 @@ export async function probePairingHello(params: {
   fetchImpl?: PairingFetch;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional edge auth headers (attached only on `https://` requests). */
+  headers?: Record<string, string>;
 }): Promise<PairingHelloProbeResult> {
   const fetchImpl = params.fetchImpl ?? globalThis.fetch;
   const controller = new AbortController();
@@ -960,10 +1026,16 @@ export async function probePairingHello(params: {
     }
     params.signal.addEventListener("abort", onParentAbort, { once: true });
   }
+  const httpsTarget = isHttpsUrl(params.baseUrl);
+  const requestHeaders: Record<string, string> = {
+    ...(httpsTarget && params.headers ? params.headers : {}),
+    Accept: "application/json",
+  };
   try {
     const response = await fetchImpl(params.baseUrl, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers: requestHeaders,
+      ...(httpsTarget ? { redirect: "manual" as const } : {}),
       signal: controller.signal,
     });
     const bodyText = await response.text();
@@ -971,6 +1043,7 @@ export async function probePairingHello(params: {
       status: response.status,
       headers: response.headers,
       bodyText,
+      isHttps: httpsTarget,
     });
   } catch (error) {
     return {
@@ -1000,7 +1073,8 @@ export type PairingHandshakeClientResult =
         | "wrong-code"
         | "locked"
         | "expired"
-        | "rate-limited";
+        | "rate-limited"
+        | "auth-required";
       attemptsLeft?: number;
       reason?: string;
     };
@@ -1013,6 +1087,8 @@ export async function runFederationPairingHandshake(params: {
   signal?: AbortSignal;
   /** Minimum scrypt N accepted from host (tests may pass a smaller bound). */
   minKdfN?: number;
+  /** Optional edge auth headers (attached only on `https://` requests). */
+  headers?: Record<string, string>;
 }): Promise<PairingHandshakeClientResult> {
   const normalized = normalizePairingCode(params.code);
   if (normalized.kind !== "code" || !normalized.valid) {
@@ -1020,6 +1096,8 @@ export async function runFederationPairingHandshake(params: {
   }
   const fetchImpl = params.fetchImpl ?? globalThis.fetch;
   const base = params.baseUrl.replace(/\/+$/, "");
+  const httpsTarget = isHttpsUrl(base);
+  const authHeaders = httpsTarget && params.headers ? params.headers : undefined;
   const clientPair = generateKeyPairSync("x25519");
   const clientEphemeralRaw = rawPublicKey(clientPair.publicKey);
 
@@ -1044,9 +1122,11 @@ export async function runFederationPairingHandshake(params: {
       const response = await fetchImpl(url, {
         method: "POST",
         headers: {
+          ...(authHeaders ?? {}),
           "Content-Type": "application/json",
           Accept: "application/json",
         },
+        ...(httpsTarget ? { redirect: "manual" as const } : {}),
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -1085,6 +1165,16 @@ export async function runFederationPairingHandshake(params: {
     if (startJson?.error === "expired") return { ok: false, errorCode: "expired" };
     if (startJson?.error === "locked") return { ok: false, errorCode: "locked" };
     return { ok: false, errorCode: "not-open" };
+  }
+  if (
+    isCloudflareAccessAuthChallenge({
+      status: startRes.response.status,
+      isHttps: httpsTarget,
+      getHeader: (name) => startRes.response.headers.get(name),
+      bodyText: startRes.text,
+    })
+  ) {
+    return { ok: false, errorCode: "auth-required" };
   }
   if (startRes.response.status === 429) {
     return { ok: false, errorCode: "rate-limited" };
@@ -1174,6 +1264,16 @@ export async function runFederationPairingHandshake(params: {
           ? claimJson.attemptsLeft
           : undefined,
     };
+  }
+  if (
+    isCloudflareAccessAuthChallenge({
+      status: claimRes.response.status,
+      isHttps: httpsTarget,
+      getHeader: (name) => claimRes.response.headers.get(name),
+      bodyText: claimRes.text,
+    })
+  ) {
+    return { ok: false, errorCode: "auth-required" };
   }
   if (claimRes.response.status === 429) {
     return { ok: false, errorCode: "rate-limited" };

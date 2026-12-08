@@ -1,12 +1,14 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  buildFederationPairingUri,
   FEDERATION_PAIRING_CODE_ALPHABET,
   FEDERATION_PAIRING_CODE_LENGTH,
   formatPairingCode,
   formatPairingCodeInputWithCaret,
   normalizePairAddress,
   normalizePairingCode,
+  parseFederationPairingUri,
   spellPairingCodeForAria,
 } from "../federation-pairing";
 
@@ -212,6 +214,84 @@ describe("federation pairing code & address normalization (property + examples)"
         }
       }),
       { numRuns: 100 },
+    );
+  });
+
+  it("round-trips valid pwragent://pair URIs and rejects hostile or malformed URIs", () => {
+    const uri = buildFederationPairingUri({
+      host: "studio.tail4f2a.ts.net",
+      code: "k7m4r9t2",
+    });
+    expect(uri).toBe("pwragent://pair?host=studio.tail4f2a.ts.net&code=K7M4-R9T2");
+    expect(parseFederationPairingUri(uri!)).toEqual({
+      host: "studio.tail4f2a.ts.net",
+      code: "K7M4R9T2",
+      formattedCode: "K7M4-R9T2",
+    });
+
+    const httpsUri = buildFederationPairingUri({
+      host: "https://gateway.example.com",
+      code: "K7M4-R9T2",
+    });
+    expect(httpsUri).toBe(
+      "pwragent://pair?host=https%3A%2F%2Fgateway.example.com&code=K7M4-R9T2",
+    );
+    expect(parseFederationPairingUri(httpsUri!)).toEqual({
+      host: "https://gateway.example.com",
+      code: "K7M4R9T2",
+      formattedCode: "K7M4-R9T2",
+    });
+
+    // Reject hostile / malformed URIs.
+    expect(parseFederationPairingUri("https://pair?host=mac&code=K7M4-R9T2")).toBeUndefined();
+    expect(parseFederationPairingUri("pwragent://other?host=mac&code=K7M4-R9T2")).toBeUndefined();
+    expect(parseFederationPairingUri("pwragent://pair/extra?host=mac&code=K7M4-R9T2")).toBeUndefined();
+    expect(parseFederationPairingUri("pwragent://user:pass@pair?host=mac&code=K7M4-R9T2")).toBeUndefined();
+    expect(parseFederationPairingUri("pwragent://pair?host=javascript:alert(1)&code=K7M4-R9T2")).toBeUndefined();
+    expect(parseFederationPairingUri("pwragent://pair?host=mac&code=0000-1111")).toBeUndefined();
+    expect(parseFederationPairingUri("pwragent://pair?host=mac&code=K7M4")).toBeUndefined();
+
+    // Property: every generated valid host+code pair round-trips cleanly.
+    const validCodeArb = fc
+      .array(fc.constantFrom(...FEDERATION_PAIRING_CODE_ALPHABET.split("")), {
+        minLength: FEDERATION_PAIRING_CODE_LENGTH,
+        maxLength: FEDERATION_PAIRING_CODE_LENGTH,
+      })
+      .map((chars) => chars.join(""));
+    const validHostArb = fc.constantFrom(
+      "mac-studio",
+      "studio.tail4f2a.ts.net",
+      "100.64.0.9:47830",
+      "https://gateway.example.com",
+      "[fd7a:115c:a1e0::1]:47830",
+    );
+    fc.assert(
+      fc.property(validHostArb, validCodeArb, (host, code) => {
+        const built = buildFederationPairingUri({ host, code });
+        expect(built).toBeDefined();
+        const parsed = parseFederationPairingUri(built!);
+        expect(parsed).toEqual({
+          host,
+          code,
+          formattedCode: formatPairingCode(code),
+        });
+      }),
+      { numRuns: 40 },
+    );
+
+    // Property: arbitrary strings never parse into an invalid code or invalid host.
+    fc.assert(
+      fc.property(fc.string({ maxLength: 120 }), (raw) => {
+        const parsed = parseFederationPairingUri(raw);
+        if (!parsed) return;
+        expect(normalizePairAddress(parsed.host).kind).toBe("candidates");
+        const norm = normalizePairingCode(parsed.code);
+        expect(norm.kind).toBe("code");
+        if (norm.kind === "code") {
+          expect(norm.valid).toBe(true);
+        }
+      }),
+      { numRuns: 80 },
     );
   });
 });

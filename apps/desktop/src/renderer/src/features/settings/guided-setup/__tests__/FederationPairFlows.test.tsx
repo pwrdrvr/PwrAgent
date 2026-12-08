@@ -12,6 +12,7 @@ import type { DesktopSettingsState } from "../../useDesktopSettings";
 import { FederationPairHostFlow } from "../FederationPairHostFlow";
 import { FederationPairJoinFlow } from "../FederationPairJoinFlow";
 import {
+  buildHostPairAddresses,
   formatCoarsePairingRemaining,
   mapJoinClaimError,
 } from "../federation-pair-flow";
@@ -476,5 +477,440 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
     expect(formatCoarsePairingRemaining(45_000)).toBe("< 1 min left");
     expect(formatCoarsePairingRemaining(25_000)).toBe("< 30 s left");
     expect(formatCoarsePairingRemaining(0)).toBe("Expired");
+
+    const authRequired = mapJoinClaimError({
+      errorCode: "auth-required",
+      hostName: "gateway.example.com",
+      reason: "Sign in required.",
+    });
+    expect(authRequired.tone).toBe("warn");
+    expect(authRequired.openFallback).toBe(true);
+    expect(authRequired.message).toMatch(/Cloudflare Access/i);
+
+    const withCf = buildHostPairAddresses({
+      listenHost: "127.0.0.1",
+      listenPort: 47830,
+      cloudflarePublicUrl: "wss://gateway.example.com/custom-path",
+    });
+    expect(withCf).toEqual([
+      {
+        id: "cloudflare-access",
+        address: "https://gateway.example.com/custom-path",
+        routeLabel: "Cloudflare Access",
+      },
+    ]);
+  });
+
+  it("reports remote wrong-server note on Host step 2 and preserves user selection across Refresh after deep-link prefill", async () => {
+    // 1. Host step 2 shows remote wrong-server explanation instead of generic firewall note.
+    const hostSettings = makeSettingsState({ mode: "gateway", listenHost: "0.0.0.0" });
+    const hostApi: Partial<DesktopApi> = {
+      readFederationTailscaleStatus: vi.fn().mockResolvedValue({
+        status: makeRunningTailscale(),
+        advertisedEndpointsPreview: ["ws://100.64.0.9:47830"],
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "gateway", role: "gateway", listenUrl: "ws://0.0.0.0:47830", peers: [] },
+      }),
+      readFederationPairing: vi.fn().mockResolvedValue({
+        session: makeOpenSession({ code: "K7M4R9T2", formattedCode: "K7M4-R9T2" }),
+      }),
+      checkFederationRoutes: vi.fn().mockResolvedValue({
+        checkedAt: new Date().toISOString(),
+        results: [
+          {
+            kind: "direct-dns",
+            url: "http://mac-studio.tail4f2a.ts.net:47830/",
+            status: "verified",
+            checkedAt: new Date().toISOString(),
+            remoteConfirmation: {
+              status: "wrong-server",
+              peerId: "pwr_55555555-5555-4555-8555-555555555555",
+              peerLabel: "Travel MacBook",
+              checkedAt: new Date().toISOString(),
+            },
+          },
+        ],
+      }),
+      onFederationPairingEvent: vi.fn(() => () => undefined),
+    };
+
+    const { unmount } = render(
+      <FederationPairHostFlow
+        settings={hostSettings}
+        desktopApi={hostApi as DesktopApi}
+        startAt="code"
+        onClose={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByText(/Something answered when Travel MacBook checked this route/i),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Cloudflare Access/i)).toBeNull();
+    unmount();
+
+    // 2. Join flow Refresh after deep-link prefill does NOT clobber user's device choice.
+    const joinSettings = makeSettingsState({ mode: "disabled" });
+    const listCandidates = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          id: "ts-peer-0",
+          hostName: "mac-studio",
+          dnsName: "mac-studio.tail4f2a.ts.net",
+          ipv4: "100.64.0.9",
+          os: "macOS",
+          showingCode: true,
+        },
+        {
+          id: "ts-peer-1",
+          hostName: "linux-builder",
+          dnsName: "linux-builder.tail4f2a.ts.net",
+          ipv4: "100.64.0.10",
+          os: "linux",
+          showingCode: false,
+        },
+      ],
+      offlineCount: 0,
+      tailnetName: "example.ts.net",
+    });
+    render(
+      <FederationPairJoinFlow
+        settings={joinSettings}
+        desktopApi={{
+          listFederationPairCandidates: listCandidates,
+          readFederationHealth: vi.fn().mockResolvedValue({
+            health: { mode: "disabled", role: "disabled", peers: [] },
+          }),
+          onFederationPairClaimProgress: vi.fn(() => () => undefined),
+        } as DesktopApi}
+        initialPrefill={{ host: "mac-studio.tail4f2a.ts.net", code: "K7M4-R9T2" }}
+        onClose={vi.fn()}
+      />,
+    );
+    const linuxRadio = await screen.findByRole("radio", { name: /linux-builder/i });
+    fireEvent.click(linuxRadio);
+    expect(linuxRadio.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(listCandidates).toHaveBeenCalledTimes(2);
+    });
+    expect(
+      screen.getByRole("radio", { name: /linux-builder/i }).getAttribute("aria-checked"),
+    ).toBe("true");
+  });
+
+  it("renders optional QR code encoding pwragent://pair URI and shows Verified remotely chip when peer confirms reachability", async () => {
+    const settings = makeSettingsState({ mode: "gateway", listenHost: "0.0.0.0" });
+    const session = makeOpenSession({ code: "K7M4R9T2", formattedCode: "K7M4-R9T2" });
+    const copyTextMock = vi.fn().mockResolvedValue(undefined);
+    const desktopApi: Partial<DesktopApi> = {
+      readFederationTailscaleStatus: vi.fn().mockResolvedValue({
+        status: makeRunningTailscale(),
+        advertisedEndpointsPreview: ["ws://100.64.0.9:47830"],
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "gateway", role: "gateway", listenUrl: "ws://0.0.0.0:47830", peers: [] },
+      }),
+      readFederationPairing: vi.fn().mockResolvedValue({
+        session,
+        fullInvite: "pwragent-federation:eyJ2ZXJzaW9uIjoxfQ",
+      }),
+      checkFederationRoutes: vi.fn().mockResolvedValue({
+        checkedAt: new Date().toISOString(),
+        results: [
+          {
+            kind: "direct-dns",
+            url: "http://mac-studio.tail4f2a.ts.net:47830/",
+            status: "verified",
+            checkedAt: new Date().toISOString(),
+            remoteConfirmation: {
+              status: "verified",
+              peerId: "pwr_55555555-5555-4555-8555-555555555555",
+              peerLabel: "Travel MacBook",
+              checkedAt: new Date().toISOString(),
+            },
+          },
+        ],
+      }),
+      copyText: copyTextMock,
+      onFederationPairingEvent: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairHostFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        startAt="code"
+        onClose={vi.fn()}
+      />,
+    );
+
+    const qrToggle = await screen.findByRole("button", { name: "Show QR code" });
+    expect(qrToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("Verified remotely")).toBeTruthy();
+    expect(screen.getByText(/Confirmed remotely from Travel MacBook/i)).toBeTruthy();
+
+    fireEvent.click(qrToggle);
+    expect(
+      screen.getByRole("button", { name: "Hide QR code" }).getAttribute("aria-expanded"),
+    ).toBe("true");
+    const qrImg = screen.getByAltText(
+      /QR code for pairing with mac-studio\.tail4f2a\.ts\.net/i,
+    ) as HTMLImageElement;
+    expect(qrImg.src.startsWith("data:image/svg+xml,")).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    await waitFor(() => {
+      expect(copyTextMock).toHaveBeenCalledWith(
+        "pwragent://pair?host=mac-studio.tail4f2a.ts.net&code=K7M4-R9T2",
+      );
+    });
+  });
+
+  it("prefills Join flow from a pwragent://pair deep link without auto-submitting until user clicks Connect", async () => {
+    const settings = makeSettingsState({ mode: "disabled" });
+    const claimFederationPairing = vi.fn().mockResolvedValue({
+      ok: true,
+      result: "connected",
+      gatewayInstanceId: "pwr_11111111-1111-4111-8111-111111111111",
+      gatewayLabel: "Mac Studio",
+      permissionRole: "contained",
+      endpoint: "ws://mac-studio.tail4f2a.ts.net:47830",
+      helloReachedHost: true,
+    });
+    const desktopApi: Partial<DesktopApi> = {
+      listFederationPairCandidates: vi.fn().mockResolvedValue({
+        candidates: [
+          {
+            id: "ts-peer-0",
+            hostName: "mac-studio",
+            dnsName: "mac-studio.tail4f2a.ts.net",
+            ipv4: "100.64.0.9",
+            os: "macOS",
+            showingCode: true,
+          },
+        ],
+        offlineCount: 0,
+        tailnetName: "example.ts.net",
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "disabled", role: "disabled", peers: [] },
+      }),
+      claimFederationPairing,
+      onFederationPairClaimProgress: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairJoinFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        initialPrefill={{
+          host: "mac-studio.tail4f2a.ts.net",
+          code: "K7M4-R9T2",
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(
+      await screen.findByText(/Prefilled from a pairing link/i),
+    ).toBeTruthy();
+    const codeInput = screen.getByLabelText("Pairing code") as HTMLInputElement;
+    expect(codeInput.value).toBe("K7M4-R9T2");
+    // Must NEVER auto-submit without explicit user confirmation.
+    expect(claimFederationPairing).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await waitFor(() => {
+      expect(claimFederationPairing).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Connected to Mac Studio" }),
+    ).toBeTruthy();
+  });
+
+  it("does not revert Host flow back to Step 1 if initial mount IPC resolves after the user clicks Start pairing", async () => {
+    const settings = makeSettingsState({ mode: "disabled", listenHost: "127.0.0.1" });
+    let resolveInitialTailscale!: (value: { status: FederationTailscaleStatus }) => void;
+    const initialTailscalePromise = new Promise<{ status: FederationTailscaleStatus }>(
+      (resolve) => {
+        resolveInitialTailscale = resolve;
+      },
+    );
+    const readFederationTailscaleStatus = vi
+      .fn()
+      .mockReturnValueOnce(initialTailscalePromise)
+      .mockResolvedValue({
+        status: makeRunningTailscale({ serve: { state: "off", funnel: false } }),
+      });
+
+    const session: FederationPairingSessionSnapshot = {
+      id: "pair-race-1",
+      code: "K7M9P4X2",
+      formattedCode: "K7M9-P4X2",
+      permissionRole: "contained",
+      state: "open",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 300_000,
+      attemptsLeft: 5,
+    };
+
+    const desktopApi: Partial<DesktopApi> = {
+      readFederationTailscaleStatus,
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: {
+          mode: "gateway",
+          listenUrl: "ws://0.0.0.0:47830",
+          peers: [],
+        },
+      }),
+      readFederationPairing: vi.fn().mockResolvedValue({ session: null }),
+      configureFederationCloudflare: vi.fn().mockResolvedValue({
+        connected: false,
+        connectorRunning: false,
+        connectorInstalled: false,
+        clients: [],
+      }),
+      startFederationPairing: vi.fn().mockResolvedValue({
+        session,
+        fullInvite: "pwragent-invite://v1/race",
+      }),
+      checkFederationRoutes: vi.fn().mockResolvedValue({
+        checkedAt: new Date().toISOString(),
+        results: [],
+      }),
+      onFederationPairingEvent: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairHostFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Click Start pairing immediately while the initial mount tailscale read is still pending.
+    fireEvent.click(screen.getByRole("button", { name: "Start pairing" }));
+    expect(
+      await screen.findByRole("heading", { name: "Type this code on the other computer" }),
+    ).toBeTruthy();
+
+    // Now the slow initial mount probe finally resolves.
+    act(() => {
+      resolveInitialTailscale({
+        status: makeRunningTailscale({ serve: { state: "off", funnel: false } }),
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Must remain on Step 2 ("Type this code on the other computer"), never reverted to Step 1.
+    expect(
+      screen.getByRole("heading", { name: "Type this code on the other computer" }),
+    ).toBeTruthy();
+  });
+
+  it("preserves user focus and selection when Refresh resolves after the user selects a device", async () => {
+    const settings = makeSettingsState({ mode: "disabled" });
+    let resolveRefresh!: (value: unknown) => void;
+    const listFederationPairCandidates = vi
+      .fn()
+      .mockResolvedValueOnce({
+        candidates: [
+          {
+            id: "ts-peer-0",
+            hostName: "mac-studio",
+            dnsName: "mac-studio.tail4f2a.ts.net",
+            ipv4: "100.64.0.9",
+            os: "macOS",
+            showingCode: true,
+          },
+          {
+            id: "ts-peer-1",
+            hostName: "work-mini",
+            dnsName: "work-mini.tail4f2a.ts.net",
+            ipv4: "100.64.0.10",
+            os: "macOS",
+            showingCode: false,
+          },
+        ],
+        offlineCount: 0,
+        tailnetName: "example.ts.net",
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
+
+    const desktopApi: Partial<DesktopApi> = {
+      listFederationPairCandidates,
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "disabled", role: "disabled", peers: [] },
+      }),
+      onFederationPairClaimProgress: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairJoinFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const workMiniRadio = await screen.findByRole("radio", { name: /work-mini/i });
+    fireEvent.click(workMiniRadio);
+    expect(workMiniRadio.getAttribute("aria-checked")).toBe("true");
+
+    // Trigger Refresh, then move focus to Cancel (stays mounted/enabled during
+    // loading) so any erroneous post-refresh rAF focus steal to codeInput or the
+    // first radio is caught.
+    const refreshBtn = screen.getByRole("button", { name: "Refresh" });
+    fireEvent.click(refreshBtn);
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+
+    await act(async () => {
+      resolveRefresh({
+        candidates: [
+          {
+            id: "ts-peer-0",
+            hostName: "mac-studio",
+            dnsName: "mac-studio.tail4f2a.ts.net",
+            ipv4: "100.64.0.9",
+            os: "macOS",
+            showingCode: true,
+          },
+          {
+            id: "ts-peer-1",
+            hostName: "work-mini",
+            dnsName: "work-mini.tail4f2a.ts.net",
+            ipv4: "100.64.0.10",
+            os: "macOS",
+            showingCode: true,
+          },
+        ],
+        offlineCount: 0,
+        tailnetName: "example.ts.net",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Wait a frame so any erroneous rAF focus steal (React 18 batched updater bug
+    // or uncanceled initial-load rAF) would execute.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(document.activeElement).toBe(cancelBtn);
+    expect(
+      screen.getByRole("radio", { name: /work-mini/i }).getAttribute("aria-checked"),
+    ).toBe("true");
   });
 });

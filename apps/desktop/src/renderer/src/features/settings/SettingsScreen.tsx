@@ -411,6 +411,9 @@ export function SettingsScreen(props: {
   /** Bumped by the Find chord while Settings is open: focus the search. */
   searchFocusRequest?: number;
   onProfileCreateRequestHandled?: () => void;
+  /** Optional one-shot guided setup launch request (e.g. from a `pwragent://pair` deep link). */
+  pendingGuidedSetup?: { id: number; request: GuidedSetupRequest };
+  onPendingGuidedSetupConsumed?: () => void;
   onClose?: () => void;
   onOpenThread?: (target: {
     backend: AppServerBackendKind;
@@ -579,6 +582,16 @@ export function SettingsScreen(props: {
   const acpCatalog = useAcpAgentCatalog(props.desktopApi);
   // One guided flow at a time, opened from a pane's entry point.
   const [guidedSetup, setGuidedSetup] = useState<GuidedSetupRequest>();
+  const lastConsumedGuidedIdRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const pending = props.pendingGuidedSetup;
+    if (!pending || lastConsumedGuidedIdRef.current === pending.id) {
+      return;
+    }
+    lastConsumedGuidedIdRef.current = pending.id;
+    setGuidedSetup(pending.request);
+    props.onPendingGuidedSetupConsumed?.();
+  }, [props.pendingGuidedSetup, props.onPendingGuidedSetupConsumed]);
   // Forge connection state for the nav dots. Seeded from main's cached
   // probe so the dots are right before the Git pane is ever opened, then
   // kept fresh by the sections themselves (`onStatusChange`), which is

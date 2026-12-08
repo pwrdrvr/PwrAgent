@@ -1104,7 +1104,18 @@ export function routeCheckView(params: {
   );
 
   const verifiedProbes = probes.filter((probe) => probe.status === "verified");
-  const wrongServerProbe = probes.find((probe) => probe.status === "wrong-server");
+  const remoteVerifiedProbe = probes.find(
+    (probe) => probe.remoteConfirmation?.status === "verified",
+  );
+  const remoteWrongServerProbe = probes.find(
+    (probe) => probe.remoteConfirmation?.status === "wrong-server",
+  );
+  const remoteNotAnsweringProbe = probes.find(
+    (probe) => probe.remoteConfirmation?.status === "not-answering",
+  );
+  const wrongServerProbe =
+    probes.find((probe) => probe.status === "wrong-server")
+    ?? remoteWrongServerProbe;
   const notAnsweringProbe = probes.find((probe) => probe.status === "not-answering");
 
   if (matchingConnections.length > 0) {
@@ -1130,8 +1141,11 @@ export function routeCheckView(params: {
           : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
       peerSummary = `Connected through this route: ${joined}.`;
     }
+    const remoteSuffix = remoteVerifiedProbe?.remoteConfirmation
+      ? ` Also confirmed remotely from ${remoteVerifiedProbe.remoteConfirmation.peerLabel} at ${formatCheckTime(remoteVerifiedProbe.remoteConfirmation.checkedAt)}.`
+      : "";
     const verifiedSuffix =
-      verifiedProbes.length > 0
+      verifiedProbes.length > 0 && !remoteSuffix
         ? ` ${
             verifiedProbes.length > 1
               ? "Both addresses also answered"
@@ -1141,7 +1155,7 @@ export function routeCheckView(params: {
     return {
       chipLabel: `In use · ${count} connected`,
       chipTone: "ok",
-      verifyText: `${peerSummary}${verifiedSuffix}`,
+      verifyText: `${peerSummary}${remoteSuffix}${verifiedSuffix}`,
       showCheckAgain: false,
       severity: "in-use",
     };
@@ -1157,12 +1171,30 @@ export function routeCheckView(params: {
   }
 
   if (wrongServerProbe) {
+    const remoteNote =
+      wrongServerProbe.status !== "wrong-server"
+      && wrongServerProbe.remoteConfirmation
+        ? ` when checked from ${wrongServerProbe.remoteConfirmation.peerLabel}`
+        : "";
     return {
       chipLabel: "Wrong server",
       chipTone: "err",
-      verifyText: `Something answered at ${wrongServerProbe.url}, but not this PwrAgent. Another app or PwrAgent profile may be using port ${listenPort}.`,
+      verifyText: `Something answered at ${wrongServerProbe.url}${remoteNote}, but not this PwrAgent. Another app or PwrAgent profile may be using port ${listenPort}.`,
       showCheckAgain: true,
       severity: "wrong-server",
+    };
+  }
+
+  if (remoteVerifiedProbe?.remoteConfirmation) {
+    const { peerLabel, checkedAt } = remoteVerifiedProbe.remoteConfirmation;
+    const localNote =
+      verifiedProbes.length > 0 ? " (also verified from this computer)" : "";
+    return {
+      chipLabel: "Verified remotely",
+      chipTone: "ok",
+      verifyText: `Confirmed from ${peerLabel} at ${formatCheckTime(checkedAt)}${localNote}.`,
+      showCheckAgain: false,
+      severity: "verified",
     };
   }
 
@@ -1186,11 +1218,14 @@ export function routeCheckView(params: {
   if (verifiedProbes.length > 0) {
     const scope =
       verifiedProbes.length > 1 ? "both addresses" : "this address";
+    const remoteFailureNote = remoteNotAnsweringProbe?.remoteConfirmation
+      ? ` ${remoteNotAnsweringProbe.remoteConfirmation.peerLabel} couldn't reach ${remoteNotAnsweringProbe.url} — a firewall may be blocking other computers.`
+      : " A firewall can still block other computers; a connected peer is the final check.";
     return {
       chipLabel: "Verified here",
       chipTone: "ok",
-      verifyText: `Answered as this PwrAgent at ${scope}, checked from this computer at ${formatCheckTime(verifiedProbes[0]!.checkedAt)}. A firewall can still block other computers; a connected peer is the final check.`,
-      showCheckAgain: false,
+      verifyText: `Answered as this PwrAgent at ${scope}, checked from this computer at ${formatCheckTime(verifiedProbes[0]!.checkedAt)}.${remoteFailureNote}`,
+      showCheckAgain: Boolean(remoteNotAnsweringProbe),
       severity: "verified",
     };
   }

@@ -86,6 +86,11 @@ import {
 } from "../../shared/app-metadata";
 import { WINDOW_OPEN_SETTINGS_CHANNEL, WINDOW_UNDO_THREAD_ACTION_CHANNEL } from "../../shared/ipc";
 import {
+  extractFederationPairingDeepLinkFromArgv,
+  handleFederationPairingDeepLinkUrl,
+  registerFederationPairingDeepLinkWindowOpener,
+} from "./federation-pairing-deep-link";
+import {
   disposeApplicationIpcHandlers,
   registerApplicationIpcHandlers,
 } from "./ipc/applications";
@@ -937,7 +942,12 @@ function installProfileFocusRequestWatcher(): void {
   profileFocusRequestWatcher = startProfileFocusRequestWatcher(
     resolveActiveProfileName(),
     {
-      onFocus: focusPwrAgentWindows,
+      onFocus: (request) => {
+        focusPwrAgentWindows();
+        if (request?.deepLinkUrl) {
+          handleFederationPairingDeepLinkUrl(request.deepLinkUrl);
+        }
+      },
     },
   );
 }
@@ -1541,6 +1551,39 @@ export function bootstrapApp(): void {
   });
   installProcessShutdownHandlers();
   installBootErrorHandlers();
+
+  // Register custom-protocol deep-link listener early (macOS delivers cold
+  // `open-url` events before `whenReady`). Invalid or non-pairing URLs are
+  // ignored; valid `pwragent://pair?...` links only prefill the Join dialog.
+  app.on("open-url", (event, url) => {
+    if (handleFederationPairingDeepLinkUrl(url)) {
+      event.preventDefault();
+    }
+  });
+  // On Windows/Linux, protocol launches pass the URI via `process.argv`. If an
+  // instance of this profile is already live, hand the link off through
+  // PwrAgent's profile focus-request watcher instead of spawning a duplicate
+  // process; otherwise queue it for this process's main window on mount.
+  const initialDeepLink = extractFederationPairingDeepLinkFromArgv(process.argv);
+  if (initialDeepLink) {
+    if (
+      bootDecision.kind === "open"
+      && requestProfileInstanceFocus(bootDecision.profileName, {
+        deepLinkUrl: initialDeepLink,
+      })
+    ) {
+      app.exit(0);
+      return;
+    }
+    handleFederationPairingDeepLinkUrl(initialDeepLink);
+  }
+  if (app.isPackaged && process.env.PWRAGENT_E2E !== "1") {
+    try {
+      app.setAsDefaultProtocolClient("pwragent");
+    } catch {
+      // Non-fatal if the OS declines protocol registration.
+    }
+  }
   // Chromium reads --password-store in PostCreateMainMessageLoop, after this
   // function returns. An env override or a store remembered from an earlier
   // launch has to be appended here, still during the initial module evaluation.
@@ -1775,6 +1818,11 @@ export function bootstrapApp(): void {
     });
     quitAppOnMainWindowClose(mainWindow);
     startupWindowCreated = true;
+    registerFederationPairingDeepLinkWindowOpener(() => {
+      if (isWindowCreationBlocked()) return;
+      const win = createMainWindow({ onShown: markMainWindowBooted });
+      quitAppOnMainWindowClose(win);
+    });
     recordStartupProfileEvent({ type: "main-window-create:end" });
     recordStartupProfileEvent({ type: "startup-thread-list-prewarm:start" });
     ownerServices.prewarm(issueProviderDiscoveryPermit("startup"));

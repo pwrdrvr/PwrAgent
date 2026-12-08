@@ -6,6 +6,7 @@ import type {
   FederationRouteProbeResult,
   FederationTailscaleStatus,
 } from "@pwragent/shared/contracts/federation";
+import { buildFederationPairingUri } from "@pwragent/shared/federation-pairing";
 import { copyText } from "../../../lib/copy-text";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { DesktopSettingsState } from "../useDesktopSettings";
@@ -72,6 +73,7 @@ export function FederationPairHostFlow(props: {
 
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
   const [advertisedPreview, setAdvertisedPreview] = useState<string[]>();
+  const [cloudflareAccessUrl, setCloudflareAccessUrl] = useState<string>();
   const [routeProbes, setRouteProbes] = useState<FederationRouteProbeResult[]>([]);
   const [checkedAt, setCheckedAt] = useState<string>();
   const [currentGatewayLabel, setCurrentGatewayLabel] = useState<string>();
@@ -106,6 +108,7 @@ export function FederationPairHostFlow(props: {
   const [session, setSession] = useState<FederationPairingSessionSnapshot | null>(null);
   const [fullInvite, setFullInvite] = useState<string>();
   const [fallbackOpen, setFallbackOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string>();
   const [remainingMs, setRemainingMs] = useState<number>(0);
   const [claimedElapsedMs, setClaimedElapsedMs] = useState<number>(0);
@@ -166,28 +169,49 @@ export function FederationPairHostFlow(props: {
   useEffect(() => {
     let active = true;
     const init = async () => {
-      const [tsRes, healthRes, pairRes] = await Promise.all([
+      const [tsRes, healthRes, pairRes, cfRes] = await Promise.all([
         desktopApi?.readFederationTailscaleStatus?.({}).catch(() => undefined),
         desktopApi?.readFederationHealth?.({}).catch(() => undefined),
         desktopApi?.readFederationPairing?.({}).catch(() => undefined),
+        desktopApi?.configureFederationCloudflare?.({ action: "status" }).catch(() => undefined),
       ]);
       if (!active) return;
+      if (
+        cfRes
+        && cfRes.gatewayEnabled !== false
+        && cfRes.applicationId
+        && cfRes.hostname?.trim()
+        && cfRes.gatewayConnection?.state !== "disabled"
+        && cfRes.gatewayConnection?.state !== "unconfigured"
+      ) {
+        setCloudflareAccessUrl(`https://${cfRes.hostname.trim()}`);
+      } else {
+        setCloudflareAccessUrl(undefined);
+      }
       if (tsRes) {
         setTailscaleStatus(tsRes.status);
         setAdvertisedPreview(tsRes.advertisedEndpointsPreview);
-        setRouteChoice((prev) =>
-          step === "route"
-            ? defaultHostRouteChoice({
-                listenHost,
-                serveState: tsRes.status.serve.state,
-              })
-            : prev,
-        );
+        if (!startedCodeStepRef.current) {
+          setRouteChoice((prev) =>
+            step === "route"
+              ? defaultHostRouteChoice({
+                  listenHost,
+                  serveState: tsRes.status.serve.state,
+                })
+              : prev,
+          );
+        }
       }
       if (healthRes?.health.clientEnrollment) {
         const gwId = healthRes.health.clientEnrollment.gatewayInstanceId;
         const peer = healthRes.health.peers.find((p) => p.id === gwId);
         setCurrentGatewayLabel(peer?.label || gwId);
+      }
+
+      // If the operator already clicked "Start pairing" while initial IPC
+      // reads were in flight, never revert or override the active step.
+      if (startedCodeStepRef.current) {
+        return;
       }
 
       const existing = pairRes?.session;
@@ -298,9 +322,11 @@ export function FederationPairHostFlow(props: {
 
   const handleStartPairing = async () => {
     if (starting) return;
+    startedCodeStepRef.current = true;
     setStarting(true);
     setRouteError(undefined);
     let wroteConfig = false;
+    let reachedCodeStep = false;
     try {
       const nextMode =
         currentMode === "client" || currentMode === "dual" ? "dual" : "gateway";
@@ -376,6 +402,7 @@ export function FederationPairHostFlow(props: {
 
       startedCodeStepRef.current = true;
       await startFreshCode(permissionRole);
+      reachedCodeStep = true;
       setStep("code");
     } catch (err) {
       const msg = stripIpcPrefix(err, "Couldn't start pairing.");
@@ -386,6 +413,9 @@ export function FederationPairHostFlow(props: {
         offerDirectFallback: routeChoice === "serve",
       });
     } finally {
+      if (!reachedCodeStep) {
+        startedCodeStepRef.current = false;
+      }
       setStarting(false);
     }
   };
@@ -432,9 +462,51 @@ export function FederationPairHostFlow(props: {
         listenPort,
         advertisedEndpointsPreview: advertisedPreview,
         routeProbes,
+        cloudflarePublicUrl: cloudflareAccessUrl,
       }),
-    [tailscaleStatus, effectiveListenHost, listenPort, advertisedPreview, routeProbes],
+    [
+      tailscaleStatus,
+      effectiveListenHost,
+      listenPort,
+      advertisedPreview,
+      routeProbes,
+      cloudflareAccessUrl,
+    ],
   );
+
+  const primaryAddress = addresses[0]?.address;
+  const pairingUri = useMemo(() => {
+    if (!session || session.state !== "open" || !primaryAddress) {
+      return undefined;
+    }
+    return buildFederationPairingUri({
+      host: primaryAddress,
+      code: session.code || session.formattedCode,
+    });
+  }, [session, primaryAddress]);
+
+  const remoteConfirmationNote = useMemo(() => {
+    const wrongServer = routeProbes.find(
+      (probe) => probe.remoteConfirmation?.status === "wrong-server",
+    )?.remoteConfirmation;
+    if (wrongServer) {
+      return `Something answered when ${wrongServer.peerLabel} checked this route, but not this PwrAgent.`;
+    }
+    const confirmed = routeProbes.find(
+      (probe) => probe.remoteConfirmation?.status === "verified",
+    )?.remoteConfirmation;
+    if (confirmed) {
+      const time = formatCheckTime(confirmed.checkedAt);
+      return `Confirmed remotely from ${confirmed.peerLabel}${time ? ` at ${time}` : ""}.`;
+    }
+    const failed = routeProbes.find(
+      (probe) => probe.remoteConfirmation?.status === "not-answering",
+    )?.remoteConfirmation;
+    if (failed) {
+      return `${failed.peerLabel} couldn't reach this route from off-host — a firewall may be blocking other computers.`;
+    }
+    return undefined;
+  }, [routeProbes]);
 
   const railSteps = useMemo(
     () =>
@@ -507,6 +579,8 @@ export function FederationPairHostFlow(props: {
           type="button"
           className="guided-setup__btn guided-setup__btn--ghost"
           onClick={() => {
+            setQrOpen(false);
+            setFallbackOpen(false);
             setStep("code");
             void startFreshCode("contained");
           }}
@@ -569,6 +643,10 @@ export function FederationPairHostFlow(props: {
           tailscaleStatus={tailscaleStatus}
           addresses={addresses}
           checkedAtText={formatCheckTime(checkedAt)}
+          remoteConfirmationNote={remoteConfirmationNote}
+          pairingUri={pairingUri}
+          qrOpen={qrOpen}
+          onToggleQr={() => setQrOpen((open) => !open)}
           copiedKey={copiedKey}
           onCopy={(key, value) => void handleCopy(key, value)}
           onNewCode={() => void startFreshCode(permissionRole)}
