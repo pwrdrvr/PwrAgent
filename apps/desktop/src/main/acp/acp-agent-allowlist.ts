@@ -241,15 +241,21 @@ function distributionSourceAllowed(
     return false;
   }
 
+  let parsed: URL;
+  try {
+    parsed = new URL(distribution.archiveUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") {
+    return false;
+  }
+
   if (!rule.allowedArchiveHosts) {
     return true;
   }
 
-  try {
-    return rule.allowedArchiveHosts.includes(new URL(distribution.archiveUrl).host);
-  } catch {
-    return false;
-  }
+  return rule.allowedArchiveHosts.includes(parsed.host);
 }
 
 /**
@@ -273,5 +279,5 @@ function matchesAllowedPackageName(packageName: string, allowed: string): boolea
 }
 
 function isGplFamilyLicense(license: string | undefined): boolean {
-  return /\b(?:GPL|AGPL|LGPL)\b/i.test(license ?? "");
+  return /\b(?:GPL|AGPL|LGPL)(?:v\d|\b)/i.test(license ?? "");
 }
