@@ -2299,17 +2299,9 @@ wireOwnerRendererEvents();
             return await deliveryLoopWiring.ports.armAutoMerge!(input);
           }
           : undefined,
-        disarmAutoMerge: deliveryLoopWiring.ports.disarmAutoMerge
-          ? async (input) => {
-            const refinery = await service.evaluateLocalFactoryRefineryAuthority(input.projectKey, {
-              leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
-            });
-            if (!refinery.authorized) {
-              throw new Error(refinery.detail);
-            }
-            return await deliveryLoopWiring.ports.disarmAutoMerge!(input);
-          }
-          : undefined,
+        // disarmAutoMerge is a fail-safe brake (e.g., when a PR head moves or checks regress)
+        // and must never be blocked when this host enters standby or Refinery is disabled.
+        disarmAutoMerge: deliveryLoopWiring.ports.disarmAutoMerge,
       },
       onSchedulerError: (projectKey, error) => {
         mainLog.warn("Factory delivery loop scheduled tick failed", {

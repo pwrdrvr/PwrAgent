@@ -203,4 +203,138 @@ describe("Federated Factory v2 UI", () => {
       mode: "disabled",
     });
   });
+
+  it("disables peer Semi-auto controls when repoPolicyFound is true and renders offline/legacy peers without empty lists", () => {
+    const onSetPeerAutopilotMode = vi.fn();
+    const localProject: FactoryProjectOption = {
+      key: "directory:/Users/viewer/src/PwrAgnt",
+      label: "PwrAgnt",
+      path: "/Users/viewer/src/PwrAgnt",
+      tracked: true,
+      origin: { owner: "pwrdrvr", repository: "PwrAgent" },
+      repositoryKey: "github.com/pwrdrvr/pwragent",
+    };
+
+    const summary: FactoryFederationRepositoryPolicySummary = {
+      repositoryKey: "github.com/pwrdrvr/pwragent",
+      hosts: [
+        {
+          instanceId: "viewer-mac",
+          instanceLabel: "M5 Max",
+          isLocal: true,
+          status: "connected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: true,
+          refineryEligible: true,
+          hasCheckout: true,
+          effectiveMode: "observe",
+          localMode: "observe",
+        },
+        {
+          instanceId: "m2-max",
+          instanceLabel: "M2 Max",
+          isLocal: false,
+          status: "connected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: true, // Even if backend sent true, UI must still disable on repoPolicyFound!
+          refineryEligible: true,
+          hasCheckout: true,
+          ownerProjectKey: "directory:/Users/m2max/src/PwrAgnt",
+          effectiveMode: "enforce",
+          localMode: "semi_auto",
+          policySource: "repo",
+          repoPolicyFound: true,
+        },
+        {
+          instanceId: "offline-box",
+          instanceLabel: "Offline Box",
+          isLocal: false,
+          status: "disconnected",
+          supportsRemotePolicy: true,
+          canTogglePolicy: false,
+          refineryEligible: false,
+          hasCheckout: false,
+        },
+        {
+          instanceId: "legacy-box",
+          instanceLabel: "Legacy Box",
+          isLocal: false,
+          status: "connected",
+          supportsRemotePolicy: false,
+          canTogglePolicy: false,
+          refineryEligible: false,
+          hasCheckout: false,
+        },
+      ],
+      authority: {
+        repositoryKey: "github.com/pwrdrvr/pwragent",
+        authorized: false,
+        role: "standby",
+        reason: "peer_offline_in_auto",
+        mode: "auto",
+        epoch: 0,
+        detail: "Auto-election paused because Offline Box cannot confirm Refinery state.",
+      },
+    };
+
+    const { getByTestId, queryByTestId, rerender } = render(
+      <FactoryLocalAutopilotPanel
+        projects={[localProject]}
+        selectedProject={localProject}
+        onSelectProject={() => {}}
+        onUpdateLocalPolicy={() => {}}
+        onOpenBacklog={() => {}}
+        federationPolicySummary={summary}
+        onSetPeerAutopilotMode={onSetPeerAutopilotMode}
+      />,
+    );
+
+    // 1. Peer governed by repo policy has disabled radio buttons and shows "Repo policy".
+    const m2Row = getByTestId("factory-peer-policy-m2-max");
+    expect(within(m2Row).getByText("Repo policy")).toBeInTheDocument();
+    for (const radio of within(m2Row).getAllByRole("radio")) {
+      expect(radio).toBeDisabled();
+      fireEvent.click(radio);
+    }
+    expect(onSetPeerAutopilotMode).not.toHaveBeenCalled();
+
+    // 2. Offline and non-v2 peers without a cached checkout still render visibly (no empty peer list).
+    const offlineRow = getByTestId("factory-peer-policy-offline-box");
+    expect(within(offlineRow).getByText("disconnected")).toBeInTheDocument();
+    expect(within(offlineRow).getByRole("radio", { name: "Semi-auto" })).toBeDisabled();
+
+    const legacyRow = getByTestId("factory-peer-policy-legacy-box");
+    expect(within(legacyRow).getByText("Update required")).toBeInTheDocument();
+    expect(within(legacyRow).getByRole("radio", { name: "Semi-auto" })).toBeDisabled();
+
+    // 3. When a connected v2 peer has NO checkout of this repo, do not render an empty peer section.
+    rerender(
+      <FactoryLocalAutopilotPanel
+        projects={[localProject]}
+        selectedProject={localProject}
+        onSelectProject={() => {}}
+        onUpdateLocalPolicy={() => {}}
+        onOpenBacklog={() => {}}
+        federationPolicySummary={{
+          ...summary,
+          hosts: [
+            summary.hosts[0]!,
+            {
+              instanceId: "other-peer",
+              instanceLabel: "Other Peer",
+              isLocal: false,
+              status: "connected",
+              supportsRemotePolicy: true,
+              canTogglePolicy: false,
+              refineryEligible: false,
+              hasCheckout: false,
+            },
+          ],
+        }}
+        onSetPeerAutopilotMode={onSetPeerAutopilotMode}
+      />,
+    );
+    expect(queryByTestId("factory-peer-semi-auto-section")).toBeNull();
+    expect(getByTestId("factory-refinery-section")).toBeInTheDocument();
+  });
 });

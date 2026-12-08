@@ -19,11 +19,15 @@ import {
 import type {
   FactoryLinkedThreadSummary,
   FactoryLocalPullRequestState,
+  FactoryPeerProjectsResponse,
   FactoryProjectOption,
 } from "@pwragent/shared/factory-projection";
 import {
   FACTORY_FEDERATION_V2_CAPABILITY,
+  type FactoryPeerPoliciesResponse,
   type FactoryRefineryAssignment,
+  type FactorySetPeerAutopilotModeResponse,
+  type FactorySyncRefineryAssignmentResponse,
 } from "@pwragent/shared/factory-refinery";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import {
@@ -1143,7 +1147,7 @@ describe("factory-federation-peer", () => {
         updatedAt: 1_790_000_000_000,
       };
 
-      const listFactoryPeerProjects = vi.fn(async () => ({
+      const listFactoryPeerProjects = vi.fn(async (): Promise<FactoryPeerProjectsResponse> => ({
         projects: [
           {
             repositoryKey: "github.com/pwrdrvr/pwragent",
@@ -1154,47 +1158,67 @@ describe("factory-federation-peer", () => {
           },
         ],
       }));
-      const readFactoryPeerPolicies = vi.fn(async () => ({
+      const readFactoryPeerPolicies = vi.fn(async (): Promise<FactoryPeerPoliciesResponse> => ({
         instanceId: "m2-max",
         instanceLabel: "M2 Max",
+        refineryEligible: true,
         isAlwaysOn: false,
         policies: [
           {
             repositoryKey: "github.com/pwrdrvr/pwragent",
             ownerProjectKey: "directory:/Users/m2max/repos/PwrAgnt",
+            projectLabel: "PwrAgnt",
             tracked: true,
-            effectiveMode: "semi_auto" as const,
-            localMode: "semi_auto" as const,
-            policySource: "local" as const,
+            effectiveMode: "semi_auto",
+            localMode: "semi_auto",
+            policySource: "local",
             repoPolicyFound: false,
-            refineryEligible: true,
+            refinery: {
+              mode: "pinned",
+              role: "primary",
+              authorized: true,
+              reason: "pinned_local",
+              epoch: 4,
+              activeHostInstanceId: "m2-max",
+              activeHostLabel: "M2 Max",
+              assignment,
+            },
           },
         ],
-        refineryAssignments: [assignment],
       }));
-      const setFactoryPeerAutopilotMode = vi.fn(async () => ({
-        ok: true as const,
+      const setFactoryPeerAutopilotMode = vi.fn(async (): Promise<FactorySetPeerAutopilotModeResponse> => ({
+        ok: true,
         policy: {
           repositoryKey: "github.com/pwrdrvr/pwragent",
           ownerProjectKey: "directory:/Users/m2max/repos/PwrAgnt",
+          projectLabel: "PwrAgnt",
           tracked: true,
-          effectiveMode: "observe" as const,
-          localMode: "observe" as const,
-          policySource: "local" as const,
+          effectiveMode: "observe",
+          localMode: "observe",
+          policySource: "local",
           repoPolicyFound: false,
-          refineryEligible: true,
+          refinery: {
+            mode: "pinned",
+            role: "primary",
+            authorized: true,
+            reason: "pinned_local",
+            epoch: 4,
+            activeHostInstanceId: "m2-max",
+            activeHostLabel: "M2 Max",
+            assignment,
+          },
         },
       }));
-      const syncFactoryRefineryAssignment = vi.fn(async () => ({
-        ok: true as const,
+      const syncFactoryRefineryAssignment = vi.fn(async (): Promise<FactorySyncRefineryAssignmentResponse> => ({
+        ok: true,
         accepted: true,
         effectiveAssignment: assignment,
         authority: {
           repositoryKey: "github.com/pwrdrvr/pwragent",
           authorized: true,
-          role: "primary" as const,
-          reason: "pinned_local" as const,
-          mode: "pinned" as const,
+          role: "primary",
+          reason: "pinned_local",
+          mode: "pinned",
           epoch: 4,
           activeHostInstanceId: "m2-max",
           activeHostLabel: "M2 Max",

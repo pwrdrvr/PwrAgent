@@ -379,13 +379,15 @@ export function FactoryLocalAutopilotPanel(props: {
     return "auto";
   }, [federationPolicySummary]);
 
-  const remoteHosts = useMemo(
-    () => (federationPolicySummary?.hosts ?? []).filter((host) => !host.isLocal && (host.hasCheckout || host.status !== "connected")),
+  const peerPolicyHosts = useMemo(
+    () => (federationPolicySummary?.hosts ?? []).filter(
+      (host) => !host.isLocal && (host.hasCheckout || host.status !== "connected" || !host.supportsRemotePolicy),
+    ),
     [federationPolicySummary],
   );
   const showFederationControls = Boolean(
     federationPolicySummary
-    && (isRemoteOnly || remoteHosts.length > 0 || (federationPolicySummary.hosts.length > 1)),
+    && (isRemoteOnly || peerPolicyHosts.length > 0 || (federationPolicySummary.hosts.length > 1)),
   );
 
   const applyPatch = (patch: FactoryLocalProjectPolicy) => {
@@ -605,17 +607,16 @@ export function FactoryLocalAutopilotPanel(props: {
 
       {showFederationControls && federationPolicySummary ? (
         <>
-          <div className="factory-ap-field" data-testid="factory-peer-semi-auto-section">
-            <div className="factory-ap-field__head">
-              <span className="factory-ap-field__label">Connected peers · Semi-auto</span>
-            </div>
-            <div className="factory-ap-help">
-              Each machine runs Semi-auto only for its own locally owned threads.
-            </div>
-            <div className="factory-ap-federation-list">
-              {federationPolicySummary.hosts
-                .filter((host) => !host.isLocal && host.hasCheckout)
-                .map((host) => {
+          {peerPolicyHosts.length > 0 ? (
+            <div className="factory-ap-field" data-testid="factory-peer-semi-auto-section">
+              <div className="factory-ap-field__head">
+                <span className="factory-ap-field__label">Connected peers · Semi-auto</span>
+              </div>
+              <div className="factory-ap-help">
+                Each machine runs Semi-auto only for its own locally owned threads.
+              </div>
+              <div className="factory-ap-federation-list">
+                {peerPolicyHosts.map((host) => {
                   const hostMode: FactoryPeerConfigurableAutopilotMode =
                     host.effectiveMode === "observe"
                       ? "observe"
@@ -625,6 +626,7 @@ export function FactoryLocalAutopilotPanel(props: {
                   const hostDisabled = Boolean(
                     busy
                     || federationPolicyBusy
+                    || host.repoPolicyFound
                     || !host.canTogglePolicy
                     || !onSetPeerAutopilotMode,
                   );
@@ -651,6 +653,7 @@ export function FactoryLocalAutopilotPanel(props: {
                         className="factory-segmented factory-segmented--wide"
                         role="radiogroup"
                         aria-label={`Autopilot mode on ${host.instanceLabel}`}
+                        title={host.repoPolicyFound ? "Mode is governed by .pwragent/FACTORY.md on this machine." : undefined}
                       >
                         {([
                           ["off", "Off"],
@@ -679,8 +682,9 @@ export function FactoryLocalAutopilotPanel(props: {
                     </div>
                   );
                 })}
+              </div>
             </div>
-          </div>
+          ) : null}
 
           <div className="factory-ap-field" data-testid="factory-refinery-section">
             <div className="factory-ap-field__head">

@@ -87,6 +87,7 @@ import {
   settleFactoryWorkflowRun,
 } from "../factory/factory-local-threads";
 import {
+  compareFactoryRefineryAssignments,
   evaluateFactoryRefineryAuthority,
   nextFactoryRefineryEpoch,
   planFactoryRefineryHandoffOrder,
@@ -1531,11 +1532,15 @@ class DesktopAppServerService {
   private readonly factoryPolicyReader = createGitDefaultBranchPolicyReader();
   private readonly factoryPeerObservations = new Map<string, {
     repoKeys: Set<string>;
+    absentRepoKeys: Set<string>;
+    repoListComplete: boolean;
     refineryEligible: boolean;
     isAlwaysOn: boolean;
     observedAt: number;
     assignmentsByRepo: Map<string, FactoryRefineryAssignment>;
   }>();
+  private readonly refineryHandoffInFlightRepos = new Set<string>();
+  private readonly refineryWriteChains = new Map<string, Promise<unknown>>();
   private factoryReviewCoverageRuntime: FactoryReviewCoverageRuntime | undefined;
   private readonly pendingFactoryReviewCoverageNotifications = new Map<string, {
     projectKey: string;
@@ -6040,7 +6045,8 @@ class DesktopAppServerService {
     instanceId: string,
     update: {
       repoKeys?: Iterable<string>;
-      replaceRepoKeys?: boolean;
+      absentRepoKeys?: Iterable<string>;
+      repoListComplete?: boolean;
       refineryEligible?: boolean;
       isAlwaysOn?: boolean;
       assignments?: Iterable<FactoryRefineryAssignment>;
@@ -6048,16 +6054,35 @@ class DesktopAppServerService {
   ): void {
     const existing = this.factoryPeerObservations.get(instanceId) ?? {
       repoKeys: new Set<string>(),
+      absentRepoKeys: new Set<string>(),
+      repoListComplete: false,
       refineryEligible: true,
       isAlwaysOn: false,
       observedAt: Date.now(),
       assignmentsByRepo: new Map<string, FactoryRefineryAssignment>(),
     };
+    if (update.repoListComplete === true) {
+      existing.repoKeys.clear();
+      existing.absentRepoKeys.clear();
+      existing.repoListComplete = true;
+    } else if (update.repoListComplete === false) {
+      existing.repoListComplete = false;
+    }
     if (update.repoKeys) {
-      if (update.replaceRepoKeys) existing.repoKeys.clear();
       for (const key of update.repoKeys) {
         const normalized = normalizeCanonicalRepositoryKey(key);
-        if (normalized) existing.repoKeys.add(normalized);
+        if (normalized) {
+          existing.repoKeys.add(normalized);
+          existing.absentRepoKeys.delete(normalized);
+        }
+      }
+    }
+    if (update.absentRepoKeys) {
+      for (const key of update.absentRepoKeys) {
+        const normalized = normalizeCanonicalRepositoryKey(key);
+        if (normalized && !existing.repoKeys.has(normalized)) {
+          existing.absentRepoKeys.add(normalized);
+        }
       }
     }
     if (update.refineryEligible !== undefined) {
@@ -6077,6 +6102,50 @@ class DesktopAppServerService {
     }
     existing.observedAt = Date.now();
     this.factoryPeerObservations.set(instanceId, existing);
+  }
+
+  /**
+   * Serialized, strictly monotonic persistence for `[[factory.refinery]]`.
+   * Re-reads the latest stored assignment under a per-repository write chain so
+   * concurrent handoffs or peer syncs can never downgrade a higher fencing epoch.
+   */
+  private async persistFactoryRefineryAssignmentMonotonic(
+    incoming: FactoryRefineryAssignment,
+  ): Promise<{ assignment: FactoryRefineryAssignment; changed: boolean }> {
+    const repoKey = normalizeCanonicalRepositoryKey(incoming.repositoryKey);
+    if (!repoKey) {
+      throw new Error("Invalid Refinery repositoryKey.");
+    }
+    const normalizedIncoming: FactoryRefineryAssignment = {
+      ...incoming,
+      repositoryKey: repoKey,
+    };
+    const previous = this.refineryWriteChains.get(repoKey) ?? Promise.resolve();
+    let result: { assignment: FactoryRefineryAssignment; changed: boolean } = {
+      assignment: normalizedIncoming,
+      changed: false,
+    };
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        const current = getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[repoKey];
+        const reconciled = reconcileFactoryRefineryAssignment(current, normalizedIncoming);
+        result = reconciled;
+        if (reconciled.changed) {
+          await getDesktopSettingsService().writeConfigPatchTargeted({
+            factory: { refineryAssignment: reconciled.assignment },
+          });
+        }
+      });
+    this.refineryWriteChains.set(repoKey, next);
+    try {
+      await next;
+    } finally {
+      if (this.refineryWriteChains.get(repoKey) === next) {
+        this.refineryWriteChains.delete(repoKey);
+      }
+    }
+    return result;
   }
 
   async listFactoryPeerProjectsForFederation(
@@ -6158,7 +6227,7 @@ class DesktopAppServerService {
             const projects = response.projects ?? [];
             this.recordPeerFactoryObservation(peer.target.instanceId, {
               repoKeys: projects.map((entry) => entry.repositoryKey),
-              replaceRepoKeys: !response.truncated,
+              repoListComplete: !response.truncated,
             });
             return {
               instanceId: peer.target.instanceId,
@@ -6240,7 +6309,9 @@ class DesktopAppServerService {
       const hasRepository: "yes" | "no" | "unknown" = live
         ? live.hasRepository
         : cached
-          ? (cached.repoKeys.has(repositoryKey) ? "yes" : "no")
+          ? (cached.repoKeys.has(repositoryKey)
+            ? "yes"
+            : (cached.repoListComplete || cached.absentRepoKeys.has(repositoryKey) ? "no" : "unknown"))
           : "unknown";
       const observedAssignment = live?.observedAssignment
         ?? cached?.assignmentsByRepo.get(repositoryKey);
@@ -6282,6 +6353,18 @@ class DesktopAppServerService {
     const { instanceId, instanceLabel, isAlwaysOn, contained } = this.localFactoryIdentity();
     const config = getExistingDesktopConfigStore();
     const localAssignment = config?.read("factory").refineryAssignments?.[repositoryKey];
+
+    if (this.refineryHandoffInFlightRepos.has(repositoryKey)) {
+      return {
+        repositoryKey,
+        authorized: false,
+        role: "standby",
+        reason: "local_ineligible",
+        mode: localAssignment?.mode ?? "auto",
+        epoch: localAssignment?.epoch ?? 0,
+        detail: "Refinery handoff is in progress for this repository; standing by until peers confirm.",
+      };
+    }
 
     let hasLocalCheckout = options?.hasLocalCheckout;
     if (hasLocalCheckout === undefined) {
@@ -6470,17 +6553,10 @@ class DesktopAppServerService {
     if (!repoKey) {
       throw new Error("Invalid Refinery repositoryKey.");
     }
-    const config = getExistingDesktopConfigStore();
-    const current = config?.read("factory").refineryAssignments?.[repoKey];
-    const { assignment: winner, changed } = reconcileFactoryRefineryAssignment(current, {
+    const { assignment: winner, changed } = await this.persistFactoryRefineryAssignmentMonotonic({
       ...incoming,
       repositoryKey: repoKey,
     });
-    if (changed) {
-      await getDesktopSettingsService().writeConfigPatchTargeted({
-        factory: { refineryAssignment: winner },
-      });
-    }
     const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey);
     return {
       ok: true,
@@ -6518,13 +6594,7 @@ class DesktopAppServerService {
               assignments: [response.effectiveAssignment],
             });
             // If peer held a strictly higher epoch, converge locally too!
-            const current = getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[assignment.repositoryKey];
-            const reconciled = reconcileFactoryRefineryAssignment(current, response.effectiveAssignment);
-            if (reconciled.changed) {
-              await getDesktopSettingsService().writeConfigPatchTargeted({
-                factory: { refineryAssignment: reconciled.assignment },
-              });
-            }
+            await this.persistFactoryRefineryAssignmentMonotonic(response.effectiveAssignment);
           }
         } catch {
           // Non-fatal reconnect catchup error; peer remains fenced on next refresh.
@@ -6578,11 +6648,18 @@ class DesktopAppServerService {
                 { deadlineAt: Date.now() + 5_000 },
               );
               const matchedKeys = response.policies.map((entry) => entry.repositoryKey);
+              const matchedKeySet = new Set(
+                matchedKeys
+                  .map((key) => normalizeCanonicalRepositoryKey(key))
+                  .filter((key): key is string => Boolean(key)),
+              );
+              const absentRepoKeys = repoKeys.filter((key) => !matchedKeySet.has(key));
               const assignments = response.policies
                 .map((entry) => entry.refinery?.assignment)
                 .filter((entry): entry is FactoryRefineryAssignment => Boolean(entry));
               this.recordPeerFactoryObservation(peer.target.instanceId, {
                 repoKeys: matchedKeys,
+                absentRepoKeys,
                 refineryEligible: response.refineryEligible,
                 isAlwaysOn: Boolean(response.isAlwaysOn),
                 assignments,
@@ -6683,7 +6760,8 @@ class DesktopAppServerService {
             peer.status === "connected"
             && supportsV2
             && hasCheckout
-            && peer.capabilities.includes("turn_control"),
+            && peer.capabilities.includes("turn_control")
+            && !fetchedPolicy?.repoPolicyFound,
           ),
           refineryEligible: Boolean(
             (fetched && "response" in fetched && fetched.response
@@ -6828,10 +6906,12 @@ class DesktopAppServerService {
 
     const syncedPeerIds: string[] = [];
     const failedPeers: Array<{ instanceId: string; instanceLabel: string; error: string }> = [];
+    let higherObserved: FactoryRefineryAssignment | undefined;
 
     const syncOnePeer = async (peerId: string) => {
       const peer = peerById.get(peerId);
       if (!peer || !federation) return;
+      const peerLabel = peer.shortLabel ?? peer.label;
       try {
         const backend = federation.remoteBackend(peer.target);
         if (!backend.syncFactoryRefineryAssignment) return;
@@ -6839,40 +6919,89 @@ class DesktopAppServerService {
           { assignment },
           { deadlineAt: Date.now() + 5_000 },
         );
+        if (response.effectiveAssignment) {
+          this.recordPeerFactoryObservation(peerId, {
+            assignments: [response.effectiveAssignment],
+          });
+          const cmp = compareFactoryRefineryAssignments(response.effectiveAssignment, assignment);
+          if (cmp > 0) {
+            higherObserved = reconcileFactoryRefineryAssignment(
+              higherObserved,
+              response.effectiveAssignment,
+            ).assignment;
+            failedPeers.push({
+              instanceId: peerId,
+              instanceLabel: peerLabel,
+              error: `Peer holds a newer Refinery assignment (epoch ${response.effectiveAssignment.epoch}).`,
+            });
+            return;
+          }
+          if (!response.accepted && cmp < 0) {
+            failedPeers.push({
+              instanceId: peerId,
+              instanceLabel: peerLabel,
+              error: "Peer rejected Refinery assignment.",
+            });
+            return;
+          }
+        }
         syncedPeerIds.push(peerId);
-        this.recordPeerFactoryObservation(peerId, {
-          assignments: [response.effectiveAssignment],
-        });
       } catch (error) {
         failedPeers.push({
           instanceId: peerId,
-          instanceLabel: peer.shortLabel ?? peer.label,
+          instanceLabel: peerLabel,
           error: error instanceof Error ? error.message : String(error),
         });
       }
     };
 
-    // Phase 1: demote non-targets (including local if local is being demoted).
-    const localIsTarget = targetId === localId;
-    if (!localIsTarget) {
-      await getDesktopSettingsService().writeConfigPatchTargeted({
-        factory: { refineryAssignment: assignment },
-      });
-    }
-    await Promise.all(demoteFirst.map(syncOnePeer));
+    let finalAssignment: FactoryRefineryAssignment = assignment;
+    this.refineryHandoffInFlightRepos.add(repoKey);
+    try {
+      // Phase 1: demote all non-target connected peers first while local is fenced in-flight.
+      await Promise.all(demoteFirst.map(syncOnePeer));
 
-    // Phase 2: promote target host (remote or local).
-    await Promise.all(promoteLast.map(syncOnePeer));
-    if (localIsTarget) {
-      await getDesktopSettingsService().writeConfigPatchTargeted({
-        factory: { refineryAssignment: assignment },
-      });
+      // Reconcile any higher concurrent epoch from a peer or local config.toml before promoting.
+      const currentLocal = getExistingDesktopConfigStore()?.read("factory").refineryAssignments?.[repoKey];
+      const winningBeforePromote = resolveHighestFactoryRefineryAssignment([
+        currentLocal,
+        higherObserved,
+      ]);
+      if (
+        winningBeforePromote
+        && compareFactoryRefineryAssignments(winningBeforePromote, assignment) > 0
+      ) {
+        const converged = await this.persistFactoryRefineryAssignmentMonotonic(winningBeforePromote);
+        finalAssignment = converged.assignment;
+      } else if (request.mode === "pinned" && failedPeers.length > 0) {
+        // Fail closed: never promote a new pinned host when a connected peer failed Phase 1 demotion.
+        const names = failedPeers.map((peer) => peer.instanceLabel).join(", ");
+        throw new Error(
+          `Refinery handoff aborted before promotion because ${names} could not be demoted.`,
+        );
+      } else {
+        // Phase 2: persist monotonically locally, then promote the designated target peer (if remote).
+        const persisted = await this.persistFactoryRefineryAssignmentMonotonic(assignment);
+        finalAssignment = persisted.assignment;
+        if (compareFactoryRefineryAssignments(persisted.assignment, assignment) === 0) {
+          await Promise.all(promoteLast.map(syncOnePeer));
+          if (
+            higherObserved
+            && compareFactoryRefineryAssignments(higherObserved, finalAssignment) > 0
+          ) {
+            const converged = await this.persistFactoryRefineryAssignmentMonotonic(higherObserved);
+            finalAssignment = converged.assignment;
+          }
+        }
+      }
+    } finally {
+      this.refineryHandoffInFlightRepos.delete(repoKey);
     }
 
     const authority = await this.evaluateLocalFactoryRefineryAuthority(repoKey);
     return {
       ok: true,
-      assignment,
+      assignment: finalAssignment,
       authority,
       syncedPeerIds,
       failedPeers,
@@ -13072,6 +13201,8 @@ class DesktopAppServerService {
     this.pendingFactoryReviewCoverageNotifications.clear();
     this.factoryReviewCoverageRuntime = undefined;
     this.factoryPeerObservations.clear();
+    this.refineryHandoffInFlightRepos.clear();
+    this.refineryWriteChains.clear();
     this.prStatusWatchCoordinator = undefined;
     this.sandboxerPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();
