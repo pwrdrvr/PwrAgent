@@ -1818,6 +1818,200 @@ describe("sidebar hover cards, modeled", () => {
   });
 });
 
+/*
+ * The `+N PRs` list is one of the sidebar's cards. Oracle: wherever the
+ * pointer rests, exactly the card that place asks for is up, and at no
+ * step do two of the sidebar's cards show together. The list's own row card
+ * (a PR chip in the list) is the list's, beside it, and counts with it.
+ *
+ * Found on the pre-fix code: from a thread's row onto its `+N PRs` chip, the
+ * list opened over the row while the thread's card stayed beside the sidebar.
+ */
+describe("sidebar hover cards with a PR list, modeled", () => {
+  type Spot =
+    | { kind: "outside" }
+    | { kind: "row"; id: "a" | "b" }
+    | { kind: "chip" }
+    | { kind: "more" }
+    | { kind: "list" }
+    | { kind: "listRow" };
+  type Step = { kind: "go"; to: Spot } | { kind: "click" } | { kind: "wait"; ms: number } | { kind: "settle" };
+
+  const LIST_PRS = [100, 101, 102];
+  const CHIP_PR = 200;
+  const SETTLE_MS = 2_000;
+
+  const spot: fc.Arbitrary<Spot> = fc.oneof(
+    { weight: 1, arbitrary: fc.constant({ kind: "outside" as const }) },
+    { weight: 3, arbitrary: fc.constantFrom("a" as const, "b" as const).map((id) => ({ kind: "row" as const, id })) },
+    { weight: 2, arbitrary: fc.constant({ kind: "chip" as const }) },
+    { weight: 3, arbitrary: fc.constant({ kind: "more" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "list" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "listRow" as const }) },
+  );
+  const step: fc.Arbitrary<Step> = fc.oneof(
+    { weight: 4, arbitrary: spot.map((to) => ({ kind: "go" as const, to })) },
+    {
+      weight: 3,
+      arbitrary: fc.constantFrom(40, 100, 160, 260, 400, 700).map((ms) => ({ kind: "wait" as const, ms })),
+    },
+    { weight: 1, arbitrary: fc.constant({ kind: "click" as const }) },
+    { weight: 1, arbitrary: fc.constant({ kind: "settle" as const }) },
+  );
+  const steps = fc.array(step, { minLength: 1, maxLength: 16, size: "max" });
+
+  /** A frame at a time, each in its own `act`, as a browser runs timers. */
+  function advance(ms: number): void {
+    for (let left = ms; left > 0; left -= 16) {
+      act(() => vi.advanceTimersByTime(Math.min(16, left)));
+    }
+  }
+
+  function list(): HTMLElement | null {
+    return document.querySelector<HTMLElement>(".pr-rollup-popover");
+  }
+
+  function moreChip(): HTMLElement {
+    return row("a").querySelector<HTMLElement>(".thread-row__pr-overflow [data-pr-rollup]")!;
+  }
+
+  /** Every sidebar layer up now, by what it is about. */
+  function layers(): string[] {
+    const shown = [...document.querySelectorAll<HTMLElement>(".pr-status-card")].map((layer) => {
+      if (layer.classList.contains("sidebar-thread-card")) {
+        return `thread ${["a", "b"].find((id) => layer.textContent?.includes(`Thread ${id}`)) ?? "?"}`;
+      }
+      const number = [...LIST_PRS, CHIP_PR].find((value) => layer.textContent?.includes(`#${value}`));
+      return `pr ${number ?? "?"}`;
+    });
+    if (list()) shown.push("list");
+    return shown.sort();
+  }
+
+  function replay(plan: Step[]): void {
+    const view = renderSidebar({
+      threads: [
+        thread("a", { updatedAt: 10, prs: LIST_PRS.map(pr) }),
+        thread("b", { updatedAt: 9, prs: [pr(CHIP_PR)] }),
+      ],
+    });
+    try {
+      expect(moreChip()).not.toBeNull();
+      let at: Element = document.body;
+      let spotNow: Spot = { kind: "outside" };
+      // A click pins the list, a second closes it: closed there, it stays
+      // closed until the pointer comes back to the chip.
+      let pinned = false;
+      let dismissed = false;
+      // The PR of the list row the pointer is on: the list orders its rows.
+      let rowPr: string | undefined;
+      const elementFor = (to: Spot): Element | null => {
+        if (to.kind === "outside") return document.body;
+        if (to.kind === "row") return rowTitle(to.id);
+        if (to.kind === "chip") return row("b").querySelector("[data-pr-chip]");
+        if (to.kind === "more") return moreChip();
+        if (to.kind === "list") return list();
+        return list()?.querySelector(".pr-rollup-popover__chip .pr-chip__label") ?? null;
+      };
+      const expected = (): string[] => {
+        if (pinned) {
+          // A clicked list holds its place wherever the pointer rests.
+          return spotNow.kind === "listRow" ? ["list", `pr ${rowPr}`] : ["list"];
+        }
+        switch (spotNow.kind) {
+          case "outside": return [];
+          case "row": return [`thread ${spotNow.id}`];
+          case "chip": return [`pr ${CHIP_PR}`];
+          case "more": return dismissed ? [] : ["list"];
+          case "list": return ["list"];
+          case "listRow": return ["list", `pr ${rowPr}`];
+        }
+      };
+      const check = (label: string): void => {
+        advance(SETTLE_MS);
+        expect({ label, layers: layers() }).toEqual({ label, layers: expected().sort() });
+      };
+      plan.forEach((next, index) => {
+        if (next.kind === "wait") {
+          advance(next.ms);
+        } else if (next.kind === "settle") {
+          check(`settle at step ${index}`);
+        } else if (next.kind === "click") {
+          // Only the `+N PRs` chip is clicked: a click elsewhere opens a thread or a PR.
+          if (spotNow.kind !== "more") return;
+          fireEvent.click(moreChip());
+          pinned = !pinned;
+          dismissed = !pinned;
+        } else {
+          const to = elementFor(next.to);
+          // Replay guard: the list and its rows exist only while it is up.
+          if (!to || to === at) return;
+          move(at, to);
+          at = to;
+          spotNow = next.to;
+          dismissed = false;
+          if (next.to.kind === "listRow") rowPr = /#(\d+)/.exec(to.textContent ?? "")?.[1];
+        }
+        const now = layers();
+        const sidebarCards = now.filter((layer) => layer !== "list" && !(list() && LIST_PRS.some((n) => layer === `pr ${n}`)));
+        expect({ step: index, layers: now }, "the list never shows with another sidebar card")
+          .toSatisfy(() => !(list() && sidebarCards.length > 0) && sidebarCards.length <= 1);
+      });
+      check("final");
+    } finally {
+      view.unmount();
+    }
+  }
+
+  // The operator's report: the thread's card stayed up beside the list.
+  it("replaces the thread's card with the list from the row's `+N PRs` chip", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "listRow" } },
+    ]);
+  });
+
+  it("replaces the thread's card with the list at once on a click", () => {
+    replay([
+      { kind: "go", to: { kind: "row", id: "a" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "more" } },
+      { kind: "click" },
+    ]);
+  });
+
+  it("gives the sidebar back to a PR chip's card from the list", () => {
+    replay([
+      { kind: "go", to: { kind: "more" } },
+      { kind: "settle" },
+      { kind: "go", to: { kind: "list" } },
+      { kind: "go", to: { kind: "chip" } },
+    ]);
+  });
+
+  it("shows the card for wherever the pointer rests", () => {
+    fc.assert(fc.property(steps, (plan) => replay(plan)), {
+      // A mounted sidebar keeps five generated runs (see
+      // docs/property-model-oracle-testing.md). Raise this locally to
+      // search wider; 300 runs passed when the case below was pinned.
+      numRuns: 5,
+      examples: [
+        // Found on the pre-fix code: a clicked list left the row's card
+        // free to open beside it.
+        [[
+          { kind: "go", to: { kind: "more" } },
+          { kind: "click" },
+          { kind: "go", to: { kind: "row", id: "a" } },
+        ]],
+      ],
+    });
+  });
+});
+
 it("keeps Factory's prompt actions off a thread's hover card", () => {
   const submit = vi.fn();
   Object.assign(window, { pwragent: { readFactoryProject: vi.fn(), submitThreadReply: submit } });

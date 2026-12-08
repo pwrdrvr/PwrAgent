@@ -14,8 +14,8 @@ import { createPortal } from "react-dom";
 import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { CloseIcon, EyeIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
-import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
-import { TOOLTIP_HOVER_DELAY_MS } from "../../lib/useViewportTooltip";
+import { TOOLTIP_GAP } from "../../lib/tooltip-placement";
+import { portalViewportTop, TOOLTIP_HOVER_DELAY_MS } from "../../lib/useViewportTooltip";
 import { statusPulseRef } from "../../lib/status-pulse";
 import { useThreadPullRequestAttachments, type PullRequestAttachmentThread } from "../../lib/useThreadPullRequestAttachments";
 import {
@@ -23,7 +23,12 @@ import {
   type ThreadPrWatches,
 } from "../pr-watches/useThreadPrWatchIndicators";
 import { MAX_COMPACT_STACK_MEMBERSHIPS, type CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
-import { sidebarPrCardBridge } from "../../lib/hover-card-bridge";
+import {
+  type BridgedHoverCard,
+  elementRect,
+  hoverCardRegion,
+  sidebarPrCardBridge,
+} from "../../lib/hover-card-bridge";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { readCachedStack, stackOwnerInstanceId } from "../stacks/stack-detail-cache";
 import { useSelectedStackDetails } from "../stacks/useSelectedStackDetails";
@@ -33,7 +38,7 @@ import { PrChip } from "./PrChip";
 import { PrChipFace, prChipRepoPrefix } from "./PrChipFace";
 import { PrCardActions } from "./PrCardActions";
 import { PrStatusCard } from "./PrStatusCard";
-import { placeRollupPopover } from "./pr-rollup-popover-placement";
+import { placeRollupPopover, placeRollupPopoverBeside } from "./pr-rollup-popover-placement";
 import { usePopoverRowCard, type PopoverRowCardControls } from "./usePopoverRowCard";
 import {
   prChipModifierClasses,
@@ -115,6 +120,11 @@ type OpenMode = "hover" | "pinned";
  * and counts the rest (`#12 +3`); otherwise it shows the count. The popover opens on hover and stays open while the pointer
  * moves into it; a click or Enter keeps it open until Escape, an outside
  * click, or a choice.
+ *
+ * In the sidebar the list is one of its enterable cards: it opens beside the
+ * sidebar, as the thread and PR cards do, and shares their bridge
+ * (`sidebarPrCardBridge`), so it replaces the thread's card rather than
+ * showing over it, and the pointer keeps it while heading for it.
  */
 export const PrRollupChip = memo(function PrRollupChip(props: PrRollupChipProps) {
   if (props.variant === "overflow") {
@@ -207,8 +217,28 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     /** The side the chip that opened the list is on: each row's PR chip sits there. */
     chipSide: "left" | "right";
   }>();
-  const { cancelHoverDismiss, dismissAfterGrace, dismissImmediately } =
-    useHoverTransitionGrace(() => close());
+  // The list is one of the sidebar's enterable cards: showing it closes the
+  // thread's card, and the bridge's grace keeps it while the pointer heads
+  // for it across the row. A pinned list holds its place.
+  const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
+  const openModeRef = useRef(openMode);
+  openModeRef.current = openMode;
+  bridgeCardRef.current.isPinned = () => openModeRef.current === "pinned";
+  bridgeCardRef.current.getRect = () => elementRect(popoverRef.current);
+  const cancelHoverDismiss = useCallback(
+    (): void => sidebarPrCardBridge.keep(bridgeCardRef.current),
+    [],
+  );
+  const dismissAfterGrace = useCallback(
+    (): void => sidebarPrCardBridge.leaveTrigger(bridgeCardRef.current),
+    [],
+  );
+  // `hide` is `close`, set once it exists below.
+  const dismissImmediately = useCallback((): void => {
+    const card = bridgeCardRef.current;
+    sidebarPrCardBridge.hidden(card);
+    card.hide();
+  }, []);
   // The row a PR menu opened from, outlined until focus comes back.
   const [menuTargetUrl, setMenuTargetUrl] = useState<string>();
   const openingMenuRef = useRef(false);
@@ -265,8 +295,19 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     setPosition(undefined);
     setMenuTargetUrl(undefined);
   }, [resetRowCard]);
+  bridgeCardRef.current.hide = close;
 
   useEffect(() => () => clearHoverTimer(), []);
+
+  useEffect(() => {
+    const card = bridgeCardRef.current;
+    if (open) sidebarPrCardBridge.shown(card);
+    else sidebarPrCardBridge.hidden(card);
+  }, [open]);
+  useEffect(() => {
+    const card = bridgeCardRef.current;
+    return () => sidebarPrCardBridge.hidden(card);
+  }, []);
 
   useDismissableLayer({
     open,
@@ -276,7 +317,8 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     getPortaledSurface: getCardElement,
   });
 
-  // Below the chip, else above; a list too tall for either side scrolls.
+  // Beside the sidebar, as its other cards open; outside it, or with no room
+  // beside it, below the chip, else above. A list too tall scrolls.
   useLayoutEffect(() => {
     if (!open) return;
     const trigger = triggerRef.current;
@@ -289,7 +331,15 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
       ? popover.offsetHeight - list.clientHeight + list.scrollHeight
       : popover.offsetHeight;
     const chip = trigger.getBoundingClientRect();
-    const placed = placeRollupPopover({
+    const region = hoverCardRegion(trigger);
+    const placed = (region && placeRollupPopoverBeside({
+      region: region.getBoundingClientRect(),
+      chip,
+      width: popover.offsetWidth,
+      contentHeight,
+      gap: TOOLTIP_GAP,
+      viewport: { top: portalViewportTop(), width: window.innerWidth, height: window.innerHeight },
+    })) ?? placeRollupPopover({
       chip,
       width: popover.offsetWidth,
       contentHeight,
@@ -374,6 +424,8 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const openPinned = (focusFirst: boolean): void => {
     clearHoverTimer();
     cancelHoverDismiss();
+    // The thread's card closes in the same update, so the two never paint together.
+    if (!open) sidebarPrCardBridge.takeOver(bridgeCardRef.current);
     setOpenMode("pinned");
     if (focusFirst) {
       // The rows exist after this commit.
@@ -649,14 +701,26 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
             handleTriggerActivate(event);
           }
         }}
-        onMouseEnter={() => {
+        onMouseEnter={(event) => {
           cancelHoverDismiss();
           if (open) return;
           clearHoverTimer();
+          // The bridge decides how long the list waits while another sidebar
+          // card is up: the row's own card holds its chips, so the list takes
+          // over after the usual delay, and a chip crossed on the way to
+          // another card never does.
+          const wait = sidebarPrCardBridge.enterTrigger(
+            bridgeCardRef.current,
+            event.currentTarget,
+            TOOLTIP_HOVER_DELAY_MS,
+          );
           hoverTimerRef.current = window.setTimeout(() => {
             hoverTimerRef.current = null;
-            if (!sidebarPrCardBridge.hasPinnedCard()) setOpenMode((current) => current ?? "hover");
-          }, TOOLTIP_HOVER_DELAY_MS);
+            if (sidebarPrCardBridge.hasPinnedCard()) return;
+            // Close the thread's card in this update, not after the list's first paint.
+            sidebarPrCardBridge.takeOver(bridgeCardRef.current);
+            setOpenMode((current) => current ?? "hover");
+          }, wait);
         }}
         onMouseLeave={() => {
           clearHoverTimer();

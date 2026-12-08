@@ -535,6 +535,83 @@ describe("PrRollupChip", () => {
     expect(screen.queryByRole("group")).toBeNull();
   });
 
+  describe("in the sidebar", () => {
+    // A 300px sidebar, the chip near its right edge, and the list where the
+    // sidebar's cards open: 10px past its edge, level with the chip.
+    function mockSidebarLayout(): void {
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(340);
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(200);
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("sidebar")) return new DOMRect(0, 0, 300, 900);
+        if (this.hasAttribute("data-pr-rollup")) return new DOMRect(200, 400, 60, 20);
+        if (this.classList.contains("pr-rollup-popover")) return new DOMRect(310, 400, 340, 200);
+        return new DOMRect(0, 380, 300, 56);
+      });
+    }
+
+    function renderInSidebar() {
+      return render(
+        <aside className="sidebar">
+          <PrRollupChip prs={[passing, merged, failing]} repoPrefixedUrls="" threadTitle="Orbit refactor" onOpen={vi.fn()} />
+        </aside>,
+      );
+    }
+
+    // The operator's report: the list opened below its chip, over the rows,
+    // where the thread's card beside the sidebar stayed up with it.
+    it("opens beside the sidebar, level with its chip, as the sidebar's other cards do", () => {
+      vi.useFakeTimers();
+      mockSidebarLayout();
+      const { container } = renderInSidebar();
+      fireEvent.mouseEnter(container.querySelector<HTMLElement>("[data-pr-rollup]")!);
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      const list = screen.getByRole("group");
+      expect(list.style.left).toBe("310px");
+      expect(list.style.top).toBe("400px");
+      // The rows' chips sit on the side the pointer comes from.
+      expect(list).toHaveClass("pr-rollup-popover--chips-left");
+    });
+
+    // The list beside the sidebar is a row's width from its chip. A pointer
+    // still heading for it keeps it, however long the way takes, as the
+    // sidebar's other cards do; a flat grace lost it on a slow hand.
+    it("keeps the list while the pointer heads for it across the row", () => {
+      vi.useFakeTimers();
+      mockSidebarLayout();
+      const { container } = renderInSidebar();
+      const chip = container.querySelector<HTMLElement>("[data-pr-rollup]")!;
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      const row = container.querySelector<HTMLElement>(".sidebar")!;
+      fireEvent.mouseMove(chip, { clientX: 258, clientY: 410 });
+      fireEvent.mouseLeave(chip);
+      // 2px a frame, from the chip's edge to the list's: well past the grace.
+      let elapsed = 0;
+      for (let x = 260; x < 310; x += 2) {
+        fireEvent.mouseMove(row, { clientX: x, clientY: 410 + (x - 260) / 5 });
+        act(() => vi.advanceTimersByTime(16));
+        elapsed += 16;
+      }
+      expect(elapsed).toBeGreaterThan(HOVER_TRANSITION_GRACE_MS);
+      const list = screen.getByRole("group");
+      fireEvent.mouseEnter(list);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
+      expect(screen.getByRole("group")).toBeInTheDocument();
+
+      // A row's PR chip in the list still opens that PR's card beside the list.
+      const rowChip = list.querySelector<HTMLElement>(".pr-rollup-popover__item")!;
+      fireEvent.mouseEnter(rowChip, { clientX: 330, clientY: 420 });
+      act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
+      expect(screen.getByRole("tooltip")).toHaveClass("pr-status-card");
+      expect(screen.getByRole("group")).toBeInTheDocument();
+
+      // Once the pointer leaves for somewhere else, the list goes.
+      fireEvent.mouseLeave(list);
+      act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS));
+      expect(screen.queryByRole("group")).toBeNull();
+    });
+  });
+
   it("keeps the hovered list mounted when a transcript update scrolls another pane", () => {
     vi.useFakeTimers();
     const props = {

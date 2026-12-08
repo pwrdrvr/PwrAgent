@@ -240,7 +240,7 @@ export class HoverCardBridge {
  * it would land over the transcript, a list's width from the name. Anything
  * else in the sidebar opens past the sidebar, clear of its rows.
  */
-function hoverCardRegion(target: HTMLElement): Element | null {
+export function hoverCardRegion(target: HTMLElement): Element | null {
   return target.closest(".project-index-pane") ?? target.closest(".sidebar");
 }
 
