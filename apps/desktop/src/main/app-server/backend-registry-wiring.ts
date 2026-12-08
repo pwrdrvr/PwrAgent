@@ -2044,6 +2044,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         // The directory service tests for it before calling it, as the
         // registry did; a getter keeps a missing method missing.
         get adoptLegacyRemoteDirectoryLaunchpad() { return overlayStore.adoptLegacyRemoteDirectoryLaunchpad?.bind(overlayStore); },
+        get rememberLaunchpadStickyState() { return overlayStore.rememberLaunchpadStickyState?.bind(overlayStore); },
       },
       directories: {
         addLinkedDirectory: (...args) => overlayStore.addLinkedDirectory(...args),

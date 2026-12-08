@@ -12497,6 +12497,51 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return result;
   }
 
+  /**
+   * Atomically update profile-wide sticky launchpad defaults and one
+   * directory's sticky launchpad row in a single SQLite commit. Skips any
+   * write when neither changed.
+   */
+  async rememberLaunchpadStickyState(params: {
+    defaultsPatch?: Partial<NavigationLaunchpadDefaults>;
+    defaultsProvider?: string;
+    directoryKey: string;
+    updateDirectory: (
+      current: DirectoryLaunchpadOverlayState | undefined,
+    ) => DirectoryLaunchpadOverlayState | undefined;
+  }): Promise<{
+    defaults: NavigationLaunchpadDefaults;
+    launchpad: DirectoryLaunchpadOverlayState | undefined;
+  }> {
+    let notify = false;
+    const result = this.stateDb.raw.transaction(() => {
+      let defaults = this.readLaunchpadDefaults();
+      if (params.defaultsPatch && Object.keys(params.defaultsPatch).length > 0) {
+        const nextDefaults = normalizeLaunchpadDefaults(
+          applyNavigationLaunchpadDefaultsPatch(
+            defaults,
+            params.defaultsPatch,
+            params.defaultsProvider ?? navigationLaunchpadProviderKey(defaults),
+          ),
+        );
+        if (JSON.stringify(defaults) !== JSON.stringify(nextDefaults)) {
+          this.writeLaunchpadDefaults(nextDefaults);
+          defaults = nextDefaults;
+        }
+      }
+      const current = this.readDirectoryLaunchpad(params.directoryKey);
+      const next = params.updateDirectory(current);
+      if (next !== current) {
+        if (next) this.writeDirectoryLaunchpad(next);
+        else this.stateDb.raw.prepare("DELETE FROM directory_launchpads WHERE directory_path = ?").run(params.directoryKey);
+        notify = !next || launchpadDirectoryIdentity(current) !== launchpadDirectoryIdentity(next);
+      }
+      return { defaults, launchpad: next };
+    }).immediate();
+    if (notify) this.notifyDirectoryLaunchpadsChanged();
+    return result;
+  }
+
   private writeDirectoryLaunchpad(next: DirectoryLaunchpadOverlayState): void {
     const now = Date.now();
     this.stateDb.raw
@@ -15662,6 +15707,7 @@ export type OverlayStoreLike = Pick<
   | "resetDirectoryLaunchpad"
 > & {
   setThreadWorktreeRegistration?: SqliteOverlayStore["setThreadWorktreeRegistration"];
+  rememberLaunchpadStickyState?: SqliteOverlayStore["rememberLaunchpadStickyState"];
   getThreadListingOverlayStates?: SqliteOverlayStore["getThreadListingOverlayStates"];
   setThreadCodexEnvironmentRuntime?: SqliteOverlayStore["setThreadCodexEnvironmentRuntime"];
   setThreadCodexEnvironmentActionLiveOutput?: SqliteOverlayStore["setThreadCodexEnvironmentActionLiveOutput"];

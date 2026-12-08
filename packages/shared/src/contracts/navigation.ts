@@ -1750,6 +1750,13 @@ export type NavigationLaunchpadDraft = NavigationLaunchpadDefaults & {
   /** A removed directory may retain its draft for recovery without advertising a project. */
   hiddenFromDirectoryList?: true;
   settingsTouchedAt?: number;
+  /**
+   * Viewer-local fingerprint of the owning instance's sticky launchpad settings
+   * when this peer draft last synced from it. Lets a viewer with no unsent text
+   * refresh when the owner's sticky state moves forward, without comparing wall
+   * clocks across machines.
+   */
+  syncedOwnerSettingsKey?: string;
   /** The viewer explicitly picked a model or effort to remember after an accepted peer launch. */
   pendingModelPreference?: { provider: string; model?: string; reasoningEffort?: string };
   /** Explicit messaging `/new` override for this project. */
@@ -3289,7 +3296,14 @@ export function redactLaunchpadAgentDraft<T extends Pick<NavigationLaunchpadDraf
 
 /** Only the viewer that composed an unsent draft may recover its input. */
 export function projectFederatedLaunchpad(draft: NavigationLaunchpadDraft): NavigationLaunchpadDraft {
-  const { editorDocument: _editor, imageAttachments: _images, fileAttachments: _files, ...configuration } = redactLaunchpadAgentDraft(draft);
+  const {
+    editorDocument: _editor,
+    imageAttachments: _images,
+    fileAttachments: _files,
+    syncedOwnerSettingsKey: _syncedOwnerSettingsKey,
+    pendingModelPreference: _pendingModelPreference,
+    ...configuration
+  } = redactLaunchpadAgentDraft(draft);
   return { ...configuration, prompt: "" };
 }
 

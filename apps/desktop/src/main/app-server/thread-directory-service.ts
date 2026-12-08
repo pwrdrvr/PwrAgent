@@ -18,10 +18,12 @@ import { assertOwnerCodexModelSelection } from "../owner-runtime-policy";
 import {
   navigationLaunchpadProviderKey,
   isRemoteLaunchpadStorageKey,
+  isSubthreadLaunchpadKey,
   launchpadStorageKey,
   parseRemoteLaunchpadStorageKey,
   projectFederatedLaunchpad,
 } from "@pwragent/shared/contracts/navigation";
+import { isDeepStrictEqual } from "node:util";
 import { providerPickerValue } from "@pwragent/shared/provider-picker";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
 import { PendingEnvironmentLaunchStore, type PendingEnvironmentLaunch } from "./pending-environment-launch-store";
@@ -225,6 +227,8 @@ type UpdateLaunchpadOptions = {
   skipFilesystemInspection?: boolean;
   /** Owner-provided provider defaults for an untouched peer draft. */
   ownerProviderSettings?: NavigationLaunchpadDefaults["providerSettings"];
+  /** Clear settingsTouchedAt when refreshing an empty peer draft from the owner. */
+  clearSettingsTouched?: boolean;
   /** Leave the stored draft as it is unless this holds for it. */
   onlyIf?: (current: NavigationLaunchpadDraft) => boolean;
   /** The instance that owns `directoryKey`, as on an ensure. */
@@ -489,13 +493,18 @@ export class ThreadDirectoryService {
       options?.skipFilesystemInspection
         ? launchpad
         : withCodexEnvironmentOptions(launchpad, codexEnvironmentOptions);
+    const isPeerDraft = owner?.scope === "remote" || isRemoteLaunchpadStorageKey(request.directoryKey);
     const existing = await this.context.stores.launchpads.getDirectoryLaunchpad({
       directoryKey: request.directoryKey,
     });
-    const defaults = await this.resolveLaunchpadDefaults(
-      await this.context.stores.launchpads.getLaunchpadDefaults(),
-      request.preferredBackend,
-    );
+    // A peer draft belongs to another instance's provider catalog and sticky
+    // defaults; never probe or mutate this viewer's local launchpad_defaults.
+    const defaults = isPeerDraft
+      ? await this.context.stores.launchpads.getLaunchpadDefaults()
+      : await this.resolveLaunchpadDefaults(
+          await this.context.stores.launchpads.getLaunchpadDefaults(),
+          request.preferredBackend,
+        );
     const mcpSeed = options?.skipMcpConnectionDefaults
       ? undefined
       : await this.threadMcpConnections.resolveLaunchpadMcpSeed(existing);
@@ -507,26 +516,26 @@ export class ThreadDirectoryService {
     if (existing) {
       const registeredAt = existing.registeredAt ?? request.registeredAt;
       const existingLaunchpad = projectNavigationLaunchpadProviderSettings(existing);
-      const backend = await this.resolveLaunchpadBackend(existingLaunchpad.backend);
-      const modelSettings = (owner?.scope === "remote" || isRemoteLaunchpadStorageKey(request.directoryKey))
-        && backend.kind === existingLaunchpad.backend
-        ? {
-            model: existingLaunchpad.model,
-            reasoningEffort: existingLaunchpad.reasoningEffort,
-            serviceTier: existingLaunchpad.serviceTier,
-            fastMode: existingLaunchpad.fastMode,
-          }
-        : await this.resolveLaunchpadModelSettings(backend, existingLaunchpad);
-      const executionMode = getAvailableExecutionMode(
-        backend,
-        existingLaunchpad.executionMode,
-      );
-      const normalizedExisting: NavigationLaunchpadDraft = {
-        ...existingLaunchpad,
-        backend: backend.kind,
-        executionMode,
-        ...modelSettings,
-      };
+      let normalizedExisting: NavigationLaunchpadDraft;
+      if (isPeerDraft) {
+        // The owner validates and resolves its own providers, models, and
+        // execution modes. Never coerce a peer draft through this viewer's
+        // local provider availability or model catalog.
+        normalizedExisting = existingLaunchpad;
+      } else {
+        const backend = await this.resolveLaunchpadBackend(existingLaunchpad.backend);
+        const modelSettings = await this.resolveLaunchpadModelSettings(backend, existingLaunchpad);
+        const executionMode = getAvailableExecutionMode(
+          backend,
+          existingLaunchpad.executionMode,
+        );
+        normalizedExisting = {
+          ...existingLaunchpad,
+          backend: backend.kind,
+          executionMode,
+          ...modelSettings,
+        };
+      }
       const requestParentThreadId =
         request.parentThreadId ?? normalizedExisting.parentThreadId;
       const requestParentThreadBackend =
@@ -548,7 +557,10 @@ export class ThreadDirectoryService {
             !== request.parentThreadInstanceId ||
           normalizedExisting.parentThreadTitle !== request.parentThreadTitle);
 
-      if (isEmptyDirectoryLaunchpadDraft(existing)) {
+      // A peer draft is refreshed from its owning instance in
+      // `resolveRemoteLaunchpadSettings`, never overwritten with this viewer's
+      // local `launchpad_defaults` on reopen.
+      if (!isPeerDraft && isEmptyDirectoryLaunchpadDraft(existing)) {
         const refreshed: NavigationLaunchpadDraft = {
           ...normalizedExisting,
           directoryKind: request.directoryKind,
@@ -766,9 +778,11 @@ export class ThreadDirectoryService {
         providerSettings: { ...ownerProviderSettings, [provider]: patched.providerSettings?.[provider] ?? {} },
       } : {}),
       directoryKey: request.directoryKey,
-      settingsTouchedAt: request.stickySettingsChanged
-        ? Date.now()
-        : current.settingsTouchedAt,
+      settingsTouchedAt: options?.clearSettingsTouched
+        ? undefined
+        : request.stickySettingsChanged
+          ? Date.now()
+          : current.settingsTouchedAt,
       updatedAt: Date.now(),
     };
     let nextLaunchpad = patchedLaunchpad;
@@ -806,9 +820,11 @@ export class ThreadDirectoryService {
           modelSettings,
         ),
         directoryKey: request.directoryKey,
-        settingsTouchedAt: request.stickySettingsChanged
-          ? Date.now()
-          : current.settingsTouchedAt,
+        settingsTouchedAt: options?.clearSettingsTouched
+          ? undefined
+          : request.stickySettingsChanged
+            ? Date.now()
+            : current.settingsTouchedAt,
         updatedAt: Date.now(),
       };
     }
@@ -869,6 +885,7 @@ export class ThreadDirectoryService {
       ? await this.resolveLaunchpadDefaults(
           storedDefaults,
           stickyPatch.backend ?? persisted.backend,
+          { persistPreferredBackend: true },
         )
       : storedDefaults;
 
@@ -895,7 +912,7 @@ export class ThreadDirectoryService {
       ? await this.context.stores.launchpads.getDirectoryLaunchpad({ directoryKey: storageKey })
       : undefined;
     if (launchpad) {
-      await this.resetLaunchpadDraft(launchpad);
+      await this.resetLaunchpadDraft(launchpad, false, launchpad, true);
     } else if (!request.preserveEnvironment) {
       await this.context.stores.launchpads.resetDirectoryLaunchpad({ directoryKey: storageKey });
     }
@@ -1525,6 +1542,7 @@ export class ThreadDirectoryService {
     request: MaterializeDirectoryLaunchpadRequest,
     options?: LaunchpadMaterializationOptions,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
+    const peerSubmittedLaunchpad = options?.sourceInstanceId ? request.launchpad : undefined;
     const policy = getOwnerHostServices().runtimePolicy;
     let proxyDraft: NavigationLaunchpadDraft | undefined;
     if (policy?.codexOpenAiProviderEnabled === false) {
@@ -1545,7 +1563,13 @@ export class ThreadDirectoryService {
       operation?.check();
       const input = await options?.resolveInput?.();
       operation?.check();
-      return await this.runMaterializeDirectoryLaunchpad(input ? { ...request, input } : request, options, operation, proxyLaunchpad);
+      return await this.runMaterializeDirectoryLaunchpad(
+        input ? { ...request, input } : request,
+        options,
+        operation,
+        proxyLaunchpad,
+        peerSubmittedLaunchpad,
+      );
     });
     if (!request.operationId) return await prepare();
     return await this.launchpadCreationOperations.run(request, options?.sourceInstanceId, async (operation) => {
@@ -1586,10 +1610,11 @@ export class ThreadDirectoryService {
     options?: LaunchpadMaterializationOptions,
     operation?: LaunchpadCreationOperation,
     proxyLaunchpad?: NavigationLaunchpadDraft,
+    peerSubmittedLaunchpad?: NavigationLaunchpadDraft,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     operation?.check();
     const materialize = (request: MaterializeDirectoryLaunchpadRequest) =>
-      this.materializeLaunchpadDraftPrepared(request, options, operation, proxyLaunchpad);
+      this.materializeLaunchpadDraftPrepared(request, options, operation, proxyLaunchpad, peerSubmittedLaunchpad);
     if (options?.sourceInstanceId) {
       return await materialize(request);
     }
@@ -1622,6 +1647,7 @@ export class ThreadDirectoryService {
     launchpad: NavigationLaunchpadDraft,
     lateSave = false,
     retainedEnvironment = launchpad,
+    clearSettingsTouched = false,
   ) {
     return await resetLaunchpadAfterMaterialize({
       defaultPrAutoDispatchEnabled: this.host().resolveDefaultPrAutoDispatchEnabledFn(),
@@ -1633,6 +1659,7 @@ export class ThreadDirectoryService {
       overlayStore: this.context.stores.launchpads,
       lateSave,
       retainedEnvironment,
+      clearSettingsTouched,
     });
   }
 
@@ -1689,6 +1716,7 @@ export class ThreadDirectoryService {
     options?: LaunchpadMaterializationOptions,
     operation?: LaunchpadCreationOperation,
     proxyLaunchpad?: NavigationLaunchpadDraft,
+    peerSubmittedLaunchpad?: NavigationLaunchpadDraft,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     let launchpad = proxyLaunchpad ?? await this.resolveMaterializedLaunchpad(request, options?.sourceInstanceId);
     if (options?.messageOrigin) {
@@ -1766,7 +1794,7 @@ export class ThreadDirectoryService {
     }, pendingStart, async (pending) => {
       const uncommitted: { rollback?: () => Promise<void> } | undefined = pending ? {} : undefined;
       try {
-        return await this.materializeLaunchpadWorkspace({ request, launchpad, options, operation, selection, pending, uncommitted });
+        return await this.materializeLaunchpadWorkspace({ request, launchpad, options, operation, selection, pending, uncommitted, peerSubmittedLaunchpad });
       } finally {
         if (uncommitted?.rollback) {
           try {
@@ -1780,7 +1808,7 @@ export class ThreadDirectoryService {
   }
 
   private async materializeLaunchpadWorkspace({
-    request, launchpad, options, operation, selection, pending, uncommitted,
+    request, launchpad, options, operation, selection, pending, uncommitted, peerSubmittedLaunchpad,
   }: {
     request: MaterializeDirectoryLaunchpadRequest;
     launchpad: NavigationLaunchpadDraft;
@@ -1789,6 +1817,7 @@ export class ThreadDirectoryService {
     selection?: CodexEnvironmentSelection;
     pending?: PendingThreadStartReporter;
     uncommitted?: { rollback?: () => Promise<void> };
+    peerSubmittedLaunchpad?: NavigationLaunchpadDraft;
   }): Promise<MaterializeDirectoryLaunchpadResponse> {
     operation?.check();
     const stage = (id: ThreadStartupStageId, change?: ThreadStartupStageChange) => {
@@ -2104,8 +2133,14 @@ export class ThreadDirectoryService {
       );
     }
 
-    if (options?.sourceInstanceId && !options.messageOrigin && request.launchpad?.pendingModelPreference) {
-      await this.rememberPeerLaunchpadModel(request.launchpad, launchpad);
+    if (
+      options?.sourceInstanceId
+      && !options.messageOrigin
+      && peerSubmittedLaunchpad
+      && !isSubthreadLaunchpadKey(request.directoryKey)
+      && request.directoryKey === launchpad.directoryKey
+    ) {
+      await this.rememberPeerLaunchpadStickySettings(peerSubmittedLaunchpad, launchpad, workspace.workMode);
     }
 
     // A messaging launch uses a separate creation key even when it borrows
@@ -2126,18 +2161,128 @@ export class ThreadDirectoryService {
     };
   }
 
-  private async rememberPeerLaunchpadModel(draft: NavigationLaunchpadDraft, admitted: NavigationLaunchpadDraft): Promise<void> {
-    const choice = draft.pendingModelPreference;
+  /**
+   * Persist an accepted interactive peer launch's sticky settings on the owning
+   * instance (both profile-wide `launchpad_defaults` and the project's
+   * `directory_launchpads` row), preserving any local unsent draft text on the
+   * owner. Runs in a single SQLite commit when backed by `SqliteOverlayStore`.
+   */
+  private async rememberPeerLaunchpadStickySettings(
+    submitted: NavigationLaunchpadDraft,
+    admitted: NavigationLaunchpadDraft,
+    resolvedWorkMode: LaunchpadWorkMode,
+  ): Promise<void> {
     const provider = navigationLaunchpadProviderKey(admitted);
-    // A later settings refresh may have replaced the viewer's choice.
-    // Save only the submitted choice, using the owner's admitted values.
-    if (!choice || !admitted.model || provider !== choice.provider
-      || draft.model !== choice.model || draft.reasoningEffort !== choice.reasoningEffort) return;
-    try {
-      await this.context.stores.launchpads.setLaunchpadDefaults({
+    const isDirectory = admitted.directoryKind === "directory" && Boolean(admitted.directoryPath);
+    const effectiveWorkMode: LaunchpadWorkMode = isDirectory ? resolvedWorkMode : "local";
+    const defaultsPatch: Partial<NavigationLaunchpadDefaults> = {
+      backend: admitted.backend,
+      codexModelProviderId: admitted.backend === "codex" ? admitted.codexModelProviderId : undefined,
+      codexSkillProfileId: admitted.backend === "codex" ? admitted.codexSkillProfileId : undefined,
+      executionMode: admitted.executionMode,
+      ...(isDirectory ? { workMode: effectiveWorkMode } : {}),
+      model: admitted.model,
+      reasoningEffort: admitted.reasoningEffort,
+      serviceTier: admitted.serviceTier,
+      fastMode: admitted.fastMode,
+      acpRuntime: admitted.acpRuntime,
+    };
+    const updateDirectory = (
+      current: NavigationLaunchpadDraft | undefined,
+    ): NavigationLaunchpadDraft | undefined => {
+      const now = Date.now();
+      const base: NavigationLaunchpadDraft = current ?? {
+        directoryKey: admitted.directoryKey,
+        directoryKind: admitted.directoryKind,
+        directoryLabel: admitted.directoryLabel,
+        directoryPath: admitted.directoryPath,
+        backend: admitted.backend,
+        executionMode: admitted.executionMode,
+        workMode: effectiveWorkMode,
+        prompt: "",
+        createdAt: now,
+        updatedAt: now,
+      };
+      const stickyDirPatch: Partial<NavigationLaunchpadDraft> = {
+        directoryKind: admitted.directoryKind,
+        directoryLabel: admitted.directoryLabel,
+        directoryPath: admitted.directoryPath,
+        backend: admitted.backend,
+        codexModelProviderId: admitted.backend === "codex" ? admitted.codexModelProviderId : undefined,
+        codexSkillProfileId: admitted.backend === "codex" ? admitted.codexSkillProfileId : undefined,
+        executionMode: admitted.executionMode,
         model: admitted.model,
         reasoningEffort: admitted.reasoningEffort,
-      }, { provider });
+        serviceTier: admitted.serviceTier,
+        fastMode: admitted.fastMode,
+        acpRuntime: admitted.acpRuntime,
+        workMode: effectiveWorkMode,
+        branchName: isDirectory ? (submitted.branchName ?? admitted.branchName ?? current?.branchName) : undefined,
+        codexEnvironmentId: admitted.codexEnvironmentId,
+        codexEnvironmentExecutionTarget: admitted.codexEnvironmentId
+          ? (admitted.codexEnvironmentExecutionTarget ?? "local")
+          : undefined,
+        codexEnvironmentActionId: admitted.codexEnvironmentId ? admitted.codexEnvironmentActionId : undefined,
+        prAutoDispatchEnabled: admitted.prAutoDispatchEnabled ?? current?.prAutoDispatchEnabled,
+        tokenMiserEnabled: admitted.tokenMiserEnabled,
+      };
+      const patched = applyNavigationLaunchpadProviderSettingsPatch(base, stickyDirPatch);
+      const shouldTouchSettings =
+        current?.settingsTouchedAt !== undefined
+        || submitted.settingsTouchedAt !== undefined
+        || (isDirectory && submitted.branchName !== undefined && submitted.branchName !== current?.branchName);
+      const nextSettingsTouchedAt = shouldTouchSettings ? now : undefined;
+      const hasOwnerUnsentContent = Boolean(
+        base.prompt.trim()
+        || (base.imageAttachments?.length ?? 0) > 0
+        || (base.fileAttachments?.length ?? 0) > 0,
+      );
+      const nextHiddenFromDirectoryList: true | undefined =
+        patched.registeredAt === undefined && !hasOwnerUnsentContent
+          ? true
+          : patched.hiddenFromDirectoryList;
+      const stickyChanged =
+        !current
+        || (shouldTouchSettings && current.settingsTouchedAt === undefined)
+        || current.hiddenFromDirectoryList !== nextHiddenFromDirectoryList
+        || current.backend !== patched.backend
+        || current.codexModelProviderId !== patched.codexModelProviderId
+        || current.codexSkillProfileId !== patched.codexSkillProfileId
+        || current.executionMode !== patched.executionMode
+        || current.model !== patched.model
+        || current.reasoningEffort !== patched.reasoningEffort
+        || current.serviceTier !== patched.serviceTier
+        || current.fastMode !== patched.fastMode
+        || !isDeepStrictEqual(current.acpRuntime, patched.acpRuntime)
+        || !isDeepStrictEqual(current.providerSettings, patched.providerSettings)
+        || current.workMode !== patched.workMode
+        || current.branchName !== patched.branchName
+        || current.codexEnvironmentId !== patched.codexEnvironmentId
+        || current.codexEnvironmentExecutionTarget !== patched.codexEnvironmentExecutionTarget
+        || current.codexEnvironmentActionId !== patched.codexEnvironmentActionId
+        || current.prAutoDispatchEnabled !== patched.prAutoDispatchEnabled
+        || current.tokenMiserEnabled !== patched.tokenMiserEnabled;
+      if (!stickyChanged) return current;
+      return {
+        ...patched,
+        directoryKey: admitted.directoryKey,
+        settingsTouchedAt: nextSettingsTouchedAt,
+        hiddenFromDirectoryList: nextHiddenFromDirectoryList,
+        updatedAt: now,
+      };
+    };
+    try {
+      if (this.context.stores.launchpads.rememberLaunchpadStickyState) {
+        await this.context.stores.launchpads.rememberLaunchpadStickyState({
+          defaultsPatch,
+          defaultsProvider: provider,
+          directoryKey: admitted.directoryKey,
+          updateDirectory,
+        });
+      } else {
+        await this.context.stores.launchpads.setLaunchpadDefaults(defaultsPatch, { provider });
+        await this.context.stores.launchpads.mutateDirectoryLaunchpad(admitted.directoryKey, updateDirectory);
+      }
     } catch (error) {
       // The thread already exists. A failed defaults write cannot retry the launch.
       backendRegistryLog.warn("peer-launchpad-defaults-save-failed", { error: String(error) });
@@ -2440,6 +2585,7 @@ export class ThreadDirectoryService {
   private async resolveLaunchpadDefaults(
     storedDefaults: NavigationLaunchpadDefaults,
     preferredBackend?: AppServerBackendKind,
+    options?: { persistPreferredBackend?: boolean },
   ): Promise<NavigationLaunchpadDefaults> {
     const projectedDefaults =
       projectNavigationLaunchpadProviderSettings(storedDefaults);
@@ -2541,6 +2687,15 @@ export class ThreadDirectoryService {
 
     if (launchpadDefaultsEqual(projectedDefaults, resolvedDefaults)) {
       return projectedDefaults;
+    }
+    if (
+      !options?.persistPreferredBackend
+      && preferredBackend !== undefined
+      && preferredBackend !== projectedDefaults.backend
+    ) {
+      // A per-request backend hint (e.g. a sub-thread or directory open) must
+      // not overwrite the owner's persisted default backend on a read.
+      return resolvedDefaults;
     }
     if (
       (appliedConfiguredModel && modelSettings.model !== configuredModel)

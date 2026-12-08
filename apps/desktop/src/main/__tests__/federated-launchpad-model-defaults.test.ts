@@ -28,6 +28,7 @@ vi.mock("../acp/acp-instance-discovery", () => ({
 
 const terra = "gpt-6.1-terra";
 const sol = "gpt-6.2-sol";
+const plain = "gpt-6.0-plain";
 const target = { scope: "remote", instanceId: "m2" } as const;
 const launchpad = {
   directoryKey: "project",
@@ -43,21 +44,32 @@ const launchpad = {
   updatedAt: 1,
 } satisfies NavigationLaunchpadDraft;
 
-async function setup() {
+async function setup(options?: { directoryPath?: string }) {
+  const fixtureLaunchpad: NavigationLaunchpadDraft = options?.directoryPath
+    ? { ...launchpad, directoryPath: options.directoryPath }
+    : launchpad;
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const temp = createTempStateDb("federated-launchpad-defaults-");
   const db = StateDb.open(temp.dbPath);
   const store = new SqliteOverlayStore(db);
   stores.owner = store;
   const codexClient = new MockBackendClient({
-    models: [terra, sol].map((id) => ({ id, reasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" })),
+    models: [
+      ...[terra, sol].map((id) => ({ id, reasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" })),
+      { id: plain, supportsReasoning: false, reasoningEfforts: [] },
+    ],
   });
   const start = vi.spyOn(codexClient, "startThread");
   const makeRegistry = (overlayStore: SqliteOverlayStore | ReturnType<typeof createOverlayStoreMock>, client: MockBackendClient) =>
     createDesktopBackendRegistry({
       codexClient: client, overlayStore, agentToolMcpServer: null, pdfToolMcpServer: null,
       threadTitleGenerationService: null,
-      gitDirectoryService: { prepareLaunchpadWorkspace: async () => ({ cwd: "/fixture/project", workMode: "local" }) } as never,
+      gitDirectoryService: {
+        prepareLaunchpadWorkspace: async (req: { workMode: NavigationLaunchpadDraft["workMode"] }) => ({
+          cwd: "/fixture/project",
+          workMode: req.workMode,
+        }),
+      } as never,
     });
   const owner = makeRegistry(store, codexClient);
   const viewerStore = createOverlayStoreMock();
@@ -89,9 +101,9 @@ async function setup() {
   const read = async () => (await remote.getNavigationLaunchpadConfig({ protocol: 2, directoryKey: "next-project" })).defaults!;
   await store.setLaunchpadDefaults({ ...pick(terra, "low"), backend: "codex", executionMode: "default" });
   const open = async (model: string, reasoningEffort: string) => {
-    await viewer.resetDirectoryLaunchpad({ directoryKey: launchpad.directoryKey }, { owner: target });
-    await viewer.ensureDirectoryLaunchpad(launchpad, { owner: target, skipFilesystemInspection: true, skipMcpConnectionDefaults: true });
-    return (await viewer.updateDirectoryLaunchpad({ directoryKey: launchpad.directoryKey, patch: { ...pick(model, reasoningEffort), backend: "codex" } }, { owner: target })).launchpad;
+    await viewer.resetDirectoryLaunchpad({ directoryKey: fixtureLaunchpad.directoryKey }, { owner: target });
+    await viewer.ensureDirectoryLaunchpad(fixtureLaunchpad, { owner: target, skipFilesystemInspection: true, skipMcpConnectionDefaults: true });
+    return (await viewer.updateDirectoryLaunchpad({ directoryKey: fixtureLaunchpad.directoryKey, patch: { ...pick(model, reasoningEffort), backend: "codex" } }, { owner: target })).launchpad;
   };
   const edit = async (patch: Parameters<typeof viewer.updateDirectoryLaunchpad>[0]["patch"], sticky = true, explicit = sticky) =>
     (await viewer.updateDirectoryLaunchpad({ directoryKey: launchpad.directoryKey, patch, stickySettingsChanged: sticky, explicitModelSelection: explicit }, { owner: target })).launchpad;
@@ -128,17 +140,33 @@ it("serves the model and effort from an accepted peer launch to the next compose
   expect(start).toHaveBeenCalledTimes(2);
 });
 
-it("files a peer effort pick under the model's provider without changing the default provider", async () => {
-  const { store, viewer, read, open, edit, submit } = await setup();
+it("updates owner sticky provider, model, effort, access, workMode, and branch from an accepted peer launch", async () => {
+  const { store, viewer, read, open, edit, submit } = await setup({ directoryPath: "/fixture/project" });
   await store.setLaunchpadDefaults({ backend: "claude", model: "opus" });
   await open(terra, "low");
-  await edit({ reasoningEffort: "high" });
+  await edit({ reasoningEffort: "high", workMode: "worktree", branchName: "main" });
   await submit(await edit({ executionMode: "full-access" }));
   const ownerDefaults = await read();
   expect(ownerDefaults).toMatchObject({
-    backend: "claude",
-    model: "opus",
-    providerSettings: { codex: { ...pick(terra, "high"), executionMode: "default" } },
+    backend: "codex",
+    model: terra,
+    reasoningEffort: "high",
+    executionMode: "full-access",
+    workMode: "worktree",
+    providerSettings: {
+      claude: { model: "opus" },
+      codex: { ...pick(terra, "high"), executionMode: "full-access" },
+    },
+  });
+  const ownerProject = await store.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey });
+  expect(ownerProject).toMatchObject({
+    backend: "codex",
+    model: terra,
+    reasoningEffort: "high",
+    executionMode: "full-access",
+    workMode: "worktree",
+    branchName: "main",
+    hiddenFromDirectoryList: true,
   });
   await open(sol, "low");
   const fresh = await viewer.updateDirectoryLaunchpad({
@@ -149,21 +177,28 @@ it("files a peer effort pick under the model's provider without changing the def
     .toMatchObject(pick(terra, "high"));
 });
 
-it("does not learn a rejected model, an inherited choice, or an access-only edit", async () => {
+it("does not learn a rejected model or refused thread start", async () => {
   const { start, read, open, edit, submit } = await setup();
   await open(terra, "low");
   await expect(submit(await edit(pick("viewer-only", "high")))).rejects.toThrow("not available");
   start.mockRejectedValueOnce(new Error("Provider refused the thread"));
   await expect(submit(await edit(pick(sol, "high")))).rejects.toThrow("Provider refused the thread");
   expect(await read()).toMatchObject(pick(terra, "low"));
+});
 
-  await open(sol, "high");
-  await submit(await edit(pick(sol, "high"), true, false));
-  expect(await read()).toMatchObject(pick(terra, "low"));
-  await submit(await edit({ executionMode: "full-access" }));
-  expect(await read()).toMatchObject({ ...pick(terra, "low"), executionMode: "default" });
+it("clears stale reasoningEffort in owner defaults when a peer launches a non-reasoning model", async () => {
+  const { store, read, open, edit, submit } = await setup();
+  await open(terra, "high");
+  await submit(await edit(pick(sol, "high")));
+  expect(await read()).toMatchObject(pick(sol, "high"));
 
-  const changedByRefresh = { ...await edit(pick(sol, "high")), model: terra, providerSettings: undefined };
-  await submit(changedByRefresh);
-  expect(await read()).toMatchObject(pick(terra, "low"));
+  const plainDraft = await edit({ model: plain, reasoningEffort: undefined });
+  await submit(plainDraft);
+  const ownerDefaults = await read();
+  expect(ownerDefaults.model).toBe(plain);
+  expect(ownerDefaults.reasoningEffort).toBeUndefined();
+  expect(ownerDefaults.providerSettings?.codex?.reasoningEffort).toBeUndefined();
+  const ownerProject = await store.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey });
+  expect(ownerProject?.model).toBe(plain);
+  expect(ownerProject?.reasoningEffort).toBeUndefined();
 });

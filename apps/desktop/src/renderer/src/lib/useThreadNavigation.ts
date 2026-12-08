@@ -8208,7 +8208,6 @@ export function useThreadNavigation(
           directoryPath: directory.path,
           ...(directory.gitStatus ? { gitStatus: directory.gitStatus } : {}),
           currentBranch: directory.gitStatus?.currentBranch,
-          preferredBackend: directory.launchpad?.backend,
         });
         if (federatedLaunchpadOpenRevisionRef.current !== openRevision) {
           return;
@@ -8918,8 +8917,6 @@ export function useThreadNavigation(
 
       const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
-      // Carry the same edit identity in optimistic state and the eventual owner write.
-      const patch = { ...changes, draftEditId: crypto.randomUUID() };
       const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
       const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
       // This window's own drafts: local in the main window, the peer's in a
@@ -8936,6 +8933,20 @@ export function useThreadNavigation(
         && (!owner || federationTargetsEqual(owner, activeFederatedLaunchpad.target))
           ? activeFederatedLaunchpad
           : undefined;
+      // Carry the same edit identity in optimistic state and the eventual owner write,
+      // sourcing `syncedOwnerSettingsKey` only from the matching target's draft.
+      const syncedOwnerSettingsKey = federatedSelection
+        ? federatedSelection.launchpad.syncedOwnerSettingsKey
+        : ownsWindowDraft || !owner
+          ? localLaunchpadsRef.current[directoryKey]?.syncedOwnerSettingsKey
+          : undefined;
+      const patch = {
+        ...(syncedOwnerSettingsKey !== undefined && !("syncedOwnerSettingsKey" in changes)
+          ? { syncedOwnerSettingsKey }
+          : {}),
+        ...changes,
+        draftEditId: crypto.randomUUID(),
+      };
       if (owner?.scope === "remote" && !ownsWindowDraft && !federatedSelection) {
         // A peer's draft this window no longer shows: save it, change nothing
         // on screen.

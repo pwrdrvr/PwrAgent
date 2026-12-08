@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { projectNavigationLaunchpadProviderSettings, hasAgentDraftMcpSelection, parseRemoteLaunchpadStorageKey } from "@pwragent/shared/contracts/navigation";
+import {
+  isRemoteLaunchpadStorageKey,
+  isSubthreadLaunchpadKey,
+  projectNavigationLaunchpadProviderSettings,
+  hasAgentDraftMcpSelection,
+  parseRemoteLaunchpadStorageKey,
+} from "@pwragent/shared/contracts/navigation";
 import { SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
 import path from "node:path";
 import { createCodexEnvironmentHydrationStorage } from "../storage/desktop-runtime-storage";
@@ -155,9 +161,15 @@ export async function resetLaunchpadAfterMaterialize(params: {
   overlayStore: LaunchpadMutationStore;
   lateSave?: boolean;
   retainedEnvironment?: NavigationLaunchpadDraft;
+  clearSettingsTouched?: boolean;
 }) {
   const { defaultPrAutoDispatchEnabled, launchpad, overlayStore } = params;
   const environment = params.retainedEnvironment ?? launchpad;
+  const isRemoteDraft = isRemoteLaunchpadStorageKey(launchpad.directoryKey);
+  const isOwnerDirectoryLaunchpad =
+    !params.clearSettingsTouched
+    && !isSubthreadLaunchpadKey(launchpad.directoryKey)
+    && !isRemoteDraft;
   let hiddenAtRelease: true | undefined;
   let consumed = false;
   let needsDefaults = false;
@@ -167,30 +179,51 @@ export async function resetLaunchpadAfterMaterialize(params: {
       && current.prompt === launchpad.prompt;
     if (params.lateSave && current?.draftEditId !== launchpad.draftEditId) return current;
     if (!sameEdit && current && isNewerDraft(current, launchpad)) return current;
-    if (current?.registeredAt === undefined && !defaults && (environment.codexEnvironmentId || launchpad.messagingToolUpdateMode)) {
+    const retainOwnerSticky =
+      isOwnerDirectoryLaunchpad
+      && current !== undefined
+      && (current.settingsTouchedAt !== undefined
+        || launchpad.settingsTouchedAt !== undefined
+        || (launchpad.directoryKind === "directory" && (current.branchName !== undefined || launchpad.branchName !== undefined)));
+    const retainRemoteEnvironment =
+      isRemoteDraft
+      && current !== undefined
+      && Boolean(environment.codexEnvironmentId || launchpad.messagingToolUpdateMode);
+    if (
+      !isRemoteDraft
+      && current?.registeredAt === undefined
+      && !retainOwnerSticky
+      && !defaults
+      && (environment.codexEnvironmentId || launchpad.messagingToolUpdateMode)
+    ) {
       needsDefaults = true;
       return current;
     }
     consumed = true;
     hiddenAtRelease = current ? current.hiddenFromDirectoryList
       : launchpad.hiddenFromDirectoryList || (launchpad.registeredAt !== undefined ? true : undefined);
-    if (current?.registeredAt !== undefined) return {
-      ...current,
-      prompt: "",
-      draftEditId: randomUUID(),
-      pendingModelPreference: undefined,
-      imageAttachments: [],
-      fileAttachments: [],
-      editorDocument: undefined,
-      agent: undefined,
-      ...(hasAgentDraftMcpSelection(launchpad) ? {
-        agentPresetId: undefined,
-        agentDraftMcpSelection: undefined,
-        mcpConnectionIds: undefined,
-        mcpConnectionIdsFromDefaults: undefined,
-      } : {}),
-      updatedAt: Date.now(),
-    };
+    if (current?.registeredAt !== undefined || retainOwnerSticky || retainRemoteEnvironment) {
+      const base = current!;
+      return {
+        ...base,
+        prompt: "",
+        draftEditId: randomUUID(),
+        pendingModelPreference: undefined,
+        imageAttachments: [],
+        fileAttachments: [],
+        editorDocument: undefined,
+        agent: undefined,
+        ...(hasAgentDraftMcpSelection(launchpad) ? {
+          agentPresetId: undefined,
+          agentDraftMcpSelection: undefined,
+          mcpConnectionIds: undefined,
+          mcpConnectionIdsFromDefaults: undefined,
+        } : {}),
+        ...(params.clearSettingsTouched || isRemoteDraft ? { settingsTouchedAt: undefined } : {}),
+        ...(isOwnerDirectoryLaunchpad && base.registeredAt === undefined ? { hiddenFromDirectoryList: true as const } : {}),
+        updatedAt: Date.now(),
+      };
+    }
     if (!defaults) return undefined;
     const now = Date.now();
     return {
@@ -235,18 +268,24 @@ export async function restoreReleasedLaunchpad(
 ): Promise<void> {
   if (!release.consumed) return;
   await store.mutateDirectoryLaunchpad(submitted.directoryKey, (current) => {
+    const sameRelease = Boolean(
+      current
+      && release.released?.draftEditId !== undefined
+      && current.draftEditId === release.released.draftEditId
+      && current.settingsTouchedAt === release.released.settingsTouchedAt,
+    );
     if (current) {
       // An ensure may refresh defaults on the released row or create a fresh
       // registration after removal. Only an owner edit takes the composer.
-      const sameRelease = release.released?.draftEditId !== undefined
-        && current.draftEditId === release.released.draftEditId
-        && current.settingsTouchedAt === release.released.settingsTouchedAt;
       const registrationOnly = !current.draftEditId && current.registeredAt !== undefined
         && current.createdAt === current.registeredAt && current.settingsTouchedAt === undefined;
       if ((!sameRelease && !registrationOnly) || current.prompt || current.imageAttachments?.length
         || current.fileAttachments?.length || current.editorDocument || current.agent || current.agentPresetId) return current;
     }
-    const hiddenFromDirectoryList = current ? current.hiddenFromDirectoryList
+    const hiddenFromDirectoryList = current
+      ? (sameRelease && current.registeredAt === undefined
+          ? release.hiddenAtRelease
+          : current.hiddenFromDirectoryList)
       : release.hiddenAtRelease || (release.released?.registeredAt !== undefined ? true : undefined);
     return { ...submitted, registeredAt: current?.registeredAt, hiddenFromDirectoryList };
   });
