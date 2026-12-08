@@ -8723,6 +8723,7 @@ describe("useThreadNavigation", () => {
       workMode: "local",
       federationTarget,
       codexEnvironmentOptions: [ownerEnvironment],
+      syncedOwnerSettingsKey: "m2-owner-key",
       createdAt: 1,
       updatedAt: 1,
     };
@@ -8759,7 +8760,11 @@ describe("useThreadNavigation", () => {
     });
 
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith(
-      expect.objectContaining({ federationTarget, directoryKey: project.key }),
+      expect.objectContaining({
+        federationTarget,
+        directoryKey: project.key,
+        patch: expect.objectContaining({ syncedOwnerSettingsKey: "m2-owner-key" }),
+      }),
     );
     expect(result.current.selectedLaunchpad).toMatchObject({
       federationTarget,

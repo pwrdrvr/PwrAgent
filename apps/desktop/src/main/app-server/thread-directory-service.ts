@@ -2171,8 +2171,8 @@ export class ThreadDirectoryService {
       codexSkillProfileId: admitted.backend === "codex" ? admitted.codexSkillProfileId : undefined,
       executionMode: admitted.executionMode,
       ...(isDirectory ? { workMode: effectiveWorkMode } : {}),
-      ...(admitted.model !== undefined ? { model: admitted.model } : {}),
-      ...(admitted.reasoningEffort !== undefined ? { reasoningEffort: admitted.reasoningEffort } : {}),
+      model: admitted.model,
+      reasoningEffort: admitted.reasoningEffort,
       serviceTier: admitted.serviceTier,
       fastMode: admitted.fastMode,
       acpRuntime: admitted.acpRuntime,
@@ -2222,9 +2222,19 @@ export class ThreadDirectoryService {
         || submitted.settingsTouchedAt !== undefined
         || (isDirectory && submitted.branchName !== undefined && submitted.branchName !== current?.branchName);
       const nextSettingsTouchedAt = shouldTouchSettings ? now : undefined;
+      const hasOwnerUnsentContent = Boolean(
+        base.prompt.trim()
+        || (base.imageAttachments?.length ?? 0) > 0
+        || (base.fileAttachments?.length ?? 0) > 0,
+      );
+      const nextHiddenFromDirectoryList: true | undefined =
+        patched.registeredAt === undefined && !hasOwnerUnsentContent
+          ? true
+          : patched.hiddenFromDirectoryList;
       const stickyChanged =
         !current
         || (shouldTouchSettings && current.settingsTouchedAt === undefined)
+        || current.hiddenFromDirectoryList !== nextHiddenFromDirectoryList
         || current.backend !== patched.backend
         || current.codexModelProviderId !== patched.codexModelProviderId
         || current.codexSkillProfileId !== patched.codexSkillProfileId
@@ -2247,6 +2257,7 @@ export class ThreadDirectoryService {
         ...patched,
         directoryKey: admitted.directoryKey,
         settingsTouchedAt: nextSettingsTouchedAt,
+        hiddenFromDirectoryList: nextHiddenFromDirectoryList,
         updatedAt: now,
       };
     };

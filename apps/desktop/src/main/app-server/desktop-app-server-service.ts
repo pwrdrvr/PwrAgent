@@ -867,12 +867,14 @@ async function resolveRemoteLaunchpadSettings(params: {
   const ownerBranchName = isDirectory
     ? reconcileRemoteLaunchpadBranch(ownerLaunchpad.branchName, ownerGitStatus)
     : undefined;
-  const effectiveBranchName =
-    hasUnsentContent && localDraft.branchName !== undefined
-      ? reconcileRemoteLaunchpadBranch(localDraft.branchName, ownerGitStatus)
-      : ownerBranchName;
   const ownerEnvironmentId = ownerLaunchpad.codexEnvironmentId;
-  const stickyPatch: Partial<NavigationLaunchpadDraft> = {
+  const ownerEnvironmentTarget = ownerEnvironmentId !== undefined
+    ? (ownerLaunchpad.codexEnvironmentExecutionTarget ?? "local")
+    : undefined;
+  const ownerEnvironmentActionId = ownerEnvironmentId !== undefined
+    ? ownerLaunchpad.codexEnvironmentActionId
+    : undefined;
+  const ownerStickySettings: Partial<NavigationLaunchpadDraft> = {
     backend: ownerBackend,
     codexModelProviderId,
     codexSkillProfileId,
@@ -883,42 +885,31 @@ async function resolveRemoteLaunchpadSettings(params: {
     fastMode: providerSource.fastMode,
     acpRuntime: providerSource.acpRuntime,
     workMode: ownerWorkMode,
-    ...(!hasUnsentContent ? { branchName: effectiveBranchName } : {}),
-    ...(ownerEnvironmentId !== undefined
-      ? {
-          codexEnvironmentId: ownerEnvironmentId,
-          codexEnvironmentExecutionTarget: ownerLaunchpad.codexEnvironmentExecutionTarget ?? "local",
-          codexEnvironmentActionId: ownerLaunchpad.codexEnvironmentActionId,
-        }
-      : localDraft.codexEnvironmentId !== undefined
-        && ownerLaunchpad.settingsTouchedAt !== undefined
-        ? {
-            codexEnvironmentId: undefined,
-            codexEnvironmentExecutionTarget: undefined,
-            codexEnvironmentActionId: undefined,
-          }
-        : {}),
-    ...(ownerLaunchpad.prAutoDispatchEnabled !== undefined
-      ? { prAutoDispatchEnabled: ownerLaunchpad.prAutoDispatchEnabled }
-      : {}),
-    ...(ownerLaunchpad.tokenMiserEnabled !== undefined
-      ? { tokenMiserEnabled: ownerLaunchpad.tokenMiserEnabled }
-      : {}),
-    ...(ownerLaunchpad.mcpConnectionIds !== undefined
-      ? {
-          mcpConnectionIds: ownerLaunchpad.mcpConnectionIds,
-          mcpConnectionIdsFromDefaults: ownerLaunchpad.mcpConnectionIdsFromDefaults,
-        }
-      : {}),
-    ...(ownerLaunchpad.mcpProviderServersEnabled !== undefined
-      ? { mcpProviderServersEnabled: ownerLaunchpad.mcpProviderServersEnabled }
-      : {}),
-  };
-  const ownerSettingsKey = JSON.stringify({
-    ...stickyPatch,
     branchName: ownerBranchName,
-    providerSettings: ownerProviderSettings,
+    codexEnvironmentId: ownerEnvironmentId,
+    codexEnvironmentExecutionTarget: ownerEnvironmentTarget,
+    codexEnvironmentActionId: ownerEnvironmentActionId,
+    prAutoDispatchEnabled: ownerLaunchpad.prAutoDispatchEnabled,
+    tokenMiserEnabled: ownerLaunchpad.tokenMiserEnabled,
+    mcpConnectionIds: ownerLaunchpad.mcpConnectionIds,
+    mcpConnectionIdsFromDefaults: ownerLaunchpad.mcpConnectionIdsFromDefaults,
+    mcpProviderServersEnabled: ownerLaunchpad.mcpProviderServersEnabled,
+  };
+  const canonicalProviderSettings = Object.fromEntries(
+    Object.keys(ownerProviderSettings)
+      .sort()
+      .map((provider) => [provider, ownerProviderSettings[provider]]),
+  );
+  const ownerSettingsKey = JSON.stringify({
+    ...ownerStickySettings,
+    providerSettings: canonicalProviderSettings,
   });
+  const stickyPatch: Partial<NavigationLaunchpadDraft> = {
+    ...ownerStickySettings,
+  };
+  if (hasUnsentContent) {
+    delete stickyPatch.branchName;
+  }
 
   const isUntouched = localDraft.settingsTouchedAt === undefined;
   const ownerMovedForwardOnEmptyDraft =

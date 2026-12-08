@@ -2,12 +2,14 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
-import type {
-  LaunchpadWorkMode,
-  NavigationDirectoryGitStatus,
-  NavigationLaunchpadDraft,
+import {
+  launchpadStorageKey,
+  type LaunchpadWorkMode,
+  type NavigationDirectoryGitStatus,
+  type NavigationLaunchpadDraft,
 } from "@pwragent/shared/contracts/navigation";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { hasPersistableLaunchpadState } from "@pwragent/shared/directory-navigation";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { initializeDesktopAppServerService } from "../app-server/desktop-app-server-service";
@@ -170,6 +172,7 @@ type Command =
       reasoningEffort?: "low" | "high";
       executionMode?: "auto" | "full-access";
       codexEnvironmentId?: "pwragent-env" | "";
+      tokenMiserEnabled?: boolean;
       prompt?: string;
     }
   | {
@@ -303,6 +306,8 @@ async function replay(
       cmd: Command;
       open: (actor: ActorId, project: ProjectId) => Promise<NavigationLaunchpadDraft>;
       ownerStore: SqliteOverlayStore;
+      viewerAStore: SqliteOverlayStore;
+      viewerA: DesktopBackendRegistry;
     }) => Promise<void>;
   },
 ) {
@@ -468,6 +473,10 @@ async function replay(
   let expectedProfileBackend: Provider = "codex";
   // Per-project expected sticky settings when the project was explicitly touched on M2.
   const expectedTouchedProject = new Map<ProjectId, StickyProjection>();
+  const expectedOwnerBranch = new Map<ProjectId, string | undefined>([
+    ["pwragnt", PROJECTS.pwragnt.currentBranch],
+    ["other", PROJECTS.other.currentBranch],
+  ]);
   // Track which actors hold an unsubmitted draft with prompt text or local edits.
   const openDrafts = new Map<string, NavigationLaunchpadDraft>();
   const draftKey = (actor: ActorId, project: ProjectId) => `${actor}:${project}`;
@@ -540,12 +549,25 @@ async function replay(
         Boolean(ownerPromptByProject.get(project)?.trim())
         && ownerOpened.settingsTouchedAt === undefined;
 
-      // Check every clean remote viewer (no active unsent draft text or local-only edits) agrees 100% with M2.
+      // Check every remote viewer: clean viewers agree 100% with M2, while
+      // viewers with typed prompt text + edits retain their draft and choices.
       let firstViewerSticky: StickyProjection | undefined;
       for (const viewer of ["m5", "m3"] as const) {
         const active = openDrafts.get(draftKey(viewer, project));
         const hasViewerPrompt = Boolean(active && active.prompt.trim().length > 0);
         const hasUnsyncedViewerEdit = Boolean(active && active.settingsTouchedAt !== undefined);
+        if (hasViewerPrompt && hasUnsyncedViewerEdit && active) {
+          const protectedDraft = await open(viewer, project);
+          expect(protectedDraft.prompt, `${stepLabel}: ${viewer} ${project} typed prompt preserved`).toBe(active.prompt);
+          expect(protectedDraft.backend, `${stepLabel}: ${viewer} ${project} typed backend preserved`).toBe(active.backend);
+          expect(protectedDraft.workMode, `${stepLabel}: ${viewer} ${project} typed workMode preserved`).toBe(active.workMode);
+          expect(protectedDraft.executionMode, `${stepLabel}: ${viewer} ${project} typed executionMode preserved`).toBe(active.executionMode);
+          expect(protectedDraft.codexEnvironmentId, `${stepLabel}: ${viewer} ${project} typed env preserved`).toBe(active.codexEnvironmentId);
+          if (PROJECTS[project].kind === "directory" && active.branchName && validBranches.has(active.branchName)) {
+            expect(protectedDraft.branchName, `${stepLabel}: ${viewer} ${project} typed branch preserved`).toBe(active.branchName);
+          }
+          continue;
+        }
         if (hasViewerPrompt || hasUnsyncedViewerEdit) {
           continue;
         }
@@ -585,9 +607,15 @@ async function replay(
       if (cmd.kind === "open") {
         const draft = await open(cmd.actor, cmd.project);
         openDrafts.set(draftKey(cmd.actor, cmd.project), draft);
+        if (PROJECTS[cmd.project].kind === "directory" && !expectedOwnerBranch.has(cmd.project)) {
+          expectedOwnerBranch.set(cmd.project, buildGitStatus(cmd.project, deletedBranches)?.currentBranch);
+        }
       } else if (cmd.kind === "edit") {
         const current = openDrafts.get(draftKey(cmd.actor, cmd.project)) ?? (await open(cmd.actor, cmd.project));
         const def = PROJECTS[cmd.project];
+        if (def.kind === "directory" && !expectedOwnerBranch.has(cmd.project)) {
+          expectedOwnerBranch.set(cmd.project, buildGitStatus(cmd.project, deletedBranches)?.currentBranch);
+        }
         const liveBranches = buildGitStatus(cmd.project, deletedBranches)?.branches ?? [];
         const nextBackend = (cmd.backend ?? current.backend) as Provider;
         const catalog = OWNER_MODELS[nextBackend];
@@ -613,11 +641,13 @@ async function replay(
           ...(cmd.reasoningEffort ? { reasoningEffort: cmd.reasoningEffort } : {}),
           ...(cmd.executionMode ? { executionMode: cmd.executionMode } : {}),
           ...envPatch,
+          ...(cmd.tokenMiserEnabled !== undefined ? { tokenMiserEnabled: cmd.tokenMiserEnabled } : {}),
           ...(cmd.prompt !== undefined ? { prompt: cmd.prompt } : {}),
         };
         const stickySettingsChanged = Boolean(
           patch.workMode || patch.branchName || patch.backend || patch.model
-          || patch.reasoningEffort || patch.executionMode || "codexEnvironmentId" in envPatch,
+          || patch.reasoningEffort || patch.executionMode || "codexEnvironmentId" in envPatch
+          || cmd.tokenMiserEnabled !== undefined,
         );
         const explicitModelSelection = Boolean(patch.model || patch.reasoningEffort);
         const updated = await withHost(cmd.actor, async () =>
@@ -640,12 +670,18 @@ async function replay(
             if (patch.model || patch.reasoningEffort) {
               expectedProfileBackend = updated.backend as Provider;
             }
+            if (patch.branchName && def.kind === "directory") {
+              expectedOwnerBranch.set(cmd.project, patch.branchName);
+            }
             expectedTouchedProject.set(cmd.project, projectSticky(updated));
           }
         }
       } else if (cmd.kind === "submit") {
         const current = openDrafts.get(draftKey(cmd.actor, cmd.project)) ?? (await open(cmd.actor, cmd.project));
         const def = PROJECTS[cmd.project];
+        if (def.kind === "directory" && !expectedOwnerBranch.has(cmd.project)) {
+          expectedOwnerBranch.set(cmd.project, buildGitStatus(cmd.project, deletedBranches)?.currentBranch);
+        }
         const submitKey = cmd.subthread ? `subthread:${current.backend}:parent-1:new-worktree` : def.key;
         const submittedLaunchpad: NavigationLaunchpadDraft = {
           ...current,
@@ -656,12 +692,19 @@ async function replay(
         ownerFailStart.current = Boolean(cmd.reject);
         try {
           if (cmd.actor === "m2") {
+            const localSubmitted: NavigationLaunchpadDraft = cmd.automated
+              ? {
+                  ...submittedLaunchpad,
+                  prompt: "automated prompt",
+                  draftEditId: undefined,
+                }
+              : submittedLaunchpad;
             await owner.materializeDirectoryLaunchpad(
               {
                 directoryKey: submitKey,
-                launchpad: submittedLaunchpad,
+                launchpad: localSubmitted,
                 operationId,
-                releaseLaunchpadOnSubmit: !cmd.subthread,
+                releaseLaunchpadOnSubmit: !cmd.subthread && !cmd.automated,
               },
               cmd.automated ? { messageOrigin: { kind: "agent" } as never } : undefined,
             );
@@ -713,11 +756,31 @@ async function replay(
                 expectedProfileWorkMode = submittedLaunchpad.workMode;
               }
               expectedProfileBackend = submittedLaunchpad.backend as Provider;
-              // Mirror M2's rule: a remote submit marks the directory touched if
-              // settings were touched or the directory already had sticky overrides.
-              const ownerRow = await ownerStore.getDirectoryLaunchpad({ directoryKey: def.key });
-              if (ownerRow?.settingsTouchedAt !== undefined) {
-                expectedTouchedProject.set(cmd.project, projectSticky(ownerRow));
+              // Derive M2's expected sticky row directly from the submitted
+              // launchpad + model state (never by reading ownerStore back).
+              const previousTouched = expectedTouchedProject.get(cmd.project);
+              const previousBranch = expectedOwnerBranch.get(cmd.project);
+              const shouldTouchSettings =
+                previousTouched !== undefined
+                || submittedLaunchpad.settingsTouchedAt !== undefined
+                || (def.kind === "directory"
+                  && submittedLaunchpad.branchName !== undefined
+                  && submittedLaunchpad.branchName !== previousBranch);
+              if (def.kind === "directory") {
+                expectedOwnerBranch.set(cmd.project, submittedLaunchpad.branchName ?? previousBranch);
+              }
+              if (shouldTouchSettings) {
+                expectedTouchedProject.set(cmd.project, {
+                  backend: submittedLaunchpad.backend as Provider,
+                  model: submittedLaunchpad.model,
+                  reasoningEffort: submittedLaunchpad.reasoningEffort,
+                  executionMode: submittedLaunchpad.executionMode,
+                  workMode: def.kind === "directory" ? submittedLaunchpad.workMode : "local",
+                  branchName: def.kind === "directory"
+                    ? (submittedLaunchpad.branchName ?? previousTouched?.branchName ?? previousBranch)
+                    : undefined,
+                  codexEnvironmentId: submittedLaunchpad.codexEnvironmentId,
+                });
               }
             }
           }
@@ -738,6 +801,7 @@ async function replay(
         openDrafts.delete(draftKey(cmd.actor, cmd.project));
         if (cmd.actor === "m2") {
           expectedTouchedProject.delete(cmd.project);
+          expectedOwnerBranch.delete(cmd.project);
           ownerPromptByProject.delete(cmd.project);
         }
       } else if (cmd.kind === "deleteBranch") {
@@ -757,7 +821,7 @@ async function replay(
       } else {
         await verifyInvariants(label);
       }
-      await options?.onAfterStep?.({ step: stepIndex, cmd, open, ownerStore });
+      await options?.onAfterStep?.({ step: stepIndex, cmd, open, ownerStore, viewerAStore, viewerA });
     }
     await verifyInvariants("final");
   } finally {
@@ -842,14 +906,137 @@ describe("federated launchpad sticky state (MBT)", () => {
         { kind: "open", actor: "m3", project: "pwragnt" },
         { kind: "edit", actor: "m3", project: "pwragnt", workMode: "local", branchName: "main" },
         { kind: "submit", actor: "m3", project: "pwragnt" },
+        // Now M5 types prompt text and picks worktree + release on the same project.
+        { kind: "open", actor: "m5", project: "pwragnt" },
+        { kind: "edit", actor: "m5", project: "pwragnt", workMode: "worktree", branchName: "release", prompt: "wip on m5" },
+        // Meanwhile M3 advances M2 again with local + main + claude.
+        { kind: "open", actor: "m3", project: "pwragnt" },
+        { kind: "edit", actor: "m3", project: "pwragnt", workMode: "local", branchName: "main", backend: "claude" },
+        { kind: "submit", actor: "m3", project: "pwragnt" },
       ],
       {
-        onAfterStep: async ({ cmd, open }) => {
-          if (cmd.kind !== "submit") return;
-          // M5 had NO prompt text, so reopening refreshes to M2's newer canonical sticky state.
+        onAfterStep: async ({ step, open }) => {
+          if (step === 4) {
+            // M5 had NO prompt text, so reopening refreshes to M2's newer canonical sticky state.
+            const m5Reopened = await open("m5", "pwragnt");
+            expect(m5Reopened.workMode).toBe("local");
+            expect(m5Reopened.branchName).toBe("main");
+          }
+          if (step === 9) {
+            // M5 HAD typed prompt text, so reopening preserves M5's draft text and chosen settings.
+            const m5Protected = await open("m5", "pwragnt");
+            expect(m5Protected.prompt).toBe("wip on m5");
+            expect(m5Protected.workMode).toBe("worktree");
+            expect(m5Protected.branchName).toBe("release");
+            expect(m5Protected.backend).toBe("codex");
+          }
+        },
+      },
+    ),
+  );
+
+  it("clears stale viewer environment and toggle overrides when owner moves forward with an untouched project", () =>
+    replay(
+      [
+        { kind: "open", actor: "m5", project: "pwragnt" },
+        // Viewer sets environment + toggle overrides on an empty draft without submitting.
+        { kind: "edit", actor: "m5", project: "pwragnt", codexEnvironmentId: "pwragent-env", tokenMiserEnabled: false },
+        // Owner advances profile-wide sticky defaults from another project while pwragnt stays untouched on M2.
+        { kind: "open", actor: "m2", project: "other" },
+        { kind: "edit", actor: "m2", project: "other", workMode: "worktree" },
+        { kind: "submit", actor: "m2", project: "other" },
+      ],
+      {
+        onAfterStep: async ({ step, open }) => {
+          if (step !== 4) return;
           const m5Reopened = await open("m5", "pwragnt");
-          expect(m5Reopened.workMode).toBe("local");
+          expect(m5Reopened.workMode).toBe("worktree");
+          expect(m5Reopened.codexEnvironmentId).toBeUndefined();
+          expect(m5Reopened.tokenMiserEnabled).toBeUndefined();
+        },
+      },
+    ),
+  );
+
+  it("preserves viewer setting edits after clearing typed prompt text when owner did not change", () =>
+    replay(
+      [
+        { kind: "open", actor: "m5", project: "pwragnt" },
+        // Viewer types prompt text while syncedOwnerSettingsKey is captured, edits workMode, then clears prompt text.
+        { kind: "edit", actor: "m5", project: "pwragnt", prompt: "temporary draft" },
+        { kind: "open", actor: "m5", project: "pwragnt" },
+        { kind: "edit", actor: "m5", project: "pwragnt", workMode: "worktree", branchName: "main" },
+        { kind: "edit", actor: "m5", project: "pwragnt", prompt: "" },
+      ],
+      {
+        onAfterStep: async ({ step, open }) => {
+          if (step !== 4) return;
+          // Owner sticky state did not move forward, so key-order stability must keep M5's edits.
+          const m5Reopened = await open("m5", "pwragnt");
+          expect(m5Reopened.workMode).toBe("worktree");
           expect(m5Reopened.branchName).toBe("main");
+        },
+      },
+    ),
+  );
+
+  it("hides unregistered post-submit sticky launchpad rows from the Directories sidebar and restores visibility on failed start", () =>
+    replay(
+      [
+        // Local failed start on an unregistered directory with typed text keeps it visible on rollback.
+        { kind: "open", actor: "m2", project: "unregistered" },
+        { kind: "edit", actor: "m2", project: "unregistered", workMode: "worktree", branchName: "main", prompt: "will fail" },
+        { kind: "submit", actor: "m2", project: "unregistered", reject: true },
+        // Local accepted start retains sticky settings while hiding the unregistered row from the Directories sidebar.
+        { kind: "submit", actor: "m2", project: "unregistered" },
+        // Remote accepted start on an unregistered directory also keeps it hidden from the Directories sidebar.
+        { kind: "open", actor: "m5", project: "unregistered" },
+        { kind: "edit", actor: "m5", project: "unregistered", workMode: "local", branchName: "feature/wip" },
+        { kind: "submit", actor: "m5", project: "unregistered" },
+      ],
+      {
+        onAfterStep: async ({ step, ownerStore }) => {
+          const row = await ownerStore.getDirectoryLaunchpad({ directoryKey: PROJECTS.unregistered.key });
+          if (step === 2) {
+            expect(row?.prompt).toBe("will fail");
+            expect(row?.hiddenFromDirectoryList).toBeUndefined();
+            expect(hasPersistableLaunchpadState(row!)).toBe(true);
+          } else if (step === 3) {
+            expect(row?.workMode).toBe("worktree");
+            expect(row?.branchName).toBe("main");
+            expect(row?.hiddenFromDirectoryList).toBe(true);
+            expect(hasPersistableLaunchpadState(row!)).toBe(false);
+          } else if (step === 6) {
+            expect(row?.workMode).toBe("local");
+            expect(row?.branchName).toBe("feature/wip");
+            expect(row?.hiddenFromDirectoryList).toBe(true);
+            expect(hasPersistableLaunchpadState(row!)).toBe(false);
+          }
+        },
+      },
+    ),
+  );
+
+  it("does not resolve or leak viewer-local defaults when resetting a peer draft with preserveEnvironment", () =>
+    replay(
+      [
+        { kind: "open", actor: "m5", project: "pwragnt" },
+        { kind: "edit", actor: "m5", project: "pwragnt", workMode: "worktree", branchName: "main", codexEnvironmentId: "pwragent-env" },
+        { kind: "submit", actor: "m5", project: "pwragnt" },
+      ],
+      {
+        onAfterStep: async ({ step, viewerAStore }) => {
+          if (step !== 2) return;
+          const storedPeerDraft = await viewerAStore.getDirectoryLaunchpad({
+            directoryKey: launchpadStorageKey(PROJECTS.pwragnt.key, OWNER_TARGET),
+          });
+          expect(storedPeerDraft).toBeDefined();
+          expect(storedPeerDraft?.codexEnvironmentId).toBe("pwragent-env");
+          expect(storedPeerDraft?.backend).toBe("codex");
+          expect(storedPeerDraft?.model).toBe(OWNER_MODELS.codex[0]);
+          expect(storedPeerDraft?.workMode).toBe("worktree");
+          expect(storedPeerDraft?.settingsTouchedAt).toBeUndefined();
+          expect(storedPeerDraft?.prompt).toBe("");
         },
       },
     ),
