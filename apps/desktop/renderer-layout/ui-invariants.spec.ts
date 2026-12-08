@@ -636,3 +636,309 @@ test.describe("Geometric & interaction UI invariants workbench", () => {
     });
   });
 });
+
+test.describe("Sidebar & SelectedThreadDock geometric, dock, menu, and a11y invariants", () => {
+  // Real production sidebar range: 280px drag/responsive floor, 354px/358px across
+  // the 356px sidebar (324px `sidebar-lanes` container-query) ProjectIndex threshold,
+  // and 408px default width.
+  const SIDEBAR_WIDTHS = [280, 354, 358, 408] as const;
+  const SIDEBAR_DENSITIES = ["minimal", "compact", "mission-control"] as const;
+  const SIDEBAR_LENSES = ["attention", "drafts", "inbox", "recents", "directories"] as const;
+
+  test("Sidebar holds overflow, hit-test, lens focus-ring, and ProjectIndex visibility laws across 280px-408px, 3 densities, and 5 lenses", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+
+    // 1. Width x density matrix on the Directories lens (exercises ProjectIndex threshold at 324px).
+    for (const density of SIDEBAR_DENSITIES) {
+      for (const sidebarWidth of SIDEBAR_WIDTHS) {
+        await test.step(`${density} @ ${sidebarWidth}px`, async () => {
+          await page.evaluate(
+            (cfg) => window.uiInvariantsWorkbench!.mount(cfg),
+            {
+              theme: (sidebarWidth === 354 ? "light" : "dark") as "dark" | "light",
+              density,
+              sidebarWidth,
+              sidebarHidden: false,
+              lens: "directories" as const,
+              composerMode: "thread" as const,
+              sidebarRich: true,
+            },
+          );
+          const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkSidebarSurface());
+          expect(result.checkedControls, `controls at ${density}@${sidebarWidth}`).toBeGreaterThan(6);
+          expect(result.hitTestedControls, `hit-tests at ${density}@${sidebarWidth}`).toBeGreaterThan(6);
+          expect(result.lensButtonsChecked, `lens buttons at ${density}@${sidebarWidth}`).toBeGreaterThanOrEqual(5);
+          // ProjectIndex renders beside the directory list only when the sidebar lane container is >= 324px (>= 356px sidebar).
+          if (sidebarWidth >= 358) {
+            expect(result.projectIndexVisible, `ProjectIndex visible at ${sidebarWidth}px`).toBe(true);
+            expect(result.projectIndexWidth).toBeGreaterThanOrEqual(72);
+          } else if (sidebarWidth <= 354) {
+            expect(result.projectIndexVisible, `ProjectIndex hidden at ${sidebarWidth}px`).toBe(false);
+          }
+          expect(result.violations, `Sidebar violations at ${density}@${sidebarWidth}px`).toEqual([]);
+        });
+      }
+    }
+
+    // 2. All 5 lenses at 280px minimum and 408px default width.
+    for (const sidebarWidth of [280, 408] as const) {
+      for (const lens of SIDEBAR_LENSES) {
+        await test.step(`lens=${lens} @ ${sidebarWidth}px`, async () => {
+          await page.evaluate(
+            (cfg) => window.uiInvariantsWorkbench!.mount(cfg),
+            {
+              theme: (lens === "inbox" ? "light" : "dark") as "dark" | "light",
+              density: "compact" as const,
+              sidebarWidth,
+              sidebarHidden: false,
+              lens,
+              composerMode: "thread" as const,
+              sidebarRich: true,
+            },
+          );
+          const result = await page.evaluate(() => window.uiInvariantsWorkbench!.checkSidebarSurface());
+          expect(result.checkedControls, `controls in ${lens}@${sidebarWidth}`).toBeGreaterThan(4);
+          expect(result.violations, `Violations in ${lens}@${sidebarWidth}px`).toEqual([]);
+        });
+      }
+    }
+
+    expect(pageErrors, "no uncaught page errors").toEqual([]);
+  });
+
+  test("SelectedThreadDock stays unobscured and never occludes top-stuck headers or bottom-stuck Unpinned/Snoozed/Settled dividers across all 3 densities (#5177)", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+
+    await page.setViewportSize({ width: 1200, height: 520 });
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+
+    for (const density of SIDEBAR_DENSITIES) {
+      await test.step(`top & bottom dock sweep (${density})`, async () => {
+        // 1. Selected thread near top (pinned #0) -> scroll down -> top dock mounts cleanly above top-stuck header/divider.
+        await page.evaluate(
+          (cfg) => window.uiInvariantsWorkbench!.mount(cfg),
+          {
+            theme: (density === "compact" ? "light" : "dark") as "dark" | "light",
+            density,
+            sidebarWidth: 280,
+            sidebarHidden: false,
+            lens: "directories" as const,
+            composerMode: "thread" as const,
+            sidebarRich: true,
+            selectedThreadId: "workbench-thread-0",
+          },
+        );
+        const scrolledDown = await page.evaluate(() => window.uiInvariantsWorkbench!.scrollSidebar(420));
+        expect(scrolledDown.ok && scrolledDown.maxScroll > 200, `sidebar scrolls in ${density}`).toBe(true);
+
+        const topCheck = await page.evaluate(() => window.uiInvariantsWorkbench!.checkSelectedThreadDock("top"));
+        expect(topCheck.stuckElementsChecked, `top stuck elements checked in ${density}`).toBeGreaterThan(0);
+        expect(topCheck.violations, `Top dock violations in ${density}`).toEqual([]);
+
+        // Clicking top dock reveals the row and dismisses the dock.
+        await page.locator(".selected-thread-dock--top").click();
+        await page.waitForFunction(() => !document.querySelector(".selected-thread-dock"));
+        const dismissedTop = await page.evaluate(() => window.uiInvariantsWorkbench!.checkSelectedThreadDock("none"));
+        expect(dismissedTop.violations).toEqual([]);
+
+        // 2. Selected thread near bottom of PwrAgent (10th unpinned row, below 10 pinned rows) -> scroll to top -> bottom dock mounts cleanly below bottom-stuck Snoozed/Settled dividers.
+        await page.evaluate(
+          (cfg) => window.uiInvariantsWorkbench!.mount(cfg),
+          {
+            theme: "dark" as const,
+            density,
+            sidebarWidth: 280,
+            sidebarHidden: false,
+            lens: "directories" as const,
+            composerMode: "thread" as const,
+            sidebarRich: true,
+            selectedThreadId: "workbench-thread-24",
+          },
+        );
+        await page.evaluate(() => window.uiInvariantsWorkbench!.scrollSidebar("top"));
+        const bottomCheck = await page.evaluate(() => window.uiInvariantsWorkbench!.checkSelectedThreadDock("bottom"));
+        expect(bottomCheck.dividersChecked, `bottom-stuck dividers checked in ${density}`).toBeGreaterThan(0);
+        expect(bottomCheck.violations, `Bottom dock violations in ${density}`).toEqual([]);
+
+        // Clicking bottom dock reveals the row and dismisses the dock.
+        await page.locator(".selected-thread-dock--bottom").click();
+        await page.waitForFunction(() => !document.querySelector(".selected-thread-dock"));
+      });
+    }
+
+    expect(pageErrors, "no uncaught page errors").toEqual([]);
+  });
+
+  test("SidebarViewMenu, Profile menu, LensCard, and thread context menu hold viewport bounds, overflow, hit-tests, and dismissal", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
+
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+
+    for (const sidebarWidth of [280, 408] as const) {
+      await test.step(`sidebar menus at ${sidebarWidth}px`, async () => {
+        await page.evaluate(
+          (cfg) => window.uiInvariantsWorkbench!.mount(cfg),
+          {
+            theme: "dark" as const,
+            density: "compact" as const,
+            sidebarWidth,
+            sidebarHidden: false,
+            lens: "directories" as const,
+            composerMode: "thread" as const,
+            sidebarRich: true,
+          },
+        );
+
+        // 1. SidebarViewMenu (short 420px viewport + 280px narrow floor tests vertical & horizontal clamping)
+        const viewTrigger = page.getByRole("button", { name: "Sidebar view" });
+        await viewTrigger.click();
+        await expect(page.locator(".sidebar__menu--view")).toBeVisible();
+        const viewCheck = await page.evaluate(() => window.uiInvariantsWorkbench!.checkPopoverInvariants(
+          ".sidebar__menu--view",
+          "sidebar-view-menu",
+        ));
+        expect(viewCheck.hitTestedControls, `SidebarViewMenu controls at ${sidebarWidth}px`).toBeGreaterThanOrEqual(4);
+        expect(viewCheck.violations, `SidebarViewMenu violations at ${sidebarWidth}px`).toEqual([]);
+
+        // Escape closes and restores focus to trigger.
+        await page.keyboard.press("Escape");
+        await expect(page.locator(".sidebar__menu--view")).toHaveCount(0);
+        await expect(viewTrigger).toBeFocused();
+
+        // Reopen and outside-click dismisses.
+        await viewTrigger.click();
+        await expect(page.locator(".sidebar__menu--view")).toBeVisible();
+        await page.mouse.click(sidebarWidth + 40, 40);
+        await expect(page.locator(".sidebar__menu--view")).toHaveCount(0);
+
+        // 2. Profile menu
+        const profileTrigger = page.getByRole("button", { name: /Open PwrAgent profile menu/ });
+        await profileTrigger.click();
+        await expect(page.locator(".sidebar__menu--profile")).toBeVisible();
+        const profileCheck = await page.evaluate(() => window.uiInvariantsWorkbench!.checkPopoverInvariants(
+          ".sidebar__menu--profile",
+          "sidebar-profile-menu",
+        ));
+        expect(profileCheck.hitTestedControls, `Profile menu controls at ${sidebarWidth}px`).toBeGreaterThanOrEqual(2);
+        expect(profileCheck.violations, `Profile menu violations at ${sidebarWidth}px`).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(page.locator(".sidebar__menu--profile")).toHaveCount(0);
+
+        // 3. Thread row context menu (right-click on first thread row).
+        const firstRow = page.locator(".thread-row__open").first();
+        await firstRow.click({ button: "right" });
+        const ctxMenu = page.locator(".thread-context-menu").first();
+        await expect(ctxMenu).toBeVisible();
+        const ctxCheck = await page.evaluate(() => window.uiInvariantsWorkbench!.checkPopoverInvariants(
+          ".thread-context-menu",
+          "thread-context-menu",
+        ));
+        expect(ctxCheck.hitTestedControls, `Thread context menu controls at ${sidebarWidth}px`).toBeGreaterThan(2);
+        expect(ctxCheck.violations, `Thread context menu violations at ${sidebarWidth}px`).toEqual([]);
+
+        await page.keyboard.press("Escape");
+        await expect(page.locator(".thread-context-menu")).toHaveCount(0);
+      });
+    }
+
+    expect(pageErrors, "no uncaught page errors").toEqual([]);
+  });
+
+  test("Sidebar axe-core WCAG 2.2 AA audit in dark & light themes and dock/menu mutation kill-power", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 520 });
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+
+    for (const theme of ["dark", "light"] as const) {
+      for (const lens of SIDEBAR_LENSES) {
+        await test.step(`axe-core (${theme}, ${lens})`, async () => {
+          await page.evaluate(
+            (cfg) => window.uiInvariantsWorkbench!.mount(cfg),
+            {
+              theme,
+              density: lens === "directories" ? ("mission-control" as const) : ("compact" as const),
+              sidebarWidth: 340,
+              sidebarHidden: false,
+              lens,
+              composerMode: "thread" as const,
+              sidebarRich: true,
+              selectedThreadId: "workbench-thread-24",
+            },
+          );
+          if (lens === "directories") {
+            await page.evaluate(() => window.uiInvariantsWorkbench!.scrollSidebar("top"));
+          }
+          const axe = await new AxeBuilder({ page })
+            .include(".sidebar")
+            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+            .options({ rules: Object.fromEntries(A11Y_EXTRA_RULES.map((id) => [id, { enabled: true }])) })
+            .analyze();
+          expect(
+            axe.violations.map((v) => `${v.id} (${v.impact}): ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`),
+            `Sidebar axe violations (${theme}, ${lens})`,
+          ).toEqual([]);
+        });
+      }
+    }
+
+    // Mutation 1 (#5177): zeroing bottom dock lift causes bottom-stuck dividers to sit behind SelectedThreadDock.
+    await test.step("mutation: catches bottom-stuck dividers occluded by SelectedThreadDock (#5177)", async () => {
+      await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+        theme: "dark",
+        density: "compact",
+        sidebarWidth: 280,
+        sidebarHidden: false,
+        lens: "directories",
+        composerMode: "thread",
+        sidebarRich: true,
+        selectedThreadId: "workbench-thread-24",
+      }));
+      await page.evaluate(() => window.uiInvariantsWorkbench!.scrollSidebar("top"));
+      const clean = await page.evaluate(() => window.uiInvariantsWorkbench!.checkSelectedThreadDock("bottom"));
+      expect(clean.violations).toEqual([]);
+
+      await page.evaluate(() => window.uiInvariantsWorkbench!.setFault("dock-occludes-stuck-divider"));
+      const broken = await page.evaluate(() => window.uiInvariantsWorkbench!.checkSelectedThreadDock("bottom"));
+      expect(
+        broken.violations.some((v) => v.invariant === "sticky-non-occlusion"),
+        `Expected sticky-non-occlusion violation, got: ${JSON.stringify(broken.violations)}`,
+      ).toBe(true);
+      await page.evaluate(() => window.uiInvariantsWorkbench!.setFault("none"));
+    });
+
+    // Mutation 2: SidebarViewMenu escaping viewport fails popover-viewport-bounds.
+    await test.step("mutation: catches SidebarViewMenu escaping viewport bounds", async () => {
+      await page.evaluate(() => window.uiInvariantsWorkbench!.mount({
+        theme: "dark",
+        density: "compact",
+        sidebarWidth: 280,
+        sidebarHidden: false,
+        lens: "directories",
+        composerMode: "thread",
+        sidebarRich: true,
+      }));
+      await page.getByRole("button", { name: "Sidebar view" }).click();
+      await expect(page.locator(".sidebar__menu--view")).toBeVisible();
+      await page.evaluate(() => window.uiInvariantsWorkbench!.setFault("sidebar-view-menu-overflow"));
+      const broken = await page.evaluate(() => window.uiInvariantsWorkbench!.checkPopoverInvariants(
+        ".sidebar__menu--view",
+        "sidebar-view-menu",
+      ));
+      expect(
+        broken.violations.some((v) => v.invariant === "popover-viewport-bounds"),
+        `Expected popover-viewport-bounds violation, got: ${JSON.stringify(broken.violations)}`,
+      ).toBe(true);
+      await page.evaluate(() => window.uiInvariantsWorkbench!.setFault("none"));
+    });
+  });
+});

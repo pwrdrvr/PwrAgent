@@ -236,7 +236,7 @@ describe("SidebarSearchPopup", () => {
     const select = vi.fn();
     render(<SidebarSearchPopup threads={[]} onJumpToThread={select} onClose={vi.fn()} />);
     await act(async () => {});
-    const row = screen.getByText("Thread 4").closest("button")!;
+    const row = screen.getByText("Thread 4").closest('[role="option"]')!;
     const selected = (): string | null | undefined => screen.getByRole("option", { selected: true })
       .querySelector(".jump-palette__row-title")?.textContent;
 

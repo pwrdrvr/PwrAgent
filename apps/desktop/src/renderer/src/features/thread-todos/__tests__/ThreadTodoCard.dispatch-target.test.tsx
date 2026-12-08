@@ -193,7 +193,7 @@ describe("to-do dispatch target", () => {
     expect(screen.queryByRole("button", { name: /^Machine:/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Search" })).toBeNull();
     await search("42");
-    await act(async () => { fireEvent.click(within(screen.getByRole("option")).getByRole("button", { name: /Refresh PR #42/ })); });
+    await act(async () => { fireEvent.click(screen.getByRole("option", { name: /Refresh PR #42/ })); });
     expect(onRun).not.toHaveBeenCalled();
     expect(api.getNavigationQueryPage).toHaveBeenCalledWith(
       expect.objectContaining({ inventory: "owner", query: { kind: "search", text: "42" } }), expect.any(String));
@@ -325,7 +325,7 @@ describe("to-do dispatch target", () => {
     expect(screen.getByText("Other instances")).toBeTruthy();
     const peer = screen.getAllByRole("option")[1]!;
     expect(peer.textContent).toContain("lab-mini / default");
-    fireEvent.click(within(peer).getByRole("button", { name: /Refresh PR #42 on the lab/ }));
+    fireEvent.click(peer);
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     expect(onRun).toHaveBeenCalledWith(card, { messageTarget: {
       backend: "codex", threadId: "lab-thread", title: "Refresh PR #42 on the lab",
@@ -343,7 +343,7 @@ describe("to-do dispatch target", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Handoff options" })); });
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Send to thread…" }));
     await search("42");
-    fireEvent.click(within(screen.getByRole("option")).getByRole("button", { name: /Refresh PR #42/ }));
+    fireEvent.click(screen.getByRole("option", { name: /Refresh PR #42/ }));
     expect(onRun).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     const selected = onRun.mock.calls[0]?.[1]?.messageTarget;

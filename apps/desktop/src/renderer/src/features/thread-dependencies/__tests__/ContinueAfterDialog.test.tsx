@@ -59,7 +59,7 @@ const findOption = (title: string) => screen.findByRole("option", { name: new Re
 
 async function pick(title: string) {
   const option = await findOption(title);
-  await act(async () => { fireEvent.click(within(option).getByRole("button", { name: new RegExp(title) })); });
+  await act(async () => { fireEvent.click(option); });
 }
 
 const dialog = () => screen.getByRole("dialog", { name: "Continue After" });

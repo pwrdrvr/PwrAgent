@@ -72,13 +72,22 @@ export function ArchiveSettledMenu(props: ArchiveSettledMenuProps) {
 
   useEffect(() => {
     const close = (): void => onClose();
+    const closeOnOutsidePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) {
+        return;
+      }
+      onClose();
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
     window.addEventListener("click", close);
     window.addEventListener("contextmenu", close, true);
     return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
       window.removeEventListener("click", close);
       window.removeEventListener("contextmenu", close, true);
     };
-  }, [onClose]);
+  }, [onClose, triggerRef]);
 
   useMenuNavigation({
     open: position !== undefined,

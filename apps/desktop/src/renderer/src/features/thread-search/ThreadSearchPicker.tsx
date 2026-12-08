@@ -102,7 +102,7 @@ export function ThreadSearchPicker<T>(props: {
     ...(props.triggerRef ? { triggerRef: props.triggerRef } : {}),
   });
 
-  const pointAtRow = (event: ReactMouseEvent<HTMLButtonElement>, index: number): void => {
+  const pointAtRow = (event: ReactMouseEvent<HTMLElement>, index: number): void => {
     const previous = lastPointer.current;
     lastPointer.current = { x: event.clientX, y: event.clientY };
     if (!previous || (previous.x === event.clientX && previous.y === event.clientY)) return;

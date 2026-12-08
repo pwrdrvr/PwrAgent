@@ -240,7 +240,7 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
     setSelectionCursor({ query, index, ...(key !== undefined ? { chosenKey: key } : {}) });
   };
 
-  const pointAtRow = (event: ReactMouseEvent<HTMLButtonElement>, index: number): void => {
+  const pointAtRow = (event: ReactMouseEvent<HTMLElement>, index: number): void => {
     const previous = lastPointer.current;
     lastPointer.current = { x: event.clientX, y: event.clientY };
     if (!previous || (previous.x === event.clientX && previous.y === event.clientY)) return;
@@ -446,30 +446,32 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   // as peer threads do under "Other instances".
   const showProjectSection = trailingProjects.length > 0 && leadProjects.length + results.length > 0;
   const renderProjectRow = (directory: NavigationDirectoryView, index: number): ReactElement => (
-    <li key={`project:${directory.key}`} id={rowId(index)} role="option" aria-selected={index === activeIndex}>
-      <button type="button" tabIndex={-1}
-        className={`jump-palette__row${index === activeIndex ? " is-active" : ""}`}
-        onMouseMove={(event) => pointAtRow(event, index)}
-        onClick={() => chooseProject(directory)}
-        title={directory.path}
-      >
-        <FolderIcon size={14} aria-hidden />
-        <span className="jump-palette__row-title">
-          {formatDirectoryDisplayLabel(directory) ?? directory.label}
+    <li
+      key={`project:${directory.key}`}
+      id={rowId(index)}
+      role="option"
+      aria-selected={index === activeIndex}
+      className={`jump-palette__row${index === activeIndex ? " is-active" : ""}`}
+      onMouseMove={(event) => pointAtRow(event, index)}
+      onClick={() => chooseProject(directory)}
+      title={directory.path}
+    >
+      <FolderIcon size={14} aria-hidden />
+      <span className="jump-palette__row-title">
+        {formatDirectoryDisplayLabel(directory) ?? directory.label}
+      </span>
+      {ownerInstanceId ? (
+        <InstanceChip instanceId={ownerInstanceId}
+          label={readRendererFederationLabel() ?? ownerInstanceId} />
+      ) : foreignProjectPlatform(directory.path, platform) ? (
+        <span className="chip chip--instance tooltip-target"
+          data-tooltip="This path belongs to another operating system.">
+          Other machine · {foreignProjectPlatform(directory.path, platform)}
         </span>
-        {ownerInstanceId ? (
-          <InstanceChip instanceId={ownerInstanceId}
-            label={readRendererFederationLabel() ?? ownerInstanceId} />
-        ) : foreignProjectPlatform(directory.path, platform) ? (
-          <span className="chip chip--instance tooltip-target"
-            data-tooltip="This path belongs to another operating system.">
-            Other machine · {foreignProjectPlatform(directory.path, platform)}
-          </span>
-        ) : null}
-        <span className="jump-palette__row-branch">{directory.path}</span>
-        <span className="jump-palette__row-repo">{mention ? "Filter" : "Project"}</span>
-        {directory.latestUpdatedAt ? <JumpPaletteRowTime timestamp={directory.latestUpdatedAt} /> : null}
-      </button>
+      ) : null}
+      <span className="jump-palette__row-branch">{directory.path}</span>
+      <span className="jump-palette__row-repo">{mention ? "Filter" : "Project"}</span>
+      {directory.latestUpdatedAt ? <JumpPaletteRowTime timestamp={directory.latestUpdatedAt} /> : null}
     </li>
   );
 

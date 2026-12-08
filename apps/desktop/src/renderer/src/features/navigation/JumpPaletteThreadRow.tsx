@@ -30,7 +30,7 @@ export function JumpPaletteThreadRow(props: {
   active: boolean;
   /** The query's free text, which puts an exactly matching PR first. */
   query: string;
-  onPoint: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onPoint: (event: ReactMouseEvent<HTMLElement>) => void;
   onChoose: () => void;
   onOpenPullRequest: (url: string) => void;
 }): ReactElement {
@@ -44,53 +44,50 @@ export function JumpPaletteThreadRow(props: {
     .map((pr) => pr.url)
     .join("|")}`;
   return (
-    <li id={props.id} role="option" aria-selected={props.active}>
-      <button
-        type="button"
-        className={`jump-palette__row${props.active ? " is-active" : ""}`}
-        // Not a tab stop: focus stays in the field so typing never breaks,
-        // and the active row is published via aria-activedescendant.
-        tabIndex={-1}
-        onMouseMove={props.onPoint}
-        onClick={props.onChoose}
-      >
-        <span className="jump-palette__row-title">
-          {isThreadActive(thread, props.thinkingThreadKeys) ? (
-            <ThreadRowStatus status="thinking" remoteWork={isThreadRemoteWorkHere(thread)} />
-          ) : null}
-          {thread.title}
-        </span>
-        <span className="jump-palette__row-meta">
-          {thread.federation ? (
-            <InstanceChip
-              icon={thread.federation.celestialIcon}
-              instanceId={
-                thread.federation.ref.target.scope === "remote"
-                  ? thread.federation.ref.target.instanceId
-                  : ""
-              }
-              label={thread.federation.instanceLabel}
-            />
-          ) : null}
-          {thread.agent ? <AgentThreadChip /> : null}
-          {prs.length > 0 ? (
-            <PullRequestStrip
-              prs={prs}
-              resetKey={prStripResetKey}
-              onOpen={props.onOpenPullRequest}
-            />
-          ) : null}
-          {description.branch ? (
-            // Clipped from the LEFT (`direction: rtl` in CSS) so a long
-            // `agent/…` prefix gives way and the disambiguating leaf survives.
-            <span className="jump-palette__row-branch">{description.branch}</span>
-          ) : null}
-          {description.directory ? (
-            <span className="jump-palette__row-repo">{description.directory}</span>
-          ) : null}
-          {thread.updatedAt ? <JumpPaletteRowTime timestamp={thread.updatedAt} /> : null}
-        </span>
-      </button>
+    <li
+      id={props.id}
+      role="option"
+      aria-selected={props.active}
+      className={`jump-palette__row${props.active ? " is-active" : ""}`}
+      onMouseMove={props.onPoint}
+      onClick={props.onChoose}
+    >
+      <span className="jump-palette__row-title">
+        {isThreadActive(thread, props.thinkingThreadKeys) ? (
+          <ThreadRowStatus status="thinking" remoteWork={isThreadRemoteWorkHere(thread)} />
+        ) : null}
+        {thread.title}
+      </span>
+      <span className="jump-palette__row-meta">
+        {thread.federation ? (
+          <InstanceChip
+            icon={thread.federation.celestialIcon}
+            instanceId={
+              thread.federation.ref.target.scope === "remote"
+                ? thread.federation.ref.target.instanceId
+                : ""
+            }
+            label={thread.federation.instanceLabel}
+          />
+        ) : null}
+        {thread.agent ? <AgentThreadChip /> : null}
+        {prs.length > 0 ? (
+          <PullRequestStrip
+            prs={prs}
+            resetKey={prStripResetKey}
+            onOpen={props.onOpenPullRequest}
+          />
+        ) : null}
+        {description.branch ? (
+          // Clipped from the LEFT (`direction: rtl` in CSS) so a long
+          // `agent/…` prefix gives way and the disambiguating leaf survives.
+          <span className="jump-palette__row-branch">{description.branch}</span>
+        ) : null}
+        {description.directory ? (
+          <span className="jump-palette__row-repo">{description.directory}</span>
+        ) : null}
+        {thread.updatedAt ? <JumpPaletteRowTime timestamp={thread.updatedAt} /> : null}
+      </span>
     </li>
   );
 }
