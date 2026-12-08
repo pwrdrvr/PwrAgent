@@ -1,4 +1,4 @@
-/* Settings → Plugins → a connection's Tool approval → Projects
+/* Settings → Plugins & MCPs → a connection's Tool approval → Projects
    (McpProjectToolApprovals.tsx). One line per project under the
    connection's own Tool approval field: its name, its repository, its own
    mode and Remove. Colors come from the theme tokens only. */

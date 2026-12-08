@@ -119,7 +119,7 @@ export class BoatApi {
     const key = await this.options.readKey();
     if (!key) {
       throw new BoatApiError(
-        "Boat is not connected. The operator connects it in Settings → Plugins.",
+        "Boat is not connected. The operator connects it in Settings → Plugins & MCPs.",
         "not_connected",
       );
     }
@@ -245,13 +245,13 @@ function describeFailure(response: Response, body: Record<string, unknown>): Boa
   const retryAfterSeconds = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined;
   if (status === 401 || code === "api_key_expired") {
     return new BoatApiError(
-      "Boat rejected the stored API key. The operator reconnects Boat in Settings → Plugins.",
+      "Boat rejected the stored API key. The operator reconnects Boat in Settings → Plugins & MCPs.",
       "rejected", status, code,
     );
   }
   if (code === "api_key_action_forbidden" || code === "api_key_sandbox_forbidden") {
     return new BoatApiError(
-      `The stored Boat API key is not allowed to do this (${code}). The operator replaces it by signing in to Boat again in Settings → Plugins.`,
+      `The stored Boat API key is not allowed to do this (${code}). The operator replaces it by signing in to Boat again in Settings → Plugins & MCPs.`,
       "failed", status, code,
     );
   }

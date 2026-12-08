@@ -366,8 +366,6 @@ export function PluginsSettings(props: {
 }) {
   const [servers, setServers] = useState<CodexMcpServerSummary[]>([]);
   const [connections, setConnections] = useState<McpConnectionStatus[]>([]);
-  /** The profile's Linear paste setting; `undefined` when the owner omits it. */
-  const [linearPasteImages, setLinearPasteImagesValue] = useState<boolean>();
   const [connectionsLoading, setConnectionsLoading] = useState(true);
   const [connectionPending, setConnectionPendingState] =
     useState<ConnectionPendingAction>();
@@ -749,7 +747,6 @@ export function PluginsSettings(props: {
     try {
       const response = await props.desktopApi.listMcpConnections();
       setConnections(response.connections);
-      setLinearPasteImagesValue(response.linearPasteImages);
       return true;
     } catch (error) {
       if (options.background) return false;
@@ -2069,6 +2066,12 @@ export function PluginsSettings(props: {
               void setSandboxerCleanupOnPrClose(connection, enabled)
           : undefined
       }
+      onLinearPasteImagesChange={
+        connection.linearPasteImages !== undefined
+        && props.desktopApi?.setLinearPasteImages
+          ? (enabled) => void setLinearPasteImages(enabled)
+          : undefined
+      }
       onChanged={loadConnections}
       onDisconnect={() => void disconnectConnection(connection)}
       onEdit={() => {
@@ -2394,7 +2397,7 @@ export function PluginsSettings(props: {
       focusSectionId={props.focusSectionId}
     >
       <SettingsPanelHead
-        eyebrow="Plugins"
+        eyebrow="Plugins & MCPs"
         title="MCP connections"
         help="PwrAgent-managed connections are held here and shared with every Codex and ACP thread you choose. Codex-managed servers are configured inside Codex itself; PwrAgent only reports those."
         action={
@@ -2437,39 +2440,6 @@ export function PluginsSettings(props: {
               />
             }
           />
-          {/*
-            * Profile-wide and independent of any connection: a paste made
-            * within five minutes of the copy needs none. Only this machine's
-            * own list reports it; a peer's window does not offer it.
-            */}
-          {linearPasteImages !== undefined && props.desktopApi?.setLinearPasteImages ? (
-            <SettingsField
-              label="Attach pasted Linear images"
-              sub={
-                // Older links need a signed-in Linear connection offered to
-                // threads, behind a gateway that is on.
-                gatewayEnabled
-                && connections.some(
-                  (connection) =>
-                    connection.linearPasteImages !== undefined
-                    && connection.enabled
-                    && connection.configured,
-                )
-                  ? "When you paste an issue or description from Linear, its images are attached to the message. Links older than five minutes are downloaded through your Linear connection."
-                  : "When you paste an issue or description from Linear, its images are attached while their links are fresh, for five minutes after the copy. Connect Linear below and offer it to threads to attach older ones."
-              }
-              control={
-                <SettingsSwitch
-                  checked={linearPasteImages}
-                  disabled={Boolean(connectionPending)}
-                  label="Attach images in text pasted from Linear"
-                  onChange={(next) => {
-                    void setLinearPasteImages(next);
-                  }}
-                />
-              }
-            />
-          ) : null}
         </div>
         <div ref={connectionListRef} className="settings-mcp-manage">
           {connectionNotice ? (
@@ -3839,6 +3809,11 @@ function ManagedMcpConnectionRow(props: {
   ) => Promise<boolean>;
   /** Sandboxer only. */
   onSandboxerCleanupOnPrCloseChange?: (enabled: boolean) => void;
+  /**
+   * Linear only. One profile-wide setting, offered on each Linear
+   * connection's row rather than for the whole page.
+   */
+  onLinearPasteImagesChange?: (enabled: boolean) => void;
   /** Sandboxer only: open its setup at once, as the plugin store's page does. */
   sandboxerSetupInitiallyOpen?: boolean;
   /** Outlined for a moment after the plugin store pointed at it. */
@@ -4414,6 +4389,33 @@ function ManagedMcpConnectionRow(props: {
                 <span className="settings-mcp-row__policy-hint">
                   Delete each sandbox a thread created once all of its PRs
                   merge or close. Without a delete tool, PwrAgent stops it.
+                </span>
+              </span>
+            </div>
+          ) : null}
+          {/*
+            * Profile-wide, so every Linear row shows the same value. A paste
+            * within five minutes of the copy needs no connection, so this
+            * stays on when no Linear connection is installed to show it;
+            * older links are read through a connection offered to threads.
+            */}
+          {props.onLinearPasteImagesChange ? (
+            <div className="settings-mcp-row__policy-item">
+              <SettingsSwitch
+                // Absent reads as on: an older owner answers without it.
+                checked={connection.linearPasteImages !== false}
+                disabled={disabled}
+                label="Attach images in text pasted from Linear"
+                onChange={props.onLinearPasteImagesChange}
+              />
+              <span className="settings-mcp-row__policy-text">
+                <span className="settings-mcp-row__policy-label">
+                  Attach pasted images
+                </span>
+                <span className="settings-mcp-row__policy-hint">
+                  {props.gatewayEnabled && connection.enabled && connection.configured
+                    ? "Pasting an issue or description from Linear attaches its images. Links older than five minutes download through this connection."
+                    : "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Offer this connection to threads to attach older ones."}
                 </span>
               </span>
             </div>

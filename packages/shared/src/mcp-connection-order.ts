@@ -2,7 +2,7 @@ import type { McpConnectionStatus } from "./contracts/mcp-connections";
 
 /**
  * The PwrAgent-managed connection list in the order every surface draws it:
- * Settings → Plugins and a thread's MCP access panel.
+ * Settings → Plugins & MCPs and a thread's MCP access panel.
  *
  * PwrSnap and PwrGit, PwrAgent's own apps, come first. GitHub's connections
  * follow as one group, because GitHub is a known server set up from its own

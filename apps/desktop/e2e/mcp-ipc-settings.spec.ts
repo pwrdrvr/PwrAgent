@@ -11,7 +11,7 @@ test("MCP server URL form accepts local IPC syntax", async () => {
     const page = app.window;
     await page.getByRole("button", { name: "Open settings", exact: true }).click();
     const nav = page.getByRole("navigation", { name: "Settings sections" });
-    await nav.getByRole("button", { name: "Plugins", exact: true }).click();
+    await nav.getByRole("button", { name: "Plugins & MCPs", exact: true }).click();
     await page.getByRole("button", { name: "Plugin store", exact: true }).click();
     await page
       .getByRole("dialog", { name: "Plugin store" })

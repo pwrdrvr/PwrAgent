@@ -48,7 +48,7 @@ function about(cleanupOnPrClose: boolean) {
  *
  * Most operators have never heard of Sandboxer, so a missing CLI shows what
  * it is and links to Sandboxer's install guide. Every other unfinished step
- * (sign-in, a plan, offering it to threads) is done in Settings → Plugins,
+ * (sign-in, a plan, offering it to threads) is done in Settings → Plugins & MCPs,
  * where the setup ladder lives, so the tile sends the operator there.
  *
  * Status comes from the connection list, which reads `sbx status` through

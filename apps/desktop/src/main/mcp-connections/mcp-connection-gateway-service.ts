@@ -284,7 +284,7 @@ const MAX_OPENED_URL_ELICITATIONS = 32;
 /** Sign-in links a `-32042` tool error may show the person, one at a time. */
 const MAX_REQUIRED_URL_ELICITATIONS = 3;
 const GATEWAY_OFF_ERROR =
-  "The PwrAgent MCP gateway is turned off. Turn it on in Settings → Plugins to use managed connections.";
+  "The PwrAgent MCP gateway is turned off. Turn it on in Settings → Plugins & MCPs to use managed connections.";
 
 type BridgeGrant = {
   /** Only a registration issued by thread creation, until bound or revoked. */
@@ -3083,7 +3083,7 @@ export class McpConnectionGatewayService {
     if (!configured && !connection.autoReauthorize) {
       throw new Error(
         connection.authMode !== "oauth" ? status.detail
-          : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins.`,
+          : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
       );
     }
     const registrationKey = threadId
@@ -3793,7 +3793,7 @@ export class McpConnectionGatewayService {
     const connection = this.requireConnection(connectionId);
     if (!connection.enabled) {
       throw new Error(
-        `${connection.displayName} is not available to threads. Turn it on in Settings → Plugins.`,
+        `${connection.displayName} is not available to threads. Turn it on in Settings → Plugins & MCPs.`,
       );
     }
     return connection;
@@ -4528,7 +4528,7 @@ export class McpConnectionGatewayService {
     } else {
       const coordinator = await this.ensureCoordinatorFor(connection);
       if (!(await coordinator.configured())) {
-        throw new Error(`${connection.displayName} needs to be reauthorized in Settings → Plugins.`);
+        throw new Error(`${connection.displayName} needs to be reauthorized in Settings → Plugins & MCPs.`);
       }
       const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
       transport = new StreamableHTTPClientTransport(
@@ -4616,7 +4616,7 @@ export class McpConnectionGatewayService {
         } catch {
           throw new McpStdioLaunchError(
             "secret_unavailable",
-            `PwrAgent could not read ${connection.displayName}'s stored secrets. Edit it in Settings → Plugins and enter them again.`,
+            `PwrAgent could not read ${connection.displayName}'s stored secrets. Edit it in Settings → Plugins & MCPs and enter them again.`,
           );
         }
       }
@@ -5778,7 +5778,7 @@ export class McpConnectionGatewayService {
         throw new Error(
           connection.authMode !== "oauth"
             ? status.detail
-            : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins.`,
+            : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
         );
       }
       const threadId = typeof values.threadId === "string"
@@ -6111,7 +6111,7 @@ export class McpConnectionGatewayService {
       if (!elicit || !await stillSelected()) throw error;
       const response = await elicit({
         mode: "form",
-        message: `Finish signing in to ${connection.displayName} in your browser or choose Authorize in Settings → Plugins. Confirm when ready to retry.`,
+        message: `Finish signing in to ${connection.displayName} in your browser or choose Authorize in Settings → Plugins & MCPs. Confirm when ready to retry.`,
         requestedSchema: { type: "object", properties: {} },
       }, signal ?? new AbortController().signal).catch(() => {
         signal?.throwIfAborted();
