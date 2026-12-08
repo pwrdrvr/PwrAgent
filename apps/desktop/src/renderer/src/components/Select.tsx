@@ -232,6 +232,11 @@ export function Select<T extends string>(props: {
   /** The closed field's chrome, from the surface it sits in. */
   className?: string;
   /**
+   * Shows the chosen label as a tooltip, for a field narrow enough to
+   * truncate labels that can be one long word (a remote agent's name).
+   */
+  valueTooltip?: boolean;
+  /**
    * Typography the list needs from the surface, such as a mono face for
    * model IDs. The list is portalled to `document.body`, so it cannot
    * inherit it from the field.
@@ -659,11 +664,12 @@ export function Select<T extends string>(props: {
           </span>
         ) : null}
         <span
-          className={
-            selected === undefined
-              ? "select-trigger__value select-trigger__value--placeholder"
-              : "select-trigger__value"
-          }
+          className={[
+            "select-trigger__value",
+            selected === undefined ? "select-trigger__value--placeholder" : undefined,
+            props.valueTooltip && selected ? "tooltip-target" : undefined,
+          ].filter(Boolean).join(" ")}
+          data-tooltip={props.valueTooltip ? selected?.label : undefined}
         >
           {selected?.label ?? props.placeholder ?? ""}
         </span>

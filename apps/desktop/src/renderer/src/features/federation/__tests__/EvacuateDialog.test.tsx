@@ -78,6 +78,104 @@ describe("EvacuateDialog", () => {
     });
   });
 
+  it("folds unavailable machines and handoff options until asked", async () => {
+    renderDialog();
+    await waitFor(() => expect(screen.getAllByText("PwrAgent")).toHaveLength(2));
+    expect(screen.getByRole("radio", { name: "Studio" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("radio", { name: /^old-mbp/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "1 unavailable machine" }));
+    expect(screen.getByRole("radio", { name: /^old-mbp/ })).toBeDisabled();
+
+    const options = screen.getByRole("button", { name: /^Handoff options/ });
+    expect(options).toHaveAttribute("aria-expanded", "false");
+    expect(options).toHaveTextContent("Same agent as each thread · Agent writes the summary");
+    expect(screen.queryByRole("radio", { name: "Transcript digest" })).toBeNull();
+    fireEvent.click(options);
+    expect(screen.getByRole("radio", { name: "Transcript digest" })).toBeInTheDocument();
+  });
+
+  it("gives every name that can truncate its full text as a portal tooltip", async () => {
+    // A layout search over rendered markup found these clipped with no way
+    // to read them: each is one unbroken word from another machine or agent.
+    const machine = "buildfarm_macstudio_m4ultra_rack07_internal_example_corp_lan";
+    const agent = "acp:enterprise_internal_coding_agent_with_a_very_long_identifier";
+    const reason = "Scheduled_action_pending_on_the_nightly_dependency_refresh_automation";
+    renderDialog({
+      targets: [{ instanceId: "pwr_long", label: machine, availability: "available" }],
+      candidates: [
+        { key: "long:agent", backend: agent as never, threadId: "a", title: "Agent thread", state: "running", project: PWRAGENT },
+        { key: "codex:reason", backend: "codex", threadId: "r", title: "Reason thread", state: "idle", unavailableReason: reason },
+      ],
+      loadTargetBackends: async () => [{ kind: "acp:long", label: agent, available: true, executionModes: [] }] as never,
+    });
+    await waitFor(() => expect(screen.getByText("PwrAgent")).toBeInTheDocument());
+    expect(screen.getByText(machine)).toHaveAttribute("data-tooltip", machine);
+    expect(screen.getByText("Enterprise_internal_coding_agent_with_a_very_long_identifier"))
+      .toHaveAttribute("data-tooltip", "Enterprise_internal_coding_agent_with_a_very_long_identifier");
+    expect(screen.getByText(reason)).toHaveAttribute("data-tooltip", reason);
+    expect(screen.getByText("PwrAgent")).toHaveAttribute("data-tooltip", "PwrAgent\n/Users/me/src/PwrAgnt");
+    const move = screen.getByRole("button", { name: `Move 1 Thread to ${machine}` });
+    expect(move).toHaveAttribute("data-tooltip", `Move 1 Thread to ${machine}`);
+    const summary = "Same agent as each thread · Agent writes the summary";
+    expect(screen.getByText(summary)).toHaveAttribute("data-tooltip", summary);
+    fireEvent.click(screen.getByRole("button", { name: /^Handoff options/ }));
+    await waitFor(() => {
+      fireEvent.click(screen.getByRole("combobox", { name: "Continue with" }));
+      expect(screen.getByRole("option", { name: agent })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("option", { name: agent }));
+    expect(screen.getByRole("combobox", { name: "Continue with" }).querySelector(".select-trigger__value"))
+      .toHaveAttribute("data-tooltip", agent);
+  });
+
+  it("keeps the title and Open button's full machine name in a finished move", () => {
+    const machine = "buildfarm_macstudio_m4ultra_rack07_internal_example_corp_lan";
+    renderDialog({
+      onOpenResult: vi.fn(),
+      snapshot: {
+        evacuationId: "e1", targetInstanceId: "pwr_long", targetLabel: machine, phase: "done", quitWhenDone: false, startedAt: 1,
+        threads: [{ backend: "codex", threadId: "run", title: "Fix flaky queue test", handoffId: "h1", status: "moved",
+          result: { handoffId: "h1", sourceThreadId: "run", instanceId: "pwr_long", backend: "codex", threadId: "moved",
+            directoryPath: "/w", sourceArchived: false, warnings: [] } }],
+      },
+    });
+    expect(screen.getByRole("heading", { name: `Moved 1 thread to ${machine}` }))
+      .toHaveAttribute("data-tooltip", `Moved 1 thread to ${machine}`);
+    expect(screen.getByRole("button", { name: `Open on ${machine}` })).toHaveAttribute("data-tooltip", `Open on ${machine}`);
+  });
+
+  it("lists the remaining machines when the last available one leaves", () => {
+    // Review: the folded state was seeded at open, so losing the only
+    // available machine left an empty list and no disclosure to open it.
+    const props = {
+      candidates: [{ key: "codex:t", backend: "codex" as const, threadId: "t", title: "Task", state: "running" as const }],
+      onStart: vi.fn(), onCancelRun: vi.fn(), onRetryFailed: vi.fn(), onQuit: vi.fn(), onClose: vi.fn(),
+    };
+    const { rerender } = render(<EvacuateDialog {...props} targets={TARGETS} />);
+    expect(screen.queryByRole("radio", { name: /^old-mbp/ })).toBeNull();
+    // Studio is revoked: it leaves the targets altogether.
+    rerender(<EvacuateDialog {...props} targets={[TARGETS[1]!]} />);
+    expect(screen.getByRole("radio", { name: /^old-mbp/ })).toBeDisabled();
+  });
+
+  it("warns about the wrap-up only when a chosen thread is running", async () => {
+    // Review: the warning moved into the folded options, so moving running
+    // threads no longer said their turns would be cut off.
+    renderDialog();
+    await waitFor(() => expect(screen.getAllByText("PwrAgent")).toHaveLength(2));
+    const note = "Running turns get 2 min to wrap up and write their summary.";
+    expect(screen.getByRole("button", { name: /^Handoff options/ })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText(note)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Fix flaky queue test" }));
+    expect(screen.queryByText(note)).toBeNull();
+  });
+
+  it("lists unavailable machines when none can take work", () => {
+    renderDialog({ targets: [{ instanceId: "pwr_old", label: "old-mbp", availability: "offline" }] });
+    expect(screen.getByRole("radio", { name: /^old-mbp/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /unavailable machine/ })).toBeNull();
+  });
+
   it("takes a typed path for a project the receiver lacks", async () => {
     const props = renderDialog();
     await waitFor(() => expect(screen.getByRole("button", { name: "Choose path" })).toBeInTheDocument());
@@ -93,6 +191,7 @@ describe("EvacuateDialog", () => {
     fireEvent.blur(reopenedInput);
     // Unread threads are selected by default; a path is all it was missing.
     expect(screen.getByRole("checkbox", { name: "Spike: tart labs" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: /^Handoff options/ }));
     fireEvent.click(screen.getByRole("radio", { name: "Transcript digest" }));
     fireEvent.click(screen.getByRole("button", { name: "Move 3 Threads to Studio" }));
     expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
@@ -364,6 +463,7 @@ describe("EvacuationHost", () => {
       ) as never,
       onStart,
     });
+    fireEvent.click(screen.getByRole("button", { name: /^Handoff options/ }));
     await waitFor(() => {
       fireEvent.click(screen.getByRole("combobox", { name: "Continue with" }));
       expect(screen.getByRole("option", { name: "Claude" })).toBeInTheDocument();

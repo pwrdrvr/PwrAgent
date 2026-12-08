@@ -10,7 +10,7 @@ import type {
   ThreadHandoffSummaryMode,
 } from "@pwragent/shared/contracts/thread-instance-handoff";
 import { Select, type SelectOption } from "../../components/Select";
-import { CelestialIcon } from "../../icons";
+import { CelestialIcon, ChevronRightIcon } from "../../icons";
 import type { ProjectIdentity } from "../../lib/federation-project-match";
 import { flyBetween } from "../../lib/fly-between";
 import { useModalDialog } from "../../lib/useModalDialog";
@@ -167,6 +167,9 @@ export function EvacuateDialog(props: {
   const [model, setModel] = useState<string>("same");
   const [effort, setEffort] = useState<string>("same");
   const [quitWhenDone, setQuitWhenDone] = useState(props.initialQuitWhenDone === true);
+  // Machines that cannot take work fold away unless there is nothing else to show.
+  const [showUnavailable, setShowUnavailable] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [lookups, setLookups] = useState<Record<string, Lookup>>({});
   const [typedPaths, setTypedPaths] = useState<Record<string, string>>({});
   // Keyed by candidate.key (not shared project key) so multiple rows sharing a
@@ -371,30 +374,35 @@ export function EvacuateDialog(props: {
           role="dialog"
           tabIndex={-1}
         >
-          <h2 id="evacuate-dialog-title">{title}</h2>
-          <div
-            aria-label="Threads moved"
-            aria-valuemax={total}
-            aria-valuemin={0}
-            aria-valuenow={moved}
-            aria-valuetext={aggregate.replace(" · ", ", ")}
-            className="evacuate-dialog__bar"
-            role="progressbar"
-          >
-            <span style={{ width: `${total ? Math.round((moved / total) * 100) : 0}%` }} />
+          <div className="evacuate-dialog__header">
+            <h2 className="tooltip-target" data-tooltip={title} id="evacuate-dialog-title">{title}</h2>
+            <div
+              aria-label="Threads moved"
+              aria-valuemax={total}
+              aria-valuemin={0}
+              aria-valuenow={moved}
+              aria-valuetext={aggregate.replace(" · ", ", ")}
+              className="evacuate-dialog__bar"
+              role="progressbar"
+            >
+              <span style={{ width: `${total ? Math.round((moved / total) * 100) : 0}%` }} />
+            </div>
+            <p className="evacuate-dialog__aggregate" aria-live="polite">{aggregate}</p>
           </div>
-          <p className="evacuate-dialog__aggregate" aria-live="polite">{aggregate}</p>
           <ul className="evacuate-dialog__run-list">
             {snapshot.threads.map((thread) => (
               <li key={`${thread.backend}:${thread.threadId}`} className={`evacuate-dialog__run-row evacuate-dialog__run-row--${thread.status}`}>
-                <span className="evacuate-dialog__title" title={thread.title}>{thread.title ?? thread.threadId}</span>
+                <span className="evacuate-dialog__title tooltip-target" data-tooltip={thread.title ?? thread.threadId}>
+                  {thread.title ?? thread.threadId}
+                </span>
                 <span className="evacuate-dialog__status">{evacuationRowStatus(thread)}</span>
                 {thread.status === "failed" && thread.error ? (
                   <span className="evacuate-dialog__error">{thread.error}</span>
                 ) : null}
                 {thread.status === "moved" && thread.result && props.onOpenResult ? (
                   <button
-                    className="button button--ghost evacuate-dialog__open"
+                    className="button button--ghost evacuate-dialog__open tooltip-target"
+                    data-tooltip={`Open on ${runLabel}`}
                     type="button"
                     onClick={() => props.onOpenResult!(thread.result!)}
                   >
@@ -404,50 +412,52 @@ export function EvacuateDialog(props: {
               </li>
             ))}
           </ul>
-          {finished && failed ? (
-            <p className="workspace-handoff-dialog__note" role="status">
-              {failed === 1 ? "1 thread stayed here and keeps" : `${failed} threads stayed here and keep`} working normally.
-            </p>
-          ) : null}
-          {running && snapshot.quitWhenDone ? (
-            <p className="workspace-handoff-dialog__note">Quits when every thread has moved.</p>
-          ) : null}
-          {countdown !== undefined ? (
-            <p className="workspace-handoff-dialog__note" role="status">Quitting in {Math.max(0, countdown)} s</p>
-          ) : null}
-          {props.error ? <p className="workspace-handoff-dialog__error" role="alert">{props.error}</p> : null}
-          <div className="workspace-handoff-dialog__actions">
-            {running ? (
-              <>
-                <button className="button button--ghost" type="button" onClick={props.onMinimise ? minimise : props.onClose}>
-                  Run in Background
-                </button>
-                <button className="button button--ghost" type="button" onClick={() => props.onCancelRun(snapshot.evacuationId)}>
-                  Cancel Remaining
-                </button>
-              </>
-            ) : (
-              <>
-                {countdown !== undefined ? (
-                  <button className="button button--ghost" type="button" onClick={() => setCountdown(undefined)}>
-                    Stay Open
+          <div className="evacuate-dialog__footer">
+            {finished && failed ? (
+              <p className="workspace-handoff-dialog__note" role="status">
+                {failed === 1 ? "1 thread stayed here and keeps" : `${failed} threads stayed here and keep`} working normally.
+              </p>
+            ) : null}
+            {running && snapshot.quitWhenDone ? (
+              <p className="workspace-handoff-dialog__note">Quits when every thread has moved.</p>
+            ) : null}
+            {countdown !== undefined ? (
+              <p className="workspace-handoff-dialog__note" role="status">Quitting in {Math.max(0, countdown)} s</p>
+            ) : null}
+            {props.error ? <p className="workspace-handoff-dialog__error" role="alert">{props.error}</p> : null}
+            <div className="workspace-handoff-dialog__actions">
+              {running ? (
+                <>
+                  <button className="button button--ghost" type="button" onClick={props.onMinimise ? minimise : props.onClose}>
+                    Run in Background
                   </button>
-                ) : null}
-                {failed ? (
-                  <button className="button button--ghost" type="button" onClick={() => props.onRetryFailed(snapshot.evacuationId)}>
-                    Retry Failed
+                  <button className="button button--ghost" type="button" onClick={() => props.onCancelRun(snapshot.evacuationId)}>
+                    Cancel Remaining
                   </button>
-                ) : null}
-                {snapshot.quitWhenDone && !allMoved ? (
-                  <button className="button button--ghost" type="button" onClick={props.onQuit}>
-                    Quit Anyway
+                </>
+              ) : (
+                <>
+                  {countdown !== undefined ? (
+                    <button className="button button--ghost" type="button" onClick={() => setCountdown(undefined)}>
+                      Stay Open
+                    </button>
+                  ) : null}
+                  {failed ? (
+                    <button className="button button--ghost" type="button" onClick={() => props.onRetryFailed(snapshot.evacuationId)}>
+                      Retry Failed
+                    </button>
+                  ) : null}
+                  {snapshot.quitWhenDone && !allMoved ? (
+                    <button className="button button--ghost" type="button" onClick={props.onQuit}>
+                      Quit Anyway
+                    </button>
+                  ) : null}
+                  <button className="button button--primary" type="button" onClick={props.onClose}>
+                    Close
                   </button>
-                ) : null}
-                <button className="button button--primary" type="button" onClick={props.onClose}>
-                  Close
-                </button>
-              </>
-            )}
+                </>
+              )}
+            </div>
           </div>
         </div>
       </div>,
@@ -474,6 +484,28 @@ export function EvacuateDialog(props: {
     ? "Connect another PwrAgent to move threads there."
     : !chosen.length ? "Select at least one thread." : undefined;
 
+  const availableTargets = targets.filter((candidate) => candidate.availability === "available");
+  const unavailableTargets = targets.filter((candidate) => candidate.availability !== "available");
+  // Derived, not seeded at open: if the last available machine leaves, the
+  // rest must show, since the disclosure needs one to sit under.
+  const unavailableShown = showUnavailable || availableTargets.length === 0;
+  // Machines that can take work lead; the chosen one stays listed even if it
+  // drops offline while the rest are folded.
+  const leadsList = (candidate: ThreadHandoffTarget): boolean =>
+    candidate.availability === "available" || candidate.instanceId === targetId;
+  const shownTargets = [
+    ...targets.filter(leadsList),
+    ...(unavailableShown ? targets.filter((candidate) => !leadsList(candidate)) : []),
+  ];
+  const agentSummary = effectiveBackend === "same"
+    ? "Same agent as each thread"
+    : [
+      backendSummary?.label ?? effectiveBackend,
+      modelEntry ? modelEntry.label ?? modelEntry.id : undefined,
+      effectiveEffort !== "same" ? effectiveEffort.charAt(0).toUpperCase() + effectiveEffort.slice(1) : undefined,
+    ].filter(Boolean).join(" · ");
+  const optionsSummary = `${agentSummary} · ${summaryMode === "agent" ? "Agent writes the summary" : "Transcript digest"}`;
+
   return createPortal(
     <div className="workspace-handoff-modal">
       <div
@@ -484,217 +516,285 @@ export function EvacuateDialog(props: {
         role="dialog"
         tabIndex={-1}
       >
-        <h2 id="evacuate-dialog-title">Move Work to Another Machine</h2>
-        <p>Threads continue there with a handoff summary and their uncommitted work.</p>
-        <div className="workspace-handoff-dialog__field">
-          <span id="evacuate-machine-label">Machine</span>
-          <div aria-labelledby="evacuate-machine-label" className="thread-handoff-dialog__machines" role="radiogroup">
-            {targets.map((candidate) => {
-              const unavailable = candidate.availability !== "available";
-              return (
-                <button
-                  key={candidate.instanceId}
-                  aria-checked={candidate.instanceId === targetId}
-                  className="thread-handoff-dialog__machine"
-                  disabled={unavailable}
-                  role="radio"
-                  type="button"
-                  onClick={() => {
-                    if (candidate.instanceId === targetId) return;
-                    setTargetId(candidate.instanceId);
-                    setBackend("same");
-                    setModel("same");
-                    setEffort("same");
-                    setEditingRowKey(undefined);
-                  }}
-                >
-                  <span aria-hidden="true" className="thread-handoff-dialog__machine-mark">
-                    <TargetMark target={candidate} />
-                  </span>
-                  <span className="thread-handoff-dialog__machine-label">{candidate.shortLabel ?? candidate.label}</span>
-                  {unavailable ? (
-                    <span className="thread-handoff-dialog__machine-state">
-                      {THREAD_HANDOFF_TARGET_STATE_LABEL[candidate.availability]}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
+        <div className="evacuate-dialog__header">
+          <h2 id="evacuate-dialog-title">Move Work to Another Machine</h2>
+          <p>Threads continue there with a handoff summary and their uncommitted work.</p>
         </div>
-        <div className="workspace-handoff-dialog__field">
-          <span id="evacuate-continue-label">Continue with</span>
-          <div className="evacuate-dialog__continue">
-            <Select
-              aria-labelledby="evacuate-continue-label"
-              className="thread-handoff-dialog__select"
-              options={backendOptions}
-              value={effectiveBackend}
-              onChange={(value) => {
-                setBackend(value);
-                setModel("same");
-                setEffort("same");
-              }}
-            />
-            {effectiveBackend !== "same" && models.length ? (
-              <Select aria-label="Model" className="thread-handoff-dialog__select" options={modelOptions} value={effectiveModel} onChange={(value) => {
-                setModel(value);
-                setEffort("same");
-              }} />
-            ) : null}
-            {effectiveBackend !== "same" && efforts.length ? (
-              <Select aria-label="Reasoning effort" className="thread-handoff-dialog__select" options={effortOptions} value={effectiveEffort} onChange={setEffort} />
-            ) : null}
-          </div>
-        </div>
-        <div className="workspace-handoff-dialog__field">
-          <span id="evacuate-summary-label">Summary</span>
-          <div aria-labelledby="evacuate-summary-label" className="evacuate-dialog__segments" role="radiogroup">
-            {(["agent", "digest"] as const).map((mode) => (
-              <button
-                key={mode}
-                aria-checked={summaryMode === mode}
-                className="evacuate-dialog__segment"
-                role="radio"
-                type="button"
-                onClick={() => setSummaryMode(mode)}
+        <div className="evacuate-dialog__body">
+          <div className="workspace-handoff-dialog__field">
+            <span id="evacuate-machine-label">Machine</span>
+            {shownTargets.length ? (
+              <div
+                aria-labelledby="evacuate-machine-label"
+                className="thread-handoff-dialog__machines evacuate-dialog__machines"
+                id="evacuate-machines"
+                role="radiogroup"
               >
-                {mode === "agent" ? "Agent writes it" : "Transcript digest"}
+                {shownTargets.map((candidate) => {
+                  const unavailable = candidate.availability !== "available";
+                  return (
+                    <button
+                      key={candidate.instanceId}
+                      aria-checked={candidate.instanceId === targetId}
+                      className="thread-handoff-dialog__machine"
+                      disabled={unavailable}
+                      role="radio"
+                      type="button"
+                      onClick={() => {
+                        if (candidate.instanceId === targetId) return;
+                        setTargetId(candidate.instanceId);
+                        setBackend("same");
+                        setModel("same");
+                        setEffort("same");
+                        setEditingRowKey(undefined);
+                      }}
+                    >
+                      <span aria-hidden="true" className="thread-handoff-dialog__machine-mark">
+                        <TargetMark target={candidate} />
+                      </span>
+                      <span className="thread-handoff-dialog__machine-label tooltip-target" data-tooltip={candidate.label}>
+                        {candidate.shortLabel ?? candidate.label}
+                      </span>
+                      {unavailable ? (
+                        <span className="thread-handoff-dialog__machine-state">
+                          {THREAD_HANDOFF_TARGET_STATE_LABEL[candidate.availability]}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+            {availableTargets.length && unavailableTargets.length ? (
+              <button
+                aria-controls="evacuate-machines"
+                aria-expanded={unavailableShown}
+                className="thread-handoff-dialog__disclosure"
+                type="button"
+                onClick={() => setShowUnavailable((open) => !open)}
+              >
+                <ChevronRightIcon aria-hidden="true" size={12} />
+                {plural(unavailableTargets.length, "unavailable machine", "unavailable machines")}
               </button>
-            ))}
+            ) : null}
+          </div>
+          <div className="evacuate-dialog__options">
+            <button
+              aria-controls="evacuate-options"
+              aria-expanded={optionsOpen}
+              className="thread-handoff-dialog__disclosure evacuate-dialog__options-toggle"
+              type="button"
+              onClick={() => setOptionsOpen((open) => !open)}
+            >
+              <ChevronRightIcon aria-hidden="true" size={12} />
+              <span className="evacuate-dialog__options-label">Handoff options</span>
+              {optionsOpen ? null : (
+                <span className="evacuate-dialog__options-summary tooltip-target" data-tooltip={optionsSummary}>
+                  {optionsSummary}
+                </span>
+              )}
+            </button>
+            {optionsOpen ? (
+              <div className="evacuate-dialog__options-body" id="evacuate-options">
+                <div className="workspace-handoff-dialog__field">
+                  <span id="evacuate-continue-label">Continue with</span>
+                  <div className="evacuate-dialog__continue">
+                    <Select
+                      aria-labelledby="evacuate-continue-label"
+                      className="thread-handoff-dialog__select"
+                      options={backendOptions}
+                      valueTooltip
+                      value={effectiveBackend}
+                      onChange={(value) => {
+                        setBackend(value);
+                        setModel("same");
+                        setEffort("same");
+                      }}
+                    />
+                    {effectiveBackend !== "same" && models.length ? (
+                      <Select aria-label="Model" className="thread-handoff-dialog__select" options={modelOptions} value={effectiveModel} valueTooltip onChange={(value) => {
+                        setModel(value);
+                        setEffort("same");
+                      }} />
+                    ) : null}
+                    {effectiveBackend !== "same" && efforts.length ? (
+                      <Select aria-label="Reasoning effort" className="thread-handoff-dialog__select" options={effortOptions} value={effectiveEffort} valueTooltip onChange={setEffort} />
+                    ) : null}
+                  </div>
+                </div>
+                <div className="workspace-handoff-dialog__field">
+                  <span id="evacuate-summary-label">Summary</span>
+                  <div aria-labelledby="evacuate-summary-label" className="evacuate-dialog__segments" role="radiogroup">
+                    {(["agent", "digest"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        aria-checked={summaryMode === mode}
+                        className="evacuate-dialog__segment"
+                        role="radio"
+                        type="button"
+                        onClick={() => setSummaryMode(mode)}
+                      >
+                        {mode === "agent" ? "Agent writes it" : "Transcript digest"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
+          <div className="evacuate-dialog__table">
+            <div className="evacuate-dialog__table-head">
+              <button
+                aria-checked={allChecked ? "true" : someChecked ? "mixed" : "false"}
+                aria-label={`${chosen.length} of ${eligible.length} threads selected`}
+                className="evacuate-dialog__check"
+                role="checkbox"
+                type="button"
+                onClick={() => setSelected(allChecked ? new Set() : new Set(eligible.map((candidate) => candidate.key)))}
+              />
+              <span className="evacuate-dialog__count">{chosen.length} of {eligible.length} threads selected</span>
+              <div aria-label="Show" className="evacuate-dialog__segments" role="radiogroup">
+                {(["all", "running", "attention"] as const).map((value) => (
+                  <button
+                    key={value}
+                    aria-checked={filter === value}
+                    className="evacuate-dialog__segment"
+                    role="radio"
+                    type="button"
+                    onClick={() => setFilter(value)}
+                  >
+                    {value === "all" ? "All" : value === "running" ? "Running" : "Attention"}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {shown.length ? (
+              <ul className="evacuate-dialog__rows">
+                {shown.map((candidate) => {
+                  const key = candidate.project ? projectKey(candidate.project) : undefined;
+                  const pathKey = key && targetId ? `${targetId}\n${key}` : undefined;
+                  const lookup = pathKey ? lookups[pathKey] : undefined;
+                  const typedPath = pathKey ? typedPaths[pathKey]?.trim() || undefined : undefined;
+                  const path = pathFor(candidate);
+                  const canMove = movable(candidate);
+                  const projectText = !candidate.project
+                    ? "No Git"
+                    : path
+                      ? candidate.project.label
+                      : lookup?.state === "checking" ? "Checking…" : "Not found";
+                  return (
+                    <li key={candidate.key} className="evacuate-dialog__row">
+                      {candidate.unavailableReason ? (
+                        <span className="evacuate-dialog__check evacuate-dialog__check--none" aria-hidden="true" />
+                      ) : (
+                        <button
+                          aria-checked={canMove && selected.has(candidate.key)}
+                          aria-disabled={canMove ? undefined : "true"}
+                          aria-label={candidate.title}
+                          className="evacuate-dialog__check"
+                          role="checkbox"
+                          type="button"
+                          onClick={() => {
+                            if (canMove) toggle(candidate.key);
+                          }}
+                        />
+                      )}
+                      <span className="evacuate-dialog__title tooltip-target" data-tooltip={candidate.title}>{candidate.title}</span>
+                      {candidate.unavailableReason ? (
+                        <span className="evacuate-dialog__meta">
+                          <span className="evacuate-dialog__reason tooltip-target" data-tooltip={candidate.unavailableReason}>
+                            {candidate.unavailableReason}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="evacuate-dialog__meta">
+                          <span className={`evacuate-dialog__state evacuate-dialog__state--${candidate.state}`}>
+                            {STATE_LABEL[candidate.state]}
+                          </span>
+                          <span className="evacuate-dialog__project">
+                            <span
+                              className="evacuate-dialog__project-label tooltip-target"
+                              data-tooltip={path && path !== projectText ? `${projectText}\n${path}` : projectText}
+                            >
+                              {projectText}
+                            </span>
+                            {candidate.project && lookup?.state !== "checking" && pathKey && (!path || typedPath) ? (
+                              <button
+                                className="evacuate-dialog__link"
+                                type="button"
+                                onClick={() => setEditingRowKey(candidate.key)}
+                              >
+                                {typedPath ? "Edit path" : "Choose path"}
+                              </button>
+                            ) : null}
+                          </span>
+                          <span
+                            className="evacuate-dialog__agent tooltip-target"
+                            data-tooltip={evacuationBackendLabel(candidate.backend)}
+                          >
+                            {evacuationBackendLabel(candidate.backend)}
+                          </span>
+                        </span>
+                      )}
+                      {pathKey && editingRowKey === candidate.key ? (
+                        <input
+                          aria-label={`Repository path on ${targetLabel} for ${candidate.project?.label ?? candidate.title}`}
+                          autoFocus
+                          className="workspace-handoff-dialog__text-input evacuate-dialog__path"
+                          placeholder={`Absolute path to a clone on ${targetLabel}`}
+                          spellCheck={false}
+                          type="text"
+                          value={typedPaths[pathKey] ?? ""}
+                          onBlur={() => setEditingRowKey(undefined)}
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            setTypedPaths((current) => ({ ...current, [pathKey]: value }));
+                          }}
+                        />
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="evacuate-dialog__empty">
+                {candidates.length ? "No threads match." : "Nothing to move. Threads with scheduled actions or locks stay here."}
+              </p>
+            )}
           </div>
         </div>
-        <div className="evacuate-dialog__table">
-          <div className="evacuate-dialog__table-head">
+        <div className="evacuate-dialog__footer">
+          {props.error ? <p className="workspace-handoff-dialog__error" role="alert">{props.error}</p> : null}
+          {disabledReason ? <p className="evacuate-dialog__hint" role="status">{disabledReason}</p> : null}
+          {chosen.some((candidate) => candidate.state === "running") ? (
+            <p className="workspace-handoff-dialog__note">Running turns get 2 min to wrap up and write their summary.</p>
+          ) : null}
+          <div className="evacuate-dialog__footer-row">
             <button
-              aria-checked={allChecked ? "true" : someChecked ? "mixed" : "false"}
-              aria-label={`${chosen.length} of ${eligible.length} threads selected`}
-              className="evacuate-dialog__check"
+              aria-checked={quitWhenDone}
+              className="evacuate-dialog__quit"
               role="checkbox"
               type="button"
-              onClick={() => setSelected(allChecked ? new Set() : new Set(eligible.map((candidate) => candidate.key)))}
-            />
-            <span className="evacuate-dialog__count">{chosen.length} of {eligible.length} threads selected</span>
-            <div aria-label="Show" className="evacuate-dialog__segments" role="radiogroup">
-              {(["all", "running", "attention"] as const).map((value) => (
-                <button
-                  key={value}
-                  aria-checked={filter === value}
-                  className="evacuate-dialog__segment"
-                  role="radio"
-                  type="button"
-                  onClick={() => setFilter(value)}
-                >
-                  {value === "all" ? "All" : value === "running" ? "Running" : "Attention"}
-                </button>
-              ))}
+              onClick={() => setQuitWhenDone((value) => !value)}
+            >
+              <span aria-hidden="true" className="evacuate-dialog__check-mark" />
+              Quit PwrAgent when every thread has moved
+            </button>
+            <div className="workspace-handoff-dialog__actions">
+              <button className="button button--ghost" type="button" onClick={props.onClose}>
+                Cancel
+              </button>
+              <button
+                className="button button--primary evacuate-dialog__primary tooltip-target"
+                data-tooltip={primaryLabel}
+                disabled={Boolean(disabledReason) || props.starting}
+                type="button"
+                onClick={start}
+              >
+                {primaryLabel}
+              </button>
             </div>
           </div>
-          {shown.length ? (
-            <ul className="evacuate-dialog__rows">
-              {shown.map((candidate) => {
-                const key = candidate.project ? projectKey(candidate.project) : undefined;
-                const pathKey = key && targetId ? `${targetId}\n${key}` : undefined;
-                const lookup = pathKey ? lookups[pathKey] : undefined;
-                const typedPath = pathKey ? typedPaths[pathKey]?.trim() || undefined : undefined;
-                const path = pathFor(candidate);
-                const canMove = movable(candidate);
-                const projectText = !candidate.project
-                  ? "No Git"
-                  : path
-                    ? candidate.project.label
-                    : lookup?.state === "checking" ? "Checking…" : "Not found";
-                return (
-                  <li key={candidate.key} className="evacuate-dialog__row">
-                    {candidate.unavailableReason ? (
-                      <span className="evacuate-dialog__check evacuate-dialog__check--none" aria-hidden="true" />
-                    ) : (
-                      <button
-                        aria-checked={canMove && selected.has(candidate.key)}
-                        aria-disabled={canMove ? undefined : "true"}
-                        aria-label={candidate.title}
-                        className="evacuate-dialog__check"
-                        role="checkbox"
-                        type="button"
-                        onClick={() => {
-                          if (canMove) toggle(candidate.key);
-                        }}
-                      />
-                    )}
-                    <span className="evacuate-dialog__title" title={candidate.title}>{candidate.title}</span>
-                    {candidate.unavailableReason ? (
-                      <span className="evacuate-dialog__reason">{candidate.unavailableReason}</span>
-                    ) : (
-                      <>
-                        <span className={`evacuate-dialog__state evacuate-dialog__state--${candidate.state}`}>
-                          {STATE_LABEL[candidate.state]}
-                        </span>
-                        <span className="evacuate-dialog__project" title={typedPath ?? path}>
-                          {projectText}
-                          {candidate.project && lookup?.state !== "checking" && pathKey && (!path || typedPath) ? (
-                            <button
-                              className="evacuate-dialog__link"
-                              type="button"
-                              onClick={() => setEditingRowKey(candidate.key)}
-                            >
-                              {typedPath ? "Edit path" : "Choose path"}
-                            </button>
-                          ) : null}
-                        </span>
-                        <span className="evacuate-dialog__agent">{evacuationBackendLabel(candidate.backend)}</span>
-                      </>
-                    )}
-                    {pathKey && editingRowKey === candidate.key ? (
-                      <input
-                        aria-label={`Repository path on ${targetLabel} for ${candidate.project?.label ?? candidate.title}`}
-                        autoFocus
-                        className="workspace-handoff-dialog__text-input evacuate-dialog__path"
-                        placeholder={`Absolute path to a clone on ${targetLabel}`}
-                        spellCheck={false}
-                        type="text"
-                        value={typedPaths[pathKey] ?? ""}
-                        onBlur={() => setEditingRowKey(undefined)}
-                        onChange={(event) => {
-                          const value = event.target.value;
-                          setTypedPaths((current) => ({ ...current, [pathKey]: value }));
-                        }}
-                      />
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p className="evacuate-dialog__empty">
-              {candidates.length ? "No threads match." : "Nothing to move. Threads with scheduled actions or locks stay here."}
-            </p>
-          )}
-        </div>
-        <p className="workspace-handoff-dialog__note">Running turns get 2 min to wrap up and write their summary.</p>
-        <button
-          aria-checked={quitWhenDone}
-          className="evacuate-dialog__quit"
-          role="checkbox"
-          type="button"
-          onClick={() => setQuitWhenDone((value) => !value)}
-        >
-          <span aria-hidden="true" className="evacuate-dialog__check-mark" />
-          Quit PwrAgent when every thread has moved
-        </button>
-        {props.error ? <p className="workspace-handoff-dialog__error" role="alert">{props.error}</p> : null}
-        {disabledReason ? <p className="evacuate-dialog__hint" role="status">{disabledReason}</p> : null}
-        <div className="workspace-handoff-dialog__actions">
-          <button className="button button--ghost" type="button" onClick={props.onClose}>
-            Cancel
-          </button>
-          <button
-            className="button button--primary"
-            disabled={Boolean(disabledReason) || props.starting}
-            type="button"
-            onClick={start}
-          >
-            {primaryLabel}
-          </button>
         </div>
       </div>
     </div>,
