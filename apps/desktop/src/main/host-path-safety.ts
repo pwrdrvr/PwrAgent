@@ -797,6 +797,15 @@ export function checkHostFilePathSafety(
 export async function openSafeRegularFile(
   filePath: string,
 ): Promise<{ handle: FileHandle; stats: Stats }> {
+  // Windows does not provide `O_NOFOLLOW`, so `open()` would follow a final
+  // symlink. Check `lstat` before opening and compare file identity afterward.
+  let preOpenLinkInfo: Stats | undefined;
+  if (!constants.O_NOFOLLOW) {
+    preOpenLinkInfo = await lstat(filePath);
+    if (preOpenLinkInfo.isSymbolicLink() || !preOpenLinkInfo.isFile()) {
+      throw new SafeFileReadError("not-regular-file", "Path is not a regular file.");
+    }
+  }
   let handle: FileHandle;
   try {
     handle = await open(filePath, SAFE_READ_OPEN_FLAGS);
@@ -818,6 +827,14 @@ export async function openSafeRegularFile(
     const stats = await handle.stat();
     if (!stats.isFile()) {
       throw new SafeFileReadError("not-regular-file", "Path is not a regular file.");
+    }
+    if (
+      preOpenLinkInfo
+      && preOpenLinkInfo.ino !== 0
+      && stats.ino !== 0
+      && (preOpenLinkInfo.dev !== stats.dev || preOpenLinkInfo.ino !== stats.ino)
+    ) {
+      throw new SafeFileReadError("not-regular-file", "File changed while opening.");
     }
     return { handle, stats };
   } catch (error) {
