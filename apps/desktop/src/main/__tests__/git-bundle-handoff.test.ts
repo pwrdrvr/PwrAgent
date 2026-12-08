@@ -66,7 +66,7 @@ async function seedRemoteBoundary(source: string, files: readonly { name: string
   const branches = files.map((_, index) => `boundary-${index}`);
   const committer = "committer Fixture <test@example.invalid> 1700000000 +0000";
   const fileCommand = ({ name, content }: { name: string; content: string }) =>
-    `M 100644 inline ${name}\ndata ${Buffer.byteLength(content)}\n${content}\n`;
+    `M 100644 inline ${name}\ndata ${Buffer.byteLength(content)}\n${content}`;
   // Build the graph with one fast-import and publish every tip with one push.
   const commits = files.map((file, index) => [
     `commit refs/heads/${branches[index]}`,
