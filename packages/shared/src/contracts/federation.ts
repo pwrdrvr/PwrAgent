@@ -214,6 +214,12 @@ export const FEDERATION_CAPABILITIES = [
    * an older owner's questions, which would drop them silently.
    */
   "questionnaire_answer_images_v1",
+  /**
+   * The owner answers Federated Factory peer RPCs (`backend.readFactoryPeerLocalItems`,
+   * `backend.readFactoryPeerPrStates`, `backend.advanceFactoryLocalStep`, and
+   * `backend.openFactoryLocalPullRequest`) matched by canonical repository key.
+   */
+  "factory_federation_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";

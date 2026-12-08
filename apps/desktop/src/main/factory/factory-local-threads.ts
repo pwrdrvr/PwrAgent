@@ -202,6 +202,7 @@ export interface FactoryLocalItemsPorts {
   readProjectAutopilotMode: (projectKey: string) => FactoryAutopilotMode;
   readRepoWorkflow?: (projectKey: string) => { name?: string; steps: FactoryWorkflowStep[] } | undefined;
   projectLabel: (projectKey: string) => string;
+  repositoryKey?: (projectKey: string) => string | undefined;
   hasOpenPullRequest?: (identity: { backend: AppServerBackendKind; threadId: string }, thread: NavigationThreadSummary) => boolean;
   /** Resolves real git HEAD OID for a local checkout (defaults to `git rev-parse HEAD`). */
   readHeadOid?: (cwd: string) => Promise<string | undefined> | string | undefined;
@@ -395,7 +396,7 @@ export async function settleFactoryWorkflowRun(
   if (thread.federation?.ref.target.scope === "remote") return false;
 
   const primaryDir = thread.linkedDirectories[0];
-  const projectKey = normalizeProjectKey(thread);
+  const projectKey = normalizeFactoryLocalProjectKey(thread);
   if (!projectKey || !primaryDir) return false;
 
   const agentRunning = ports.hasActiveTurn(identity)
@@ -491,7 +492,7 @@ function threadHasOpenPr(thread: NavigationThreadSummary): boolean {
   return prs.some((pr) => pr.lifecycleState === "open" || (pr.lifecycleState === undefined && pr.state !== "merged" && pr.state !== "closed"));
 }
 
-function normalizeProjectKey(thread: NavigationThreadSummary): string | undefined {
+export function normalizeFactoryLocalProjectKey(thread: NavigationThreadSummary): string | undefined {
   if (thread.projectKey?.startsWith("directory:")) return thread.projectKey;
   if (thread.projectKey) return `directory:${thread.projectKey}`;
   const checkoutKey = thread.checkoutProject?.key;
@@ -521,7 +522,7 @@ export async function collectFactoryLocalItems(
   }> = [];
 
   for (const thread of threads) {
-    const projectKey = normalizeProjectKey(thread);
+    const projectKey = normalizeFactoryLocalProjectKey(thread);
     const primaryDir = thread.linkedDirectories[0];
     const hasOpenPr = ports.hasOpenPullRequest
       ? ports.hasOpenPullRequest({ backend: thread.source, threadId: thread.id }, thread)
@@ -664,10 +665,13 @@ export async function collectFactoryLocalItems(
       ? `thread:${remoteInstanceId}:${thread.source}:${thread.id}`
       : `thread:${thread.source}:${thread.id}`;
 
+    const repoKey = ports.repositoryKey?.(projectKey);
     items.push({
       key,
       projectKey,
       projectLabel: ports.projectLabel(projectKey),
+      ...(repoKey ? { repositoryKey: repoKey } : {}),
+      ...(!remoteInstanceId ? { ownerProjectKey: projectKey } : {}),
       backend: thread.source,
       threadId: thread.id,
       threadRef,
@@ -749,6 +753,7 @@ export interface FactoryOpenLocalPrPorts {
     baseBranch: string;
     headSha: string;
   }) => Promise<void>;
+  clearWorkflowRun?: (backend: AppServerBackendKind, threadId: string) => void;
 }
 
 function slugifyBranchName(title: string): string {
@@ -836,6 +841,7 @@ export async function openFactoryLocalPullRequest(
     baseBranch,
     headSha: headOid,
   });
+  ports.clearWorkflowRun?.(request.backend, request.threadId);
 
   return { ok: true, prNumber, prUrl, branch, headOid };
 }

@@ -1,4 +1,9 @@
 import type { ThreadTodo, ThreadTodoProject } from "./contracts/thread-todos";
+import type {
+  FactoryLinkedThreadSummary,
+  FactoryLocalPullRequestState,
+} from "./factory-projection";
+import type { FactoryReviewCoverageSummary } from "./factory-review-coverage";
 import type { ProjectRepositoryIdentity } from "./federation-project-match";
 
 const GITHUB_PR_URL = /^https:\/\/([^/\s?#]+)\/([^/\s?#]+)\/([^/\s?#]+)\/pull\/\d+(?:[/?#]|$)/i;
@@ -132,4 +137,285 @@ export function sharesCanonicalRepository(
     if (rightSet.has(key)) return true;
   }
   return false;
+}
+
+const DEFAULT_MAX_MERGED_PR_THREADS = 8;
+
+function compareMergedPrThreads(
+  left: FactoryLinkedThreadSummary,
+  right: FactoryLinkedThreadSummary,
+): number {
+  const rank = (entry: FactoryLinkedThreadSummary) =>
+    entry.running ? 0 : (!entry.snoozed && !entry.settled) ? 1 : entry.snoozed ? 2 : 3;
+  const diff = rank(left) - rank(right);
+  if (diff !== 0) return diff;
+  const leftOnline = !left.instanceId || !left.peerStatus || left.peerStatus === "connected" ? 0 : 1;
+  const rightOnline = !right.instanceId || !right.peerStatus || right.peerStatus === "connected" ? 0 : 1;
+  if (leftOnline !== rightOnline) return leftOnline - rightOnline;
+  const leftRemote = left.instanceId ? 1 : 0;
+  const rightRemote = right.instanceId ? 1 : 0;
+  if (leftRemote !== rightRemote) return leftRemote - rightRemote;
+  if (left.snoozed && right.snoozed) {
+    const leftUntil = left.snoozedUntil ?? Number.POSITIVE_INFINITY;
+    const rightUntil = right.snoozedUntil ?? Number.POSITIVE_INFINITY;
+    if (leftUntil !== rightUntil) return leftUntil - rightUntil;
+  }
+  const leftUpdated = left.updatedAt ?? 0;
+  const rightUpdated = right.updatedAt ?? 0;
+  if (leftUpdated !== rightUpdated) return rightUpdated - leftUpdated;
+  return left.threadRef > right.threadRef ? -1 : left.threadRef < right.threadRef ? 1 : 0;
+}
+
+function preferLinkedThreadEntry(
+  existing: FactoryLinkedThreadSummary,
+  incoming: FactoryLinkedThreadSummary,
+): FactoryLinkedThreadSummary {
+  const existingOnline = !existing.instanceId || !existing.peerStatus || existing.peerStatus === "connected";
+  const incomingOnline = !incoming.instanceId || !incoming.peerStatus || incoming.peerStatus === "connected";
+  if (incomingOnline !== existingOnline) {
+    return incomingOnline ? incoming : existing;
+  }
+  if (incoming.running !== existing.running) {
+    return incoming.running ? incoming : existing;
+  }
+  const merged: FactoryLinkedThreadSummary = {
+    ...existing,
+    ...incoming,
+    title: incoming.title ?? existing.title,
+    harnessLabel: incoming.harnessLabel ?? existing.harnessLabel,
+    instanceLabel: incoming.instanceLabel ?? existing.instanceLabel,
+    updatedAt: Math.max(existing.updatedAt ?? 0, incoming.updatedAt ?? 0) || undefined,
+  };
+  if (!merged.snoozed) {
+    delete merged.snoozedUntil;
+  }
+  return merged;
+}
+
+function pickCoveredReviewCoverage(
+  candidates: readonly FactoryReviewCoverageSummary[],
+): FactoryReviewCoverageSummary | undefined {
+  const covered = candidates.filter((entry) => entry.verdict === "covered");
+  if (covered.length === 0) return undefined;
+  const exact = covered.find((entry) => entry.reasonCode === "exact_head");
+  return exact ?? covered[0];
+}
+
+function mergeMergeableState(
+  states: readonly (FactoryLocalPullRequestState["mergeable"] | undefined)[],
+): FactoryLocalPullRequestState["mergeable"] | undefined {
+  let result: FactoryLocalPullRequestState["mergeable"] | undefined;
+  for (const state of states) {
+    if (!state) continue;
+    if (state === "conflicting") return "conflicting";
+    if (state === "mergeable") result = "mergeable";
+    else if (result === undefined) result = state;
+  }
+  return result;
+}
+
+/**
+ * Deterministically merges local and connected-peer `FactoryLocalPullRequestState`
+ * snapshots for one pull request using fail-closed precedence:
+ * - `running` > `open_findings` > `settled` (covered)
+ * - Open findings from any host are never masked by another host's clean review.
+ * - `snoozed` and `settled` remain mutually exclusive with `agentRunning`.
+ */
+export function mergeFactoryPullRequestStates(
+  sources: readonly (FactoryLocalPullRequestState | undefined)[],
+  options?: { maxThreads?: number },
+): FactoryLocalPullRequestState | undefined {
+  const present = sources.filter((entry): entry is FactoryLocalPullRequestState => entry !== undefined);
+  if (present.length === 0) return undefined;
+
+  const maxThreads = options?.maxThreads ?? DEFAULT_MAX_MERGED_PR_THREADS;
+  const byRef = new Map<string, FactoryLinkedThreadSummary>();
+  for (const source of present) {
+    for (const thread of source.threads) {
+      const existing = byRef.get(thread.threadRef);
+      byRef.set(thread.threadRef, existing ? preferLinkedThreadEntry(existing, thread) : thread);
+    }
+  }
+  const deduped = [...byRef.values()];
+  const hasUnsettled = deduped.some((thread) => !thread.settled);
+  const activeThreads = hasUnsettled ? deduped.filter((thread) => !thread.settled) : deduped;
+  activeThreads.sort(compareMergedPrThreads);
+  const threads = activeThreads.slice(0, maxThreads);
+
+  const anyRunningReview = present.some((source) => source.managedReview === "running");
+  const openFindingSources = present.filter(
+    (source) => source.managedReview === "open_findings" || (source.openReviewFindings ?? 0) > 0,
+  );
+  const settledSources = present.filter(
+    (source) => source.managedReview === "settled" || source.reviewCoverage?.verdict === "covered",
+  );
+
+  let managedReview: FactoryLocalPullRequestState["managedReview"];
+  let openReviewFindings: number | undefined;
+  let reviewCoverage: FactoryReviewCoverageSummary | undefined;
+
+  if (anyRunningReview) {
+    managedReview = "running";
+  } else if (openFindingSources.length > 0) {
+    managedReview = "open_findings";
+    openReviewFindings = openFindingSources.reduce(
+      (total, source) => total + Math.max(1, source.openReviewFindings ?? 1),
+      0,
+    );
+    reviewCoverage = openFindingSources.find((source) => source.reviewCoverage)?.reviewCoverage;
+  } else if (settledSources.length > 0) {
+    managedReview = "settled";
+    reviewCoverage = pickCoveredReviewCoverage(
+      settledSources
+        .map((source) => source.reviewCoverage)
+        .filter((entry): entry is FactoryReviewCoverageSummary => entry !== undefined),
+    );
+  } else {
+    reviewCoverage = present.find((source) => source.reviewCoverage?.verdict === "needs_review")?.reviewCoverage
+      ?? present.find((source) => source.reviewCoverage)?.reviewCoverage;
+  }
+
+  const agentRunning = threads.some((thread) => thread.running)
+    || managedReview === "running"
+    || present.some((source) => source.agentRunning && source.threads.length === 0);
+  const settled = threads.length > 0 && !agentRunning && threads.every((thread) => thread.settled);
+  const snoozedThreads = threads.filter((thread) => thread.snoozed);
+  const snoozed = threads.length > 0
+    && !agentRunning
+    && !settled
+    && snoozedThreads.length > 0
+    && threads.every((thread) => thread.snoozed || thread.settled);
+  const snoozedUntil = snoozed
+    ? snoozedThreads.reduce<number | undefined>((earliest, thread) => {
+      if (thread.snoozedUntil === undefined) return earliest;
+      return earliest === undefined ? thread.snoozedUntil : Math.min(earliest, thread.snoozedUntil);
+    }, undefined)
+    : undefined;
+
+  const mergeable = mergeMergeableState(present.map((source) => source.mergeable));
+  const mergeQueueState = present.find((source) => source.mergeQueueState)?.mergeQueueState;
+  const mergeQueue = present.find((source) => source.mergeQueue)?.mergeQueue;
+  const checksStillRunning = present.some((source) => source.checksStillRunning) ? true : undefined;
+  const labels = present.find((source) => source.labels?.length)?.labels;
+
+  if (
+    threads.length === 0
+    && !managedReview
+    && !reviewCoverage
+    && !mergeable
+    && !mergeQueueState
+    && !mergeQueue
+    && !checksStillRunning
+    && !labels
+    && !agentRunning
+  ) {
+    return undefined;
+  }
+
+  return {
+    threads,
+    agentRunning,
+    snoozed,
+    ...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
+    settled,
+    ...(managedReview ? { managedReview } : {}),
+    ...(managedReview === "open_findings" && openReviewFindings !== undefined ? { openReviewFindings } : {}),
+    ...(managedReview !== "running" && reviewCoverage ? { reviewCoverage } : {}),
+    ...(mergeable ? { mergeable } : {}),
+    ...(mergeQueueState ? { mergeQueueState } : {}),
+    ...(mergeQueue ? { mergeQueue } : {}),
+    ...(checksStillRunning ? { checksStillRunning } : {}),
+    ...(labels ? { labels } : {}),
+  };
+}
+
+/**
+ * Removes cached federated threads whose `instanceId` belongs to a peer that
+ * already returned an authoritative live `readFactoryPeerPrStates` response,
+ * preventing stale cached `running: true`, deleted/archived ghost threads, or
+ * stale `snoozedUntil` values from overriding live peer state.
+ */
+export function stripAuthoritativePeerThreadsFromPrState(
+  state: FactoryLocalPullRequestState | undefined,
+  authoritativePeerIds: ReadonlySet<string>,
+): FactoryLocalPullRequestState | undefined {
+  if (!state || authoritativePeerIds.size === 0) return state;
+  const remaining = state.threads.filter(
+    (thread) => !thread.instanceId || !authoritativePeerIds.has(thread.instanceId),
+  );
+  if (remaining.length === state.threads.length) return state;
+
+  const agentRunning = remaining.some((thread) => thread.running) || state.managedReview === "running";
+  const settled = remaining.length > 0 && !agentRunning && remaining.every((thread) => thread.settled);
+  const snoozedThreads = remaining.filter((thread) => thread.snoozed);
+  const snoozed = remaining.length > 0
+    && !agentRunning
+    && !settled
+    && snoozedThreads.length > 0
+    && remaining.every((thread) => thread.snoozed || thread.settled);
+  const snoozedUntil = snoozed
+    ? snoozedThreads.reduce<number | undefined>((earliest, thread) => {
+      if (thread.snoozedUntil === undefined) return earliest;
+      return earliest === undefined ? thread.snoozedUntil : Math.min(earliest, thread.snoozedUntil);
+    }, undefined)
+    : undefined;
+
+  if (
+    remaining.length === 0
+    && !state.managedReview
+    && !state.reviewCoverage
+    && !state.mergeable
+    && !state.mergeQueueState
+    && !state.mergeQueue
+    && !state.checksStillRunning
+    && !state.labels
+    && !agentRunning
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...state,
+    threads: remaining,
+    agentRunning,
+    snoozed,
+    ...(snoozedUntil !== undefined ? { snoozedUntil } : { snoozedUntil: undefined }),
+    settled,
+  };
+}
+
+/**
+ * Merges a viewer's local PR state map with authoritative stamped peer PR state
+ * maps, stripping stale cached federated threads for every peer that answered
+ * while preserving cached fallback threads for offline/timed-out/legacy peers.
+ */
+export function mergeViewerAndPeerPrStates(
+  localMap: ReadonlyMap<number, FactoryLocalPullRequestState>,
+  peerResponses: ReadonlyArray<{
+    instanceId: string;
+    states: ReadonlyMap<number, FactoryLocalPullRequestState>;
+  }>,
+): Map<number, FactoryLocalPullRequestState> {
+  const authoritativePeerIds = new Set(peerResponses.map((entry) => entry.instanceId));
+  const mergedMap = new Map<number, FactoryLocalPullRequestState>();
+  const prNumbers = new Set<number>(localMap.keys());
+  for (const { states } of peerResponses) {
+    for (const prNumber of states.keys()) {
+      prNumbers.add(prNumber);
+    }
+  }
+  for (const prNumber of prNumbers) {
+    const cleanedLocal = stripAuthoritativePeerThreadsFromPrState(
+      localMap.get(prNumber),
+      authoritativePeerIds,
+    );
+    const sources: Array<FactoryLocalPullRequestState | undefined> = [cleanedLocal];
+    for (const { states } of peerResponses) {
+      const peerState = states.get(prNumber);
+      if (peerState) sources.push(peerState);
+    }
+    const combined = mergeFactoryPullRequestStates(sources);
+    if (combined) mergedMap.set(prNumber, combined);
+  }
+  return mergedMap;
 }

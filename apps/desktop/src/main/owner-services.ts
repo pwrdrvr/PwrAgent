@@ -2658,6 +2658,12 @@ export function wireAppServerOwnerServices(): void {
   unsubscribeSettledPeerCatchUp = getDesktopFederationRuntime().onPeerStatusChanged((instanceId, status) => {
     if (status === "connected") void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
   });
+  getDesktopFederationRuntime().setFactoryPeerHandler({
+    readPeerLocalItems: async (request) => await appServerService.readFactoryPeerLocalItemsForFederation(request),
+    readPeerPrStates: async (request) => await appServerService.readFactoryPeerPrStatesForFederation(request),
+    advanceLocalStep: async (request) => await appServerService.advanceFactoryLocalStepForOwner(request),
+    openLocalPullRequest: async (request) => await appServerService.openFactoryLocalPullRequestForOwner(request),
+  });
   getDesktopBackendRegistry().setThreadPrWatchesPeerHandler(async (request) => {
     // Envelope params are the viewer's; only the named fields reach the store.
     const owned = readFederationThreadPrWatchesRequest(request);

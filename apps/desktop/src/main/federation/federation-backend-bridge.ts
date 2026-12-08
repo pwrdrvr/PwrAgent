@@ -84,6 +84,24 @@ import {
   THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE,
 } from "../app-server/thread-git-actions-federation";
 import type {
+  FactoryPeerPrStatesRequest,
+  FactoryPeerPrStatesResponse,
+} from "@pwragent/shared/factory-projection";
+import type {
+  FactoryAdvanceLocalStepRequestPayload,
+  FactoryAdvanceLocalStepResultPayload,
+  FactoryOpenLocalPrRequestPayload,
+  FactoryOpenLocalPrResultPayload,
+  FactoryPeerLocalItemsRequest,
+  FactoryPeerLocalItemsResponse,
+} from "@pwragent/shared/factory-workflow";
+import {
+  validateFactoryPeerLocalItemsRequest,
+  validateFactoryPeerPrStatesRequest,
+  validateFactoryRemoteAdvanceStepRequest,
+  validateFactoryRemoteOpenPrRequest,
+} from "../factory/factory-federation-peer";
+import type {
   CommitAndPushThreadRequest,
   CommitAndPushThreadResponse,
   DraftThreadCommitMessageRequest,
@@ -1424,6 +1442,23 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     request: FederationStarMapIntakeRequest,
     turnInputSource: "federation",
   ): Promise<StarMapIntakeResponse>;
+  /** Federated Factory peer reads & remote step execution (`factory_federation_v1`). */
+  readFactoryPeerLocalItems?(
+    request: FactoryPeerLocalItemsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerLocalItemsResponse>;
+  readFactoryPeerPrStates?(
+    request: FactoryPeerPrStatesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPrStatesResponse>;
+  advanceFactoryLocalStep?(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryAdvanceLocalStepResultPayload>;
+  openFactoryLocalPullRequest?(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryOpenLocalPrResultPayload>;
 };
 
 export function registerFederationBackendHandlers(params: {
@@ -2875,6 +2910,42 @@ export function registerFederationBackendHandlers(params: {
       }, "federation");
     },
   );
+  if (params.backend.readFactoryPeerLocalItems) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems,
+      async (envelope) =>
+        await params.backend.readFactoryPeerLocalItems!(
+          validateFactoryPeerLocalItemsRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.readFactoryPeerPrStates) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates,
+      async (envelope) =>
+        await params.backend.readFactoryPeerPrStates!(
+          validateFactoryPeerPrStatesRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.advanceFactoryLocalStep) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep,
+      async (envelope) =>
+        await params.backend.advanceFactoryLocalStep!(
+          validateFactoryRemoteAdvanceStepRequest(envelope.params),
+        ),
+    );
+  }
+  if (params.backend.openFactoryLocalPullRequest) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest,
+      async (envelope) =>
+        await params.backend.openFactoryLocalPullRequest!(
+          validateFactoryRemoteOpenPrRequest(envelope.params),
+        ),
+    );
+  }
 }
 
 export class FederationRemoteBackendClient implements FederationBackendOperations {
@@ -4632,6 +4703,58 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       // Resolution + thread materialization can outlive the default 30s
       // (Grok call + worktree preparation), so give intake a longer leash.
       timeoutMs: 120_000,
+    });
+  }
+
+  async readFactoryPeerLocalItems(
+    request: FactoryPeerLocalItemsRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerLocalItemsResponse> {
+    return await this.rpc.request<FactoryPeerLocalItemsResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerLocalItems,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async readFactoryPeerPrStates(
+    request: FactoryPeerPrStatesRequest,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryPeerPrStatesResponse> {
+    return await this.rpc.request<FactoryPeerPrStatesResponse>({
+      method: FEDERATION_BACKEND_METHODS.readFactoryPeerPrStates,
+      params: request,
+      timeoutMs: 15_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async advanceFactoryLocalStep(
+    request: Omit<FactoryAdvanceLocalStepRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryAdvanceLocalStepResultPayload> {
+    return await this.rpc.request<FactoryAdvanceLocalStepResultPayload>({
+      method: FEDERATION_BACKEND_METHODS.advanceFactoryLocalStep,
+      params: request,
+      timeoutMs: 90_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
+    });
+  }
+
+  async openFactoryLocalPullRequest(
+    request: Omit<FactoryOpenLocalPrRequestPayload, "instanceId">,
+    rpcOptions?: FederationRpcRequestOptions,
+  ): Promise<FactoryOpenLocalPrResultPayload> {
+    return await this.rpc.request<FactoryOpenLocalPrResultPayload>({
+      method: FEDERATION_BACKEND_METHODS.openFactoryLocalPullRequest,
+      params: request,
+      timeoutMs: 120_000,
+      ...(rpcOptions?.deadlineAt !== undefined ? { deadlineAt: rpcOptions.deadlineAt } : {}),
+      ...(rpcOptions?.signal ? { signal: rpcOptions.signal } : {}),
     });
   }
 }

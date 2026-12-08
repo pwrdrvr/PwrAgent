@@ -232,6 +232,7 @@ const federationMock = vi.hoisted(() => {
       remoteNavigationQueueProjection: vi.fn(),
       onRemoteBackendEvent: vi.fn(() => () => {}),
       onPeerStatusChanged: vi.fn(() => () => {}),
+      setFactoryPeerHandler: vi.fn(),
       remoteThreadSummaries: vi.fn(() => remoteThreadSummaries),
       ungroupRemoteChildrenOfArchivedThread: vi.fn(async () => undefined),
     },

@@ -187,7 +187,7 @@ export function FactoryLocalDrawer(props: {
     <aside
       ref={drawerRef}
       className="factory-drawer factory-local-drawer"
-      aria-label={`Local thread ${item.title}`}
+      aria-label={item.peer ? `Pre-PR thread ${item.title} on ${item.peer.instanceLabel}` : `Local thread ${item.title}`}
       data-testid="factory-local-drawer"
     >
       <header className="factory-drawer__header factory-local-drawer__header">
@@ -211,7 +211,9 @@ export function FactoryLocalDrawer(props: {
           {item.title}
         </h2>
         <div className="factory-local-drawer__meta">
-          <span className="factory-local-tag">LOCAL · NO PR</span>
+          <span className="factory-local-tag">
+            {item.peer ? `${item.peer.instanceLabel.toUpperCase()} · NO PR` : "LOCAL · NO PR"}
+          </span>
           {showRepo ? <FactoryRepoPill label={item.projectLabel} /> : null}
           <span>base {item.baseBranch}</span>
           {item.harnessLabel ? <span>{item.harnessLabel}</span> : null}

@@ -1,6 +1,7 @@
 {
   "sharedMethods": [
     "backend.acknowledgeThreadEnvironmentFailure",
+    "backend.advanceFactoryLocalStep",
     "backend.analyzeThreadToolHistory",
     "backend.analyzeUsageActivity",
     "backend.applicationWorkspaceExists",
@@ -71,10 +72,13 @@
     "backend.moveThreadToMainCheckout",
     "backend.mutateThreadParentV1",
     "backend.openApplication",
+    "backend.openFactoryLocalPullRequest",
     "backend.previewThreadRewind",
     "backend.queueThreadExecutionMode",
     "backend.readAgentMemory",
     "backend.readApplications",
+    "backend.readFactoryPeerLocalItems",
+    "backend.readFactoryPeerPrStates",
     "backend.readForge",
     "backend.readMcpApp",
     "backend.readMessagingPlatformStatuses",

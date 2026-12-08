@@ -2120,6 +2120,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   agent_notifications: "",
   // Screenshots on an answer ride on pending_request_control.
   questionnaire_answer_images_v1: "",
+  // Federated Factory reads and actions ride on thread_navigation and turn_control.
+  factory_federation_v1: "",
 };
 
 function formatFederationCapabilities(
