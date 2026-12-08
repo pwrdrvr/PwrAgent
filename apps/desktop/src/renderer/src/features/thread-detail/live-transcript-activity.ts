@@ -15,8 +15,11 @@ import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import { buildTokenUsageActivityEntry } from "@pwragent/shared/thread-usage-display";
 import {
   codexToolResultImageParts,
+  isLegacyPwrSnapMediaUrl,
+  isPwrSnapResourceUri,
   normalizeLiveFallbackDynamicToolImageUrl,
   pwrSnapToolImageParts,
+  readLiveToolImageParts,
 } from "@pwragent/shared/transcript-image-sources";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
 export {
@@ -138,6 +141,9 @@ function readToolResultImages(
   itemType: string,
   toolName: string,
 ): AppServerThreadImagePart[] {
+  if (itemType === "commandexecution") {
+    return readLiveToolImageParts(item.images);
+  }
   if (itemType !== "dynamictoolcall" && itemType !== "mcptoolcall") {
     return [];
   }
@@ -788,7 +794,9 @@ function liveToolDetails(
         ? summarizeDynamicToolResult(item)
       : summarizeToolOutput(readToolOutputText(item));
   const sourceImages = readToolResultImages(item, itemType, toolName);
-  const pwrSnapLinks = pwrSnapToolImageParts(item);
+  const pwrSnapLinks = itemType === "commandexecution"
+    ? sourceImages.filter((image) => isPwrSnapResourceUri(image.url) || isLegacyPwrSnapMediaUrl(image.url))
+    : pwrSnapToolImageParts(item);
   const replacedLinks = new Set(pwrSnapLinks.map((image) => image.url));
   const seenImages = new Set<string>();
   const images = (

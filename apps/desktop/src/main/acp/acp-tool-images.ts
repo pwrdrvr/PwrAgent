@@ -1,4 +1,8 @@
-import { pwrSnapResourceLinkImageParts } from "@pwragent/shared/transcript-image-sources";
+import {
+  buildValidatedBase64ImageDataUrl,
+  normalizeSafeToolImageUrl,
+  pwrSnapResourceLinkImageParts,
+} from "@pwragent/shared/transcript-image-sources";
 import type { AppServerThreadImagePart } from "@pwragent/shared/contracts/normalized-app-server";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -59,17 +63,25 @@ function imagePartFromAcpBlock(
     return undefined;
   }
   const mimeType = readString(block, "mimeType") ?? readString(block, "mime_type");
-  const data = typeof block.data === "string" ? block.data.trim() : undefined;
   const alt = readString(block, "alt") ?? readString(block, "name") ?? fallbackAlt;
-  if (mimeType?.toLowerCase().startsWith("image/") && data) {
+  const dataUrl = buildValidatedBase64ImageDataUrl(
+    mimeType,
+    typeof block.data === "string" ? block.data : undefined,
+  );
+  if (dataUrl) {
     return {
       type: "image",
-      url: `data:${mimeType};base64,${data}`,
+      url: dataUrl,
       ...(alt ? { alt } : {}),
     };
   }
-  const uri = readString(block, "uri") ?? readString(block, "url");
-  if (uri && /^(?:data:image\/|https?:\/\/)/iu.test(uri)) {
+  const rawUri = typeof block.uri === "string"
+    ? block.uri
+    : typeof block.url === "string"
+      ? block.url
+      : undefined;
+  const uri = normalizeSafeToolImageUrl(rawUri);
+  if (uri) {
     return {
       type: "image",
       url: uri,

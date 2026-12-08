@@ -698,15 +698,78 @@ export function sanitizeFederatedRendererImageParts(
 
 const FEDERATED_NOTIFICATION_IMAGE_CONTENT_TYPES = new Set([
   "image",
-  "input_image",
-  "image_url",
+  "inputimage",
+  "imageurl",
 ]);
+
+function sanitizeFederatedImageContentArray(
+  entries: readonly unknown[],
+  sourceInstanceId: FederationInstanceId,
+): { changed: boolean; items: unknown[] } {
+  let changed = false;
+  const sanitized: unknown[] = [];
+  for (const part of entries) {
+    if (!part || typeof part !== "object" || Array.isArray(part)) {
+      sanitized.push(part);
+      continue;
+    }
+    const record = part as Record<string, unknown>;
+    const normalizedType = typeof record.type === "string"
+      ? record.type.replace(/[-_\s]/g, "").toLowerCase()
+      : undefined;
+    if (!normalizedType || !FEDERATED_NOTIFICATION_IMAGE_CONTENT_TYPES.has(normalizedType)) {
+      sanitized.push(part);
+      continue;
+    }
+    const hasUrl = typeof record.url === "string";
+    const hasSnakeImageUrl = typeof record.image_url === "string";
+    const hasCamelImageUrl = typeof record.imageUrl === "string";
+    if (!hasUrl && !hasSnakeImageUrl && !hasCamelImageUrl) {
+      sanitized.push(part);
+      continue;
+    }
+    const nextUrl = hasUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.url as string, sourceInstanceId)
+      : undefined;
+    const nextSnakeImageUrl = hasSnakeImageUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.image_url as string, sourceInstanceId)
+      : undefined;
+    const nextCamelImageUrl = hasCamelImageUrl
+      ? sanitizeFederatedTranscriptImageUrlForRenderer(record.imageUrl as string, sourceInstanceId)
+      : undefined;
+    if (
+      (hasUrl && !nextUrl)
+      || (hasSnakeImageUrl && !nextSnakeImageUrl)
+      || (hasCamelImageUrl && !nextCamelImageUrl)
+    ) {
+      changed = true;
+      continue;
+    }
+    if (
+      (hasUrl && nextUrl !== record.url)
+      || (hasSnakeImageUrl && nextSnakeImageUrl !== record.image_url)
+      || (hasCamelImageUrl && nextCamelImageUrl !== record.imageUrl)
+    ) {
+      changed = true;
+      sanitized.push({
+        ...record,
+        ...(hasUrl ? { url: nextUrl } : {}),
+        ...(hasSnakeImageUrl ? { image_url: nextSnakeImageUrl } : {}),
+        ...(hasCamelImageUrl ? { imageUrl: nextCamelImageUrl } : {}),
+      });
+    } else {
+      sanitized.push(part);
+    }
+  }
+  return { changed, items: sanitized };
+}
 
 /**
  * Sanitizes peer-supplied image URLs embedded inside live `item/started` and
- * `item/completed` notification payloads (`item.content` and `item.images`),
- * enforcing the same `sourceInstanceId` scoping and unsafe-scheme rejection as
- * `rendererImageParts` and hydrated `readThread` replays.
+ * `item/completed` notification payloads (`item.content`, `item.contentItems`,
+ * `item.content_items`, and `item.images`), enforcing the same `sourceInstanceId`
+ * scoping and unsafe-scheme rejection as `rendererImageParts` and hydrated
+ * `readThread` replays.
  */
 export function sanitizeFederatedNotificationImageContent(
   notification: AgentEvent["notification"],
@@ -727,55 +790,32 @@ export function sanitizeFederatedNotificationImageContent(
   let itemChanged = false;
   let nextContent: unknown[] | undefined;
   if (Array.isArray(item.content)) {
-    const sanitizedContent: unknown[] = [];
-    for (const part of item.content) {
-      if (!part || typeof part !== "object" || Array.isArray(part)) {
-        sanitizedContent.push(part);
-        continue;
-      }
-      const record = part as Record<string, unknown>;
-      if (
-        typeof record.type !== "string"
-        || !FEDERATED_NOTIFICATION_IMAGE_CONTENT_TYPES.has(record.type)
-      ) {
-        sanitizedContent.push(part);
-        continue;
-      }
-      const hasUrl = typeof record.url === "string";
-      const hasImageUrl = typeof record.image_url === "string";
-      if (!hasUrl && !hasImageUrl) {
-        sanitizedContent.push(part);
-        continue;
-      }
-      const nextUrl = hasUrl
-        ? sanitizeFederatedTranscriptImageUrlForRenderer(record.url as string, sourceInstanceId)
-        : undefined;
-      const nextImageUrl = hasImageUrl
-        ? sanitizeFederatedTranscriptImageUrlForRenderer(record.image_url as string, sourceInstanceId)
-        : undefined;
-      if ((hasUrl && !nextUrl) || (hasImageUrl && !nextImageUrl)) {
-        itemChanged = true;
-        continue;
-      }
-      if ((hasUrl && nextUrl !== record.url) || (hasImageUrl && nextImageUrl !== record.image_url)) {
-        itemChanged = true;
-        sanitizedContent.push({
-          ...record,
-          ...(hasUrl ? { url: nextUrl } : {}),
-          ...(hasImageUrl ? { image_url: nextImageUrl } : {}),
-        });
-      } else {
-        sanitizedContent.push(part);
-      }
+    const result = sanitizeFederatedImageContentArray(item.content, sourceInstanceId);
+    if (result.changed) {
+      nextContent = result.items;
+      itemChanged = true;
     }
-    if (itemChanged) {
-      nextContent = sanitizedContent;
+  }
+  let nextContentItems: unknown[] | undefined;
+  if (Array.isArray(item.contentItems)) {
+    const result = sanitizeFederatedImageContentArray(item.contentItems, sourceInstanceId);
+    if (result.changed) {
+      nextContentItems = result.items;
+      itemChanged = true;
+    }
+  }
+  let nextSnakeContentItems: unknown[] | undefined;
+  if (Array.isArray(item.content_items)) {
+    const result = sanitizeFederatedImageContentArray(item.content_items, sourceInstanceId);
+    if (result.changed) {
+      nextSnakeContentItems = result.items;
+      itemChanged = true;
     }
   }
   let nextImages: AppServerThreadImagePart[] | undefined;
   if (Array.isArray(item.images)) {
-    const sanitizedImages = sanitizeFederatedRendererImageParts(item.images, sourceInstanceId);
-    if (sanitizedImages) {
+    const sanitizedImages = sanitizeFederatedRendererImageParts(item.images, sourceInstanceId) ?? [];
+    if (item.images.length > 0 || sanitizedImages.length > 0) {
       nextImages = sanitizedImages;
       itemChanged = true;
     }
@@ -790,6 +830,8 @@ export function sanitizeFederatedNotificationImageContent(
       item: {
         ...item,
         ...(nextContent !== undefined ? { content: nextContent } : {}),
+        ...(nextContentItems !== undefined ? { contentItems: nextContentItems } : {}),
+        ...(nextSnakeContentItems !== undefined ? { content_items: nextSnakeContentItems } : {}),
         ...(nextImages !== undefined ? { images: nextImages } : {}),
       },
     },
@@ -1963,11 +2005,19 @@ function readCompletedItemImageParts(value: unknown): AppServerThreadImagePart[]
     if (part.type !== "image" || typeof part.url !== "string" || !part.url.trim()) {
       continue;
     }
+    const width = typeof part.width === "number" && Number.isFinite(part.width) && part.width > 0
+      ? part.width
+      : undefined;
+    const height = typeof part.height === "number" && Number.isFinite(part.height) && part.height > 0
+      ? part.height
+      : undefined;
     images.push({
       type: "image",
       url: part.url,
       ...(typeof part.alt === "string" && part.alt ? { alt: part.alt } : {}),
       ...(typeof part.sourceUrl === "string" && part.sourceUrl ? { sourceUrl: part.sourceUrl } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
       ...(typeof part.unavailableReason === "string" && part.unavailableReason
         ? { unavailableReason: part.unavailableReason }
         : {}),

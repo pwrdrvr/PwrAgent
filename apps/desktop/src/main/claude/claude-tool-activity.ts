@@ -14,6 +14,11 @@ import {
   httpsArtifactUrl,
   normalizeArtifactId,
 } from "@pwragent/shared/thread-artifacts";
+import {
+  buildValidatedBase64ImageDataUrl,
+  MCP_RESOURCE_IMAGE_MIME_TYPES,
+  normalizeSafeToolImageUrl,
+} from "@pwragent/shared/transcript-image-sources";
 import { formatToolIdentifier, formatToolInvocation } from "../../shared/tool-activity";
 import { renderUnifiedFileDiff, unifiedDiffFileName } from "../../shared/unified-file-diff";
 
@@ -561,8 +566,6 @@ export function claudeTodoSteps(input: unknown): AppServerThreadPlanStep[] | und
   });
 }
 
-const CLAUDE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-
 /** The media type a base64 image's leading bytes name, for a block that omits it. */
 function sniffBase64ImageType(data: string): string | undefined {
   if (data.startsWith("iVBORw0KGgo")) return "image/png";
@@ -575,14 +578,20 @@ function sniffBase64ImageType(data: string): string | undefined {
 function claudeImageBlockPart(block: Record<string, unknown>, alt: string): AppServerThreadImagePart | undefined {
   const source = block.source as Record<string, unknown> | undefined;
   if (!source || typeof source !== "object") return undefined;
-  if (source.type === "url" && typeof source.url === "string" && /^https:\/\//iu.test(source.url)) {
-    return { type: "image", url: source.url, alt };
+  if (source.type === "url" && typeof source.url === "string") {
+    const url = normalizeSafeToolImageUrl(source.url, { allowInsecureHttp: false });
+    return url && url.toLowerCase().startsWith("https://")
+      ? { type: "image", url, alt }
+      : undefined;
   }
   if (source.type !== "base64" || typeof source.data !== "string" || !source.data) return undefined;
   const data = source.data.replace(/\s+/gu, "");
-  const declared = typeof source.media_type === "string" ? source.media_type.toLowerCase() : undefined;
-  const mediaType = declared && CLAUDE_IMAGE_TYPES.has(declared) ? declared : sniffBase64ImageType(data);
-  return mediaType ? { type: "image", url: `data:${mediaType};base64,${data}`, alt } : undefined;
+  const declared = typeof source.media_type === "string" ? source.media_type.trim().toLowerCase() : undefined;
+  const mediaType = declared && MCP_RESOURCE_IMAGE_MIME_TYPES.has(declared)
+    ? declared
+    : sniffBase64ImageType(data);
+  const dataUrl = buildValidatedBase64ImageDataUrl(mediaType, data);
+  return dataUrl ? { type: "image", url: dataUrl, alt } : undefined;
 }
 
 /**

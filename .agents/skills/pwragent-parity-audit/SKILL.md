@@ -72,10 +72,10 @@ Run the focused checks matching the files you touched:
 - `pnpm lint:boundaries`
 - `pnpm check:main-bytecode` (when editing reachable main-process modules)
 
-## High-value targets for follow-up audits
+## Ongoing guardrails for new changes
 
-When running an open-ended audit sweep, prioritize:
-1. Claude and ACP live `item/started` + `item/completed` transcript items vs. hydrated `readThread` replay normalization (tool images on `commandExecution`/`dynamicToolCall`, `acp-tool-images.ts` MIME/WHATWG validation, `claudeActivityItem` shell-command image retention, subagent calls, and reasoning/plan entries).
+Waves 1–5 locked in the core Federation wire contracts, custom protocol URL parsing, federated image ingress, and Codex/Claude/ACP live-vs-hydrated tool image parity. Apply this skill whenever adding or changing:
+1. Any new Codex, Claude, or ACP live `item/started` / `item/completed` item type or replay normalizer — route image/media URLs through `@pwragent/shared/transcript-image-sources` (`normalizeSafeToolImageUrl`, `buildValidatedBase64ImageDataUrl`, `readLiveToolImageParts`) and add an Axis 2 `compareParityRecords` test.
 2. Any newly added Federation RPC handler, durable request payload, or summary allowlist — enforce compile-time `satisfies Record<keyof T, Policy>` tables (see `federation-turn-ingress.ts`, `durable-turn-request-service.ts`, `navigation-search-result.ts`, and `federation-collection-reads.ts`).
 3. Cross-surface projections (Main thread view vs. Star Map / Messaging / Remote Window) for newly added `NavigationThreadSummary`, `AppServerThreadEntry`, or `AppServerThreadActivityDetail` fields.
-4. Any new custom protocol URL scheme or peer-supplied media/resource ingress path — verify WHATWG scheme normalization and peer-scoping parity across live, hydrated, and queued-turn paths.
+4. Any new custom protocol URL scheme or peer-supplied media/resource ingress path — verify WHATWG scheme/control-char normalization and peer-scoping parity across live (`item.content`, `item.contentItems`, `item.content_items`, `item.images`), hydrated, and queued-turn paths.
