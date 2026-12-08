@@ -811,8 +811,11 @@ export function SettingsScreen(props: {
                 // is (this also covers collapsed Plugins).
                 const parentMarksRoute =
                   parentActive || (isGroup && !open && groupHoldsRoute);
+                // One lane item per section: the row and its sublist share a
+                // wrapper, so a collapsed (zero-height) sublist is not a lane
+                // item of its own and adds no row gap under its parent.
                 return (
-                  <Fragment key={item.id}>
+                  <div key={item.id} className="settings-nav__item">
                     <div
                       className={`settings-nav__row${parentMarksRoute ? " is-active" : ""}`}
                     >
@@ -909,7 +912,7 @@ export function SettingsScreen(props: {
                         </div>
                       </div>
                     ) : null}
-                  </Fragment>
+                  </div>
                 );
               })}
             </div>
