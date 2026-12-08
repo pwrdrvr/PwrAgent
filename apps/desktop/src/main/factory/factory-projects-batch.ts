@@ -32,13 +32,20 @@ export async function readFactoryProjectsBatch(
     project: FactoryProjectsBatchRequest["projects"][number],
     waitForReviewCoverage: boolean,
     refresh: boolean,
+    scope: { includeBots: boolean; includeOtherAuthors: boolean },
   ) => Promise<FactoryProjectProjection>,
 ): Promise<FactoryProjectsBatchResult> {
   if (!Array.isArray(request?.projects) || request.projects.length > FACTORY_PROJECTS_BATCH_LIMIT
     || (request.refresh !== undefined && typeof request.refresh !== "boolean")
-    || (request.waitForReviewCoverage !== undefined && typeof request.waitForReviewCoverage !== "boolean")) {
+    || (request.waitForReviewCoverage !== undefined && typeof request.waitForReviewCoverage !== "boolean")
+    || (request.includeBots !== undefined && typeof request.includeBots !== "boolean")
+    || (request.includeOtherAuthors !== undefined && typeof request.includeOtherAuthors !== "boolean")) {
     throw new Error(`Expected a Factory batch of up to ${FACTORY_PROJECTS_BATCH_LIMIT} projects.`);
   }
+  const scope = {
+    includeBots: request.includeBots === true,
+    includeOtherAuthors: request.includeOtherAuthors === true,
+  };
   const results: FactoryProjectsBatchResult = [];
   let next = 0;
   async function worker() {
@@ -48,7 +55,12 @@ export async function readFactoryProjectsBatch(
       const projectKey = typeof project?.projectKey === "string" ? project.projectKey : "";
       try {
         if (!isFactoryProjectKey(projectKey)) throw new Error("Invalid project key.");
-        const projection = await withProjectSlot(() => read(project, request.waitForReviewCoverage !== false, request.refresh === true));
+        const projection = await withProjectSlot(() => read(
+          project,
+          request.waitForReviewCoverage !== false,
+          request.refresh === true,
+          scope,
+        ));
         results[index] = { ok: true, projectKey, projection };
       } catch (error) {
         results[index] = { ok: false, projectKey, message: error instanceof Error ? error.message : String(error) };

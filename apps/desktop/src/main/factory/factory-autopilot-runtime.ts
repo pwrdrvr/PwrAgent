@@ -33,6 +33,10 @@ import type {
   FactoryRun,
   FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  classifyFactoryPrScope,
+  isFactoryPrInScope,
+} from "@pwragent/shared/factory-projection";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import {
   FACTORY_REVIEW_COMMIT_LEDGER_LIMIT,
@@ -453,6 +457,8 @@ export interface FactoryAutopilotRuntimeOptions {
     prUrl: string;
   }) => Promise<void>;
   onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
+  onRunsPruned?: (projectKey: string, prunedRuns: readonly FactoryRun[]) => void | Promise<void>;
+  onProjectUntracked?: (projectKey: string, prunedRuns: readonly FactoryRun[]) => void | Promise<void>;
   onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -514,6 +520,7 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
   const changedFiles = Array.isArray(item.changedFiles)
     ? item.changedFiles.filter((file): file is string => typeof file === "string" && file.length <= 512).slice(0, 500)
     : undefined;
+  const author = optionalText(item.author, 100);
   return {
     prNumber,
     title,
@@ -529,6 +536,9 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
     changedFiles,
     checksState,
     reviewDecision,
+    ...(author ? { author } : {}),
+    ...(typeof item.isBot === "boolean" ? { isBot: item.isBot } : {}),
+    ...(typeof item.hasLinkedThread === "boolean" ? { hasLinkedThread: item.hasLinkedThread } : {}),
   };
 }
 
@@ -553,12 +563,19 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
       if (!Array.isArray(input.pullRequests) || input.pullRequests.length > 200) {
         throw new Error("Invalid pull request inventory.");
       }
+      const viewerLogin = optionalText(input.viewerLogin, 100);
+      const outOfScopePrNumbers = Array.isArray(input.outOfScopePrNumbers)
+        ? [...new Set(input.outOfScopePrNumbers.filter((n): n is number =>
+          typeof n === "number" && Number.isSafeInteger(n) && n > 0))].slice(0, 200)
+        : undefined;
       return {
         action: "sync_inventory",
         projectKey,
         repository,
         repositoryId,
         pullRequests: input.pullRequests.map(parseSyncPrInput),
+        ...(viewerLogin ? { viewerLogin } : {}),
+        ...(outOfScopePrNumbers && outOfScopePrNumbers.length > 0 ? { outOfScopePrNumbers } : {}),
       };
     }
     case "attach_pr": {
@@ -1346,7 +1363,28 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   async function syncInventory(parsed: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean) {
     requireLease();
     rememberProject(parsed.projectKey, parsed.repository, parsed.repository);
-    const eligiblePrs = parsed.pullRequests.filter((pr) => pr.firstParty !== false);
+    const prunePrNumbers = new Set<number>(parsed.outOfScopePrNumbers ?? []);
+    const eligiblePrs: FactoryAutopilotSyncPrInput[] = [];
+    for (const pr of parsed.pullRequests) {
+      if (pr.firstParty === false) continue;
+      // Terminal updates (`merged` / `closed`) for already-tracked runs always pass through
+      // so headless outcome sync can close them cleanly.
+      const isTerminal = pr.lifecycle === "merged" || pr.lifecycle === "closed";
+      if (!isTerminal) {
+        const category = classifyFactoryPrScope({
+          author: pr.author,
+          isBot: pr.isBot,
+          viewerLogin: parsed.viewerLogin,
+          hasLinkedThread: pr.hasLinkedThread,
+        });
+        const allowUnattributed = parsed.viewerLogin === undefined;
+        if (!isFactoryPrInScope(category, undefined, { allowUnattributed })) {
+          prunePrNumbers.add(pr.prNumber);
+          continue;
+        }
+      }
+      eligiblePrs.push(pr);
+    }
     const hasGuardReader = Boolean(options.readGuardsBatch || options.readGuards);
     const existingRunsByPr = new Map<number, FactoryRun>();
     if (hasGuardReader && eligiblePrs.length > 0) {
@@ -1377,6 +1415,17 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const { policy } = await readPolicy(parsed.projectKey);
     if (active && (!active() || (policy.autopilot.mode !== "observe" && policy.autopilot.mode !== "semi_auto"))) return;
     requireLease();
+    if (prunePrNumbers.size > 0) {
+      const pruned = engine.pruneUnownedManualPrRuns({
+        projectKey: parsed.projectKey,
+        repository: parsed.repository,
+        repositoryId: parsed.repositoryId,
+        prNumbers: prunePrNumbers,
+      });
+      if (pruned.length > 0) {
+        await options.onRunsPruned?.(parsed.projectKey, pruned);
+      }
+    }
     const transitions = engine.syncManualPrBatch({
       projectKey: parsed.projectKey,
       repository: parsed.repository,
@@ -1409,11 +1458,16 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     });
 
     switch (parsed.action) {
-      case "set_project_tracking":
+      case "set_project_tracking": {
         requireLease();
         if (!options.setProjectTracking) throw new Error("Project tracking unavailable.");
         await options.setProjectTracking(parsed.projectKey, parsed.tracked);
+        if (!parsed.tracked) {
+          const pruned = engine.pruneUnownedManualPrRuns({ projectKey: parsed.projectKey });
+          await options.onProjectUntracked?.(parsed.projectKey, pruned);
+        }
         return { tracked: parsed.tracked };
+      }
       case "update_local_policy":
         requireLease();
         if (

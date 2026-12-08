@@ -4,7 +4,10 @@ import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/cont
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { isFactoryProjectKey } from "@pwragent/shared/factory-federation";
 import {
+  classifyFactoryPrScope,
   FACTORY_PROJECT_PAGE_LIMIT,
+  factoryPullRequestHasLinkedThread,
+  isFactoryPrInScope,
   normalizeGithubMergeableState,
   type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryLocalPullRequestState,
   type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
@@ -33,6 +36,7 @@ const ACTIVITY = `author { __typename login } mergeable mergeStateStatus updated
         files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
         commits(last: 1) { totalCount nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
+  viewer { login }
   repository(owner: $owner, name: $name) {
     id nameWithOwner createdAt
     pullRequests(first: $limit, states: [OPEN], orderBy: {field: CREATED_AT, direction: DESC}) {
@@ -151,11 +155,17 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   if (!isFactoryProjectKey(projectKey) || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
     || !positiveInt(limit, FACTORY_PROJECT_PAGE_LIMIT)
     || (input.refresh !== undefined && typeof input.refresh !== "boolean")
-    || (input.waitForReviewCoverage !== undefined && typeof input.waitForReviewCoverage !== "boolean")) requestError();
+    || (input.waitForReviewCoverage !== undefined && typeof input.waitForReviewCoverage !== "boolean")
+    || (input.includeBots !== undefined && typeof input.includeBots !== "boolean")
+    || (input.includeOtherAuthors !== undefined && typeof input.includeOtherAuthors !== "boolean")) requestError();
   const refresh = input.refresh === true;
   const waitForReviewCoverage = input.waitForReviewCoverage !== false;
+  const includeBots = input.includeBots === true;
+  const includeOtherAuthors = input.includeOtherAuthors === true;
   const candidate = readFactoryBranchSelection(input.candidate);
-  if (input.selection === undefined) return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate };
+  if (input.selection === undefined) {
+    return { projectKey, repository, limit, refresh, waitForReviewCoverage, includeBots, includeOtherAuthors, candidate };
+  }
   const selection = record(input.selection);
   const repositoryId = text(selection.repositoryId, 256);
   const number = selection.number;
@@ -168,7 +178,7 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const baseOid = oid(pair.baseOid);
   if (selection.expected !== undefined && (!headOid || !baseOid || headOid.length !== baseOid.length)) requestError();
   const expected = headOid && baseOid ? { headOid, baseOid } : undefined;
-  return { projectKey, repository, limit, refresh, waitForReviewCoverage, candidate, selection: {
+  return { projectKey, repository, limit, refresh, waitForReviewCoverage, includeBots, includeOtherAuthors, candidate, selection: {
     repositoryId, number, expected, requiredChecks: [...new Set(requiredChecks)], assessment: assessment(selection.assessment),
   } };
 }
@@ -429,6 +439,7 @@ type Detail = {
 };
 type Inventory = {
   repository: Repository;
+  viewerLogin?: string;
   rows: InventoryRow[];
   truncated: boolean;
   observedAt: number;
@@ -529,7 +540,9 @@ async function observeGithub(
       variables: { owner: remote.owner, name: remote.repo, limit: FACTORY_PROJECT_PAGE_LIMIT, ...(selection ? { number: selection.number } : {}) },
     },
   }));
-  const data = record(record(response.data).repository);
+  const responseData = record(response.data);
+  const viewerLogin = text(record(responseData.viewer).login, 100);
+  const data = record(responseData.repository);
   const id = text(data.id, 256);
   const fullName = text(data.nameWithOwner, 101 + remote.owner.length);
   const name = fullName?.split("/")[1];
@@ -553,7 +566,11 @@ async function observeGithub(
   const rows = page.nodes.slice(0, FACTORY_PROJECT_PAGE_LIMIT).map((node) => readInventoryRow(record(node), repository));
   return {
     inventory: {
-      repository, observedAt, sampledAt, createdAt: githubTimestamp(data.createdAt),
+      repository,
+      ...(viewerLogin ? { viewerLogin } : {}),
+      observedAt,
+      sampledAt,
+      createdAt: githubTimestamp(data.createdAt),
       rows,
       truncated: morePullRequests !== false || page.nodes.length > FACTORY_PROJECT_PAGE_LIMIT,
     },
@@ -739,7 +756,8 @@ export function rethrowFactoryGitThrottleError(error: unknown): never {
 export async function collectFactoryProject(value: unknown, ports: FactoryEvidencePorts): Promise<FactoryProjectProjection> {
   const {
     projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh,
-    waitForReviewCoverage = true, selection, candidate: requestedBranch,
+    waitForReviewCoverage = true, includeBots = false, includeOtherAuthors = false,
+    selection, candidate: requestedBranch,
   } = readRequest(value);
   let project: Awaited<ReturnType<ProjectResolver>>;
   try {
@@ -842,7 +860,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       { projectKey, path: project.path, waitForReviewCoverage },
     )
     : undefined;
-  const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment, isNewerThanInventory }) => {
+  const allOpenPullRequests = openEntries.map(({ pr, effectiveHead, enrichment, isNewerThanInventory }) => {
     const threadState = localStates?.get(pr.number);
     const { prPatch, localPatch } = cachedEnrichmentForPr(pr, effectiveHead, enrichment, isNewerThanInventory);
     const enrichedPr = prPatch ? { ...pr, ...prPatch } : pr;
@@ -858,6 +876,41 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
       };
     return { ...enrichedPr, localState };
   });
+  const viewerLogin = inventory.viewerLogin;
+  const scopePolicy = { includeBots, includeOtherAuthors };
+  const allowUnattributed = viewerLogin === undefined;
+  const pullRequests: FactoryProjectPullRequest[] = [];
+  let excludedBots = 0;
+  let excludedOtherAuthors = 0;
+  const defaultOutOfScopePrNumbers: number[] = [];
+  for (const pr of allOpenPullRequests) {
+    const hasLinkedThread = factoryPullRequestHasLinkedThread(pr);
+    const category = classifyFactoryPrScope({
+      author: pr.activity?.author,
+      isBot: pr.activity?.isBot,
+      viewerLogin,
+      hasLinkedThread,
+    });
+    // Record every PR outside default scope so Autopilot can prune stale unowned
+    // manual runs even when the operator temporarily opts into viewing them.
+    if (!isFactoryPrInScope(category, undefined, { allowUnattributed })) {
+      defaultOutOfScopePrNumbers.push(pr.number);
+    }
+    if (isFactoryPrInScope(category, scopePolicy, { allowUnattributed })) {
+      pullRequests.push(pr);
+    } else if (category === "bot") {
+      excludedBots += 1;
+    } else {
+      excludedOtherAuthors += 1;
+    }
+  }
+  const excludedPullRequests = excludedBots > 0 || excludedOtherAuthors > 0 || defaultOutOfScopePrNumbers.length > 0
+    ? {
+      bots: excludedBots,
+      otherAuthors: excludedOtherAuthors,
+      ...(defaultOutOfScopePrNumbers.length > 0 ? { prNumbers: defaultOutOfScopePrNumbers } : {}),
+    }
+    : undefined;
   const listedNumbers = new Set(page.map(({ pr }) => pr.number));
   for (const [number, cached] of entry.details) {
     const row = cached.value?.row;
@@ -869,8 +922,15 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     }
   }
   const result: FactoryProjectProjection = {
-    projectKey, repository, authority: { source: "local_owner_github", observedAt },
-    inventory: "observed", pullRequests, truncated: inventory.truncated || rows.length > limit, candidate,
+    projectKey,
+    repository,
+    authority: { source: "local_owner_github", observedAt },
+    ...(viewerLogin ? { viewerLogin } : {}),
+    inventory: "observed",
+    pullRequests,
+    ...(excludedPullRequests ? { excludedPullRequests } : {}),
+    truncated: inventory.truncated || rows.length > limit,
+    candidate,
     ...(terminalPullRequestNumbers.length ? { terminalPullRequestNumbers } : {}),
   };
   if (!selection || !detail) return result;

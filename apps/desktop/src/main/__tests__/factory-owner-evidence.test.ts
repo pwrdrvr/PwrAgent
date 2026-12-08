@@ -139,7 +139,8 @@ it("lists a cold GitHub sidebar directory and tracks it with one operator comman
       directoryKey: projectKey, directoryKind: "directory", directoryLabel: "Sidebar", directoryPath: root,
       registeredAt: 1, backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
     });
-    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false, requiresRegistration: true }]);
+    expect(await appServerService.listFactoryProjects()).toMatchObject([{ key: projectKey, tracked: false }]);
+    expect((await appServerService.listFactoryProjects())[0]?.requiresRegistration).toBeUndefined();
     await expect(appServerService.setFactoryProjectTracking("directory:/unlisted", true)).rejects.toThrow(/local GitHub project/);
   } finally {
     db.close();
@@ -452,7 +453,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
-          tracked: true,
+          tracked: false,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -469,7 +470,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
         {
           key,
           label: "Synthetic",
-          tracked: true,
+          tracked: false,
           path: projectPath,
           origin: { owner: "pwrdrvr", repository: "Synthetic" },
           repositoryKey: "github.com/pwrdrvr/synthetic",
@@ -790,7 +791,11 @@ it("reads each listed PR's author, size, review decision and the rollup of its o
     listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
   ] as never;
   const ports = collector(fixture);
-  const result = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  const defaultResult = await collectFactoryProject({ projectKey, repository: remote.repo }, ports);
+  expect(defaultResult.excludedPullRequests).toEqual({ bots: 1, otherAuthors: 0, prNumbers: [1] });
+  expect(defaultResult.pullRequests.map((pr) => pr.number)).toEqual([2, 3, 4]);
+  const result = await collectFactoryProject({ projectKey, repository: remote.repo, includeBots: true }, ports);
+  // Opting into bots serves from the warm Forge cache without a second GitHub query.
   expect(ports.github).toHaveBeenCalledTimes(1);
   expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
     body: expect.objectContaining({ query: expect.stringMatching(/author \{ __typename login \} mergeable mergeStateStatus/) }),

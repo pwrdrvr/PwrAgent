@@ -587,6 +587,9 @@ export interface FactoryAutopilotSyncPrInput {
   changedFiles?: string[];
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
+  author?: string;
+  isBot?: boolean;
+  hasLinkedThread?: boolean;
 }
 
 export type FactoryAutopilotCommandResult<C extends FactoryAutopilotCommand> =
@@ -604,6 +607,9 @@ export type FactoryAutopilotCommand =
     repository: string;
     repositoryId: string;
     pullRequests: FactoryAutopilotSyncPrInput[];
+    viewerLogin?: string;
+    /** Open PR numbers excluded by Factory scope so stale unowned manual runs can be pruned. */
+    outOfScopePrNumbers?: number[];
   }
   | {
     action: "attach_pr";

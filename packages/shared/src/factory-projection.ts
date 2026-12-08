@@ -183,6 +183,10 @@ export interface FactoryProjectReadRequest {
    * are still in flight. Defaults to true.
    */
   waitForReviewCoverage?: boolean;
+  /** Opt-in to include bot-authored PRs that have no linked PwrAgent thread. Default: false. */
+  includeBots?: boolean;
+  /** Opt-in to include other developers' PRs that have no linked PwrAgent thread. Default: false. */
+  includeOtherAuthors?: boolean;
   candidate?: FactoryBranchSelection;
   selection?: {
     /** Immutable ID returned by an earlier project read. */
@@ -385,23 +389,130 @@ export interface FactoryPullRequestActivity {
   rollbackKind?: "clean_revert" | "careful_deps" | "careful_migration" | "irreversible_ops";
 }
 
+export type FactoryPrScopeCategory =
+  | "linked_thread"
+  | "viewer_authored"
+  | "bot"
+  | "other_author"
+  | "unattributed";
+
+export interface FactoryPrScopePolicy {
+  /** Include bot-authored PRs even when no PwrAgent thread owns them. Default: false. */
+  includeBots?: boolean;
+  /** Include other developers' PRs even when no PwrAgent thread owns them. Default: false. */
+  includeOtherAuthors?: boolean;
+}
+
+export interface FactoryExcludedPullRequestsSummary {
+  bots: number;
+  otherAuthors: number;
+  /** Open PR numbers excluded by default scope so Autopilot can safely prune stale unowned manual runs. */
+  prNumbers?: number[];
+}
+
+export function isFactoryBotAuthor(author?: string, explicitIsBot?: boolean): boolean {
+  if (explicitIsBot === true) return true;
+  if (!author) return false;
+  const trimmed = author.trim();
+  return (
+    /\[bot\]$/i.test(trimmed)
+    || /^app\//i.test(trimmed)
+    || /^(?:dependabot|renovate|github-actions|snyk-bot|codecov-bot|mergify-bot|greenkeeper|pre-commit-ci)$/i.test(trimmed)
+  );
+}
+
+/**
+ * Classifies one pull request for Factory scope filtering.
+ *
+ * Precedence:
+ * 1. Linked local or federated PwrAgent thread (or active/settled managed review) -> always in scope.
+ * 2. Bot author (`__typename === "Bot"`, `*[bot]`, dependabot, renovate, github-actions) -> excluded by default.
+ * 3. Non-bot PR when `viewerLogin` is known -> `viewer_authored` iff author matches `viewerLogin`, else `other_author`.
+ * 4. Non-bot PR when `viewerLogin` is unknown -> `unattributed`.
+ */
+export function classifyFactoryPrScope(input: {
+  author?: string;
+  isBot?: boolean;
+  viewerLogin?: string;
+  hasLinkedThread?: boolean;
+}): FactoryPrScopeCategory {
+  if (input.hasLinkedThread) return "linked_thread";
+  if (isFactoryBotAuthor(input.author, input.isBot)) return "bot";
+  const viewer = input.viewerLogin?.trim().toLowerCase();
+  if (viewer) {
+    const author = input.author?.trim().toLowerCase();
+    return author && author === viewer ? "viewer_authored" : "other_author";
+  }
+  return "unattributed";
+}
+
+export function isFactoryPrInScope(
+  category: FactoryPrScopeCategory,
+  policy?: FactoryPrScopePolicy,
+  options?: { allowUnattributed?: boolean },
+): boolean {
+  switch (category) {
+    case "linked_thread":
+    case "viewer_authored":
+      return true;
+    case "bot":
+      return policy?.includeBots === true;
+    case "other_author":
+      return policy?.includeOtherAuthors === true;
+    case "unattributed":
+      return policy?.includeOtherAuthors === true || options?.allowUnattributed === true;
+  }
+}
+
+export function factoryPullRequestHasLinkedThread(
+  pr: Pick<FactoryProjectPullRequest, "localState">,
+): boolean {
+  return Boolean(pr.localState?.threads.length || pr.localState?.managedReview);
+}
+
 /** One inventory projection feeds both the local board and unattended owner polls. */
-export function factoryInventorySyncInputs(pullRequests: readonly FactoryProjectPullRequest[]): FactoryAutopilotSyncPrInput[] {
-  return pullRequests.filter((pr) => pr.firstParty).map((pr) => ({
-    prNumber: pr.number,
-    title: pr.title,
-    url: pr.url,
-    headOid: pr.revision?.headOid,
-    baseOid: pr.revision?.baseOid,
-    firstParty: pr.firstParty,
-    draft: pr.draft,
-    lifecycle: pr.lifecycle,
-    checksState: pr.activity?.checks,
-    reviewDecision: pr.activity?.review,
-    mergeableState: pr.activity?.mergeable,
-    filesIncomplete: !pr.activity?.changedFiles || pr.activity.changedFilesTruncated === true,
-    changedFiles: pr.activity?.changedFiles ?? [],
-  }));
+export function factoryInventorySyncInputs(
+  pullRequests: readonly FactoryProjectPullRequest[],
+  options?: { viewerLogin?: string },
+): FactoryAutopilotSyncPrInput[] {
+  return pullRequests
+    .filter((pr) => {
+      if (!pr.firstParty) return false;
+      const hasLinkedThread = factoryPullRequestHasLinkedThread(pr);
+      const category = classifyFactoryPrScope({
+        author: pr.activity?.author,
+        isBot: pr.activity?.isBot,
+        viewerLogin: options?.viewerLogin,
+        hasLinkedThread,
+      });
+      // Passive inventory sync NEVER materializes runs for bots or unowned other-developer PRs.
+      // When viewerLogin is absent (e.g. an installation token that omits viewer), still reject
+      // bots while avoiding dropping the operator's own unattributed human PRs.
+      const allowUnattributed = options?.viewerLogin === undefined;
+      return isFactoryPrInScope(category, undefined, { allowUnattributed });
+    })
+    .map((pr) => {
+      const hasLinkedThread = factoryPullRequestHasLinkedThread(pr);
+      const isBot = isFactoryBotAuthor(pr.activity?.author, pr.activity?.isBot);
+      return {
+        prNumber: pr.number,
+        title: pr.title,
+        url: pr.url,
+        headOid: pr.revision?.headOid,
+        baseOid: pr.revision?.baseOid,
+        firstParty: pr.firstParty,
+        draft: pr.draft,
+        lifecycle: pr.lifecycle,
+        checksState: pr.activity?.checks,
+        reviewDecision: pr.activity?.review,
+        mergeableState: pr.activity?.mergeable,
+        filesIncomplete: !pr.activity?.changedFiles || pr.activity.changedFilesTruncated === true,
+        changedFiles: pr.activity?.changedFiles ?? [],
+        ...(pr.activity?.author ? { author: pr.activity.author } : {}),
+        ...(isBot ? { isBot: true } : {}),
+        ...(hasLinkedThread ? { hasLinkedThread: true } : {}),
+      };
+    });
 }
 
 /** The changed files and visual proof of a selected PR, the inputs to its landing risk. */
@@ -467,9 +578,13 @@ export interface FactoryProjectProjection {
   projectKey: string;
   repository: { host: "github.com"; id?: string; owner: string; name: string; repositoryKey?: string };
   authority: { source: "local_owner_github" | "local_owner_git"; observedAt: number };
+  /** Authenticated GitHub viewer login observed in the same GraphQL query, when available. */
+  viewerLogin?: string;
   /** Bounded newest-open-PR snapshot. One row never triggers another read. */
   inventory: "observed" | "unobserved";
   pullRequests: FactoryProjectPullRequest[];
+  /** Counts and numbers of open PRs hidden by default Factory scope (bots, other developers). */
+  excludedPullRequests?: FactoryExcludedPullRequestsSummary;
   /** Confirmed terminal PRs are omitted from the open page, even when it is truncated. */
   terminalPullRequestNumbers?: number[];
   truncated: boolean;

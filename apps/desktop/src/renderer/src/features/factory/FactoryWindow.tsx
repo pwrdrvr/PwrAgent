@@ -33,7 +33,11 @@ import type {
   FactoryAutopilotProjectSnapshot,
   FactoryLocalProjectPolicy,
 } from "@pwragent/shared/factory-autopilot";
-import { factoryInventorySyncInputs } from "@pwragent/shared/factory-projection";
+import {
+  classifyFactoryPrScope,
+  factoryInventorySyncInputs,
+  isFactoryPrInScope,
+} from "@pwragent/shared/factory-projection";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
   DEFAULT_FACTORY_QUEUE_SNOOZE_MS,
@@ -105,7 +109,12 @@ import {
   factoryRows,
   localItemToFactoryRow,
 } from "./factory-board";
-import { formatBacklogBriefDraft } from "./factory-federation-todos";
+import {
+  filterProjectDecisionTodos,
+  formatBacklogBriefDraft,
+} from "./factory-federation-todos";
+import { collectCanonicalRepositoryKeys } from "@pwragent/shared/factory-federation";
+import { partitionFactoryScopeProjects } from "./factory-scope-projects";
 import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoffs";
 import { factoryPrKey, factoryPrSummaries } from "./factory-pr-summary";
 import {
@@ -390,6 +399,14 @@ export function FactoryWindow() {
     )));
   }, []);
 
+  const markProjectUntracked = useCallback((projectKey: string) => {
+    setProjects((prev) => prev?.map((row) => (
+      row.key === projectKey
+        ? { ...row, tracked: false }
+        : row
+    )));
+  }, []);
+
   return unsaved.provide(
     <main className="document-window factory-window" aria-label="Factory" data-testid="factory-window">
       <header className="activity-titlebar">
@@ -446,6 +463,7 @@ export function FactoryWindow() {
           openPolicyOverlay={openPolicyOverlay}
           onRefreshProjects={refreshProjects}
           onMarkProjectTracked={markProjectTracked}
+          onMarkProjectUntracked={markProjectUntracked}
           onAutopilotSnapshot={(snapshot, anyOn) => {
             setTitlebarSnapshot(snapshot);
             setAnyAutopilotActive(anyOn);
@@ -492,8 +510,16 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
         const picked = folder ? { canceled: false as const, path: folder } : await pick();
         if (picked.canceled) return;
         const result = await register({ path: picked.path });
-        if (result.ok) onAdded(result.directoryKey);
-        else setError(result.message);
+        if (result.ok) {
+          if (track) {
+            try {
+              await track({ action: "set_project_tracking", projectKey: result.directoryKey, tracked: true });
+            } catch {
+              // Fall back to registered directory if tracking write fails transiently.
+            }
+          }
+          onAdded(result.directoryKey);
+        } else setError(result.message);
       } catch {
         setError("Could not add that folder.");
       } finally {
@@ -554,6 +580,7 @@ function FactoryWorkspace(props: {
   openPolicyOverlay: (targetProjectKey?: string) => void;
   onRefreshProjects: () => void;
   onMarkProjectTracked: (projectKey: string) => void;
+  onMarkProjectUntracked: (projectKey: string) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined, anyAutopilotActive: boolean) => void;
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
@@ -574,8 +601,11 @@ function FactoryWorkspace(props: {
     return undefined;
   });
   const [trackingProjectKey, setTrackingProjectKey] = useState<string | undefined>(undefined);
-  const [hideBotsByScope, setHideBotsByScope] = useState<Record<string, boolean>>(
-    () => initialPrefs.hideBotsByScope ?? {},
+  const [showBotsByScope, setShowBotsByScope] = useState<Record<string, boolean>>(
+    () => initialPrefs.showBotsByScope ?? {},
+  );
+  const [showOtherAuthorsByScope, setShowOtherAuthorsByScope] = useState<Record<string, boolean>>(
+    () => initialPrefs.showOtherAuthorsByScope ?? {},
   );
   const [scopeOpen, setScopeOpen] = useState(false);
   const [autopilotSelectedKey, setAutopilotSelectedKey] = useState<string | undefined>(undefined);
@@ -681,6 +711,10 @@ function FactoryWorkspace(props: {
   const scopeView = useMemo(() => factoryScopeView(scopeFilter, projectKeys), [projectKeys, scopeFilter]);
   const activeSelectedKeys = scopeView.visibleKeys;
   const activeScope = scopeView.scope;
+  const showBots = Boolean(showBotsByScope[activeScope]);
+  const showOtherAuthors = Boolean(showOtherAuthorsByScope[activeScope]);
+  const prReadScopeRef = useRef({ includeBots: showBots, includeOtherAuthors: showOtherAuthors });
+  prReadScopeRef.current = { includeBots: showBots, includeOtherAuthors: showOtherAuthors };
   const singleProject = activeScope === "all"
     ? undefined
     : projectByKey.get(activeScope);
@@ -701,7 +735,7 @@ function FactoryWorkspace(props: {
   useEffect(() => {
     if (initialReadStartedRef.current || !online || scopedProjects.length === 0) return;
     initialReadStartedRef.current = true;
-    void fleet.readProjects(scopedProjects);
+    void fleet.readProjects(scopedProjects, prReadScopeRef.current);
   }, [fleet, online, scopedProjects]);
 
   // Hydrate persisted Queue snoozes from profile SQLite once on mount (0 SQLite writes).
@@ -729,7 +763,7 @@ function FactoryWorkspace(props: {
     handledAddedRef.current = props.added;
     setScopeFilter({ include: [match.key], exclude: [] });
     writeFactoryViewPreferences({ scope: match.key, scopeFilter: { include: [match.key], exclude: [] } });
-    if (online) void fleet.readProjects([match]);
+    if (online) void fleet.readProjects([match], prReadScopeRef.current);
   }, [fleet, online, props.added, props.projects]);
 
   // Online/offline listeners.
@@ -750,7 +784,7 @@ function FactoryWorkspace(props: {
       const awaySince = lostFocusAtRef.current;
       lostFocusAtRef.current = undefined;
       if (online && awaySince !== undefined && Date.now() - awaySince >= INVENTORY_RETURN_REFRESH_MS) {
-        void fleet.readProjects(scopedProjects, { refresh: true });
+        void fleet.readProjects(scopedProjects, { refresh: true, ...prReadScopeRef.current });
       }
     };
     window.addEventListener("blur", onBlur);
@@ -789,7 +823,7 @@ function FactoryWorkspace(props: {
       .map((key) => projectByKeyRef.current.get(key))
       .filter((p): p is FactoryProjectOption => Boolean(p && p.origin));
     if (toRead.length === 0) return;
-    void readFleetProjects(toRead, { waitForReviewCoverage: false }).then((ok) => {
+    void readFleetProjects(toRead, { waitForReviewCoverage: false, ...prReadScopeRef.current }).then((ok) => {
       if (ok) {
         lastCoverageCoveredGenRef.current = Math.max(lastCoverageCoveredGenRef.current, gen);
       }
@@ -1137,12 +1171,15 @@ function FactoryWorkspace(props: {
             }
           }
           dispatchedKeys.add(project.key);
+          const outOfScopePrNumbers = inventory.excludedPullRequests?.prNumbers;
           const result = await autopilot({
             action: "sync_inventory",
             projectKey: project.key,
             repository: `${inventory.repository.owner}/${inventory.repository.name}`,
             repositoryId: inventory.repository.id!,
-            pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
+            pullRequests: factoryInventorySyncInputs(inventory.pullRequests, { viewerLogin: inventory.viewerLogin }),
+            ...(inventory.viewerLogin ? { viewerLogin: inventory.viewerLogin } : {}),
+            ...(outOfScopePrNumbers && outOfScopePrNumbers.length > 0 ? { outOfScopePrNumbers } : {}),
           });
           if (autopilotSessionRef.current !== session || syncedInventoryRef.current[project.key] !== syncKey) {
             return;
@@ -1327,14 +1364,60 @@ function FactoryWorkspace(props: {
     [failedProjects],
   );
 
-  const scopedQueueItems = useMemo(() => {
-    if (activeSelectedKeys) {
-      return allQueueItems.filter((item) => activeSelectedKeys.has(item.projectKey));
+  const {
+    scopedQueueItems,
+    excludedBotCount,
+    excludedOtherAuthorCount,
+  } = useMemo(() => {
+    const projectScoped = activeSelectedKeys
+      ? allQueueItems.filter((item) => activeSelectedKeys.has(item.projectKey))
+      : activeScope === "all"
+        ? allQueueItems
+        : allQueueItems.filter((item) => item.projectKey === activeScope);
+
+    const visible: FactoryQueueItem[] = [];
+    let rendererHiddenBots = 0;
+    let rendererHiddenOtherAuthors = 0;
+    const scopePolicy = { includeBots: showBots, includeOtherAuthors: showOtherAuthors };
+
+    for (const item of projectScoped) {
+      if (!item.row.pr || item.localItem) {
+        visible.push(item);
+        continue;
+      }
+      const viewerLogin = fleet.entriesByProject.get(item.projectKey)?.inventory?.viewerLogin;
+      const category = classifyFactoryPrScope({
+        author: item.author,
+        isBot: item.isBot,
+        viewerLogin,
+        hasLinkedThread: item.hasOwningThread,
+      });
+      // Defense-in-depth: hide unowned bot PRs (and unowned other-developer PRs when viewerLogin is known)
+      // across Queue, Board, and Merge all ready unless explicitly opted in.
+      if (isFactoryPrInScope(category, scopePolicy, { allowUnattributed: viewerLogin === undefined })) {
+        visible.push(item);
+      } else if (category === "bot") {
+        rendererHiddenBots += 1;
+      } else {
+        rendererHiddenOtherAuthors += 1;
+      }
     }
-    return activeScope === "all"
-      ? allQueueItems
-      : allQueueItems.filter((item) => item.projectKey === activeScope);
-  }, [activeScope, activeSelectedKeys, allQueueItems]);
+
+    let projectionHiddenBots = 0;
+    let projectionHiddenOtherAuthors = 0;
+    for (const project of scopedProjects) {
+      const excluded = fleet.entriesByProject.get(project.key)?.inventory?.excludedPullRequests;
+      if (!excluded) continue;
+      projectionHiddenBots += excluded.bots;
+      projectionHiddenOtherAuthors += excluded.otherAuthors;
+    }
+
+    return {
+      scopedQueueItems: visible,
+      excludedBotCount: projectionHiddenBots + rendererHiddenBots,
+      excludedOtherAuthorCount: projectionHiddenOtherAuthors + rendererHiddenOtherAuthors,
+    };
+  }, [activeScope, activeSelectedKeys, allQueueItems, fleet.entriesByProject, scopedProjects, showBots, showOtherAuthors]);
 
   const snoozeRepoKeyForItem = useCallback((item: FactoryQueueItem): string | undefined => {
     const fromUrl = item.row.pr?.url ? canonicalRepositoryKeyFromPrUrl(item.row.pr.url) : undefined;
@@ -1462,15 +1545,39 @@ function FactoryWorkspace(props: {
     return latest > 0 ? latest : snoozeClockNow;
   }, [fleet.entriesByProject, scopedProjects, snoozeClockNow]);
 
-  const hideBots = Boolean(hideBotsByScope[activeScope]);
+  const hideBots = !showBots;
 
-  const handleToggleHideBots = useCallback((nextHide: boolean) => {
-    setHideBotsByScope((prev) => {
-      const next = { ...prev, [activeScope]: nextHide };
-      writeFactoryViewPreferences({ hideBotsByScope: next });
+  const handleToggleShowBots = useCallback((nextShow: boolean) => {
+    setShowBotsByScope((prev) => {
+      const next = { ...prev, [activeScope]: nextShow };
+      writeFactoryViewPreferences({ showBotsByScope: next });
       return next;
     });
-  }, [activeScope]);
+    if (online && scopedProjects.length > 0) {
+      void fleet.readProjects(scopedProjects, {
+        includeBots: nextShow,
+        includeOtherAuthors: showOtherAuthors,
+      });
+    }
+  }, [activeScope, fleet, online, scopedProjects, showOtherAuthors]);
+
+  const handleToggleShowOtherAuthors = useCallback((nextShow: boolean) => {
+    setShowOtherAuthorsByScope((prev) => {
+      const next = { ...prev, [activeScope]: nextShow };
+      writeFactoryViewPreferences({ showOtherAuthorsByScope: next });
+      return next;
+    });
+    if (online && scopedProjects.length > 0) {
+      void fleet.readProjects(scopedProjects, {
+        includeBots: showBots,
+        includeOtherAuthors: nextShow,
+      });
+    }
+  }, [activeScope, fleet, online, scopedProjects, showBots]);
+
+  const handleToggleHideBots = useCallback((nextHide: boolean) => {
+    handleToggleShowBots(!nextHide);
+  }, [handleToggleShowBots]);
 
   const [showQuiet, setShowQuiet] = useState(false);
   const needsGroups = useMemo(
@@ -1541,11 +1648,37 @@ function FactoryWorkspace(props: {
   }, [allQueueItems]);
 
   const backlogTodos = useMemo(() => {
-    const source = activeScope === "all"
-      ? (federationTodos.sharedTodos.todos ?? [])
-      : federationTodos.projectTodos;
+    let source: readonly ThreadTodo[];
+    if (activeScope !== "all") {
+      source = federationTodos.projectTodos;
+    } else if (scopedProjects.length === 0) {
+      source = [];
+    } else {
+      const allOpen = federationTodos.sharedTodos.todos ?? [];
+      const seen = new Set<string>();
+      const matched: ThreadTodo[] = [];
+      for (const project of scopedProjects) {
+        const entry = fleet.entriesByProject.get(project.key);
+        const repoKeys = collectCanonicalRepositoryKeys({
+          repositoryKey: project.repositoryKey ?? entry?.repository?.repositoryKey,
+          repositoryKeys: project.repositoryKeys,
+          origin: project.origin,
+        });
+        for (const card of filterProjectDecisionTodos(allOpen, {
+          projectKey: project.key,
+          projectRepositoryKeys: repoKeys,
+          recent: handoffs,
+          rows: scopedRows,
+        }) ?? []) {
+          if (seen.has(card.id)) continue;
+          seen.add(card.id);
+          matched.push(card);
+        }
+      }
+      source = matched;
+    }
     return source.filter((todo) => (!todo.status || todo.status === "open") && todo.action?.type !== "merge_pull_request");
-  }, [activeScope, federationTodos.projectTodos, federationTodos.sharedTodos.todos]);
+  }, [activeScope, federationTodos.projectTodos, federationTodos.sharedTodos.todos, fleet.entriesByProject, handoffs, scopedProjects, scopedRows]);
   const backlogStaleness = useMemo(
     () => partitionThreadTodosByStaleness(backlogTodos, factoryThreadStalenessByKey, {
       now: Date.now(),
@@ -1707,7 +1840,7 @@ function FactoryWorkspace(props: {
         showToast(`Opened PR for ${localItem.branch || localItem.title}`);
         const project = projectByKey.get(localItem.projectKey);
         if (project && online) {
-          void fleet.readProjects([project], { refresh: true });
+          void fleet.readProjects([project], { refresh: true, ...prReadScopeRef.current });
         }
       } else if (result.action) {
         showToast(`Updated workflow (${result.action.replace(/_/g, " ")})`);
@@ -1957,7 +2090,7 @@ function FactoryWorkspace(props: {
       ? props.projects
       : props.projects.filter((p) => p.key === nextScope);
     if (online && targets.length > 0) {
-      void fleet.readProjects(targets);
+      void fleet.readProjects(targets, prReadScopeRef.current);
     }
   }, [fleet, online, props.adding, props.pickerProjects, props.projects]);
 
@@ -1972,7 +2105,7 @@ function FactoryWorkspace(props: {
     const targets = props.projects.filter((p) => (
       (next.visibleKeys === null || next.visibleKeys.has(p.key)) && !wasVisible(p.key)
     ));
-    if (targets.length > 0) void fleet.readProjects(targets);
+    if (targets.length > 0) void fleet.readProjects(targets, prReadScopeRef.current);
   }, [activeSelectedKeys, fleet, online, projectKeys, props.projects]);
 
   const handleCycleScopeProject = useCallback((projectKey: string) => {
@@ -1999,7 +2132,7 @@ function FactoryWorkspace(props: {
           prev ? revealFactoryScopeProject(prev, project.key, [...projectKeys, project.key]) : prev
         ));
         const trackedProject: FactoryProjectOption = { ...project, tracked: true, requiresRegistration: undefined };
-        if (online) void fleet.readProjects([trackedProject]);
+        if (online) void fleet.readProjects([trackedProject], prReadScopeRef.current);
         props.onRefreshProjects();
         showToast(`Tracked ${project.label}`);
       },
@@ -2010,6 +2143,41 @@ function FactoryWorkspace(props: {
       setTrackingProjectKey(undefined);
     });
   }, [fleet, online, projectKeys, props, showToast, trackingProjectKey]);
+
+  const handleUntrackSidebarProject = useCallback((project: FactoryProjectOption) => {
+    if (trackingProjectKey || !props.autopilot) return;
+    setTrackingProjectKey(project.key);
+    setAutopilotError(undefined);
+    void props.autopilot({
+      action: "set_project_tracking",
+      projectKey: project.key,
+      tracked: false,
+    }).then(
+      () => {
+        delete syncedInventoryRef.current[project.key];
+        props.onMarkProjectUntracked(project.key);
+        setScopeFilter((prev) => {
+          if (!prev) return prev;
+          const nextInclude = prev.include.filter((key) => key !== project.key);
+          const nextExclude = prev.exclude.filter((key) => key !== project.key);
+          const nextFilter = nextInclude.length > 0 || nextExclude.length > 0
+            ? { include: nextInclude, exclude: nextExclude }
+            : undefined;
+          const remainingKeys = projectKeys.filter((key) => key !== project.key);
+          const nextScope = factoryScopeView(nextFilter, remainingKeys).scope;
+          writeFactoryViewPreferences({ scope: nextScope, scopeFilter: nextFilter });
+          return nextFilter;
+        });
+        props.onRefreshProjects();
+        showToast(`Stopped tracking ${project.label}`);
+      },
+      (cause) => {
+        setAutopilotError(cause instanceof Error ? cause.message : `Could not stop tracking ${project.label}.`);
+      },
+    ).finally(() => {
+      setTrackingProjectKey(undefined);
+    });
+  }, [projectKeys, props, showToast, trackingProjectKey]);
 
   const handleUpdateLocalPolicy = useCallback(async (projectKey: string, patch: FactoryLocalProjectPolicy) => {
     if (!props.autopilot) return;
@@ -2103,7 +2271,7 @@ function FactoryWorkspace(props: {
     }
     if (online && scopedProjects.length > 0) {
       const startedGen = coverageGenRef.current;
-      void fleet.readProjects(scopedProjects, { refresh: true }).then((ok) => {
+      void fleet.readProjects(scopedProjects, { refresh: true, ...prReadScopeRef.current }).then((ok) => {
         if (ok) {
           lastCoverageCoveredGenRef.current = Math.max(lastCoverageCoveredGenRef.current, startedGen);
           if (coverageGenRef.current === startedGen) {
@@ -2687,7 +2855,7 @@ function FactoryWorkspace(props: {
               compare: prNumber === undefined,
             });
           } else if (project) {
-            void fleet.readProjects([project], { refresh: true });
+            void fleet.readProjects([project], { refresh: true, ...prReadScopeRef.current });
           }
         }}
       />
@@ -2695,6 +2863,10 @@ function FactoryWorkspace(props: {
   };
 
   const briefProject = projectByKey.get(briefProjectKey ?? "") ?? primaryProject;
+  const untrackedSidebarProjects = useMemo(() => {
+    if (props.projects.length > 0) return undefined;
+    return partitionFactoryScopeProjects(props.pickerProjects).untrackedRepositories.map((group) => group.project);
+  }, [props.pickerProjects, props.projects.length]);
 
   const [federationPoliciesByRepo, setFederationPoliciesByRepo] = useState<
     Record<string, FactoryFederationRepositoryPolicySummary>
@@ -2787,6 +2959,7 @@ function FactoryWorkspace(props: {
           onSelectScope={handleSelectScope}
           onCycleScopeProject={handleCycleScopeProject}
           onTrackProject={handleTrackSidebarProject}
+          onUntrackProject={props.autopilot ? handleUntrackSidebarProject : undefined}
           trackingProjectKey={trackingProjectKey}
           onAddProject={props.adding?.add}
           addingProject={props.adding?.busy}
@@ -2824,6 +2997,17 @@ function FactoryWorkspace(props: {
                 runtime={mergedRuntimeById}
                 hideBots={hideBots}
                 onToggleHideBots={handleToggleHideBots}
+                showBots={showBots}
+                onToggleShowBots={handleToggleShowBots}
+                excludedBotCount={excludedBotCount}
+                showOtherAuthors={showOtherAuthors}
+                onToggleShowOtherAuthors={handleToggleShowOtherAuthors}
+                excludedOtherAuthorCount={excludedOtherAuthorCount}
+                untrackedProjects={untrackedSidebarProjects}
+                onTrackUntrackedProject={(key) => {
+                  const target = props.pickerProjects.find((p) => p.key === key);
+                  if (target) handleTrackSidebarProject(target);
+                }}
                 needsGroups={needsGroups}
                 showQuiet={showQuiet}
                 onToggleQuiet={() => setShowQuiet((open) => !open)}
@@ -2834,7 +3018,7 @@ function FactoryWorkspace(props: {
                 ))}
                 onRetryProject={(key) => {
                   const project = projectByKey.get(key);
-                  if (project) void fleet.readProjects([project], { refresh: true });
+                  if (project) void fleet.readProjects([project], { refresh: true, ...prReadScopeRef.current });
                 }}
                 onSelect={handleSelectQueueItem}
                 onMergeAll={() => props.setOverlay("mergeAll")}
@@ -2971,9 +3155,9 @@ function FactoryWorkspace(props: {
             <FactoryBacklogView
               scope={activeScope}
               selectedProjectKeys={activeSelectedKeys ?? undefined}
-              preFiltered={activeScope !== "all"}
+              preFiltered={true}
               projects={props.projects}
-              todos={activeScope === "all" ? (federationTodos.sharedTodos.todos ?? []) : federationTodos.projectTodos}
+              todos={backlogTodos}
               peerLabels={federationTodos.sharedTodos.peerLabels}
               disconnectedInstanceIds={federationTodos.sharedTodos.disconnectedInstanceIds}
               localInstanceId={federationTodos.localInstanceId}

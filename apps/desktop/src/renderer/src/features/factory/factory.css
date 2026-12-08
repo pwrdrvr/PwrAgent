@@ -6017,14 +6017,15 @@
 
 .factory-rail {
   position: relative;
-  display: grid;
-  grid-template-rows: minmax(0, 1fr) var(--factory-pacing-h);
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   border-right: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
 }
 
 .factory-rail__scroll {
+  flex: 1 1 0;
   overflow: auto;
   min-height: 0;
 }
@@ -6402,10 +6403,30 @@
 
 .factory-rail-empty__actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
+.factory-rail-scope-filters {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px 6px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.factory-rail-scope-filters .factory-rail-bot-filter {
+  margin-left: 0;
+}
+
 .factory-pacing {
+  flex: none;
+  height: var(--factory-pacing-h);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -7892,11 +7913,20 @@
   color: var(--text-primary);
 }
 
+.factory-scope-row-wrap {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
 /* A tracked project row cycles like the emoji chips: neutral → only these →
    hidden → neutral. Scoped to the list so it outranks the list's generic
    `> button` grid rule and keeps the label rows' box. */
-.factory-scope-menu__list > .factory-scope-row--filter {
+.factory-scope-menu__list > .factory-scope-row--filter,
+.factory-scope-row-wrap > .factory-scope-row--filter {
   display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
   gap: 10px;
   width: 100%;
   height: auto;
@@ -7909,9 +7939,46 @@
   text-align: left;
 }
 
-.factory-scope-menu__list > .factory-scope-row--filter:focus-visible {
+.factory-scope-row-wrap > .factory-scope-row--filter {
+  padding-right: 6px;
+}
+
+.factory-scope-menu__list > .factory-scope-row--filter:focus-visible,
+.factory-scope-row-wrap > .factory-scope-row--filter:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+.factory-scope-row__untrack {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.factory-scope-row__untrack:hover:not(:disabled) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.factory-scope-row__untrack:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.factory-scope-row__untrack:disabled {
+  opacity: 0.5;
+  cursor: progress;
 }
 
 .factory-scope-row__box {

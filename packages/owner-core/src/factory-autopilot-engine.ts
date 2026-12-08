@@ -65,6 +65,7 @@ export interface FactoryAutopilotStore {
     nextRun: FactoryRun,
     newObserveEntries: readonly FactoryObserveEntry[],
   ): void;
+  deleteRuns?(projectKey: string, runIds: readonly string[]): number;
   listObserveEntries(projectKey: string, sinceMs: number, limit?: number): FactoryObserveEntry[];
   resolveObserveEntry(
     projectKey: string,
@@ -2979,6 +2980,57 @@ export class FactoryAutopilotEngine {
     });
   }
 
+  /**
+   * Safely prunes unowned, zero-spend, passive `manual_pr` runs that have no
+   * bound PwrAgent threads and no active operator intent (pause/takeover/merge
+   * queue/conditional merge gate). Performs zero writes when nothing matches.
+   */
+  pruneUnownedManualPrRuns(input: {
+    projectKey: string;
+    repository?: string;
+    repositoryId?: string;
+    prNumbers?: ReadonlySet<number>;
+  }): FactoryRun[] {
+    if (input.prNumbers && input.prNumbers.size === 0) return [];
+    const existingRuns = this.store.listRuns(input.projectKey, 200);
+    const matching = existingRuns.filter((run) => {
+      if (!isPrunableOverbroadFactoryRun(run)) return false;
+      if (input.repository) {
+        const matchesRepo = input.repositoryId
+          ? factoryRunMatchesRepository(run, input.repository, input.repositoryId)
+          : run.repository.toLowerCase() === input.repository.toLowerCase();
+        if (!matchesRepo) return false;
+      }
+      if (input.prNumbers && (run.prNumber === undefined || !input.prNumbers.has(run.prNumber))) {
+        return false;
+      }
+      return true;
+    });
+    if (matching.length === 0) return [];
+    if (this.store.deleteRuns) {
+      this.store.deleteRuns(input.projectKey, matching.map((run) => run.id));
+      return matching;
+    }
+    const now = this.now();
+    for (const run of matching) {
+      if (run.status === "cancelled") continue;
+      this.store.saveRunAndObserveEntries(
+        run.revision,
+        {
+          ...run,
+          status: "cancelled",
+          blockerKind: undefined,
+          blockerReason: undefined,
+          activeSummary: "Withdrawn: outside Factory scope",
+          updatedAt: now,
+          revision: run.revision + 1,
+        },
+        [],
+      );
+    }
+    return matching;
+  }
+
   private computeGuards(
     projectKey: string,
     extra?: Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>,
@@ -2996,6 +3048,37 @@ export class FactoryAutopilotEngine {
       forgeAutomationPaused: extra?.forgeAutomationPaused,
     };
   }
+}
+
+/**
+ * True only when a persisted run is a passive `manual_pr` row with zero
+ * PwrAgent thread ownership, zero recorded spend, and no active operator action.
+ * Never returns true for issue/red-main runs, thread-linked runs, paused/taken-over
+ * runs, or runs armed in a merge queue / conditional merge gate.
+ */
+export function isPrunableOverbroadFactoryRun(run: FactoryRun): boolean {
+  if (run.source.kind !== "manual_pr") return false;
+  if (
+    run.threads?.spec
+    || run.threads?.builder
+    || run.threads?.verifier
+    || run.threads?.reviewer
+    || run.threads?.steward
+    || run.linkedThread
+  ) {
+    return false;
+  }
+  if (run.spendUsd > 0) return false;
+  if (run.status === "paused" || run.status === "taken_over") return false;
+  if (
+    run.clientMergeQueue?.status === "waiting"
+    || run.clientMergeQueue?.status === "merging"
+    || run.conditionalMergeGate?.status === "waiting_turn"
+    || run.conditionalMergeGate?.status === "waiting_review_and_ci"
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function startOfUtcDayMs(nowMs: number): number {

@@ -71,7 +71,11 @@ import { setSettledThreadsReleaser } from "./app-server/settled-thread-release";
 import { setLocalThreadSnooze } from "./app-server/thread-snooze-service";
 import { desktopThreadPullRequestMergeDeps } from "./pr-status/desktop-thread-pull-request-merge";
 import { mergeThreadPullRequest } from "./pr-status/thread-pull-request-merge";
-import { localFactoryOwner, trackedFactoryPath } from "./factory/factory-local-authority";
+import {
+  explicitlyTrackedFactoryPath,
+  isFactoryProjectTracked,
+  localFactoryOwner,
+} from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import { assertDesktopProviderAutomationAllowed } from "./settings/provider-automation-policy-service";
@@ -1067,6 +1071,20 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     },
     onTransition: dispatchAutopilotTransition,
+    onRunsPruned: (_projectKey, prunedRuns) => {
+      if (prunedRuns.length === 0) return;
+      getThreadTodoService().withdrawFactoryNotices({
+        runIds: prunedRuns.map((run) => run.id),
+        result: "Withdrawn: outside Factory scope",
+      });
+    },
+    onProjectUntracked: (projectKey, prunedRuns) => {
+      getThreadTodoService().withdrawFactoryNotices({
+        projectKey,
+        runIds: prunedRuns.map((run) => run.id),
+        result: "Withdrawn: project untracked from Factory",
+      });
+    },
     onError: (message, details) => mainLog.warn(message, details),
   }) : undefined;
   async function dispatchBackend(projectKey: string, isolatedBuilder = false): Promise<AppServerBackendKind> {
@@ -1086,6 +1104,24 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       return !getDesktopOverlayStore().readManagedSubAgentThreadKeysForOwners([key]).has(key);
     };
     const linked = run.prUrl && service.factoryNoticeThread(run.prUrl, (owner) => available(owner, true));
+    const hasBoundThread = Boolean(
+      linked
+      || run.linkedThread?.threadRef
+      || run.threads.builder
+      || run.threads.spec
+      || run.threads.steward
+      || run.threads.reviewer
+      || run.threads.verifier,
+    );
+    // Never materialize project-level To-do cards for unowned passive manual PR runs
+    // on projects that are not explicitly tracked in Factory.
+    if (
+      run.source.kind === "manual_pr"
+      && !hasBoundThread
+      && !isFactoryProjectTracked(run.projectKey, getDesktopConfigStore().read("factory"))
+    ) {
+      return false;
+    }
     return raiseFactoryRunNotice(getThreadTodoService(), run, { key, title, detail }, linked ? buildThreadUrl(linked) : undefined,
       linked ? undefined : available);
   }
@@ -1093,13 +1129,17 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     const scheduler = startFactoryInventoryScheduler({
       leaseHeld: () => federationLease.snapshot().leaseHeld && settings.isForgeEnabled("github"),
       list: async () => {
-        const tracking = getDesktopConfigStore().read("factory").tracking;
+        const factoryConfig = getDesktopConfigStore().read("factory");
         const launchpads = await getDesktopOverlayStore().listDirectoryLaunchpads();
         const rows = new Map(launchpads.map((row) => [row.directoryKey, row]));
-        const keys = new Set([...rows.keys(), ...Object.keys(tracking ?? {})]);
+        const keys = new Set([
+          ...rows.keys(),
+          ...Object.keys(factoryConfig.tracking ?? {}),
+          ...Object.keys(factoryConfig.projectPolicies ?? {}),
+        ]);
         return Array.from(keys).flatMap((key) => {
           const row = rows.get(key);
-          const directory = trackedFactoryPath(key, tracking?.[key], row);
+          const directory = explicitlyTrackedFactoryPath(key, factoryConfig, row);
           return directory && !row?.hiddenFromDirectoryList
             ? [{ key, label: row?.directoryLabel ?? directory, path: directory, tracked: true }] : [];
         });

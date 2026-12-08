@@ -44,7 +44,10 @@ import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-p
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
-import { trackedFactoryPath } from "../factory/factory-local-authority";
+import {
+  isFactoryProjectTracked,
+  trackedFactoryPath,
+} from "../factory/factory-local-authority";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import type {
   FactoryMergeRequest,
@@ -5763,7 +5766,7 @@ class DesktopAppServerService {
     const activity = createFactoryActivitySnapshot();
     const resolveSsh = createScopedSshResolver();
     const refreshedRepos = new Set<string>();
-    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh) => {
+    return readFactoryProjectsBatch(request, async (item, waitForReviewCoverage, refresh, scope) => {
       let project: Awaited<ReturnType<DesktopAppServerService["resolveFactoryProject"]>>;
       try {
         project = await this.resolveFactoryProject(item.projectKey, resolveSsh, {
@@ -5778,7 +5781,14 @@ class DesktopAppServerService {
       const repoKey = `${project.origin.host}/${project.origin.owner}/${project.origin.repo}`.toLowerCase();
       const shouldRefresh = refresh && !refreshedRepos.has(repoKey);
       const projection = await this.readFactoryProject(
-        { projectKey: item.projectKey, repository, waitForReviewCoverage, ...(shouldRefresh ? { refresh: true } : {}) },
+        {
+          projectKey: item.projectKey,
+          repository,
+          waitForReviewCoverage,
+          ...(shouldRefresh ? { refresh: true } : {}),
+          ...(scope.includeBots ? { includeBots: true } : {}),
+          ...(scope.includeOtherAuthors ? { includeOtherAuthors: true } : {}),
+        },
         { ...project, activity },
       );
       if (shouldRefresh && projection.inventory === "observed") refreshedRepos.add(repoKey);
@@ -5814,14 +5824,27 @@ class DesktopAppServerService {
     return this.backgroundPrPollingEnabled && projectAllowsForgePolling(getProjectForgeAutomationIndex().get(projectKey));
   }
 
-  /** Background observation reads forge facts only. */
+  /** Background observation reads forge facts and local/federated thread ownership only. */
   async readFactoryInventory(projectKey: string, active = () => true) {
     const project = await this.resolveFactoryProject(projectKey);
     if (project?.origin?.host !== "github.com" || project.origin.owner.includes("/")) return undefined;
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
     return collectFactoryProject({ projectKey, repository: project.origin.repo, refresh: true }, {
       forgeCache: this.factoryForgeCache,
       resolveProject: async () => project,
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      readLocalPrStates: (repository, pullRequests, now, resolved) =>
+        this.collectOwnedFactoryPrStates({
+          repository,
+          pullRequests,
+          now,
+          projectPath: resolved.path,
+          projectKey: resolved.projectKey,
+          coverageWaitUntil: 0,
+          readOnly: true,
+          includeFederatedThreads: true,
+          reviewsRef: { get: () => (reviews ??= createThreadReviewStorage()) },
+        }),
       readReview: () => undefined,
       github: (...args) => {
         if (!active()) throw new Error("Factory background polling paused.");
@@ -6283,7 +6306,8 @@ class DesktopAppServerService {
 
   async setFactoryProjectTracking(projectKey: string, tracked: boolean): Promise<void> {
     const config = getExistingDesktopConfigStore();
-    const tracking = config?.read("factory").tracking;
+    const factoryConfig = config?.read("factory");
+    const tracking = factoryConfig?.tracking;
     const remoteRepo = parseRemoteFactoryProjectKey(projectKey);
     if (remoteRepo) {
       const normalizedKey = `repo:${remoteRepo.repositoryKey}`;
@@ -6299,7 +6323,6 @@ class DesktopAppServerService {
     const launchpad = await store.getDirectoryLaunchpad({ directoryKey: projectKey });
 
     let candidatePath: string | undefined;
-    let registered = false;
     let fromPinnedOnly = false;
 
     if (launchpad) {
@@ -6310,7 +6333,6 @@ class DesktopAppServerService {
         && launchpad.federationTarget?.scope !== "remote"
       ) {
         candidatePath = launchpad.directoryPath;
-        registered = launchpad.registeredAt !== undefined;
       }
     }
 
@@ -6331,7 +6353,7 @@ class DesktopAppServerService {
       }
     }
 
-    if (!candidatePath && tracking?.[projectKey] === true) {
+    if (!candidatePath && isFactoryProjectTracked(projectKey, factoryConfig)) {
       candidatePath = trackedFactoryPath(projectKey, true);
     }
 
@@ -6357,7 +6379,7 @@ class DesktopAppServerService {
 
     if (!candidatePath) throw new Error("Select a local GitHub project.");
 
-    const currentTracked = fromPinnedOnly ? false : (tracking?.[projectKey] ?? registered);
+    const currentTracked = fromPinnedOnly ? false : isFactoryProjectTracked(projectKey, factoryConfig);
     const requiresRegistration = !currentTracked;
     if (requiresRegistration) {
       const origin = await this.readCachedFactoryOrigin(candidatePath);
@@ -6381,7 +6403,8 @@ class DesktopAppServerService {
     const store = this.getOverlayStore();
     const launchpads = await store.listDirectoryLaunchpads();
     const config = getExistingDesktopConfigStore();
-    const tracking = config?.read("factory").tracking;
+    const factoryConfig = config?.read("factory");
+    const tracking = factoryConfig?.tracking;
     const sidebarRows = [
       ...(config ? await readLocalNavigationDirectoryIndex() : this.lastDirectoriesByKey.values()),
     ];
@@ -6456,9 +6479,15 @@ class DesktopAppServerService {
         ...activityFor(row.key),
       });
     }
-    for (const [key, enabled] of Object.entries(tracking ?? {})) {
+    const configKeys = new Set([
+      ...Object.keys(tracking ?? {}),
+      ...Object.keys(factoryConfig?.projectPolicies ?? {}),
+    ]);
+    for (const key of configKeys) {
+      const enabled = isFactoryProjectTracked(key, factoryConfig);
       const folder = enabled && !seen.has(key) ? trackedFactoryPath(key, true) : undefined;
       if (folder) {
+        seen.add(key);
         projects.push({
           key,
           label: path.basename(folder),
@@ -6509,10 +6538,11 @@ class DesktopAppServerService {
         ...(cachedRepo?.repositoryKeys ?? []),
       ])];
       const linkedPrCount = repositoryKey ? linkedPrCountsByRepo.get(repositoryKey) : undefined;
-      const tracked = tracking?.[project.key] ?? project.registered;
+      const tracked = isFactoryProjectTracked(project.key, factoryConfig);
+      const requiresRegistration = !project.registered && !tracked;
       return {
         key: project.key, label: project.label, path: project.path, tracked,
-        ...(!tracked ? { requiresRegistration: true as const } : {}),
+        ...(requiresRegistration ? { requiresRegistration: true as const } : {}),
         ...(githubOrigin ? { origin: githubOrigin } : {}),
         ...(repositoryKey ? { repositoryKey } : {}),
         ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),

@@ -205,6 +205,14 @@ export interface FactoryQueueRailProps {
   runtime: Readonly<Record<string, FactoryQueueRuntimeEntry | undefined>>;
   hideBots?: boolean;
   onToggleHideBots?: (hide: boolean) => void;
+  showBots?: boolean;
+  onToggleShowBots?: (show: boolean) => void;
+  excludedBotCount?: number;
+  showOtherAuthors?: boolean;
+  onToggleShowOtherAuthors?: (show: boolean) => void;
+  excludedOtherAuthorCount?: number;
+  untrackedProjects?: readonly { key: string; label: string; slug?: string }[];
+  onTrackUntrackedProject?: (projectKey: string) => void;
   needsGroups: ReturnType<typeof groupFactoryRailNeeds>;
   showQuiet: boolean;
   onToggleQuiet: () => void;
@@ -225,6 +233,14 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
     runtime,
     hideBots = false,
     onToggleHideBots,
+    showBots,
+    onToggleShowBots,
+    excludedBotCount = 0,
+    showOtherAuthors = false,
+    onToggleShowOtherAuthors,
+    excludedOtherAuthorCount = 0,
+    untrackedProjects,
+    onTrackUntrackedProject,
     needsGroups: { visibleNeeds, quietNeeds, botNeedsCount },
     showQuiet,
     onToggleQuiet,
@@ -259,6 +275,12 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
   const prePrOpenCount = prePr.filter((item) => !isTombstonePhase(effectiveQueueRuntimeEntry(item, runtime[item.id], snoozeNow)?.phase)).length;
   const hasRemotePrePr = prePr.some((item) => Boolean(item.localItem?.peer));
   const waitingCount = readyOpenCount + needsOpenCount;
+  const effectiveShowBots = showBots ?? !hideBots;
+  const effectiveBotToggle = onToggleShowBots ?? (onToggleHideBots ? (show: boolean) => onToggleHideBots(!show) : undefined);
+  const showBotScopeControl = Boolean(effectiveBotToggle && (excludedBotCount > 0 || effectiveShowBots));
+  const showOtherAuthorsControl = Boolean(onToggleShowOtherAuthors && (excludedOtherAuthorCount > 0 || showOtherAuthors));
+  const hasScopeFilters = showBotScopeControl || showOtherAuthorsControl;
+  const showTrackPrompt = Boolean(untrackedProjects && untrackedProjects.length > 0);
   const isEmpty = ready.length === 0 && visibleNeeds.length === 0 && quietNeeds.length === 0 && botNeedsCount === 0 && prePr.length === 0;
 
   return (
@@ -266,28 +288,51 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
       <div className="factory-rail__scroll">
         {isEmpty ? (
           <div className="factory-rail-empty" data-testid="factory-queue-empty">
-            <h3>Inbox zero</h3>
-            <p>
-              {activeBackgroundCount > 0
-                ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
-                : "Nothing needs your decision right now."}
-            </p>
-            <div className="factory-rail-empty__actions">
-              <button
-                type="button"
-                className="button button--secondary factory-btn--sm"
-                onClick={() => onJumpBoard("kanban")}
-              >
-                View Board
-              </button>
-              <button
-                type="button"
-                className="button button--ghost factory-btn--sm"
-                onClick={() => onJumpBoard("timeline")}
-              >
-                Timeline
-              </button>
-            </div>
+            {showTrackPrompt ? (
+              <>
+                <h3>Choose repositories to watch</h3>
+                <p>Factory only watches projects you explicitly track. Pick a repository from your sidebar to begin.</p>
+                <div className="factory-rail-empty__actions">
+                  {untrackedProjects!.slice(0, 5).map((repo) => (
+                    <button
+                      key={repo.key}
+                      type="button"
+                      className="button button--secondary factory-btn--sm"
+                      onClick={() => onTrackUntrackedProject?.(repo.key)}
+                    >
+                      Track {repo.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <h3>Inbox zero</h3>
+                <p>
+                  {activeBackgroundCount > 0
+                    ? `${activeBackgroundCount} ${activeBackgroundCount === 1 ? "pull request is" : "pull requests are"} building in the background. Nothing needs you.`
+                    : excludedBotCount > 0 || excludedOtherAuthorCount > 0
+                      ? "Nothing of yours needs a decision right now."
+                      : "Nothing needs your decision right now."}
+                </p>
+                <div className="factory-rail-empty__actions">
+                  <button
+                    type="button"
+                    className="button button--secondary factory-btn--sm"
+                    onClick={() => onJumpBoard("kanban")}
+                  >
+                    View Board
+                  </button>
+                  <button
+                    type="button"
+                    className="button button--ghost factory-btn--sm"
+                    onClick={() => onJumpBoard("timeline")}
+                  >
+                    Timeline
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         ) : null}
 
@@ -329,7 +374,7 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
             <div className="factory-rail-section__head">
               <span>Needs you</span>
               <span className="factory-rail-section__count">{needsOpenCount}</span>
-              {botNeedsCount > 0 && onToggleHideBots ? (
+              {!onToggleShowBots && botNeedsCount > 0 && onToggleHideBots ? (
                 <label className="factory-rail-bot-filter" data-testid="factory-hide-bots">
                   <input
                     type="checkbox"
@@ -431,6 +476,35 @@ export function FactoryQueueRail(props: FactoryQueueRailProps) {
           </div>
         ) : null}
       </div>
+
+      {hasScopeFilters ? (
+        <div className="factory-rail-scope-filters" data-testid="factory-scope-filters">
+          {showBotScopeControl ? (
+            <label className="factory-rail-bot-filter" data-testid="factory-show-bots">
+              <input
+                type="checkbox"
+                checked={effectiveShowBots}
+                onChange={(event) => effectiveBotToggle?.(event.target.checked)}
+              />
+              <span>
+                {effectiveShowBots ? "Showing bots" : `Show bots (${excludedBotCount})`}
+              </span>
+            </label>
+          ) : null}
+          {showOtherAuthorsControl ? (
+            <label className="factory-rail-bot-filter" data-testid="factory-show-other-authors">
+              <input
+                type="checkbox"
+                checked={showOtherAuthors}
+                onChange={(event) => onToggleShowOtherAuthors?.(event.target.checked)}
+              />
+              <span>
+                {showOtherAuthors ? "Showing team PRs" : `Show team PRs (${excludedOtherAuthorCount})`}
+              </span>
+            </label>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="factory-pacing" data-testid="factory-pacing">
         <strong className="factory-num">{waitingCount}</strong>

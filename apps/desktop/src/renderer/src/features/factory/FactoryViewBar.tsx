@@ -106,6 +106,7 @@ export interface FactoryViewBarProps {
   /** One click on a tracked project: neutral → only these → hidden → neutral. */
   onCycleScopeProject?: (projectKey: string) => void;
   onTrackProject?: (project: FactoryProjectOption) => void;
+  onUntrackProject?: (project: FactoryProjectOption) => void;
   trackingProjectKey?: string;
   onAddProject?: () => void;
   addingProject?: boolean;
@@ -140,6 +141,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectScope,
     onCycleScopeProject,
     onTrackProject,
+    onUntrackProject,
     trackingProjectKey,
     onAddProject,
     addingProject,
@@ -462,7 +464,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                     : state === "exclude"
                       ? "stop filtering on it"
                       : anyIncluded ? "add it to the selection" : "show only this project";
-                  return (
+                  const isUntracking = trackingProjectKey === project.key;
+                  const rowButton = (
                     <button
                       key={project.key}
                       type="button"
@@ -488,6 +491,25 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
                         {metaText}
                       </span>
                     </button>
+                  );
+                  if (!onUntrackProject) return rowButton;
+                  return (
+                    <div key={project.key} className="factory-scope-row-wrap">
+                      {rowButton}
+                      <button
+                        type="button"
+                        className="factory-scope-row__untrack tooltip-target"
+                        data-testid="factory-scope-untrack"
+                        data-tooltip={`Stop tracking ${project.label} in Factory`}
+                        aria-label={`Untrack ${project.label}`}
+                        aria-disabled={isUntracking ? "true" : undefined}
+                        onClick={() => {
+                          if (!isUntracking) onUntrackProject(project);
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
                   );
                 })
               ) : trimmedQuery ? (

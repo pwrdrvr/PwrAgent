@@ -271,8 +271,14 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     const rail = screen.getByTestId("factory-queue-rail");
     expect(within(rail).queryByTestId("factory-repo-pill")).toBeNull();
 
-    // 4. Humans (#5083) sort strictly before Dependabot (#4255) in Needs you; Quiet 10d+ collapses #3910; Draft #3800 is in Drafts footer.
+    // 4. Bot PRs (#4255) are excluded by default; opting into Show bots reveals #4255 ranked strictly below human #5083; Quiet 10d+ collapses #3910; Draft #3800 is in Drafts footer.
     const needsSection = within(rail).getByRole("region", { name: "Needs you" });
+    expect(within(needsSection).getAllByTestId("factory-queue-row").map((row) => row.textContent)).toEqual([
+      expect.stringContaining("#5083"),
+    ]);
+    const showBotsToggle = screen.getByTestId("factory-show-bots");
+    expect(showBotsToggle).toHaveTextContent("Show bots (1)");
+    await act(async () => { fireEvent.click(showBotsToggle); });
     const needsRows = within(needsSection).getAllByTestId("factory-queue-row");
     expect(needsRows.map((row) => row.textContent)).toEqual([
       expect.stringContaining("#5083"),
@@ -309,9 +315,8 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     expect(riskTile).toHaveTextContent("Careful · Deps");
     expect(screen.getByRole("button", { name: /Deps \/ Config/i })).toBeVisible();
 
-    // Hide bots toggle removes #4255 from the rail and reduces Queue tab count.
-    const hideBots = screen.getByTestId("factory-hide-bots");
-    await act(async () => { fireEvent.click(hideBots); });
+    // Unchecking Show bots hides #4255 again and removes it from Queue focus.
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-show-bots")); });
     expect(within(rail).queryByText(/bump react from 18\.3\.1 to 19\.0\.0/i)).toBeNull();
 
     await waitFor(() => {
@@ -1215,5 +1220,123 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
       linearTeamKey: "LAB",
     });
     expect(onCommand).not.toHaveBeenCalledWith(expect.objectContaining({ action: "enroll" }));
+  });
+
+  it("requires explicit project opt-in when only untracked sidebar repos exist, excludes unowned bots/team PRs by default, supports opt-in toggles, and lets the operator untrack a repo", async () => {
+    const read = vi.fn(async (req: { projectKey: string; includeBots?: boolean; includeOtherAuthors?: boolean }) => {
+      const ownPr = makePr({
+        number: 6001,
+        title: "feat: operator PR",
+        activity: { author: "huntharo", isBot: false, checks: "failed", updatedAt: NOW - 3 * 60_000 },
+      });
+      const botPr = makePr({
+        number: 6002,
+        title: "chore(deps): bump eslint",
+        activity: { author: "dependabot[bot]", isBot: true, checks: "failed", updatedAt: NOW - 4 * 60_000 },
+      });
+      const teammatePr = makePr({
+        number: 6003,
+        title: "feat: teammate unrelated PR",
+        activity: { author: "teammate", isBot: false, checks: "failed", updatedAt: NOW - 5 * 60_000 },
+      });
+      const federatedPr = makePr({
+        number: 6004,
+        title: "feat: teammate PR owned by federated thread",
+        activity: { author: "teammate", isBot: false, checks: "failed", updatedAt: NOW - 2 * 60_000 },
+        localState: {
+          threads: [{
+            threadRef: "pwragent://thread/peer-6004?backend=codex&instanceId=peer-mac",
+            running: false,
+            snoozed: false,
+            settled: false,
+            instanceId: "peer-mac",
+            instanceLabel: "Mac Studio",
+            peerStatus: "connected",
+          }],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+        },
+      });
+      const pullRequests = [
+        ownPr,
+        ...(req.includeBots ? [botPr] : []),
+        ...(req.includeOtherAuthors ? [teammatePr] : []),
+        federatedPr,
+      ];
+      return {
+        ...makeProjection(pwrAgntProject.key, pullRequests),
+        viewerLogin: "huntharo",
+        excludedPullRequests: {
+          bots: req.includeBots ? 0 : 1,
+          otherAuthors: req.includeOtherAuthors ? 0 : 1,
+          prNumbers: [6002, 6003],
+        },
+      };
+    });
+
+    let projects: FactoryProjectOption[] = [
+      { ...pwrAgntProject, tracked: false },
+    ];
+    const autopilot = vi.fn(async (req: { action: string; projectKey?: string; tracked?: boolean }) => {
+      if (req.action === "set_project_tracking" && req.projectKey) {
+        projects = projects.map((p) => (
+          p.key === req.projectKey ? { ...p, tracked: Boolean(req.tracked) } : p
+        ));
+        return { ok: true };
+      }
+      return makeSnapshot(req.projectKey ?? pwrAgntProject.key, "off");
+    });
+
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: vi.fn(async () => projects),
+      readFactoryProject: read,
+      openFactoryThread: vi.fn(async () => undefined),
+      factoryAutopilot: autopilot,
+    });
+
+    render(<FactoryWindow />);
+
+    // 1. Untracked sidebar repo does NOT auto-read GitHub; empty state prompts explicit opt-in.
+    expect(await screen.findByText("Choose repositories to watch")).toBeVisible();
+    expect(read).not.toHaveBeenCalled();
+
+    // 2. One-click Track opts in and reads only in-scope PRs (operator #6001 + federated #6004).
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Track PwrAgnt" }));
+    });
+    const rail = await screen.findByTestId("factory-queue-rail");
+    await waitFor(() => {
+      expect(within(rail).getByText(/feat: operator PR/)).toBeVisible();
+      expect(within(rail).getByText(/feat: teammate PR owned by federated thread/)).toBeVisible();
+    });
+    expect(within(rail).queryByText(/bump eslint/)).toBeNull();
+    expect(within(rail).queryByText(/teammate unrelated PR/)).toBeNull();
+    expect(screen.getByTestId("factory-show-bots")).toHaveTextContent("Show bots (1)");
+    expect(screen.getByTestId("factory-show-other-authors")).toHaveTextContent("Show team PRs (1)");
+
+    // 3. Opting into Show bots and Show team PRs passes explicit opt-in flags and reveals them.
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-show-bots")); });
+    await waitFor(() => expect(within(rail).getByText(/bump eslint/)).toBeVisible());
+    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ includeBots: true }));
+    expect(read.mock.lastCall?.[0]?.includeOtherAuthors).toBeFalsy();
+
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-show-other-authors")); });
+    await waitFor(() => expect(within(rail).getByText(/teammate unrelated PR/)).toBeVisible());
+    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ includeBots: true, includeOtherAuthors: true }));
+
+    // 4. Scope menu exposes an Untrack action that calls set_project_tracking(false).
+    await act(async () => { fireEvent.click(screen.getByTestId("factory-scope")); });
+    const scopeDialog = await screen.findByTestId("factory-scope-menu");
+    await act(async () => {
+      fireEvent.click(within(scopeDialog).getByRole("button", { name: "Untrack PwrAgnt" }));
+    });
+    await waitFor(() => {
+      expect(autopilot).toHaveBeenCalledWith({
+        action: "set_project_tracking",
+        projectKey: pwrAgntProject.key,
+        tracked: false,
+      });
+    });
   });
 });
