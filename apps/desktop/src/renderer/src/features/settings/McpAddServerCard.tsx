@@ -1,0 +1,1317 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import type {
+  McpConnectionStatus,
+  ProbeMcpConnectionResponse,
+  TestMcpStdioConnectionResponse,
+} from "@pwragent/shared/contracts/mcp-connections";
+import { formatMcpCommandLine } from "@pwragent/shared/contracts/mcp-connections";
+import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
+import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
+import {
+  parseMcpPaste,
+  suggestMcpConnectionNameFromUrl,
+  type ParsedMcpConnectionDraft,
+} from "@pwragent/shared/mcp-paste-parser";
+import type { DesktopApi } from "../../lib/desktop-api";
+import { SegmentedControl } from "./SettingsLayout";
+import {
+  LocalCommandFields,
+  LocalCommandTestResult,
+  emptyLocalCommandDraft,
+  localCommandDraftFromCommandLine,
+  localCommandDraftFromParsedStdio,
+  localCommandDraftReady,
+  localCommandLaunchInput,
+  localCommandTestAllowsAddAnyway,
+  type LocalCommandDraft,
+} from "./LocalCommandConnectionForm";
+import {
+  RemoteConnectionFields,
+  appendOrFindRemoteHeader,
+  emptyRemoteConnectionDraft,
+  hasConfiguredOAuthClient,
+  hasFlaggedRemoteHeaders,
+  hasUnfilledSecretHeaders,
+  remoteConnectionDraftFromParsedRemote,
+  remoteHeadersInput,
+  remoteOAuthClientInput,
+  type RemoteConnectionDraft,
+} from "./RemoteConnectionFields";
+import { FormSecretInput } from "./FormSecretInput";
+import { describeFormSecret, secretStoreState } from "./secret-field-state";
+
+/**
+ * Adding an MCP server: one inline card at the top of the Installed list.
+ *
+ * Collapsed, it is the page's front door: one field and one button. Expanded,
+ * it holds one smart Server field (URL, unix:// or pipe:// address, command,
+ * JSON/TOML config, `claude/codex/gemini mcp add`), probes a URL on its own,
+ * and keeps exactly one forward action in a sticky footer. The primary is
+ * never disabled for validation: a click with something missing moves focus
+ * to it and says what it needs. Several connections may share one address
+ * (another account); only the same address under the same name is refused.
+ */
+
+type AddKind = "remote" | "local" | "batch";
+
+/** What another surface (import, a row's Add another account, the catalog) hands the card. */
+export type McpAddPrefill =
+  | {
+      kind: "remote";
+      serverUrl: string;
+      name?: string;
+      remoteDraft?: RemoteConnectionDraft;
+      ipcBearerToken?: string;
+      /** Header row whose value should take focus (an import's missing secret). */
+      focusHeaderKey?: string;
+      /** Focus Name with its text selected (Add another account). */
+      selectName?: boolean;
+    }
+  | { kind: "local"; localDraft: LocalCommandDraft; name?: string }
+  | { kind: "text"; text: string };
+
+export type McpAddRequest = { seq: number; prefill?: McpAddPrefill };
+
+type ProbeState = {
+  key: string;
+  seq: number;
+  result?: ProbeMcpConnectionResponse;
+};
+
+type BatchState = {
+  drafts: ParsedMcpConnectionDraft[];
+  selected: ReadonlySet<number>;
+  added: ReadonlySet<number>;
+  failed: Readonly<Record<number, string>>;
+};
+
+type Pending = "submit" | "test" | "create";
+
+const PROBE_IDLE_MS = 600;
+
+/** Electron wraps main-process errors; the operator should read only the cause. */
+export function cleanMcpErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw
+    .replace(/^Error invoking remote method '[^']+':\s*/, "")
+    .replace(/^(?:[A-Za-z]*Error:\s*)+/, "")
+    .trim() || "Something went wrong.";
+}
+
+/** Compare addresses the way the registry stores them, without its validation. */
+export function mcpAddressKey(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || isMcpIpcUrl(trimmed)) return trimmed;
+  try {
+    return new URL(trimmed).href;
+  } catch {
+    return trimmed;
+  }
+}
+
+/** A URL worth probing: a scheme and a host with a dot, loopback, or a local IPC address. */
+export function isProbeableMcpUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (/\s/.test(trimmed)) return false;
+  if (/^(unix|pipe):\/\/\S+/i.test(trimmed)) return true;
+  const match = /^https?:\/\/([^/?#]+)/i.exec(trimmed);
+  if (!match) return false;
+  const host = match[1]!.replace(/:\d+$/, "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || /^[^.]+\.[^.]+/.test(host);
+}
+
+function looksLikeUrlText(value: string): boolean {
+  return /^(https?|unix|pipe):\/\//i.test(value.trim());
+}
+
+/** Remote connections at the same address, ignoring the one being edited. */
+export function connectionsAtAddress(
+  connections: readonly McpConnectionStatus[],
+  serverUrl: string,
+): McpConnectionStatus[] {
+  const key = mcpAddressKey(serverUrl);
+  if (!key) return [];
+  return connections.filter((connection) => connection.kind === "remote" && mcpAddressKey(connection.serverUrl) === key);
+}
+
+/**
+ * A name for a new connection at an address that may already have some:
+ * `base`, or `base 2`, `base 3`… when one of them already uses it.
+ */
+export function suggestDistinctConnectionName(base: string, sameAddress: readonly McpConnectionStatus[]): string {
+  const taken = new Set(sameAddress.map((connection) => connection.displayName.trim().toLowerCase()));
+  const clean = base.trim();
+  if (!taken.has(clean.toLowerCase())) return clean;
+  for (let n = 2; ; n += 1) {
+    const candidate = `${clean} ${n}`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+}
+
+/**
+ * The headers worth sending: rows with a value, leaving out the empty
+ * `Bearer ` the card puts in after a 401 until a key is pasted after it.
+ */
+export function filledRemoteHeaders(draft: RemoteConnectionDraft) {
+  return remoteHeadersInput(draft.headers)
+    .filter((entry) => entry.value !== undefined && entry.value.trim() !== "" && !/^bearer$/i.test(entry.value.trim()));
+}
+
+function headersFingerprint(draft: RemoteConnectionDraft): string {
+  return JSON.stringify(filledRemoteHeaders(draft));
+}
+
+function issuerPinHost(probe: ProbeMcpConnectionResponse | undefined, draft: RemoteConnectionDraft): string | undefined {
+  if (!probe?.ok || probe.authMode !== "oauth" || !probe.issuer) return undefined;
+  const hasSecret = Boolean(draft.oauthClient.clientSecret.trim() || draft.oauthClient.storedSecret);
+  if (!hasSecret || draft.oauthClient.issuer.trim()) return undefined;
+  try {
+    if (new URL(probe.issuer).origin !== new URL(probe.serverUrl).origin) return new URL(probe.issuer).host;
+  } catch {
+    // A malformed issuer gets no pin offer.
+  }
+  return undefined;
+}
+
+function hostOf(value: string): string {
+  try {
+    return new URL(value).host || value;
+  } catch {
+    return value;
+  }
+}
+
+function draftSummaryLine(draft: ParsedMcpConnectionDraft): string {
+  return draft.kind === "remote"
+    ? draft.serverUrl
+    : formatMcpCommandLine({ command: draft.command, args: draft.args });
+}
+
+function draftTag(draft: ParsedMcpConnectionDraft): string {
+  if (draft.kind === "stdio") return "Command";
+  if (draft.transport === "ipc") return "Local IPC";
+  return draft.headers.length > 0 ? "API key" : "URL";
+}
+
+function draftHasPlaceholder(draft: ParsedMcpConnectionDraft): boolean {
+  return draft.kind === "remote"
+    ? draft.headers.some((entry) => entry.placeholder)
+    : draft.env.some((entry) => entry.placeholder);
+}
+
+function draftSecretCount(draft: ParsedMcpConnectionDraft): number {
+  if (draft.kind === "stdio") return draft.env.filter((entry) => entry.secret && !entry.placeholder).length;
+  return draft.headers.filter((entry) => entry.secret && !entry.placeholder).length
+    + (draft.oauthClient?.clientSecret ? 1 : 0)
+    + (draft.ipcBearerToken ? 1 : 0);
+}
+
+function draftBlocked(draft: ParsedMcpConnectionDraft): boolean {
+  if (draft.warnings.length > 0) return true;
+  if (draft.kind === "remote") {
+    return isGithubMcpServerUrl(draft.serverUrl)
+      || draft.headers.some((entry) => entry.placeholder || (entry.secret && !entry.value.trim()));
+  }
+  return draft.env.some((entry) => entry.placeholder || (entry.secret && !entry.value.trim()));
+}
+
+type StatusLine = {
+  tone: "ok" | "info" | "warn" | "err" | "busy";
+  tag?: string;
+  text: ReactNode;
+  action?: { label: string; run: () => void };
+};
+
+export function McpAddServerCard(props: {
+  desktopApi?: DesktopApi;
+  connections: readonly McpConnectionStatus[];
+  /** Another connection change is running on the page. */
+  busy: boolean;
+  githubAvailable: boolean;
+  request: McpAddRequest;
+  /** Called after a connection is created. The page reloads, reveals it and starts its sign-in. */
+  onAdded: (connection: McpConnectionStatus) => Promise<void>;
+  /** Called after a batch add created at least one connection. */
+  onBatchAdded: (added: McpConnectionStatus[]) => Promise<void>;
+  onOpenGithub: (name: string) => void;
+  onShowConnection: (connectionId: string) => void;
+}) {
+  const id = useId();
+  const rootRef = useRef<HTMLElement | null>(null);
+  const sourceRef = useRef<HTMLTextAreaElement>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const tokenRef = useRef<HTMLDivElement>(null);
+  const clientIdRef = useRef<HTMLInputElement>(null);
+  const primaryRef = useRef<HTMLButtonElement>(null);
+
+  const [open, setOpen] = useState(false);
+  const [kind, setKind] = useState<AddKind>("remote");
+  const [source, setSource] = useState("");
+  const [name, setName] = useState("");
+  /** The operator typed the name; nothing derived overwrites it after that. */
+  const [nameTouched, setNameTouched] = useState(false);
+  const [nameError, setNameError] = useState<string>();
+  const [remoteDraft, setRemoteDraft] = useState<RemoteConnectionDraft>(emptyRemoteConnectionDraft);
+  const [headersExpanded, setHeadersExpanded] = useState(false);
+  const [oauthExpanded, setOAuthExpanded] = useState(false);
+  const [oauthRevealed, setOAuthRevealed] = useState(false);
+  const [focusHeaderKey, setFocusHeaderKey] = useState<string>();
+  const [ipcToken, setIpcToken] = useState("");
+  const [probe, setProbe] = useState<ProbeState>();
+  const [localDraft, setLocalDraft] = useState<LocalCommandDraft>(emptyLocalCommandDraft);
+  const [localTest, setLocalTest] = useState<TestMcpStdioConnectionResponse>();
+  /** The pasted text a command was read from, so Use as URL can put it back. */
+  const [stdioUndo, setStdioUndo] = useState<string>();
+  const [batch, setBatch] = useState<BatchState>();
+  const [parseError, setParseError] = useState<string>();
+  const [pending, setPending] = useState<Pending>();
+  const [error, setError] = useState<string>();
+
+  const probeSeqRef = useRef(0);
+  const probeWaitersRef = useRef<Array<{ seq: number; resolve: (result: ProbeMcpConnectionResponse) => void }>>([]);
+  /** Probe without the idle wait: a paste, a blur, a pin, a submit. */
+  const probeNowRef = useRef(false);
+  /** Bumped to re-run the probe effect at once (leaving the Server field). */
+  const [probeKick, setProbeKick] = useState(0);
+
+  const disabled = props.busy || pending === "create" || pending === "test";
+  const urlKey = kind === "remote" && isProbeableMcpUrl(source)
+    ? `${mcpAddressKey(source)}\u0000${isMcpIpcUrl(source) ? "" : headersFingerprint(remoteDraft)}\u0000${remoteDraft.oauthClient.issuer.trim()}`
+    : undefined;
+  const probeResult = probe && probe.key === urlKey ? probe.result : undefined;
+  const probing = Boolean(urlKey && (!probe || probe.key !== urlKey || !probe.result));
+  const ipc = kind === "remote" && isMcpIpcUrl(source);
+
+  const sameAddress = useMemo(
+    () => kind === "remote" && isProbeableMcpUrl(source)
+      ? connectionsAtAddress(props.connections, probeResult?.ok ? probeResult.serverUrl : source)
+      : [],
+    [kind, probeResult, props.connections, source],
+  );
+
+  const reset = useCallback(() => {
+    probeSeqRef.current += 1;
+    setKind("remote");
+    setSource("");
+    setName("");
+    setNameTouched(false);
+    setNameError(undefined);
+    setRemoteDraft(emptyRemoteConnectionDraft());
+    setHeadersExpanded(false);
+    setOAuthExpanded(false);
+    setOAuthRevealed(false);
+    setFocusHeaderKey(undefined);
+    setIpcToken("");
+    setProbe(undefined);
+    setLocalDraft(emptyLocalCommandDraft());
+    setLocalTest(undefined);
+    setStdioUndo(undefined);
+    setBatch(undefined);
+    setParseError(undefined);
+    setError(undefined);
+  }, []);
+
+  // ---- probing ---------------------------------------------------------
+
+  const runProbe = useCallback(async (key: string, url: string, draft: RemoteConnectionDraft) => {
+    const api = props.desktopApi?.probeMcpConnection;
+    const seq = ++probeSeqRef.current;
+    setProbe({ key, seq });
+    let result: ProbeMcpConnectionResponse;
+    try {
+      if (!api) throw new Error("Checking MCP servers is unavailable in this build.");
+      const headers = isMcpIpcUrl(url) ? [] : filledRemoteHeaders(draft);
+      result = await api({
+        serverUrl: url.trim(),
+        ...(headers.length > 0 ? { headers } : {}),
+      });
+    } catch (caught) {
+      result = { ok: false, problem: "not_mcp", message: cleanMcpErrorMessage(caught) };
+    }
+    if (seq !== probeSeqRef.current) return;
+    setProbe({ key, seq, result });
+    const waiters = probeWaitersRef.current;
+    probeWaitersRef.current = [];
+    for (const waiter of waiters) waiter.resolve(result);
+  }, [props.desktopApi]);
+
+  useEffect(() => {
+    if (!open || !urlKey) return;
+    if (probe && probe.key === urlKey) return;
+    const delay = probeNowRef.current ? 0 : PROBE_IDLE_MS;
+    probeNowRef.current = false;
+    const url = source;
+    const draft = remoteDraft;
+    const timer = window.setTimeout(() => void runProbe(urlKey, url, draft), delay);
+    return () => window.clearTimeout(timer);
+    // The key already folds in source and the headers that matter.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, urlKey, probe, runProbe, probeKick]);
+
+  /** The probe for the current address: the one in flight, a finished one, or a new one. */
+  const awaitProbe = (fresh: boolean): Promise<ProbeMcpConnectionResponse> => {
+    if (probeResult && !fresh) return Promise.resolve(probeResult);
+    return new Promise((resolve) => {
+      if (fresh || !probe || probe.key !== urlKey) {
+        void runProbe(urlKey!, source, remoteDraft);
+      }
+      probeWaitersRef.current.push({ seq: probeSeqRef.current, resolve });
+    });
+  };
+
+  // Derived name and the forms a probe asks for.
+  useEffect(() => {
+    if (!probeResult?.ok) return;
+    if (!nameTouched) {
+      const base = probeResult.serverName?.trim() || suggestMcpConnectionNameFromUrl(probeResult.serverUrl);
+      setName(suggestDistinctConnectionName(base, connectionsAtAddress(props.connections, probeResult.serverUrl)));
+    }
+    if (probeResult.requiresCustomOAuthClient && !remoteDraft.oauthClient.clientId.trim()) {
+      setOAuthExpanded(true);
+      setOAuthRevealed(true);
+    }
+    if (probeResult.requiresHeaders) {
+      setHeadersExpanded(true);
+      if (!remoteDraft.headers.some((entry) => entry.value.trim())) {
+        const added = appendOrFindRemoteHeader(remoteDraft, "Authorization", "Bearer ", true);
+        setRemoteDraft(added.draft);
+        setFocusHeaderKey(added.key);
+      }
+    }
+    // Runs once per probe answer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [probeResult]);
+
+  // ---- opening and prefill ----------------------------------------------
+
+  const handledSeqRef = useRef(0);
+  useEffect(() => {
+    const request = props.request;
+    if (request.seq === 0 || request.seq === handledSeqRef.current) return;
+    handledSeqRef.current = request.seq;
+    const prefill = request.prefill;
+    if (prefill) {
+      reset();
+      if (prefill.kind === "text") {
+        // A search word is a start, not a paste: leave it in Server to finish.
+        applySourceText(prefill.text, false);
+      } else if (prefill.kind === "remote") {
+        setSource(prefill.serverUrl);
+        if (prefill.remoteDraft) {
+          setRemoteDraft(prefill.remoteDraft);
+          setOAuthExpanded(hasConfiguredOAuthClient(prefill.remoteDraft.oauthClient));
+          if (prefill.remoteDraft.headers.length > 0) setHeadersExpanded(true);
+        }
+        if (prefill.focusHeaderKey) setFocusHeaderKey(prefill.focusHeaderKey);
+        setIpcToken(prefill.ipcBearerToken ?? "");
+        if (prefill.name) {
+          setName(prefill.name);
+          setNameTouched(true);
+        }
+        probeNowRef.current = true;
+      } else {
+        setKind("local");
+        setLocalDraft(prefill.localDraft);
+        if (prefill.name) {
+          setName(prefill.name);
+          setNameTouched(true);
+        }
+      }
+    }
+    setOpen(true);
+    window.requestAnimationFrame(() => {
+      rootRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      if (prefill?.kind === "remote" && prefill.selectName) {
+        nameRef.current?.focus();
+        nameRef.current?.select();
+      } else if (!prefill || prefill.kind === "text") {
+        sourceRef.current?.focus();
+      }
+    });
+    // Only a new request opens the card.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.request.seq]);
+
+  // ---- the Server field --------------------------------------------------
+
+  /** Read text typed or pasted into Server. `parse` reads commands and configs; typing a URL does not need it. */
+  const applySourceText = (text: string, parse: boolean): void => {
+    setParseError(undefined);
+    setError(undefined);
+    setNameError(undefined);
+    const trimmed = text.trim();
+    if (!trimmed) {
+      setKind("remote");
+      setSource(text);
+      setBatch(undefined);
+      return;
+    }
+    if (looksLikeUrlText(trimmed) && !/\s/.test(trimmed)) {
+      setKind("remote");
+      setSource(text);
+      setBatch(undefined);
+      if (parse) {
+        probeNowRef.current = true;
+        // A name to start from; the server's own name replaces it when the probe has one.
+        if (!nameTouched && isProbeableMcpUrl(trimmed)) {
+          setName(suggestDistinctConnectionName(
+            suggestMcpConnectionNameFromUrl(trimmed),
+            connectionsAtAddress(props.connections, trimmed),
+          ));
+        }
+      }
+      return;
+    }
+    setSource(text);
+    if (!parse) return;
+    const parsed = parseMcpPaste(trimmed);
+    if (!parsed.ok) {
+      setParseError(parsed.error);
+      return;
+    }
+    if (parsed.drafts.length > 1) {
+      const selected = new Set<number>();
+      parsed.drafts.forEach((draft, index) => {
+        if (draftBlocked(draft)) return;
+        const clash = draft.kind === "remote" && connectionsAtAddress(props.connections, draft.serverUrl)
+          .some((connection) => connection.displayName.toLowerCase() === draft.suggestedName.trim().toLowerCase());
+        if (!clash) selected.add(index);
+      });
+      setKind("batch");
+      setBatch({ drafts: parsed.drafts, selected, added: new Set(), failed: {} });
+      return;
+    }
+    applyParsedDraft(parsed.drafts[0]!, trimmed, parsed.format === "stdio_command");
+  };
+
+  const applyParsedDraft = (draft: ParsedMcpConnectionDraft, original: string, commandLine: boolean) => {
+    if (!nameTouched) setName(draft.suggestedName);
+    if (draft.kind === "remote") {
+      setKind("remote");
+      setSource(draft.serverUrl);
+      const nextRemote = remoteConnectionDraftFromParsedRemote(draft);
+      setRemoteDraft(nextRemote);
+      setHeadersExpanded(nextRemote.headers.length > 0);
+      setOAuthExpanded(hasConfiguredOAuthClient(nextRemote.oauthClient));
+      setIpcToken(draft.ipcBearerToken ?? "");
+      probeNowRef.current = true;
+    } else {
+      setKind("local");
+      // A plain command line stays as the operator wrote it, quotes and all.
+      setLocalDraft((commandLine ? localCommandDraftFromCommandLine(original) : undefined)
+        ?? localCommandDraftFromParsedStdio(draft));
+      setLocalTest(undefined);
+      setStdioUndo(original);
+    }
+  };
+
+  const restoreAsUrl = () => {
+    const text = stdioUndo ?? "";
+    setStdioUndo(undefined);
+    setKind("remote");
+    setSource(text);
+    setLocalTest(undefined);
+    window.requestAnimationFrame(() => sourceRef.current?.focus());
+  };
+
+  const convertToLocal = (text: string) => {
+    const converted = localCommandDraftFromCommandLine(text);
+    if (!converted) return false;
+    setKind("local");
+    setLocalDraft(converted);
+    setLocalTest(undefined);
+    setStdioUndo(text);
+    return true;
+  };
+
+  // ---- submitting ---------------------------------------------------------
+
+  const focusLater = (node: { focus: () => void } | null | undefined) => {
+    window.requestAnimationFrame(() => node?.focus());
+  };
+
+  /** Focus Server with the caret after what is already there. */
+  const focusSource = () => {
+    window.requestAnimationFrame(() => {
+      const node = sourceRef.current;
+      if (!node) return;
+      node.focus();
+      node.setSelectionRange(node.value.length, node.value.length);
+    });
+  };
+
+  const resolvedName = (fallback: string | undefined) => (name.trim() || fallback?.trim() || "");
+
+  const checkNameClash = (displayName: string, serverUrl: string): boolean => {
+    const clash = connectionsAtAddress(props.connections, serverUrl)
+      .find((connection) => connection.displayName.trim().toLowerCase() === displayName.trim().toLowerCase());
+    if (!clash) return false;
+    setNameError(clash.displayName);
+    focusLater(nameRef.current);
+    return true;
+  };
+
+  const finishAdded = async (connection: McpConnectionStatus) => {
+    reset();
+    setOpen(false);
+    await props.onAdded(connection);
+  };
+
+  const submitRemote = async () => {
+    const api = props.desktopApi?.createMcpConnection;
+    if (!api) {
+      setError("Adding MCP connections is unavailable in this build.");
+      return;
+    }
+    if (!isProbeableMcpUrl(source)) {
+      setError(source.trim()
+        ? "That isn't a server address PwrAgent can reach. Use https://, unix:// or pipe://, or paste a command."
+        : "Enter a server URL or command.");
+      focusLater(sourceRef.current);
+      return;
+    }
+    if (!ipc && (hasFlaggedRemoteHeaders(remoteDraft.headers) || hasUnfilledSecretHeaders(remoteDraft.headers))) {
+      setHeadersExpanded(true);
+      setError("Finish the HTTP headers first.");
+      return;
+    }
+    setPending("submit");
+    // Try again: a failed answer is checked once more, then the add goes on.
+    const retry = Boolean(probeResult && !probeResult.ok
+      && probeResult.problem !== "looks_like_stdio" && probeResult.problem !== "github_server");
+    const result = await awaitProbe(retry);
+    setPending(undefined);
+    if (!result.ok) {
+      if (result.problem === "looks_like_stdio") {
+        convertToLocal(source);
+        return;
+      }
+      if (result.problem === "github_server" && props.githubAvailable) {
+        const carried = name.trim();
+        reset();
+        setOpen(false);
+        props.onOpenGithub(carried);
+        return;
+      }
+      // The status line says what failed; Try again checks once more.
+      return;
+    }
+    if (result.needsIpcBearer && !ipcToken.trim()) {
+      focusLater(tokenRef.current?.querySelector<HTMLElement>("input, textarea"));
+      return;
+    }
+    if (result.requiresHeaders) {
+      setHeadersExpanded(true);
+      const firstEmpty = remoteDraft.headers.find((entry) => !entry.value.trim() || entry.value.trim() === "Bearer");
+      if (firstEmpty) setFocusHeaderKey(firstEmpty.key);
+      return;
+    }
+    if (result.requiresCustomOAuthClient && !remoteDraft.oauthClient.clientId.trim()) {
+      setOAuthExpanded(true);
+      setOAuthRevealed(true);
+      focusLater(clientIdRef.current);
+      return;
+    }
+    if (issuerPinHost(result, remoteDraft)) return;
+    const displayName = resolvedName(result.serverName ?? suggestMcpConnectionNameFromUrl(result.serverUrl));
+    if (!displayName) {
+      setNameError("");
+      focusLater(nameRef.current);
+      return;
+    }
+    if (checkNameClash(displayName, result.serverUrl)) return;
+    setPending("create");
+    setError(undefined);
+    try {
+      const resultIpc = isMcpIpcUrl(result.serverUrl);
+      const headers = !resultIpc ? filledRemoteHeaders(remoteDraft) : [];
+      const oauthClient = !resultIpc && result.authMode === "oauth"
+        ? remoteOAuthClientInput(remoteDraft.oauthClient, false) ?? undefined
+        : undefined;
+      const response = await api({
+        displayName,
+        // The probe follows discovery redirects, so store where it landed.
+        serverUrl: result.serverUrl,
+        ...(!resultIpc && result.authMode === "none" ? { authMode: "none" as const } : {}),
+        ...(headers.length > 0 ? { headers } : {}),
+        ...(oauthClient ? { oauthClient } : {}),
+        ...(resultIpc && ipcToken.trim() ? { ipcBearerToken: ipcToken } : {}),
+      });
+      setPending(undefined);
+      await finishAdded(response.connection);
+    } catch (caught) {
+      setPending(undefined);
+      setError(`Couldn’t add ${displayName}: ${cleanMcpErrorMessage(caught)}`);
+    }
+  };
+
+  const testLocal = async (): Promise<TestMcpStdioConnectionResponse | undefined> => {
+    const api = props.desktopApi?.testMcpStdioConnection;
+    if (!api) return undefined;
+    setPending("test");
+    setError(undefined);
+    try {
+      const result = await api({ stdio: localCommandLaunchInput(localDraft) });
+      setLocalTest(result);
+      if (result.ok && !nameTouched && result.serverName) setName(result.serverName);
+      return result;
+    } catch (caught) {
+      setError(cleanMcpErrorMessage(caught));
+      return undefined;
+    } finally {
+      setPending(undefined);
+    }
+  };
+
+  const createLocal = async (fallbackName?: string) => {
+    const api = props.desktopApi?.createMcpConnection;
+    if (!api) {
+      setError("Adding MCP connections is unavailable in this build.");
+      return;
+    }
+    const displayName = resolvedName(fallbackName);
+    if (!displayName) {
+      setNameError("");
+      focusLater(nameRef.current);
+      return;
+    }
+    setPending("create");
+    setError(undefined);
+    try {
+      const response = await api({ displayName, stdio: localCommandLaunchInput(localDraft) });
+      setPending(undefined);
+      await finishAdded(response.connection);
+    } catch (caught) {
+      setPending(undefined);
+      setError(`Couldn’t add ${displayName}: ${cleanMcpErrorMessage(caught)}`);
+    }
+  };
+
+  const submitLocal = async () => {
+    if (!localCommandDraftReady(localDraft)) {
+      setError("Enter the command that starts the server.");
+      return;
+    }
+    const tested = localTest ?? await testLocal();
+    if (!tested?.ok) return;
+    await createLocal(tested.serverName);
+  };
+
+  const submitBatch = async () => {
+    const api = props.desktopApi?.createMcpConnection;
+    if (!batch || !api) return;
+    const chosen = batch.drafts
+      .map((draft, index) => ({ draft, index }))
+      .filter(({ index }) => batch.selected.has(index) && !batch.added.has(index));
+    if (chosen.length === 0) {
+      setError("Select at least one server to add.");
+      return;
+    }
+    setPending("create");
+    setError(undefined);
+    const added = new Set(batch.added);
+    const failed: Record<number, string> = {};
+    const created: McpConnectionStatus[] = [];
+    for (const { draft, index } of chosen) {
+      try {
+        const response = draft.kind === "remote"
+          ? await api({
+              displayName: draft.suggestedName,
+              serverUrl: draft.serverUrl,
+              ...(!isMcpIpcUrl(draft.serverUrl) && draft.headers.length > 0
+                ? { headers: draft.headers.map((entry) => ({ name: entry.name, secret: entry.secret, value: entry.value })) }
+                : {}),
+              ...(draft.oauthClient ? { oauthClient: draft.oauthClient } : {}),
+              ...(draft.ipcBearerToken ? { ipcBearerToken: draft.ipcBearerToken } : {}),
+            })
+          : await api({
+              displayName: draft.suggestedName,
+              stdio: {
+                command: draft.command,
+                args: draft.args,
+                ...(draft.cwd ? { cwd: draft.cwd } : {}),
+                env: draft.env.map((entry) => ({ name: entry.name, secret: entry.secret, value: entry.value })),
+              },
+            });
+        added.add(index);
+        created.push(response.connection);
+      } catch (caught) {
+        failed[index] = cleanMcpErrorMessage(caught);
+      }
+    }
+    setPending(undefined);
+    const remaining = batch.drafts.some((_, index) => batch.selected.has(index) && !added.has(index));
+    if (created.length > 0 && !remaining && Object.keys(failed).length === 0) {
+      reset();
+      setOpen(false);
+    } else {
+      setBatch({
+        ...batch,
+        added,
+        failed,
+        selected: new Set([...batch.selected].filter((index) => !added.has(index))),
+      });
+    }
+    if (created.length > 0) await props.onBatchAdded(created);
+  };
+
+  const submit = () => {
+    if (pending) return;
+    setError(undefined);
+    setNameError(undefined);
+    if (kind === "batch") {
+      void submitBatch();
+      return;
+    }
+    if (kind === "remote" && source.trim() && !looksLikeUrlText(source)) {
+      // A command or config typed, not pasted: read it now.
+      applySourceText(source, true);
+      const parsed = parseMcpPaste(source.trim());
+      if (!parsed.ok && !convertToLocal(source)) {
+        setError(parsed.error);
+        focusLater(sourceRef.current);
+      }
+      return;
+    }
+    if (kind === "local") {
+      void submitLocal();
+      return;
+    }
+    void submitRemote();
+  };
+
+  // ---- what the card says --------------------------------------------------
+
+  const pinHost = issuerPinHost(probeResult, remoteDraft);
+  const status = describeStatus();
+
+  function describeStatus(): StatusLine | undefined {
+    if (kind === "batch" && batch) {
+      const already = batch.drafts.filter((draft) => draft.kind === "remote"
+        && connectionsAtAddress(props.connections, draft.serverUrl)
+          .some((connection) => connection.displayName.toLowerCase() === draft.suggestedName.trim().toLowerCase())).length;
+      return {
+        tone: "info",
+        tag: "Config",
+        text: `Found ${batch.drafts.length} servers.${already ? ` ${already} ${already === 1 ? "is" : "are"} already added.` : ""}`,
+      };
+    }
+    if (kind === "local") {
+      if (localTest && !localTest.ok) return undefined;
+      return stdioUndo !== undefined
+        ? { tone: "info", tag: "Command", text: "Read from your paste.", action: { label: "Use as URL", run: restoreAsUrl } }
+        : undefined;
+    }
+    if (parseError) return { tone: "err", text: parseError };
+    if (!urlKey) return undefined;
+    const host = hostOf(source.trim());
+    if (probing) return { tone: "busy", text: `Checking ${host}…` };
+    const result = probeResult!;
+    if (!result.ok) {
+      if (result.problem === "looks_like_stdio") {
+        return { tone: "info", tag: "Command", text: "That looks like a command.", action: { label: "Use as local command", run: () => convertToLocal(source) } };
+      }
+      if (result.problem === "github_server") {
+        return { tone: "info", tag: "GitHub", text: "GitHub’s server is built in and uses your GitHub sign-in." };
+      }
+      return { tone: "err", text: result.message };
+    }
+    const label = result.serverName ?? host;
+    const tools = result.toolCount === undefined ? "" : ` · ${result.toolCount} tools`;
+    if (result.needsIpcBearer) {
+      return { tone: "warn", tag: "Local IPC", text: "Wants a session token. Approve a session in the server app and paste its token." };
+    }
+    if (result.requiresHeaders) {
+      const hasXApiKey = remoteDraft.headers.some((entry) => entry.name.trim().toLowerCase() === "x-api-key");
+      return {
+        tone: "warn",
+        tag: "API key",
+        text: `Answered ${result.httpStatus ?? 401} and offers no OAuth sign-in. Add the header its docs name.`,
+        ...(hasXApiKey ? {} : {
+          action: {
+            label: "Use X-Api-Key",
+            run: () => {
+              const withoutBlankBearer = {
+                ...remoteDraft,
+                headers: remoteDraft.headers.filter((entry) => !(entry.name === "Authorization" && entry.value.trim() === "Bearer")),
+              };
+              const added = appendOrFindRemoteHeader(withoutBlankBearer, "X-Api-Key", "", true);
+              setRemoteDraft(added.draft);
+              setFocusHeaderKey(added.key);
+            },
+          },
+        }),
+      };
+    }
+    if (result.headersAccepted) return { tone: "ok", tag: "API key", text: `Connected with your headers${tools}` };
+    if (pinHost) {
+      return {
+        tone: "warn",
+        tag: "OAuth · pin",
+        text: `Signs in at ${pinHost}, a different site.`,
+        action: {
+          label: `Pin ${pinHost}`,
+          run: () => {
+            probeNowRef.current = true;
+            setOAuthExpanded(true);
+            setRemoteDraft({ ...remoteDraft, oauthClient: { ...remoteDraft.oauthClient, issuer: result.issuer! } });
+          },
+        },
+      };
+    }
+    if (result.requiresCustomOAuthClient) {
+      const issuer = result.issuer ? hostOf(result.issuer) : "Its sign-in server";
+      return { tone: "warn", tag: "OAuth · client", text: `${issuer} doesn’t let apps register. Enter the client your admin issued.` };
+    }
+    if (result.authMode === "oauth") return { tone: "ok", tag: "OAuth", text: `${label} · signs in with your browser${tools}` };
+    if (isMcpIpcUrl(result.serverUrl)) return { tone: "info", tag: "Local IPC", text: `${label} · approve access in the server app${tools}` };
+    return { tone: "info", tag: "Open", text: `No sign-in${tools} · anyone with this address can use it` };
+  }
+
+  const primaryLabel = (() => {
+    if (pending === "submit") return "Adding…";
+    if (pending === "test") return "Starting…";
+    if (pending === "create") return "Adding…";
+    if (kind === "batch") {
+      const count = batch ? [...batch.selected].filter((index) => !batch.added.has(index)).length : 0;
+      return count === 1 ? "Add 1 server" : `Add ${count} servers`;
+    }
+    if (kind === "local") return "Add server";
+    if (probeResult && !probeResult.ok) {
+      if (probeResult.problem === "github_server" && props.githubAvailable) return "Set up GitHub";
+      if (probeResult.problem === "looks_like_stdio") return "Add server";
+      return "Try again";
+    }
+    if (probeResult?.ok && (probeResult.authMode === "none" || probeResult.headersAccepted || probeResult.requiresHeaders)) {
+      return "Add server";
+    }
+    return "Add & sign in";
+  })();
+
+  const statusId = `${id}-status`;
+  const footStatusId = `${id}-foot-status`;
+
+  // ---- rendering -------------------------------------------------------------
+
+  if (!open) {
+    return renderCollapsed();
+  }
+  return renderOpen();
+
+  function renderCollapsed() {
+    return (
+      <div
+        ref={(node) => {
+          rootRef.current = node;
+        }}
+        className="settings-mcp-add settings-mcp-add--collapsed"
+      >
+        <input
+          aria-label="Add an MCP server: URL, command, or config"
+          autoCapitalize="off"
+          autoComplete="off"
+          className="settings-input"
+          disabled={props.busy}
+          placeholder="Paste a server URL, command, or config"
+          spellCheck={false}
+          value=""
+          onChange={(event) => {
+            setOpen(true);
+            applySourceText(event.target.value, false);
+            focusSource();
+          }}
+          onPaste={(event) => {
+            const pasted = event.clipboardData.getData("text/plain");
+            if (!pasted) return;
+            event.preventDefault();
+            setOpen(true);
+            applySourceText(pasted, true);
+            focusSource();
+          }}
+        />
+        <button
+          className="button button--secondary"
+          disabled={props.busy}
+          type="button"
+          onClick={() => {
+            setOpen(true);
+            focusSource();
+          }}
+        >
+          Add server
+        </button>
+      </div>
+    );
+  }
+
+  function renderOpen() {
+    const multiLine = source.includes("\n") || kind === "batch";
+    const nameClash = nameError;
+    return (
+      <form
+        ref={(node) => {
+          rootRef.current = node;
+        }}
+        aria-labelledby={`${id}-title`}
+        className="settings-mcp-add"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <div className="settings-mcp-add__head">
+          <h3 className="settings-mcp-add__title" id={`${id}-title`}>Add MCP server</h3>
+          {kind === "batch" ? null : (
+            <SegmentedControl<"remote" | "local">
+              disabled={disabled}
+              label="Server type"
+              options={[
+                { label: "Server URL", meta: "HTTP or local IPC", value: "remote" },
+                { label: "Local command", meta: "Runs on this computer", value: "local" },
+              ]}
+              value={kind === "local" ? "local" : "remote"}
+              onChange={(next) => {
+                setError(undefined);
+                if (next === "local" && kind !== "local") {
+                  if (source.trim() && !looksLikeUrlText(source)) convertToLocal(source);
+                  else setKind("local");
+                } else if (next === "remote") {
+                  setKind("remote");
+                }
+              }}
+            />
+          )}
+        </div>
+
+        {kind === "local" ? (
+          <>
+            {status ? renderStatus(status) : null}
+            <LocalCommandFields
+              commit="add the connection"
+              desktopApi={props.desktopApi}
+              disabled={disabled}
+              draft={localDraft}
+              resolvedCommand={localTest?.ok ? localTest.command : undefined}
+              onChange={(next) => {
+                setLocalDraft(next);
+                // A test describes one launch, as a probe does one URL.
+                setLocalTest(undefined);
+              }}
+            />
+            {localTest ? <LocalCommandTestResult result={localTest} /> : null}
+          </>
+        ) : (
+          <div className="settings-mcp-add__field">
+            <label className="settings-mcp-add__label" htmlFor={`${id}-source`}>Server</label>
+            <div className="settings-mcp-add__control">
+              <textarea
+                ref={sourceRef}
+                aria-describedby={status ? statusId : `${id}-source-hint`}
+                autoCapitalize="off"
+                autoComplete="off"
+                className={`settings-input settings-mcp-add__source${multiLine ? " settings-mcp-add__source--multi" : ""}`}
+                disabled={disabled}
+                id={`${id}-source`}
+                placeholder="https://mcp.example.com/mcp"
+                rows={1}
+                spellCheck={false}
+                value={source}
+                onBlur={() => {
+                  if (kind === "remote" && source.trim() && !looksLikeUrlText(source)) applySourceText(source, true);
+                  else if (urlKey && (!probe || probe.key !== urlKey)) {
+                    probeNowRef.current = true;
+                    setProbeKick((value) => value + 1);
+                  }
+                }}
+                onChange={(event) => applySourceText(event.target.value, false)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                  if (event.metaKey || event.ctrlKey || !event.currentTarget.value.includes("\n")) {
+                    event.preventDefault();
+                    submit();
+                  }
+                }}
+                onPaste={(event) => {
+                  const pasted = event.clipboardData.getData("text/plain");
+                  if (!pasted) return;
+                  const target = event.currentTarget;
+                  const next = target.value.slice(0, target.selectionStart ?? target.value.length)
+                    + pasted
+                    + target.value.slice(target.selectionEnd ?? target.value.length);
+                  event.preventDefault();
+                  applySourceText(next, true);
+                }}
+              />
+              {status ? renderStatus(status) : (
+                <p className="settings-mcp-add__hint" id={`${id}-source-hint`}>
+                  URL, unix:// or pipe:// address, a command such as <code>npx -y @scope/server</code>, or a JSON/TOML config
+                </p>
+              )}
+              {sameAddress.length > 0 && kind === "remote" ? renderSameAddressNote() : null}
+            </div>
+          </div>
+        )}
+
+        {kind === "batch" && batch ? renderBatch(batch) : (
+          <div className="settings-mcp-add__field">
+            <label className="settings-mcp-add__label" htmlFor={`${id}-name`}>Name</label>
+            <div className="settings-mcp-add__control">
+              <input
+                ref={nameRef}
+                aria-describedby={nameClash !== undefined ? `${id}-name-error` : undefined}
+                aria-invalid={nameClash !== undefined ? true : undefined}
+                className="settings-input"
+                disabled={disabled}
+                id={`${id}-name`}
+                placeholder={kind === "local" ? "Project files" : "Atlassian"}
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setNameTouched(true);
+                  setNameError(undefined);
+                }}
+                onFocus={(event) => {
+                  if (!nameTouched && sameAddress.length > 0) event.currentTarget.select();
+                }}
+              />
+              {nameClash !== undefined ? (
+                <p className="settings-mcp-add__field-error" id={`${id}-name-error`} role="alert">
+                  {nameClash
+                    ? <>{nameClash} already uses this name for this address.</>
+                    : <>Name this connection.</>}
+                  {nameClash ? (
+                    <button
+                      className="settings-mcp-add__status-action"
+                      type="button"
+                      onClick={() => {
+                        setName(suggestDistinctConnectionName(name, sameAddress));
+                        setNameTouched(true);
+                        setNameError(undefined);
+                        focusLater(primaryRef.current);
+                      }}
+                    >
+                      Use &ldquo;{suggestDistinctConnectionName(name, sameAddress)}&rdquo;
+                    </button>
+                  ) : null}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        )}
+
+        {kind === "remote" && ipc ? (
+          <div className="settings-mcp-add__field">
+            <span className="settings-mcp-add__label">Token</span>
+            <div ref={tokenRef} className="settings-mcp-add__control">
+              <FormSecretInput
+                disabled={disabled}
+                label="Session bearer token (optional)"
+                value={ipcToken}
+                view={describeFormSecret(
+                  // A connection being added has nothing stored yet.
+                  secretStoreState(false),
+                  { dirty: ipcToken.trim().length > 0 },
+                  "add the connection",
+                )}
+                onChange={setIpcToken}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        {kind === "remote" && !ipc ? (
+          <div className="settings-mcp-add__sections">
+            <RemoteConnectionFields
+              clientIdInputRef={clientIdRef}
+              commit="add the connection"
+              desktopApi={props.desktopApi}
+              disabled={disabled}
+              draft={remoteDraft}
+              focusHeaderKey={focusHeaderKey}
+              headersDisclosure={{ expanded: headersExpanded, onToggle: () => setHeadersExpanded((value) => !value) }}
+              oauthExpanded={oauthExpanded}
+              oauthRequired={Boolean(probeResult?.ok && probeResult.requiresCustomOAuthClient)}
+              oauthRevealed={oauthRevealed}
+              onFocusHeaderHandled={() => setFocusHeaderKey(undefined)}
+              onChange={setRemoteDraft}
+              onToggleOAuthExpanded={() => {
+                setOAuthExpanded((value) => !value);
+                setOAuthRevealed(false);
+              }}
+            />
+          </div>
+        ) : null}
+
+        <div className="settings-mcp-add__foot">
+          {error ? (
+            <p className="settings-mcp-add__foot-status" id={footStatusId} role="alert">{error}</p>
+          ) : (
+            <p className="settings-mcp-add__foot-note">
+              {kind === "local"
+                ? "Runs on this computer as you."
+                : "Secrets stay in your keychain. Agents reach this server through PwrAgent."}
+            </p>
+          )}
+          <div className="settings-mcp-add__foot-actions">
+            <button
+              className="button button--ghost"
+              disabled={pending === "create"}
+              type="button"
+              onClick={() => {
+                reset();
+                setOpen(false);
+              }}
+            >
+              Cancel
+            </button>
+            {kind === "local" ? (
+              localCommandTestAllowsAddAnyway(localTest) ? (
+                <button
+                  className="button button--ghost"
+                  disabled={disabled}
+                  type="button"
+                  onClick={() => void createLocal()}
+                >
+                  Add anyway
+                </button>
+              ) : (
+                <button
+                  className="button button--ghost"
+                  // The command field says why it can't run (an open quote).
+                  disabled={disabled || !localCommandDraftReady(localDraft)}
+                  type="button"
+                  onClick={() => void testLocal()}
+                >
+                  Test
+                </button>
+              )
+            ) : null}
+            <button
+              ref={primaryRef}
+              aria-busy={pending ? true : undefined}
+              aria-describedby={error ? footStatusId : status ? statusId : undefined}
+              aria-disabled={pending || props.busy ? true : undefined}
+              className="button button--primary settings-mcp-add__primary"
+              type="submit"
+            >
+              {pending ? <span aria-hidden="true" className="settings-mcp-add__spinner" /> : null}
+              {primaryLabel}
+            </button>
+          </div>
+        </div>
+      </form>
+    );
+  }
+
+  function renderStatus(line: StatusLine) {
+    return (
+      <p
+        className={`settings-mcp-add__status settings-mcp-add__status--${line.tone}`}
+        id={statusId}
+        role={line.tone === "err" ? "alert" : "status"}
+      >
+        {line.tone === "busy" ? <span aria-hidden="true" className="settings-mcp-add__spinner" /> : null}
+        {line.tag ? <span className="settings-mcp-add__tag">{line.tag}</span> : null}
+        <span className="settings-mcp-add__status-text">{line.text}</span>
+        {line.action ? (
+          <button
+            className="settings-mcp-add__status-action"
+            disabled={disabled}
+            type="button"
+            onClick={line.action.run}
+          >
+            {line.action.label}
+          </button>
+        ) : null}
+      </p>
+    );
+  }
+
+  function renderSameAddressNote() {
+    const [first, ...rest] = sameAddress;
+    const oauth = !probeResult || (probeResult.ok && probeResult.authMode === "oauth");
+    return (
+      <p className="settings-mcp-add__note" role="status">
+        Already connected as <strong>{first!.displayName}</strong>
+        {rest.length === 1 ? <> and <strong>{rest[0]!.displayName}</strong></> : null}
+        {rest.length > 1 ? <> and {rest.length} more</> : null}
+        . Give this one its own name to sign in with another account.{" "}
+        <button
+          className="settings-mcp-add__status-action"
+          type="button"
+          onClick={() => props.onShowConnection(first!.id)}
+        >
+          Show it
+        </button>
+        {oauth ? (
+          <span className="settings-mcp-add__note-sub">
+            Your browser may still be signed in to the first account. Switch accounts on the sign-in page.
+          </span>
+        ) : null}
+      </p>
+    );
+  }
+
+  function renderBatch(state: BatchState) {
+    return (
+      <div aria-label="Servers in the paste" className="settings-mcp-add__batch" role="group">
+        {state.drafts.map((draft, index) => {
+          const added = state.added.has(index);
+          const sameName = draft.kind === "remote"
+            ? connectionsAtAddress(props.connections, draft.serverUrl)
+            : [];
+          const clash = sameName.find((connection) => connection.displayName.toLowerCase() === draft.suggestedName.trim().toLowerCase());
+          const other = !clash ? sameName[0] : undefined;
+          return (
+            <label key={`${draft.suggestedName}-${index}`} className="settings-mcp-add__batch-row">
+              <input
+                checked={state.selected.has(index) || added}
+                className="settings-mcp-paste__checkbox"
+                disabled={disabled || added || Boolean(clash)}
+                type="checkbox"
+                onChange={() => {
+                  const selected = new Set(state.selected);
+                  if (selected.has(index)) selected.delete(index);
+                  else selected.add(index);
+                  setBatch({ ...state, selected });
+                }}
+              />
+              <span className="settings-mcp-add__batch-main">
+                <span className="settings-mcp-add__batch-title">
+                  {draft.suggestedName}
+                  <span className="settings-mcp-add__tag">{added ? "Added" : draftTag(draft)}</span>
+                </span>
+                <code className="settings-mcp-add__batch-detail" title={draftSummaryLine(draft)}>
+                  {draftSummaryLine(draft)}
+                </code>
+                {clash ? (
+                  <span className="settings-mcp-add__batch-note">
+                    Same address and name as <strong>{clash.displayName}</strong>, skipped.
+                  </span>
+                ) : other ? (
+                  <span className="settings-mcp-add__batch-note">
+                    Already connected as <strong>{other.displayName}</strong>: added as another account.
+                  </span>
+                ) : null}
+                {draftHasPlaceholder(draft) ? (
+                  <span className="settings-mcp-add__batch-note">Placeholder value: replace it before adding.</span>
+                ) : null}
+                {draftSecretCount(draft) > 0 ? (
+                  <span className="settings-mcp-add__batch-note">
+                    {draftSecretCount(draft) === 1 ? "1 secret" : `${draftSecretCount(draft)} secrets`} kept in your keychain
+                  </span>
+                ) : null}
+                {draft.warnings.map((warning, warningIndex) => (
+                  <span key={warningIndex} className="settings-mcp-add__batch-note">{warning}</span>
+                ))}
+                {state.failed[index] ? (
+                  <span className="settings-mcp-add__batch-note settings-mcp-add__batch-note--err">{state.failed[index]}</span>
+                ) : null}
+              </span>
+            </label>
+          );
+        })}
+      </div>
+    );
+  }
+}

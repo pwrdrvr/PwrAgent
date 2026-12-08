@@ -554,23 +554,24 @@ export class McpConnectionRegistry {
     const serverUrl = normalizeMcpServerUrl(input.serverUrl);
     const table = this.readConnectionsTable();
     const current = this.readStoredConnections(table);
-    // One address, one connection. `uniqueId` only keeps the slug distinct,
-    // so nothing stopped the same endpoint being registered twice -- each
-    // row needing its own consent and appearing separately in every thread's
-    // picker. The agent tool makes that reachable without a person: a model
-    // that retries a `create` whose response it never saw writes a second row.
-    const duplicate = [
+    // A built-in owns its address: it has its own setup and one row.
+    const builtIn = [
       this.pwrSnapConnection(table),
       this.pwrGitConnection(table),
       this.sandboxerConnection(table),
       this.boatConnection(table),
-      ...current,
     ].find((connection) => connection.serverUrl === serverUrl);
-    if (duplicate) {
+    if (builtIn) {
       throw new Error(
-        `${duplicate.displayName} is already registered for that address.`,
+        `${builtIn.displayName} is already registered for that address.`,
       );
     }
+    // One address may hold several connections -- a second account, or other
+    // credentials -- because sign-ins are stored per connection id. The name
+    // is what tells them apart in every thread's picker, so the same address
+    // under the same name is still refused. That also keeps an agent that
+    // retries a `create` whose response it never saw from writing a second row.
+    assertDistinctNameForAddress(current, displayName, serverUrl);
     const id = this.uniqueId(displayName, current);
     const now = this.now();
     const ipc = isMcpIpcUrl(serverUrl);
@@ -730,6 +731,13 @@ export class McpConnectionRegistry {
         oauthClientChanged: false,
         authModeChanged: false,
       };
+    }
+    if (displayName !== target.displayName || serverUrlChanged) {
+      assertDistinctNameForAddress(
+        current.filter((connection) => connection.id !== target.id),
+        displayName,
+        serverUrl,
+      );
     }
     const {
       headers: _oldHeaders,
@@ -1014,6 +1022,27 @@ function readProjectToolApprovals(
 
 function readToolApproval(value: unknown): McpConnectionToolApproval {
   return isMcpConnectionToolApproval(value) ? value : "auto";
+}
+
+/**
+ * Refuse a connection whose address and name both match a stored one.
+ * Names compare without case or repeated spaces; addresses are normalized.
+ */
+function assertDistinctNameForAddress(
+  others: readonly McpConnectionRecord[],
+  displayName: string,
+  serverUrl: string,
+): void {
+  const key = displayName.toLowerCase();
+  const clash = others.find((connection) =>
+    connection.serverUrl === serverUrl
+    && connection.displayName.toLowerCase() === key,
+  );
+  if (clash) {
+    throw new Error(
+      `${clash.displayName} already uses this name for that address. Give the new connection a different name.`,
+    );
+  }
 }
 
 function normalizeDisplayName(value: string): string {
