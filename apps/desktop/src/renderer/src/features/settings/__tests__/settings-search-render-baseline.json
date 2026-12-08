@@ -1,0 +1,174 @@
+{
+  "about": [
+    "Attribution",
+    "Build",
+    "Changelog"
+  ],
+  "agent-presets": [
+    "Offer this preset in messaging"
+  ],
+  "applications": [
+    "Build track",
+    "Discovered hosts",
+    "Discovery mode",
+    "Updates"
+  ],
+  "archived": [
+    "Days untouched",
+    "Keep archives for days",
+    "Review idle threads"
+  ],
+  "environments": [
+    "Environments",
+    "Project"
+  ],
+  "experimental": [
+    "Arguments",
+    "Bridge check",
+    "Bridge program",
+    "Codex could not load the gate",
+    "Codex hook approval",
+    "Estimated parent-context savings",
+    "Model",
+    "Model API key",
+    "Model endpoint",
+    "Model key variable"
+  ],
+  "federation": [
+    "Accept peers here",
+    "Client name",
+    "Containment",
+    "Details",
+    "Direct over tailnet",
+    "Gateway",
+    "Gateway Enrollment",
+    "Gateway endpoint",
+    "Generate invite",
+    "Import invite",
+    "Invite access",
+    "Invite expires after",
+    "Invite imported",
+    "Pair a computer",
+    "Peer access",
+    "Short name",
+    "Tailscale Funnel",
+    "Tailscale Serve",
+    "Transfer password",
+    "Who can sign in"
+  ],
+  "general": [
+    "Agent notices per profile",
+    "Agent notices per thread",
+    "Appearance",
+    "Calm motion",
+    "Context moon",
+    "Dark theme",
+    "Info density",
+    "Light theme",
+    "Match Dock icon to theme",
+    "Raise low-contrast terminal text",
+    "Scheduled agent notices per thread",
+    "Sidebar text size",
+    "Theme",
+    "Transcript text size"
+  ],
+  "git": [
+    "Build track",
+    "Discovered hosts",
+    "Discovery mode",
+    "Saved hosts",
+    "Updates"
+  ],
+  "messaging/feishu": [
+    "Local Webhook Listener"
+  ],
+  "messaging/line": [
+    "Rich menu"
+  ],
+  "messaging/telegram": [
+    "Bot token",
+    "Connection name",
+    "Connection settings",
+    "Paired access",
+    "Replacement bot token",
+    "Telegram connections"
+  ],
+  "models": [
+    "Model catalog",
+    "Profile decisions",
+    "Provider overrides"
+  ],
+  "models/antigravity": [
+    "Detected paths",
+    "Google account",
+    "Runtime",
+    "Terms & privacy"
+  ],
+  "models/api-keys": [
+    "Legacy single-feature keys"
+  ],
+  "models/audio-transcription": [
+    "Apple on-device Speech"
+  ],
+  "models/claude": [
+    "Billing",
+    "Claude Code",
+    "Compact at (%)",
+    "Context budget (tokens)",
+    "Default context window",
+    "During a turn",
+    "Model",
+    "Models",
+    "Runtime",
+    "Unattended CLI jobs"
+  ],
+  "models/codex": [
+    "API key",
+    "Base URL",
+    "Build track",
+    "Compact at (%)",
+    "Context budget (tokens)",
+    "Context cap (tokens)",
+    "During a turn",
+    "Filter skills",
+    "ID",
+    "List the endpoint's models",
+    "Model",
+    "Name",
+    "OpenAI Codex",
+    "Runs locally",
+    "Tool discovery"
+  ],
+  "models/decision-jev": [
+    "Model id"
+  ],
+  "models/decision-local": [
+    "Model id"
+  ],
+  "models/grok": [
+    "Detected paths",
+    "Runtime"
+  ],
+  "models/kimi": [
+    "Current Kimi Code required",
+    "Install Kimi Code",
+    "Legacy Python kimi-cli ignored",
+    "Provider collision"
+  ],
+  "plugins": [
+    "Attach images in text pasted from Linear",
+    "Clean up Boat sandboxes when PRs close",
+    "Clean up Sandboxer sandboxes when PRs close",
+    "Keep my credentials out of Boat sandboxes"
+  ],
+  "troubleshooting": [
+    "Last capture"
+  ],
+  "updates": [
+    "Notify Agents"
+  ],
+  "worktrees": [
+    "Last sweep",
+    "Use for Codex threads too"
+  ]
+}

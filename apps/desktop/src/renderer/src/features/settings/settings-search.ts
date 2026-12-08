@@ -251,13 +251,16 @@ export type SettingsSearchResults = {
   total: number;
 };
 
+/** Longer queries (a paste) are scored on their start only. */
+export const SETTINGS_SEARCH_QUERY_LIMIT = 200;
+
 /** Matches, best first; ties keep nav order. */
 export function searchSettings(
   items: readonly SettingsSearchItem[],
   query: string,
   limit = 50,
 ): SettingsSearchResults {
-  const tokens = settingsSearchTokens(query);
+  const tokens = settingsSearchTokens(query.slice(0, SETTINGS_SEARCH_QUERY_LIMIT));
   const scored: Array<{ item: SettingsSearchItem; score: number; order: number }> = [];
   items.forEach((item, order) => {
     const score = scoreSettingsSearchItem(item, tokens);

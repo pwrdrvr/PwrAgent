@@ -44,19 +44,30 @@ export function flashRevealed(element: HTMLElement) {
 const revealTimers = new WeakMap<HTMLElement, number>();
 
 /** A search result for the open page to bring into view. */
-export type SettingsRevealRequest = SettingsRevealTarget & { id: number };
+export type SettingsRevealRequest = SettingsRevealTarget & {
+  id: number;
+  /**
+   * A field that has not rendered in time: its card reveals meanwhile, and
+   * the field still takes over if it renders before the request expires (a
+   * pane that loads its rows).
+   */
+  sectionFallback?: boolean;
+};
+
+/** Field and card each reveal a request at most once. */
+export type SettingsRevealClaim = `${number}:${"field" | "section"}`;
 
 type SettingsRevealContextValue = {
   request: SettingsRevealRequest | undefined;
-  /** True for the first caller per request id, so one result reveals once. */
-  claim: (id: number) => boolean;
+  /** True for the first caller per claim, so one result reveals once. */
+  claim: (key: SettingsRevealClaim) => boolean;
 };
 
 const SettingsRevealContext = createContext<SettingsRevealContextValue | null>(null);
 
 export function SettingsRevealProvider(props: {
   request: SettingsRevealRequest | undefined;
-  claim: (id: number) => boolean;
+  claim: (key: SettingsRevealClaim) => boolean;
   children: ReactNode;
 }) {
   const value = useMemo(
@@ -147,7 +158,7 @@ export function useSettingsFieldReveal(
     if (!request || !reveal || inField || request.kind !== "field" || request.label !== label) return;
     if (request.sectionSlug !== undefined && nearestSlug(scope) !== request.sectionSlug) return;
     const element = ref.current;
-    if (!element || !reveal.claim(request.id)) return;
+    if (!element || !reveal.claim(`${request.id}:field`)) return;
     expandSettingsRevealScopes(scope);
     // Not cancelled on cleanup: opening the card re-renders this field, and
     // a claimed request has to finish or nothing reveals it.
@@ -178,12 +189,18 @@ export function useSettingsSectionReveal(
     focusRef.current = focus;
   });
   useEffect(() => {
-    if (!request || !reveal || request.kind !== "section") return;
-    const matches = match.group
+    if (!request || !reveal) return;
+    // A card answers its own result, and stands in for a field that has not
+    // rendered in time.
+    const asFallback = request.kind === "field" && request.sectionFallback === true;
+    if (request.kind !== "section" && !asFallback) return;
+    const matches = asFallback
+      ? !match.group && request.sectionSlug !== undefined && request.sectionSlug === match.slug
+      : match.group
       ? request.group === true && request.label === match.title
       : request.group !== true
         && (request.sectionSlug !== undefined ? request.sectionSlug === match.slug : request.label === match.title);
-    if (!matches || !ref.current || !reveal.claim(request.id)) return;
+    if (!matches || !ref.current || !reveal.claim(`${request.id}:section`)) return;
     focusRef.current();
     flashRevealed(ref.current);
   }, [match.group, match.slug, match.title, ref, request, reveal]);

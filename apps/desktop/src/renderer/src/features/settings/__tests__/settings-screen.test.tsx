@@ -12930,18 +12930,39 @@ describe("SettingsScreen search", () => {
     expect(screen.getByRole("status")).toHaveTextContent("No settings match zzqx");
   });
 
-  it("moves the active result with the arrows and keeps focus in the field", () => {
+  it("moves the active result with the arrows, wrapping at either end, and keeps focus in the field", () => {
     render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
     typeSearch("codex");
     searchField().focus();
-    const [first, second] = options();
+    const all = options();
+    const [first, second] = all;
+    const last = all.at(-1)!;
     fireEvent.keyDown(searchField(), { key: "ArrowDown" });
     expect(searchField()).toHaveAttribute("aria-activedescendant", second!.id);
     expect(second).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
     fireEvent.keyDown(searchField(), { key: "ArrowUp" });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", last.id);
+    fireEvent.keyDown(searchField(), { key: "ArrowDown" });
     expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
     expect(searchField()).toHaveFocus();
+  });
+
+  it("leaves keys that compose text in an input method to the IME", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    typeSearch("codex");
+    searchField().focus();
+    const [first] = options();
+    // Enter commits a composed character; it must not open a result.
+    const enter = createEvent.keyDown(searchField(), { key: "Enter", isComposing: true });
+    fireEvent(searchField(), enter);
+    expect(enter.defaultPrevented).toBe(false);
+    fireEvent.keyDown(searchField(), { key: "Process", keyCode: 229 });
+    fireEvent.keyDown(searchField(), { key: "ArrowDown", isComposing: true });
+    expect(searchField()).toHaveAttribute("aria-activedescendant", first!.id);
+    expect(screen.getByRole("navigation", { name: "Settings sections" })).toBeInTheDocument();
+    expect(options()[0]).not.toHaveClass("is-opened");
   });
 
   it("opens a result's page, opens its collapsed card, and puts focus on the setting", async () => {

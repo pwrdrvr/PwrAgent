@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  SETTINGS_SEARCH_QUERY_LIMIT,
   buildSettingsSearchItems,
   normalizeSettingsSearchText,
   scoreSettingsSearchItem,
@@ -94,6 +95,13 @@ describe("searchSettings", () => {
       expect(searchSettings(items, query.toUpperCase()).results.map((item) => item.id)).toEqual(plain);
       expect(searchSettings(items, ` ${query.split(" ").join(" — ")}! `).results.map((item) => item.id)).toEqual(plain);
       expect(searchSettings(items, query.normalize("NFD")).results.map((item) => item.id)).toEqual(plain);
+    }));
+  });
+
+  it("scores a pasted wall of text on its start only", () => {
+    fc.assert(fc.property(corpusArbitrary, phrase, (items, query) => {
+      const head = query.padEnd(SETTINGS_SEARCH_QUERY_LIMIT, " ");
+      expect(searchSettings(items, `${head}${"zz ".repeat(5_000)}`)).toEqual(searchSettings(items, head));
     }));
   });
 

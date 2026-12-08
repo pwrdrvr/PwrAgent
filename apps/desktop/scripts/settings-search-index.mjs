@@ -533,10 +533,16 @@ export function buildSettingsSearchIndex() {
           };
         } else if (fieldTags.has(tag)) {
           emitField(opening, fieldTags.get(tag), context);
+        } else if (tag === "SettingsSectionStack") {
+          // A pane names its page in its id, `<section>-<page>`
+          // (`models-decision-local`), even where the branch that renders it
+          // is not a `focus === "…"` test this can read.
+          const paneId = literalOf(attributeExpression(opening, "paneId"));
+          if (paneId !== undefined) inner = { ...context, pane: paneId };
         }
         const child = resolve(tag, component.rel);
         if (child && child !== component && !fieldTags.has(tag)) {
-          edges.push({ parent: component.id, child: child.id, context: sectionTag ? inner : context });
+          edges.push({ parent: component.id, child: child.id, context: inner });
         }
         for (const property of opening.attributes.properties) {
           if (!ts.isJsxAttribute(property) || !property.initializer) continue;
@@ -633,9 +639,13 @@ export function buildSettingsSearchIndex() {
     return placements;
   };
   function place(parent, context) {
+    const section = context.route ?? parent.section;
+    const panePage = section !== undefined && context.pane?.startsWith(`${section}-`)
+      ? context.pane.slice(section.length + 1)
+      : undefined;
     return {
-      section: context.route ?? parent.section,
-      page: context.page !== undefined ? context.page : parent.page,
+      section,
+      page: context.page !== undefined ? context.page : panePage ?? parent.page,
       card: context.section ?? parent.card,
       requires: context.requires ?? parent.requires,
     };

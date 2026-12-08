@@ -50,6 +50,9 @@ describe("the Settings search index", () => {
     // local (`hasAntigravitySetup`) or written out.
     { kind: "field", label: "Google account", section: "models", page: "antigravity" },
     { kind: "field", label: "Install Kimi Code", section: "models", page: "kimi" },
+    // A page named only by its pane id, `models-decision-local`: the branch
+    // that renders it looks the provider up rather than testing `focus`.
+    { kind: "field", label: "API key", section: "models", page: "decision-local", sectionSlug: "decision-local-connection" },
     // The fall-through section of SettingsSectionBody.
     { kind: "section", label: "New thread defaults", section: "models" },
     { kind: "field", label: "Theme", section: "general", sectionSlug: "appearance", keywords: ["dark mode", "light mode", "appearance"] },

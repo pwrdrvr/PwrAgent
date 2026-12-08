@@ -212,10 +212,11 @@ export function useSettingsSearchListState(results: readonly SettingsSearchItem[
     activeIndex: clamped,
     activeOptionId: clamped >= 0 ? settingsSearchOptionId(listboxId, clamped) : undefined,
     setActiveIndex,
-    /** Arrow keys move the active result; Home and End stay in the text. */
+    /** Arrow keys move the active result and wrap at either end; Home and
+     *  End stay in the text. */
     move: (delta: number) => {
       if (count === 0) return;
-      setActiveIndex(Math.max(0, Math.min(count - 1, clamped + delta)));
+      setActiveIndex((((clamped + delta) % count) + count) % count);
     },
     reset: () => setActiveIndex(0),
   };

@@ -4,7 +4,9 @@ The search field under Exit Settings finds a page, a card or a single
 setting, opens its page, and brings the setting into view: its card opens if
 it was collapsed, it scrolls under the card's pinned header, its control takes
 focus, and it is outlined for a moment (the same outline as a revealed
-connection row on Plugins & MCPs).
+connection row on Plugins & MCPs). A setting a pane renders late (rows
+that load) has its card revealed after 1.2 s, and takes the reveal over when
+it appears, for up to 5 s.
 
 ## Where the index comes from
 
@@ -21,7 +23,11 @@ settings panes' JSX and writes
   branches, followed down every component a pane renders;
 - the page, in a pane that takes the route's sub as `focus` (AI Providers,
   Messaging): `focus === "telegram"` is Telegram's page, `!focus` the hub, and
-  a bare `focus` every agent's page.
+  a bare `focus` every agent's page. Inside an agent's page,
+  `entry.registryId === "kimi"` (directly or through a local constant) narrows
+  it to that agent. Where neither reads, a literal `SettingsSectionStack`
+  `paneId` of the form `<section>-<page>` (`models-decision-local`) names the
+  page.
 
 Settings inside a dialog (`role="dialog"`, `aria-modal`) are skipped: no route
 opens them.
@@ -44,6 +50,22 @@ checked-in file is stale, or when the generator reports a problem:
   from a row, not a route).
 - **An exemption with nothing left to excuse.** Remove it.
 
+`settings-search-render.test.tsx` then checks the routing against the real
+panes. It renders every page the index names with the shared default
+snapshot (`test/settings-snapshot.ts`) and looks for each entry there. Settings
+that show only in another state (a signed-in connection, a loaded catalog)
+are listed in `settings-search-render-baseline.json`. The test fails when an
+entry newly fails to render, which is how a wrong page shows up, and when a
+baseline line starts rendering. After checking the change is intended,
+rewrite the baseline:
+
+```bash
+UPDATE_SETTINGS_SEARCH_RENDER_BASELINE=1 pnpm test \
+  apps/desktop/src/renderer/src/features/settings/__tests__/settings-search-render.test.tsx
+```
+
+A setting that waits on a state should also say so with `searchRequires`.
+
 ## Props a field can add
 
 Both are read from the source by the generator; nothing reads them at
@@ -64,7 +86,8 @@ runtime.
 and `/` outside a text field focus the search. The field is an ARIA combobox
 over a `listbox`: focus stays in the field, the arrows move
 `aria-activedescendant`, Enter opens the active result, and Escape clears the
-query. The results take the section list's place in its lane, so the lane is
+query. Keys an input method is composing with are left to it, and the arrows
+wrap at either end. Only the first 200 characters of a query are scored. The results take the section list's place in its lane, so the lane is
 their fixed box and the field never moves (`renderer-layout/settings-nav.spec.ts`).
 The lane and its options are `tabIndex={-1}`, as `Select`'s list is: never Tab
 stops, since the field's arrows reach and scroll to every option.
