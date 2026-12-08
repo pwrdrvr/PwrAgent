@@ -860,10 +860,13 @@ test.describe("federation remote window", () => {
       await gateway.stop();
       await remoteRow.click();
       await expect(
-        window.locator(".federation-disconnected-banner"),
+        window.locator(".composer__queued--unavailable"),
       ).toBeVisible({ timeout: 30_000 });
+      await expect(
+        window.locator(".federation-disconnected-banner"),
+      ).toHaveCount(0);
       // Peer readiness suspends hydration before IPC, so the expected outage
-      // state is the reconnecting banner without a raw handler exception.
+      // state is the composer's reconnecting notice without a raw handler exception.
       await expect(window.locator(".transcript-error")).toHaveCount(0);
 
       await localRow.click();
@@ -872,7 +875,7 @@ test.describe("federation remote window", () => {
       await gateway.restart();
       await gateway.waitForNextConnection(90_000);
       await expect(
-        window.locator(".federation-disconnected-banner"),
+        window.locator(".composer__queued--unavailable"),
       ).toHaveCount(0, { timeout: 60_000 });
 
       await remoteRow.click();
@@ -1505,20 +1508,20 @@ test.describe("federation remote window", () => {
       // operator can inspect, copy, and revise text while reconnecting.
       await gateway.stop();
       await expect(
-        remote.locator(".federation-disconnected-banner"),
+        remote.locator(".composer__queued--unavailable"),
       ).toBeVisible({ timeout: 30_000 });
-      await expect(remote.locator(".app-main")).toHaveClass(
-        /app-main--federation-disconnected/,
-      );
       await expect(
         remote.locator(".federation-disconnected-banner"),
+      ).toHaveCount(0);
+      await expect(
+        remote.locator(".composer__queued--unavailable"),
+      ).toContainText("Gateway is unreachable");
+      await expect(
+        window.locator(".composer__queued--unavailable"),
       ).toContainText("Gateway is unreachable");
       await expect(
         window.locator(".federation-disconnected-banner"),
-      ).toContainText("Gateway is unreachable");
-      await expect(window.locator(".app-main")).toHaveClass(
-        /app-main--federation-disconnected/,
-      );
+      ).toHaveCount(0);
       await expect(
         remote.locator(".composer-tiptap-input__editor"),
       ).toHaveAttribute("contenteditable", "true", { timeout: 15_000 });
@@ -1531,21 +1534,15 @@ test.describe("federation remote window", () => {
 
       // Recovery: the same identity returns on the same port; the client
       // reconnects on its own backoff and the window heals without a
-      // reload — banner gone, remote threads back.
+      // reload — notice gone, remote threads back.
       await gateway.restart();
       await gateway.waitForNextConnection(90_000);
       await expect(
-        remote.locator(".federation-disconnected-banner"),
+        remote.locator(".composer__queued--unavailable"),
       ).toHaveCount(0, { timeout: 60_000 });
-      await expect(remote.locator(".app-main")).not.toHaveClass(
-        /app-main--federation-disconnected/,
-      );
       await expect(
-        window.locator(".federation-disconnected-banner"),
+        window.locator(".composer__queued--unavailable"),
       ).toHaveCount(0);
-      await expect(window.locator(".app-main")).not.toHaveClass(
-        /app-main--federation-disconnected/,
-      );
       await expect(
         remote.locator(".thread-row__title", {
           hasText: "Remote gateway thread one",

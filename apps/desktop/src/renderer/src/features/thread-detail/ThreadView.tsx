@@ -162,6 +162,11 @@ import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation } from "../.
 import { useTranscriptWindow } from "./useTranscriptWindow";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
+import {
+  resolveThreadViewOfflineNotices,
+  type RemotePeerOfflineNotice,
+  type RemotePeerOfflineState,
+} from "../../lib/federation-peer-offline";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
 import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
@@ -826,6 +831,15 @@ export type ThreadViewProps = {
   composerDraftStore?: ComposerDraftStore;
   composerImplementation?: DesktopChatReplyComposer;
   desktopApi?: DesktopApi;
+  /**
+   * Unscoped local-instance API for window chrome (`ThreadHeader` /
+   * `ThreadPlaceholderHeader` -> `FederationStatusControl`, `MessagingStatusBar`)
+   * and local display metadata. Stays live even when `desktopApi` is suspended
+   * because the focused remote thread's peer is offline or Federation is stopped.
+   */
+  localDesktopApi?: DesktopApi;
+  /** Set when the active remote peer cannot be reached (or Federation is stopped). */
+  remotePeerOffline?: RemotePeerOfflineState;
   initialLoadDurationMs?: number;
   launchpadError?: string;
   onClearLaunchpadError?: () => void;
@@ -1554,7 +1568,9 @@ export function ThreadView(props: ThreadViewProps) {
     threadKey: threadTodoKey,
   });
   const transcriptThreadLinkSource = useTranscriptLinkSource(selectedThread, transcriptThreadLinkTarget, props.activeFederationOwnerLabel);
-  const celestialIcons = useCelestialIcons({ desktopApi: props.desktopApi });
+  const celestialIcons = useCelestialIcons({
+    desktopApi: props.localDesktopApi ?? props.desktopApi,
+  });
   // Owning instance's identity mark: remote threads show their instance's
   // icon, local threads (and the local viewer) show the local icon.
   const celestialWatermarkIcon = celestialIcons.iconFor(
@@ -3168,9 +3184,13 @@ export function ThreadView(props: ThreadViewProps) {
         (backend) => backend.kind === composerLaunchpad.backend
       )
     : undefined;
-  const launchpadMachineOffline = composerLaunchpad
-    ? describeLaunchpadMachineOffline(props.launchpadMachine)
-    : undefined;
+  const offlineNotices = resolveThreadViewOfflineNotices(
+    props,
+    Boolean(composerLaunchpad),
+    launchpadBackend,
+    selectedThreadBackend,
+    composerLaunchpad ? describeLaunchpadMachineOffline(props.launchpadMachine) : undefined,
+  );
   const selectedLaunchpadCodexEnvironment =
     composerLaunchpad?.codexEnvironmentOptions?.find(
       (environment) => environment.id === composerLaunchpad.codexEnvironmentId,
@@ -3396,20 +3416,9 @@ export function ThreadView(props: ThreadViewProps) {
         draftStore={props.composerDraftStore}
         directory={props.selectedDirectory}
         directories={props.directories}
-        disabled={
-          composerLaunchpad
-            ? props.launchpadConfigurationReady === false
-              || !launchpadBackend?.available
-              || launchpadMachineOffline !== undefined
-            : props.composerDisabled
-        }
+        {...offlineNotices.composerProps}
         threadConfigurationReady={composerLaunchpad ? undefined : props.threadConfigurationReady}
         threadConfigurationPreview={composerLaunchpad ? undefined : props.threadConfigurationPreview}
-        unavailableReason={
-          composerLaunchpad
-            ? launchpadMachineOffline ?? launchpadBackend?.unavailableReason
-            : selectedThreadBackend?.unavailableReason
-        }
         environmentSetup={
           composerLaunchpad
             ? launchpadEnvironmentSetup
@@ -3970,10 +3979,12 @@ export function ThreadView(props: ThreadViewProps) {
             under it. */}
         {emptyView && props.emptyContent ? (
           <div key="empty" className="thread-empty-state thread-empty-state--setup">
+            <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
             {props.emptyContent}
           </div>
         ) : emptyView ? (
           <div key="empty" className="thread-empty-state">
+            <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
             <div className="thread-empty-state__content">
               <p className="eyebrow">Thread detail</p>
               <h2>Select a thread</h2>
@@ -4011,6 +4022,9 @@ export function ThreadView(props: ThreadViewProps) {
                   status={props.turnRecovery}
                   onAction={props.onControlTurnRecovery}
                 />
+              ) : null}
+              {composerReplacedByRecovery ? (
+                <RemotePeerOfflineBanner notice={offlineNotices.windowNotice} />
               ) : null}
               {composerSlotElement}
               {threadLock ? (
@@ -4326,7 +4340,7 @@ function renderThreadViewHeader({
   rewind: ComponentProps<typeof ThreadHeader>["rewind"];
 }) {
   const headerChrome = {
-    desktopApi: props.desktopApi,
+    desktopApi: props.localDesktopApi ?? props.desktopApi,
     onOpenMessagingActivity: props.onOpenMessagingActivity,
     onOpenMessagingSettings: props.onOpenMessagingSettings,
     layout: {
@@ -4444,6 +4458,16 @@ function renderThreadViewHeader({
       titleRename={props.titleRename}
       rewind={rewind}
     />
+  );
+}
+
+function RemotePeerOfflineBanner(props: { notice?: RemotePeerOfflineNotice }) {
+  if (!props.notice) return null;
+  return (
+    <div className="thread-peer-offline-notice" role="status">
+      <span className="thread-peer-offline-notice__dot" aria-hidden="true" />
+      <span>{props.notice.message}</span>
+    </div>
   );
 }
 
@@ -4603,9 +4627,12 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
       missing={missingWorkspace}
       ownerLabel={selectedThread.federation?.instanceLabel ?? props.activeFederationOwnerLabel}
       ownerOffline={
-        missingWorkspaceOwnerStatus !== undefined
-        && missingWorkspaceOwnerStatus !== "connected"
-        && missingWorkspaceOwnerStatus !== "degraded"
+        Boolean(props.remotePeerOffline)
+        || (
+          missingWorkspaceOwnerStatus !== undefined
+          && missingWorkspaceOwnerStatus !== "connected"
+          && missingWorkspaceOwnerStatus !== "degraded"
+        )
       }
       turnActive={missingWorkspaceTurnActive}
       onRecreate={props.onRecreateThreadWorktree
@@ -4628,9 +4655,12 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
       workspace={hibernatedWorkspace}
       ownerLabel={selectedThread?.federation?.instanceLabel ?? props.activeFederationOwnerLabel}
       ownerOffline={
-        missingWorkspaceOwnerStatus !== undefined
-        && missingWorkspaceOwnerStatus !== "connected"
-        && missingWorkspaceOwnerStatus !== "degraded"
+        Boolean(props.remotePeerOffline)
+        || (
+          missingWorkspaceOwnerStatus !== undefined
+          && missingWorkspaceOwnerStatus !== "connected"
+          && missingWorkspaceOwnerStatus !== "degraded"
+        )
       }
       onRestore={props.onSetThreadCheckoutHibernation
         ? async () => await props.onSetThreadCheckoutHibernation!({ restore: true })

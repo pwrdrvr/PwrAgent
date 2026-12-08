@@ -4818,47 +4818,51 @@ export class DesktopFederationRuntime {
   }
 
   private async restartNow(): Promise<void> {
-    await this.stop();
-    this.shortNames.revive();
-    const config = this.readRuntimeConfig();
-    this.instanceLabel =
-      config.instanceLabel || defaultInstanceLabel();
-    this.instanceNotes = config.instanceNotes;
     try {
-      this.localHostInfo = await collectFederationHostInfo();
-    } catch {
-      this.localHostInfo = undefined;
-    }
-    const mode = config.mode;
-    // The profile-scoped lease decides which app instance may run federation
-    // for this profile: instances sharing a profile present the same
-    // federation instance identity, so without the lease two of them evict
-    // each other from the gateway in a connect/replace loop.
-    if (isAppStateInitialized()) {
-      const leaseCoordinator = getRuntimeFederationLeaseCoordinator();
-      const leaseGate = await leaseCoordinator.applyMode(this, mode, this.sessionEnabledOverride === false);
-      if (!leaseGate.enabled) {
-        if (leaseGate.disabledReasonKind === "lease_held") {
-          this.lastConnectionError = leaseGate.disabledReason;
+      await this.stop();
+      this.shortNames.revive();
+      const config = this.readRuntimeConfig();
+      this.instanceLabel =
+        config.instanceLabel || defaultInstanceLabel();
+      this.instanceNotes = config.instanceNotes;
+      try {
+        this.localHostInfo = await collectFederationHostInfo();
+      } catch {
+        this.localHostInfo = undefined;
+      }
+      const mode = config.mode;
+      // The profile-scoped lease decides which app instance may run federation
+      // for this profile: instances sharing a profile present the same
+      // federation instance identity, so without the lease two of them evict
+      // each other from the gateway in a connect/replace loop.
+      if (isAppStateInitialized()) {
+        const leaseCoordinator = getRuntimeFederationLeaseCoordinator();
+        const leaseGate = await leaseCoordinator.applyMode(this, mode, this.sessionEnabledOverride === false);
+        if (!leaseGate.enabled) {
+          if (leaseGate.disabledReasonKind === "lease_held") {
+            this.lastConnectionError = leaseGate.disabledReason;
+          }
+          return;
+        }
+        try {
+          await this.startAfterLeaseAcquired(mode, config);
+        } catch (error) {
+          // A startup failure after acquisition (e.g. unreadable federation
+          // key material) must not keep the profile lease with no runtime
+          // behind it: release so another instance can take over,
+          // mirroring the messaging lease's startup-failure cleanup.
+          await leaseCoordinator.releaseAfterStartupFailure(this);
+          throw error;
         }
         return;
       }
-      try {
-        await this.startAfterLeaseAcquired(mode, config);
-      } catch (error) {
-        // A startup failure after acquisition (e.g. unreadable federation
-        // key material) must not keep the profile lease with no runtime
-        // behind it: release so another instance can take over,
-        // mirroring the messaging lease's startup-failure cleanup.
-        await leaseCoordinator.releaseAfterStartupFailure(this);
-        throw error;
+      if (mode === "disabled") {
+        return;
       }
-      return;
+      await this.startAfterLeaseAcquired(mode, config);
+    } finally {
+      this.publishHealthChanged();
     }
-    if (mode === "disabled") {
-      return;
-    }
-    await this.startAfterLeaseAcquired(mode, config);
   }
 
   private readRuntimeConfig(): FederationRuntimeConfig {
