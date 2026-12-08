@@ -249,6 +249,7 @@ import type {
 import {
   antigravityThreadBrainRoots,
   materializeTranscriptImageEventForRenderer,
+  shouldMaterializeLiveTranscriptImageEvent,
   toTranscriptImageProtocolUrl,
 } from "../transcript-images";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -27416,10 +27417,7 @@ export class DesktopBackendRegistry {
     const threadId = notification.params.threadId;
     const key = `${event.backend}:${threadId}`;
     const previous = this.transcriptImageWork.get(key);
-    const item = notification.method === "item/completed" ? readRecord(notification.params.item) : undefined;
-    const materializeImages = item?.type === "agentMessage" || item?.type === "imageView"
-      || item?.type === "mcpToolCall" || item?.type === "dynamicToolCall"
-      || (item?.type === "commandExecution" && Array.isArray(item.images) && item.images.length > 0);
+    const materializeImages = shouldMaterializeLiveTranscriptImageEvent(event);
     // Keep lifecycle bookkeeping (including queue release) and subsequent
     // transcript events behind image work, in arrival order. Extend the chain
     // through delivery, so idle or the next turn cannot overtake a held terminal.

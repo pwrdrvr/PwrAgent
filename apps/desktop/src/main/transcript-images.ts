@@ -1,3 +1,4 @@
+import { buildCodexImageGenerationDetail } from "@pwragent/shared/codex-protocol-items";
 import {
   isLegacyPwrSnapMediaUrl,
   isPwrSnapResourceUri,
@@ -602,6 +603,20 @@ async function withOwnedImageDimensions(
   };
 }
 
+/** True when a live event may carry images that must be retained for renderers. */
+export function shouldMaterializeLiveTranscriptImageEvent(event: AgentEvent): boolean {
+  if (event.notification.method !== "item/completed") return false;
+  const item = event.notification.params.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  return record.type === "agentMessage"
+    || record.type === "imageView"
+    || record.type === "imageGeneration"
+    || record.type === "mcpToolCall"
+    || record.type === "dynamicToolCall"
+    || (record.type === "commandExecution" && Array.isArray(record.images) && record.images.length > 0);
+}
+
 /** Live items use the same cache identities and trust checks as history reads. */
 export async function materializeTranscriptImageEventForRenderer(
   event: AgentEvent,
@@ -613,19 +628,28 @@ export async function materializeTranscriptImageEventForRenderer(
   if (!item || typeof item !== "object") return event;
   const record = item as Record<string, unknown>;
   if (typeof record.id !== "string") return event;
-  const isMessage = record.type === "agentMessage" && typeof record.text === "string";
+  const isMessage = record.type === "agentMessage"
+    && (typeof record.text === "string" || Array.isArray(record.content));
   const isImageView = event.backend === "codex" && record.type === "imageView";
+  const isImageGeneration = event.backend === "codex" && record.type === "imageGeneration";
   const messageContentImages = isMessage ? readCompletedItemImageParts(record.content) : [];
+  const imageGenerationImages = isImageGeneration
+    ? buildCodexImageGenerationDetail(record, {
+        notificationMethod: "item/completed",
+        toFileUrl: (filePath) => pathToFileURL(filePath).toString(),
+      }).images ?? []
+    : [];
   const toolImages = [
     ...pwrSnapToolImageParts(record),
+    ...imageGenerationImages,
     ...(isMessage ? [] : readCompletedItemImageParts(record.images)),
   ];
   const dedupedToolImages = dedupeImagePartsByUrl(toolImages);
-  if (!isMessage && !isImageView && dedupedToolImages.length === 0) return event;
+  if (!isMessage && !isImageView && !isImageGeneration && dedupedToolImages.length === 0) return event;
   const sourcePath = isImageView && typeof record.path === "string" && path.isAbsolute(record.path)
     ? record.path : undefined;
   const sourceUrl = sourcePath ? pathToFileURL(sourcePath).toString() : undefined;
-  const messageText = isMessage ? record.text as string : "";
+  const messageText = isMessage && typeof record.text === "string" ? record.text : "";
   const message: AppServerThreadMessage = {
     id: record.id,
     role: "assistant",
@@ -657,12 +681,14 @@ export async function materializeTranscriptImageEventForRenderer(
     },
   }, dependencies, options);
   const activity = result.replay.entries[0];
-  const images = isImageView || dedupedToolImages.length
+  const images = isImageView || isImageGeneration || dedupedToolImages.length
     ? activity?.type === "activity" ? activity.details[0]?.images ?? [] : []
     : result.replay.messages[0]?.parts?.filter(
         (part): part is AppServerThreadImagePart => part.type === "image",
       ) ?? [];
-  return images.length || isImageView ? { ...event, rendererImageParts: images } : event;
+  return images.length || isImageView || isImageGeneration
+    ? { ...event, rendererImageParts: images }
+    : event;
 }
 
 /**

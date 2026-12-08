@@ -17,6 +17,47 @@ export type FederationStreamPayload = PlanStreamFrame & {
   accountingPatch?: { baseSequence: number; changes: Change[] };
 };
 
+/**
+ * Exhaustive Federation transport policy for every `AgentEvent` field.
+ * Adding a field to `AgentEvent` fails typecheck until it is classified here.
+ */
+export const AGENT_EVENT_FEDERATION_POLICY = {
+  backend: "core",
+  notification: "core",
+  relatedReviewTurnId: "federated",
+  navigationDirectoryScope: "federated",
+  errorNoticeContext: "federated",
+  usagePricingAt: "federated",
+  rendererImageParts: "federated",
+  navigationPullRequestKeyAliases: "local_only",
+  federationLocalOnly: "local_only",
+  federationTarget: "viewer_attached",
+  rendererActivityEntry: "viewer_attached",
+} as const satisfies Record<
+  keyof AgentEvent,
+  "core" | "federated" | "local_only" | "viewer_attached"
+>;
+
+/** Copies every owner-authored metadata field allowed across Federation hops. */
+export function pickFederatedAgentEventFields(
+  event: Partial<AgentEvent>,
+): Pick<
+  AgentEvent,
+  | "relatedReviewTurnId"
+  | "navigationDirectoryScope"
+  | "errorNoticeContext"
+  | "usagePricingAt"
+  | "rendererImageParts"
+> {
+  return {
+    ...(event.relatedReviewTurnId ? { relatedReviewTurnId: event.relatedReviewTurnId } : {}),
+    ...(event.navigationDirectoryScope ? { navigationDirectoryScope: event.navigationDirectoryScope } : {}),
+    ...(event.errorNoticeContext ? { errorNoticeContext: event.errorNoticeContext } : {}),
+    ...(event.usagePricingAt !== undefined ? { usagePricingAt: event.usagePricingAt } : {}),
+    ...(event.rendererImageParts !== undefined ? { rendererImageParts: event.rendererImageParts } : {}),
+  };
+}
+
 function equal(left: Json, right: Json): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
@@ -202,12 +243,7 @@ export class FederationAccountingStream {
     return {
       backend: event.backend,
       notification: { method: event.notification.method, params },
-      ...(event.relatedReviewTurnId ? { relatedReviewTurnId: event.relatedReviewTurnId } : {}),
-      ...(event.navigationDirectoryScope ? { navigationDirectoryScope: event.navigationDirectoryScope } : {}),
-      ...(event.rendererImageParts ? { rendererImageParts: event.rendererImageParts } : {}),
-      ...(event.errorNoticeContext
-        ? { errorNoticeContext: event.errorNoticeContext }
-        : {}),
+      ...pickFederatedAgentEventFields(event),
     } as AgentEvent;
   }
 }

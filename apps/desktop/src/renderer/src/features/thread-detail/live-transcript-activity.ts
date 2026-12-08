@@ -749,7 +749,15 @@ function liveToolDetails(
   }
 
   if (itemType === "imagegeneration") {
-    return [buildCodexImageGenerationDetail(item, { notificationMethod })];
+    const detail = buildCodexImageGenerationDetail(item, { notificationMethod });
+    if (retainedImages === undefined) {
+      return [detail];
+    }
+    const { images: _sourceImages, ...rest } = detail;
+    return [{
+      ...rest,
+      ...(retainedImages.length > 0 ? { images: retainedImages } : {}),
+    }];
   }
 
   if (itemType === "sleep") {

@@ -576,7 +576,12 @@ import {
 } from "./federation-collection-reads";
 import { RemoteThreadSummaryCache } from "./remote-thread-summary-cache";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
-import { FederationAccountingStream, FEDERATION_EVENT_STREAM_METHOD, type FederationEventStreamCursor } from "./federation-event-stream";
+import {
+  FederationAccountingStream,
+  FEDERATION_EVENT_STREAM_METHOD,
+  pickFederatedAgentEventFields,
+  type FederationEventStreamCursor,
+} from "./federation-event-stream";
 import { hydrateFederatedThreadMessageOrigins } from "./federated-thread-origin-hydrator";
 import {
   FEDERATION_BACKEND_EVENT_METHOD,
@@ -1078,12 +1083,7 @@ export function unsequencedFederationEventPayload(event: AgentEvent): AgentEvent
   return {
     backend: event.backend,
     notification: event.notification,
-    ...(event.relatedReviewTurnId ? { relatedReviewTurnId: event.relatedReviewTurnId } : {}),
-    ...(event.navigationDirectoryScope ? { navigationDirectoryScope: event.navigationDirectoryScope } : {}),
-    ...(event.rendererImageParts ? { rendererImageParts: event.rendererImageParts } : {}),
-    ...(event.errorNoticeContext
-      ? { errorNoticeContext: event.errorNoticeContext }
-      : {}),
+    ...pickFederatedAgentEventFields(event),
   };
 }
 
@@ -8245,11 +8245,7 @@ export class DesktopFederationRuntime {
         instanceId: sourceInstanceId,
       },
       notification: decoded.notification,
-      ...(decoded.relatedReviewTurnId ? { relatedReviewTurnId: decoded.relatedReviewTurnId } : {}),
-      ...(decoded.navigationDirectoryScope ? { navigationDirectoryScope: decoded.navigationDirectoryScope } : {}),
-      ...(decoded.errorNoticeContext
-        ? { errorNoticeContext: decoded.errorNoticeContext }
-        : {}),
+      ...pickFederatedAgentEventFields(decoded),
     };
     // Match retained demand directly; do not rebuild/sort the entire fleet's
     // aggregate selectors for every streamed item.
