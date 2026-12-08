@@ -9,7 +9,10 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { transcriptImageUnavailableReason } from "@pwragent/shared/transcript-image-sources";
+import {
+  transcriptImageUnavailableReason,
+  unwrapTranscriptImageProtocolSourceUrl,
+} from "@pwragent/shared/transcript-image-sources";
 import type { AppServerThreadImagePart } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
@@ -429,43 +432,20 @@ function ContinuationTriangle(props: {
 }
 
 function formatTranscriptImageSourceLabel(url: string): string {
-  const transcriptImageSourceUrl = decodeTranscriptImageProtocolUrl(url);
-  if (transcriptImageSourceUrl) {
-    return formatTranscriptImageSourceLabel(transcriptImageSourceUrl);
-  }
+  const resolvedUrl = unwrapTranscriptImageProtocolSourceUrl(url) ?? url;
 
-  if (!url.startsWith("file://")) {
-    return url;
+  if (!resolvedUrl.startsWith("file://")) {
+    return resolvedUrl;
   }
 
   try {
-    return decodeURIComponent(new URL(url).pathname);
+    return decodeURIComponent(new URL(resolvedUrl).pathname);
   } catch {
-    const stripped = url.replace(/^file:\/\//, "");
+    const stripped = resolvedUrl.replace(/^file:\/\//, "");
     try {
       return decodeURIComponent(stripped);
     } catch {
       return stripped;
     }
-  }
-}
-
-function decodeTranscriptImageProtocolUrl(url: string): string | undefined {
-  if (!url.startsWith("pwragent-image://")) {
-    return undefined;
-  }
-
-  try {
-    const parsed = new URL(url);
-    const segments = parsed.pathname.replace(/^\//, "").split("/");
-    if (parsed.hostname === "file" && segments.length === 1) {
-      return decodeURIComponent(segments[0] ?? "");
-    }
-    if (parsed.hostname === "federation" && segments.length === 2) {
-      return decodeURIComponent(segments[1] ?? "");
-    }
-    return undefined;
-  } catch {
-    return undefined;
   }
 }

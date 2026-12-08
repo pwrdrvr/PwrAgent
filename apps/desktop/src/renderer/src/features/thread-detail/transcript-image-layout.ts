@@ -1,3 +1,5 @@
+import { unwrapTranscriptImageProtocolSourceUrl } from "@pwragent/shared/transcript-image-sources";
+
 export const TRANSCRIPT_IMAGE_METADATA_CACHE_CAPACITY = 256;
 export const TRANSCRIPT_IMAGE_IO_ROOT_MARGIN = "240px 0px";
 
@@ -532,28 +534,7 @@ const OPAQUE_DATA_URL_MIME_PATTERN =
 const OPAQUE_EXTENSION_PATTERN = /\.(?:jpe?g|jpe|jfif|bmp)$/i;
 
 function unwrapProtocolImageSource(src: string): string {
-  let current = src;
-  // Federated URLs wrap a local `pwragent-image://file/...` URL, which itself wraps
-  // the source `file://` URL. Unwrap iteratively with a small bound.
-  for (let depth = 0; depth < 4 && current.startsWith("pwragent-image://"); depth += 1) {
-    try {
-      const parsed = new URL(current);
-      const segments = parsed.pathname.replace(/^\//, "").split("/");
-      let next: string | undefined;
-      if (parsed.hostname === "file" && segments.length === 1) {
-        next = decodeURIComponent(segments[0] ?? "");
-      } else if (parsed.hostname === "federation" && segments.length === 2) {
-        next = decodeURIComponent(segments[1] ?? "");
-      }
-      if (!next || next === current) {
-        return current;
-      }
-      current = next;
-    } catch {
-      return current;
-    }
-  }
-  return current;
+  return unwrapTranscriptImageProtocolSourceUrl(src) ?? src;
 }
 
 export function shouldSkipAlphaProbe(src: string): boolean {
