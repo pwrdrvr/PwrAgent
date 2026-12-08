@@ -10,6 +10,7 @@ import {
   isPwrSnapResourceUri,
   MAX_TRANSCRIPT_IMAGE_BYTES,
   normalizeRenderableDynamicToolImageUrl,
+  normalizeSafeToolImageUrl,
   parseTranscriptImageUrl,
   TRANSCRIPT_IMAGE_PROTOCOL_SCHEME,
 } from "@pwragent/shared/transcript-image-sources";
@@ -862,6 +863,69 @@ function classifyFederatedImagePartUrl(
   }
 }
 
+function normalizeFederatedToolImageUrl(value: string): string | undefined {
+  return normalizeSafeToolImageUrl(value, {
+    allowFile: true,
+    allowProtocol: "all",
+    allowPwrSnap: true,
+  });
+}
+
+function markdownContainsTranscriptImageProtocolDestination(text: string): boolean {
+  // Fast bailout: prose without the protocol scheme or CommonMark link/image
+  // syntax never needs Markdown AST parsing.
+  if (!text.toLowerCase().includes(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}:`)) {
+    return false;
+  }
+  if (!text.includes("](") && !text.includes("]:") && !text.includes("<")) {
+    return false;
+  }
+  const tree = fromMarkdown(text) as unknown as MdastLikeNode;
+  const definitions = new Map<string, string>();
+  const collectDefinitions = (node: MdastLikeNode): void => {
+    if (node.type === "definition" && typeof node.identifier === "string" && typeof node.url === "string") {
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) {
+        definitions.set(key, node.url);
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        collectDefinitions(child);
+      }
+    }
+  };
+  collectDefinitions(tree);
+
+  let found = false;
+  const walk = (node: MdastLikeNode): void => {
+    if (found) return;
+    if (node.type === "image" || node.type === "link") {
+      const destination = typeof node.url === "string" ? node.url : "";
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    } else if (node.type === "imageReference" || node.type === "linkReference") {
+      const destination = typeof node.identifier === "string"
+        ? definitions.get(node.identifier.toLowerCase())
+        : undefined;
+      if (destination && classifyFederatedImagePartUrl(destination) === "protocol-url") {
+        found = true;
+        return;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        walk(child);
+        if (found) return;
+      }
+    }
+  };
+  walk(tree);
+  return found;
+}
+
 /**
  * Flags incoming federated `item/completed` events whose payload carries
  * owner-materializable images (`imageView`, `imageGeneration`, `pwragent-image://`
@@ -869,7 +933,8 @@ function classifyFederatedImagePartUrl(
  * `rendererImageParts === undefined`.
  *
  * Explicit `rendererImageParts: []` (e.g. blocked local image views) and plain
- * markdown text referencing unmaterialized local paths stay silent.
+ * markdown text referencing unmaterialized local paths or mentioning the
+ * protocol scheme in prose/code stay silent.
  */
 export function observeFederatedCompletedItemRendererImageParts(
   event: AgentEvent,
@@ -902,7 +967,7 @@ export function observeFederatedCompletedItemRendererImageParts(
     if (
       isMessage
       && typeof record.text === "string"
-      && record.text.toLowerCase().includes(`${TRANSCRIPT_IMAGE_PROTOCOL_SCHEME}://`)
+      && markdownContainsTranscriptImageProtocolDestination(record.text)
     ) {
       detailCode = "protocol-url";
     }
@@ -910,9 +975,9 @@ export function observeFederatedCompletedItemRendererImageParts(
       const candidateParts = [
         ...(isMessage ? readCompletedItemImageParts(record.content) : []),
         ...codexToolResultImageParts(record, {
-          normalizeDynamicImageUrl: normalizeRenderableDynamicToolImageUrl,
+          normalizeDynamicImageUrl: normalizeFederatedToolImageUrl,
         }),
-        ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeRenderableDynamicToolImageUrl)),
+        ...(isMessage ? [] : readCompletedItemImageParts(record.images, normalizeFederatedToolImageUrl)),
       ];
       for (const part of candidateParts) {
         const classified = classifyFederatedImagePartUrl(part.url);

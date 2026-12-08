@@ -76,6 +76,42 @@ describe("federated missing-renderer-image-parts tripwire", () => {
         expectedDetail: "protocol-url",
       },
       {
+        name: "agentMessage with reference-style pwragent-image:// destination missing rendererImageParts",
+        event: makeRemoteCompletedEvent({
+          id: "msg-ref-1",
+          type: "agentMessage",
+          text: "See ![shot][r1]\n\n[r1]: pwragent-image://federation/owner_alpha/pwragent-image%3A%2F%2Ffile%2Fsecret.png",
+        }),
+        expectedDetail: "protocol-url",
+      },
+      {
+        name: "agentMessage mentioning pwragent-image:// in plain prose stays silent",
+        event: makeRemoteCompletedEvent({
+          id: "msg-prose-1",
+          type: "agentMessage",
+          text: "PwrAgent serves cached images under pwragent-image://file/... and pwragent-image://federation/owner_alpha/...",
+        }),
+        expectedDetail: undefined,
+      },
+      {
+        name: "agentMessage mentioning pwragent-image:// in inline code stays silent",
+        event: makeRemoteCompletedEvent({
+          id: "msg-code-1",
+          type: "agentMessage",
+          text: "Inspect `![shot](pwragent-image://federation/owner_alpha/pwragent-image%3A%2F%2Ffile%2Fsecret.png)` in tests.",
+        }),
+        expectedDetail: undefined,
+      },
+      {
+        name: "agentMessage mentioning pwragent-image:// in fenced code block stays silent",
+        event: makeRemoteCompletedEvent({
+          id: "msg-fence-1",
+          type: "agentMessage",
+          text: "```markdown\n![shot](pwragent-image://federation/owner_alpha/pwragent-image%3A%2F%2Ffile%2Fsecret.png)\n```",
+        }),
+        expectedDetail: undefined,
+      },
+      {
         name: "agentMessage with inline data image part missing rendererImageParts",
         event: makeRemoteCompletedEvent({
           id: "msg-2",
@@ -231,5 +267,122 @@ describe("federated missing-renderer-image-parts tripwire", () => {
     });
     expect(JSON.stringify(snap)).not.toContain("private/diagram.png");
     expect(JSON.stringify(snap)).not.toContain(OWNER_ID);
+  });
+
+  it("catches missing rendererImageParts on federated dynamicToolCall and commandExecution items after sanitization rewrites protocol URLs", async () => {
+    const createViewer = () => {
+      const viewer = new DesktopFederationRuntime() as unknown as Pick<
+        DesktopFederationRuntime,
+        "setRendererEventSubscriptions" | "setAgentEventPublisher"
+      > & {
+        localInstanceId: string;
+        router: FederationRouter;
+        visiblePeers: () => unknown[];
+        publishRemoteBackendEvent: (envelope: FederationProtocolEnvelope, peerId: string) => boolean;
+      };
+      viewer.localInstanceId = VIEWER_ID;
+      viewer.router = new FederationRouter({ localInstanceId: VIEWER_ID });
+      viewer.setAgentEventPublisher(() => undefined);
+      viewer.visiblePeers = () => [
+        {
+          id: OWNER_ID,
+          label: "Owner",
+          role: "client",
+          status: "connected",
+          capabilities: ["thread_detail", "event_subscriptions"],
+        },
+      ];
+      viewer.setRendererEventSubscriptions(1, "thread-view", [
+        {
+          sourceInstanceId: OWNER_ID,
+          eventClasses: ["transcript"],
+          threadSelection: { kind: "all" },
+        },
+      ]);
+      return viewer;
+    };
+
+    const ownerLocalProtocolUrl = `pwragent-image://file/${encodeURIComponent("file:///Users/owner/private/tool-shot.png")}`;
+
+    // 1. dynamicToolCall with inputImage owner-local protocol URL rewritten to federated.
+    mainBoundaryTripwire.clear();
+    const viewerForDynamic = createViewer();
+    const dynamicToolEnvelope = {
+      id: "env-dynamic-tool-missing-images",
+      kind: "notification",
+      method: "backend.event",
+      sourceInstanceId: OWNER_ID,
+      targetInstanceId: VIEWER_ID,
+      params: {
+        backend: "codex",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-secret-dynamic",
+            turnId: "turn-1",
+            item: {
+              id: "dyn-1",
+              type: "dynamicToolCall",
+              tool: "capture_view",
+              contentItems: [
+                { type: "inputImage", imageUrl: ownerLocalProtocolUrl },
+              ],
+            },
+          },
+        },
+      },
+    } as unknown as FederationProtocolEnvelope;
+
+    await expect(
+      mainBoundaryTripwire.withStrict(() => {
+        viewerForDynamic.publishRemoteBackendEvent(dynamicToolEnvelope, OWNER_ID);
+      }),
+    ).rejects.toBeInstanceOf(BoundaryTripwireError);
+    expect(mainBoundaryTripwire.snapshot().events[0]).toMatchObject({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "missing-renderer-image-parts",
+      detailCode: "protocol-url",
+    });
+
+    // 2. commandExecution with item.images owner-local protocol URL rewritten to federated.
+    mainBoundaryTripwire.clear();
+    const viewerForCommand = createViewer();
+    const commandEnvelope = {
+      id: "env-command-missing-images",
+      kind: "notification",
+      method: "backend.event",
+      sourceInstanceId: OWNER_ID,
+      targetInstanceId: VIEWER_ID,
+      params: {
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-secret-cmd",
+            turnId: "turn-2",
+            item: {
+              id: "cmd-1",
+              type: "commandExecution",
+              images: [
+                { type: "image", url: ownerLocalProtocolUrl, alt: "Tool output" },
+              ],
+            },
+          },
+        },
+      },
+    } as unknown as FederationProtocolEnvelope;
+
+    await expect(
+      mainBoundaryTripwire.withStrict(() => {
+        viewerForCommand.publishRemoteBackendEvent(commandEnvelope, OWNER_ID);
+      }),
+    ).rejects.toBeInstanceOf(BoundaryTripwireError);
+    expect(mainBoundaryTripwire.snapshot().events[0]).toMatchObject({
+      kind: "federated-image-parts-dropped",
+      surface: "main",
+      reason: "missing-renderer-image-parts",
+      detailCode: "protocol-url",
+    });
   });
 });

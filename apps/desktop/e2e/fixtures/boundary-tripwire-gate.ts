@@ -38,8 +38,10 @@ export class BoundaryTripwireGateError extends Error {
     summary: UnexpectedBoundaryTripwireSummary,
     snapshots: E2eBoundaryTripwireSnapshots,
   ) {
+    const overflowTotal = summary.overflowCounts.reduce((acc, item) => acc + item.count, 0);
+    const totalUnexpected = summary.events.length + overflowTotal;
     const lines: string[] = [
-      `Unexpected runtime boundary tripwires fired during E2E run (${summary.events.length} event(s)):`,
+      `Unexpected runtime boundary tripwires fired during E2E run (${totalUnexpected} event(s)):`,
     ];
     for (const event of summary.events.slice(0, 16)) {
       lines.push(`  - ${formatBoundaryTripwireEvent(event)}`);

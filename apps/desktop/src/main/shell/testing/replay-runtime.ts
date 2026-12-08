@@ -218,6 +218,8 @@ export function createReplayClientsFromEnv():
       listings: listingDiagnostics.snapshot(),
       git: gitSubprocessDiagnostics.snapshot(),
     });
+  }
+  if (process.env.PWRAGENT_E2E === "1" && app?.isPackaged === false) {
     globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__ = () => mainBoundaryTripwire.snapshot();
   }
   if (!fixturePath) return undefined;

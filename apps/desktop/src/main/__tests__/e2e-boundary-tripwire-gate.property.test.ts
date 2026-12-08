@@ -149,27 +149,63 @@ describe("E2E boundary tripwire teardown gate", () => {
     expect(attachFailed).toHaveBeenCalledTimes(1);
   });
 
-  it("exposes __PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__ only in unpackaged E2E replay mode", () => {
-    const fixturePath = writeMinimalFixture();
+  it("includes ring-buffer overflow counts in BoundaryTripwireGateError header count when disallowed events were evicted", () => {
+    const reg = new BoundaryTripwireRegistry({ capacity: 2 });
+    reg.record({ kind: "stale-read-overwrite", surface: "renderer", reason: "stale-page-regression" });
+    reg.record({ kind: "stale-read-overwrite", surface: "renderer", reason: "stale-page-regression" });
+    reg.record({ kind: "markdown-image-literal-fallback", surface: "renderer", reason: "protocol-url-unmatched" });
+    reg.record({ kind: "markdown-image-literal-fallback", surface: "renderer", reason: "protocol-url-unmatched" });
 
-    // Packaged build must ignore E2E diagnostic globals.
+    let caught: unknown;
+    try {
+      assertNoUnexpectedBoundaryTripwires(
+        { renderers: [reg.snapshot()] },
+        { enabled: true, allowedKinds: new Set(["markdown-image-literal-fallback"]) },
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(BoundaryTripwireGateError);
+    const message = (caught as BoundaryTripwireGateError).message;
+    expect(message).toContain("(2 event(s)):");
+    expect(message).toContain("[ring-overflow] surface=renderer kind=stale-read-overwrite count=2");
+  });
+
+  it("exposes __PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__ in both replay and non-replay unpackaged E2E launches", () => {
+    const readGetter = () => globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__;
+
+    // Non-replay E2E launch (PWRAGENT_E2E=1 without fixturePath or timing env):
+    // packaged build must still ignore it.
     app.isPackaged = true;
     vi.stubEnv("PWRAGENT_E2E", "1");
+    createReplayClientsFromEnv();
+    expect(readGetter()).toBeUndefined();
+
+    // Unpackaged non-replay E2E exposes mainBoundaryTripwire.snapshot().
+    app.isPackaged = false;
+    expect(createReplayClientsFromEnv()).toBeUndefined();
+    expect(typeof readGetter()).toBe("function");
+
+    delete globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__;
+    const fixturePath = writeMinimalFixture();
+
+    // Packaged replay build must ignore E2E diagnostic globals.
+    app.isPackaged = true;
     vi.stubEnv("PWRAGENT_REPLAY_FIXTURE_PATH", fixturePath);
     createReplayClientsFromEnv();
-    expect(globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__).toBeUndefined();
+    expect(readGetter()).toBeUndefined();
 
     // Unpackaged replay E2E exposes mainBoundaryTripwire.snapshot().
     app.isPackaged = false;
     createReplayClientsFromEnv();
-    expect(typeof globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__).toBe("function");
+    expect(typeof readGetter()).toBe("function");
     mainBoundaryTripwire.record({
       kind: "federated-image-parts-dropped",
       surface: "main",
       reason: "missing-renderer-image-parts",
       detailCode: "image-view",
     });
-    const snap = globalThis.__PWRAGENT_E2E_MAIN_BOUNDARY_TRIPWIRES__?.();
+    const snap = readGetter()?.();
     expect(snap?.countsByKind["federated-image-parts-dropped"]).toBe(1);
   });
 });

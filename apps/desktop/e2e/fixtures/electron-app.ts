@@ -63,6 +63,7 @@ import {
   resolveBoundaryTripwireGateOptions,
   type E2eBoundaryTripwireGateConfig,
   type E2eBoundaryTripwireSnapshots,
+  type ResolvedBoundaryTripwireGateOptions,
 } from "./boundary-tripwire-gate";
 import { removeTempRoot } from "./temp-root-cleanup";
 import { tolerateTransientRpcFailure } from "./transient-rpc-poll";
@@ -517,85 +518,6 @@ export async function launchElectronApp(
   // first-run overlay check inside `finishElectronLaunch`, which throws by
   // design.
   let captureMainProcessTiming: () => Promise<unknown> = async () => undefined;
-  try {
-    captureMainProcessTiming = registerMainProcessTiming(async () => {
-      if (!env.PWRAGENT_REPLAY_FIXTURE_PATH) return undefined;
-      return await withTimeout(
-        electronApp.evaluate(() => globalThis.__PWRAGENT_E2E_MAIN_PROCESS_TIMING__?.()),
-        ELECTRON_DIAGNOSTICS_TIMEOUT_MS,
-        "Main-process timing snapshot did not respond",
-      );
-    });
-    // Onboarding may quit before teardown. Preserve Windows ownership while
-    // the main-process RPC is alive; cmd.exe's exit alone does not close pipes
-    // inherited by Electron descendants.
-    await captureElectronMainProcess(electronApp);
-    return await finishElectronLaunch({
-      captureMainProcessTiming,
-      circuitEnabled,
-      circuitStateFile,
-      diagnosticsFile,
-      electronApp,
-      env,
-      homeRoot,
-      launchId,
-      params,
-      seedConfigPath,
-      suppressOnboarding,
-    });
-  } catch (error) {
-    await captureMainProcessTiming();
-    await closeElectronApplication(electronApp, {
-      circuitEnabled,
-      circuitStateFile,
-      diagnosticsFile,
-      launchId,
-    }).catch(() => undefined);
-    await params.cleanupDetachedProcesses?.(performance.now() + DETACHED_PROFILE_SWEEP_MS).catch(() => undefined);
-    await killSpawnedProfileProcessesUnder(homeRoot).catch(() => undefined);
-    // Deliberately NOT removing `homeRoot`: on a launch failure the
-    // seeded config.toml and whatever profile state exists are the
-    // evidence, and the dir sits under the OS tmpdir either way.
-    throw error;
-  }
-}
-
-async function finishElectronLaunch(args: {
-  captureMainProcessTiming: () => Promise<unknown>;
-  circuitEnabled: boolean;
-  circuitStateFile?: string;
-  diagnosticsFile?: string;
-  electronApp: ElectronApplication;
-  env: Record<string, string>;
-  homeRoot: string;
-  launchId: string;
-  params: LaunchElectronAppParams;
-  seedConfigPath: string;
-  suppressOnboarding: boolean;
-}): Promise<LaunchResult> {
-  const {
-    captureMainProcessTiming,
-    circuitEnabled,
-    circuitStateFile,
-    diagnosticsFile,
-    electronApp,
-    env,
-    homeRoot,
-    launchId,
-    params,
-    seedConfigPath,
-    suppressOnboarding,
-  } = args;
-  let teardownDeadline = Infinity;
-  let detachedCleanup: Promise<void> | undefined;
-  const reapDetachedProfiles = (): Promise<void> => {
-    // Reserve time for the launcher drain, runtime-marker sweep, and root removal.
-    const deadline = Math.min(
-      performance.now() + DETACHED_PROFILE_SWEEP_MS,
-      teardownDeadline - PROFILE_PROCESS_EXIT_TIMEOUT_MS - 3_000,
-    );
-    return detachedCleanup ??= params.cleanupDetachedProcesses?.(deadline) ?? Promise.resolve();
-  };
   const tripwireGateOptions = resolveBoundaryTripwireGateOptions(
     params.boundaryTripwireGate,
     Boolean(env.PWRAGENT_REPLAY_FIXTURE_PATH),
@@ -627,10 +549,111 @@ async function finishElectronLaunch(args: {
       renderers,
     };
   };
-  const registeredTripwireGate = registerBoundaryTripwireGate(
+  let registeredTripwireGate: {
+    capture: () => Promise<E2eBoundaryTripwireSnapshots>;
+    managedByTestFixture: boolean;
+  } = {
+    capture: async () => ({ renderers: [] }),
+    managedByTestFixture: false,
+  };
+  try {
+    captureMainProcessTiming = registerMainProcessTiming(async () => {
+      if (!env.PWRAGENT_REPLAY_FIXTURE_PATH) return undefined;
+      return await withTimeout(
+        electronApp.evaluate(() => globalThis.__PWRAGENT_E2E_MAIN_PROCESS_TIMING__?.()),
+        ELECTRON_DIAGNOSTICS_TIMEOUT_MS,
+        "Main-process timing snapshot did not respond",
+      );
+    });
+    registeredTripwireGate = registerBoundaryTripwireGate(
+      readBoundaryTripwireSnapshots,
+      tripwireGateOptions,
+    );
+    // Onboarding may quit before teardown. Preserve Windows ownership while
+    // the main-process RPC is alive; cmd.exe's exit alone does not close pipes
+    // inherited by Electron descendants.
+    await captureElectronMainProcess(electronApp);
+    return await finishElectronLaunch({
+      captureMainProcessTiming,
+      circuitEnabled,
+      circuitStateFile,
+      diagnosticsFile,
+      electronApp,
+      env,
+      homeRoot,
+      launchId,
+      params,
+      readBoundaryTripwireSnapshots,
+      registeredTripwireGate,
+      seedConfigPath,
+      suppressOnboarding,
+      tripwireGateOptions,
+    });
+  } catch (error) {
+    await captureMainProcessTiming();
+    if (tripwireGateOptions.enabled) {
+      await registeredTripwireGate.capture();
+    }
+    await closeElectronApplication(electronApp, {
+      circuitEnabled,
+      circuitStateFile,
+      diagnosticsFile,
+      launchId,
+    }).catch(() => undefined);
+    await params.cleanupDetachedProcesses?.(performance.now() + DETACHED_PROFILE_SWEEP_MS).catch(() => undefined);
+    await killSpawnedProfileProcessesUnder(homeRoot).catch(() => undefined);
+    // Deliberately NOT removing `homeRoot`: on a launch failure the
+    // seeded config.toml and whatever profile state exists are the
+    // evidence, and the dir sits under the OS tmpdir either way.
+    throw error;
+  }
+}
+
+async function finishElectronLaunch(args: {
+  captureMainProcessTiming: () => Promise<unknown>;
+  circuitEnabled: boolean;
+  circuitStateFile?: string;
+  diagnosticsFile?: string;
+  electronApp: ElectronApplication;
+  env: Record<string, string>;
+  homeRoot: string;
+  launchId: string;
+  params: LaunchElectronAppParams;
+  readBoundaryTripwireSnapshots: () => Promise<E2eBoundaryTripwireSnapshots>;
+  registeredTripwireGate: {
+    capture: () => Promise<E2eBoundaryTripwireSnapshots>;
+    managedByTestFixture: boolean;
+  };
+  seedConfigPath: string;
+  suppressOnboarding: boolean;
+  tripwireGateOptions: ResolvedBoundaryTripwireGateOptions;
+}): Promise<LaunchResult> {
+  const {
+    captureMainProcessTiming,
+    circuitEnabled,
+    circuitStateFile,
+    diagnosticsFile,
+    electronApp,
+    env,
+    homeRoot,
+    launchId,
+    params,
     readBoundaryTripwireSnapshots,
+    registeredTripwireGate,
+    seedConfigPath,
+    suppressOnboarding,
     tripwireGateOptions,
-  );
+  } = args;
+  let teardownDeadline = Infinity;
+  let detachedCleanup: Promise<void> | undefined;
+  const reapDetachedProfiles = (): Promise<void> => {
+    // Reserve time for the launcher drain, runtime-marker sweep, and root removal.
+    const deadline = Math.min(
+      performance.now() + DETACHED_PROFILE_SWEEP_MS,
+      teardownDeadline - PROFILE_PROCESS_EXIT_TIMEOUT_MS - 3_000,
+    );
+    return detachedCleanup ??= params.cleanupDetachedProcesses?.(deadline) ?? Promise.resolve();
+  };
   const closeApplicationOnce = memoizeElectronClose(async () => {
     // Specs usually close in finally, before Playwright records a hard failure.
     // Retain bounded copies until the shared fixture knows the outcome.
