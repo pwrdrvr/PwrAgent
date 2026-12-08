@@ -12,6 +12,7 @@ import {
   FACTORY_CONTINUATION_MAX_AUTO_DISPATCH_PER_SWEEP,
   FACTORY_CONTINUATION_STRANDED_SCAN_LIMIT,
   findAttachedMergedContinuationPr,
+  findHandledContinuationPr,
   hasNewWorkAfterMergedPr,
   isMergedContinuationPrExpired,
   recordContinuationHandledPr,
@@ -142,12 +143,41 @@ export function createFactoryPostMergeContinuationCoordinator(
   // Per-thread dispatch lock mapping `${backend}:${threadId}` -> in-flight `prKey`.
   const inFlightDispatches = new Map<string, string>();
 
+  type CachedProjectPolicy = {
+    autopilotMode: FactoryAutopilotMode;
+    autoContinueAfterMerge: boolean;
+  };
+
+  function readCachedProjectPolicy(
+    projectKey: string,
+    policyCache?: Map<string, Promise<CachedProjectPolicy>>,
+  ): Promise<CachedProjectPolicy> {
+    if (!policyCache) {
+      return Promise.resolve(ports.readProjectPolicy(projectKey));
+    }
+    const existing = policyCache.get(projectKey);
+    if (existing) return existing;
+    const pending = Promise.resolve(ports.readProjectPolicy(projectKey));
+    policyCache.set(projectKey, pending);
+    return pending;
+  }
+
+  function needsHeadOidCheck(
+    thread: NavigationThreadSummary,
+    mergedPr: FactoryContinuationMergedPrSummary,
+  ): boolean {
+    const dirty = (thread.gitWorkingState?.dirtyFiles ?? 0) + (thread.gitWorkingState?.untrackedFiles ?? 0);
+    if (dirty > 0) return false;
+    return (thread.gitWorkingState?.unpushedCommits ?? 0) > 0 && Boolean(mergedPr.headSha?.trim());
+  }
+
   async function evaluateThread(
     thread: NavigationThreadSummary,
     options?: {
       overrideMergedPr?: FactoryContinuationMergedPrSummary;
       stranded?: boolean;
       currentTime?: number;
+      policyCache?: Map<string, Promise<CachedProjectPolicy>>;
     },
   ): Promise<{
     projectKey?: string;
@@ -162,12 +192,35 @@ export function createFactoryPostMergeContinuationCoordinator(
     const hasOpenPr = threadHasOpenPr(thread);
     const mergedPr = options?.overrideMergedPr ?? selectLatestMergedContinuationPr(thread.prs);
     const record = ports.readContinuation(thread.source, thread.id);
-    if (!mergedPr) return { projectKey, record };
+    if (!mergedPr || hasOpenPr || agentRunning || reviewRunning) return { projectKey, record };
 
+    // Fast in-memory disqualifiers before any async policy or Git I/O.
+    const handled = findHandledContinuationPr(record, mergedPr.prKey);
+    if (handled?.status === "dispatched" || handled?.status === "dismissed") {
+      return { projectKey, record };
+    }
     const plan = summarizeThreadContinuationPlan(ports.listOpenThreadTodos(identity));
-    const policy = await Promise.resolve(ports.readProjectPolicy(projectKey));
+    if (!plan && record?.loopEnabled !== true) {
+      return { projectKey, record };
+    }
+    const evalNow = options?.currentTime ?? now();
+    if (
+      isMergedContinuationPrExpired({
+        mergedAt: mergedPr.mergedAt,
+        referenceMergedAt: thread.updatedAt,
+        now: evalNow,
+      })
+    ) {
+      return { projectKey, record };
+    }
+    const dirty = (thread.gitWorkingState?.dirtyFiles ?? 0) + (thread.gitWorkingState?.untrackedFiles ?? 0);
+    if (dirty > 0) {
+      return { projectKey, record };
+    }
+
+    const policy = await readCachedProjectPolicy(projectKey, options?.policyCache);
     const primaryDir = thread.linkedDirectories[0];
-    const headOid = primaryDir?.path && ports.readHeadOid
+    const headOid = primaryDir?.path && ports.readHeadOid && needsHeadOidCheck(thread, mergedPr)
       ? await Promise.resolve(ports.readHeadOid(primaryDir.path)).catch(() => undefined)
       : undefined;
 
@@ -182,7 +235,7 @@ export function createFactoryPostMergeContinuationCoordinator(
       record,
       autopilotMode: policy.autopilotMode,
       autoContinueAfterMerge: policy.autoContinueAfterMerge,
-      now: options?.currentTime ?? now(),
+      now: evalNow,
       referenceMergedAt: thread.updatedAt,
       stranded: options?.stranded,
     });
@@ -244,13 +297,16 @@ export function createFactoryPostMergeContinuationCoordinator(
       };
     }
 
-    // `dismiss` or `dispatch`: resolve owning thread & canonical PR identity.
-    const threads = await ports.listLocalThreads();
-    const thread = threads.find(
+    // `dismiss` or `dispatch`: resolve fresh owning thread & canonical PR identity.
+    const thread = (await ports.listLocalThreads()).find(
       (candidate) => isLocalOwnedThread(candidate)
         && candidate.source === request.backend
         && candidate.id === request.threadId,
     );
+    // Re-read continuation record after any async thread lookup so concurrent
+    // set_loop / pause / resume / dispatch updates are never overwritten.
+    const currentRecord = ports.readContinuation(request.backend, request.threadId) ?? existing;
+    const threadLockKey = `${request.backend}:${request.threadId}`;
     const requestedPrKey = canonicalContinuationPrKey({
       prKey: request.prKey,
       url: request.prUrl,
@@ -263,38 +319,42 @@ export function createFactoryPostMergeContinuationCoordinator(
       const prNumber = request.prNumber ?? latestMerged?.prNumber;
       const prUrl = request.prUrl ?? latestMerged?.prUrl;
 
-      if (!prKey || !prNumber) {
+      if (!thread || !prKey || !prNumber) {
         return {
           ok: true,
           action: "dismiss",
           status: "ineligible",
-          waveCount: existing.waveCount,
-          record: existing,
+          waveCount: currentRecord.waveCount,
+          record: currentRecord,
         };
       }
-      const prior = existing.handledPrs.find((entry) => entry.prKey === prKey);
-      if (prior?.status === "dispatched" || prior?.status === "dismissed") {
+      const prior = currentRecord.handledPrs.find((entry) => entry.prKey === prKey);
+      if (
+        inFlightDispatches.get(threadLockKey) === prKey
+        || prior?.status === "dispatched"
+        || prior?.status === "dismissed"
+      ) {
         return {
           ok: true,
           action: "dismiss",
           status: "already_handled",
           prKey,
           prNumber,
-          waveCount: existing.waveCount,
-          record: existing,
+          waveCount: currentRecord.waveCount,
+          record: currentRecord,
         };
       }
       const next = recordContinuationHandledPr(
-        existing,
+        currentRecord,
         {
           prKey,
           prNumber,
           ...(prUrl ? { prUrl } : {}),
           ...(request.mergeCommitSha ? { mergeCommitSha: request.mergeCommitSha } : {}),
           status: "dismissed",
-          at: currentTime,
+          at: now(),
         },
-        currentTime,
+        now(),
       );
       const saved = ports.saveContinuation(next);
       if (saved.changed) ports.onContinuationChanged?.(identity);
@@ -320,8 +380,8 @@ export function createFactoryPostMergeContinuationCoordinator(
         status: "ineligible",
         ...(requestedPrKey ? { prKey: requestedPrKey } : {}),
         ...(request.prNumber !== undefined ? { prNumber: request.prNumber } : {}),
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
@@ -330,7 +390,6 @@ export function createFactoryPostMergeContinuationCoordinator(
     const prUrl = attachedMergedPr.prUrl ?? request.prUrl;
 
     // Enforce per-thread single-flight lock + durable idempotency ledger.
-    const threadLockKey = `${request.backend}:${request.threadId}`;
     const activeInFlightPrKey = inFlightDispatches.get(threadLockKey);
     if (activeInFlightPrKey !== undefined) {
       return {
@@ -339,12 +398,12 @@ export function createFactoryPostMergeContinuationCoordinator(
         status: activeInFlightPrKey === prKey ? "already_handled" : "thread_busy",
         prKey,
         prNumber,
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
-    const gate = canDispatchContinuationForPr(existing, prKey, {
+    const gate = canDispatchContinuationForPr(currentRecord, prKey, {
       allowRetryFailed: request.automatic !== true,
     });
     if (!gate.allowed) {
@@ -354,8 +413,8 @@ export function createFactoryPostMergeContinuationCoordinator(
         status: "already_handled",
         prKey,
         prNumber,
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
@@ -366,20 +425,21 @@ export function createFactoryPostMergeContinuationCoordinator(
         status: "ineligible",
         prKey,
         prNumber,
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
-    if (request.automatic === true && existing.pausedUntil && existing.pausedUntil > currentTime) {
+    const checkNow = now();
+    if (request.automatic === true && currentRecord.pausedUntil && currentRecord.pausedUntil > checkNow) {
       return {
         ok: true,
         action: "dispatch",
         status: "ineligible",
         prKey,
         prNumber,
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
@@ -388,7 +448,7 @@ export function createFactoryPostMergeContinuationCoordinator(
       && isMergedContinuationPrExpired({
         mergedAt: attachedMergedPr.mergedAt,
         referenceMergedAt: thread.updatedAt,
-        now: currentTime,
+        now: checkNow,
       })
     ) {
       return {
@@ -397,8 +457,8 @@ export function createFactoryPostMergeContinuationCoordinator(
         status: "ineligible",
         prKey,
         prNumber,
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
@@ -410,21 +470,21 @@ export function createFactoryPostMergeContinuationCoordinator(
         status: "thread_busy",
         prKey,
         prNumber,
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
     const plan = summarizeThreadContinuationPlan(ports.listOpenThreadTodos(identity));
-    if (!plan && !existing.loopEnabled && request.automatic === true) {
+    if (!plan && !currentRecord.loopEnabled && request.automatic === true) {
       return {
         ok: true,
         action: "dispatch",
         status: "ineligible",
         prKey,
         prNumber,
-        waveCount: existing.waveCount,
-        record: existing,
+        waveCount: currentRecord.waveCount,
+        record: currentRecord,
       };
     }
 
@@ -433,7 +493,7 @@ export function createFactoryPostMergeContinuationCoordinator(
       // Re-check dirty-worktree / new-wave-work guards inside the per-thread lock
       // so we never inject a fresh-branch prompt on top of local edits or new commits.
       const primaryDir = thread.linkedDirectories[0];
-      const headOid = primaryDir?.path && ports.readHeadOid
+      const headOid = primaryDir?.path && ports.readHeadOid && needsHeadOidCheck(thread, attachedMergedPr)
         ? await Promise.resolve(ports.readHeadOid(primaryDir.path)).catch(() => undefined)
         : undefined;
       if (hasNewWorkAfterMergedPr({
@@ -588,6 +648,7 @@ export function createFactoryPostMergeContinuationCoordinator(
     const matched = threads.filter(
       (thread) => isThreadEligibleContainer(thread) && threadMatchesMergedPrKey(thread, prKey),
     );
+    const policyCache = new Map<string, Promise<CachedProjectPolicy>>();
     let eligible = 0;
     let dispatched = 0;
 
@@ -605,6 +666,7 @@ export function createFactoryPostMergeContinuationCoordinator(
         overrideMergedPr,
         stranded: input.source === "stranded_sweep",
         currentTime,
+        policyCache,
       });
       if (!evaluated.projection || !evaluated.projectKey) continue;
       eligible++;
@@ -645,13 +707,36 @@ export function createFactoryPostMergeContinuationCoordinator(
       const projectKey = normalizeFactoryLocalProjectKey(thread);
       if (!projectKey) continue;
       if (options?.trackedProjectKeys && !options.trackedProjectKeys.has(projectKey)) continue;
-      if (!selectLatestMergedContinuationPr(thread.prs)) continue;
+      const latestMerged = selectLatestMergedContinuationPr(thread.prs);
+      if (!latestMerged) continue;
+      // Exclude already-handled, expired, busy, dirty, and non-plan/non-loop threads
+      // BEFORE applying the 20-thread scan cap so ordinary single-PR threads never
+      // starve active multi-PR threads out of the stranded sweep window.
+      const { agentRunning, reviewRunning } = isThreadBusy(thread, ports);
+      if (agentRunning || reviewRunning) continue;
+      const dirty = (thread.gitWorkingState?.dirtyFiles ?? 0) + (thread.gitWorkingState?.untrackedFiles ?? 0);
+      if (dirty > 0) continue;
+      if (isMergedContinuationPrExpired({
+        mergedAt: latestMerged.mergedAt,
+        referenceMergedAt: thread.updatedAt,
+        now: currentTime,
+      })) {
+        continue;
+      }
+      const record = ports.readContinuation(thread.source, thread.id);
+      const handled = findHandledContinuationPr(record, latestMerged.prKey);
+      if (handled?.status === "dispatched" || handled?.status === "dismissed") continue;
+      const plan = summarizeThreadContinuationPlan(
+        ports.listOpenThreadTodos({ backend: thread.source, threadId: thread.id }),
+      );
+      if (!plan && record?.loopEnabled !== true) continue;
       candidates.push(thread);
     }
 
-    // Prioritize most recently updated threads and strictly bound sweep work.
+    // Prioritize most recently updated eligible threads and strictly bound sweep work.
     candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
     const bounded = candidates.slice(0, FACTORY_CONTINUATION_STRANDED_SCAN_LIMIT);
+    const policyCache = new Map<string, Promise<CachedProjectPolicy>>();
 
     let eligible = 0;
     let dispatched = 0;
@@ -661,6 +746,7 @@ export function createFactoryPostMergeContinuationCoordinator(
       const evaluated = await evaluateThread(thread, {
         stranded: true,
         currentTime,
+        policyCache,
       });
       if (!evaluated.projection || !evaluated.projectKey) continue;
       eligible++;

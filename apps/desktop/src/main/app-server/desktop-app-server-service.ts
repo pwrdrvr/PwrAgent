@@ -5581,8 +5581,12 @@ class DesktopAppServerService {
       if (existingAttempt?.state === "in_flight" || existingAttempt?.state === "settled") {
         continue;
       }
-      if (existingAttempt?.state === "retry_after" && (existingAttempt.retryAfterAt ?? 0) > now) {
-        continue;
+      if (existingAttempt?.state === "retry_after") {
+        // Guard against backward wall-clock jumps (NTP/sleep): never wait longer than retryBackoffMs.
+        const remainingMs = (existingAttempt.retryAfterAt ?? 0) - now;
+        if (remainingMs > 0 && remainingMs <= retryBackoffMs) {
+          continue;
+        }
       }
       this.viewerAutoContinuationAttempted.set(attemptKey, { state: "in_flight" });
       if (this.viewerAutoContinuationAttempted.size > 500) {

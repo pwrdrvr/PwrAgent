@@ -305,6 +305,31 @@ const VALID_CONTINUATION_ACTIONS = new Set<FactoryContinuationControlAction>([
   "resume",
 ]);
 
+/**
+ * Compile-time exhaustive wire-field policy for `backend.controlFactoryThreadContinuation`.
+ * Adding any field to `FactoryControlThreadContinuationRequest` fails `pnpm typecheck`
+ * until explicitly validated and forwarded here.
+ */
+export const FACTORY_CONTROL_CONTINUATION_WIRE_FIELDS = {
+  projectKey: "required",
+  backend: "required",
+  threadId: "required",
+  action: "required",
+  prKey: "optional",
+  prNumber: "optional",
+  prUrl: "optional",
+  mergeCommitSha: "optional",
+  loopEnabled: "optional",
+  pauseDurationMs: "optional",
+  automatic: "optional",
+  ownerProjectKey: "optional",
+} as const satisfies Record<
+  keyof Omit<FactoryControlThreadContinuationRequest, "instanceId">,
+  "required" | "optional"
+>;
+
+const HTTP_URL_RE = /^https?:\/\/\S+$/i;
+
 export function validateFactoryRemoteControlContinuationRequest(
   raw: unknown,
 ): Omit<FactoryControlThreadContinuationRequest, "instanceId"> {
@@ -323,6 +348,9 @@ export function validateFactoryRemoteControlContinuationRequest(
   const action = record.action as FactoryContinuationControlAction;
   const prKey = readBoundedString(record.prKey, "prKey", 256, false);
   const prUrl = readBoundedString(record.prUrl, "prUrl", 512, false);
+  if (prUrl && !HTTP_URL_RE.test(prUrl)) {
+    throw new Error("prUrl must be an http(s) URL.");
+  }
   const mergeCommitSha = readBoundedString(record.mergeCommitSha, "mergeCommitSha", 64, false);
   if (mergeCommitSha && !HEX_OID_RE.test(mergeCommitSha)) {
     throw new Error("Invalid mergeCommitSha.");
@@ -662,16 +690,23 @@ export function remapPeerLocalItemsForViewer(params: {
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
 
-    const viewerPolicy = viewerContinuationPolicyByRepoKey?.get(normalizedRepo);
+    const viewerPolicy = peerStatus === "connected"
+      ? viewerContinuationPolicyByRepoKey?.get(normalizedRepo)
+      : undefined;
     const continuation = item.continuation
-      ? applyViewerContinuationPolicy(item.continuation, viewerPolicy)
+      ? applyViewerContinuationPolicy(
+        peerStatus === "connected"
+          ? item.continuation
+          : { ...item.continuation, autoEligible: false },
+        viewerPolicy,
+      )
       : undefined;
     const disposition = continuation && continuation.autoEligible !== item.continuation?.autoEligible
       ? disposeLocalThread({
         plan: item.plan,
         autopilotMode: viewerPolicy?.autopilotMode ?? "off",
         headOid: item.headOid,
-        agentRunning: item.agentRunning,
+        agentRunning: peerStatus === "connected" && item.agentRunning,
         idleSinceAt: item.idleSinceAt,
         now,
         run: item.run,
