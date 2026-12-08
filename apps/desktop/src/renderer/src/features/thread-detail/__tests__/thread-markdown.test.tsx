@@ -1117,7 +1117,7 @@ describe("ThreadMarkdown", () => {
     expect(screen.getByRole("link", { name: "http://localhost:5173/status" }))
       .toHaveAttribute("href", "http://localhost:5173/status");
     expect(container.querySelectorAll("a")).toHaveLength(2);
-    expect(screen.queryByRole("button", { name: "Copy inline code" })).not.toBeInTheDocument();
+    expect(container.querySelector(".transcript-message__inline-code")).not.toBeInTheDocument();
   });
 
   it("keeps code spans that only look like URLs as copyable code", () => {
@@ -1137,7 +1137,7 @@ describe("ThreadMarkdown", () => {
     );
 
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "Copy inline code" })).toHaveLength(7);
+    expect(screen.getAllByRole("button", { name: /, copy inline code$/ })).toHaveLength(7);
   });
 
   it("does not link URLs inside fenced code blocks", () => {
@@ -1257,7 +1257,7 @@ describe("ThreadMarkdown", () => {
       "manage-macos-gha-runner/SKILL.md",
     ].join("/");
 
-    render(
+    const { container } = render(
       <ThreadMarkdown
         skills={[
           {
@@ -1284,8 +1284,7 @@ describe("ThreadMarkdown", () => {
       .closest("[data-skill-chip]")).toBeInTheDocument();
     expect(screen.getByText("$manage-macos-gha-runner")
       .closest("[data-skill-chip]")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Copy inline code" }))
-      .not.toBeInTheDocument();
+    expect(container.querySelector(".transcript-message__inline-code")).not.toBeInTheDocument();
   });
 
   it("renders explicit SKILL.md links as chips without live skill inventory", () => {
@@ -1952,7 +1951,8 @@ describe("ThreadMarkdown", () => {
       screen.getByText("agent/inline-code-copy", { selector: "code" })
     );
 
-    const inlineCopyButton = screen.getByRole("button", { name: "Copy inline code" });
+    // Voice control can use the visible snippet both before and after copying.
+    const inlineCopyButton = screen.getByRole("button", { name: "agent/inline-code-copy, copy inline code" });
     expect(inlineCopyButton.tagName).toBe("SPAN");
     fireEvent.focus(inlineCopyButton);
     expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
@@ -1961,8 +1961,7 @@ describe("ThreadMarkdown", () => {
     await waitFor(() => {
       expect(desktopCopyText).toHaveBeenCalledWith("agent/inline-code-copy");
     });
-    expect(screen.getByRole("button", { name: "Copied inline code" }))
-      .toBeInTheDocument();
+    expect(inlineCopyButton).toHaveAccessibleName("agent/inline-code-copy, copied to clipboard");
   });
 
   it("clears focus on pointer click of inline code and ignores non-collapsed text selections", async () => {
@@ -1975,7 +1974,7 @@ describe("ThreadMarkdown", () => {
       />,
     );
 
-    const inlineCopyButton = screen.getByRole("button", { name: "Copy inline code" });
+    const inlineCopyButton = screen.getByRole("button", { name: "test/transcript-scroll-detach-base, copy inline code" });
     const codeNode = screen.getByText("test/transcript-scroll-detach-base", { selector: "code" });
 
     // A non-collapsed text drag selection across inline code must not trigger click-to-copy.
@@ -2009,7 +2008,7 @@ describe("ThreadMarkdown", () => {
       />,
     );
 
-    const inlineCopyButton = screen.getByRole("button", { name: "Copy inline code" });
+    const inlineCopyButton = screen.getByRole("button", { name: "test/right-click-focus, copy inline code" });
 
     // Right-clicking an unfocused control must not taint a subsequent Tab focus.
     fireEvent.pointerDown(inlineCopyButton, { button: 2, pointerType: "mouse" });

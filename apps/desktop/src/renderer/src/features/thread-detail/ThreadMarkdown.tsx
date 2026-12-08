@@ -412,6 +412,21 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
     openFileLinkContextMenu,
     viewLocalFile,
   } = useContext(MarkdownRenderContext)!;
+  // Start with the full visible snippet in both states so voice control can
+  // address the button by the text on screen.
+  const inlineCopyButton = (
+    <TranscriptCopyButton
+      as="span"
+      className="transcript-message__inline-code transcript-copy-button--inline"
+      copiedLabel={`${props.text}, copied to clipboard`}
+      desktopApi={desktopApi}
+      dir="ltr"
+      label={`${props.text}, copy inline code`}
+      text={props.text}
+    >
+      <code className="transcript-message__code" dir="ltr">{props.children}</code>
+    </TranscriptCopyButton>
+  );
   const target = inlineFiles.get(props.text);
   if (target) {
     const canPreview = Boolean(target.previewable && desktopApi?.readMarkdownFile);
@@ -477,36 +492,12 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
               text={target.path}
             />
           </>
-        ) : (
-          <TranscriptCopyButton
-            as="span"
-            className="transcript-message__inline-code transcript-copy-button--inline"
-            copiedLabel="Copied inline code"
-            desktopApi={desktopApi}
-            dir="ltr"
-            label="Copy inline code"
-            text={props.text}
-          >
-            <code className="transcript-message__code" dir="ltr">{props.children}</code>
-          </TranscriptCopyButton>
-        )}
+        ) : inlineCopyButton}
       </span>
     );
   }
 
-  return (
-    <TranscriptCopyButton
-      as="span"
-      className="transcript-message__inline-code transcript-copy-button--inline"
-      copiedLabel="Copied inline code"
-      desktopApi={desktopApi}
-      dir="ltr"
-      label="Copy inline code"
-      text={props.text}
-    >
-      <code className="transcript-message__code" dir="ltr">{props.children}</code>
-    </TranscriptCopyButton>
-  );
+  return inlineCopyButton;
 }
 
 type LocalFileTarget = {

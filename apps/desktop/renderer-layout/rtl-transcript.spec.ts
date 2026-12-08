@@ -1,15 +1,35 @@
-import { expect, test } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test, type Page } from "@playwright/test";
 import type { RtlFixtureTheme } from "./rtl-transcript-fixture";
 
 const THEMES: readonly RtlFixtureTheme[] = ["dark", "light"];
 
-for (const theme of THEMES) {
-  test(`renders RTL Arabic, Hebrew, mixed-script, CJK, tables, and composer layout cleanly in ${theme} theme`, async ({ page }) => {
-    await page.goto("/rtl-transcript.html");
-    await page.waitForFunction(() => Boolean(window.rtlFixture));
-    await page.evaluate((nextTheme) => window.rtlFixture.render(nextTheme), theme);
+async function openTranscript(page: Page, theme: RtlFixtureTheme): Promise<void> {
+  await page.goto("/rtl-transcript.html");
+  await page.waitForFunction(() => Boolean(window.rtlFixture));
+  await page.evaluate((nextTheme) => window.rtlFixture.render(nextTheme), theme);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+}
 
-    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+for (const theme of THEMES) {
+  test(`includes visible inline code in copy control names in the ${theme} theme`, async ({ page }) => {
+    // Keep the inline code in the lower tables in view for axe's visible-text check.
+    await page.setViewportSize({ width: 1600, height: 2400 });
+    await openTranscript(page, theme);
+    const selector = ".transcript-message__inline-code";
+    const controls = page.locator(selector);
+    await expect(controls.first()).toBeVisible();
+    await expect(controls.last()).toBeInViewport();
+    const audit = await new AxeBuilder({ page })
+      .include(selector)
+      .withRules(["label-content-name-mismatch"])
+      .analyze();
+    expect(audit.violations.flatMap((rule) => rule.nodes.map((node) => node.target))).toEqual([]);
+    expect(audit.passes[0]?.nodes).toHaveLength(await controls.count());
+  });
+
+  test(`renders RTL Arabic, Hebrew, mixed-script, CJK, tables, and composer layout cleanly in ${theme} theme`, async ({ page }) => {
+    await openTranscript(page, theme);
 
     // 1. Pure Arabic prose: headings, paragraph, blockquote + copy button,
     // unordered/ordered/task lists, footnote backref, and LTR code block.
