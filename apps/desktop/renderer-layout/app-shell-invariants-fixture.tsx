@@ -47,6 +47,7 @@ type AppShellState = {
   settingsSearchQuery: string;
   toastVisible: boolean;
   overlay: OverlayKind;
+  tallApiKeyModal?: boolean;
 };
 
 type AppShellCheckReport = {
@@ -656,6 +657,7 @@ function AppShellInvariantsApp() {
                 aria-labelledby="fixture-api-key-title"
                 aria-modal="true"
                 className="subagent-modal__content api-key-modal"
+                data-testid="api-key-modal-dialog"
                 role="dialog"
                 tabIndex={-1}
               >
@@ -675,6 +677,11 @@ function AppShellInvariantsApp() {
                         onChange={setApiKeyProvider}
                       />
                     </div>
+                    {state.tallApiKeyModal ? (
+                      <div style={{ minHeight: 720 }}>
+                        Tall API key form fields that should scroll within the bounded modal box.
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               </div>

@@ -221,7 +221,9 @@
 .api-key-modal {
   max-width: 560px;
   width: min(560px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
+  /* Stay within `.subagent-modal`'s 24px padding and any win32/linux titlebar
+     offset on `.api-key-modal-overlay`, rather than exceeding the overlay box. */
+  max-height: 100%;
 }
 
 .api-key-form {

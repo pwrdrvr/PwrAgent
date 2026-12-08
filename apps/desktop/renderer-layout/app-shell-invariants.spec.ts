@@ -24,12 +24,43 @@ async function openWorkbench(page: Page): Promise<void> {
 }
 
 const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
-const AXE_EXTRA_RULES = {
-  "label-content-name-mismatch": { enabled: true },
-  "landmark-main-is-top-level": { enabled: true },
-  "landmark-no-duplicate-main": { enabled: true },
-  "landmark-unique": { enabled: true },
-};
+const AXE_EXTRA_RULE_IDS = [
+  "label-content-name-mismatch",
+  "aria-allowed-role",
+  "landmark-main-is-top-level",
+  "landmark-no-duplicate-main",
+  "landmark-unique",
+];
+
+async function runAxeAudit(page: Page, include?: string) {
+  const wcagBuilder = new AxeBuilder({ page }).withTags(AXE_TAGS);
+  const extraBuilder = new AxeBuilder({ page }).withRules(AXE_EXTRA_RULE_IDS);
+  if (include) {
+    wcagBuilder.include(include);
+    extraBuilder.include(include);
+  }
+  const wcag = await wcagBuilder.analyze();
+  const extra = await extraBuilder.analyze();
+  const executedWcagRules = new Set([
+    ...wcag.passes,
+    ...wcag.violations,
+    ...wcag.incomplete,
+    ...wcag.inapplicable,
+  ].map((entry) => entry.id));
+  const executedExtraRules = new Set([
+    ...extra.passes,
+    ...extra.violations,
+    ...extra.incomplete,
+    ...extra.inapplicable,
+  ].map((entry) => entry.id));
+  expect(executedWcagRules.has("target-size"), "WCAG 2.2 AA target-size rule must execute").toBe(true);
+  expect(executedExtraRules.has("aria-allowed-role"), "aria-allowed-role rule must execute").toBe(true);
+  expect(
+    executedExtraRules.has("label-content-name-mismatch"),
+    "label-content-name-mismatch rule must execute",
+  ).toBe(true);
+  return [...wcag.violations, ...extra.violations];
+}
 
 test.describe("App shell responsive breakpoints, context rail, and overlay stacking invariants", () => {
   test("responsive shell holds overflow, hit-tests, and primary pane preservation across 650px-1440px, sidebar visibility, and context rail states", async ({ page }) => {
@@ -78,36 +109,47 @@ test.describe("App shell responsive breakpoints, context rail, and overlay stack
       });
     }
 
-    await test.step("stacked-820-sidebar-visible preserves stacked scroll mode and zeroes --sidebar-reserve", async () => {
-      await page.setViewportSize({ width: 820, height: 720 });
-      await page.evaluate(() => {
-        window.appShellWorkbench!.configure({
-          platform: "darwin",
-          sidebarHidden: false,
-          sidebarWidth: 408,
-          contextRailMode: "collapsed",
-          settingsOpen: false,
-          toastVisible: false,
-          overlay: "none",
-        });
-      });
-      await settle(page);
+    await test.step("stacked-820-sidebar-visible preserves stacked scroll mode and height: auto on darwin and win32", async () => {
+      for (const platform of ["darwin", "win32"] as const) {
+        await page.setViewportSize({ width: 820, height: 720 });
+        await page.evaluate((nextPlatform) => {
+          window.appShellWorkbench!.configure({
+            platform: nextPlatform,
+            sidebarHidden: false,
+            sidebarWidth: 408,
+            contextRailMode: "collapsed",
+            settingsOpen: false,
+            toastVisible: false,
+            overlay: "none",
+          });
+        }, platform);
+        await settle(page);
 
-      const stacked = await page.evaluate(() => {
-        const shell = document.querySelector<HTMLElement>(".app-shell")!;
-        const sidebar = document.querySelector<HTMLElement>(".sidebar")!.getBoundingClientRect();
-        const main = document.querySelector<HTMLElement>(".app-main")!.getBoundingClientRect();
-        const style = getComputedStyle(shell);
-        return {
-          overflow: style.overflow,
-          sidebarReserve: style.getPropertyValue("--sidebar-reserve").trim(),
-          sidebarBottom: sidebar.bottom,
-          mainTop: main.top,
-        };
-      });
-      expect(stacked.overflow).toBe("visible");
-      expect(stacked.sidebarReserve).toBe("0px");
-      expect(stacked.mainTop).toBeGreaterThanOrEqual(stacked.sidebarBottom - 1);
+        const stacked = await page.evaluate(() => {
+          const shell = document.querySelector<HTMLElement>(".app-shell")!;
+          const shellRect = shell.getBoundingClientRect();
+          const sidebar = document.querySelector<HTMLElement>(".sidebar")!.getBoundingClientRect();
+          const main = document.querySelector<HTMLElement>(".app-main")!.getBoundingClientRect();
+          const style = getComputedStyle(shell);
+          return {
+            overflow: style.overflow,
+            sidebarReserve: style.getPropertyValue("--sidebar-reserve").trim(),
+            shellHeight: shellRect.height,
+            stackedContentHeight: sidebar.height + main.height,
+            sidebarBottom: sidebar.bottom,
+            mainTop: main.top,
+          };
+        });
+        expect(stacked.overflow, `stacked overflow on ${platform}`).toBe("visible");
+        expect(stacked.sidebarReserve, `--sidebar-reserve on ${platform}`).toBe("0px");
+        expect(stacked.mainTop, `main stacked below sidebar on ${platform}`).toBeGreaterThanOrEqual(
+          stacked.sidebarBottom - 1,
+        );
+        expect(
+          Math.abs(stacked.shellHeight - stacked.stackedContentHeight),
+          `shell uses height: auto instead of fixed viewport height on ${platform} (shell=${stacked.shellHeight}, content=${stacked.stackedContentHeight})`,
+        ).toBeLessThanOrEqual(2);
+      }
     });
   });
 
@@ -207,6 +249,33 @@ test.describe("App shell responsive breakpoints, context rail, and overlay stack
       expect(modalTop, "api-key-modal-overlay starts below win32 titlebar").toBeGreaterThanOrEqual(
         report.titlebarBottom - 0.5,
       );
+
+      // Tall dialog on a short win32 viewport must stay inside the offset overlay
+      // rather than overflowing symmetrically under .app-titlebar or past bottom.
+      await page.setViewportSize({ width: 1100, height: 520 });
+      await page.evaluate(() => {
+        window.appShellWorkbench!.configure({
+          platform: "win32",
+          settingsOpen: true,
+          toastVisible: false,
+          overlay: "api-key-modal",
+          tallApiKeyModal: true,
+        });
+      });
+      await settle(page);
+      const tallDialogRect = await page.locator("[data-testid=api-key-modal-dialog]").evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom };
+      });
+      expect(tallDialogRect.top, "tall api-key-modal stays below win32 titlebar").toBeGreaterThanOrEqual(
+        report.titlebarBottom - 0.5,
+      );
+      expect(tallDialogRect.bottom, "tall api-key-modal stays within viewport bottom").toBeLessThanOrEqual(520.5);
+
+      await page.setViewportSize({ width: 1100, height: 760 });
+      await page.evaluate(() => {
+        window.appShellWorkbench!.configure({ tallApiKeyModal: false });
+      });
     });
 
     await test.step("GetStarted overlay paints above Settings layer and starts below win32 titlebar", async () => {
@@ -256,22 +325,29 @@ test.describe("App shell responsive breakpoints, context rail, and overlay stack
       );
     });
 
-    await test.step("FullAccessWarningModal and SettingsConfirmModal paint above Settings layer", async () => {
-      for (const [overlay, selector] of [
-        ["full-access-modal", "[data-testid=full-access-confirm]"],
-        ["settings-confirm-modal", "[data-testid=settings-confirm-ok]"],
+    await test.step("FullAccessWarningModal and SettingsConfirmModal paint above Settings layer and clear win32 titlebar", async () => {
+      for (const [overlay, containerSelector, actionSelector] of [
+        ["full-access-modal", "[data-testid=full-access-modal]", "[data-testid=full-access-confirm]"],
+        ["settings-confirm-modal", "[data-testid=settings-confirm-modal]", "[data-testid=settings-confirm-ok]"],
       ] as const) {
         await page.evaluate((nextOverlay) => {
           window.appShellWorkbench!.configure({
-            platform: "darwin",
+            platform: "win32",
             settingsOpen: true,
             toastVisible: false,
             overlay: nextOverlay,
           });
         }, overlay);
         await settle(page);
-        const report = await page.evaluate((sel) => window.appShellWorkbench!.checkOverlayHit(sel), selector);
+        const report = await page.evaluate((sel) => window.appShellWorkbench!.checkOverlayHit(sel), actionSelector);
         expect(report.targetHit, `${overlay} primary action hit-test (hit=${report.targetHitTag})`).toBe(true);
+        expect(report.titlebarHit, `${overlay} keeps win32 titlebar close button hit-testable`).toBe(true);
+        const overlayTop = await page.locator(containerSelector).evaluate(
+          (el) => el.getBoundingClientRect().top,
+        );
+        expect(overlayTop, `${overlay} starts below win32 titlebar`).toBeGreaterThanOrEqual(
+          report.titlebarBottom - 0.5,
+        );
       }
     });
 
@@ -332,12 +408,9 @@ test.describe("App shell responsive breakpoints, context rail, and overlay stack
         }, theme);
         await settle(page);
 
-        const results = await new AxeBuilder({ page })
-          .withTags(AXE_TAGS)
-          .options({ rules: AXE_EXTRA_RULES })
-          .analyze();
+        const violations = await runAxeAudit(page);
         expect(
-          results.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.html) })),
+          violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.html) })),
           `shell axe violations (${theme})`,
         ).toEqual([]);
       });
@@ -355,13 +428,9 @@ test.describe("App shell responsive breakpoints, context rail, and overlay stack
         }, theme);
         await settle(page);
 
-        const results = await new AxeBuilder({ page })
-          .include("[data-testid=settings-layer]")
-          .withTags(AXE_TAGS)
-          .options({ rules: AXE_EXTRA_RULES })
-          .analyze();
+        const violations = await runAxeAudit(page, "[data-testid=settings-layer]");
         expect(
-          results.violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.html) })),
+          violations.map((v) => ({ id: v.id, nodes: v.nodes.map((n) => n.html) })),
           `Settings overlay axe violations (${theme})`,
         ).toEqual([]);
       });

@@ -64853,6 +64853,13 @@ select.composer__review-input {
     --sidebar-reserve: 0px;
   }
 
+  /* Match the specificity of the win32/linux titlebar `.app-shell` rule
+     (`height: calc(100dvh - var(--win-titlebar-h))`) so narrow stacked shells
+     also switch to `height: auto` on Windows and Linux. */
+  :root:is([data-platform="win32"], [data-platform="linux"]) .app-shell:not([data-sidebar-hidden="true"]) {
+    height: auto;
+  }
+
   .sidebar {
     min-height: auto;
     overflow: visible;

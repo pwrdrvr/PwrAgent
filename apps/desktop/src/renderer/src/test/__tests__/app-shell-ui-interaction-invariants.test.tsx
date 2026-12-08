@@ -1,9 +1,13 @@
 import "@testing-library/jest-dom/vitest";
+import axe from "axe-core";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { fireEvent, render, screen } from "@testing-library/react";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AppUpdateCheckResult, AppUpdateStatus } from "../../../../shared/app-metadata";
+import { CodexConfigWarningBanner } from "../../features/codex-config/CodexConfigWarningBanner";
 import { AppNoticeStack } from "../../features/notifications/AppNoticeStack";
 import { placeToastStack } from "../../features/notifications/toast-stack-placement";
 import {
@@ -12,10 +16,14 @@ import {
   useSettingsSearchListState,
 } from "../../features/settings/SettingsSearch";
 import type { SettingsSearchItem } from "../../features/settings/settings-search";
+import { AppUpdateBanner } from "../../features/update/AppUpdateBanner";
+import type { DesktopApi } from "../../lib/desktop-api";
 import {
   checkLabelContentNameMatch,
   checkNoNestedInteractive,
 } from "../ui-interaction-invariants";
+
+afterEach(cleanup);
 
 const APP_CSS_PATH = resolve(import.meta.dirname, "../../styles/app.css");
 const API_KEYS_CSS_PATH = resolve(import.meta.dirname, "../../features/settings/api-keys-settings.css");
@@ -192,6 +200,108 @@ describe("App shell overlay interaction & accessibility invariants", () => {
 
     expect(checkLabelContentNameMatch(container)).toEqual([]);
     expect(checkNoNestedInteractive(container)).toEqual([]);
+  });
+
+  it("AppNoticeToast, CodexConfigWarningBanner, and AppUpdateBanner (progress + offered) pass axe aria-allowed-role", async () => {
+    const assertAllowedRoles = async (root: HTMLElement, label: string) => {
+      const results = await axe.run(root, {
+        runOnly: ["aria-prohibited-attr", "aria-allowed-role"],
+      });
+      expect(results.violations, `${label} axe violations`).toEqual([]);
+      expect(results.incomplete, `${label} axe incomplete`).toEqual([]);
+      expect(
+        results.passes.some((entry) => entry.id === "aria-allowed-role"),
+        `${label} must exercise aria-allowed-role`,
+      ).toBe(true);
+    };
+
+    const noticeView = render(
+      <AppNoticeStack
+        durableNotices={[
+          {
+            id: "role-check-toast",
+            title: "Profile updated",
+            message: "Saved configuration changes.",
+            tone: "neutral",
+          },
+        ]}
+        onDismissDurable={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Profile updated");
+    await assertAllowedRoles(noticeView.container, "AppNoticeToast");
+    noticeView.unmount();
+
+    const warningEvent: AgentEvent = {
+      backend: "codex",
+      notification: {
+        method: "configWarning",
+        params: {
+          summary: "Unsupported config setting",
+          details: null,
+          trustedProjectPath: "/repo",
+          configPath: "/repo/.codex/config.toml",
+        },
+      },
+    };
+    const warningView = render(
+      <CodexConfigWarningBanner
+        desktopApi={{ getLatestCodexConfigWarning: vi.fn(async () => ({ event: warningEvent })) }}
+        preferencesLoaded
+      />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unsupported config setting");
+    await assertAllowedRoles(warningView.container, "CodexConfigWarningBanner");
+    warningView.unmount();
+
+    const renderUpdateBranch = (status: AppUpdateStatus) => {
+      let emitStatus: ((next: AppUpdateStatus) => void) | undefined;
+      let emitResult: ((next: AppUpdateCheckResult) => void) | undefined;
+      const desktopApi = {
+        readAppUpdateStatus: vi.fn(async () => status),
+        onAppUpdateStatus: vi.fn((cb: (next: AppUpdateStatus) => void) => {
+          emitStatus = cb;
+          return vi.fn();
+        }),
+        onAppUpdateCheckResult: vi.fn((cb: (next: AppUpdateCheckResult) => void) => {
+          emitResult = cb;
+          return vi.fn();
+        }),
+        cancelAppUpdateDownload: vi.fn(async () => ({ canceled: true })),
+        installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
+      } satisfies DesktopApi;
+      const view = render(
+        <AppUpdateBanner
+          desktopApi={desktopApi}
+          showNotice={vi.fn()}
+          dismissNotice={vi.fn()}
+        />,
+      );
+      return {
+        view,
+        desktopApi,
+        emitStatus: (next: AppUpdateStatus) => emitStatus?.(next),
+        emitResult: (next: AppUpdateCheckResult) => emitResult?.(next),
+      };
+    };
+
+    const progress = renderUpdateBranch({ status: "idle" });
+    await waitFor(() => {
+      expect(progress.desktopApi.onAppUpdateCheckResult).toHaveBeenCalledTimes(1);
+    });
+    act(() => {
+      progress.emitResult({ status: "checking" });
+      progress.emitStatus({ status: "downloading", version: "1.2.3", percent: 42 });
+    });
+    expect(await screen.findByRole("status")).toBeInTheDocument();
+    expect(progress.view.container.querySelector(".app-update-banner--progress")).not.toBeNull();
+    await assertAllowedRoles(progress.view.container, "AppUpdateBanner (progress)");
+    progress.view.unmount();
+
+    const offered = renderUpdateBranch({ status: "downloaded", version: "1.2.3" });
+    expect(await screen.findByRole("status")).toHaveTextContent("Restart to update to v1.2.3.");
+    await assertAllowedRoles(offered.view.container, "AppUpdateBanner (offered)");
+    offered.view.unmount();
   });
 
   it("placeToastStack moves off a completely obscured keyboard-focused control and clears the chrome band (WCAG 2.4.11)", () => {
