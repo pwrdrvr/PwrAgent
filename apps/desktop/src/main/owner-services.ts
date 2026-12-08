@@ -2199,12 +2199,28 @@ wireOwnerRendererEvents();
       return (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
         || owner?.machineId;
     };
+    const readKnownLocalInstanceId = (): string | undefined => (
+      typeof federationRuntime.knownLocalInstanceId === "function"
+        ? federationRuntime.knownLocalInstanceId()
+        : typeof federationRuntime.localFederationInstanceId === "function"
+          ? federationRuntime.localFederationInstanceId()
+          : undefined
+    );
     const deliveryLoopStore = createFactoryDeliveryLoopStorage();
     const deliveryLoopPlacement = createFactoryFederationPlacementService({
       localIdentity: () => {
-        const localPlacement = federationRuntime.localPlacementHostInfo();
         const fedCfg = config.read("federation");
         const instanceLabel = fedCfg.instanceLabel?.trim() || resolveDeliveryLoopHostLabel() || "This machine";
+        const localPlacement = typeof federationRuntime.localPlacementHostInfo === "function"
+          ? federationRuntime.localPlacementHostInfo()
+          : {
+            instanceId: readKnownLocalInstanceId() ?? "local",
+            isOutpost: false,
+            effectiveRole: "full" as const,
+            isContainedOutpost: false,
+            isAlwaysOn: false,
+            isInteractive: true,
+          };
         return {
           ...localPlacement,
           instanceLabel,
@@ -2221,7 +2237,11 @@ wireOwnerRendererEvents();
         }),
       readDeliveryLoopConfig: (projectKey) => deliveryLoopStore.readConfig(projectKey),
       listPersistedIssues: (projectKey) => deliveryLoopStore.listIssues(projectKey),
-      listPlacementPeers: () => federationRuntime.listFactoryPlacementPeers(),
+      listPlacementPeers: () => (
+        typeof federationRuntime.listFactoryPlacementPeers === "function"
+          ? federationRuntime.listFactoryPlacementPeers()
+          : []
+      ),
       discoverPeerProject: async (instanceId, repositoryKey) => {
         const backend = federationRuntime.remoteBackend({ scope: "remote", instanceId });
         if (!backend.listFactoryPeerProjects) return undefined;
@@ -2508,7 +2528,7 @@ wireOwnerRendererEvents();
       readTaskStatus: deliveryLoopPlacement.readTaskStatus,
       checkOperatorReply: async (checkInput) => {
         const parsed = parseThreadUrl(checkInput.threadId);
-        const localId = federationRuntime.knownLocalInstanceId();
+        const localId = readKnownLocalInstanceId();
         if (parsed?.instanceId && parsed.instanceId !== localId) {
           const remote = federationRuntime.remoteBackend({ scope: "remote", instanceId: parsed.instanceId });
           const response = await remote.readThread({
@@ -2531,7 +2551,7 @@ wireOwnerRendererEvents();
       store: deliveryLoopStore,
       dagStore: factoryWorkItemDag,
       leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
-      localInstanceId: federationRuntime.knownLocalInstanceId() ?? "local",
+      localInstanceId: readKnownLocalInstanceId() ?? "local",
       evaluateRefineryAuthority: async (projectKey) =>
         await service.evaluateLocalFactoryRefineryAuthority(projectKey, {
           leaseHeld: Boolean(federationLease?.snapshot?.().leaseHeld),
