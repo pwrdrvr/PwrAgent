@@ -24,7 +24,7 @@ index f456e678e2..b05ea98233 100644
      getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
      listThreads.mockResolvedValue(rows as never);
 diff --git a/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts b/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts
-index 0bcd49af5b..b134653546 100644
+index 0bcd49af5b..c52138035b 100644
 --- a/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts
 +++ b/apps/desktop/src/main/__tests__/sidebar-checkout-launch-storm.property.test.ts
 @@ -2,7 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
@@ -206,6 +206,15 @@ index 0bcd49af5b..b134653546 100644
          { source: "selected-detail" },
        ),
      );
+@@ -542,7 +571,7 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
+     const seedPath = repo.worktrees[0]!;
+     await rm(seedPath, { recursive: true, force: true });
+     await mkdir(seedPath);
+-    initRepo(seedPath);
++    await initRepo(seedPath);
+     now += 1_000;
+     const afterSeedReplaced = await runSidebar();
+     expect(afterSeedReplaced.counts.rosterList).toBe(1);
 @@ -580,7 +609,9 @@ describe("sidebar stack-checkout Git launch storm regressions and scaling model"
      mode: "declined" | "accepted",
      budget: number,
