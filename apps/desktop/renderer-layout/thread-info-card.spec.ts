@@ -9,7 +9,7 @@ import type { ThreadInfoCardScenario } from "./thread-info-card-fixture";
  * inside the card, a to-do title takes at most two lines, and every row's
  * counts fit beside their values.
  */
-const scenarios: ThreadInfoCardScenario[] = ["committed", "uncommitted", "todos", "fork", "longest"];
+const scenarios: ThreadInfoCardScenario[] = ["committed", "uncommitted", "unpushed", "todos", "fork", "longest"];
 
 for (const scenario of scenarios) {
   test(`thread card shows its Git state whole: ${scenario}`, async ({ page }) => {

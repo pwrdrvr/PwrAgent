@@ -306,13 +306,11 @@ export function ThreadInfoCard(props: {
 }
 
 /**
- * "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main", and a
- * fork's parent last: "2 ahead of main · 4 behind upstream/main".
+ * "2 ahead of main", "2 ahead of main · 1 behind", "1 behind main", then a
+ * fork's parent ("4 behind upstream/main") and commits on no remote
+ * ("1 not pushed", or "1 unpublished on a detached HEAD").
  */
 function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): string {
-  const upstream = base.upstream
-    ? `${base.upstream.behind.toLocaleString()} behind ${base.upstream.name}`
-    : undefined;
   let drift: string | undefined;
   if (base.ahead > 0) {
     const ahead = `${base.ahead.toLocaleString()} ahead${base.name ? ` of ${base.name}` : ""}`;
@@ -320,7 +318,21 @@ function formatBaseDrift(base: NonNullable<ThreadInfoRowFacts["base"]>): string 
   } else if (base.behind > 0) {
     drift = `${base.behind.toLocaleString()} behind${base.name ? ` ${base.name}` : " its base"}`;
   }
-  return [drift, upstream].filter(Boolean).join(" · ");
+  const upstream = base.upstream
+    ? `${base.upstream.behind.toLocaleString()} behind ${base.upstream.name}`
+    : undefined;
+  const unpushed = base.unpushed
+    ? base.unpushed.detached
+      ? `${base.unpushed.count.toLocaleString()} unpublished on a detached HEAD`
+      : `${base.unpushed.count.toLocaleString()} not pushed`
+    : undefined;
+  return [drift, upstream, unpushed].filter(Boolean).join(" · ");
+}
+
+/** "Uncommitted: 3 files", "Uncommitted: 3 files (2 new)". */
+function formatUncommitted(dirty: NonNullable<ThreadInfoRowFacts["dirty"]>): string {
+  const files = `${dirty.files.toLocaleString()} file${dirty.files === 1 ? "" : "s"}`;
+  return `Uncommitted: ${files}${dirty.untracked > 0 ? ` (${dirty.untracked.toLocaleString()} new)` : ""}`;
 }
 
 function LineCounts(props: { additions: number; deletions: number }) {
@@ -459,11 +471,13 @@ function ThreadInfoRowLayout(props: {
         {row.dirty ? (
           <div className="thread-info-card__fact">
             <EditsIcon aria-hidden="true" size={13} />
-            <span className="thread-info-card__fact-value">Uncommitted changes</span>
-            <LineCounts
-              additions={row.dirty.additions}
-              deletions={row.dirty.deletions}
-            />
+            <span className="thread-info-card__fact-value">{formatUncommitted(row.dirty)}</span>
+            {row.dirty.additions > 0 || row.dirty.deletions > 0 ? (
+              <LineCounts
+                additions={row.dirty.additions}
+                deletions={row.dirty.deletions}
+              />
+            ) : <span />}
           </div>
         ) : null}
         {row.todos ? (

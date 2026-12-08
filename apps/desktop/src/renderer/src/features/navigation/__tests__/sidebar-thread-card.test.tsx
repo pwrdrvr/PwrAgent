@@ -1125,7 +1125,7 @@ describe("sidebar thread card", () => {
     });
     const shown = hoverOpen("a");
     const facts = [...shown.querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
-    expect(facts).toContain("2 ahead of main · 1 behind+1,204 −37");
+    expect(facts).toContain("2 ahead of main · 1 behind · 2 not pushed+1,204 −37");
     // Everything is committed: no uncommitted row.
     expect(shown).not.toHaveTextContent("Uncommitted changes");
   });
@@ -1138,8 +1138,8 @@ describe("sidebar thread card", () => {
       })],
     });
     const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
-    expect(facts).toContain("2 ahead of main · 1 behind+1,204 −37");
-    expect(facts).toContain("Uncommitted changes+5 −1");
+    expect(facts).toContain("2 ahead of main · 1 behind · 2 not pushed+1,204 −37");
+    expect(facts).toContain("Uncommitted: 1 file+5 −1");
   });
 
   it("names a fork parent the branch is behind, and a branch of only binary changes", () => {
@@ -1159,7 +1159,56 @@ describe("sidebar thread card", () => {
       })],
     });
     const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((fact) => fact.textContent);
-    expect(facts).toContain("2 ahead of main · 4 behind upstream/main+0 −0");
+    expect(facts).toContain("2 ahead of main · 4 behind upstream/main · 2 not pushed+0 −0");
+  });
+
+  it.each([
+    [
+      "commits on no remote with no base drift",
+      { unpushedCommits: 1 },
+      "fix/factory-icons",
+      "1 not pushed",
+    ],
+    [
+      "unpublished work on a detached HEAD",
+      { unpushedCommits: 1, baseBranch: "main", baseAheadCommitCount: 11 },
+      "HEAD",
+      "11 ahead of main · 1 unpublished on a detached HEAD",
+    ],
+    [
+      "only new files, which change no line count",
+      { dirtyFiles: 2, untrackedFiles: 2 },
+      "fix/factory-icons",
+      "Uncommitted: 2 files (2 new)",
+    ],
+  ])("says what the row's Git chips say: %s", (_name, git, branch, fact) => {
+    renderSidebar({
+      threads: [thread("a", {
+        observedGitBranch: branch,
+        gitWorkingState: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0, ...git },
+      })],
+    });
+    const facts = [...hoverOpen("a").querySelectorAll(".thread-info-card__fact")].map((row) => row.textContent);
+    expect(facts).toContain(fact);
+  });
+
+  it("opens no tooltip beside the card from the unpushed and uncommitted chips", () => {
+    renderSidebar({
+      threads: [thread("a", {
+        gitBranch: "fix/factory-icons",
+        gitWorkingState: { dirtyFiles: 1, dirtyAdditions: 336, dirtyDeletions: 8, untrackedFiles: 0, unpushedCommits: 1 },
+      })],
+    });
+    for (const name of ["1 commit not pushed to a remote", "Uncommitted changes: 1 file, +336, -8"]) {
+      const chip = within(row("a")).getByRole("img", { name });
+      move(document.querySelector(".sidebar")!, chip);
+      fireEvent.mouseEnter(chip);
+      act(() => vi.advanceTimersByTime(Math.max(PROJECT_CARD_HOVER_DELAY_MS, TOOLTIP_HOVER_DELAY_MS)));
+      expect(document.querySelector(".viewport-tooltip")).toBeNull();
+      fireEvent.mouseLeave(chip);
+    }
+    expect(card()).toHaveTextContent("1 not pushed");
+    expect(card()).toHaveTextContent("Uncommitted: 1 file");
   });
 
   it("shows the branch tooltip for keyboard focus, which closes the row's card", () => {

@@ -155,9 +155,11 @@ export type ThreadInfoRowFacts = {
     diff?: { additions: number; deletions: number };
     /** A fork's parent branch, when it has commits this one lacks. */
     upstream?: { name: string; behind: number };
+    /** Commits on no remote; on a detached HEAD they are reachable from nothing named. */
+    unpushed?: { count: number; detached: boolean };
   };
-  /** Uncommitted changes in the checkout. */
-  dirty?: { additions: number; deletions: number };
+  /** Uncommitted changes in the checkout; `files` counts untracked ones too. */
+  dirty?: { additions: number; deletions: number; files: number; untracked: number };
   /** What the row's to-dos chip counts: waits on the operator, then open cards. */
   todos?: OpenItemSummary;
   pr?: { pr: PrSummary; more: number };
@@ -193,6 +195,8 @@ export function threadInfoRowFacts(
     ? { additions: git.baseDiffAdditions ?? 0, deletions: git.baseDiffDeletions ?? 0 }
     : undefined;
   const upstreamBehind = git?.upstreamBranch ? git.upstreamBehindCommitCount ?? 0 : 0;
+  const unpushed = git?.unpushedCommits ?? 0;
+  const detached = (thread.observedGitBranch?.trim() || thread.gitBranch?.trim()) === "HEAD";
   const prs = thread.prs ?? [];
   const lead = (thread.stackLeadPrKey
     ? prs.find((pr) => buildPullRequestStatusKey(pr) === thread.stackLeadPrKey)
@@ -209,7 +213,7 @@ export function threadInfoRowFacts(
     })),
     machine: options.machine,
     ...(branchName ? { branch: { name: branchName, kind: primary?.kind ?? "local" } } : {}),
-    ...(ahead > 0 || behind > 0 || upstreamBehind > 0
+    ...(ahead > 0 || behind > 0 || upstreamBehind > 0 || unpushed > 0
       ? {
           base: {
             ...(git?.baseBranch ? { name: git.baseBranch } : {}),
@@ -219,11 +223,20 @@ export function threadInfoRowFacts(
             ...(git?.upstreamBranch && upstreamBehind > 0
               ? { upstream: { name: git.upstreamBranch, behind: upstreamBehind } }
               : {}),
+            ...(unpushed > 0 ? { unpushed: { count: unpushed, detached } } : {}),
           },
         }
       : {}),
-    ...(git && (git.dirtyAdditions > 0 || git.dirtyDeletions > 0)
-      ? { dirty: { additions: git.dirtyAdditions, deletions: git.dirtyDeletions } }
+    // Files as well as lines: new or binary files change no line count.
+    ...(git && (git.dirtyFiles > 0 || git.untrackedFiles > 0 || git.dirtyAdditions > 0 || git.dirtyDeletions > 0)
+      ? {
+          dirty: {
+            additions: git.dirtyAdditions,
+            deletions: git.dirtyDeletions,
+            files: Math.max(git.dirtyFiles, git.untrackedFiles),
+            untracked: git.untrackedFiles,
+          },
+        }
       : {}),
     ...(lead ? { pr: { pr: lead, more: prs.length - 1 } } : {}),
     ...(model ? { model } : {}),

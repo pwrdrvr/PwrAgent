@@ -91,8 +91,9 @@ type ThreadMetaChipsProps = {
    */
   hideInstanceChip?: boolean;
   /**
-   * The row's own hover card shows the folders, branch, Git state, to-dos
-   * and waits (sidebar rows), so a tooltip beside that card repeats it:
+   * The row's own hover card shows the folders, branch, Git state (drift,
+   * uncommitted and unpushed work), to-dos and waits (sidebar rows), so a
+   * tooltip beside that card repeats it:
    * those chips show theirs only for keyboard focus. Surfaces without that
    * card keep the tooltips.
    */
@@ -696,9 +697,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           aria-label={dirtyTooltip.replace(/\n/g, "; ")}
           role="img"
           className="thread-row__chip thread-row__chip--dirty thread-row__chip--mono"
-          onMouseEnter={(event) =>
-            showTooltip(event.currentTarget, dirtyTooltip)
-          }
+          onMouseEnter={(event) => showCardFactTooltip(event, () => dirtyTooltip)}
           onMouseLeave={leaveTooltip}
         >
           {hasDirtyLineStats ? (
@@ -723,9 +722,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           aria-label={detachedUnpublishedTooltip}
           role="img"
           className="thread-row__chip thread-row__chip--unpublished thread-row__chip--persistent"
-          onMouseEnter={(event) =>
-            showTooltip(event.currentTarget, detachedUnpublishedTooltip)
-          }
+          onMouseEnter={(event) => showCardFactTooltip(event, () => detachedUnpublishedTooltip)}
           onMouseLeave={leaveTooltip}
         >
           {unpushedCount.toLocaleString()} unpublished ·{" "}
@@ -736,9 +733,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           aria-label={unpushedTooltip}
           role="img"
           className="thread-row__chip thread-row__chip--unpushed thread-row__chip--mono"
-          onMouseEnter={(event) =>
-            showTooltip(event.currentTarget, unpushedTooltip)
-          }
+          onMouseEnter={(event) => showCardFactTooltip(event, () => unpushedTooltip)}
           onMouseLeave={leaveTooltip}
         >
           ↑{unpushedCount.toLocaleString()}

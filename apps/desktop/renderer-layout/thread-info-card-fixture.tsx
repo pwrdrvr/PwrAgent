@@ -26,7 +26,11 @@ const branchAhead = { name: "main", ahead: 2, behind: 1, diff: { additions: 1_20
 
 export const threadInfoCardScenarios = {
   committed: { ...common, base: branchAhead },
-  uncommitted: { ...common, base: branchAhead, dirty: { additions: 5, deletions: 1 } },
+  uncommitted: { ...common, base: branchAhead, dirty: { additions: 5, deletions: 1, files: 2, untracked: 1 } },
+  unpushed: {
+    ...common,
+    base: { name: "main", ahead: 1, behind: 0, diff: { additions: 42, deletions: 9 }, unpushed: { count: 1, detached: false } },
+  },
   todos: {
     ...common,
     base: branchAhead,
@@ -49,8 +53,9 @@ export const threadInfoCardScenarios = {
       behind: 1_042,
       diff: { additions: 123_456, deletions: 98_765 },
       upstream: { name: "upstream/releases/4.3", behind: 37 },
+      unpushed: { count: 128, detached: false },
     },
-    dirty: { additions: 12_345, deletions: 6_789 },
+    dirty: { additions: 12_345, deletions: 6_789, files: 1_204, untracked: 318 },
     pr: {
       pr: {
         provider: "github.com",
