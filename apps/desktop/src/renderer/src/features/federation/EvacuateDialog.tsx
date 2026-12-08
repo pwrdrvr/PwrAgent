@@ -376,7 +376,7 @@ export function EvacuateDialog(props: {
           tabIndex={-1}
         >
           <div className="evacuate-dialog__header">
-            <h2 id="evacuate-dialog-title">{title}</h2>
+            <h2 id="evacuate-dialog-title" title={title}>{title}</h2>
             <div
               aria-label="Threads moved"
               aria-valuemax={total}
@@ -393,7 +393,7 @@ export function EvacuateDialog(props: {
           <ul className="evacuate-dialog__run-list">
             {snapshot.threads.map((thread) => (
               <li key={`${thread.backend}:${thread.threadId}`} className={`evacuate-dialog__run-row evacuate-dialog__run-row--${thread.status}`}>
-                <span className="evacuate-dialog__title" title={thread.title}>{thread.title ?? thread.threadId}</span>
+                <span className="evacuate-dialog__title" title={thread.title ?? thread.threadId}>{thread.title ?? thread.threadId}</span>
                 <span className="evacuate-dialog__status">{evacuationRowStatus(thread)}</span>
                 {thread.status === "failed" && thread.error ? (
                   <span className="evacuate-dialog__error">{thread.error}</span>
@@ -401,6 +401,7 @@ export function EvacuateDialog(props: {
                 {thread.status === "moved" && thread.result && props.onOpenResult ? (
                   <button
                     className="button button--ghost evacuate-dialog__open"
+                    title={`Open on ${runLabel}`}
                     type="button"
                     onClick={() => props.onOpenResult!(thread.result!)}
                   >
@@ -546,7 +547,9 @@ export function EvacuateDialog(props: {
                       <span aria-hidden="true" className="thread-handoff-dialog__machine-mark">
                         <TargetMark target={candidate} />
                       </span>
-                      <span className="thread-handoff-dialog__machine-label">{candidate.shortLabel ?? candidate.label}</span>
+                      <span className="thread-handoff-dialog__machine-label" title={candidate.label}>
+                        {candidate.shortLabel ?? candidate.label}
+                      </span>
                       {unavailable ? (
                         <span className="thread-handoff-dialog__machine-state">
                           {THREAD_HANDOFF_TARGET_STATE_LABEL[candidate.availability]}
@@ -579,7 +582,9 @@ export function EvacuateDialog(props: {
             >
               <ChevronRightIcon aria-hidden="true" size={12} />
               <span className="evacuate-dialog__options-label">Handoff options</span>
-              {optionsOpen ? null : <span className="evacuate-dialog__options-summary">{optionsSummary}</span>}
+              {optionsOpen ? null : (
+                <span className="evacuate-dialog__options-summary" title={optionsSummary}>{optionsSummary}</span>
+              )}
             </button>
             {optionsOpen ? (
               <div className="evacuate-dialog__options-body" id="evacuate-options">
@@ -688,14 +693,23 @@ export function EvacuateDialog(props: {
                       )}
                       <span className="evacuate-dialog__title" title={candidate.title}>{candidate.title}</span>
                       {candidate.unavailableReason ? (
-                        <span className="evacuate-dialog__reason">{candidate.unavailableReason}</span>
+                        <span className="evacuate-dialog__meta">
+                          <span className="evacuate-dialog__reason" title={candidate.unavailableReason}>
+                            {candidate.unavailableReason}
+                          </span>
+                        </span>
                       ) : (
-                        <>
+                        <span className="evacuate-dialog__meta">
                           <span className={`evacuate-dialog__state evacuate-dialog__state--${candidate.state}`}>
                             {STATE_LABEL[candidate.state]}
                           </span>
-                          <span className="evacuate-dialog__project" title={typedPath ?? path}>
-                            {projectText}
+                          <span className="evacuate-dialog__project">
+                            <span
+                              className="evacuate-dialog__project-label"
+                              title={path && path !== projectText ? `${projectText}\n${path}` : projectText}
+                            >
+                              {projectText}
+                            </span>
                             {candidate.project && lookup?.state !== "checking" && pathKey && (!path || typedPath) ? (
                               <button
                                 className="evacuate-dialog__link"
@@ -706,8 +720,10 @@ export function EvacuateDialog(props: {
                               </button>
                             ) : null}
                           </span>
-                          <span className="evacuate-dialog__agent">{evacuationBackendLabel(candidate.backend)}</span>
-                        </>
+                          <span className="evacuate-dialog__agent" title={evacuationBackendLabel(candidate.backend)}>
+                            {evacuationBackendLabel(candidate.backend)}
+                          </span>
+                        </span>
                       )}
                       {pathKey && editingRowKey === candidate.key ? (
                         <input
@@ -755,8 +771,9 @@ export function EvacuateDialog(props: {
                 Cancel
               </button>
               <button
-                className="button button--primary"
+                className="button button--primary evacuate-dialog__primary"
                 disabled={Boolean(disabledReason) || props.starting}
+                title={primaryLabel}
                 type="button"
                 onClick={start}
               >

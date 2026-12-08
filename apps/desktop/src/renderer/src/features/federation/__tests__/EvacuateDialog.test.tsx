@@ -94,6 +94,56 @@ describe("EvacuateDialog", () => {
     expect(screen.getByRole("radio", { name: "Transcript digest" })).toBeInTheDocument();
   });
 
+  it("gives every name that can truncate its full text as a tooltip", async () => {
+    // A layout search over rendered markup found these clipped with no way
+    // to read them: each is one unbroken word from another machine or agent.
+    const machine = "buildfarm_macstudio_m4ultra_rack07_internal_example_corp_lan";
+    const agent = "acp:enterprise_internal_coding_agent_with_a_very_long_identifier";
+    const reason = "Scheduled_action_pending_on_the_nightly_dependency_refresh_automation";
+    renderDialog({
+      targets: [{ instanceId: "pwr_long", label: machine, availability: "available" }],
+      candidates: [
+        { key: "long:agent", backend: agent as never, threadId: "a", title: "Agent thread", state: "running", project: PWRAGENT },
+        { key: "codex:reason", backend: "codex", threadId: "r", title: "Reason thread", state: "idle", unavailableReason: reason },
+      ],
+      loadTargetBackends: async () => [{ kind: "acp:long", label: agent, available: true, executionModes: [] }] as never,
+    });
+    await waitFor(() => expect(screen.getByText("PwrAgent")).toBeInTheDocument());
+    expect(screen.getByText(machine)).toHaveAttribute("title", machine);
+    expect(screen.getByText("Enterprise_internal_coding_agent_with_a_very_long_identifier"))
+      .toHaveAttribute("title", "Enterprise_internal_coding_agent_with_a_very_long_identifier");
+    expect(screen.getByText(reason)).toHaveAttribute("title", reason);
+    expect(screen.getByText("PwrAgent")).toHaveAttribute("title", "PwrAgent\n/Users/me/src/PwrAgnt");
+    const move = screen.getByRole("button", { name: `Move 1 Thread to ${machine}` });
+    expect(move).toHaveAttribute("title", `Move 1 Thread to ${machine}`);
+    const summary = "Same agent as each thread · Agent writes the summary";
+    expect(screen.getByText(summary)).toHaveAttribute("title", summary);
+    fireEvent.click(screen.getByRole("button", { name: /^Handoff options/ }));
+    await waitFor(() => {
+      fireEvent.click(screen.getByRole("combobox", { name: "Continue with" }));
+      expect(screen.getByRole("option", { name: agent })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("option", { name: agent }));
+    expect(screen.getByRole("combobox", { name: "Continue with" }).querySelector(".select-trigger__value"))
+      .toHaveAttribute("title", agent);
+  });
+
+  it("keeps the title and Open button's full machine name in a finished move", () => {
+    const machine = "buildfarm_macstudio_m4ultra_rack07_internal_example_corp_lan";
+    renderDialog({
+      onOpenResult: vi.fn(),
+      snapshot: {
+        evacuationId: "e1", targetInstanceId: "pwr_long", targetLabel: machine, phase: "done", quitWhenDone: false, startedAt: 1,
+        threads: [{ backend: "codex", threadId: "run", title: "Fix flaky queue test", handoffId: "h1", status: "moved",
+          result: { handoffId: "h1", sourceThreadId: "run", instanceId: "pwr_long", backend: "codex", threadId: "moved",
+            directoryPath: "/w", sourceArchived: false, warnings: [] } }],
+      },
+    });
+    expect(screen.getByRole("heading", { name: `Moved 1 thread to ${machine}` }))
+      .toHaveAttribute("title", `Moved 1 thread to ${machine}`);
+    expect(screen.getByRole("button", { name: `Open on ${machine}` })).toHaveAttribute("title", `Open on ${machine}`);
+  });
+
   it("lists unavailable machines when none can take work", () => {
     renderDialog({ targets: [{ instanceId: "pwr_old", label: "old-mbp", availability: "offline" }] });
     expect(screen.getByRole("radio", { name: /^old-mbp/ })).toBeDisabled();

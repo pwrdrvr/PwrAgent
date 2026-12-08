@@ -664,6 +664,7 @@ export function Select<T extends string>(props: {
               ? "select-trigger__value select-trigger__value--placeholder"
               : "select-trigger__value"
           }
+          title={selected?.label}
         >
           {selected?.label ?? props.placeholder ?? ""}
         </span>

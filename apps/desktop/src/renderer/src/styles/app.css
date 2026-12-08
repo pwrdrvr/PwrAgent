@@ -58642,6 +58642,7 @@ button.composer__subthread-source-parent:hover {
    option geometry so a machine reads the same here as in "New chat on". */
 .thread-handoff-dialog__machines {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   padding: 4px;
   border: 1px solid var(--border-subtle);
@@ -58653,6 +58654,7 @@ button.composer__subthread-source-parent:hover {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   min-height: 32px;
   padding: 0 10px;
   border: 0;
@@ -58694,7 +58696,9 @@ button.composer__subthread-source-parent:hover {
 /*
  * Move Work to Another Machine: the handoff dialog's frame, a thread table.
  * The title and the actions stay put; only the body between them scrolls,
- * and the thread list takes whatever height the body has left.
+ * and the thread list takes whatever height the body has left. Only when
+ * even the body's peek cannot fit (a small window at high zoom) does the
+ * dialog itself scroll, so the actions can always be reached.
  */
 .evacuate-dialog {
   display: flex;
@@ -58702,13 +58706,29 @@ button.composer__subthread-source-parent:hover {
   width: min(760px, calc(100vw - 32px));
   max-height: min(720px, calc(100vh - 48px));
   padding: 0;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .evacuate-dialog__header {
   flex: 0 0 auto;
   padding: 16px 16px 12px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+/* Names, paths and errors can be one unbroken word; break them anywhere
+   rather than widen the dialog. */
+.evacuate-dialog h2,
+.evacuate-dialog p {
+  overflow-wrap: anywhere;
+}
+
+/* A title naming a long machine stops at two lines; its tooltip has it all. */
+.evacuate-dialog__header h2 {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .evacuate-dialog__header > p:first-of-type,
@@ -58725,13 +58745,20 @@ button.composer__subthread-source-parent:hover {
   flex: 1 1 auto;
   flex-direction: column;
   gap: 12px;
-  min-height: 0;
+  /* Its content never runs shorter: the thread table keeps its head and a
+     two-row peek. */
+  min-height: 96px;
   padding: 12px 16px;
   overflow-y: auto;
 }
 
 .evacuate-dialog__body > .workspace-handoff-dialog__field {
   margin-top: 0;
+}
+
+/* An auto track would grow to an untruncated machine or agent name. */
+.evacuate-dialog .workspace-handoff-dialog__field {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .evacuate-dialog__machines {
@@ -58781,13 +58808,18 @@ button.composer__subthread-source-parent:hover {
 .evacuate-dialog__footer {
   display: grid;
   flex: 0 0 auto;
+  /* An auto track would grow to the Move button's untruncated label. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 12px 16px 16px;
   border-top: 1px solid var(--border-subtle);
 }
 
+/* A long error scrolls in place rather than push the buttons away. */
 .evacuate-dialog__footer > p {
+  max-height: 4.5em;
   margin: 0;
+  overflow-y: auto;
 }
 
 .evacuate-dialog__footer-row {
@@ -58800,8 +58832,33 @@ button.composer__subthread-source-parent:hover {
 
 .evacuate-dialog__footer .workspace-handoff-dialog__actions {
   justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
   margin-top: 0;
   margin-left: auto;
+}
+
+.evacuate-dialog__footer .workspace-handoff-dialog__actions > .button {
+  flex: 0 0 auto;
+}
+
+/* Cancel and Move share a line; Move's label truncates to fit it. */
+.evacuate-dialog__footer-row .workspace-handoff-dialog__actions {
+  flex-wrap: nowrap;
+}
+
+.evacuate-dialog__footer > p.evacuate-dialog__hint {
+  padding: 0;
+}
+
+/* The machine name in "Move 3 Threads to …" truncates; Cancel never does. */
+.evacuate-dialog__footer .workspace-handoff-dialog__actions > .evacuate-dialog__primary,
+.evacuate-dialog__open {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .evacuate-dialog__continue,
@@ -58838,10 +58895,10 @@ button.composer__subthread-source-parent:hover {
 }
 
 .evacuate-dialog__table {
+  container-type: inline-size;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  min-height: 132px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
 }
@@ -58869,31 +58926,94 @@ button.composer__subthread-source-parent:hover {
   list-style: none;
 }
 
+/* However the head wraps, the list keeps a two-row peek. */
 .evacuate-dialog__rows {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 64px;
 }
 
 /* The run view has no body wrapper: its list is the part that scrolls. */
 .evacuate-dialog__run-list {
   flex: 1 1 auto;
-  min-height: 64px;
+  min-height: 32px;
   padding: 4px 6px;
 }
 
+/*
+ * A row's title takes the room its metadata leaves, and never less than
+ * 40%; past that the metadata truncates, each piece with its full text in
+ * a tooltip. Nothing in a row may widen the list.
+ */
 .evacuate-dialog__row,
 .evacuate-dialog__run-row {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) auto auto auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 2px 10px;
   min-height: 32px;
   padding: 2px 10px;
   font-size: 13px;
 }
 
-.evacuate-dialog__run-row {
-  grid-template-columns: minmax(0, 1fr) auto auto;
+.evacuate-dialog__row > .evacuate-dialog__check {
+  flex: 0 0 auto;
+}
+
+.evacuate-dialog__row > .evacuate-dialog__title,
+.evacuate-dialog__run-row > .evacuate-dialog__title {
+  flex: 1 1 0;
+  min-width: 40%;
+}
+
+.evacuate-dialog__meta {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  /* 60% less the checkbox and two gaps, so it stays on the title's line. */
+  max-width: calc(60% - 44px);
+}
+
+.evacuate-dialog__meta > *,
+.evacuate-dialog__project-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.evacuate-dialog__meta > .evacuate-dialog__state {
+  flex: 0 0 auto;
+}
+
+.evacuate-dialog__meta > .evacuate-dialog__project,
+.evacuate-dialog__meta > .evacuate-dialog__agent {
+  flex: 0 1 auto;
+}
+
+.evacuate-dialog__run-row > .evacuate-dialog__status {
+  flex: 0 0 auto;
+}
+
+.evacuate-dialog__run-row > .evacuate-dialog__open {
+  max-width: 30%;
+}
+
+/* A long agent id truncates early, but always keeps a few letters. */
+.evacuate-dialog__meta > .evacuate-dialog__agent {
+  min-width: 3ch;
+  max-width: 14ch;
+}
+
+/* In a narrow list the metadata takes its own line under the title. */
+@container (max-width: 520px) {
+  .evacuate-dialog__row > .evacuate-dialog__meta {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    row-gap: 2px;
+    max-width: calc(100% - 34px);
+    margin-left: 34px;
+  }
 }
 
 .evacuate-dialog__row + .evacuate-dialog__row,
@@ -58971,13 +59091,13 @@ button.composer__subthread-source-parent:hover {
   color: var(--accent-bright);
 }
 
-.evacuate-dialog__reason {
-  grid-column: 3 / -1;
-}
-
 .evacuate-dialog__project {
   display: inline-flex;
   gap: 6px;
+}
+
+.evacuate-dialog__project > .evacuate-dialog__link {
+  flex: 0 0 auto;
 }
 
 .evacuate-dialog__link {
@@ -58991,7 +59111,9 @@ button.composer__subthread-source-parent:hover {
 }
 
 .evacuate-dialog__path {
-  grid-column: 2 / -1;
+  flex: 1 0 100%;
+  margin-left: 34px;
+  max-width: calc(100% - 34px);
 }
 
 .evacuate-dialog__run-row--failed .evacuate-dialog__status {
@@ -59003,9 +59125,11 @@ button.composer__subthread-source-parent:hover {
 }
 
 .evacuate-dialog__error {
-  grid-column: 1 / -1;
+  flex: 1 0 100%;
+  min-width: 0;
   color: var(--text-secondary);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .evacuate-dialog__open {
@@ -59032,10 +59156,12 @@ button.composer__subthread-source-parent:hover {
   background: transparent;
   font: inherit;
   font-size: 13px;
+  text-align: left;
   cursor: pointer;
 }
 
 .evacuate-dialog__quit .evacuate-dialog__check-mark {
+  flex: 0 0 auto;
   margin: 0;
 }
 
