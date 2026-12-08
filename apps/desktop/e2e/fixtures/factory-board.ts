@@ -4,11 +4,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { SqliteThreadReviewStorage } from "@pwragent/sqlite-storage/thread-review-storage-sqlite";
 import type { ElectronApplication } from "@playwright/test";
+import { applyDesktopSettingsPatch } from "../../src/main/settings/desktop-config";
 import { StateDb } from "../../src/main/state/state-db";
 import { clickApplicationMenuItem } from "./application-menu";
 import { expect, type Page } from "./electron-test";
 import { seedProfileOverlayState } from "./overlay-state-seeding";
-import { stateDbPathForHomeRoot } from "./readme-state-seeding";
+import { configTomlPathForHomeRoot, stateDbPathForHomeRoot } from "./readme-state-seeding";
 
 const git = promisify(execFile);
 export const factoryIssue = "10000000-0000-4000-a000-000000000042";
@@ -47,6 +48,14 @@ export async function seedFactoryBoard(homeRoot: string) {
       directoryLabel: "Aster", directoryPath: repository, registeredAt: 1,
       backend: "codex", executionMode: "default", workMode: "local", prompt: "", createdAt: 1, updatedAt: 1,
     }],
+  });
+  applyDesktopSettingsPatch(configTomlPathForHomeRoot(homeRoot), {
+    factory: {
+      projectTracking: {
+        projectKey: `directory:${repository}`,
+        tracked: true,
+      },
+    },
   });
   const db = StateDb.open(stateDbPathForHomeRoot(homeRoot));
   try {
