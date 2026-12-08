@@ -178,12 +178,14 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
           const mergeCallsByGate = new Map<string, number>();
           const mergeCallsByPr = new Map<number, Array<{ gateId: string; headOid: string }>>();
           const todoCallsByGate = new Map<string, number>();
+          const initialClockMs = clock.now();
           let primaryRunId: string | undefined;
           let latestPrimaryGateId: string | undefined;
           const armedPrimaryGateIds: string[] = [];
           let latestPrimaryThreadId = "thread-1";
           let latestPrimaryTurnId = "turn-primary-1";
           let latestPrimaryQueueId: string | undefined = useQueueEntry ? "queue-primary-1" : undefined;
+          let primaryQueueBound = !useQueueEntry;
           let primaryGateRevision = 1;
           let primaryTurnTerminal: ConditionalMergeTurnEvent["status"] | undefined;
           let todoCounter = 0;
@@ -227,6 +229,8 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
             mergePullRequest: async (params) => {
               const run = engine.listRunsByPrNumber(params.prNumber, 5)[0];
               const activeGate = run?.conditionalMergeGate;
+              // Catch illegal merges executed by a superseded gate after onTransition.
+              expect(activeGate?.status).toBe("merging");
               const gateId = activeGate?.id ?? "unknown";
               mergeCallsByGate.set(gateId, (mergeCallsByGate.get(gateId) ?? 0) + 1);
               const list = mergeCallsByPr.get(params.prNumber) ?? [];
@@ -333,6 +337,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
                     latestPrimaryThreadId = op.onNewThread ? `thread-${primaryGateRevision}` : "thread-1";
                     latestPrimaryTurnId = `turn-primary-${primaryGateRevision}`;
                     latestPrimaryQueueId = undefined;
+                    primaryQueueBound = true;
                     primaryTurnTerminal = undefined;
                     const res = await track(coordinator.armGate({
                       projectKey: PROJECT_KEY,
@@ -355,6 +360,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
                   }
                   case "turnStarted": {
                     if (op.forPrimary && latestPrimaryQueueId) {
+                      primaryQueueBound = true;
                       await track(coordinator.observeTurnEvent({
                         backend: "codex",
                         threadId: latestPrimaryThreadId,
@@ -377,10 +383,11 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
                       if (primaryTurnTerminal === undefined) {
                         primaryTurnTerminal = op.status;
                       }
+                      // Match production forwardBackendNotificationToConditionalMerge:
+                      // turn/* notifications carry turnId only (never queueEntryId).
                       await track(coordinator.observeTurnEvent({
                         backend: "codex",
                         threadId: latestPrimaryThreadId,
-                        ...(latestPrimaryQueueId ? { queueEntryId: latestPrimaryQueueId } : {}),
                         turnId: latestPrimaryTurnId,
                         status: op.status,
                       }));
@@ -435,7 +442,12 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
                     break;
                   }
                   case "clockJump": {
-                    clock.jump(op.deltaMs);
+                    // Keep cumulative forward drift within the 60s buffered-turn TTL
+                    // while still exercising backward jumps and forward jitter.
+                    const maxForwardMs = initialClockMs + 45_000;
+                    const minBackwardMs = initialClockMs - 60_000;
+                    const nextMs = Math.max(minBackwardMs, Math.min(maxForwardMs, clock.now() + op.deltaMs));
+                    clock.set(nextMs);
                     break;
                   }
                 }
@@ -464,9 +476,13 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
 
               // Invariant 3 (No lost turn-terminal wakeup):
               // If the latest primary gate's turn already reached a terminal event
-              // (completed/failed/archived), after all work drains the gate MUST NOT
-              // still be stranded in `waiting_turn`!
-              if (primaryTurnTerminal !== undefined) {
+              // (and for queue-entry gates, either started bound its turnId or the
+              // thread was archived), after all work drains the gate MUST NOT still
+              // be stranded in `waiting_turn`!
+              const primaryTerminalLinkable =
+                primaryTurnTerminal !== undefined
+                && (primaryTurnTerminal === "archived" || primaryQueueBound);
+              if (primaryTerminalLinkable) {
                 expect(finalRun?.conditionalMergeGate?.status).not.toBe("waiting_turn");
               }
 
@@ -478,6 +494,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
               const pr101 = prStates.get(101)!;
               const fullyReady =
                 primaryTurnTerminal === "completed"
+                && primaryQueueBound
                 && pr101.lifecycle === "open"
                 && !pr101.draft
                 && pr101.checksHeadOid === pr101.headOid
@@ -868,13 +885,14 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
     }
   });
 
-  it("drains pendingReeval even when more than 4 PR/review events overlap an in-flight evaluation", async () => {
+  it("drains pendingReeval across MAX_REEVAL_PASSES (17+ overlapping PR/review events)", async () => {
     const clock = createSimulatedClock();
     try {
       const store = createMemoryAutopilotStore();
       const engine = new FactoryAutopilotEngine(store, { now: clock.now });
       const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
 
+      const TOTAL_PENDING_PASSES = 17; // Crosses MAX_REEVAL_PASSES (16) to exercise post-loop follow-up drain.
       let obsPass = 0;
       let mergeCalls = 0;
       const passGates: Array<() => void> = [];
@@ -886,19 +904,19 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
         readLiveObservation: async () => {
           obsPass += 1;
           const passNum = obsPass;
-          if (passNum <= 5) {
+          if (passNum <= TOTAL_PENDING_PASSES) {
             await new Promise<void>((resolve) => {
               passGates.push(resolve);
             });
           }
-          // Only pass 6 sees checksState === "passed".
+          // Only pass 18 (after post-loop follow-up continuation) sees checksState === "passed".
           return {
             turnOutcome: "completed",
             lifecycle: "open",
             draft: false,
             headOid: HEAD_A,
             checksHeadOid: HEAD_A,
-            checksState: passNum >= 6 ? "passed" : "pending",
+            checksState: passNum > TOTAL_PENDING_PASSES ? "passed" : "pending",
             mergeableState: "clean",
             independentReviewCoversHead: true,
             openReviewBlockers: 0,
@@ -921,7 +939,7 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
         prUrl: `https://github.com/${REPO}/pull/101`,
         method: "squash",
         requestedSkills: [],
-        instructions: "Burst CI events",
+        instructions: "Burst CI events across MAX_REEVAL_PASSES",
         initialHeadOid: HEAD_A,
         baseOid: BASE_SHA,
         threadRef: "local:codex:thread-1",
@@ -938,8 +956,8 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
         status: "completed",
       });
 
-      // Release 5 consecutive pending passes while queueing a fresh PR event during each pass.
-      for (let i = 0; i < 5; i += 1) {
+      // Release 17 consecutive pending passes while queueing a fresh PR event during each pass.
+      for (let i = 0; i < TOTAL_PENDING_PASSES; i += 1) {
         for (let spin = 0; spin < 50 && passGates.length <= i; spin += 1) {
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
@@ -949,8 +967,378 @@ describe("FactoryConditionalMergeCoordinator DST audit", () => {
       }
 
       await initialEval;
+      expect(obsPass).toBe(TOTAL_PENDING_PASSES + 1);
       expect(mergeCalls).toBe(1);
       expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("merged");
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("fences mergePullRequest when a gate is superseded while awaiting saveGate onTransition", async () => {
+    const clock = createSimulatedClock();
+    try {
+      const store = createMemoryAutopilotStore();
+      const engine = new FactoryAutopilotEngine(store, { now: clock.now });
+      const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+
+      let releaseMergingTransition!: () => void;
+      const mergingTransitionGate = new Promise<void>((resolve) => { releaseMergingTransition = resolve; });
+      let mergingTransitionEntered!: () => void;
+      const mergingTransitionReady = new Promise<void>((resolve) => { mergingTransitionEntered = resolve; });
+      let mergeCalls = 0;
+
+      const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+        now: clock.now,
+        readPolicy: async () => policy,
+        readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+        readLiveObservation: async (_gate, _run, turnOutcomeOverride) => ({
+          turnOutcome: turnOutcomeOverride ?? "completed",
+          lifecycle: "open",
+          draft: false,
+          headOid: HEAD_A,
+          checksHeadOid: HEAD_A,
+          checksState: "passed",
+          mergeableState: "clean",
+          independentReviewCoversHead: true,
+          openReviewBlockers: 0,
+          changedFiles: ["src/example.ts"],
+          assessmentImpact: "limited",
+          riskBand: "low",
+        }),
+        mergePullRequest: async () => {
+          mergeCalls += 1;
+          return { merged: true, summary: "merged" };
+        },
+        raiseDecisionTodo: async () => ({ todoId: "todo-1" }),
+        onTransition: async (transition) => {
+          if (transition.run.conditionalMergeGate?.status === "merging") {
+            mergingTransitionEntered();
+            await mergingTransitionGate;
+          }
+        },
+      });
+
+      await coordinator.armGate({
+        projectKey: PROJECT_KEY,
+        repository: REPO,
+        prNumber: 101,
+        prUrl: `https://github.com/${REPO}/pull/101`,
+        method: "squash",
+        requestedSkills: [],
+        instructions: "Gate 1",
+        initialHeadOid: HEAD_A,
+        baseOid: BASE_SHA,
+        threadRef: "local:codex:thread-1",
+        threadBackend: "codex",
+        threadId: "thread-1",
+        turnId: "turn-1",
+        policy,
+      });
+
+      const eval1 = coordinator.observeTurnEvent({
+        backend: "codex",
+        threadId: "thread-1",
+        turnId: "turn-1",
+        status: "completed",
+      });
+      await mergingTransitionReady;
+
+      // Supersede Gate 1 with Gate 2 while Gate 1 is awaiting saveGate's onTransition("merging").
+      const second = await coordinator.armGate({
+        projectKey: PROJECT_KEY,
+        repository: REPO,
+        prNumber: 101,
+        prUrl: `https://github.com/${REPO}/pull/101`,
+        method: "squash",
+        requestedSkills: [],
+        instructions: "Gate 2",
+        initialHeadOid: HEAD_B,
+        baseOid: BASE_SHA,
+        threadRef: "local:codex:thread-2",
+        threadBackend: "codex",
+        threadId: "thread-2",
+        turnId: "turn-2",
+        policy,
+      });
+
+      releaseMergingTransition();
+      await eval1;
+
+      expect(mergeCalls).toBe(0);
+      const current = engine.readRun(PROJECT_KEY, second.run.id)?.conditionalMergeGate;
+      expect(current?.id).toBe(second.gate.id);
+      expect(current?.status).toBe("waiting_turn");
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("does not fall through when a superseded armGate resolves readPolicy before the newer armGate finishes readPolicy", async () => {
+    const clock = createSimulatedClock();
+    try {
+      const store = createMemoryAutopilotStore();
+      const engine = new FactoryAutopilotEngine(store, { now: clock.now });
+      const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+
+      let policyCalls = 0;
+      let releaseFirstPolicy!: () => void;
+      const firstPolicyGate = new Promise<void>((resolve) => { releaseFirstPolicy = resolve; });
+      let releaseSecondPolicy!: () => void;
+      const secondPolicyGate = new Promise<void>((resolve) => { releaseSecondPolicy = resolve; });
+      let mergeCalls = 0;
+
+      const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+        now: clock.now,
+        readPolicy: async () => {
+          policyCalls += 1;
+          if (policyCalls === 1) await firstPolicyGate;
+          else await secondPolicyGate;
+          return policy;
+        },
+        readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+        readLiveObservation: async (_gate, _run, turnOutcomeOverride) => ({
+          turnOutcome: turnOutcomeOverride ?? "completed",
+          lifecycle: "open",
+          draft: false,
+          headOid: HEAD_A,
+          checksHeadOid: HEAD_A,
+          checksState: "passed",
+          mergeableState: "clean",
+          independentReviewCoversHead: true,
+          openReviewBlockers: 0,
+          changedFiles: ["src/example.ts"],
+          assessmentImpact: "limited",
+          riskBand: "low",
+        }),
+        mergePullRequest: async () => {
+          mergeCalls += 1;
+          return { merged: true, summary: "merged" };
+        },
+        raiseDecisionTodo: async () => ({ todoId: "todo-1" }),
+      });
+
+      // Buffer turn-1 completion so if generation 1 falls through, it would immediately merge!
+      await coordinator.observeTurnEvent({
+        backend: "codex",
+        threadId: "thread-1",
+        turnId: "turn-1",
+        status: "completed",
+      });
+
+      const firstArm = coordinator.armGate({
+        projectKey: PROJECT_KEY,
+        repository: REPO,
+        prNumber: 101,
+        prUrl: `https://github.com/${REPO}/pull/101`,
+        method: "squash",
+        requestedSkills: [],
+        instructions: "Generation 1",
+        initialHeadOid: HEAD_A,
+        baseOid: BASE_SHA,
+        threadRef: "local:codex:thread-1",
+        threadBackend: "codex",
+        threadId: "thread-1",
+        turnId: "turn-1",
+      });
+
+      const secondArm = coordinator.armGate({
+        projectKey: PROJECT_KEY,
+        repository: REPO,
+        prNumber: 101,
+        prUrl: `https://github.com/${REPO}/pull/101`,
+        method: "squash",
+        requestedSkills: [],
+        instructions: "Generation 2",
+        initialHeadOid: HEAD_B,
+        baseOid: BASE_SHA,
+        threadRef: "local:codex:thread-2",
+        threadBackend: "codex",
+        threadId: "thread-2",
+        turnId: "turn-2",
+      });
+
+      // Generation 1 finishes readPolicy FIRST while generation 2 is still awaiting readPolicy.
+      releaseFirstPolicy();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(mergeCalls).toBe(0);
+      expect(engine.listRunsByPrNumber(101, 5)).toHaveLength(0);
+
+      releaseSecondPolicy();
+      const [res1, res2] = await Promise.all([firstArm, secondArm]);
+      expect(mergeCalls).toBe(0);
+      expect(res1.gate.id).toBe(res2.gate.id);
+      expect(res2.gate.turnId).toBe("turn-2");
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("fences raiseDecisionTodo when mergePullRequest rejects after the gate was superseded", async () => {
+    const clock = createSimulatedClock();
+    try {
+      const store = createMemoryAutopilotStore();
+      const engine = new FactoryAutopilotEngine(store, { now: clock.now });
+      const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+
+      let rejectMerge!: (err: Error) => void;
+      const mergePromise = new Promise<{ merged: boolean; summary: string }>((_, reject) => {
+        rejectMerge = reject;
+      });
+      let mergeEntered!: () => void;
+      const mergeReady = new Promise<void>((resolve) => { mergeEntered = resolve; });
+      let todoCalls = 0;
+
+      const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+        now: clock.now,
+        readPolicy: async () => policy,
+        readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+        readLiveObservation: async (_gate, _run, turnOutcomeOverride) => ({
+          turnOutcome: turnOutcomeOverride ?? "completed",
+          lifecycle: "open",
+          draft: false,
+          headOid: HEAD_A,
+          checksHeadOid: HEAD_A,
+          checksState: "passed",
+          mergeableState: "clean",
+          independentReviewCoversHead: true,
+          openReviewBlockers: 0,
+          changedFiles: ["src/example.ts"],
+          assessmentImpact: "limited",
+          riskBand: "low",
+        }),
+        mergePullRequest: async () => {
+          mergeEntered();
+          return mergePromise;
+        },
+        raiseDecisionTodo: async () => {
+          todoCalls += 1;
+          return { todoId: `todo-${todoCalls}` };
+        },
+      });
+
+      await coordinator.armGate({
+        projectKey: PROJECT_KEY,
+        repository: REPO,
+        prNumber: 101,
+        prUrl: `https://github.com/${REPO}/pull/101`,
+        method: "squash",
+        requestedSkills: [],
+        instructions: "Gate 1",
+        initialHeadOid: HEAD_A,
+        baseOid: BASE_SHA,
+        threadRef: "local:codex:thread-1",
+        threadBackend: "codex",
+        threadId: "thread-1",
+        turnId: "turn-1",
+        policy,
+      });
+
+      const eval1 = coordinator.observeTurnEvent({
+        backend: "codex",
+        threadId: "thread-1",
+        turnId: "turn-1",
+        status: "completed",
+      });
+      await mergeReady;
+
+      // Supersede Gate 1 before its exact-SHA merge rejects with a head mismatch.
+      const second = await coordinator.armGate({
+        projectKey: PROJECT_KEY,
+        repository: REPO,
+        prNumber: 101,
+        prUrl: `https://github.com/${REPO}/pull/101`,
+        method: "squash",
+        requestedSkills: [],
+        instructions: "Gate 2",
+        initialHeadOid: HEAD_B,
+        baseOid: BASE_SHA,
+        threadRef: "local:codex:thread-2",
+        threadBackend: "codex",
+        threadId: "thread-2",
+        turnId: "turn-2",
+        policy,
+      });
+
+      rejectMerge(new Error("Head branch was modified"));
+      await eval1;
+
+      expect(todoCalls).toBe(0);
+      const current = engine.readRun(PROJECT_KEY, second.run.id)?.conditionalMergeGate;
+      expect(current?.id).toBe(second.gate.id);
+      expect(current?.status).toBe("waiting_turn");
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("replays an out-of-order turn/completed (turnId only) once queue-start binds queueEntryId to turnId", async () => {
+    const clock = createSimulatedClock();
+    try {
+      const store = createMemoryAutopilotStore();
+      const engine = new FactoryAutopilotEngine(store, { now: clock.now });
+      const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+
+      const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+        now: clock.now,
+        readPolicy: async () => policy,
+        readGuards: () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+        readLiveObservation: async (_gate, _run, turnOutcomeOverride) => ({
+          turnOutcome: turnOutcomeOverride ?? "running",
+          lifecycle: "open",
+          draft: false,
+          headOid: HEAD_A,
+          checksHeadOid: HEAD_A,
+          checksState: "pending",
+          mergeableState: "clean",
+          independentReviewCoversHead: false,
+          openReviewBlockers: 0,
+          changedFiles: ["src/example.ts"],
+          assessmentImpact: "limited",
+          riskBand: "low",
+        }),
+        mergePullRequest: async () => ({ merged: true, summary: "merged" }),
+        raiseDecisionTodo: async () => ({ todoId: "todo-1" }),
+      });
+
+      // Arm gate with queueEntryId only (no turnId yet).
+      const { run } = await coordinator.armGate({
+        projectKey: PROJECT_KEY,
+        repository: REPO,
+        prNumber: 101,
+        prUrl: `https://github.com/${REPO}/pull/101`,
+        method: "squash",
+        requestedSkills: [],
+        instructions: "Queued follow-up",
+        initialHeadOid: HEAD_A,
+        baseOid: BASE_SHA,
+        threadRef: "local:codex:thread-1",
+        threadBackend: "codex",
+        threadId: "thread-1",
+        queueEntryId: "queue-1",
+        policy,
+      });
+
+      // turn/completed arrives first with turnId only (matching production notifications).
+      await coordinator.observeTurnEvent({
+        backend: "codex",
+        threadId: "thread-1",
+        turnId: "turn-queued-1",
+        status: "completed",
+      });
+      expect(engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate?.status).toBe("waiting_turn");
+
+      // Queue-start arrives second and binds queueEntryId -> turnId, replaying the buffered terminal.
+      await coordinator.observeTurnEvent({
+        backend: "codex",
+        threadId: "thread-1",
+        queueEntryId: "queue-1",
+        turnId: "turn-queued-1",
+        status: "started",
+      });
+      const current = engine.readRun(PROJECT_KEY, run.id)?.conditionalMergeGate;
+      expect(current?.turnId).toBe("turn-queued-1");
+      expect(current?.status).toBe("waiting_review_and_ci");
     } finally {
       clock.restore();
     }

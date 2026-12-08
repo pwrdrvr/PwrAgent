@@ -118,6 +118,10 @@ export function createFactoryConditionalMergeCoordinator(
     turnOutcomeOverride?: ConditionalMergeObservation["turnOutcome"];
   }>();
   const armGenerationByPr = new Map<string, number>();
+  const latestArmByPr = new Map<string, {
+    generation: number;
+    promise: Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }>;
+  }>();
   const triggeredReviews = new Set<string>();
   const trackedRunsByThread = new Map<string, Array<{ projectKey: string; runId: string }>>();
   const recentTurnEvents: Array<{ receivedAt: number; event: ConditionalMergeTurnEvent }> = [];
@@ -230,68 +234,87 @@ export function createFactoryConditionalMergeCoordinator(
     return transition.run;
   }
 
-  async function armGate(input: ArmConditionalMergeInput): Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }> {
+  function armGate(input: ArmConditionalMergeInput): Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }> {
     const at = now();
     const prKey = prArmKey(input.projectKey, input.prNumber);
     const generation = (armGenerationByPr.get(prKey) ?? 0) + 1;
     armGenerationByPr.set(prKey, generation);
-    const policy = input.policy ?? await ports.readPolicy(input.projectKey);
-    if (armGenerationByPr.get(prKey) !== generation) {
-      const existingRun = engine.listRunsByPrNumber(input.prNumber, 25)
-        .find((r) => r.projectKey === input.projectKey);
-      if (existingRun?.conditionalMergeGate) {
-        return { run: existingRun, gate: existingRun.conditionalMergeGate };
-      }
-    }
-    const attached = engine.attachOrUpdateManualPr({
-      projectKey: input.projectKey,
-      repository: input.repository,
-      repositoryId: input.repositoryId || input.repository,
-      prNumber: input.prNumber,
-      title: input.prTitle || `Pull request #${input.prNumber}`,
-      url: input.prUrl,
-      headOid: input.initialHeadOid,
-      baseOid: input.baseOid,
-      policy,
-    });
-    const gate: FactoryConditionalMergeGate = {
-      id: randomUUID(),
-      projectKey: input.projectKey,
-      repository: input.repository,
-      prNumber: input.prNumber,
-      prUrl: input.prUrl,
-      method: input.method,
-      requestedSkills: [...input.requestedSkills],
-      instructions: input.instructions,
-      ...(input.initialHeadOid ? { initialHeadOid: input.initialHeadOid.toLowerCase() } : {}),
-      threadRef: input.threadRef,
-      threadBackend: input.threadBackend,
-      threadId: input.threadId,
-      ...(input.threadInstanceId ? { threadInstanceId: input.threadInstanceId } : {}),
-      ...(input.turnId ? { turnId: input.turnId } : {}),
-      ...(input.queueEntryId ? { queueEntryId: input.queueEntryId } : {}),
-      status: "waiting_turn",
-      armedAt: at,
-      updatedAt: at,
-      reason: "Waiting for dispatched follow-up turn to finish before verifying review, CI, and policy.",
-    };
-    const run = (await saveGate(input.projectKey, attached.run.id, gate, at)) ?? attached.run;
 
-    // Replay any fast queue-start or terminal turn events buffered while dispatchFollowUp or readPolicy was running.
-    const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
-    const cutoff = now() - BUFFERED_TURN_EVENT_TTL_MS;
-    const hasExplicitTurnLink = Boolean(gate.turnId || gate.queueEntryId);
-    const matching = recentTurnEvents.filter((entry) =>
-      entry.receivedAt >= cutoff
-      && (hasExplicitTurnLink || entry.receivedAt >= gate.armedAt)
-      && threadKey(entry.event.backend, entry.event.threadId, entry.event.instanceId) === key,
-    );
-    for (const entry of matching) {
-      if (!readCurrentGate(input.projectKey, run.id, gate.id)) break;
-      await applyTurnEventToRun(input.projectKey, run.id, entry.event);
-    }
-    const latestRun = engine.readRun(input.projectKey, run.id) ?? run;
-    return { run: latestRun, gate: latestRun.conditionalMergeGate ?? gate };
+    const armPromise = (async (): Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }> => {
+      try {
+        const policy = input.policy ?? await ports.readPolicy(input.projectKey);
+        if (armGenerationByPr.get(prKey) !== generation) {
+          // A newer armGate superseded this call; wait for it if still pending so
+          // this stale generation never saves or replays an obsolete gate.
+          const superseding = latestArmByPr.get(prKey);
+          if (superseding && superseding.generation !== generation) {
+            return await superseding.promise;
+          }
+          const existingRun = engine.listRunsByPrNumber(input.prNumber, 25)
+            .find((r) => r.projectKey === input.projectKey);
+          if (existingRun?.conditionalMergeGate) {
+            return { run: existingRun, gate: existingRun.conditionalMergeGate };
+          }
+          throw new Error(`Superseded conditional merge armGate for PR #${input.prNumber}`);
+        }
+        const attached = engine.attachOrUpdateManualPr({
+          projectKey: input.projectKey,
+          repository: input.repository,
+          repositoryId: input.repositoryId || input.repository,
+          prNumber: input.prNumber,
+          title: input.prTitle || `Pull request #${input.prNumber}`,
+          url: input.prUrl,
+          headOid: input.initialHeadOid,
+          baseOid: input.baseOid,
+          policy,
+        });
+        const gate: FactoryConditionalMergeGate = {
+          id: randomUUID(),
+          projectKey: input.projectKey,
+          repository: input.repository,
+          prNumber: input.prNumber,
+          prUrl: input.prUrl,
+          method: input.method,
+          requestedSkills: [...input.requestedSkills],
+          instructions: input.instructions,
+          ...(input.initialHeadOid ? { initialHeadOid: input.initialHeadOid.toLowerCase() } : {}),
+          threadRef: input.threadRef,
+          threadBackend: input.threadBackend,
+          threadId: input.threadId,
+          ...(input.threadInstanceId ? { threadInstanceId: input.threadInstanceId } : {}),
+          ...(input.turnId ? { turnId: input.turnId } : {}),
+          ...(input.queueEntryId ? { queueEntryId: input.queueEntryId } : {}),
+          status: "waiting_turn",
+          armedAt: at,
+          updatedAt: at,
+          reason: "Waiting for dispatched follow-up turn to finish before verifying review, CI, and policy.",
+        };
+        const run = (await saveGate(input.projectKey, attached.run.id, gate, at)) ?? attached.run;
+
+        // Replay any fast queue-start or terminal turn events buffered while dispatchFollowUp or readPolicy was running.
+        const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
+        const cutoff = now() - BUFFERED_TURN_EVENT_TTL_MS;
+        const hasExplicitTurnLink = Boolean(gate.turnId || gate.queueEntryId);
+        const matching = recentTurnEvents.filter((entry) =>
+          entry.receivedAt >= cutoff
+          && (hasExplicitTurnLink || entry.receivedAt >= gate.armedAt)
+          && threadKey(entry.event.backend, entry.event.threadId, entry.event.instanceId) === key,
+        );
+        for (const entry of matching) {
+          if (!readCurrentGate(input.projectKey, run.id, gate.id)) break;
+          await applyTurnEventToRun(input.projectKey, run.id, entry.event);
+        }
+        const latestRun = engine.readRun(input.projectKey, run.id) ?? run;
+        return { run: latestRun, gate: latestRun.conditionalMergeGate ?? gate };
+      } finally {
+        if (latestArmByPr.get(prKey)?.generation === generation) {
+          latestArmByPr.delete(prKey);
+        }
+      }
+    })();
+
+    latestArmByPr.set(prKey, { generation, promise: armPromise });
+    return armPromise;
   }
 
   async function evaluateGate(
@@ -448,6 +471,12 @@ export function createFactoryConditionalMergeCoordinator(
             updatedAt: at,
           };
           await saveGate(projectKey, runId, mergingGate, at);
+          // Re-check gate ownership after saveGate's onTransition await before invoking irreversible merge.
+          const preMergeGate = readCurrentGate(projectKey, runId, gate.id);
+          if (!preMergeGate || preMergeGate.status !== "merging") {
+            lastResult = engine.readRun(projectKey, runId)?.conditionalMergeGate;
+            break;
+          }
 
           try {
             const result = await ports.mergePullRequest({
@@ -506,6 +535,10 @@ export function createFactoryConditionalMergeCoordinator(
             lastResult = abortedGate;
             break;
           } catch (error) {
+            if (!readCurrentGate(projectKey, runId, gate.id)) {
+              lastResult = engine.readRun(projectKey, runId)?.conditionalMergeGate;
+              break;
+            }
             const message = error instanceof Error ? error.message : String(error);
             const settledAt = now();
             const raised = await ports.raiseDecisionTodo({
@@ -533,16 +566,16 @@ export function createFactoryConditionalMergeCoordinator(
 
         const queued = pendingReeval.get(gate.id);
         if (!queued) break;
+        if (pass + 1 >= MAX_REEVAL_PASSES) {
+          const stillCurrent = readCurrentGate(projectKey, runId, gate.id);
+          if (stillCurrent && ACTIVE_STATUSES.has(stillCurrent.status)) {
+            needsFollowUp = true;
+            followUpOverride = queued.turnOutcomeOverride;
+          }
+          break;
+        }
         pendingReeval.delete(gate.id);
         activeOverride = queued.turnOutcomeOverride;
-      }
-      const remaining = pendingReeval.get(gate.id);
-      if (remaining) {
-        const stillCurrent = readCurrentGate(projectKey, runId, gate.id);
-        if (stillCurrent && ACTIVE_STATUSES.has(stillCurrent.status)) {
-          needsFollowUp = true;
-          followUpOverride = remaining.turnOutcomeOverride;
-        }
       }
     } finally {
       pendingReeval.delete(gate.id);
