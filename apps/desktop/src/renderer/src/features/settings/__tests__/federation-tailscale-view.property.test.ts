@@ -308,4 +308,58 @@ describe("federation-tailscale-view properties", () => {
       { numRuns: 100 },
     );
   });
+
+  it("promotes routeCheckView to Verified remotely when a peer confirms reachability and warns when remote check fails", () => {
+    const checkedAt = new Date().toISOString();
+    const peerId = "pwr_55555555-5555-4555-8555-555555555555" as const;
+
+    const remoteVerified = routeCheckView({
+      routeKind: "direct",
+      listenPort: 47830,
+      checking: false,
+      attributedConnections: [],
+      probes: [
+        {
+          kind: "direct-dns",
+          url: "http://mac-studio.tail4f2a.ts.net:47830/",
+          status: "verified",
+          checkedAt,
+          remoteConfirmation: {
+            status: "verified",
+            peerId,
+            peerLabel: "Travel MacBook",
+            checkedAt,
+          },
+        },
+      ],
+    });
+    expect(remoteVerified.chipLabel).toBe("Verified remotely");
+    expect(remoteVerified.chipTone).toBe("ok");
+    expect(remoteVerified.verifyText).toContain("Confirmed from Travel MacBook");
+
+    const remoteBlocked = routeCheckView({
+      routeKind: "direct",
+      listenPort: 47830,
+      checking: false,
+      attributedConnections: [],
+      probes: [
+        {
+          kind: "direct-dns",
+          url: "http://mac-studio.tail4f2a.ts.net:47830/",
+          status: "verified",
+          checkedAt,
+          remoteConfirmation: {
+            status: "not-answering",
+            peerId,
+            peerLabel: "Travel MacBook",
+            checkedAt,
+            reason: "timeout",
+          },
+        },
+      ],
+    });
+    expect(remoteBlocked.chipLabel).toBe("Verified here");
+    expect(remoteBlocked.showCheckAgain).toBe(true);
+    expect(remoteBlocked.verifyText).toContain("Travel MacBook couldn't reach");
+  });
 });

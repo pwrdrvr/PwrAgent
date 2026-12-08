@@ -1,23 +1,27 @@
 import { ipcMain } from "electron";
 import { hostname } from "node:os";
-import type {
-  CancelFederationPairingResponse,
-  CheckFederationRoutesRequest,
-  CheckFederationRoutesResponse,
-  ClaimFederationPairingRequest,
-  ClaimFederationPairingResponse,
-  ListFederationPairCandidatesResponse,
-  ReadFederationPairingResponse,
-  StartFederationPairingRequest,
-  StartFederationPairingResponse,
-  UpdateFederationPairingRequest,
-  UpdateFederationPairingResponse,
+import {
+  federationEndpointAcceptsCloudflareCredentials,
+  parseFederationGatewayEndpoint,
+  type CancelFederationPairingResponse,
+  type CheckFederationRoutesRequest,
+  type CheckFederationRoutesResponse,
+  type ClaimFederationPairingRequest,
+  type ClaimFederationPairingResponse,
+  type FederationPairingDeepLinkPayload,
+  type ListFederationPairCandidatesResponse,
+  type ReadFederationPairingResponse,
+  type StartFederationPairingRequest,
+  type StartFederationPairingResponse,
+  type UpdateFederationPairingRequest,
+  type UpdateFederationPairingResponse,
 } from "@pwragent/shared/contracts/federation";
 import {
   FEDERATION_CHECK_ROUTES_CHANNEL,
   FEDERATION_PAIRING_CANCEL_CHANNEL,
   FEDERATION_PAIRING_CLAIM_CHANNEL,
   FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL,
   FEDERATION_PAIRING_EVENT_CHANNEL,
   FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL,
   FEDERATION_PAIRING_READ_CHANNEL,
@@ -30,11 +34,16 @@ import {
   federationTailscaleAdvertisementFromStatus,
   type FederationTailscaleAdvertisement,
 } from "../../federation/federation-advertised-endpoints";
-import { FederationPairingService } from "../../federation/federation-pairing-service";
+import { getCloudflareAccessSignIn } from "../../federation/cloudflare-access-sign-in";
+import {
+  FederationPairingService,
+  type PairingRequestHeadersResult,
+} from "../../federation/federation-pairing-service";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { getFederationTailscaleService } from "../../federation/federation-tailscale";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import { isFederationWindowWebContents } from "../federation-window-registry";
+import { consumePendingFederationPairingDeepLink } from "../federation-pairing-deep-link";
 import { broadcastLocalMainWindowEvent } from "../window-channels";
 
 const INVITE_TAILSCALE_BUDGET_MS = 2_000;
@@ -89,6 +98,97 @@ async function readTailscaleWithPreview() {
   }
 }
 
+export async function resolveCloudflarePairingHeaders(params: {
+  url: string;
+  config: {
+    cloudflareEndpoint?: string;
+    cloudflareAccessServiceAuthEnabled?: boolean;
+    cloudflareAccessOAuthEnabled?: boolean;
+    gatewayEndpoints?: readonly string[];
+    gatewayUrl?: string;
+  };
+  readCredentials: () =>
+    | Promise<{ accessClientId?: string; accessClientSecret?: string }>
+    | { accessClientId?: string; accessClientSecret?: string };
+  getOAuthAccessToken: (wssEndpoint: string) => Promise<string>;
+}): Promise<PairingRequestHeadersResult | undefined> {
+  let parsed: URL;
+  try {
+    parsed = new URL(params.url);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:") {
+    return undefined;
+  }
+  const serviceAuthEnabled = params.config.cloudflareAccessServiceAuthEnabled === true;
+  const oauthEnabled = params.config.cloudflareAccessOAuthEnabled === true;
+  if (!serviceAuthEnabled && !oauthEnabled) {
+    return undefined;
+  }
+
+  const wssEndpoint = `wss://${parsed.host}`;
+  const designated = params.config.cloudflareEndpoint?.trim();
+  const configuredEndpoints = [
+    ...(params.config.gatewayEndpoints ?? []),
+    ...(params.config.gatewayUrl ? [params.config.gatewayUrl] : []),
+  ]
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+
+  // Never send Cloudflare Access credentials to an arbitrary unconfigured HTTPS
+  // host during pairing (such as a Tailscale Serve `.ts.net` endpoint). Require
+  // either an explicit matching `cloudflareEndpoint` or a matching single
+  // configured gateway endpoint.
+  if (designated) {
+    if (
+      !federationEndpointAcceptsCloudflareCredentials({
+        endpoint: wssEndpoint,
+        cloudflareEndpoint: designated,
+        configuredEndpointCount: configuredEndpoints.length,
+      })
+    ) {
+      return undefined;
+    }
+  } else if (configuredEndpoints.length === 1) {
+    const only = parseFederationGatewayEndpoint(configuredEndpoints[0]!);
+    const target = parseFederationGatewayEndpoint(wssEndpoint);
+    if (!only?.isTls || !target || only.hostPort !== target.hostPort) {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+
+  const headers: Record<string, string> = {};
+  if (serviceAuthEnabled) {
+    const creds = await params.readCredentials();
+    if (!creds.accessClientId || !creds.accessClientSecret) {
+      return {
+        ok: false,
+        errorCode: "auth-required",
+        reason:
+          "Cloudflare Access service auth is enabled, but its credentials are missing.",
+      };
+    }
+    headers["CF-Access-Client-Id"] = creds.accessClientId;
+    headers["CF-Access-Client-Secret"] = creds.accessClientSecret;
+  }
+  if (oauthEnabled) {
+    try {
+      const token = await params.getOAuthAccessToken(wssEndpoint);
+      headers.Authorization = `Bearer ${token}`;
+    } catch (error) {
+      return {
+        ok: false,
+        errorCode: "auth-required",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+  return Object.keys(headers).length > 0 ? { ok: true, headers } : undefined;
+}
+
 export function invalidateFederationRouteChecks(): void {
   pairingService?.invalidateRouteCheckCache();
 }
@@ -122,6 +222,22 @@ export function registerFederationPairingIpc(): void {
     },
     getGatewaySecurityProbes: () =>
       getDesktopFederationRuntime().gatewaySecurityProbes?.(),
+    resolvePairingRequestHeaders: async (url) => {
+      const settingsService = getDesktopSettingsService();
+      const cfg = settingsService.readFederationConfig();
+      return await resolveCloudflarePairingHeaders({
+        url,
+        config: cfg,
+        readCredentials: async () =>
+          await settingsService.resolveFederationCloudflareCredentials(),
+        getOAuthAccessToken: async (wssEndpoint) =>
+          await getCloudflareAccessSignIn().accessToken(wssEndpoint),
+      });
+    },
+    requestPeerRouteProbe: async (params) =>
+      await getDesktopFederationRuntime().probeGatewayRoutesViaConnectedPeer?.(
+        params,
+      ),
     onPairingEvent: (event) => {
       broadcastLocalMainWindowEvent(FEDERATION_PAIRING_EVENT_CHANNEL, event);
     },
@@ -218,6 +334,16 @@ export function registerFederationPairingIpc(): void {
   );
 
   ipcMain.handle(
+    FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL,
+    (event): { payload: FederationPairingDeepLinkPayload | null } => {
+      if (isFederationWindowWebContents(event?.sender)) {
+        return { payload: null };
+      }
+      return { payload: consumePendingFederationPairingDeepLink() };
+    },
+  );
+
+  ipcMain.handle(
     FEDERATION_CHECK_ROUTES_CHANNEL,
     async (
       event,
@@ -238,6 +364,7 @@ export function disposeFederationPairingIpc(): void {
   ipcMain.removeHandler(FEDERATION_PAIRING_READ_CHANNEL);
   ipcMain.removeHandler(FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL);
   ipcMain.removeHandler(FEDERATION_PAIRING_CLAIM_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL);
   ipcMain.removeHandler(FEDERATION_CHECK_ROUTES_CHANNEL);
   if (pairingService) {
     getDesktopFederationRuntime().setPairingSessions?.(undefined);

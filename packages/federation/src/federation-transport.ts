@@ -384,6 +384,13 @@ export type FederationGatewayWebSocketServerOptions = {
   /** Operational switch for Cloudflare ingress, independent of local federation. */
   cloudflareEnabled?: () => boolean;
   /**
+   * Whether short-code pairing requests arriving over Cloudflare Tunnel with a
+   * Cloudflare Access JWT assertion (`cf-access-jwt-assertion`) are permitted.
+   * Defaults to false so unauthenticated public Cloudflare tunnels always return
+   * 404 on pairing routes.
+   */
+  cloudflareAccessPairingAllowed?: () => boolean;
+  /**
    * Gateway's Noise static keypair. When set, every connection runs a Noise_IK
    * handshake (responder role) before auth, and all frames are encrypted. When
    * unset, the transport runs in plaintext "tunnel" mode (confidentiality is
@@ -471,12 +478,27 @@ export function matchPairingHttpRoute(
   return undefined;
 }
 
+const CLOUDFLARE_ACCESS_JWT_PATTERN =
+  /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const CLOUDFLARE_ACCESS_JWT_MAX_LENGTH = 16 * 1024;
+
 function hasCloudflareIngressHeaders(request: http.IncomingMessage): boolean {
   return (
     typeof request.headers["cf-ray"] === "string"
     || typeof request.headers["cf-access-jwt-assertion"] === "string"
     || typeof request.headers["cf-connecting-ip"] === "string"
   );
+}
+
+function hasValidCloudflareAccessAssertionHeader(
+  header: string | string[] | undefined,
+): boolean {
+  if (typeof header !== "string") return false;
+  const trimmed = header.trim();
+  if (!trimmed || trimmed.length > CLOUDFLARE_ACCESS_JWT_MAX_LENGTH) {
+    return false;
+  }
+  return CLOUDFLARE_ACCESS_JWT_PATTERN.test(trimmed);
 }
 
 function writePairingHttpResponse(
@@ -754,9 +776,19 @@ export class FederationGatewayWebSocketServer {
     response: http.ServerResponse,
     action: PairingHttpAction,
   ): Promise<void> {
-    if (hasCloudflareIngressHeaders(request)) {
-      writePairingHttpResponse(response, { status: 404 });
-      return;
+    const cloudflareIngress = hasCloudflareIngressHeaders(request);
+    if (cloudflareIngress) {
+      const authenticatedCloudflareAccess =
+        this.options.cloudflareEnabled?.() !== false
+        && this.options.cloudflareAccessPairingAllowed?.() === true
+        && isLoopbackAddress(request.socket.remoteAddress)
+        && hasValidCloudflareAccessAssertionHeader(
+          request.headers["cf-access-jwt-assertion"],
+        );
+      if (!authenticatedCloudflareAccess) {
+        writePairingHttpResponse(response, { status: 404 });
+        return;
+      }
     }
     const method = (request.method ?? "GET").toUpperCase();
     const coordinator = this.pairingSessions;
@@ -806,7 +838,13 @@ export class FederationGatewayWebSocketServer {
       );
       return;
     }
-    const remoteAddress = request.socket.remoteAddress;
+    const reportedClient = cloudflareIngress
+      ? request.headers["cf-connecting-ip"]
+      : undefined;
+    const remoteAddress =
+      typeof reportedClient === "string" && net.isIP(reportedClient.trim())
+        ? reportedClient.trim()
+        : request.socket.remoteAddress;
     const result = action === "start"
       ? coordinator.handleStart({ body: parsed.body, remoteAddress })
       : await coordinator.handleClaim({ body: parsed.body, remoteAddress });

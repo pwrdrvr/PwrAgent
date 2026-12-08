@@ -3,12 +3,16 @@ import type {
   FederationEndpointStatus,
   FederationPairCandidate,
   FederationPairClaimProgressEvent,
+  FederationPairingDeepLinkPayload,
   FederationPeerRole,
   FederationTailscaleAppVariant,
   FederationTailscaleDeviceState,
   FederationTailscaleDiagnosticCode,
 } from "@pwragent/shared/contracts/federation";
-import { normalizePairingCode } from "@pwragent/shared/federation-pairing";
+import {
+  formatPairingCode,
+  normalizePairingCode,
+} from "@pwragent/shared/federation-pairing";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { DesktopSettingsState } from "../useDesktopSettings";
 import {
@@ -47,13 +51,19 @@ const FALLBACK_CONNECT_POLL_MS = 250;
 export function FederationPairJoinFlow(props: {
   settings: DesktopSettingsState;
   desktopApi?: DesktopApi;
+  initialPrefill?: FederationPairingDeepLinkPayload;
   onClose: () => void;
   onOpenConnectionSection?: () => void;
   fallbackConnectWaitMs?: number;
   fallbackConnectPollMs?: number;
 }) {
-  const { settings, desktopApi, onClose, onOpenConnectionSection } = props;
+  const { settings, desktopApi, initialPrefill, onClose, onOpenConnectionSection } = props;
   const currentMode = settings.snapshot?.federation.mode.value ?? "disabled";
+  const initialPrefillHost = initialPrefill?.host.trim() ?? "";
+  const initialPrefillCode = initialPrefill?.code
+    ? formatPairingCode(initialPrefill.code)
+    : "";
+  const hasInitialPrefill = Boolean(initialPrefillHost && initialPrefillCode);
 
   const [step, setStep] = useState<FederationPairJoinStep>("input");
   const [loadingCandidates, setLoadingCandidates] = useState(true);
@@ -68,9 +78,10 @@ export function FederationPairJoinFlow(props: {
 
   const [selectedCandidateId, setSelectedCandidateId] = useState<
     string | "manual" | undefined
-  >(undefined);
-  const [manualAddress, setManualAddress] = useState("");
-  const [codeValue, setCodeValue] = useState("");
+  >(hasInitialPrefill ? "manual" : undefined);
+  const [manualAddress, setManualAddress] = useState(initialPrefillHost);
+  const [codeValue, setCodeValue] = useState(initialPrefillCode);
+  const [prefilledFromLink, setPrefilledFromLink] = useState(hasInitialPrefill);
   const [ambiguousCharWarning, setAmbiguousCharWarning] = useState(false);
   const [fallbackOpen, setFallbackOpen] = useState(false);
   const [fullInviteText, setFullInviteText] = useState("");
@@ -92,16 +103,22 @@ export function FederationPairJoinFlow(props: {
   }>();
 
   const activeClaimIdRef = useRef<string | undefined>(undefined);
+  const prefillActiveRef = useRef<boolean>(hasInitialPrefill);
+  const prefillHostRef = useRef<string>(initialPrefillHost);
   const deviceListRef = useRef<HTMLDivElement>(null);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const codeInputRef = useRef<HTMLInputElement>(null);
   const fallbackTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const connectBtnRef = useRef<HTMLButtonElement>(null);
   const doneBtnRef = useRef<HTMLButtonElement>(null);
 
   const loadCandidates = useCallback(async () => {
     if (!desktopApi?.listFederationPairCandidates) {
       setLoadingCandidates(false);
       setUnavailable({ deviceState: "not-installed" });
+      if (prefillActiveRef.current) {
+        requestAnimationFrame(() => connectBtnRef.current?.focus());
+      }
       return;
     }
     setLoadingCandidates(true);
@@ -111,6 +128,20 @@ export function FederationPairJoinFlow(props: {
       setOfflineCount(response.offlineCount);
       setTailnetName(response.tailnetName);
       setUnavailable(response.unavailable);
+      if (prefillActiveRef.current) {
+        const prefillLower = prefillHostRef.current.toLowerCase();
+        const matching = !response.unavailable
+          ? response.candidates.find(
+              (c) =>
+                c.hostName.toLowerCase() === prefillLower
+                || c.dnsName?.toLowerCase() === prefillLower
+                || c.ipv4?.toLowerCase() === prefillLower,
+            )
+          : undefined;
+        setSelectedCandidateId(matching ? matching.id : "manual");
+        requestAnimationFrame(() => connectBtnRef.current?.focus());
+        return;
+      }
       if (!response.unavailable) {
         const autoSelected = autoSelectJoinCandidate(response.candidates);
         if (autoSelected) {
@@ -462,6 +493,7 @@ export function FederationPairJoinFlow(props: {
           Cancel
         </button>
         <button
+          ref={connectBtnRef}
           type="button"
           className="guided-setup__btn guided-setup__btn--primary"
           aria-busy={importingInvite || undefined}
@@ -575,6 +607,18 @@ export function FederationPairJoinFlow(props: {
             setError(undefined);
             requestAnimationFrame(() => fallbackTextareaRef.current?.focus());
           }}
+          onPastePairingUri={({ host, code }) => {
+            prefillActiveRef.current = true;
+            prefillHostRef.current = host;
+            setSelectedCandidateId("manual");
+            setManualAddress(host);
+            setCodeValue(formatPairingCode(code));
+            setPrefilledFromLink(true);
+            setAmbiguousCharWarning(false);
+            setError(undefined);
+            requestAnimationFrame(() => connectBtnRef.current?.focus());
+          }}
+          prefilledFromLink={prefilledFromLink}
           onSubmit={() => void handleSubmit()}
           ambiguousCharWarning={ambiguousCharWarning}
           error={error}

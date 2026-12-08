@@ -6,6 +6,7 @@ import type {
   FederationRouteProbeResult,
   FederationTailscaleStatus,
 } from "@pwragent/shared/contracts/federation";
+import { buildFederationPairingUri } from "@pwragent/shared/federation-pairing";
 import { copyText } from "../../../lib/copy-text";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { DesktopSettingsState } from "../useDesktopSettings";
@@ -106,6 +107,7 @@ export function FederationPairHostFlow(props: {
   const [session, setSession] = useState<FederationPairingSessionSnapshot | null>(null);
   const [fullInvite, setFullInvite] = useState<string>();
   const [fallbackOpen, setFallbackOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string>();
   const [remainingMs, setRemainingMs] = useState<number>(0);
   const [claimedElapsedMs, setClaimedElapsedMs] = useState<number>(0);
@@ -424,6 +426,9 @@ export function FederationPairHostFlow(props: {
         ? "0.0.0.0"
         : settings.snapshot?.federation.listenHost.value ?? listenHost;
 
+  const cloudflarePublicUrl =
+    federationCfg?.publicUrl?.value?.trim() || undefined;
+
   const addresses = useMemo(
     () =>
       buildHostPairAddresses({
@@ -432,9 +437,45 @@ export function FederationPairHostFlow(props: {
         listenPort,
         advertisedEndpointsPreview: advertisedPreview,
         routeProbes,
+        cloudflarePublicUrl,
       }),
-    [tailscaleStatus, effectiveListenHost, listenPort, advertisedPreview, routeProbes],
+    [
+      tailscaleStatus,
+      effectiveListenHost,
+      listenPort,
+      advertisedPreview,
+      routeProbes,
+      cloudflarePublicUrl,
+    ],
   );
+
+  const primaryAddress = addresses[0]?.address;
+  const pairingUri = useMemo(() => {
+    if (!session || session.state !== "open" || !primaryAddress) {
+      return undefined;
+    }
+    return buildFederationPairingUri({
+      host: primaryAddress,
+      code: session.code || session.formattedCode,
+    });
+  }, [session, primaryAddress]);
+
+  const remoteConfirmationNote = useMemo(() => {
+    const confirmed = routeProbes.find(
+      (probe) => probe.remoteConfirmation?.status === "verified",
+    )?.remoteConfirmation;
+    if (confirmed) {
+      const time = formatCheckTime(confirmed.checkedAt);
+      return `Confirmed remotely from ${confirmed.peerLabel}${time ? ` at ${time}` : ""}.`;
+    }
+    const failed = routeProbes.find(
+      (probe) => probe.remoteConfirmation?.status === "not-answering",
+    )?.remoteConfirmation;
+    if (failed) {
+      return `${failed.peerLabel} couldn't reach this route from off-host — a firewall may be blocking other computers.`;
+    }
+    return undefined;
+  }, [routeProbes]);
 
   const railSteps = useMemo(
     () =>
@@ -569,6 +610,10 @@ export function FederationPairHostFlow(props: {
           tailscaleStatus={tailscaleStatus}
           addresses={addresses}
           checkedAtText={formatCheckTime(checkedAt)}
+          remoteConfirmationNote={remoteConfirmationNote}
+          pairingUri={pairingUri}
+          qrOpen={qrOpen}
+          onToggleQr={() => setQrOpen((open) => !open)}
           copiedKey={copiedKey}
           onCopy={(key, value) => void handleCopy(key, value)}
           onNewCode={() => void startFreshCode(permissionRole)}

@@ -12,6 +12,7 @@ import type { DesktopSettingsState } from "../../useDesktopSettings";
 import { FederationPairHostFlow } from "../FederationPairHostFlow";
 import { FederationPairJoinFlow } from "../FederationPairJoinFlow";
 import {
+  buildHostPairAddresses,
   formatCoarsePairingRemaining,
   mapJoinClaimError,
 } from "../federation-pair-flow";
@@ -476,5 +477,157 @@ describe("FederationPairHostFlow & FederationPairJoinFlow", () => {
     expect(formatCoarsePairingRemaining(45_000)).toBe("< 1 min left");
     expect(formatCoarsePairingRemaining(25_000)).toBe("< 30 s left");
     expect(formatCoarsePairingRemaining(0)).toBe("Expired");
+
+    const authRequired = mapJoinClaimError({
+      errorCode: "auth-required",
+      hostName: "gateway.example.com",
+      reason: "Sign in required.",
+    });
+    expect(authRequired.tone).toBe("warn");
+    expect(authRequired.openFallback).toBe(true);
+    expect(authRequired.message).toMatch(/Cloudflare Access/i);
+
+    const withCf = buildHostPairAddresses({
+      listenHost: "127.0.0.1",
+      listenPort: 47830,
+      cloudflarePublicUrl: "wss://gateway.example.com",
+    });
+    expect(withCf).toEqual([
+      {
+        id: "cloudflare-access",
+        address: "https://gateway.example.com",
+        routeLabel: "Cloudflare Access",
+      },
+    ]);
+  });
+
+  it("renders optional QR code encoding pwragent://pair URI and shows Verified remotely chip when peer confirms reachability", async () => {
+    const settings = makeSettingsState({ mode: "gateway", listenHost: "0.0.0.0" });
+    const session = makeOpenSession({ code: "K7M4R9T2", formattedCode: "K7M4-R9T2" });
+    const copyTextMock = vi.fn().mockResolvedValue(undefined);
+    const desktopApi: Partial<DesktopApi> = {
+      readFederationTailscaleStatus: vi.fn().mockResolvedValue({
+        status: makeRunningTailscale(),
+        advertisedEndpointsPreview: ["ws://100.64.0.9:47830"],
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "gateway", role: "gateway", listenUrl: "ws://0.0.0.0:47830", peers: [] },
+      }),
+      readFederationPairing: vi.fn().mockResolvedValue({
+        session,
+        fullInvite: "pwragent-federation:eyJ2ZXJzaW9uIjoxfQ",
+      }),
+      checkFederationRoutes: vi.fn().mockResolvedValue({
+        checkedAt: new Date().toISOString(),
+        results: [
+          {
+            kind: "direct-dns",
+            url: "http://mac-studio.tail4f2a.ts.net:47830/",
+            status: "verified",
+            checkedAt: new Date().toISOString(),
+            remoteConfirmation: {
+              status: "verified",
+              peerId: "pwr_55555555-5555-4555-8555-555555555555",
+              peerLabel: "Travel MacBook",
+              checkedAt: new Date().toISOString(),
+            },
+          },
+        ],
+      }),
+      copyText: copyTextMock,
+      onFederationPairingEvent: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairHostFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        startAt="code"
+        onClose={vi.fn()}
+      />,
+    );
+
+    const qrToggle = await screen.findByRole("button", { name: "Show QR code" });
+    expect(qrToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("Verified remotely")).toBeTruthy();
+    expect(screen.getByText(/Confirmed remotely from Travel MacBook/i)).toBeTruthy();
+
+    fireEvent.click(qrToggle);
+    expect(
+      screen.getByRole("button", { name: "Hide QR code" }).getAttribute("aria-expanded"),
+    ).toBe("true");
+    const qrImg = screen.getByAltText(
+      /QR code for pairing with mac-studio\.tail4f2a\.ts\.net/i,
+    ) as HTMLImageElement;
+    expect(qrImg.src.startsWith("data:image/svg+xml,")).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    await waitFor(() => {
+      expect(copyTextMock).toHaveBeenCalledWith(
+        "pwragent://pair?host=mac-studio.tail4f2a.ts.net&code=K7M4-R9T2",
+      );
+    });
+  });
+
+  it("prefills Join flow from a pwragent://pair deep link without auto-submitting until user clicks Connect", async () => {
+    const settings = makeSettingsState({ mode: "disabled" });
+    const claimFederationPairing = vi.fn().mockResolvedValue({
+      ok: true,
+      result: "connected",
+      gatewayInstanceId: "pwr_11111111-1111-4111-8111-111111111111",
+      gatewayLabel: "Mac Studio",
+      permissionRole: "contained",
+      endpoint: "ws://mac-studio.tail4f2a.ts.net:47830",
+      helloReachedHost: true,
+    });
+    const desktopApi: Partial<DesktopApi> = {
+      listFederationPairCandidates: vi.fn().mockResolvedValue({
+        candidates: [
+          {
+            id: "ts-peer-0",
+            hostName: "mac-studio",
+            dnsName: "mac-studio.tail4f2a.ts.net",
+            ipv4: "100.64.0.9",
+            os: "macOS",
+            showingCode: true,
+          },
+        ],
+        offlineCount: 0,
+        tailnetName: "example.ts.net",
+      }),
+      readFederationHealth: vi.fn().mockResolvedValue({
+        health: { mode: "disabled", role: "disabled", peers: [] },
+      }),
+      claimFederationPairing,
+      onFederationPairClaimProgress: vi.fn(() => () => undefined),
+    };
+
+    render(
+      <FederationPairJoinFlow
+        settings={settings}
+        desktopApi={desktopApi as DesktopApi}
+        initialPrefill={{
+          host: "mac-studio.tail4f2a.ts.net",
+          code: "K7M4-R9T2",
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(
+      await screen.findByText(/Prefilled from a pairing link/i),
+    ).toBeTruthy();
+    const codeInput = screen.getByLabelText("Pairing code") as HTMLInputElement;
+    expect(codeInput.value).toBe("K7M4-R9T2");
+    // Must NEVER auto-submit without explicit user confirmation.
+    expect(claimFederationPairing).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await waitFor(() => {
+      expect(claimFederationPairing).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Connected to Mac Studio" }),
+    ).toBeTruthy();
   });
 });

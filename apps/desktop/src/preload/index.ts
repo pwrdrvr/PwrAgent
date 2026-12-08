@@ -919,6 +919,7 @@ import type {
   ConfigureFederationTailscaleRequest,
   ConfigureFederationTailscaleResponse,
   FederationPairClaimProgressEvent,
+  FederationPairingDeepLinkPayload,
   FederationPairingEvent,
   ListFederationPairCandidatesRequest,
   ListFederationPairCandidatesResponse,
@@ -1357,6 +1358,8 @@ import {
   FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL,
   FEDERATION_PAIRING_CLAIM_CHANNEL,
   FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL,
+  FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL,
+  FEDERATION_PAIRING_DEEP_LINK_CHANNEL,
   FEDERATION_CHECK_ROUTES_CHANNEL,
   FEDERATION_CLOUDFLARE_SETUP_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
@@ -2447,6 +2450,21 @@ const desktopApi = Object.freeze({
     ipcRenderer.on(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
     return () => {
       ipcRenderer.off(FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL, listener);
+    };
+  },
+  consumeFederationPairingDeepLink: async (): Promise<{
+    payload: FederationPairingDeepLinkPayload | null;
+  }> => await ipcRenderer.invoke(FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL),
+  onFederationPairingDeepLink: (
+    callback: (payload: FederationPairingDeepLinkPayload) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: FederationPairingDeepLinkPayload,
+    ) => callback(payload);
+    ipcRenderer.on(FEDERATION_PAIRING_DEEP_LINK_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FEDERATION_PAIRING_DEEP_LINK_CHANNEL, listener);
     };
   },
   setCelestialIcon: async (

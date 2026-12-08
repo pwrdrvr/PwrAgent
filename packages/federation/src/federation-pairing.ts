@@ -885,7 +885,39 @@ export type PairingHelloClassification =
   | { kind: "open"; version: number }
   | { kind: "not-open" }
   | { kind: "version"; reportedVersion?: number }
+  | { kind: "auth-required"; reason?: string }
   | { kind: "wrong-server" };
+
+function isCloudflareAccessAuthChallenge(params: {
+  status: number;
+  getHeader: (name: string) => string | null;
+}): boolean {
+  if (params.status === 401) {
+    return true;
+  }
+  if (params.status === 403) {
+    return true;
+  }
+  if (params.status >= 300 && params.status < 400) {
+    const location = params.getHeader("location")?.toLowerCase() ?? "";
+    if (
+      location.includes("cloudflareaccess.com")
+      || location.includes("/cdn-cgi/access/login")
+      || params.getHeader("cf-ray") !== null
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isHttpsUrl(url: string): boolean {
+  try {
+    return new URL(url).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export function classifyPairingHelloResponse(params: {
   status: number;
@@ -908,6 +940,9 @@ export function classifyPairingHelloResponse(params: {
     && getHeader(PAIRING_CLOSED_HEADER)?.trim().toLowerCase() === PAIRING_CLOSED_HEADER_VALUE
   ) {
     return { kind: "not-open" };
+  }
+  if (isCloudflareAccessAuthChallenge({ status: params.status, getHeader })) {
+    return { kind: "auth-required" };
   }
   if (params.status !== 200) {
     return { kind: "wrong-server" };
@@ -945,6 +980,8 @@ export async function probePairingHello(params: {
   fetchImpl?: PairingFetch;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional edge auth headers (attached only on `https://` requests). */
+  headers?: Record<string, string>;
 }): Promise<PairingHelloProbeResult> {
   const fetchImpl = params.fetchImpl ?? globalThis.fetch;
   const controller = new AbortController();
@@ -960,10 +997,16 @@ export async function probePairingHello(params: {
     }
     params.signal.addEventListener("abort", onParentAbort, { once: true });
   }
+  const httpsTarget = isHttpsUrl(params.baseUrl);
+  const requestHeaders: Record<string, string> = {
+    ...(httpsTarget && params.headers ? params.headers : {}),
+    Accept: "application/json",
+  };
   try {
     const response = await fetchImpl(params.baseUrl, {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers: requestHeaders,
+      ...(httpsTarget ? { redirect: "manual" as const } : {}),
       signal: controller.signal,
     });
     const bodyText = await response.text();
@@ -1000,7 +1043,8 @@ export type PairingHandshakeClientResult =
         | "wrong-code"
         | "locked"
         | "expired"
-        | "rate-limited";
+        | "rate-limited"
+        | "auth-required";
       attemptsLeft?: number;
       reason?: string;
     };
@@ -1013,6 +1057,8 @@ export async function runFederationPairingHandshake(params: {
   signal?: AbortSignal;
   /** Minimum scrypt N accepted from host (tests may pass a smaller bound). */
   minKdfN?: number;
+  /** Optional edge auth headers (attached only on `https://` requests). */
+  headers?: Record<string, string>;
 }): Promise<PairingHandshakeClientResult> {
   const normalized = normalizePairingCode(params.code);
   if (normalized.kind !== "code" || !normalized.valid) {
@@ -1020,6 +1066,8 @@ export async function runFederationPairingHandshake(params: {
   }
   const fetchImpl = params.fetchImpl ?? globalThis.fetch;
   const base = params.baseUrl.replace(/\/+$/, "");
+  const httpsTarget = isHttpsUrl(base);
+  const authHeaders = httpsTarget && params.headers ? params.headers : undefined;
   const clientPair = generateKeyPairSync("x25519");
   const clientEphemeralRaw = rawPublicKey(clientPair.publicKey);
 
@@ -1044,9 +1092,11 @@ export async function runFederationPairingHandshake(params: {
       const response = await fetchImpl(url, {
         method: "POST",
         headers: {
+          ...(authHeaders ?? {}),
           "Content-Type": "application/json",
           Accept: "application/json",
         },
+        ...(httpsTarget ? { redirect: "manual" as const } : {}),
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -1085,6 +1135,14 @@ export async function runFederationPairingHandshake(params: {
     if (startJson?.error === "expired") return { ok: false, errorCode: "expired" };
     if (startJson?.error === "locked") return { ok: false, errorCode: "locked" };
     return { ok: false, errorCode: "not-open" };
+  }
+  if (
+    isCloudflareAccessAuthChallenge({
+      status: startRes.response.status,
+      getHeader: (name) => startRes.response.headers.get(name),
+    })
+  ) {
+    return { ok: false, errorCode: "auth-required" };
   }
   if (startRes.response.status === 429) {
     return { ok: false, errorCode: "rate-limited" };
@@ -1174,6 +1232,14 @@ export async function runFederationPairingHandshake(params: {
           ? claimJson.attemptsLeft
           : undefined,
     };
+  }
+  if (
+    isCloudflareAccessAuthChallenge({
+      status: claimRes.response.status,
+      getHeader: (name) => claimRes.response.headers.get(name),
+    })
+  ) {
+    return { ok: false, errorCode: "auth-required" };
   }
   if (claimRes.response.status === 429) {
     return { ok: false, errorCode: "rate-limited" };

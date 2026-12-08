@@ -33,6 +33,7 @@ export type TailscaleFixtureScenario =
   | "pairing-host-route"
   | "pairing-host-code"
   | "pairing-join"
+  | "pairing-join-prefill"
   | "sticky-jump";
 
 export type TailscaleFixtureConfig = {
@@ -66,7 +67,9 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
   candidates?: FederationPairCandidate[];
 } {
   const mode =
-    scenario === "client" || scenario === "pairing-join"
+    scenario === "client"
+    || scenario === "pairing-join"
+    || scenario === "pairing-join-prefill"
       ? "client"
       : scenario === "pairing-host-route"
         ? "disabled"
@@ -282,6 +285,18 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
       },
       routeResults: [
         {
+          kind: "direct-dns",
+          url: `http://${LONG_DNS}:47830/`,
+          status: "verified",
+          checkedAt: new Date(Date.now() - 2_000).toISOString(),
+          remoteConfirmation: {
+            status: "verified",
+            peerId: "pwr_55555555-5555-4555-8555-555555555555",
+            peerLabel: "Travel MacBook",
+            checkedAt: new Date(Date.now() - 2_000).toISOString(),
+          },
+        },
+        {
           kind: "direct-ipv4",
           url: "http://100.64.24.18:47830/",
           status: "verified",
@@ -291,11 +306,20 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
     };
   }
 
-  if (scenario === "pairing-join") {
+  if (scenario === "pairing-join" || scenario === "pairing-join-prefill") {
     return {
       snapshot,
       status,
-      guidedRequest: { flow: "federation-pair-join" },
+      guidedRequest:
+        scenario === "pairing-join-prefill"
+          ? {
+              flow: "federation-pair-join",
+              prefill: {
+                host: LONG_DNS,
+                code: "K7M4-R9T2",
+              },
+            }
+          : { flow: "federation-pair-join" },
       candidates: [
         {
           id: "mac-studio",

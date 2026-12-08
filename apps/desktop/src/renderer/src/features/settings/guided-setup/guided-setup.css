@@ -1649,6 +1649,34 @@
   font: 600 13px var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
+.pair-code__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pair-qr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+.pair-qr__img {
+  display: block;
+  flex: none;
+  border-radius: 4px;
+}
+.pair-qr__body {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
 
 .pair-status {
   display: flex;

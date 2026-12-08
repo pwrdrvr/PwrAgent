@@ -1136,7 +1136,13 @@ export type FederationPairClaimErrorCode =
   | "expired"
   | "rate-limited"
   | "bad-format"
+  | "auth-required"
   | "enroll-failed";
+
+export type FederationPairingDeepLinkPayload = {
+  host: string;
+  code: string;
+};
 
 export type FederationPairClaimTarget =
   | { candidateId: string; hostName?: string }
@@ -1196,12 +1202,21 @@ export type FederationRouteCheckFailureReason =
   | "tls"
   | "error";
 
+export type FederationRouteRemoteConfirmation = {
+  status: FederationRouteCheckStatus;
+  peerId: FederationInstanceId;
+  peerLabel: string;
+  checkedAt: string;
+  reason?: FederationRouteCheckFailureReason;
+};
+
 export type FederationRouteProbeResult = {
   kind: FederationRouteProbeKind;
   url: string;
   status: FederationRouteCheckStatus;
   reason?: FederationRouteCheckFailureReason;
   checkedAt: string;
+  remoteConfirmation?: FederationRouteRemoteConfirmation;
 };
 
 export type CheckFederationRoutesRequest = {

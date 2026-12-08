@@ -13,6 +13,7 @@ const SCENARIOS: ReadonlyArray<{
   scenario: TailscaleFixtureScenario;
   readyText: string;
   expandFunnel?: boolean;
+  expandQr?: boolean;
   axeRoot?: string;
 }> = [
   { scenario: "ready", readyText: "Connected to example-tailnet" },
@@ -34,11 +35,17 @@ const SCENARIOS: ReadonlyArray<{
   {
     scenario: "pairing-host-code",
     readyText: "K7M4-R9T2",
+    expandQr: true,
     axeRoot: ".guided-setup",
   },
   {
     scenario: "pairing-join",
     readyText: "Showing a code",
+    axeRoot: ".guided-setup",
+  },
+  {
+    scenario: "pairing-join-prefill",
+    readyText: "Prefilled from a pairing link",
     axeRoot: ".guided-setup",
   },
 ];
@@ -84,6 +91,11 @@ test.describe("Federation Tailscale & Pairing geometric & accessibility invarian
           if (entry.expandFunnel) {
             await page.getByRole("button", { name: /Public internet access/i }).click();
             await expect(page.getByText("Let PwrAgent change Tailscale Funnel")).toBeVisible();
+          }
+          if (entry.expandQr) {
+            await expect(page.getByText("Verified remotely").first()).toBeVisible();
+            await page.getByRole("button", { name: "Show QR code" }).click();
+            await expect(page.getByRole("button", { name: "Copy link" })).toBeVisible();
           }
 
           const result = await page.evaluate(
@@ -161,6 +173,11 @@ test.describe("Federation Tailscale & Pairing geometric & accessibility invarian
           if (entry.expandFunnel) {
             await page.getByRole("button", { name: /Public internet access/i }).click();
             await expect(page.getByText("Let PwrAgent change Tailscale Funnel")).toBeVisible();
+          }
+          if (entry.expandQr) {
+            await expect(page.getByText("Verified remotely").first()).toBeVisible();
+            await page.getByRole("button", { name: "Show QR code" }).click();
+            await expect(page.getByRole("button", { name: "Copy link" })).toBeVisible();
           }
 
           const includeSelector = entry.axeRoot ?? ".settings-content";

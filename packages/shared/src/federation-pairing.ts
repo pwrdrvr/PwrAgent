@@ -6,6 +6,11 @@ export const FEDERATION_PAIRING_PROTOCOL_VERSION = 1;
 export const FEDERATION_PAIRING_DEFAULT_PORT = 47830;
 export const FEDERATION_PAIRING_TTL_MS = 5 * 60 * 1000;
 export const FEDERATION_PAIRING_MAX_ATTEMPTS = 5;
+export const FEDERATION_PAIRING_URI_SCHEME = "pwragent:";
+export const FEDERATION_PAIRING_URI_HOST = "pair";
+
+const PAIRING_URI_MAX_LENGTH = 512;
+const PAIRING_URI_MAX_HOST_LENGTH = 256;
 
 const PAIRING_ALPHABET_SET = new Set(FEDERATION_PAIRING_CODE_ALPHABET.split(""));
 const AMBIGUOUS_PAIRING_CHARS = new Set(["0", "1", "I", "O"]);
@@ -448,6 +453,8 @@ export function normalizePairAddress(
 
   if (isTsNet || isDotlessName) {
     pushUnique(candidates, `https://${lowerHost}/pwragent-federation/pair`);
+  } else if (!isIp && lowerHost !== "localhost") {
+    pushUnique(candidates, `https://${lowerHost}/pwragent-pair`);
   }
   if (isDotlessName && tailnetSuffix) {
     const fqdn = `${lowerHost}.${tailnetSuffix}`;
@@ -459,5 +466,90 @@ export function normalizePairAddress(
     kind: "candidates",
     displayHost: lowerHost,
     candidates,
+  };
+}
+
+export type ParsedFederationPairingUri = {
+  host: string;
+  code: string;
+  formattedCode: string;
+};
+
+/**
+ * Builds a `pwragent://pair?host=<encoded>&code=<XXXX-XXXX>` URI suitable for
+ * QR codes and desktop deep links. Returns `undefined` if either the host or
+ * code is invalid.
+ */
+export function buildFederationPairingUri(params: {
+  host: string;
+  code: string;
+}): string | undefined {
+  const trimmedHost = params.host.trim();
+  if (!trimmedHost || trimmedHost.length > PAIRING_URI_MAX_HOST_LENGTH) {
+    return undefined;
+  }
+  const normalizedHost = normalizePairAddress(trimmedHost);
+  if (normalizedHost.kind !== "candidates") {
+    return undefined;
+  }
+  const normalizedCode = normalizePairingCode(params.code);
+  if (normalizedCode.kind !== "code" || !normalizedCode.valid) {
+    return undefined;
+  }
+  return `pwragent://${FEDERATION_PAIRING_URI_HOST}?host=${encodeURIComponent(trimmedHost)}&code=${encodeURIComponent(normalizedCode.formatted)}`;
+}
+
+/**
+ * Strictly parses a `pwragent://pair?host=<encoded>&code=<XXXX-XXXX>` URI.
+ * Rejects unknown schemes, non-`pair` hosts, credentials, oversized inputs,
+ * non-empty paths, fragments, invalid hosts, or invalid/incomplete pairing codes.
+ */
+export function parseFederationPairingUri(
+  raw: string,
+): ParsedFederationPairingUri | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > PAIRING_URI_MAX_LENGTH) {
+    return undefined;
+  }
+  const match = /^pwragent:\/\/pair\/?\?([^#]+)$/i.exec(trimmed);
+  if (!match) {
+    return undefined;
+  }
+  const query = match[1]!;
+  let rawHost: string | undefined;
+  let rawCode: string | undefined;
+  for (const segment of query.split("&")) {
+    if (!segment) continue;
+    const eqIdx = segment.indexOf("=");
+    if (eqIdx === -1) continue;
+    let key: string;
+    let value: string;
+    try {
+      key = decodeURIComponent(segment.slice(0, eqIdx).replace(/\+/g, " "));
+      value = decodeURIComponent(segment.slice(eqIdx + 1).replace(/\+/g, " "));
+    } catch {
+      return undefined;
+    }
+    if (key === "host" && rawHost === undefined) {
+      rawHost = value.trim();
+    } else if (key === "code" && rawCode === undefined) {
+      rawCode = value.trim();
+    }
+  }
+  if (!rawHost || rawHost.length > PAIRING_URI_MAX_HOST_LENGTH || !rawCode) {
+    return undefined;
+  }
+  const normalizedHost = normalizePairAddress(rawHost);
+  if (normalizedHost.kind !== "candidates") {
+    return undefined;
+  }
+  const normalizedCode = normalizePairingCode(rawCode);
+  if (normalizedCode.kind !== "code" || !normalizedCode.valid) {
+    return undefined;
+  }
+  return {
+    host: rawHost,
+    code: normalizedCode.normalized,
+    formattedCode: normalizedCode.formatted,
   };
 }

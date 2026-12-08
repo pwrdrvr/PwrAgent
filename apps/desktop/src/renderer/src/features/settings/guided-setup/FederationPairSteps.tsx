@@ -1,9 +1,11 @@
 import {
   useId,
+  useMemo,
   useRef,
   type KeyboardEvent,
   type RefObject,
 } from "react";
+import { renderSVG } from "uqr";
 import type {
   FederationEndpointStatus,
   FederationPairCandidate,
@@ -16,6 +18,7 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import {
   formatPairingCodeInputWithCaret,
+  parseFederationPairingUri,
   spellPairingCodeForAria,
 } from "@pwragent/shared/federation-pairing";
 import { PendingSpinner } from "../../../components/PendingSpinner";
@@ -207,6 +210,10 @@ export function HostCodeStep(props: {
   tailscaleStatus?: FederationTailscaleStatus;
   addresses: readonly HostPairAddressRow[];
   checkedAtText?: string;
+  remoteConfirmationNote?: string;
+  pairingUri?: string;
+  qrOpen?: boolean;
+  onToggleQr?: () => void;
   copiedKey?: string;
   onCopy: (key: string, value: string) => void;
   onNewCode: () => void;
@@ -218,6 +225,7 @@ export function HostCodeStep(props: {
   copyCodeBtnRef: RefObject<HTMLButtonElement | null>;
   error?: string;
 }) {
+  const qrPanelId = useId();
   const statusView = hostSessionStatusView({
     session: props.session,
     claimedElapsedMs: props.claimedElapsedMs,
@@ -232,13 +240,25 @@ export function HostCodeStep(props: {
       ? "pair-status"
       : `pair-status pair-status--${statusView.tone}`;
 
+  const qrImageSrc = useMemo(() => {
+    if (!props.qrOpen || !props.pairingUri || statusView.codeVoid) {
+      return undefined;
+    }
+    return `data:image/svg+xml,${encodeURIComponent(renderSVG(props.pairingUri, { border: 4 }))}`;
+  }, [props.qrOpen, props.pairingUri, statusView.codeVoid]);
+
+  const primaryAddress = props.addresses[0]?.address;
+
   const renderProbeChip = (probe: HostPairAddressRow["probe"]) => {
     if (!probe) return null;
+    if (probe.status === "wrong-server" || probe.remoteConfirmation?.status === "wrong-server") {
+      return <span className="settings-card__chip settings-card__chip--err">Wrong server</span>;
+    }
+    if (probe.remoteConfirmation?.status === "verified") {
+      return <span className="settings-card__chip settings-card__chip--ok">Verified remotely</span>;
+    }
     if (probe.status === "verified") {
       return <span className="settings-card__chip settings-card__chip--ok">Verified here</span>;
-    }
-    if (probe.status === "wrong-server") {
-      return <span className="settings-card__chip settings-card__chip--err">Wrong server</span>;
     }
     return <span className="settings-card__chip settings-card__chip--warn">Not answering</span>;
   };
@@ -261,14 +281,27 @@ export function HostCodeStep(props: {
             {rightGroup}
           </span>
           {!statusView.codeVoid && props.session ? (
-            <button
-              ref={props.copyCodeBtnRef}
-              type="button"
-              className="button button--secondary tailscale-copy"
-              onClick={() => props.onCopy("code", props.session!.formattedCode)}
-            >
-              {props.copiedKey === "code" ? "Copied" : "Copy code"}
-            </button>
+            <div className="pair-code__actions">
+              <button
+                ref={props.copyCodeBtnRef}
+                type="button"
+                className="button button--secondary tailscale-copy"
+                onClick={() => props.onCopy("code", props.session!.formattedCode)}
+              >
+                {props.copiedKey === "code" ? "Copied" : "Copy code"}
+              </button>
+              {props.pairingUri && props.onToggleQr ? (
+                <button
+                  type="button"
+                  className="button button--secondary tailscale-copy"
+                  aria-expanded={props.qrOpen === true}
+                  aria-controls={qrPanelId}
+                  onClick={props.onToggleQr}
+                >
+                  {props.qrOpen ? "Hide QR code" : "Show QR code"}
+                </button>
+              ) : null}
+            </div>
           ) : null}
           <div className="pair-code__meta">
             <span className="pair-code__timer" aria-live="off">
@@ -279,6 +312,30 @@ export function HostCodeStep(props: {
             <span>Works once</span>
           </div>
         </div>
+
+        {qrImageSrc && props.pairingUri ? (
+          <div id={qrPanelId} className="pair-qr">
+            <img
+              className="pair-qr__img"
+              src={qrImageSrc}
+              alt={`QR code for pairing with ${primaryAddress ?? "this computer"}`}
+              width={148}
+              height={148}
+            />
+            <div className="pair-qr__body">
+              <p className="pair-group__help">
+                Scan with another device or open the pairing link on another computer to prefill this address and code.
+              </p>
+              <button
+                type="button"
+                className="button button--secondary tailscale-copy"
+                onClick={() => props.onCopy("pair-link", props.pairingUri!)}
+              >
+                {props.copiedKey === "pair-link" ? "Copied" : "Copy link"}
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         <div className={statusClass} role="status">
           {statusView.spinner ? <PendingSpinner pairing="paired" size="sm" /> : null}
@@ -338,9 +395,11 @@ export function HostCodeStep(props: {
             ))}
           </ul>
         ) : null}
-        {props.checkedAtText ? (
+        {props.checkedAtText || props.remoteConfirmationNote ? (
           <p className="tailscale-route__verify">
-            Checked from this computer at {props.checkedAtText}. A firewall can still block other computers; the connection itself is the final check.
+            {props.remoteConfirmationNote
+              ? props.remoteConfirmationNote
+              : `Checked from this computer at ${props.checkedAtText}. A firewall can still block other computers; the connection itself is the final check.`}
           </p>
         ) : null}
       </div>
@@ -432,6 +491,8 @@ export function JoinInputStep(props: {
   codeValue: string;
   onChangeCode: (value: string, hadAmbiguous: boolean) => void;
   onPasteFullInvite: (invite: string) => void;
+  onPastePairingUri?: (parsed: { host: string; code: string }) => void;
+  prefilledFromLink?: boolean;
   onSubmit: () => void;
   ambiguousCharWarning: boolean;
   error?: JoinClaimErrorView;
@@ -494,6 +555,14 @@ export function JoinInputStep(props: {
   };
 
   const handleCodeInput = (raw: string, inputEl: HTMLInputElement) => {
+    const parsedUri = parseFederationPairingUri(raw);
+    if (parsedUri && props.onPastePairingUri) {
+      props.onPastePairingUri({
+        host: parsedUri.host,
+        code: parsedUri.formattedCode,
+      });
+      return;
+    }
     const caret = inputEl.selectionStart ?? raw.length;
     const formatted = formatPairingCodeInputWithCaret(raw, caret);
     if (formatted.kind === "invite") {
@@ -527,6 +596,16 @@ export function JoinInputStep(props: {
       <p className="guided-setup__sub">
         Pick the computer that&apos;s showing a pairing code, then type the code.
       </p>
+
+      {props.prefilledFromLink ? (
+        <div className="pair-group">
+          <div className="pair-status" role="status">
+            <span>
+              Prefilled from a pairing link. Confirm the computer and code below, then select Connect.
+            </span>
+          </div>
+        </div>
+      ) : null}
 
       <div className="pair-group">
         <span id={computerLabelId} className="pair-group__label">
@@ -642,7 +721,18 @@ export function JoinInputStep(props: {
               }
               placeholder="mac-studio, 100.101.7.23 or 192.168.1.42"
               value={props.manualAddress}
-              onChange={(event) => props.onChangeManualAddress(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value;
+                const parsedUri = parseFederationPairingUri(next);
+                if (parsedUri && props.onPastePairingUri) {
+                  props.onPastePairingUri({
+                    host: parsedUri.host,
+                    code: parsedUri.formattedCode,
+                  });
+                  return;
+                }
+                props.onChangeManualAddress(next);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault();

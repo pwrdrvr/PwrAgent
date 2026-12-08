@@ -22,6 +22,7 @@ import type {
   FederationRouteCheckFailureReason,
   FederationRouteProbeKind,
   FederationRouteProbeResult,
+  FederationRouteRemoteConfirmation,
   FederationTailscaleStatus,
   ListFederationPairCandidatesResponse,
 } from "@pwragent/shared/contracts/federation";
@@ -30,6 +31,7 @@ import {
   FEDERATION_PAIRING_TTL_MS,
   normalizePairAddress,
   normalizePairingCode,
+  parseFederationPairingUri,
 } from "@pwragent/shared/federation-pairing";
 import { redactFederationDiagnostic } from "./federation-redaction";
 import type { TailscaleOnlinePeer, TailscaleOnlinePeersResult } from "./federation-tailscale";
@@ -55,6 +57,179 @@ type CachedCandidate = {
   probeUrls: string[];
 };
 
+export type PairingRequestHeadersResult =
+  | { ok: true; headers?: Record<string, string> }
+  | { ok: false; errorCode: "auth-required"; reason?: string };
+
+export type PeerRouteProbeTargetResult = {
+  url: string;
+  status: number | "error";
+  proof?: string;
+  reason?: FederationRouteCheckFailureReason;
+};
+
+export type PeerRouteProbeResponse = {
+  peerId: FederationInstanceId;
+  peerLabel: string;
+  results: PeerRouteProbeTargetResult[];
+};
+
+const PEER_ROUTE_PROBE_MAX_TARGETS = 4;
+const PEER_ROUTE_PROBE_ID_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
+const PEER_ROUTE_PROBE_ALLOWED_PATHS = new Set(["/", "/pwragent-federation"]);
+
+function normalizeHostForProbeAllowlist(host: string): string {
+  const lower = host.trim().toLowerCase().replace(/\.$/, "");
+  if (lower.startsWith("[") && lower.endsWith("]")) {
+    return lower.slice(1, -1);
+  }
+  return lower;
+}
+
+function isDisallowedRemoteProbeHost(host: string): boolean {
+  const normalized = normalizeHostForProbeAllowlist(host);
+  if (
+    !normalized
+    || normalized === "localhost"
+    || normalized === "127.0.0.1"
+    || normalized === "::1"
+    || normalized === "0.0.0.0"
+    || normalized === "::"
+    || normalized.startsWith("127.")
+    || normalized.startsWith("169.254.")
+    || normalized.startsWith("fe80:")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates that a peer-requested route probe URL is strictly scoped to one of
+ * the peer's already-known gateway hostnames and an exact security-probe path,
+ * preventing SSRF to loopback, metadata, or arbitrary third-party hosts.
+ */
+export function isAllowedPeerRouteProbeTarget(params: {
+  url: string;
+  allowedGatewayEndpoints: readonly string[];
+}): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(params.url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return false;
+  }
+  const trimmedPath =
+    parsed.pathname.length > 1 && parsed.pathname.endsWith("/")
+      ? parsed.pathname.slice(0, -1)
+      : parsed.pathname;
+  if (!PEER_ROUTE_PROBE_ALLOWED_PATHS.has(trimmedPath)) {
+    return false;
+  }
+  const targetHost = normalizeHostForProbeAllowlist(parsed.hostname);
+  if (isDisallowedRemoteProbeHost(targetHost)) {
+    return false;
+  }
+
+  const allowedHosts = new Set<string>();
+  for (const endpoint of params.allowedGatewayEndpoints) {
+    try {
+      const ep = new URL(endpoint);
+      const host = normalizeHostForProbeAllowlist(ep.hostname);
+      if (host && !isDisallowedRemoteProbeHost(host)) {
+        allowedHosts.add(host);
+      }
+    } catch {
+      // Ignore malformed configured endpoints.
+    }
+  }
+  return allowedHosts.has(targetHost);
+}
+
+/**
+ * Executes a gateway-requested `federation.probeRoute.v1` off-host check on a
+ * connected peer. Only probes targets whose hostnames match the peer's already
+ * known gateway endpoints; never sends cookies or auth headers.
+ */
+export async function executePeerRouteProbeRequest(params: {
+  probeId: unknown;
+  targets: unknown;
+  allowedGatewayEndpoints: readonly string[];
+  fetchImpl?: PairingFetch;
+  timeoutMs?: number;
+}): Promise<{ results: PeerRouteProbeTargetResult[] }> {
+  if (
+    typeof params.probeId !== "string"
+    || !PEER_ROUTE_PROBE_ID_PATTERN.test(params.probeId)
+    || !Array.isArray(params.targets)
+  ) {
+    return { results: [] };
+  }
+  const probeId = params.probeId;
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = Math.min(params.timeoutMs ?? ROUTE_CHECK_TIMEOUT_MS, 5_000);
+  const validUrls: string[] = [];
+  for (const item of params.targets.slice(0, PEER_ROUTE_PROBE_MAX_TARGETS)) {
+    const url =
+      item && typeof item === "object" && typeof (item as { url?: unknown }).url === "string"
+        ? (item as { url: string }).url
+        : undefined;
+    if (
+      url
+      && !validUrls.includes(url)
+      && isAllowedPeerRouteProbeTarget({
+        url,
+        allowedGatewayEndpoints: params.allowedGatewayEndpoints,
+      })
+    ) {
+      validUrls.push(url);
+    }
+  }
+  if (validUrls.length === 0) {
+    return { results: [] };
+  }
+  const results = await Promise.all(
+    validUrls.map(async (url): Promise<PeerRouteProbeTargetResult> => {
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(new Error("timeout")),
+        timeoutMs,
+      );
+      try {
+        const response = await fetchImpl(url, {
+          method: "GET",
+          headers: {
+            "X-PwrAgent-Security-Probe": probeId,
+          },
+          redirect: "manual",
+          signal: controller.signal,
+        });
+        const proof = response.headers.get("X-PwrAgent-Probe-Proof")?.trim() || undefined;
+        return {
+          url,
+          status: response.status,
+          ...(proof ? { proof } : {}),
+        };
+      } catch (error) {
+        return {
+          url,
+          status: "error",
+          reason: classifyRouteProbeFailure(error),
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+  return { results };
+}
+
 export type FederationPairingServiceOptions = {
   generateInvite: (params: {
     permissionRole: FederationPeerRole;
@@ -79,6 +254,23 @@ export type FederationPairingServiceOptions = {
     listenPort: number;
   };
   getGatewaySecurityProbes: () => CloudflareOriginProbes | undefined;
+  /**
+   * Optional edge auth header resolver for HTTPS pairing requests (e.g.
+   * Cloudflare Access OAuth Bearer token or Service Token scoped strictly to
+   * the designated Cloudflare endpoint).
+   */
+  resolvePairingRequestHeaders?: (
+    url: string,
+  ) => Promise<PairingRequestHeadersResult | undefined>;
+  /**
+   * Optional off-host route verification via an already-connected peer.
+   * Returns raw status + echoed `X-PwrAgent-Probe-Proof` headers so this
+   * gateway can cryptographically verify the armed probe proof.
+   */
+  requestPeerRouteProbe?: (params: {
+    probeId: string;
+    targets: Array<{ kind: FederationRouteProbeKind; url: string }>;
+  }) => Promise<PeerRouteProbeResponse | undefined>;
   fetchImpl?: PairingFetch;
   now?: () => number;
   connectWaitMs?: number;
@@ -504,7 +696,10 @@ export class FederationPairingService {
         }
       }
     } else {
-      const normalizedAddr = normalizePairAddress(request.target.address, {
+      const rawAddress = request.target.address.trim();
+      const parsedPairUri = parseFederationPairingUri(rawAddress);
+      const effectiveAddress = parsedPairUri ? parsedPairUri.host : rawAddress;
+      const normalizedAddr = normalizePairAddress(effectiveAddress, {
         tailnetSuffix: this.lastTailnetSuffix,
       });
       if (normalizedAddr.kind !== "candidates") {
@@ -512,7 +707,7 @@ export class FederationPairingService {
           ok: false,
           errorCode: "unreachable",
           triedUrls: [],
-          hostDisplay: request.target.address.trim(),
+          hostDisplay: effectiveAddress,
         };
       }
       candidateUrls = normalizedAddr.candidates;
@@ -535,6 +730,7 @@ export class FederationPairingService {
       CLAIM_HELLO_TOTAL_MS,
     );
     let winningUrl: string | undefined;
+    let winningHeaders: Record<string, string> | undefined;
     let probeResults: Array<{ url: string; result: PairingHelloProbeResult }>;
     try {
       let resolveFirstOpen: ((url: string) => void) | undefined;
@@ -543,14 +739,32 @@ export class FederationPairingService {
       });
       const allProbes = Promise.all(
         candidateUrls.map(async (url) => {
+          let requestHeaders: Record<string, string> | undefined;
+          if (url.startsWith("https://") && this.options.resolvePairingRequestHeaders) {
+            const resolved = await this.options
+              .resolvePairingRequestHeaders(url)
+              .catch(() => undefined);
+            if (resolved && !resolved.ok) {
+              return {
+                url,
+                result: {
+                  kind: "auth-required" as const,
+                  ...(resolved.reason ? { reason: resolved.reason } : {}),
+                },
+              };
+            }
+            requestHeaders = resolved?.headers;
+          }
           const result = await probePairingHello({
             baseUrl: url,
             fetchImpl: this.fetchImpl,
             timeoutMs: CLAIM_HELLO_PER_REQUEST_MS,
             signal: totalController.signal,
+            ...(requestHeaders ? { headers: requestHeaders } : {}),
           });
           if (result.kind === "open" && !winningUrl) {
             winningUrl = url;
+            winningHeaders = requestHeaders;
             resolveFirstOpen?.(url);
           }
           return { url, result };
@@ -588,6 +802,19 @@ export class FederationPairingService {
           triedUrls: candidateUrls,
         };
       }
+      const authHit = probeResults.find(
+        (entry): entry is { url: string; result: { kind: "auth-required"; reason?: string } } =>
+          entry.result.kind === "auth-required",
+      );
+      if (authHit) {
+        return {
+          ok: false,
+          errorCode: "auth-required",
+          hostDisplay: hostLabel || displayHostFromUrl(authHit.url),
+          triedUrls: candidateUrls,
+          ...(authHit.result.reason ? { reason: authHit.result.reason } : {}),
+        };
+      }
       const wrongServerHit = probeResults.find((entry) => entry.result.kind === "wrong-server");
       if (wrongServerHit) {
         return {
@@ -618,6 +845,7 @@ export class FederationPairingService {
       baseUrl: winningUrl,
       code: normalizedCode.normalized,
       fetchImpl: this.fetchImpl,
+      ...(winningHeaders ? { headers: winningHeaders } : {}),
     });
     if (!handshake.ok) {
       return {
@@ -871,7 +1099,7 @@ export class FederationPairingService {
 
     const probe = securityProbes.arm();
     try {
-      const results = await Promise.all(
+      const localResultsPromise = Promise.all(
         targets.map(async (target): Promise<FederationRouteProbeResult> => {
           const controller = new AbortController();
           const timer = setTimeout(
@@ -914,6 +1142,59 @@ export class FederationPairingService {
           }
         }),
       );
+
+      const remoteProbePromise = this.options.requestPeerRouteProbe
+        ? this.options
+            .requestPeerRouteProbe({ probeId: probe.id, targets })
+            .catch(() => undefined)
+        : Promise.resolve(undefined);
+
+      const [localResults, remoteResponse] = await Promise.all([
+        localResultsPromise,
+        remoteProbePromise,
+      ]);
+
+      const remoteByUrl = new Map<string, PeerRouteProbeTargetResult>();
+      if (remoteResponse) {
+        for (const item of remoteResponse.results) {
+          remoteByUrl.set(item.url, item);
+        }
+      }
+
+      const results: FederationRouteProbeResult[] = localResults.map((local) => {
+        if (!remoteResponse) return local;
+        const remote = remoteByUrl.get(local.url);
+        if (!remote) return local;
+        let confirmation: FederationRouteRemoteConfirmation;
+        if (remote.status === 204 && remote.proof === probe.proof) {
+          confirmation = {
+            status: "verified",
+            peerId: remoteResponse.peerId,
+            peerLabel: remoteResponse.peerLabel,
+            checkedAt,
+          };
+        } else if (typeof remote.status === "number") {
+          confirmation = {
+            status: "wrong-server",
+            peerId: remoteResponse.peerId,
+            peerLabel: remoteResponse.peerLabel,
+            checkedAt,
+          };
+        } else {
+          confirmation = {
+            status: "not-answering",
+            peerId: remoteResponse.peerId,
+            peerLabel: remoteResponse.peerLabel,
+            checkedAt,
+            ...(remote.reason ? { reason: remote.reason } : {}),
+          };
+        }
+        return {
+          ...local,
+          remoteConfirmation: confirmation,
+        };
+      });
+
       const response: CheckFederationRoutesResponse = { checkedAt, results };
       this.routeCheckCache = {
         key: cacheKey,

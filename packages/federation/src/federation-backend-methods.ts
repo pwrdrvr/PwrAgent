@@ -635,6 +635,15 @@ export const FEDERATION_PEER_ROLE_CHANGED_METHOD = "federation.peerRole.changed.
  * The reply is the role the peer now assigns.
  */
 export const FEDERATION_MEMBER_ROLE_DECLARE_METHOD = "federation.memberRole.declare.v1";
+/**
+ * A gateway asks a directly connected peer to verify reachability of the
+ * gateway's own configured route URLs using an armed `X-PwrAgent-Security-Probe`
+ * challenge. The peer strictly constrains target origins to its known gateway
+ * endpoints (never loopback or arbitrary hosts) and returns only the status and
+ * echoed `X-PwrAgent-Probe-Proof` header so the gateway can verify off-host
+ * reachability cryptographically.
+ */
+export const FEDERATION_PROBE_ROUTE_METHOD = "federation.probeRoute.v1";
 
 // Replies and subscription events are envelopes, not new owner requests.
 export function containedFederationMethodAllowed(method: string): boolean {

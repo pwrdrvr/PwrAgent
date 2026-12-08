@@ -294,8 +294,8 @@ function isLanIpv4(host: string): boolean {
 
 /**
  * Builds the up-to-4 copyable host address rows for Step 2. Never includes
- * Funnel (same name as Serve) or Cloudflare Access (refuses unauthenticated
- * pairing).
+ * Funnel (same name as Serve). Includes Cloudflare Access when an explicit
+ * public URL is configured and Cloudflare ingress is enabled.
  */
 export function buildHostPairAddresses(params: {
   tailscaleStatus?: FederationTailscaleStatus;
@@ -303,6 +303,7 @@ export function buildHostPairAddresses(params: {
   listenPort: number;
   advertisedEndpointsPreview?: readonly string[];
   routeProbes?: readonly FederationRouteProbeResult[];
+  cloudflarePublicUrl?: string;
 }): HostPairAddressRow[] {
   const rows: HostPairAddressRow[] = [];
   const directActive = !isLoopbackListenHost(params.listenHost);
@@ -374,6 +375,25 @@ export function buildHostPairAddresses(params: {
       routeLabel: "Serve",
       probe: probesByKind.get("serve"),
     });
+  }
+
+  const cfPublic = params.cloudflarePublicUrl?.trim();
+  if (cfPublic && rows.length < 4) {
+    try {
+      const parsed = new URL(cfPublic);
+      if (parsed.protocol === "wss:" || parsed.protocol === "https:") {
+        const httpsAddress = `https://${parsed.host}`;
+        if (!rows.some((r) => r.address === httpsAddress || r.address === parsed.host)) {
+          rows.push({
+            id: "cloudflare-access",
+            address: httpsAddress,
+            routeLabel: "Cloudflare Access",
+          });
+        }
+      }
+    } catch {
+      // Ignore malformed public URL.
+    }
   }
 
   return rows.slice(0, 4);
@@ -540,6 +560,16 @@ export function mapJoinClaimError(params: {
         keepAndSelectCode: false,
         clearCode: false,
         openFallback: false,
+      };
+    case "auth-required":
+      return {
+        field: "footer",
+        tone: "warn",
+        message: `${name} requires Cloudflare Access sign-in or a service token before pairing.${params.reason ? ` ${params.reason}` : ""} Sign in under Settings → Federation → Cloudflare Access, or paste a full invite instead.`,
+        focusTarget: "connect",
+        keepAndSelectCode: false,
+        clearCode: false,
+        openFallback: true,
       };
     case "enroll-failed":
       return {

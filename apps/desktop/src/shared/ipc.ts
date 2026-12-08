@@ -66,6 +66,10 @@ export const FEDERATION_PAIRING_LIST_CANDIDATES_CHANNEL =
 export const FEDERATION_PAIRING_CLAIM_CHANNEL = "federation:pairing-claim";
 export const FEDERATION_PAIRING_CLAIM_PROGRESS_CHANNEL =
   "federation:pairing-claim-progress";
+export const FEDERATION_PAIRING_DEEP_LINK_CHANNEL =
+  "federation:pairing-deep-link";
+export const FEDERATION_PAIRING_CONSUME_DEEP_LINK_CHANNEL =
+  "federation:pairing-consume-deep-link";
 export const FEDERATION_CHECK_ROUTES_CHANNEL = "federation:check-routes";
 export const FEDERATION_SET_CELESTIAL_ICON_CHANNEL =
   "federation:set-celestial-icon";

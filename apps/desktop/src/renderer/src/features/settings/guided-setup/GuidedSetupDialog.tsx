@@ -63,8 +63,10 @@ export function GuidedSetupDialog(props: {
   if (request.flow === "federation-pair-join") {
     return (
       <FederationPairJoinFlow
+        key={request.prefill ? `${request.prefill.host}:${request.prefill.code}` : "join"}
         settings={props.settings}
         desktopApi={props.desktopApi}
+        initialPrefill={request.prefill}
         onClose={props.onClose}
         onOpenConnectionSection={() => props.onFocusFederationSection?.("connection")}
       />

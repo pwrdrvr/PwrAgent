@@ -86,6 +86,10 @@ import {
 } from "../../shared/app-metadata";
 import { WINDOW_OPEN_SETTINGS_CHANNEL, WINDOW_UNDO_THREAD_ACTION_CHANNEL } from "../../shared/ipc";
 import {
+  extractFederationPairingDeepLinkFromArgv,
+  handleFederationPairingDeepLinkUrl,
+} from "./federation-pairing-deep-link";
+import {
   disposeApplicationIpcHandlers,
   registerApplicationIpcHandlers,
 } from "./ipc/applications";
@@ -1541,6 +1545,32 @@ export function bootstrapApp(): void {
   });
   installProcessShutdownHandlers();
   installBootErrorHandlers();
+
+  // Register custom-protocol deep-link listeners early (macOS delivers cold
+  // `open-url` events before `whenReady`). Invalid or non-pairing URLs are
+  // ignored; valid `pwragent://pair?...` links only prefill the Join dialog.
+  app.on("open-url", (event, url) => {
+    if (handleFederationPairingDeepLinkUrl(url)) {
+      event.preventDefault();
+    }
+  });
+  app.on("second-instance", (_event, argv) => {
+    const deepLink = extractFederationPairingDeepLinkFromArgv(argv);
+    if (deepLink) {
+      handleFederationPairingDeepLinkUrl(deepLink);
+    }
+  });
+  const initialDeepLink = extractFederationPairingDeepLinkFromArgv(process.argv);
+  if (initialDeepLink) {
+    handleFederationPairingDeepLinkUrl(initialDeepLink);
+  }
+  if (app.isPackaged && process.env.PWRAGENT_E2E !== "1") {
+    try {
+      app.setAsDefaultProtocolClient("pwragent");
+    } catch {
+      // Non-fatal if the OS declines protocol registration.
+    }
+  }
   // Chromium reads --password-store in PostCreateMainMessageLoop, after this
   // function returns. An env override or a store remembered from an earlier
   // launch has to be appended here, still during the initial module evaluation.

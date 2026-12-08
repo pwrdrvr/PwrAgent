@@ -37,7 +37,7 @@ import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/con
 import { FederationRoleDeniedError } from "@pwragent/federation/federation-router";
 import { appendFederationRefusalAudit } from "@pwragent/federation/federation-refusal-audit";
 import { containedFederationNotificationAllowed } from "@pwragent/federation/federation-backend-methods";
-import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD } from "@pwragent/federation/federation-backend-methods";
+import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD, FEDERATION_PROBE_ROUTE_METHOD } from "@pwragent/federation/federation-backend-methods";
 import {
   resolveDurableFederationCallerOrigin,
   resolveFederatedCallerOrigin,
@@ -62,6 +62,11 @@ import {
 import { pushResumableBlob, type ResumableBlobTransport } from "@pwragent/federation/federation-blob-sender";
 import type { CloudflareOriginProbes } from "@pwragent/federation/cloudflare-origin-probes";
 import type { FederationPairingSessions } from "@pwragent/federation/federation-pairing";
+import {
+  executePeerRouteProbeRequest,
+  type PeerRouteProbeResponse,
+  type PeerRouteProbeTargetResult,
+} from "./federation-pairing-service";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
 import type { ThreadTodoFeedDelta, ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, FEDERATION_OPERATOR_QUESTION_METHODS,
@@ -2584,6 +2589,52 @@ export class DesktopFederationRuntime {
   }
 
   /**
+   * Asks a directly connected enrolled peer to probe this gateway's configured
+   * route URLs with an armed `X-PwrAgent-Security-Probe` challenge so the host
+   * can verify off-host reachability. Gracefully returns `undefined` when no
+   * connected peer supports the method or responds in time.
+   */
+  async probeGatewayRoutesViaConnectedPeer(params: {
+    probeId: string;
+    targets: Array<{ url: string }>;
+  }): Promise<PeerRouteProbeResponse | undefined> {
+    if (this.stopping || !this.server || params.targets.length === 0) {
+      return undefined;
+    }
+    const incoming = this.server.activeConnections();
+    const tried = new Set<string>();
+    for (const conn of incoming) {
+      if (tried.has(conn.peerId) || tried.size >= 2) continue;
+      tried.add(conn.peerId);
+      try {
+        const reply = await this.rpcFor({
+          scope: "remote",
+          instanceId: conn.peerId,
+        }).request<{ results?: PeerRouteProbeTargetResult[] }>({
+          method: FEDERATION_PROBE_ROUTE_METHOD,
+          params: {
+            probeId: params.probeId,
+            targets: params.targets.map((target) => ({ url: target.url })),
+          },
+          timeoutMs: 3_500,
+        });
+        if (Array.isArray(reply?.results) && reply.results.length > 0) {
+          const record = this.store().getPeer(conn.peerId);
+          const peerLabel = record?.label?.trim() || conn.peerId;
+          return {
+            peerId: conn.peerId,
+            peerLabel,
+            results: reply.results,
+          };
+        }
+      } catch {
+        // Older peers without federation.probeRoute.v1 or offline peers degrade silently.
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * This client's connection through its Cloudflare endpoint, for the setup
    * pane: the state Federation health reports, narrowed to that one path.
    */
@@ -4997,6 +5048,7 @@ export class DesktopFederationRuntime {
       methodCapabilities: {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
         [FEDERATION_MEMBER_ROLE_DECLARE_METHOD]: "member_role_declaration_v1",
+        [FEDERATION_PROBE_ROUTE_METHOD]: "peer_roles_v1",
         ...FEDERATION_BACKEND_METHOD_CAPABILITIES,
         [FEDERATION_MESSAGING_DESTINATION_METHOD]: "messaging_route",
         "messaging.destination.v2": "messaging_files",
@@ -5035,6 +5087,30 @@ export class DesktopFederationRuntime {
       this.receivePeerRoleChanged(envelope, sourcePeerId));
     router.registerHandler(FEDERATION_MEMBER_ROLE_DECLARE_METHOD, (envelope, sourcePeerId) =>
       this.receiveMemberRoleDeclaration(envelope.sourceInstanceId, sourcePeerId, envelope.params));
+    router.registerHandler(FEDERATION_PROBE_ROUTE_METHOD, async (envelope, sourcePeerId) => {
+      if (
+        !this.gatewayInstanceId
+        || sourcePeerId !== this.gatewayInstanceId
+        || envelope.sourceInstanceId !== this.gatewayInstanceId
+      ) {
+        throw new FederationRoleDeniedError(
+          "Only the directly connected gateway may request route probes.",
+        );
+      }
+      const payload = (envelope.params ?? {}) as {
+        probeId?: unknown;
+        targets?: unknown;
+      };
+      const allowedEndpoints = [
+        ...this.configuredEndpoints,
+        ...(this.gatewayUrl ? [this.gatewayUrl] : []),
+      ];
+      return await executePeerRouteProbeRequest({
+        probeId: payload.probeId,
+        targets: payload.targets,
+        allowedGatewayEndpoints: allowedEndpoints,
+      });
+    });
     router.registerBlobChunkHandler(async (envelope) => {
       if (envelope.purpose === "file_push") {
         if (!this.filePushReceiver) throw new Error("File receiver is unavailable.");
@@ -5296,6 +5372,13 @@ export class DesktopFederationRuntime {
         port: config.listenPort,
         compressionEnabled: config.compressionEnabled,
         cloudflareEnabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
+        cloudflareAccessPairingAllowed: () => {
+          const cfg = getDesktopSettingsService().readFederationConfig();
+          return (
+            cfg.cloudflareGatewayEnabled !== false
+            && Boolean(cfg.publicUrl?.trim() || cfg.cloudflareEndpoint?.trim())
+          );
+        },
         store: this.store(),
         noiseStatic,
         pairingSessions: this.pairingSessions,

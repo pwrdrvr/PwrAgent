@@ -155,6 +155,7 @@ import { useHistoryNavHotkeys } from "./features/chrome/useHistoryNavHotkeys";
 import { useLayoutChordHotkeys } from "./features/chrome/useLayoutChordHotkeys";
 import { pluginsConnectionRoute } from "./features/settings/plugins-route";
 import type { SettingsSection } from "./features/settings/SettingsScreen";
+import type { GuidedSetupRequest } from "./features/settings/guided-setup/GuidedSetupLauncher";
 import { encodeEnvironmentsRoute } from "./features/settings/environments-route";
 import { encodeForgeRulesRoute } from "./features/settings/forge-rules-route";
 import { checkForManagedCodexUpdates, refreshManagedCodexModelCatalog } from "./features/settings/managed-codex-actions";
@@ -592,6 +593,12 @@ function DesktopAppShell(props: {
   const [titleRenameKey, setTitleRenameKey] = useState<string>();
   const [projectRevealRequest, setProjectRevealRequest] =
     useState<ProjectRevealRequest>();
+  const [pendingSettingsGuidedSetup, setPendingSettingsGuidedSetup] = useState<
+    { id: number; request: GuidedSetupRequest } | undefined
+  >(undefined);
+  const clearPendingSettingsGuidedSetup = useCallback(() => {
+    setPendingSettingsGuidedSetup(undefined);
+  }, []);
   const {
     mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
@@ -3007,6 +3014,35 @@ function DesktopAppShell(props: {
     });
   }, [desktopApi, openSettingsSection, setProfileCreateRequested]);
   useEffect(() => {
+    // Handle `pwragent://pair?host=...&code=...` deep links strictly on local
+    // main windows. Opens Settings -> Federation with the Join pairing dialog
+    // prefilled; never auto-submits without user confirmation.
+    if (readRendererFederationTarget()) {
+      return;
+    }
+    const openPrefilledJoin = (payload: { host: string; code: string }) => {
+      closeThreadJump();
+      openSettingsSection("federation");
+      setPendingSettingsGuidedSetup({
+        id: Date.now() + Math.random(),
+        request: {
+          flow: "federation-pair-join",
+          prefill: payload,
+        },
+      });
+    };
+    const unsubscribe = desktopApi?.onFederationPairingDeepLink?.(openPrefilledJoin);
+    void desktopApi
+      ?.consumeFederationPairingDeepLink?.()
+      .then((res) => {
+        if (res?.payload) {
+          openPrefilledJoin(res.payload);
+        }
+      })
+      .catch(() => undefined);
+    return unsubscribe;
+  }, [closeThreadJump, desktopApi, openSettingsSection]);
+  useEffect(() => {
     // View → Search Threads / View → Automations. The menu opens rather than
     // toggles: the row names a screen, so choosing it again keeps it up.
     if (!desktopApi?.onOpenMainViewRequested) {
@@ -5122,12 +5158,14 @@ function DesktopAppShell(props: {
                   desktopApi={desktopApi}
                   initialSection={settingsInitialSection}
                   initialSubsection={settingsInitialSubsection}
+                  pendingGuidedSetup={pendingSettingsGuidedSetup}
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
                   registerLeaveGuard={registerSettingsLeaveGuard}
                   settings={settings}
                   onClose={() => setMainView("thread")}
                   onOpenMessagingActivity={openMessagingActivityWindow}
+                  onPendingGuidedSetupConsumed={clearPendingSettingsGuidedSetup}
                   onProfileCreateRequestHandled={clearProfileCreateRequest}
                   onOpenThread={(target) => {
                     setMainView("thread");

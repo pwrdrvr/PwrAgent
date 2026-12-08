@@ -32,6 +32,7 @@ import {
   PAIRING_CLOSED_HEADER_VALUE,
   probePairingHello,
   runFederationPairingHandshake,
+  type PairingFetch,
 } from "@pwragent/federation/federation-pairing";
 import type { FederationEnrollmentEntry, FederationStore } from "@pwragent/federation/federation-store";
 import {
@@ -354,7 +355,7 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     };
 
     const syncExpiry = (m: ModelState) => {
-      if (m.state === "open" && m.now >= m.expiresAt) {
+      if ((m.state === "open" || m.state === "claimed") && m.now >= m.expiresAt) {
         m.state = "expired";
       }
     };
@@ -1028,5 +1029,180 @@ describe("federation short-code pairing crypto, state machine, DST, and two-inst
     });
     expect(res.status).toBe(413);
     expect(await res.json()).toEqual({ error: "body-too-large" });
+  });
+
+  it("allows authenticated Cloudflare Access short-code pairing only with valid cf-access-jwt-assertion, loopback ingress, and opt-in gateway flag", async () => {
+    const gatewayStore = createMemoryFederationStore();
+    const gatewayIdentity = generateFederationIdentityKeyPair();
+    const gatewayNoise = generateNoiseStaticKeyPair();
+    const gatewayInstanceId =
+      "pwr_44444444-4444-4444-8444-444444444444" as FederationInstanceId;
+    const pairingSessions = new FederationPairingSessions({ kdf: FAST_TEST_KDF });
+    closers.push(async () => pairingSessions.dispose());
+
+    let cloudflareEnabled = true;
+    let cfPairingAllowed = true;
+    const server = new FederationGatewayWebSocketServer({
+      store: gatewayStore,
+      gatewayInstanceId,
+      gatewayPrivateKeyPem: gatewayIdentity.privateKeyPem,
+      gatewayPublicKeyPem: gatewayIdentity.publicKeyPem,
+      noiseStatic: gatewayNoise,
+      host: "127.0.0.1",
+      port: 0,
+      cloudflareEnabled: () => cloudflareEnabled,
+      cloudflareAccessPairingAllowed: () => cfPairingAllowed,
+      pairingSessions,
+    });
+    const started = await server.start();
+    closers.push(() => server.stop());
+    const baseUrl = `http://127.0.0.1:${started.port}/pwragent-pair`;
+
+    const invite = makeSampleInvite({
+      gatewayInstanceId,
+      gatewayUrl: "wss://gateway.example.com",
+      gatewayPublicKeyPem: gatewayIdentity.publicKeyPem,
+      gatewayNoisePublicKey: gatewayNoise.publicKeyRaw.toString("base64"),
+      expiresAt: Date.now() + 300_000,
+    });
+    const open = pairingSessions.start({
+      invite,
+      permissionRole: "contained",
+    });
+
+    const validJwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.c2lnbmF0dXJl";
+
+    // 1. Unauthenticated Cloudflare tunnel (cf-ray only, no JWT) -> 404.
+    const unauthRes = await fetch(baseUrl, {
+      headers: { "cf-ray": "ray-123", "cf-connecting-ip": "203.0.113.10" },
+    });
+    expect(unauthRes.status).toBe(404);
+
+    // 2. Malformed cf-access-jwt-assertion -> 404.
+    const badJwtRes = await fetch(baseUrl, {
+      headers: {
+        "cf-ray": "ray-123",
+        "cf-access-jwt-assertion": "not-a-jwt",
+      },
+    });
+    expect(badJwtRes.status).toBe(404);
+
+    // 3. Valid cf-access-jwt-assertion when cloudflareAccessPairingAllowed=false -> 404.
+    cfPairingAllowed = false;
+    const optedOutRes = await fetch(baseUrl, {
+      headers: {
+        "cf-ray": "ray-123",
+        "cf-access-jwt-assertion": validJwt,
+      },
+    });
+    expect(optedOutRes.status).toBe(404);
+    cfPairingAllowed = true;
+
+    // 4. Valid cf-access-jwt-assertion when cloudflareEnabled=false -> rejected (403) before pairing.
+    cloudflareEnabled = false;
+    const disabledRes = await fetch(baseUrl, {
+      headers: {
+        "cf-ray": "ray-123",
+        "cf-access-jwt-assertion": validJwt,
+      },
+    });
+    expect(disabledRes.status).toBe(403);
+    cloudflareEnabled = true;
+
+    // 5. Valid cf-access-jwt-assertion + cf-connecting-ip over loopback -> 200 & full handshake succeeds, attributing cf-connecting-ip.
+    const cfFetch: PairingFetch = (url, init) =>
+      fetch(url, {
+        ...init,
+        headers: {
+          ...(init?.headers as Record<string, string> | undefined),
+          "cf-ray": "ray-456",
+          "cf-connecting-ip": "203.0.113.42",
+          "cf-access-jwt-assertion": validJwt,
+        },
+      });
+    const hello = await probePairingHello({ baseUrl, fetchImpl: cfFetch });
+    expect(hello).toEqual({ kind: "open", version: 1 });
+
+    const handshake = await runFederationPairingHandshake({
+      baseUrl,
+      code: open.session.formattedCode,
+      fetchImpl: cfFetch,
+      minKdfN: FAST_TEST_KDF.N,
+    });
+    expect(handshake.ok).toBe(true);
+    expect(pairingSessions.getSnapshot().session?.claimedBy?.remoteAddress).toBe("203.0.113.42");
+  });
+
+  it("classifies Cloudflare Access auth challenges as auth-required and never attaches auth headers to plain http:// URLs", async () => {
+    expect(
+      classifyPairingHelloResponse({
+        status: 401,
+        headers: {},
+        bodyText: "Unauthorized",
+      }),
+    ).toEqual({ kind: "auth-required" });
+    expect(
+      classifyPairingHelloResponse({
+        status: 403,
+        headers: {},
+        bodyText: "Forbidden",
+      }),
+    ).toEqual({ kind: "auth-required" });
+    expect(
+      classifyPairingHelloResponse({
+        status: 302,
+        headers: { location: "https://team.cloudflareaccess.com/cdn-cgi/access/login/gateway.example.com" },
+        bodyText: "",
+      }),
+    ).toEqual({ kind: "auth-required" });
+
+    // Auth headers must only be forwarded to https:// URLs, never http://.
+    const seenHeaders: Array<{ url: string; auth?: string; clientId?: string }> = [];
+    const spyFetch: PairingFetch = async (url, init) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      seenHeaders.push({
+        url,
+        auth: hdrs.Authorization,
+        clientId: hdrs["CF-Access-Client-Id"],
+      });
+      return new Response("Unauthorized", { status: 401 });
+    };
+
+    await probePairingHello({
+      baseUrl: "http://100.64.0.9:47830/pwragent-pair",
+      fetchImpl: spyFetch,
+      headers: {
+        Authorization: "Bearer secret-token",
+        "CF-Access-Client-Id": "id-1",
+      },
+    });
+    expect(seenHeaders[0]).toEqual({
+      url: "http://100.64.0.9:47830/pwragent-pair",
+      auth: undefined,
+      clientId: undefined,
+    });
+
+    const httpsProbe = await probePairingHello({
+      baseUrl: "https://gateway.example.com/pwragent-pair",
+      fetchImpl: spyFetch,
+      headers: {
+        Authorization: "Bearer secret-token",
+        "CF-Access-Client-Id": "id-1",
+      },
+    });
+    expect(httpsProbe).toEqual({ kind: "auth-required" });
+    expect(seenHeaders[1]).toEqual({
+      url: "https://gateway.example.com/pwragent-pair",
+      auth: "Bearer secret-token",
+      clientId: "id-1",
+    });
+
+    const startAuthFail = await runFederationPairingHandshake({
+      baseUrl: "https://gateway.example.com/pwragent-pair",
+      code: "K7M4-R9T2",
+      fetchImpl: spyFetch,
+      headers: { Authorization: "Bearer expired" },
+    });
+    expect(startAuthFail).toEqual({ ok: false, errorCode: "auth-required" });
   });
 });

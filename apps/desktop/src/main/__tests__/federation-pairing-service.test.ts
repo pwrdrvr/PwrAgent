@@ -22,8 +22,17 @@ import {
 } from "@pwragent/shared/contracts/federation";
 import {
   classifyRouteProbeFailure,
+  executePeerRouteProbeRequest,
   FederationPairingService,
+  isAllowedPeerRouteProbeTarget,
 } from "../federation/federation-pairing-service";
+import { resolveCloudflarePairingHeaders } from "../shell/ipc/federation-pairing";
+import {
+  _resetFederationPairingDeepLinkForTests,
+  consumePendingFederationPairingDeepLink,
+  extractFederationPairingDeepLinkFromArgv,
+  handleFederationPairingDeepLinkUrl,
+} from "../shell/federation-pairing-deep-link";
 import { FederationTailscaleService } from "../federation/federation-tailscale";
 import { expectProcessFanoutBudget } from "./fixtures/process-fanout-budget";
 
@@ -631,5 +640,282 @@ describe("FederationPairingService & Tailscale listOnlinePeers", () => {
       "http://100.64.0.9:47830/",
     ]);
     expect(tsRes.results.every((r) => r.status === "verified")).toBe(true);
+  });
+
+  it("attaches Cloudflare Access service-auth and OAuth headers only to the designated HTTPS endpoint and propagates auth-required", async () => {
+    // 1. Designated Cloudflare endpoint gets Service Auth + OAuth headers.
+    const okHeaders = await resolveCloudflarePairingHeaders({
+      url: "https://gateway.example.com/pwragent-pair",
+      config: {
+        cloudflareEndpoint: "wss://gateway.example.com",
+        cloudflareAccessServiceAuthEnabled: true,
+        cloudflareAccessOAuthEnabled: true,
+      },
+      readCredentials: () => ({
+        accessClientId: "cf-id",
+        accessClientSecret: "cf-secret",
+      }),
+      getOAuthAccessToken: async () => "oauth-jwt-token",
+    });
+    expect(okHeaders).toEqual({
+      ok: true,
+      headers: {
+        "CF-Access-Client-Id": "cf-id",
+        "CF-Access-Client-Secret": "cf-secret",
+        Authorization: "Bearer oauth-jwt-token",
+      },
+    });
+
+    // 2. Non-designated HTTPS host (e.g. Tailscale Serve) never receives Cloudflare credentials.
+    const wrongHost = await resolveCloudflarePairingHeaders({
+      url: "https://mac-studio.tail4f2a.ts.net/pwragent-federation/pair",
+      config: {
+        cloudflareEndpoint: "wss://gateway.example.com",
+        cloudflareAccessServiceAuthEnabled: true,
+        cloudflareAccessOAuthEnabled: true,
+      },
+      readCredentials: () => ({
+        accessClientId: "cf-id",
+        accessClientSecret: "cf-secret",
+      }),
+      getOAuthAccessToken: async () => "oauth-jwt-token",
+    });
+    expect(wrongHost).toBeUndefined();
+
+    // 3. Plain http:// never receives Cloudflare credentials.
+    const plainHttp = await resolveCloudflarePairingHeaders({
+      url: "http://gateway.example.com:47830/pwragent-pair",
+      config: {
+        cloudflareEndpoint: "wss://gateway.example.com",
+        cloudflareAccessServiceAuthEnabled: true,
+      },
+      readCredentials: () => ({
+        accessClientId: "cf-id",
+        accessClientSecret: "cf-secret",
+      }),
+      getOAuthAccessToken: async () => "oauth-jwt-token",
+    });
+    expect(plainHttp).toBeUndefined();
+
+    // 4. Lapsed OAuth grant returns auth-required instead of throwing.
+    const lapsed = await resolveCloudflarePairingHeaders({
+      url: "https://gateway.example.com/pwragent-pair",
+      config: {
+        cloudflareEndpoint: "wss://gateway.example.com",
+        cloudflareAccessOAuthEnabled: true,
+      },
+      readCredentials: () => ({}),
+      getOAuthAccessToken: async () => {
+        throw new Error("Cloudflare Access sign-in is required.");
+      },
+    });
+    expect(lapsed).toEqual({
+      ok: false,
+      errorCode: "auth-required",
+      reason: "Cloudflare Access sign-in is required.",
+    });
+
+    // 5. claimPairing surfaces auth-required when header resolver reports lapsed OAuth.
+    const service = new FederationPairingService({
+      generateInvite: async () => ({
+        invite: encodeFederationInvite(makeInvitePayload()),
+        expiresAt: Date.now() + 300_000,
+        enrollmentId: "e-cf",
+      }),
+      revokeEnrollment: async () => undefined,
+      importInvite: async () => ({
+        accepted: true,
+        gatewayInstanceId: "pwr_11111111-1111-4111-8111-111111111111" as FederationInstanceId,
+        gatewayUrl: "wss://gateway.example.com",
+        gatewayEndpoints: ["wss://gateway.example.com"],
+      }),
+      readHealth: async () => makeBaseHealth(),
+      readTailscaleStatus: async () => ({ status: makeRunningTailscaleStatus() }),
+      listOnlineTailscalePeers: async () => ({ ok: false, deviceState: "not-installed" }),
+      readListenConfig: () => ({ mode: "disabled", listenHost: "127.0.0.1", listenPort: 47830 }),
+      getGatewaySecurityProbes: () => undefined,
+      resolvePairingRequestHeaders: async () => ({
+        ok: false,
+        errorCode: "auth-required",
+        reason: "Sign in to Cloudflare Access first.",
+      }),
+      fetchImpl: vi.fn(async () => new Response("should not be called", { status: 500 })),
+    });
+    const claim = await service.claimPairing({
+      target: { address: "https://gateway.example.com" },
+      code: "K7M4-R9T2",
+    });
+    expect(claim).toMatchObject({
+      ok: false,
+      errorCode: "auth-required",
+      reason: "Sign in to Cloudflare Access first.",
+    });
+  });
+
+  it("verifies remote peer reachability acknowledgement cryptographically against armed probe proofs and enforces peer SSRF allowlist", async () => {
+    // 1. Peer-side SSRF allowlist strictly restricts targets to known gateway hosts & probe paths.
+    const allowedEndpoints = [
+      "ws://mac-studio.tail4f2a.ts.net:47830",
+      "ws://100.64.0.9:47830",
+      "wss://mac-studio.tail4f2a.ts.net/pwragent-federation",
+    ];
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://mac-studio.tail4f2a.ts.net:47830/",
+        allowedGatewayEndpoints: allowedEndpoints,
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "https://mac-studio.tail4f2a.ts.net/pwragent-federation",
+        allowedGatewayEndpoints: allowedEndpoints,
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://127.0.0.1:47830/",
+        allowedGatewayEndpoints: [...allowedEndpoints, "ws://127.0.0.1:47830"],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://169.254.169.254/",
+        allowedGatewayEndpoints: [...allowedEndpoints, "ws://169.254.169.254:80"],
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://evil.internal:47830/",
+        allowedGatewayEndpoints: allowedEndpoints,
+      }),
+    ).toBe(false);
+    expect(
+      isAllowedPeerRouteProbeTarget({
+        url: "http://100.64.0.9:47830/admin",
+        allowedGatewayEndpoints: allowedEndpoints,
+      }),
+    ).toBe(false);
+
+    // 2. executePeerRouteProbeRequest only fetches allowlisted targets.
+    const peerFetched: string[] = [];
+    const peerRes = await executePeerRouteProbeRequest({
+      probeId: "probe-token-12345678",
+      targets: [
+        { url: "http://100.64.0.9:47830/" },
+        { url: "http://169.254.169.254/" },
+        { url: "http://evil.internal:47830/" },
+      ],
+      allowedGatewayEndpoints: allowedEndpoints,
+      fetchImpl: async (url) => {
+        peerFetched.push(url);
+        return new Response(null, {
+          status: 204,
+          headers: { "X-PwrAgent-Probe-Proof": "real-proof" },
+        });
+      },
+    });
+    expect(peerFetched).toEqual(["http://100.64.0.9:47830/"]);
+    expect(peerRes.results).toEqual([
+      { url: "http://100.64.0.9:47830/", status: 204, proof: "real-proof" },
+    ]);
+
+    // 3. Gateway checkRoutes validates peer-returned proof against the armed probe proof.
+    const probes = new CloudflareOriginProbes();
+    const peerId = "pwr_55555555-5555-4555-8555-555555555555" as FederationInstanceId;
+    const service = new FederationPairingService({
+      generateInvite: async () => ({
+        invite: encodeFederationInvite(makeInvitePayload()),
+        expiresAt: Date.now() + 300_000,
+        enrollmentId: "e-rem",
+      }),
+      revokeEnrollment: async () => undefined,
+      importInvite: async () => ({
+        accepted: true,
+        gatewayInstanceId: peerId,
+        gatewayUrl: "ws://100.64.0.9:47830",
+        gatewayEndpoints: ["ws://100.64.0.9:47830"],
+      }),
+      readHealth: async () => makeBaseHealth({ listenUrl: "ws://0.0.0.0:47830" }),
+      readTailscaleStatus: async () => ({
+        status: {
+          ...makeRunningTailscaleStatus(),
+          serveConfigured: false,
+          funnelConfigured: false,
+          serve: { state: "off", funnel: false },
+        },
+        advertisedEndpointsPreview: ["ws://100.64.0.9:47830"],
+      }),
+      listOnlineTailscalePeers: async () => ({ ok: false, deviceState: "not-installed" }),
+      readListenConfig: () => ({ mode: "gateway", listenHost: "0.0.0.0", listenPort: 47830 }),
+      getGatewaySecurityProbes: () => probes,
+      fetchImpl: async (_url, init) => {
+        const id = (init?.headers as Record<string, string> | undefined)?.[
+          "X-PwrAgent-Security-Probe"
+        ];
+        const proof = probes.observe({
+          headers: { "x-pwragent-security-probe": id },
+        } as unknown as IncomingMessage);
+        return new Response(null, {
+          status: 204,
+          headers: proof ? { "X-PwrAgent-Probe-Proof": proof } : {},
+        });
+      },
+      requestPeerRouteProbe: async ({ probeId, targets }) => {
+        const realProof = probes.observe({
+          headers: { "x-pwragent-security-probe": probeId },
+        } as unknown as IncomingMessage);
+        return {
+          peerId,
+          peerLabel: "Travel MacBook",
+          results: targets.map((t) =>
+            t.kind === "direct-dns"
+              ? { url: t.url, status: 204, proof: realProof }
+              : { url: t.url, status: 204, proof: "forged-proof" },
+          ),
+        };
+      },
+    });
+
+    const checked = await service.checkRoutes({ force: true });
+    const dns = checked.results.find((r) => r.kind === "direct-dns");
+    const ipv4 = checked.results.find((r) => r.kind === "direct-ipv4");
+    expect(dns?.status).toBe("verified");
+    expect(dns?.remoteConfirmation).toMatchObject({
+      status: "verified",
+      peerId,
+      peerLabel: "Travel MacBook",
+    });
+    // Forged proof is rejected as wrong-server, never trusted as verified.
+    expect(ipv4?.remoteConfirmation).toMatchObject({
+      status: "wrong-server",
+      peerId,
+      peerLabel: "Travel MacBook",
+    });
+  });
+
+  it("parses pwragent://pair deep links from argv and queues cold-start payloads safely", () => {
+    _resetFederationPairingDeepLinkForTests();
+    expect(
+      extractFederationPairingDeepLinkFromArgv([
+        "/Applications/PwrAgent.app/Contents/MacOS/PwrAgent",
+        "--profile=default",
+        "pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2",
+      ]),
+    ).toBe("pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2");
+
+    expect(handleFederationPairingDeepLinkUrl("pwragent://unknown?foo=bar")).toBe(false);
+    expect(consumePendingFederationPairingDeepLink()).toBeNull();
+
+    expect(
+      handleFederationPairingDeepLinkUrl(
+        "pwragent://pair?host=studio.tail4f2a.ts.net&code=k7m4r9t2",
+      ),
+    ).toBe(true);
+    expect(consumePendingFederationPairingDeepLink()).toEqual({
+      host: "studio.tail4f2a.ts.net",
+      code: "K7M4-R9T2",
+    });
+    // Consumed once.
+    expect(consumePendingFederationPairingDeepLink()).toBeNull();
   });
 });
