@@ -1494,6 +1494,165 @@ describe("transcript image protocol", () => {
       .map((part) => part.sourceUrl);
     expect(sourceUrls).toEqual([pathToFileURL(autolinkShot).toString()]);
   });
+
+  it("sanitizes federated rendererImageParts strictly across peer scoping, URL kinds, and optional metadata", async () => {
+    const {
+      sanitizeFederatedRendererImageParts,
+      toFederatedTranscriptImageProtocolUrl,
+      toTranscriptImageProtocolUrl,
+    } = await import("../transcript-images");
+
+    expect(sanitizeFederatedRendererImageParts("not-an-array", "owner_a")).toBeUndefined();
+    expect(sanitizeFederatedRendererImageParts(null, "owner_a")).toBeUndefined();
+
+    const localFile = toTranscriptImageProtocolUrl("file:///tmp/shot.png");
+    const samePeer = toFederatedTranscriptImageProtocolUrl("owner_a", localFile);
+    const otherPeer = toFederatedTranscriptImageProtocolUrl("owner_b", localFile);
+
+    const result = sanitizeFederatedRendererImageParts(
+      [
+        null,
+        "bad",
+        [],
+        { type: "text", url: samePeer },
+        { type: "image", url: 123 },
+        { type: "image", url: "   " },
+        { type: "image", url: otherPeer, alt: "spoofed peer" },
+        { type: "image", url: "file:///etc/passwd" },
+        { type: "image", url: "pwragent-image://bogus/path" },
+        {
+          type: "image",
+          url: localFile,
+          alt: 123,
+          sourceUrl: "",
+          unavailableReason: false,
+          width: 0,
+          height: -10,
+        },
+        {
+          type: "image",
+          url: samePeer,
+          alt: "valid",
+          sourceUrl: "file:///tmp/shot.png",
+          unavailableReason: "missing",
+          width: Number.NaN,
+          height: Number.POSITIVE_INFINITY,
+        },
+        {
+          type: "image",
+          url: samePeer,
+          width: 320,
+          height: 240,
+        },
+      ],
+      "owner_a",
+    );
+
+    expect(result).toEqual([
+      { type: "image", url: samePeer },
+      {
+        type: "image",
+        url: samePeer,
+        alt: "valid",
+        sourceUrl: "file:///tmp/shot.png",
+        unavailableReason: "missing",
+      },
+      { type: "image", url: samePeer, width: 320, height: 240 },
+    ]);
+  });
+
+  it("classifies live transcript image events and handles image-only agentMessage and codex imageGeneration", async () => {
+    const {
+      materializeTranscriptImageEventForRenderer,
+      shouldMaterializeLiveTranscriptImageEvent,
+    } = await import("../transcript-images");
+
+    expect(shouldMaterializeLiveTranscriptImageEvent({
+      backend: "codex",
+      notification: { method: "item/agentMessage/delta", params: { threadId: "t", turnId: "u", itemId: "i", delta: "hi" } },
+    })).toBe(false);
+    expect(shouldMaterializeLiveTranscriptImageEvent({
+      backend: "codex",
+      notification: { method: "item/completed", params: { threadId: "t", item: null } },
+    } as unknown as AgentEvent)).toBe(false);
+    expect(shouldMaterializeLiveTranscriptImageEvent({
+      backend: "codex",
+      notification: { method: "item/completed", params: { threadId: "t", item: [] } },
+    } as unknown as AgentEvent)).toBe(false);
+
+    for (const type of ["agentMessage", "imageView", "imageGeneration", "mcpToolCall", "dynamicToolCall"]) {
+      expect(shouldMaterializeLiveTranscriptImageEvent({
+        backend: "codex",
+        notification: { method: "item/completed", params: { threadId: "t", item: { id: "i", type } } },
+      } as unknown as AgentEvent)).toBe(true);
+    }
+    expect(shouldMaterializeLiveTranscriptImageEvent({
+      backend: "codex",
+      notification: { method: "item/completed", params: { threadId: "t", item: { id: "i", type: "commandExecution" } } },
+    } as unknown as AgentEvent)).toBe(false);
+    expect(shouldMaterializeLiveTranscriptImageEvent({
+      backend: "codex",
+      notification: { method: "item/completed", params: { threadId: "t", item: { id: "i", type: "commandExecution", images: [] } } },
+    } as unknown as AgentEvent)).toBe(false);
+    expect(shouldMaterializeLiveTranscriptImageEvent({
+      backend: "codex",
+      notification: { method: "item/completed", params: { threadId: "t", item: { id: "i", type: "commandExecution", images: [{ type: "image", url: "https://example.com/a.png" }] } } },
+    } as unknown as AgentEvent)).toBe(true);
+
+    // Malformed agentMessage with neither string text nor array content returns unchanged.
+    const malformedEvent = {
+      backend: "codex",
+      notification: { method: "item/completed", params: { threadId: "t", item: { id: "bad", type: "agentMessage", text: 42 } } },
+    } as unknown as AgentEvent;
+    expect(await materializeTranscriptImageEventForRenderer(malformedEvent)).toBe(malformedEvent);
+
+    // Content-only agentMessage (no text property): preserves image parts without synthesizing text.
+    const worktree = path.join(tempDir, "worktree-content-only");
+    await mkdir(worktree, { recursive: true });
+    const shot = path.join(worktree, "only.png");
+    await writeFile(shot, SAMPLE_PNG);
+    const deps = { resolveRoot: () => path.join(tempDir, "cache"), retainLocalImage: async () => undefined };
+    const opts = { approvedLocalImageRoots: [worktree] };
+    const contentOnlyEvent = {
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "t-content",
+          turnId: "u1",
+          item: {
+            id: "msg-img-only",
+            type: "agentMessage",
+            content: [{ type: "image", url: pathToFileURL(shot).toString() }],
+          },
+        },
+      },
+    } as unknown as AgentEvent;
+    const materializedContentOnly = await materializeTranscriptImageEventForRenderer(contentOnlyEvent, deps, opts);
+    expect(materializedContentOnly.rendererImageParts).toHaveLength(1);
+    expect(materializedContentOnly.rendererImageParts?.[0]?.url).toMatch(/^pwragent-image:\/\/file\//);
+
+    // Live Codex imageGeneration materializes savedPath; non-codex imageGeneration is ignored.
+    const genPath = path.join(worktree, "generated.png");
+    await writeFile(genPath, SAMPLE_PNG);
+    const codexGenEvent = {
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "t-gen",
+          turnId: "u2",
+          item: { id: "gen-1", type: "imageGeneration", status: "completed", savedPath: genPath },
+        },
+      },
+    } as unknown as AgentEvent;
+    const materializedGen = await materializeTranscriptImageEventForRenderer(codexGenEvent, deps, opts);
+    expect(materializedGen.rendererImageParts).toHaveLength(1);
+    expect(materializedGen.rendererImageParts?.[0]?.url).toMatch(/^pwragent-image:\/\/file\//);
+
+    const claudeGenEvent = { ...codexGenEvent, backend: "claude" as const };
+    expect(await materializeTranscriptImageEventForRenderer(claudeGenEvent, deps, opts)).toBe(claudeGenEvent);
+  });
 });
 
 function toProtocolUrl(filePath: string): string {
