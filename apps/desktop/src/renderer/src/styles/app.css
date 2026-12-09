@@ -3280,23 +3280,6 @@ textarea,
   white-space: nowrap;
 }
 
-/* An `@machine` mention in a transcript message sits in a line of prose, so
-   its label belongs on the paragraph's baseline. An inline-flex box takes its
-   baseline from its FIRST flex item, which here is the 12px icon: an SVG's
-   baseline is its bottom edge, so the pill rode up until the icon's foot sat
-   on the line and the label floated ~2.6px above the words beside it.
-
-   Same zero-width strut as the composer's mention chips: a text-bearing first
-   item gives the chip its label's baseline at any transcript text size. The
-   `/ ""` keeps it out of the accessible name; the negative margin cancels the
-   one gap it opens and must stay equal to the gap the chip actually computes.
-   That is `.chip`'s 6px, not the 4px declared above: `.chip` comes later in
-   this file at the same specificity and wins. */
-.thread-markdown .chip--instance::before {
-  content: "\200b" / "";
-  margin-inline-end: -6px;
-}
-
 /* Remote-owned row whose peer is unreachable: last-known data, dimmed but
    still clickable — opening shows the graceful disconnected state. */
 .thread-row.is-remote-offline {
@@ -37670,6 +37653,48 @@ a.transcript-message__messaging-origin:focus-visible {
 .thread-markdown strong,
 .thread-markdown b {
   font-weight: 600;
+}
+
+/* Chips in a transcript sentence (`@machine`, `#thread`, PR, `$skill`,
+   `@directory`) belong on the sentence's baseline. Each is inline-flex, and an
+   inline-flex box takes its baseline from its FIRST flex item: an icon for
+   most of them, and an SVG's baseline is its bottom edge, so a pill with no
+   `vertical-align` rode up until the icon's foot sat on the line (the machine
+   chip's label floated 2.6px high). The others carried `vertical-align:
+   middle`, which only lands near the line, by a distance that changes with
+   the font and the transcript text size (+0.2px to -0.8px measured).
+
+   Same zero-width strut as the composer's mention chips: a text-bearing first
+   item gives each chip its label's baseline, and `baseline` puts that on the
+   sentence's. The `/ ""` keeps it out of the accessible name. The negative
+   margin cancels the one gap the strut opens and must equal the gap each chip
+   actually computes, which is the shared `.chip`/`.pr-chip` 6px for all five
+   (`.chip--instance`'s own 4px loses to `.chip`, declared later at equal
+   specificity). renderer-layout/inline-chips.spec.ts measures both: the
+   label on the sentence baseline, and the first item still at the padding.
+
+   The thread chip sits in `.thread-chip-group` beside its pop-out, so the
+   group takes the chip's baseline and is the box that aligns. */
+.thread-markdown :is(
+  .chip--instance,
+  .thread-chip-group,
+  .thread-chip,
+  .pr-chip,
+  .skill-chip,
+  .directory-chip
+) {
+  vertical-align: baseline;
+}
+
+.thread-markdown :is(
+  .chip--instance,
+  .thread-chip,
+  .pr-chip,
+  .skill-chip,
+  .directory-chip
+)::before {
+  content: "\200b" / "";
+  margin-inline-end: -6px;
 }
 
 .thread-header__summary > :where(:not(:first-child)) {
