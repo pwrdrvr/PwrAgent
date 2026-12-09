@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { FederationPeerRole, OutpostHostPolicyFacts } from "@pwragent/shared/contracts/federation";
 import { CheckIcon, LockIcon, ServerIcon, ShieldIcon } from "../icons";
 import type { DesktopApi } from "../lib/desktop-api";
@@ -7,7 +7,7 @@ import { formatRelativeTime } from "../features/navigation/thread-time";
 const MODE_LABELS = { default: "Default", auto: "Auto", "full-access": "Full Access" } as const;
 const LOCKED_DOWN_MODES = ["default", "auto"] as const;
 
-type PolicyRead = { policy: OutpostHostPolicyFacts | null; requestKey: string; reportedAt: number };
+type PolicyRead = { policy: OutpostHostPolicyFacts | null; requestKey: object; reportedAt: number };
 
 export function useOutpostHostPolicy(props: {
   read?: DesktopApi["readOutpostHostPolicy"];
@@ -22,17 +22,19 @@ export function useOutpostHostPolicy(props: {
   const { read, instanceId, connected, supported, connectedAt, role, viewerRole, refreshNonce } = props;
   const authorized = viewerRole !== "contained";
   const canRead = Boolean(read && supported && connected && authorized);
-  const requestKey = `${instanceId}:${connectedAt ?? ""}:${role ?? ""}:${viewerRole ?? ""}`;
+  // Returning to the same role after an intervening change starts a fresh read.
+  const requestKey = useMemo(() => ({ instanceId, connectedAt, role, viewerRole, supported }),
+    [instanceId, connectedAt, role, viewerRole, supported]);
   const [result, setResult] = useState<PolicyRead>();
   useEffect(() => {
     if (!read || !canRead) return;
     let active = true;
-    void read({ instanceId }).then(
+    void read({ instanceId: requestKey.instanceId }).then(
       ({ policy }) => { if (active) setResult({ policy, requestKey, reportedAt: Date.now() }); },
       () => { if (active) setResult({ policy: null, requestKey, reportedAt: Date.now() }); },
     );
     return () => { active = false; };
-  }, [read, canRead, instanceId, requestKey, refreshNonce]);
+  }, [read, canRead, requestKey, refreshNonce]);
 
   const current = supported && authorized && result?.requestKey === requestKey ? result : undefined;
   return { policy: current?.policy ?? null, reportedAt: current?.reportedAt, authorized, pending: canRead && !current };

@@ -144,7 +144,8 @@ function canonicalTableName(name: string, canonicalPaths: readonly string[]): st
  * in an unknown section can't kill a config read. Callers can require selected
  * value paths to parse, so malformed known settings never become defaults.
  * Selected table paths can also opt in to canonical bare names for equivalent
- * headers with quoted keys or whitespace around dots.
+ * headers with quoted keys or whitespace around dots. If a required value
+ * belongs to such a table, reject value assignments and table arrays in its place.
  *
  * Duplicate section headers: first occurrence wins. Subsequent occurrences
  * log a warning and their keys are ignored.
@@ -170,6 +171,13 @@ export function parseTomlTables(
   let currentTarget: Record<string, TomlValue> | undefined;
   let skipSection = false;
 
+  const requireTableHeader = (name: string, line: number) => {
+    if (options.canonicalTablePaths?.includes(name)
+      && options.requiredValuePaths?.some(path => path.startsWith(`${name}.`))) {
+      throw new Error(`Use [${name}] for this TOML table on line ${line} in ${filePath}.`);
+    }
+  };
+
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -183,12 +191,13 @@ export function parseTomlTables(
     const sectionMatch = arrayHeader ?? SECTION_HEADER.exec(line);
     if (sectionMatch) {
       const header = sectionMatch[1].trim();
-      const name = !arrayHeader && options.canonicalTablePaths
+      const name = options.canonicalTablePaths
         ? canonicalTableName(header, options.canonicalTablePaths) : header;
       if (!name) {
         throw new Error(`Invalid TOML table on line ${i + 1} in ${filePath}`);
       }
       if (arrayHeader) {
+        requireTableHeader(name, i + 1);
         const { parentTable, keyName } = splitArrayTableName(name);
         const parent = (tables[parentTable] ??= {});
         const existing = parent[keyName];
@@ -231,10 +240,11 @@ export function parseTomlTables(
       continue;
     }
 
+    const valuePath = currentTable ? `${currentTable}.${key}` : key;
+    requireTableHeader(valuePath, i + 1);
     const valueText = sliceValueText(lines, i, valueStartCol, endLine);
     const parsed = tryParseValue(valueText);
     if (!parsed) {
-      const valuePath = currentTable ? `${currentTable}.${key}` : key;
       if (options.requiredValuePaths?.includes(valuePath)) {
         throw new Error(`Unsupported TOML value for ${valuePath} on line ${i + 1} in ${filePath}.`);
       }

@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import type { FederationPeerRole, OutpostHostPolicyFacts } from "@pwragent/shared/contracts/federation";
 import { useOutpostHostPolicy } from "../../components/OutpostHostPolicy";
@@ -47,4 +47,20 @@ it("displays newly reported owner facts after a gateway role change on the same 
   hook.rerender({ role: "contained" });
   await waitFor(() => expect(hook.result.current.policy).toEqual(restricted));
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("does not revive an earlier report when the viewer loses and regains access", async () => {
+  const resumed = Promise.withResolvers<{ policy: OutpostHostPolicyFacts }>();
+  const updated = { ...before, executionModes: ["default"] } satisfies OutpostHostPolicyFacts;
+  const read = vi.fn().mockResolvedValueOnce({ policy: before }).mockReturnValueOnce(resumed.promise);
+  const hook = renderHook(({ viewerRole }: { viewerRole: FederationPeerRole }) => useOutpostHostPolicy({
+    instanceId: "pwr_outpost", supported: true, connected: true, connectedAt: 100, viewerRole, read,
+  }), { initialProps: { viewerRole: "full" } });
+  await waitFor(() => expect(hook.result.current.policy).toEqual(before));
+  hook.rerender({ viewerRole: "contained" });
+  expect(hook.result.current.policy).toBeNull();
+  hook.rerender({ viewerRole: "full" });
+  expect(hook.result.current).toMatchObject({ policy: null, pending: true });
+  await act(async () => { resumed.resolve({ policy: updated }); });
+  expect(hook.result.current.policy).toEqual(updated);
 });

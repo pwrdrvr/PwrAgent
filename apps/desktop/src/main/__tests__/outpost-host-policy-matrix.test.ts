@@ -180,6 +180,27 @@ it("enforces the same policy for equivalent TOML table paths", () => {
   }
 });
 
+it("rejects unsupported policy table shapes whenever a setting still depends on TOML", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pwr160-toml-shapes-"));
+  try {
+    const file = path.join(dir, "config.toml");
+    for (const [table, source] of [
+      ["outpost", 'outpost = { execution_modes = ["default"] }'],
+      ["outpost", '[["outpost"]]\nexecution_modes = ["default"]'],
+      ["outpost.agent_network", '[outpost]\nagent_network = { auto = "on" }'],
+      ["outpost.agent_network", '[[outpost . "agent_network"]]\nauto = "on"'],
+    ]) {
+      writeFileSync(file, `${source}\n`);
+      expect(() => readOutpostRuntimePolicy(dir, { PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT: "off" }), source)
+        .toThrow(`Use [${table}] for this TOML table`);
+    }
+    expect(readOutpostRuntimePolicy(dir, { PWRAGENT_OUTPOST_AGENT_NETWORK: "off" }).agentNetworkByMode)
+      .toEqual({ default: false, auto: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("uses the daemon environment independently for each TOML setting, including the scalar and per-mode network precedence", () => {
   const facts = {
     federationRole: "full", executionModes: ["default", "full-access"] as readonly ThreadExecutionMode[], approvals: "never",

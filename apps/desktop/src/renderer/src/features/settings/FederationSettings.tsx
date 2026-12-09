@@ -88,6 +88,7 @@ export function FederationSettings(props: FederationSettingsProps) {
   >([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
+  const healthRead = useRef({ sequence: 0, pending: false });
   const [actionError, setActionError] = useState<string>();
   const transferTooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const [tailscaleStatus, setTailscaleStatus] = useState<FederationTailscaleStatus>();
@@ -238,31 +239,39 @@ export function FederationSettings(props: FederationSettingsProps) {
       setError("Federation diagnostics are unavailable.");
       return;
     }
+    const read = healthRead.current;
+    const sequence = ++read.sequence;
+    read.pending = true;
     setLoading(true);
     setError(undefined);
     try {
-      if (diagnosticsReader) {
-        const response = await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT });
-        setHealth(response.health);
-        setDiagnosticEvents(response.events);
-      } else if (healthReader) {
-        const response = await healthReader({});
-        setHealth(response.health);
-        setDiagnosticEvents([]);
-      }
+      const response = diagnosticsReader
+        ? await diagnosticsReader({ limit: DIAGNOSTIC_EVENT_LIMIT })
+        : { health: (await healthReader?.({}))?.health, events: [] };
+      if (read.sequence !== sequence) return;
+      setHealth(response.health);
+      setDiagnosticEvents(response.events);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (read.sequence === sequence) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (read.sequence === sequence) {
+        read.pending = false;
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    const read = healthRead.current;
     void loadHealth();
     const refreshInterval = window.setInterval(() => {
-      void loadHealth();
+      if (!read.pending) void loadHealth();
     }, 2_000);
-    return () => window.clearInterval(refreshInterval);
+    return () => {
+      window.clearInterval(refreshInterval);
+      read.sequence += 1;
+      read.pending = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.desktopApi]);
 
