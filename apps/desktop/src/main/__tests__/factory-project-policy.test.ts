@@ -225,3 +225,102 @@ it("round-trips the per-project PR import policy through config.toml and rejects
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it("persists placement policy and per-stage WIP caps cleanly in profile config.toml", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "factory-placement-toml-"));
+  const configPath = path.join(directory, "config.toml");
+  const projectKey = "directory:/projects/outpost-repo";
+  try {
+    writeFileSync(configPath, "[factory]\n");
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: {
+              executionTarget: "outpost_contained",
+              pinnedInstanceId: "outpost-arm-01",
+              pinnedHostLabel: "outpost-arm-01",
+              requireOutpostForExternalPrs: true,
+            },
+            stageWipCaps: {
+              implement: 3,
+              fix: 2,
+              review: 2,
+              preflight: 1,
+              reservedReviewSlots: 1,
+              maxTotalConcurrent: 6,
+            },
+          },
+        },
+      },
+    });
+    const reloaded = readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey];
+    expect(reloaded?.placement).toEqual({
+      executionTarget: "outpost_contained",
+      pinnedInstanceId: "outpost-arm-01",
+      pinnedHostLabel: "outpost-arm-01",
+      requireOutpostForExternalPrs: true,
+    });
+    expect(reloaded?.stageWipCaps).toEqual({
+      implement: 3,
+      fix: 2,
+      review: 2,
+      preflight: 1,
+      reservedReviewSlots: 1,
+      maxTotalConcurrent: 6,
+    });
+
+    // Finding #8: clearing pinnedInstanceId back to "Any Contained Outpost" must delete the TOML pin keys.
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: {
+              executionTarget: "outpost_contained",
+              pinnedInstanceId: undefined,
+              pinnedHostLabel: undefined,
+            },
+          },
+        },
+      },
+    });
+    const afterClearPin = readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey];
+    expect(afterClearPin?.placement).toEqual({
+      executionTarget: "outpost_contained",
+      requireOutpostForExternalPrs: true,
+    });
+
+    // Switching from a pinned non-outpost peer to outpost_contained without a new pin also clears the peer pin.
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: {
+              executionTarget: "peer",
+              pinnedInstanceId: "mac-studio-peer",
+              pinnedHostLabel: "Studio Peer",
+            },
+          },
+        },
+      },
+    });
+    expect(readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey]?.placement?.pinnedInstanceId).toBe("mac-studio-peer");
+    applyDesktopSettingsPatch(configPath, {
+      factory: {
+        projectPolicy: {
+          projectKey,
+          patch: {
+            placement: { executionTarget: "outpost_contained" },
+          },
+        },
+      },
+    });
+    expect(readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey]?.placement?.pinnedInstanceId).toBeUndefined();
+    expect(readDesktopSettingsConfig(configPath).factory?.projectPolicies?.[projectKey]?.placement?.pinnedHostLabel).toBeUndefined();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

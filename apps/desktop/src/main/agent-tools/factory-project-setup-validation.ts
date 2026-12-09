@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { FACTORY_EXECUTION_TARGETS } from "@pwragent/shared/factory-placement";
 import {
   FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
@@ -52,4 +53,15 @@ const enrollDryRun = setupRead.extend({
   linearTeamKey: stepId.max(64).optional(),
   linearProjectId: stepId.optional(),
 });
-export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("action", [assignWorkflow, enrollDryRun]);
+const setItemPlacement = setupRead.extend({
+  action: z.literal("set_item_placement"),
+  issueId: z.string().trim().min(1).max(256),
+  executionTarget: z.enum(FACTORY_EXECUTION_TARGETS).nullable(),
+  pinnedInstanceId: z.string().trim().min(1).max(256).optional(),
+  pinnedHostLabel: z.string().trim().min(1).max(256).optional(),
+});
+export const configureFactoryProjectWorkflowSchema = z.discriminatedUnion("action", [
+  assignWorkflow,
+  enrollDryRun,
+  setItemPlacement,
+]);

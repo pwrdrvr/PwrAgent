@@ -1,6 +1,10 @@
 import type { TomlEdit, TomlEditScalar, TomlValue } from "./toml-editor";
 import type { FactoryLocalProjectPolicy } from "@pwragent/shared/factory-autopilot";
 import { isFactoryProjectKey, normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
+import {
+  FACTORY_EXECUTION_TARGETS,
+  MAX_FACTORY_STAGE_WIP_CAP,
+} from "@pwragent/shared/factory-placement";
 import type { FactoryRefineryAssignment, FactoryRefineryMode } from "@pwragent/shared/factory-refinery";
 
 type Validator = (value: unknown) => boolean;
@@ -30,6 +34,23 @@ const reviewValidators = {
   twoTierEnabled: bool, tier1Provider: oneOf("auto", "local_clef", "typesafe_jev", "openai_decisions"),
 } satisfies Record<keyof NonNullable<FactoryLocalProjectPolicy["reviewPolicy"]>, Validator>;
 
+const optionalClearableText: Validator = (value) => value === undefined || value === "" || text(value);
+
+const placementValidators = {
+  executionTarget: oneOf(...FACTORY_EXECUTION_TARGETS),
+  pinnedInstanceId: optionalClearableText,
+  pinnedHostLabel: optionalClearableText,
+  requireOutpostForExternalPrs: bool,
+} satisfies Record<keyof NonNullable<FactoryLocalProjectPolicy["placement"]>, Validator>;
+const stageWipValidators = {
+  implement: integer(1, MAX_FACTORY_STAGE_WIP_CAP),
+  fix: integer(1, MAX_FACTORY_STAGE_WIP_CAP),
+  review: integer(1, MAX_FACTORY_STAGE_WIP_CAP),
+  preflight: integer(1, MAX_FACTORY_STAGE_WIP_CAP),
+  reservedReviewSlots: integer(0, MAX_FACTORY_STAGE_WIP_CAP),
+  maxTotalConcurrent: integer(1, MAX_FACTORY_STAGE_WIP_CAP),
+} satisfies Record<keyof NonNullable<FactoryLocalProjectPolicy["stageWipCaps"]>, Validator>;
+
 function isFactoryProjectPolicy(value: unknown): value is FactoryLocalProjectPolicy {
   return matchesFields(value, {
     autopilotMode: oneOf("off", "observe", "semi_auto"), preferredBackend: text, linearTeam: text,
@@ -39,6 +60,8 @@ function isFactoryProjectPolicy(value: unknown): value is FactoryLocalProjectPol
     enabledTrackers: trackerList,
     standingMergeAuthority: bool,
     autoContinueAfterMerge: bool,
+    placement: (placement) => matchesFields(placement, placementValidators),
+    stageWipCaps: (caps) => matchesFields(caps, stageWipValidators),
     riskRouting: (routing) => matchesFields(routing, riskValidators),
     reviewPolicy: (review) => matchesFields(review, reviewValidators),
   } satisfies Record<keyof FactoryLocalProjectPolicy, Validator>);
@@ -70,6 +93,20 @@ const riskFields = [
   ["allowGithubApprovedReady", "allow_github_approved_ready"], ["allowLowRiskFastPath", "allow_low_risk_fast_path"],
   ["lowRiskMaxFiles", "low_risk_max_files"], ["lowRiskMaxLines", "low_risk_max_lines"],
 ] as const;
+const placementFields = [
+  ["executionTarget", "placement_execution_target"],
+  ["pinnedInstanceId", "placement_pinned_instance_id"],
+  ["pinnedHostLabel", "placement_pinned_host_label"],
+  ["requireOutpostForExternalPrs", "placement_require_outpost_for_external_prs"],
+] as const;
+const stageWipFields = [
+  ["implement", "wip_cap_implement"],
+  ["fix", "wip_cap_fix"],
+  ["review", "wip_cap_review"],
+  ["preflight", "wip_cap_preflight"],
+  ["reservedReviewSlots", "wip_cap_reserved_review_slots"],
+  ["maxTotalConcurrent", "wip_cap_max_total"],
+] as const;
 
 function projectRows(stored: TomlValue | undefined): ProjectRow[] {
   return Array.isArray(stored) ? stored.filter((row): row is ProjectRow => typeof row === "object") : [];
@@ -90,10 +127,14 @@ export function readFactoryProjectSettings(stored: TomlValue | undefined): Facto
     const seats = readFields(row, [["low", "review_seats_low"], ["medium", "review_seats_medium"], ["high", "review_seats_high"]]);
     if (Object.keys(seats).length) Object.assign(review, { requiredReviewers: seats });
     const risk = readFields(row, riskFields);
+    const placement = readFields(row, placementFields);
+    const stageWipCaps = readFields(row, stageWipFields);
     const values = {
       ...readFields(row, fields),
       ...(Object.keys(review).length ? { reviewPolicy: review } : {}),
       ...(Object.keys(risk).length ? { riskRouting: risk } : {}),
+      ...(Object.keys(placement).length ? { placement } : {}),
+      ...(Object.keys(stageWipCaps).length ? { stageWipCaps } : {}),
     };
     if (Object.keys(values).length) {
       (settings.projectPolicies ??= {})[key] = isFactoryProjectPolicy(values) ? values : { autopilotMode: "off" };
@@ -113,6 +154,43 @@ export function factoryProjectSettingsEdit(
   for (const [field, key] of fields) if (patch[field] !== undefined) row[key] = patch[field];
   for (const [field, key] of reviewFields) if (patch.reviewPolicy?.[field] !== undefined) row[key] = patch.reviewPolicy[field];
   for (const [field, key] of riskFields) if (patch.riskRouting?.[field] !== undefined) row[key] = patch.riskRouting[field];
+  let clearPlacementPins = false;
+  if (patch.placement) {
+    const normalizedPin = typeof patch.placement.pinnedInstanceId === "string"
+      ? patch.placement.pinnedInstanceId.trim()
+      : "";
+    const normalizedLabel = typeof patch.placement.pinnedHostLabel === "string"
+      ? patch.placement.pinnedHostLabel.trim()
+      : "";
+    for (const [field, key] of placementFields) {
+      const value = patch.placement[field];
+      if (field === "pinnedInstanceId") {
+        if (normalizedPin) row[key] = normalizedPin;
+      } else if (field === "pinnedHostLabel") {
+        if (normalizedLabel) row[key] = normalizedLabel;
+      } else if (value !== undefined) {
+        row[key] = value;
+      }
+    }
+    // Clear any stale pinned host when the caller explicitly clears pinnedInstanceId
+    // (undefined or "") or specifies an executionTarget without a pinnedInstanceId
+    // (covering local, any, "Any Contained Outpost", and target switches across IPC).
+    const explicitPinCleared = Boolean(
+      local?.placement
+      && "pinnedInstanceId" in local.placement
+      && !normalizedPin,
+    );
+    const targetWithoutPin = Boolean(
+      patch.placement.executionTarget
+      && !normalizedPin,
+    );
+    if (explicitPinCleared || targetWithoutPin) {
+      delete row.placement_pinned_instance_id;
+      delete row.placement_pinned_host_label;
+      clearPlacementPins = true;
+    }
+  }
+  for (const [field, key] of stageWipFields) if (patch.stageWipCaps?.[field] !== undefined) row[key] = patch.stageWipCaps[field];
   const seats = patch.reviewPolicy?.requiredReviewers;
   for (const band of ["low", "medium", "high"] as const) {
     const required = typeof seats === "number" ? seats : seats?.[band];
@@ -121,7 +199,21 @@ export function factoryProjectSettingsEdit(
   if (tracked !== undefined) row.tracked = tracked;
   if (index === -1) rows.push(row);
   else rows[index] = row;
-  return { op: "setTableArray", path: ["factory", "projects"], identityKey: "project_key", value: rows };
+  return {
+    op: "setTableArray",
+    path: ["factory", "projects"],
+    identityKey: "project_key",
+    value: rows,
+    ...(clearPlacementPins
+      ? {
+        replaceRowsWhere: {
+          field: "project_key",
+          equals: projectKey,
+          ownedFields: ["placement_pinned_instance_id", "placement_pinned_host_label"],
+        },
+      }
+      : {}),
+  };
 }
 
 const REFINERY_MODES = new Set<FactoryRefineryMode>(["auto", "pinned", "disabled"]);

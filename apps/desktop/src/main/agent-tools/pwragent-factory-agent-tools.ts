@@ -1,3 +1,4 @@
+import { FACTORY_EXECUTION_TARGETS } from "@pwragent/shared/factory-placement";
 import {
   FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
@@ -73,7 +74,7 @@ const configureInputSchema = {
   required: ["projectKey", "action"],
   properties: {
     projectKey: setupProjectKey,
-    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run"] },
+    action: { type: "string", enum: ["assign_workflow", "enroll_dry_run", "set_item_placement"] },
     workflowId: stepId,
     steps: {
       type: "array", minItems: 1, maxItems: 128,
@@ -100,6 +101,10 @@ const configureInputSchema = {
     },
     linearTeamKey: { ...stepId, maxLength: 64 },
     linearProjectId: stepId,
+    issueId: { type: "string", minLength: 1, maxLength: 256 },
+    executionTarget: { anyOf: [{ type: "string", enum: FACTORY_EXECUTION_TARGETS }, { type: "null" }] },
+    pinnedInstanceId: { type: "string", minLength: 1, maxLength: 256 },
+    pinnedHostLabel: { type: "string", minLength: 1, maxLength: 256 },
   },
 };
 
