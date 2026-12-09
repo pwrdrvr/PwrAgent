@@ -44,6 +44,8 @@ export type TailscaleFixtureConfig = {
   theme: "dark" | "light";
   scenario: TailscaleFixtureScenario;
   failFirstPolicyRead?: boolean;
+  /** Peer access, icon and revoke requests fail, so their errors render. */
+  failPeerActions?: boolean;
 };
 
 declare global {
@@ -483,10 +485,19 @@ window.tailscaleAuditFixture = {
     let failPolicyRead = config.failFirstPolicyRead;
     const desktopApi = {
       readFederationHealth: async () => ({ health }),
-      setFederationPeerRole: async () => ({}),
-      setCelestialIcon: async () => ({ assignments: [] }),
+      setFederationPeerRole: async () => {
+        if (config.failPeerActions) throw new Error("The peer did not accept the access change. Try again once it reconnects.");
+        return {};
+      },
+      setCelestialIcon: async () => {
+        if (config.failPeerActions) throw new Error("The icon change did not reach the federation. Try again.");
+        return { assignments: [] };
+      },
       openFederationWindow: async () => ({}),
-      revokeFederationPeer: async () => ({}),
+      revokeFederationPeer: async () => {
+        if (config.failPeerActions) throw new Error("The revoke did not complete. The peer can still connect.");
+        return {};
+      },
       readOutpostHostPolicy: async ({ instanceId }: { instanceId: string }) => {
         if (failPolicyRead) {
           failPolicyRead = false;

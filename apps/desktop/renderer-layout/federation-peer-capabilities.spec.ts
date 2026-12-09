@@ -256,3 +256,50 @@ for (const theme of ["light", "dark"] as const) {
     }
   });
 }
+
+for (const theme of ["light", "dark"] as const) {
+  test(`Failed peer actions show their errors inside that peer's card in ${theme} theme`, async ({ page }) => {
+    await page.goto("/federation-tailscale.html");
+    await page.waitForFunction(() => Boolean(window.tailscaleAuditFixture));
+    const config: TailscaleFixtureConfig = { theme, scenario: "peer-capabilities", failPeerActions: true };
+    await page.evaluate(config => window.tailscaleAuditFixture!.mount(config), config);
+    await page.setViewportSize({ width: 1440, height: 1080 });
+    await settle(page);
+
+    const juniper = peerCard(page, "Juniper build runner");
+    await juniper.getByRole("combobox", { name: "Peer access for Juniper build runner" }).click();
+    await page.getByRole("option", { name: "Contained" }).click();
+    await juniper.getByRole("combobox", { name: "Celestial icon for Juniper build runner" }).click();
+    await page.getByRole("option", { name: "Moon" }).click();
+    const alder = peerCard(page, "Alder field laptop");
+    await alder.getByRole("button", { name: "Revoke", exact: true }).click();
+    await alder.getByRole("button", { name: "Confirm revoke" }).click();
+
+    const errors = {
+      access: juniper.getByText("The peer did not accept the access change.", { exact: false }),
+      icon: juniper.getByText("The icon change did not reach the federation.", { exact: false }),
+      revoke: alder.getByText("The revoke did not complete.", { exact: false }),
+    };
+    for (const error of Object.values(errors)) await expect(error).toBeVisible();
+    // Each failure shows once, in its own peer's card; nothing at the top of the page.
+    await expect(page.getByRole("alert")).toHaveCount(3);
+
+    for (const width of WIDTHS) {
+      await page.setViewportSize({ width, height: 1080 });
+      await settle(page);
+      for (const [name, error] of Object.entries(errors)) {
+        const card = name === "revoke" ? alder : juniper;
+        const [cardRect, errorRect] = await Promise.all([card.boundingBox(), error.boundingBox()]);
+        if (!cardRect || !errorRect) throw new Error(`${name}: error is not rendered`);
+        expect(errorRect.x, `${width}px ${theme} ${name}: error starts left of its card`).toBeGreaterThanOrEqual(cardRect.x - 0.5);
+        expect(errorRect.x + errorRect.width, `${width}px ${theme} ${name}: error leaves its card`)
+          .toBeLessThanOrEqual(cardRect.x + cardRect.width + 0.5);
+      }
+      const geometry = await page.evaluate(() => window.tailscaleAuditFixture!.checkInvariants(".federation-peers"));
+      expect(geometry.violations, `${width}px ${theme}`).toEqual([]);
+      if (EDGE_WIDTHS.includes(width as (typeof EDGE_WIDTHS)[number])) {
+        expect((await runAxeAudit(page, ".federation-peers")).violations, `${width}px ${theme}`).toEqual([]);
+      }
+    }
+  });
+}
